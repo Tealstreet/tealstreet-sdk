@@ -599,7 +599,7 @@ fn cancel_symbol_cannot_report_an_empty_stale_list_as_cleared() {
     );
 }
 
-// ---- Independent review fixtures (PR #4482, not for merge) ----
+// Reviewer B's offline fixtures from PR #4482 (TEAL-935).
 
 const LIVE_STOP_77: &str = r#"{"instId":"BTC-USDT-SWAP","algoId":"77","ordType":"conditional","state":"live","side":"sell","sz":"1","slTriggerPx":"36000","slOrdPx":"-1","reduceOnly":"true"}"#;
 const UNREADABLE_REGULAR: &str = r#"{"instId":"BTC-USDT-SWAP","ordId":"9","ordType":"mystery","state":"live","side":"buy","sz":"1","px":"1"}"#;
@@ -899,7 +899,7 @@ fn review_streamed_stop_survives_an_uncovered_empty_census() {
 fn review_a_persistent_unreadable_stop_keeps_the_account_stale_indefinitely() {
     let (mut e, _) = engine_with_business();
     let mut pool: Vec<(f64, safe_cex_engine::TimerId)> = Vec::new();
-    let take = |pool: &mut Vec<(f64, safe_cex_engine::TimerId)>, effects: Vec<Action>| {
+    let track_timers = |pool: &mut Vec<(f64, safe_cex_engine::TimerId)>, effects: Vec<Action>| {
         for a in effects {
             match a {
                 Action::SetTimer { timer, at_ms } => pool.push((at_ms, timer)),
@@ -909,7 +909,7 @@ fn review_a_persistent_unreadable_stop_keeps_the_account_stale_indefinitely() {
         }
     };
     let effects = refresh(&mut e, 7., UNREADABLE_STOP);
-    take(&mut pool, effects);
+    track_timers(&mut pool, effects);
     let mut censuses = Vec::new();
     while let Some(index) = (0..pool.len()).min_by(|a, b| pool[*a].0.total_cmp(&pool[*b].0)) {
         let (at, timer) = pool.remove(index);
@@ -920,14 +920,13 @@ fn review_a_persistent_unreadable_stop_keeps_the_account_stale_indefinitely() {
         let actions = prepared(&mut e, at);
         if actions
             .iter()
-            .any(|a| matches!(a, Action::Http(h) if h.url.contains("/trade/orders")))
+            .any(|a| matches!(a, Action::Http(h) if is_regular_page(h)))
         {
             censuses.push(at);
         }
         let effects = census(&mut e, at, actions, UNREADABLE_STOP);
-        take(&mut pool, effects);
+        track_timers(&mut pool, effects);
     }
-    eprintln!("review O6: censuses at {censuses:?}");
     assert!(censuses.len() >= 8, "the retry chain ended: {censuses:?}");
     assert!(e.store().loaded().orders_stale);
 }
