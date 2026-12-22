@@ -1215,6 +1215,10 @@ pub struct Run {
     pub intent_id: String,
     /// No leg starts at or past it (`deadline_ms`).
     pub deadline_ms: u64,
+    /// Whether a leg may start: deadline and resident key (`Account::automation_gates`).
+    pub may_start: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Each command's send authority, on a venue that fences its writes.
+    pub authority: Option<safe_cex_engine::CommandAuthority>,
     /// Fields every order audit line of this dispatch carries (`Receipt::audit_fields`).
     pub audit: serde_json::Map<String, Value>,
     pub reply: tokio::sync::oneshot::Sender<RunResult>,
@@ -1362,10 +1366,13 @@ pub async fn run(
         return refuse(&who, &receipt, reason);
     }
     let (reply, answer) = tokio::sync::oneshot::channel();
+    let (may_start, authority) = account.automation_gates(deadline_ms(&dispatch));
     let run = Run {
         work: planned.work.clone(),
         intent_id: dispatch.intent_id.clone(),
         deadline_ms: deadline_ms(&dispatch),
+        may_start,
+        authority,
         audit: receipt.audit_fields(),
         reply,
     };

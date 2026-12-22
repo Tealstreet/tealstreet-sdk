@@ -7,7 +7,25 @@ const HOOK_SECRET = /((?:\/|\\\/|%2F)hooks(?:\/|\\\/|%2F)v1(?:\/|\\\/|%2F)[^/\\%
 export const redactHookSecrets = (text: string): string => text.replace(HOOK_SECRET, '$1[REDACTED]');
 
 /** Diagnostic context only: the original signed URL must remain unchanged on the wire. */
-export const diagnosticUrl = (url: string): string => redactHookSecrets(projectDiagnosticUrl(url));
+export const diagnosticUrl = (url: string): string => redactEncodedHookSecrets(projectDiagnosticUrl(url));
+
+/** A projection keeps path escapes: a webhook path visible only once decoded is shown decoded and redacted. */
+const redactEncodedHookSecrets = (projected: string): string => {
+  let layer = projected;
+  for (let depth = 0; depth < 4; depth++) {
+    const redacted = redactHookSecrets(layer);
+    if (redacted !== layer) return redacted;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(layer);
+    } catch {
+      return projected;
+    }
+    if (decoded === layer) return projected;
+    layer = decoded;
+  }
+  return redactHookSecrets(layer) !== layer ? redactHookSecrets(layer) : projected;
+};
 
 const projectDiagnosticUrl = (url: string): string => {
   if (typeof url !== 'string') return '[invalid URL]';

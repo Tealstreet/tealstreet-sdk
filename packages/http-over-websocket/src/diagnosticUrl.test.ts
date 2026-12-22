@@ -47,7 +47,10 @@ test.each([
 ])('does not leak a %s webhook secret', (_, text) => {
   const stripped = stripDiagnosticUrlQueries(text);
   expect(stripped).not.toContain(hookSecret.slice(4));
-  expect(diagnosticUrl(`https://connect-tyo.tealstreet.io${text.split(' ')[1]}`)).not.toContain(hookSecret.slice(4));
+  const projected = diagnosticUrl(`https://connect-tyo.tealstreet.io/${text.split(' ')[1].replace(/^\//, '')}`);
+  // The webhook id stays; separators may still be escaped once.
+  expect(projected).toMatch(/wh_01(?:\/|%2F)\[REDACTED\]$/);
+  expect(projected).not.toContain(hookSecret.slice(4));
 });
 
 test.each([

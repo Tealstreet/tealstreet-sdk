@@ -1076,6 +1076,13 @@ impl AccountPort for Port {
     }
 }
 
+/// `automation::Run`'s send gates, carried to its order legs.
+struct AutomationGates {
+    deadline_ms: u64,
+    may_start: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    authority: Option<safe_cex_engine::CommandAuthority>,
+}
+
 /// An automation's placements (TEAL-656), each through the socket's own translator, typed
 /// command and receipt builder. A `close longs` runs every leg under the one intent, so only a
 /// single order carries the intent as its caller ID.
@@ -1084,29 +1091,44 @@ async fn run_automation_orders(
     venue: String,
     orders: Vec<Value>,
     intent_id: String,
-    deadline_ms: u64,
+    gates: AutomationGates,
     audit: serde_json::Map<String, Value>,
     reply: oneshot::Sender<crate::automation::RunResult>,
 ) {
+    let AutomationGates {
+        deadline_ms,
+        may_start,
+        authority,
+    } = gates;
     let single = orders.len() == 1;
     let intent = Value::String(intent_id.clone());
     let mut receipts = Vec::with_capacity(orders.len());
     for mut order in orders {
         let not_sent =
             |message: &str| Err(serde_json::json!({"message": message, "outcome": "notSent"}));
-        // A leg starting past the envelope's life is not sent; earlier legs keep their outcome.
-        if crate::accounts::now_ms() >= deadline_ms {
-            if receipts.is_empty() {
-                let _ = reply.send(crate::automation::RunResult::Refused(
+        // A leg starting past the envelope's life, or once the resident key stopped signing,
+        // is not sent; earlier legs keep their outcome.
+        if !may_start() {
+            let (reason, message) = if crate::accounts::now_ms() >= deadline_ms {
+                (
                     crate::automation::Reason::Expired,
-                ));
+                    "not sent: the automation expired",
+                )
+            } else {
+                (
+                    crate::automation::Reason::NoSession,
+                    "not sent: the account is no longer Delegated",
+                )
+            };
+            if receipts.is_empty() {
+                let _ = reply.send(crate::automation::RunResult::Refused(reason));
                 return;
             }
             receipts.push(crate::session::delegated_intent_receipt(
                 &intent,
                 None,
                 0,
-                not_sent("not sent: the automation expired"),
+                not_sent(message),
             ));
             continue;
         }
@@ -1177,7 +1199,7 @@ async fn run_automation_orders(
             ));
             continue;
         };
-        let answer = match port.dispatch(typed, None, "automation", audit.clone()).await {
+        let answer = match port.dispatch(typed, authority.clone(), "automation", audit.clone()).await {
             Ok(text) => serde_json::from_str(&text).map_err(|_| {
                 serde_json::json!({"message": "We couldn’t confirm this order. Check your open orders before trying again.", "outcome": "unknown"})
             }),
@@ -2271,7 +2293,7 @@ pub(crate) async fn run_with_identity(
                 }
                 Some(AlgoInput::Automation(run)) => {
                     use crate::automation::{Reason, RunResult, Work};
-                    let crate::automation::Run { work, intent_id, deadline_ms, audit, reply } = *run;
+                    let crate::automation::Run { work, intent_id, deadline_ms, may_start, authority, audit, reply } = *run;
                     if !running.io_allowed() {
                         let _ = reply.send(RunResult::Refused(Reason::Fenced));
                         continue;
@@ -2307,7 +2329,7 @@ pub(crate) async fn run_with_identity(
                             });
                         }
                         Work::Orders(orders) => {
-                            cx.spawn(run_automation_orders(port.clone(), who.venue.clone(), orders, intent_id, deadline_ms, audit, reply));
+                            cx.spawn(run_automation_orders(port.clone(), who.venue.clone(), orders, intent_id, AutomationGates { deadline_ms, may_start, authority }, audit, reply));
                         }
                         Work::Nothing => {
                             let _ = reply.send(RunResult::Orders(Vec::new()));

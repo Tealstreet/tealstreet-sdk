@@ -98,9 +98,11 @@ round trip), `draining`, `fenced`, `busy`, `unavailable`.
    DELEGATED mode and fence after the answer (TEAL-837, `teal-837-farthest-bracket-fold.md`).
    `expired` can then arrive inside a 200 receipt, not only as a 403 at verify.
 6. Before the hand-off the resident must still be DELEGATED (else `noSession`). The algo host
-   sends no order at or past the deadline (the intent's time plus 10 s, or `expiresAtMs` if
-   sooner): before the first leg that is `expired`; a later close leg past it is that leg's
-   `refused`/`notSent`, and the action is `unknown` if an earlier leg was sent.
+   starts no leg at or past the deadline (the intent's time plus 10 s, or `expiresAtMs` if
+   sooner) or once the resident key stopped signing: before the first leg that is `expired` or
+   `noSession`; a later close leg is that leg's `refused`/`notSent`, and the action is `unknown`
+   if an earlier leg was sent. On a venue that fences its writes (`fences_command_writes`) each
+   command also carries both as its send authority, so a leg queued past either is not signed.
    A chase is capped at its planning quote; it then reprices a fixed size, so its notional
    follows the market.
 
