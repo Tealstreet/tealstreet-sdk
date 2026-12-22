@@ -723,19 +723,22 @@ impl MaintainerState {
 
     fn wait_for_blofin_stop_slot(
         &mut self,
+        k: &str,
         m: &str,
         view: StoreView<'_>,
         symbol: &str,
         side: PositionSide,
+        now: f64,
     ) -> bool {
         let Some(hold) = self.blofin_stop_slot_holds.get_mut(m) else {
             return false;
         };
         let occupied = has_whole_position_tpsl(view, symbol, side);
         hold.seen_occupied |= occupied;
-        let relisted = view
-            .account_orders_read_at
-            .is_some_and(|sent| sent > hold.refused_at);
+        // only a loaded, live view shows the slot free, a dated cancellation included
+        if occupied || !view.orders_loaded || view.orders_stale {
+            return true;
+        }
         let canceled = view.orders.iter().any(|order| {
             order.status == OrderStatus::Canceled
                 && order.order_type == OrderType::StopLoss
@@ -744,10 +747,21 @@ impl MaintainerState {
                 && is_loss_stop_for(order, symbol, side)
                 && order.last_update > hold.refused_at
         });
-        if !occupied
-            && (canceled
-                || (view.orders_loaded && !view.orders_stale && (hold.seen_occupied || relisted)))
-        {
+        // the slot was seen taken then free, or its stop cancelled: retry at once
+        if hold.seen_occupied || canceled {
+            self.blofin_stop_slot_holds.remove(m);
+            self.clear_first_stop_refusal(k, m);
+            return false;
+        }
+        // a relist that lists no blocker explains nothing: it releases only once the backoff ran out (TEAL-995)
+        let relisted = view
+            .account_orders_read_at
+            .is_some_and(|sent| sent > hold.refused_at);
+        let backed_off = self
+            .first_stop_refusals
+            .get(m)
+            .is_none_or(|refusal| refusal.retry_at <= now);
+        if relisted && backed_off {
             self.blofin_stop_slot_holds.remove(m);
             return false;
         }
@@ -1691,20 +1705,25 @@ impl SidePass {
                                 size: amount,
                             },
                         );
-                    } else if ctx.view.exchange_name == "blofin"
-                        && amount == 0.0
-                        && venue_code.as_deref() == Some("102114")
-                    {
-                        ctx.maintainer.clear_first_stop_refusal(&k, &m);
-                        ctx.maintainer.blofin_stop_slot_holds.insert(
-                            m.clone(),
-                            BlofinStopSlotHold {
-                                refused_at: now,
-                                seen_occupied: whole_tpsl_visible
-                                    || has_whole_position_tpsl(ctx.view, &self.symbol, self.side),
-                            },
-                        );
                     } else {
+                        // BloFin's 102114: the side's whole TP/SL slot is taken, so wait for it to free
+                        if ctx.view.exchange_name == "blofin"
+                            && amount == 0.0
+                            && venue_code.as_deref() == Some("102114")
+                        {
+                            ctx.maintainer.blofin_stop_slot_holds.insert(
+                                m.clone(),
+                                BlofinStopSlotHold {
+                                    refused_at: now,
+                                    seen_occupied: whole_tpsl_visible
+                                        || has_whole_position_tpsl(
+                                            ctx.view,
+                                            &self.symbol,
+                                            self.side,
+                                        ),
+                                },
+                            );
+                        }
                         let delay = math_min(
                             ctx.maintainer
                                 .first_stop_refusals
@@ -1730,6 +1749,7 @@ impl SidePass {
                         _ => Vec::new(),
                     };
                     ctx.maintainer.clear_first_stop_refusal(&k, &m);
+                    ctx.maintainer.blofin_stop_slot_holds.remove(&m);
                     for id in &ids {
                         ctx.state.remember_own_auto_stop(id, &self.account, now);
                     }
@@ -2127,6 +2147,7 @@ impl SidePass {
             return self.place_or_leave(ctx, &plan, price, sized);
         };
         ctx.maintainer.clear_first_stop_refusal(&k, &m);
+        ctx.maintainer.blofin_stop_slot_holds.remove(&m);
         if let Some(late) = side_late_ownership_read(ctx.state, &account, &view, &symbol, side, now)
         {
             ctx.maintainer.recheck_after(&k, late);
@@ -2231,7 +2252,7 @@ impl SidePass {
         let view = ctx.view;
         if ctx
             .maintainer
-            .wait_for_blofin_stop_slot(&m, view, &symbol, side)
+            .wait_for_blofin_stop_slot(&k, &m, view, &symbol, side, now)
             || ctx.maintainer.whole_pending(&k, now)
             || ctx
                 .maintainer

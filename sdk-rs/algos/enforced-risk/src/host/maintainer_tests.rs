@@ -651,7 +651,8 @@ fn blofin_duplicate_stop_waits_for_the_order_view_to_show_the_slot_free() {
     world.events.clear();
     world.pass();
     assert_eq!(world.placed().len(), 1);
-    assert_eq!(world.recheck(), None);
+    // TEAL-995: the refusal backs off like any other; the shown blocker still holds past it
+    assert_eq!(world.recheck(), Some(WHOLE_PENDING_MS));
     world.advance(FIRST_STOP_MAX_BACKOFF_MS * 3.0);
     world.pass();
     assert_eq!(world.sent.len(), 1);
@@ -694,6 +695,122 @@ fn blofin_duplicate_stop_resumes_after_a_kept_blocker_goes() {
         world.placed().len(),
         2,
         "the slot was seen taken, then free"
+    );
+}
+
+fn blofin_refusing_duplicate_stops() -> World {
+    let mut world = World::new();
+    world.exchange = "blofin".into();
+    world.positions = vec![long(1.0)];
+    world.set_orders(Vec::new());
+    world.venue = Box::new(|_, _| SendResult::Failed {
+        message: "TP/SL orders for the entire position are already set.".into(),
+        may_have_taken_effect: false,
+        venue_code: Some("102114".into()),
+    });
+    world.pass();
+    world.advance(crate::host::state::OWNERSHIP_GIVE_UP_MS + 1.0);
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    world
+}
+
+// TEAL-995 item 2: BloFin keeps refusing while its complete relists never list the blocker.
+// Relisting every 10 s used to resend at each one (31 sends in 300 s).
+#[test]
+fn blofin_duplicate_stop_backs_off_across_relists_that_show_no_blocker() {
+    let mut world = blofin_refusing_duplicate_stops();
+    let mut sent_at = vec![world.now];
+    for _ in 0..30 {
+        world.advance(WHOLE_PENDING_MS);
+        world.orders_read_at = Some(world.now);
+        let before = world.placed().len();
+        world.pass();
+        if world.placed().len() > before {
+            sent_at.push(world.now);
+        }
+    }
+    let gaps: Vec<f64> = sent_at.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(sent_at.len() <= 6, "sent at {gaps:?}");
+    assert!(sent_at.len() >= 3, "it still retries: {gaps:?}");
+    assert!(
+        gaps.windows(2).all(|w| w[1] >= w[0]),
+        "the wait never shortens: {gaps:?}"
+    );
+    assert!(
+        gaps.iter()
+            .all(|gap| *gap <= FIRST_STOP_MAX_BACKOFF_MS + WHOLE_PENDING_MS),
+        "bounded: {gaps:?}"
+    );
+    // the refusal and BloFin's reason stay up across every retry
+    assert!(world.warnings().iter().any(|w| {
+        w.text
+            .contains("TP/SL orders for the entire position are already set.")
+    }));
+    assert!(
+        !world
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::ClearWarning { .. }))
+    );
+    // a recheck wakes the side when its wait ends, relist or not
+    assert!(world.recheck().is_some());
+
+    // once BloFin accepts, the next unexplained refusal starts the wait afresh
+    world.venue = Box::new(ok_venue);
+    world.advance(FIRST_STOP_MAX_BACKOFF_MS);
+    world.orders_read_at = Some(world.now);
+    world.pass();
+    assert_eq!(world.placed().len(), sent_at.len() + 1);
+    assert!(!world.maintainer.has_blofin_stop_slot_hold());
+}
+
+// TEAL-995: a side that keeps its own whole stop is protected, so the refusal's warning goes.
+#[test]
+fn blofin_duplicate_stop_warning_clears_once_an_own_whole_stop_is_kept() {
+    let mut world = blofin_refusing_duplicate_stops();
+    assert!(!world.warnings().is_empty());
+    world
+        .state
+        .set_stored_owned(&serde_json::json!({ "ids": { ACCOUNT: ["own"] }, "fresh": true }));
+    world.set_orders(vec![full("own", 58_000.0)]);
+    world.events.clear();
+    world.pass();
+    assert!(world.sent.len() == 1, "nothing sent beside the kept stop");
+    assert!(
+        world
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::ClearWarning { .. })),
+        "{:?}",
+        world.events
+    );
+    assert!(!world.maintainer.has_blofin_stop_slot_hold());
+}
+
+// TEAL-995 item 3: a cancelled whole stop dated after the refusal, shown while the order view is
+// stale, proves nothing about the slot; the next fresh view does.
+#[test]
+fn blofin_duplicate_stop_ignores_a_cancellation_in_a_stale_view() {
+    let mut world = blofin_refusing_duplicate_stops();
+    world.advance(1_000.0);
+    let mut canceled = full("trader", 57_000.0);
+    canceled.status = OrderStatus::Canceled;
+    canceled.last_update = world.now;
+    world.set_orders(vec![canceled]);
+    world.orders_stale = true;
+    for _ in 0..3 {
+        world.pass();
+        world.advance(1_000.0);
+    }
+    assert_eq!(world.placed().len(), 1, "a stale view keeps the hold");
+    world.orders_stale = false;
+    world.venue = Box::new(ok_venue);
+    world.pass();
+    assert_eq!(
+        world.placed().len(),
+        2,
+        "the fresh view shows the slot freed"
     );
 }
 
