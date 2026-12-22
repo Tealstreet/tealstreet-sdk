@@ -693,6 +693,7 @@ impl AccountHandle {
                 client,
                 command,
                 authority: None,
+                fence: None,
             },
             Ok(HostInput::PollScaleChanged { scale, ceiling_ms }) => Control::PollScaleChanged {
                 client,
@@ -746,13 +747,7 @@ impl AccountHandle {
     /// A typed engine command from an in-process client (algos). `false` when
     /// the account's queue is full or it stopped: the command was not sent.
     pub fn command(&self, client: u64, command: Command) -> bool {
-        self.commands
-            .try_send(Control::Command {
-                client,
-                command,
-                authority: None,
-            })
-            .is_ok()
+        self.command_guarded(client, command, None, None)
     }
 
     /// `command` carrying a send authority (TEAL-872). It is refused `notSent` if the authority
@@ -766,11 +761,24 @@ impl AccountHandle {
         command: Command,
         authority: safe_cex_engine::CommandAuthority,
     ) -> bool {
+        self.command_guarded(client, command, Some(authority), None)
+    }
+
+    /// `command` with whichever guards it has. Unlike an authority, the fence (a caller's
+    /// deadline) works on every venue.
+    pub fn command_guarded(
+        &self,
+        client: u64,
+        command: Command,
+        authority: Option<safe_cex_engine::CommandAuthority>,
+        fence: Option<CommandFence>,
+    ) -> bool {
         self.commands
             .try_send(Control::Command {
                 client,
                 command,
-                authority: Some(authority),
+                authority,
+                fence,
             })
             .is_ok()
     }
@@ -837,6 +845,8 @@ impl Outgoing {
     }
 }
 
+pub type CommandFence = Arc<dyn Fn() -> Result<(), &'static str> + Send + Sync>;
+
 enum Control {
     FlushStore(oneshot::Sender<()>),
     Join {
@@ -851,6 +861,7 @@ enum Control {
         command: Command,
         /// TEAL-872: the host's send authority for this command, if any.
         authority: Option<safe_cex_engine::CommandAuthority>,
+        fence: Option<CommandFence>,
     },
     NetworkRestored,
     PollScaleChanged {
@@ -1081,8 +1092,8 @@ impl<V: Venue, T: Transport> Account<V, T> {
             if unstarted && self.host.address_setup_settled() {
                 unstarted = false;
                 self.host.turn(|host| host.engine.start((host.clock)()));
-                for (client, command, authority) in held_commands.drain(..) {
-                    self.command_authorized(client, command, authority);
+                for (client, command, authority, fence) in held_commands.drain(..) {
+                    self.command_guarded(client, command, authority, fence);
                 }
                 self.execute();
             }
@@ -1092,11 +1103,11 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     Some(Control::Join { client, outgoing, cancel, account_auth, ready }) => {
                         let _ = ready.send(self.join(client, outgoing, cancel, account_auth));
                     }
-                    Some(Control::Command { client, command, authority }) if unstarted => {
-                        held_commands.push((client, command, authority));
+                    Some(Control::Command { client, command, authority, fence }) if unstarted => {
+                        held_commands.push((client, command, authority, fence));
                     }
-                    Some(Control::Command { client, command, authority }) => {
-                        self.command_authorized(client, command, authority);
+                    Some(Control::Command { client, command, authority, fence }) => {
+                        self.command_guarded(client, command, authority, fence);
                     }
                     Some(Control::NetworkRestored) => {
                         self.host.turn(|host| {
@@ -1217,6 +1228,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
         for notice in notices {
             match notice {
                 Notice::CommandDone { command, result } => {
+                    self.host.command_fences.remove(&command);
                     self.host.engine.clear_command_authority(command);
                     let pending = self.pending.remove(&command);
                     if let Some(pending) = &pending
@@ -1254,6 +1266,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     }
                 }
                 Notice::CommandFailed { command, error } => {
+                    self.host.command_fences.remove(&command);
                     self.host.engine.clear_command_authority(command);
                     let pending = self.pending.remove(&command);
                     if let Some(pending) = &pending
@@ -1516,6 +1529,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             // A released command may have reached the venue, even when the
             // fatal callback's output was withheld. Settle every owned waiter
             // once without fabricating a NotSent result or a new engine turn.
+            self.host.command_fences.clear();
             let pending: Vec<_> = self.pending.drain().map(|(_, pending)| pending).collect();
             self.host.engine.clear_command_authorities();
             for pending in pending {
@@ -1963,14 +1977,15 @@ impl<V: Venue, T: Transport> Account<V, T> {
 
     #[cfg(test)]
     fn command(&mut self, client: u64, command: Command) {
-        self.command_authorized(client, command, None);
+        self.command_guarded(client, command, None, None);
     }
 
-    fn command_authorized(
+    fn command_guarded(
         &mut self,
         client: u64,
         mut command: Command,
         authority: Option<safe_cex_engine::CommandAuthority>,
+        fence: Option<CommandFence>,
     ) {
         // TEAL-872: taken off the queue after its authority ended: nothing was sent
         if authority
@@ -2114,6 +2129,19 @@ impl<V: Venue, T: Transport> Account<V, T> {
             );
             return;
         };
+        if let Some(check) = &fence
+            && let Err(message) = check()
+        {
+            let error = VenueError::new(message).outcome(safe_cex_engine::error::Outcome::NotSent);
+            let text = encode_notice(ServerNotice::Done {
+                command: original,
+                result: None,
+                error: Some(error.legacy_text().into()),
+                detail: Some(&error),
+            });
+            self.send(client, Outgoing::Text(self.bounded_done(original, text)));
+            return;
+        }
         self.next_command = internal;
         *id = internal;
         if let Some(authority) = authority {
@@ -2135,6 +2163,9 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 self.send(client, Outgoing::Text(self.bounded_done(original, text)));
                 return;
             }
+        }
+        if let Some(fence) = fence {
+            self.host.command_fences.insert(internal, fence);
         }
         let own = self.own_symbols(&command);
         let legs = match &command {
@@ -2695,7 +2726,7 @@ async fn connection(
                         Ok(input) => {
                             let control = match input {
                                 HostInput::PublicFeedUpdate(_) => unreachable!("provider controls are rejected before command dispatch"),
-                                HostInput::Command { command, .. } => Control::Command { client, command, authority: None },
+                                HostInput::Command { command, .. } => Control::Command { client, command, authority: None, fence: None },
                                 HostInput::PollScaleChanged { scale, ceiling_ms } => {
                                     Control::PollScaleChanged { client, scale, ceiling_ms }
                                 }
@@ -3389,7 +3420,7 @@ mod tests {
         let handled =
             |actor: &Account<Stub, NoTransport>| actor.host.engine.venue().0.borrow().len();
         let (before, waiting) = (handled(&actor), actor.pending.len());
-        actor.command_authorized(
+        actor.command_guarded(
             1,
             Command::FetchLeverage {
                 command: 81,
@@ -3400,6 +3431,7 @@ mod tests {
                 assert!(revoked.revoke());
                 revoked.authority()
             }),
+            None,
         );
         let done = receive_notice(&mut receivers[0]);
         assert_eq!(done["type"], "done");
@@ -3408,13 +3440,14 @@ mod tests {
         assert_eq!(handled(&actor), before, "never handled");
         assert_eq!(actor.pending.len(), waiting, "nothing waits on it");
 
-        actor.command_authorized(
+        actor.command_guarded(
             1,
             Command::FetchLeverage {
                 command: 82,
                 symbol: "BTC-USD".into(),
             },
             Some(safe_cex_engine::test_support::Revocable::default().authority()),
+            None,
         );
         assert_eq!(handled(&actor), before + 1, "control: handled");
         let internal = *actor
@@ -3436,13 +3469,14 @@ mod tests {
         for end in ["done", "failed", "fatal"] {
             let (mut actor, mut receivers) = event_actor(4096);
             while receivers[0].try_recv().is_ok() {}
-            actor.command_authorized(
+            actor.command_guarded(
                 1,
                 Command::FetchLeverage {
                     command: 84,
                     symbol: "BTC-USD".into(),
                 },
                 Some(safe_cex_engine::test_support::Revocable::default().authority()),
+                None,
             );
             let internal = *actor
                 .pending

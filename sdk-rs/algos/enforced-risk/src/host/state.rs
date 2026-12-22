@@ -1123,7 +1123,7 @@ impl AutoStopState {
             )
         };
         orders.iter().any(|entry| {
-            if entry.symbol != symbol || !is_working_opening_row(entry, opening, orders) {
+            if entry.symbol != symbol || !is_working_opening_row(entry, opening, orders, None) {
                 return false;
             }
             let legs: Vec<&Rc<Order>> = orders

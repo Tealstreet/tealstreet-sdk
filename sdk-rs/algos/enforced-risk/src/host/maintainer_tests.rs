@@ -914,6 +914,7 @@ fn names_an_own_stop_limit_the_core_cannot_price() {
         }) {
             AutoStopOrRefused::None(crate::types::AutoStopNone {
                 reason: AutoStopNoneReason::Unknown,
+                blocked_by: None,
                 min_stop_distance_percent: None,
             })
         } else {
@@ -951,6 +952,7 @@ fn never_names_the_stop_limit_of_a_trade_past_its_max_loss() {
         };
         AutoStopOrRefused::None(crate::types::AutoStopNone {
             reason,
+            blocked_by: None,
             min_stop_distance_percent: None,
         })
     }));
@@ -974,6 +976,7 @@ fn no_fit_wording_without_a_stop() {
     *world.pricing.answer.borrow_mut() = Some(Box::new(|_: &Book| {
         AutoStopOrRefused::None(crate::types::AutoStopNone {
             reason: AutoStopNoneReason::NoFit,
+            blocked_by: None,
             min_stop_distance_percent: None,
         })
     }));
@@ -1252,6 +1255,7 @@ fn forgets_the_side_triggers_once_flat() {
     *world.pricing.answer.borrow_mut() = Some(Box::new(|_: &Book| {
         AutoStopOrRefused::None(crate::types::AutoStopNone {
             reason: AutoStopNoneReason::Flat,
+            blocked_by: None,
             min_stop_distance_percent: None,
         })
     }));
