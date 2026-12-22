@@ -685,7 +685,7 @@ impl BybitLinear {
         self.position_idx(cx, symbol, side, true)
     }
 
-    fn full_position_opposite(
+    pub(crate) fn full_position_opposite(
         &self,
         cx: &Cx<'_, Pending>,
         opts: &PlaceOrderOpts,

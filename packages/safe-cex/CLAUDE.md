@@ -2457,7 +2457,7 @@ ticker streams. The engine adds positions, live orders and open books; the wrapp
 running chasers and TWAPs. `ui:state.activeSymbols` replaces the previous list rather than
 growing it. Contract: `docs/plans/callers/ticker-interest.md`.
 
-**Option tickers stream only by interest; `setTickerInterest` does not touch them** (TEAL-429).
+**Option tickers stream only by interest; `setTickerInterest` never drops one** (TEAL-429).
 A chain is about 1,000 options per underlying, so an option ticker enters the store's
 ticker table only for an option the account holds or has a live order on (the engine
 adds these itself: `safe_cex_engine::option_interest`), one with an open book or candles,

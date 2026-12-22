@@ -3,6 +3,7 @@
 // @vitest-environment node
 import type { Transport, WasmEngineLike } from '@tealstreet/safe-cex-wasm/host';
 import type { WasmEngineModule } from '../../exchanges/rust/rust.exchange';
+import type { Market } from '../../types';
 
 import { MessageChannel } from 'node:worker_threads';
 
@@ -184,6 +185,31 @@ describe('setTickerInterest', () => {
     exchange.setTickerInterest([BTC]);
     expect(await sent()).toEqual([BTC]);
     expect(await named()).toEqual([]);
+  });
+
+  it('keeps an active option streaming whatever the interest names, once markets say it is one', async () => {
+    const { exchange, store, sent } = await started();
+    const optionMarket = {
+      id: CALL,
+      symbol: CALL,
+      base: 'BTC',
+      quote: 'USDT',
+      active: true,
+      precision: { amount: 0.01, price: 5 },
+      limits: { amount: { min: 0.01, max: 100 }, leverage: { min: 1, max: 1 } },
+      contractSize: 1,
+      reduceOnlyMarket: false,
+      option: { underlying: 'BTC', strike: 100_000, expiry: 1_798_156_800_000, right: 'call', style: 'european' },
+    } as unknown as Market;
+    exchange.setActiveTickerSymbols([CALL, ETH]);
+    exchange.setTickerInterest([BTC]);
+    expect(await sent()).toEqual([BTC]);
+    // The test frame encoder drops option terms, so the row is given back its own.
+    Object.defineProperty(store, 'marketsBySymbol', { get: () => ({ [CALL]: optionMarket }), set: () => {} });
+    store.apply(nativeFixture({ markets: [optionMarket] }));
+    expect(await sent()).toEqual([BTC, CALL]);
+    exchange.setTickerInterest('all');
+    expect(await sent()).toEqual([CALL]);
   });
 
   it('keeps the symbol of a running TWAP until it ends, whatever the page names', async () => {

@@ -7,7 +7,7 @@ use super::{
 use crate::trading::trigger_by;
 use crate::wire::TickerRow;
 use safe_cex_engine::model::{OrderType, PlaceOrderOpts, StopTriggerType};
-use safe_cex_engine::protective_amend::fresh_reference;
+use safe_cex_engine::protective_amend::{FRESH_TICKER_MS, fresh_reference};
 use safe_cex_engine::request_context::plan::{CallTerms, RetryWindow};
 use safe_cex_engine::request_context::{Operation, Policy, RetryPolicy};
 use safe_cex_engine::{ErrorKind, Response};
@@ -50,9 +50,10 @@ fn unread(symbol: &str) -> VenueError {
 }
 
 impl BybitLinear {
-    /// The first placed symbol whose needed price is not live and was not just read.
+    /// The first placed symbol whose needed price is neither live nor just read. A stop
+    /// closing the whole position names its trigger without comparing it to a price.
     fn unpriced_symbol(&self, cx: &Cx<'_, Pending>, entry: &Ordinary) -> Option<String> {
-        if !self.ticker_interest_named() || self.variant.is_spot() {
+        if !self.tickers_narrowed() || self.variant.is_spot() {
             return None;
         }
         let Command::PlaceOrders { orders, .. } = &entry.command else {
@@ -61,9 +62,13 @@ impl BybitLinear {
         orders
             .iter()
             .find(|order| {
-                !entry.priced.contains(&order.symbol)
+                let position_stop =
+                    matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
+                        && self.full_position_opposite(cx, order) != Ok(false);
+                !position_stop
                     && reference(order).is_some_and(|reference| {
                         fresh_reference(cx.store, &order.symbol, reference, cx.now).is_none()
+                            && self.price_read(cx, &order.symbol).is_none()
                     })
             })
             .map(|order| order.symbol.clone())
@@ -79,6 +84,10 @@ impl BybitLinear {
         let Some(symbol) = self.unpriced_symbol(cx, entry) else {
             return Ok(None);
         };
+        // Its read went stale while the batch's other prices were read.
+        if entry.priced.contains(&symbol) {
+            return Err(unread(&symbol));
+        }
         self.select_category(self.category_for(&symbol));
         let context = cx
             .preflight_read_context(
@@ -189,6 +198,12 @@ impl BybitLinear {
         answered
     }
 
+    /// An order's own read of this symbol, while it is recent enough to trade on.
+    fn price_read(&self, cx: &Cx<'_, Pending>, symbol: &str) -> Option<&PriceRead> {
+        let mut reads = self.trading.price_reads.iter();
+        reads.find(|read| read.symbol == symbol && cx.now - read.at <= FRESH_TICKER_MS)
+    }
+
     /// The symbol's newest `reference` price: the stored one, unless a read for an
     /// order is newer. The read never enters the store, where a stream that omits
     /// unchanged fields could not correct it.
@@ -200,8 +215,7 @@ impl BybitLinear {
     ) -> Option<f64> {
         let ticker = cx.store.ticker(symbol)?;
         let seen = cx.store.reference_seen_at(symbol, reference);
-        let mut reads = self.trading.price_reads.iter();
-        let read = reads.find(|read| read.symbol == symbol);
+        let read = self.price_read(cx, symbol);
         if let Some(read) = read.filter(|read| seen.is_none_or(|seen| read.at > seen)) {
             return Some(read.price(reference));
         }

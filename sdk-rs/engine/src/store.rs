@@ -671,6 +671,17 @@ impl Store {
         self.update_ticker_at(index, update);
     }
 
+    /// Replace a row with a price to show, not to trade on: unlike a live update it never
+    /// counts as a fresh reference (`protective_amend::fresh_reference`).
+    pub fn show_ticker(&mut self, ticker: Ticker) {
+        let symbol = ticker.symbol.clone();
+        self.update_ticker(&symbol, |row| *row = ticker);
+        if let Some(index) = self.ticker_index(&symbol) {
+            self.ticker_seen_at[index as usize] = [f64::NEG_INFINITY; 3];
+            self.set_observation_times(index, [f64::NEG_INFINITY; 3]);
+        }
+    }
+
     /// Mutate a row of the current ticker table; rebuild cached indexes on replacement.
     pub fn update_ticker_at(&mut self, index: u32, update: impl FnOnce(&mut Ticker)) {
         self.update_ticker_at_observed(index, 0, update);

@@ -21,6 +21,10 @@ const WANTED: f64 = f64::INFINITY;
 #[derive(Default)]
 pub(crate) struct State {
     interest: TickerInterest,
+    /// An interest was named at least once, so a row may have missed its stream since.
+    narrowed: bool,
+    /// Released symbols. The engine may not have unsubscribed one yet when it returns.
+    dropped: HashSet<String>,
     /// The streamed symbols under a named interest and when each one stops: `WANTED`
     /// until it is released.
     streamed: HashMap<String, f64>,
@@ -43,14 +47,19 @@ impl BybitLinear {
         self.ticker_interest.named().is_none() || self.ticker_interest.streamed.contains_key(symbol)
     }
 
-    /// Whether some tickers may not stream, so a stored price can be up to a refresh old.
-    pub(crate) fn ticker_interest_named(&self) -> bool {
+    fn ticker_interest_named(&self) -> bool {
         self.ticker_interest.named().is_some()
+    }
+
+    /// Whether a stored price can be a refresh old. Opening every market again does not
+    /// end this: hundreds of subscribes are paced.
+    pub(crate) fn tickers_narrowed(&self) -> bool {
+        self.ticker_interest.narrowed
     }
 
     /// The stored price is not from this socket's stream, so it may be a refresh old.
     pub(crate) fn ticker_unstreamed(&self, symbol: &str) -> bool {
-        self.ticker_interest_named() && !self.public.heard_tickers.contains(symbol)
+        self.tickers_narrowed() && !self.public.heard_tickers.contains(symbol)
     }
 
     pub(crate) fn set_ticker_interest(
@@ -63,6 +72,7 @@ impl BybitLinear {
         }
         let was_all = self.ticker_interest.named().is_none();
         self.ticker_interest.interest = interest;
+        self.ticker_interest.narrowed |= self.ticker_interest_named();
         // A frame-fed engine streams nothing; it only prices its orders by this.
         if cx.frame_fed() {
             return;
@@ -166,7 +176,9 @@ impl BybitLinear {
             return;
         }
         let wanted = self.wanted_tickers(cx);
-        let streamed = &mut self.ticker_interest.streamed;
+        let State {
+            streamed, dropped, ..
+        } = &mut self.ticker_interest;
         let mut changed = false;
         for (symbol, until) in streamed.iter_mut() {
             if wanted.contains(symbol) {
@@ -175,9 +187,12 @@ impl BybitLinear {
                 *until = until.min(cx.now + LINGER_MS);
             }
         }
-        streamed.retain(|_, until| {
+        streamed.retain(|symbol, until| {
             let keep = *until > cx.now;
-            changed |= !keep;
+            if !keep {
+                changed = true;
+                dropped.insert(symbol.clone());
+            }
             keep
         });
         for symbol in wanted {
@@ -214,8 +229,30 @@ impl BybitLinear {
                     .retain(|symbol, _| symbols.contains_key(symbol));
             }
             self.sync_public_interests(cx);
+            self.resubscribe_returned(cx);
         }
         self.select_category(selected);
+    }
+
+    /// A symbol wanted again before its unsubscribe went out would get no new snapshot, and
+    /// its released row nothing to build on. The engine unsubscribes only what still streams.
+    fn resubscribe_returned(&mut self, cx: &mut Cx<'_, Pending>) {
+        let live = self.public.open && !self.public.tickers_capped;
+        let Some(feed) = self.public.feed.filter(|_| live) else {
+            return;
+        };
+        let mut topics = self.ticker_topics(cx);
+        topics.retain(|topic| {
+            !self.public.refused_topics.contains(topic)
+                && topic
+                    .strip_prefix("tickers.")
+                    .is_some_and(|symbol| self.ticker_interest.dropped.remove(symbol))
+        });
+        if !topics.is_empty()
+            && let Err(error) = cx.repair_socket_interests(feed, topics)
+        {
+            self.socket_failed(cx, error);
+        }
     }
 
     pub(crate) fn on_ticker_interest_timer(
@@ -286,8 +323,7 @@ impl BybitLinear {
                 continue;
             }
             if let Some(ticker) = self.listed_ticker(cx.store, ticker) {
-                let symbol = ticker.symbol.clone();
-                cx.store.update_ticker(&symbol, |row| *row = ticker);
+                cx.store.show_ticker(ticker);
             }
         }
     }
@@ -299,7 +335,7 @@ impl BybitLinear {
             return;
         }
         self.public.heard_tickers.insert(symbol.to_owned());
-        if self.ticker_interest_named() {
+        if self.tickers_narrowed() {
             self.reclassify_unpriced_tpsl(cx, Some(symbol));
         }
     }

@@ -530,6 +530,8 @@ fn a_spot_stop_typed_against_an_unstreamed_price_is_retyped_on_its_first_tick() 
     h.message("/v5/private", r#"{"topic":"order","data":[{"category":"spot","symbol":"SOLUSDT","orderId":"stop","orderStatus":"Untriggered","orderType":"Market","stopOrderType":"tpslOrder","side":"Sell","price":"0","triggerPrice":"3050","qty":"0.1","cumExecQty":"0","leavesQty":"0.1"}]}"#);
     h.flush_subscriptions();
     assert_eq!(streaming(&h, v), bases(&["SOL"]));
+    // Opening every market meanwhile does not cancel the correction.
+    name(&mut h, TickerInterest::All);
     snapshot(&mut h, v, "SOLUSDT", "3100");
     let order = h.engine.store().order("stop").unwrap();
     assert_eq!(
@@ -555,5 +557,139 @@ fn a_read_price_never_stands_in_for_a_live_one_on_a_held_symbol() {
             h.now
         )
         .is_none()
+    );
+}
+
+const POSITION_READ: &str = "/v5/position/list?category=linear&symbol=";
+const PRICE_READ: &str = "/v5/market/tickers?category=linear&symbol=";
+
+fn price(h: &mut Harness, symbol: &str, last: &str) {
+    h.respond(
+        &format!("{PRICE_READ}{symbol}"),
+        200,
+        &format!(
+            r#"{{"retCode":0,"retMsg":"OK","result":{{"category":"linear","list":[{{"symbol":"{symbol}","lastPrice":"{last}","indexPrice":"{last}","markPrice":"{last}"}}]}}}}"#
+        ),
+    );
+}
+
+#[test]
+fn a_display_read_never_prices_an_order() {
+    let v = Variant::Linear;
+    let mut h = ready(v, Some(symbols(&[])));
+    run(&mut h, v, 30_000.0);
+    refresh(&mut h, v, "3010");
+    assert_eq!(last(&h, "SOLUSDT"), 3010.0);
+    h.command(conditional("SOLUSDT", 3050.0));
+    h.respond(&format!("{POSITION_READ}SOLUSDT"), 200, ONE_WAY);
+    price(&mut h, "SOLUSDT", "3100");
+    let body = h.take("/v5/order/create").body.unwrap();
+    assert!(body.contains("\"triggerDirection\":\"2\""), "{body}");
+}
+
+#[test]
+fn opening_every_market_still_reads_a_price_its_stream_has_not_delivered() {
+    let v = Variant::Linear;
+    let mut h = ready(v, Some(symbols(&[])));
+    run(&mut h, v, 10_000.0);
+    name(&mut h, TickerInterest::All);
+    h.command(conditional("SOLUSDT", 3050.0));
+    h.respond(&format!("{POSITION_READ}SOLUSDT"), 200, ONE_WAY);
+    price(&mut h, "SOLUSDT", "3100");
+    let body = h.take("/v5/order/create").body.unwrap();
+    assert!(body.contains("\"triggerDirection\":\"2\""), "{body}");
+}
+
+#[test]
+fn a_read_that_went_stale_while_a_batch_waited_sends_nothing() {
+    let v = Variant::Linear;
+    let mut h = ready(v, Some(symbols(&[])));
+    run(&mut h, v, 10_000.0);
+    let mut both = conditional("SOLUSDT", 3050.0);
+    let Command::PlaceOrders { orders, .. } = &mut both else {
+        unreachable!()
+    };
+    let mut eth = orders[0].clone();
+    eth.symbol = "ETHUSDT".into();
+    orders.push(eth);
+    h.command(both);
+    for symbol in ["SOLUSDT", "ETHUSDT"] {
+        if h.has_request(&format!("{POSITION_READ}{symbol}")) {
+            let body = ONE_WAY.replace("SOLUSDT", symbol);
+            h.respond(&format!("{POSITION_READ}{symbol}"), 200, &body);
+        }
+    }
+    price(&mut h, "SOLUSDT", "3000");
+    h.advance(6_000.0);
+    price(&mut h, "ETHUSDT", "3100");
+    assert!(!h.has_request("/v5/order/create"));
+    let error = h.result(7).unwrap().as_ref().unwrap_err();
+    assert!(error.contains("wasn't sent"), "{error}");
+}
+
+#[test]
+fn a_stop_covering_the_position_needs_no_price() {
+    let v = Variant::Linear;
+    let mut h = ready(v, Some(symbols(&[])));
+    position(&mut h, "SOLUSDT", "1");
+    run(&mut h, v, 10_000.0);
+    let mut stop = conditional("SOLUSDT", 2900.0);
+    let Command::PlaceOrders { orders, .. } = &mut stop else {
+        unreachable!()
+    };
+    orders[0].kind = OrderType::StopLoss;
+    orders[0].side = OrderSide::Sell;
+    orders[0].amount = 0.0;
+    orders[0].price = Some(2900.0);
+    h.command(stop);
+    if h.has_request(POSITION_READ) {
+        h.respond(&format!("{POSITION_READ}SOLUSDT"), 200, ONE_WAY);
+    }
+    assert!(!h.has_request(PRICE_READ), "{:?}", h.paths());
+    let body = h.take("/v5/position/trading-stop").body.unwrap();
+    assert!(body.contains("\"stopLoss\":\"2900\""), "{body}");
+}
+
+#[test]
+fn a_symbol_wanted_again_before_its_unsubscribe_went_out_gets_a_new_snapshot() {
+    let v = Variant::Linear;
+    let mut h = ready(v, Some(symbols(&["SOLUSDT".into()])));
+    snapshot(&mut h, v, "SOLUSDT", "3100");
+    name(&mut h, symbols(&[]));
+    let sent = moves(&h, v).len();
+    // A book's subscribe just before the release holds the unsubscribe in the paced queue.
+    run(&mut h, v, 29_850.0);
+    h.advance(49.5);
+    h.command(Command::SubscribeOrderBook {
+        symbol: "BTCUSDT".into(),
+    });
+    h.advance(1.0);
+    assert_eq!(moves(&h, v).len(), sent, "not sent yet");
+    name(&mut h, symbols(&["SOLUSDT".into()]));
+    let moved = moves(&h, v).split_off(sent);
+    assert_eq!(moved.len(), 2, "{moved:?}");
+    assert!(moved[0].contains("\"unsubscribe\"") && moved[1].contains("\"subscribe\""));
+    assert_eq!(streaming(&h, v), bases(&["SOL"]));
+}
+
+#[test]
+fn a_spot_stop_whose_first_tick_beats_its_order_read_is_still_retyped() {
+    let v = Variant::Spot;
+    let mut h = ready(v, Some(symbols(&["SOLUSDT".into()])));
+    let row = r#"{"symbol":"SOLUSDT","orderId":"stop","orderStatus":"Untriggered","orderType":"Market","stopOrderType":"tpslOrder","side":"Sell","price":"0","triggerPrice":"3050","qty":"0.1","cumExecQty":"0","leavesQty":"0.1","createdTime":"1","updatedTime":"1"}"#;
+    let page = |rows: &str, cursor: &str| {
+        format!(
+            r#"{{"retCode":0,"retMsg":"OK","result":{{"category":"spot","list":[{rows}],"nextPageCursor":"{cursor}"}}}}"#
+        )
+    };
+    // Stored 3000 reads the sell trigger at 3050 as a take-profit. The market is 3100.
+    h.respond("/v5/order/realtime", 200, &page(row, "next"));
+    snapshot(&mut h, v, "SOLUSDT", "3100");
+    while h.has_request("/v5/order/realtime") {
+        h.respond("/v5/order/realtime", 200, &page("", ""));
+    }
+    assert_eq!(
+        h.engine.store().order("stop").unwrap().kind,
+        OrderType::StopLoss
     );
 }

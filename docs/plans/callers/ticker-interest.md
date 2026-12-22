@@ -27,8 +27,10 @@ anything read them. `setTickerInterest` lets a host say what it reads.
 - **An undeclared symbol is not frozen.** Its row is read over REST every 30 s. That is a
   display price: it never counts as a fresh reference for a protective order.
 - **Bybit linear, inverse and spot** read this: they declare `helpers.tickerInterest` in
-  `construction-rules.json`, and only their builds decode the command. Venues that honour `setTickerSymbols`
-  (Kraken, MEXC, WEEX, BingX spot) get the same set there, where an empty set still means
-  every ticker. Every other venue ignores it, and so does HyroTrader.
+  `construction-rules.json`, and only their builds decode the command. Venues that honour
+  `setTickerSymbols` (Kraken, MEXC, WEEX, BingX spot) get the same set there, where an empty
+  set still means every ticker. Every other venue ignores it, and so does HyroTrader.
+- **Options** keep their own interest (`option-tickers.md`). Naming a ticker interest never
+  drops an option the host has active or in a chain view.
 - **Hosted and shared-feed accounts** are not narrowed: a hosted client sending the command
   is told it is unsupported, because one engine serves several clients.

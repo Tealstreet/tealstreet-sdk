@@ -3851,12 +3851,15 @@ impl BybitLinear {
             if self.stale_terminal_snapshot(&mapped) {
                 continue;
             }
-            // Rows parsed before a seed that has since landed are relabelled here.
-            if mapped.unpriced_tpsl
+            // Rows parsed before a seed or tick that has since landed are relabelled here.
+            if (mapped.unpriced_tpsl || (mapped.price_typed && self.tickers_narrowed()))
                 && let Some(kind) = priced_tpsl_kind(&mapped.orders[0], cx.store)
             {
                 mapped.orders[0].kind = kind;
-                priced.push((mapped.orders[0].id.clone(), mapped.orders[0].symbol.clone()));
+                // One still waiting for its first tick stays queued for it.
+                if !self.ticker_unstreamed(&mapped.orders[0].symbol) {
+                    priced.push((mapped.orders[0].id.clone(), mapped.orders[0].symbol.clone()));
+                }
             }
             let identity = || (mapped.orders[0].id.clone(), mapped.orders[0].symbol.clone());
             if mapped.position_bound {

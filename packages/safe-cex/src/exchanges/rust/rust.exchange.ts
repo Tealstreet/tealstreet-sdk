@@ -1498,7 +1498,13 @@ export class RustEngineExchange extends BaseExchange {
   private watchAccountTickers() {
     if (this.stopAccountTickers || this.isDisposed) return;
     let seen: readonly unknown[] = [];
+    let { markets } = this.store;
     const sync = () => {
+      // Which active symbols are options is known only once markets arrive.
+      if (markets !== this.store.markets) {
+        markets = this.store.markets;
+        if (!this.isWorkerMirror) this.updateTickerSymbols();
+      }
       const { positions, orders, activeChasers, activeTWAPs } = this.store;
       const slices = [positions, orders, activeChasers, activeTWAPs];
       if (slices.every((slice, index) => slice === seen[index])) return;
@@ -1525,6 +1531,10 @@ export class RustEngineExchange extends BaseExchange {
           ? []
           : [...declared, ...this.accountTickers],
     );
+    // An interest never drops an option the host has active; perps follow the interest alone.
+    if (declared !== undefined)
+      for (const symbol of this.getActiveTickerSymbols())
+        if (this.store.marketsBySymbol[symbol]?.option) symbols.add(symbol);
     for (const window of this.optionViews.values()) for (const symbol of window) symbols.add(symbol);
     return [...symbols];
   }

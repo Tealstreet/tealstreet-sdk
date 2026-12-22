@@ -19,9 +19,14 @@ are easy to break:
 - A released ticker lingers 30 s. Rows that do not stream are read over REST every 30 s,
   and once when a host opens every market.
 - A REST read never overwrites a row this socket has delivered: linear deltas omit
-  unchanged fields, so a wrong value would stay. It never counts as a fresh reference.
-- A conditional, stop or trailing order on a symbol with no live price reads the price
-  before it is sent (`trading/ordinary/price.rs`), and is refused `notSent` without one.
+  unchanged fields, so a wrong value would stay. It goes in through `Store::show_ticker`,
+  which never counts as a fresh reference; `update_ticker` would.
+- Once an interest was ever named, a conditional, stop or trailing order with no reference
+  under 5 s old reads the price before it is sent (`trading/ordinary/price.rs`), under
+  "every market" too, whose subscribes are paced. A read older than 5 s prices nothing, and
+  without a price the order is refused `notSent`. A stop closing the whole position needs none.
+- A symbol wanted again while its unsubscribe is still queued is resubscribed: without a
+  new snapshot its unchanged prices could never count as fresh.
 - Hyro keeps its own capped set and ignores the interest.
 
 Bybit REST mutation release budgets and their per-order batch floor
