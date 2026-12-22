@@ -632,19 +632,33 @@ fn exact_farthest_stop(
         )
     };
     let budget = ExactBudget::fresh();
+    // past a stop-limit's kept limit the stop protects nothing and the edit refuses, though the listing may admit it
+    // there (TEAL-493)
+    let limit = limit_of(book, edit).filter(|price| valid_price(Some(*price)));
+    let past_limit = |price: f64| {
+        limit.is_some_and(|limit| {
+            if is_long {
+                limit > price
+            } else {
+                limit < price
+            }
+        })
+    };
     let mut lo = 0.0;
     let mut hi = ((edit.to_price - strict).abs() / tick - EPSILON).floor();
     while lo < hi && budget.steps.get() > 0 {
         let mid = ((lo + hi) / 2.0).ceil();
-        if exactly_admits(
-            book,
-            side,
-            &StopEdit {
-                to_price: price_at(mid),
-                ..edit.clone()
-            },
-            &budget,
-        ) {
+        if !past_limit(price_at(mid))
+            && exactly_admits(
+                book,
+                side,
+                &StopEdit {
+                    to_price: price_at(mid),
+                    ..edit.clone()
+                },
+                &budget,
+            )
+        {
             lo = mid;
         } else {
             hi = mid - 1.0;
@@ -1807,8 +1821,9 @@ fn modelled(book: &Book, side: PositionSide, edit: &StopEdit, mode: AmendMode) -
     }
     let fitting =
         max_loss_stop_price(book, side, &edit.order_id, edit.to_native_size).filter(|fitting| {
+            // never past a stop-limit's kept limit, where it protects nothing and the edit refuses (TEAL-493)
             let at = walk_at(*fitting, &[]);
-            covers_every_entry(&at) && at.committed_loss.is_finite()
+            at.override_stop_priced && covers_every_entry(&at) && at.committed_loss.is_finite()
         });
     if let Some(fitting) = fitting
         && mode == AmendMode::Snap

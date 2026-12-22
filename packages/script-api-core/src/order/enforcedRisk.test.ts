@@ -10179,6 +10179,55 @@ describe("Luke's review (TEAL-485)", () => {
           }
         }
       });
+
+      it(`${side}: TEAL-493: a stop-limit moved farther is never offered a price past its kept limit`, () => {
+        // The stop-edit property's run 1,158 (seed 77,005,001), on master too: long 0.005 @ 60,000, max loss 20, a stop
+        // for 0.002 at 59,122, a stop for 0.012 at 58,485.25, a stop-limit for 0.015 at 59,990.25 limited at 57,216.25
+        // and a stopless buy for 0.009 at 59,145.5. Moved to 58,485.25 it risks more than the max loss; the max-loss
+        // search found 55,947.26, past the limit, where the stop protects nothing (dropping its far limit lowers the
+        // loss) and the gate refuses it
+        const at60 = (x: number) => (side === LONG ? x : 120_000 - x);
+        const book = {
+          ...enforcedRiskBook({
+            market,
+            referencePrice: 60_000,
+            maxLoss: { kind: 'amount', value: 20 },
+            positions: [openPosition(side, 0.005, 60_000, market)],
+            orders: [
+              stopOrder(side, at60(59_122), 0.002, { id: 'full' }),
+              stopOrder(side, at60(58_485.25), 0.012, { id: 'sized' }),
+              stopOrder(side, at60(59_990.25), 0.015, {
+                id: 'sized2',
+                extra: { conditionalOrderPrice: at60(57_216.25) },
+              }),
+              limitEntry(side, at60(59_145.5), 0.009, { id: 'e1' }),
+            ],
+            farthestBrackets: record(side, at60(59_122)),
+          }),
+          bracketStopOf: (order: Order) => (order.id === 'e1' ? null : undefined),
+        };
+        const edit = {
+          orderId: 'sized2',
+          fromPrice: at60(59_990.25),
+          toPrice: at60(58_485.25),
+          fromNativeSize: 0.015,
+          toNativeSize: 0.015,
+          reduceOnly: true,
+        };
+        const pastLimit = (price: number) => (side === LONG ? price < 57_216.25 : price > at60(57_216.25));
+        const refused = decideStopEdit(book, side, edit, 'refuse');
+        expect(refused).toMatchObject({ kind: 'refuse', reason: 'exceedsMaxLoss' });
+        const offered = refused.kind === 'refuse' ? refused.maxLossPrice : null;
+        if (offered !== null) {
+          expect(pastLimit(offered)).toBe(false);
+          expect(decideStopEdit(book, side, { ...edit, toPrice: offered }, 'refuse')).toEqual({ kind: 'allow' });
+        }
+        const snapped = decideStopEdit(book, side, edit, 'snap');
+        if (snapped.kind === 'snap') {
+          expect(pastLimit(snapped.price)).toBe(false);
+          expect(decideStopEdit(book, side, { ...edit, toPrice: snapped.price }, 'refuse')).toEqual({ kind: 'allow' });
+        }
+      });
     }
   });
 

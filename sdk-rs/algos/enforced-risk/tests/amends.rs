@@ -95,8 +95,18 @@ fn teal_493_a_closer_stop_limit_left_on_the_wrong_side_of_its_limit_changes_noth
     }
 }
 
-/// The stop-edit property's run 70 (seed 2,100,001), long 0.016 @ 60,000 and its mirror around 60,000.
-fn run_70_book(side: PositionSide) -> Book {
+type Row<'a> = (&'a str, f64, f64, Option<f64>);
+
+/// A stop-edit property book, long at 60,000 and its mirror around 60,000: max loss 20, stops `(id, trigger, size, limit)`
+/// (size 0 whole), entries `(id, price, size, bracket)`, one stopless entry known to carry none.
+fn property_book(
+    side: PositionSide,
+    held: f64,
+    stops: &[Row<'_>],
+    entries: &[Row<'_>],
+    record: f64,
+    stopless: &'static str,
+) -> Book {
     let long = side == PositionSide::Long;
     let at = |x: f64| if long { x } else { 120_000.0 - x };
     let (entry_side, exit_side) = if long {
@@ -104,27 +114,25 @@ fn run_70_book(side: PositionSide) -> Book {
     } else {
         ("sell", "buy")
     };
-    let stop = |id: &str, price: f64, amount: f64, limit: Option<f64>| {
-        let mut row = json!({ "id":id, "status":"open", "symbol":"SYM", "type":"stop_market", "side":exit_side, "price":at(price), "amount":amount,"filled":0,"remaining":amount,"reduceOnly":true,"lastUpdate":0 });
-        if let Some(limit) = limit {
-            row["extra"] = json!({ "conditionalOrderPrice": at(limit) });
+    let row = |(id, price, amount, extra): &Row<'_>, stop: bool| {
+        let (kind, side) = if stop {
+            ("stop_market", exit_side)
+        } else {
+            ("limit", entry_side)
+        };
+        let mut row = json!({ "id":id, "status":"open", "symbol":"SYM", "type":kind, "side":side, "price":at(*price), "amount":amount,"filled":0,"remaining":amount,"reduceOnly":stop,"lastUpdate":0 });
+        match (extra, stop) {
+            (Some(limit), true) => row["extra"] = json!({ "conditionalOrderPrice": at(*limit) }),
+            (Some(bracket), false) => row["stopLoss"] = json!(at(*bracket)),
+            _ => {}
         }
-        row
+        Rc::new(serde_json::from_value(row).unwrap())
     };
-    let entry = |id: &str, price: f64, amount: f64, stop: Option<f64>| {
-        let mut row = json!({ "id":id, "status":"open", "symbol":"SYM", "type":"limit", "side":entry_side, "price":at(price), "amount":amount,"filled":0,"remaining":amount,"reduceOnly":false,"lastUpdate":0 });
-        if let Some(stop) = stop {
-            row["stopLoss"] = json!(at(stop));
-        }
-        row
-    };
-    let rows = vec![
-        stop("full", 59_777.0, 0.0, Some(59_794.0)),
-        stop("far", 57_715.0, 0.0, None),
-        stop("wrong", 59_863.0, 0.006, Some(59_864.0)),
-        entry("e2", 59_777.0, 0.002, Some(58_464.75)),
-        entry("e1", 56_757.5, 0.028, None),
-    ];
+    let orders = stops
+        .iter()
+        .map(|stop| row(stop, true))
+        .chain(entries.iter().map(|entry| row(entry, false)))
+        .collect();
     let ctx: RiskCurrencyContext = serde_json::from_value(json!({ "market": {"symbol":"SYM","base":"BTC","quote":"USDT","precision":{"price":0.01,"amount":0.001},"takerFee":0.0005},"balanceInQuote":true })).unwrap();
     let policy: AccountPolicy = serde_json::from_value(
         json!({"kind":"enforced","maxLoss":{"kind":"amount","value":20},"bufferBps":5}),
@@ -132,20 +140,97 @@ fn run_70_book(side: PositionSide) -> Book {
     .unwrap();
     Book {
         ctx,policy,adjusted_balance:10_000.0,
-        positions:vec![serde_json::from_value(json!({"symbol":"SYM","side":side,"entryPrice":60_000,"contracts":0.016,"notional":960,"extra":{"contractsNative":0.016}})).unwrap()],
+        positions:vec![serde_json::from_value(json!({"symbol":"SYM","side":side,"entryPrice":60_000,"contracts":held,"notional":held * 60_000.0,"extra":{"contractsNative":held}})).unwrap()],
         positions_loaded:true,
-        orders:rows.into_iter().map(|row| Rc::new(serde_json::from_value(row).unwrap())).collect(),
+        orders,
         native_remaining:Rc::new(|row: &Rc<Order>| row.remaining), reference_price:Some(60_000.0),lot_step:Some(0.001),planned_stops:None,
-        farthest_brackets:if long { PerSide { long: Some(58_464.75), short: None } } else { PerSide { long: None, short: Some(at(58_464.75)) } },
+        farthest_brackets:if long { PerSide { long: Some(record), short: None } } else { PerSide { long: None, short: Some(at(record)) } },
         reduce_only_market:true,attached_stop_on_resting:false,entry_stop_replacement_of:None,
-        bracket_stop_of:Some(Rc::new(|row: &Rc<Order>| if row.id == "e1" { Some(None) } else { None })),
+        bracket_stop_of:Some(Rc::new(move |row: &Rc<Order>| if row.id == stopless { Some(None) } else { None })),
         known_stops_of:None,bracket_unread_of:None,leg_of:None,worst_fill_of:None,extra_entries:None,reservation_of:None,frozen_max_loss:None,auto_stop_max_adverse_move_bps:None,
     }
 }
 
+/// The stop-edit property's run 70 (seed 2,100,001), long 0.016.
+fn run_70_book(side: PositionSide) -> Book {
+    property_book(
+        side,
+        0.016,
+        &[
+            ("full", 59_777.0, 0.0, Some(59_794.0)),
+            ("far", 57_715.0, 0.0, None),
+            ("wrong", 59_863.0, 0.006, Some(59_864.0)),
+        ],
+        &[
+            ("e2", 59_777.0, 0.002, Some(58_464.75)),
+            ("e1", 56_757.5, 0.028, None),
+        ],
+        58_464.75,
+        "e1",
+    )
+}
+
 #[test]
-fn teal_493_a_stop_limit_moved_across_its_limit_beside_an_entry_left_beyond_is_judged_on_listed_worlds(
-) {
+fn teal_493_a_farther_stop_limit_is_never_offered_a_price_past_its_limit() {
+    // The stop-edit property's run 1,158 (seed 77,005,001), on master too: the max-loss search offered 55,947.26, past
+    // the limit at 57,216.25, where the stop protects nothing and the edit refuses
+    for side in [PositionSide::Long, PositionSide::Short] {
+        let long = side == PositionSide::Long;
+        let at = |x: f64| if long { x } else { 120_000.0 - x };
+        let book = property_book(
+            side,
+            0.005,
+            &[
+                ("full", 59_122.0, 0.002, None),
+                ("sized", 58_485.25, 0.012, None),
+                ("sized2", 59_990.25, 0.015, Some(57_216.25)),
+            ],
+            &[("e1", 59_145.5, 0.009, None)],
+            59_122.0,
+            "e1",
+        );
+        let edit = StopEdit {
+            order_id: "sized2".into(),
+            from_price: at(59_990.25),
+            to_price: at(58_485.25),
+            from_native_size: Some(StopSize::Native(0.015)),
+            to_native_size: Some(StopSize::Native(0.015)),
+            reduce_only: Some(true),
+        };
+        let past_limit = |price: f64| {
+            if long {
+                price < 57_216.25
+            } else {
+                price > at(57_216.25)
+            }
+        };
+        let offered = match decide_stop_edit(&book, side, &edit, AmendMode::Refuse) {
+            StopEditDecision::Refuse(refuse) => refuse.max_loss_price,
+            other => panic!("{side:?}: {other:?}"),
+        };
+        let snapped = match decide_stop_edit(&book, side, &edit, AmendMode::Snap) {
+            StopEditDecision::Snap(snap) => Some(snap.price),
+            _ => None,
+        };
+        for price in offered.into_iter().chain(snapped) {
+            assert!(!past_limit(price), "{side:?} offered {price}");
+            let at_offer = StopEdit {
+                to_price: price,
+                ..edit.clone()
+            };
+            assert!(
+                matches!(
+                    decide_stop_edit(&book, side, &at_offer, AmendMode::Refuse),
+                    StopEditDecision::Allow(_)
+                ),
+                "{side:?} {price}"
+            );
+        }
+    }
+}
+
+#[test]
+fn teal_493_a_stop_limit_across_its_limit_beside_a_stranded_entry_is_listed() {
     // Both stop-limits protect nothing. Moved across its limit either closes part of the trade sooner and no world is
     // worse; the strict count over-reads the venue floor before, so only the listing of the book without the stopless
     // buy past every stop (already left beyond) admits it.
