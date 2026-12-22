@@ -35,6 +35,9 @@ use safe_cex_engine::error::{Outcome, VenueError};
 use safe_cex_engine::model::{self as engine, CancelOrderRef, PlaceOrderOpts};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tealstreet_events::v1::{
+    AccountBody, PositionSide as EventPositionSide, RiskAutoStopFailedT0, RiskAutoStopFailedT1, T1,
+};
 use tokio::sync::mpsc;
 
 /// Memory-key lifetime (`m` = `lifetime\0k`): one per resident maintainer.
@@ -161,6 +164,30 @@ fn may_have_taken_effect(error: &VenueError) -> bool {
         return true;
     }
     !matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected))
+}
+
+/// `risk.autoStop.failed` reasons (TEAL-984), closed: the engine proved the stop unsent, the
+/// venue refused it, or its answer leaves it unknown (its side held, the stop perhaps resting).
+const NOT_SENT: &str = "notSent";
+const VENUE_REJECTED: &str = "venueRejected";
+const UNCONFIRMED: &str = "unconfirmed";
+
+fn failure_reason(error: &VenueError) -> &'static str {
+    if may_have_taken_effect(error) {
+        UNCONFIRMED
+    } else if error.outcome == Some(Outcome::NotSent) {
+        NOT_SENT
+    } else {
+        VENUE_REJECTED
+    }
+}
+
+/// The position a stop of this side protects.
+fn position_side(stop: engine::OrderSide) -> EventPositionSide {
+    match stop {
+        engine::OrderSide::Sell => EventPositionSide::Long,
+        engine::OrderSide::Buy => EventPositionSide::Short,
+    }
 }
 
 /// The policy copy the resident keeps: the highest revision delivered.
@@ -374,6 +401,12 @@ pub(crate) struct Resident {
     warned: BTreeSet<String>,
     /// The holds record change last sent to live holders (`auto-stop-owned`); None resends.
     published: Option<u64>,
+    /// Sends a `risk.*` event body to the user's hub (TEAL-984, `AlgoNotify::push_event`).
+    risk: Box<dyn Fn(AccountBody)>,
+    /// Sides whose `risk.autoStop.failed` went out: once per side until a stop of it rests or it
+    /// goes flat (`REALTIME_EVENTS_v1` §6.4), so a retrying side never pushes every attempt.
+    /// By symbol and whether the side is long.
+    failed: BTreeSet<(String, bool)>,
 }
 
 /// A placement that is or may be resting but the store has not shown: an acknowledged one by
@@ -611,6 +644,7 @@ impl Resident {
         broadcast: Box<dyn Fn(String)>,
         stopped: Rc<Cell<bool>>,
         mark: Box<dyn Fn(CommandId)>,
+        risk: Box<dyn Fn(AccountBody)>,
     ) -> Self {
         let unresolved = gate.holds.clone();
         Resident {
@@ -641,6 +675,8 @@ impl Resident {
             mark,
             warned: BTreeSet::new(),
             published: None,
+            risk,
+            failed: BTreeSet::new(),
         }
     }
 
@@ -851,6 +887,7 @@ impl Resident {
         }
         let held = self.held().keys().cloned().collect::<BTreeSet<_>>();
         self.warned.retain(|key| held.contains(key));
+        self.rearm_flat_sides();
         self.publish_holds();
         if woken {
             self.note_shared_stops();
@@ -1192,6 +1229,10 @@ impl Resident {
             }
             _ => None,
         };
+        let placed_price = match &action {
+            Action::PlaceStop { price, .. } => *price,
+            _ => f64::NAN,
+        };
         let capabilities = self.port.capabilities();
         let id = self.port.next_command_id();
         let (kind, command) = match action {
@@ -1290,6 +1331,7 @@ impl Resident {
                 WRITE_ANSWER.as_secs()
             ));
             if let Some((key, symbol, side)) = placement {
+                self.auto_stop_failed(&symbol, side, placed_price, UNCONFIRMED);
                 self.hold(key, Unresolved::new(&symbol, side, BTreeSet::new()));
             }
             self.after_write();
@@ -1299,15 +1341,19 @@ impl Resident {
                 venue_code: None,
             };
         };
+        let mut failure = None;
         let result = match answer {
             Ok(reply) if placement.is_some() => match serde_json::from_str::<Vec<String>>(&reply) {
                 Ok(ids) => SendResult::Done { ids },
                 // a placement whose ids cannot be read may rest
-                Err(_) => SendResult::Failed {
-                    message: "the placement's answer could not be read".into(),
-                    may_have_taken_effect: true,
-                    venue_code: None,
-                },
+                Err(_) => {
+                    failure = Some(UNCONFIRMED);
+                    SendResult::Failed {
+                        message: "the placement's answer could not be read".into(),
+                        may_have_taken_effect: true,
+                        venue_code: None,
+                    }
+                }
             },
             Ok(_) => SendResult::Done { ids: Vec::new() },
             Err(error) => {
@@ -1315,6 +1361,7 @@ impl Resident {
                     .partial
                     .as_ref()
                     .map(|partial| partial.order_ids.iter().cloned().collect());
+                failure = Some(failure_reason(&error));
                 SendResult::Failed {
                     may_have_taken_effect: may_have_taken_effect(&error),
                     message: error.message,
@@ -1324,6 +1371,16 @@ impl Resident {
         };
         // a placement that is or may be resting holds its side until the store shows it
         if let Some((key, symbol, side)) = placement {
+            match failure {
+                Some(reason) => self.auto_stop_failed(&symbol, side, placed_price, reason),
+                // its side holds its maintained stop again: a later failure is news
+                None => {
+                    self.failed.remove(&(
+                        symbol.clone(),
+                        position_side(side) == EventPositionSide::Long,
+                    ));
+                }
+            }
             let ids = match &result {
                 SendResult::Done { ids } => Some(ids.iter().cloned().collect()),
                 SendResult::Failed {
@@ -1342,6 +1399,61 @@ impl Resident {
         }
         self.after_write();
         result
+    }
+
+    /// `risk.autoStop.failed` for the side a stop of `stop_side` protects, once until that side
+    /// holds a stop again or goes flat (`rearm_flat_sides`).
+    fn auto_stop_failed(
+        &mut self,
+        symbol: &str,
+        stop_side: engine::OrderSide,
+        price: f64,
+        reason: &str,
+    ) {
+        let side = position_side(stop_side);
+        if !self
+            .failed
+            .insert((symbol.to_owned(), side == EventPositionSide::Long))
+        {
+            return;
+        }
+        crate::state::Log::warn(&format!(
+            "{}: resident auto stop: {symbol} {} stop failed: {reason}",
+            self.account,
+            match side {
+                EventPositionSide::Long => "long",
+                EventPositionSide::Short => "short",
+            }
+        ));
+        (self.risk)(AccountBody::RiskAutoStopFailed {
+            t0: RiskAutoStopFailedT0 {
+                symbol: symbol.to_owned(),
+                side,
+                reason: reason.to_owned(),
+            },
+            t1: T1::Present(RiskAutoStopFailedT1 {
+                stop_price: positive(price),
+            }),
+        });
+    }
+
+    /// A failed side that went flat is armed again: its next position is a new one.
+    fn rearm_flat_sides(&mut self) {
+        if self.failed.is_empty() {
+            return;
+        }
+        let store = self.port.store();
+        self.failed.retain(|(symbol, long)| {
+            let side = if *long {
+                engine::PositionSide::Long
+            } else {
+                engine::PositionSide::Short
+            };
+            store
+                .positions
+                .iter()
+                .any(|p| p.symbol == *symbol && p.side == side && p.contracts != 0.0)
+        });
     }
 
     /// A client that maintains Auto SL was held since the last read: it may have written, even

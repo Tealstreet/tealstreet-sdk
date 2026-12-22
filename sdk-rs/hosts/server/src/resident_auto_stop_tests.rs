@@ -193,6 +193,8 @@ struct World {
     frames: Rc<RefCell<Vec<Value>>>,
     /// Command ids the resident marked as its own on the port.
     marked: Rc<RefCell<Vec<CommandId>>>,
+    /// The `risk.*` event bodies it sent (TEAL-984).
+    risk: Rc<RefCell<Vec<AccountBody>>>,
 }
 
 fn world() -> World {
@@ -239,6 +241,7 @@ fn world_gated(gate: Gate) -> World {
     let frames = Rc::new(RefCell::new(Vec::new()));
     let stopped = Rc::new(Cell::new(false));
     let marked = Rc::new(RefCell::new(Vec::new()));
+    let risk = Rc::new(RefCell::new(Vec::new()));
     let resident = Resident::new(
         venue.clone(),
         ACCOUNT,
@@ -266,6 +269,10 @@ fn world_gated(gate: Gate) -> World {
             let marked = marked.clone();
             Box::new(move |id| marked.borrow_mut().push(id))
         },
+        {
+            let risk = risk.clone();
+            Box::new(move |body| risk.borrow_mut().push(body))
+        },
     );
     World {
         venue,
@@ -278,6 +285,7 @@ fn world_gated(gate: Gate) -> World {
         stopped,
         frames,
         marked,
+        risk,
     }
 }
 
@@ -2987,4 +2995,93 @@ async fn a_maintaining_client_gone_before_the_first_read_still_costs_the_settle(
     world.resident.round(true).await;
     assert_eq!(world.placed().len(), 1);
     set_current(previous);
+}
+
+/// The `risk.autoStop.failed` events sent: symbol, side, reason and stop price.
+fn auto_stop_failures(world: &World) -> Vec<(String, EventPositionSide, String, Option<f64>)> {
+    world
+        .risk
+        .borrow()
+        .iter()
+        .map(|body| match body {
+            AccountBody::RiskAutoStopFailed { t0, t1 } => (
+                t0.symbol.clone(),
+                t0.side,
+                t0.reason.clone(),
+                t1.present().and_then(|t1| t1.stop_price),
+            ),
+            _ => panic!("only risk.autoStop.failed is sent"),
+        })
+        .collect()
+}
+
+// TEAL-984: a stop the venue refused leaves the side without its maintained stop, which the user
+// hears with the app closed; once per side, so a retry loop never pages them on every attempt.
+#[tokio::test]
+async fn a_refused_stop_sends_one_auto_stop_failed_until_its_side_goes_flat() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    *world.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Rejected), &[]))));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    let placed = world.placed()[0].trigger_price;
+    assert_eq!(
+        auto_stop_failures(&world),
+        vec![(
+            SYMBOL.to_owned(),
+            EventPositionSide::Long,
+            "venueRejected".to_owned(),
+            placed
+        )]
+    );
+    // past the refusal's backoff it is placed and refused again: still one event
+    clock.0.set(1_200_000.0);
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 2, "the control: it did retry");
+    assert_eq!(auto_stop_failures(&world).len(), 1, "once per side");
+    // the side goes flat, then opens again and its stop is refused: a new event
+    let position = world.venue.store.borrow_mut().positions.remove(0);
+    world.resident.round(true).await;
+    world.venue.store.borrow_mut().positions.push(position);
+    clock.0.set(1_400_000.0);
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 3);
+    assert_eq!(
+        auto_stop_failures(&world).len(),
+        2,
+        "a flat side is armed again"
+    );
+    set_current(previous);
+}
+
+// TEAL-984: the reason is closed: a refusal the engine proved unsent, and a placement whose
+// answer leaves it unknown (its side held, the stop perhaps resting), each say so.
+#[tokio::test]
+async fn an_auto_stop_failure_names_how_the_placement_failed() {
+    for (outcome, reason) in [
+        (Some(Outcome::NotSent), "notSent"),
+        (Some(Outcome::Unknown), "unconfirmed"),
+        (None, "unconfirmed"),
+    ] {
+        let mut world = world();
+        *world.venue.answer.borrow_mut() = Some(Box::new(move |_| Err(refusal(outcome, &[]))));
+        world.resident.deliver(&delivery(1, true));
+        world.resident.round(true).await;
+        let failures = auto_stop_failures(&world);
+        assert_eq!(failures.len(), 1, "{outcome:?}");
+        assert_eq!(failures[0].2, reason, "{outcome:?}");
+    }
+}
+
+// TEAL-984: a stop that rests sends nothing.
+#[tokio::test]
+async fn a_placed_stop_sends_no_risk_event() {
+    let mut world = world();
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+    assert!(world.risk.borrow().is_empty());
 }

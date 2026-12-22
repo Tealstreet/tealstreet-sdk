@@ -1737,6 +1737,15 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   write, so a placement that client had in flight shows first. A holder released or parked on a
   socket close wakes it, so the settle usually starts then; a departure it hears during a write, or
   one with no wake (a detach), is seen at its next read.
+- **Risk events (TEAL-984).** A stop placement that fails sends `risk.autoStop.failed`
+  `{symbol, side, reason}` (T1 the stop price) through the account's host-notify lane
+  (`AlgoNotify::push_event`, v1 ingest; `DELEGATED_RETENTION.md` "Host notification lane"). Reasons
+  are closed: `notSent` (the engine proved it unsent), `venueRejected` (refused, no order kept) and
+  `unconfirmed` (no answer, an unreadable one, or one that may have rested: its side is held). Once
+  per position side, so a retry loop never pushes each attempt: a placement the venue acknowledges,
+  or the side going flat, arms it again (REALTIME_EVENTS_v1 §6.4). A side skipped because an earlier
+  stop may rest sends nothing more. `risk.gate.refused` belongs to the automated-opening gate
+  (TEAL-985), which is not on this box yet.
 - **Holds.** The maintainer keeps the web's 15 s loosening hold, 30 s own-write hold and its skip
   of attached legs, against writers it cannot see (a LOCAL page).
 - **Writes.** Stops are reduce-only `stop_market`, triggered at the price, good till cancelled,

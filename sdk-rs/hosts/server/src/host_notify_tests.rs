@@ -32,7 +32,7 @@ fn scripted(answers: Vec<Delivery>) -> (Transport, Received) {
     let bodies = Arc::new(Mutex::new(Vec::new()));
     let answers = Arc::new(Mutex::new(VecDeque::from(answers)));
     let recorded = bodies.clone();
-    let transport: Transport = Arc::new(move |body: Vec<u8>| {
+    let transport: Transport = Arc::new(move |_: Lane, body: Vec<u8>| {
         recorded.lock().unwrap().push((
             tokio::time::Instant::now(),
             serde_json::from_slice(&body).unwrap(),
@@ -264,7 +264,10 @@ fn outbox_drops_oldest_at_capacity() {
     let queued = notifier.queued();
     assert_eq!(queued.len(), MAX_USER_OUTBOX);
     assert_eq!(queued[0].id, notification("5").id);
-    assert_eq!(notifier.shared.queue.lock().unwrap().dropped, 5);
+    assert_eq!(
+        notifier.shared.queue.lock().unwrap().notifications.dropped,
+        5
+    );
     let mut queue = Queue::default();
     for index in 0..MAX_USER_OUTBOX {
         queue.push(notification(&index.to_string()));
@@ -595,4 +598,109 @@ fn v0_kinds_hash_the_events_id_spelling() {
     ] {
         assert_eq!(kind.as_str(), kind.event_kind().id_spelling());
     }
+}
+
+fn auto_stop_failed(observed_at: u64) -> AccountEventV1 {
+    use tealstreet_events::v1::{PositionSide, RiskAutoStopFailedT0, RiskAutoStopFailedT1, T1};
+    account_event(
+        &scope(),
+        Source::AutoStop,
+        AccountBody::RiskAutoStopFailed {
+            t0: RiskAutoStopFailedT0 {
+                symbol: "BTCUSDT".into(),
+                side: PositionSide::Long,
+                reason: "venueRejected".into(),
+            },
+            t1: T1::Present(RiskAutoStopFailedT1 {
+                stop_price: Some(59_000.0),
+            }),
+        },
+        observed_at,
+    )
+}
+
+// TEAL-984: the resident's risk event is a v1 envelope the hub's own `validate` admits, named by
+// the account's digest and venue, with no `clientPresent` (§10.2) and a fresh id per event.
+#[test]
+fn a_risk_event_is_a_valid_v1_envelope_of_the_account() {
+    let event = auto_stop_failed(1_795_100_000_000);
+    assert_eq!(event.validate(), Ok(()));
+    let wire = serde_json::to_value(&event).unwrap();
+    assert_eq!(wire["kind"], "risk.autoStop.failed");
+    assert_eq!(wire["class"], "transition");
+    assert_eq!(wire["source"], "autoStop");
+    assert_eq!(wire["owner"], "auth0|u1");
+    assert_eq!(wire["account"]["digest"], json!(scope().account_digest));
+    assert_eq!(wire["account"]["venue"], "bybit");
+    assert_eq!(
+        wire["t0"],
+        json!({"symbol": "BTCUSDT", "side": "long", "reason": "venueRejected"})
+    );
+    assert_eq!(wire["t1"], json!({"stopPrice": 59_000.0}));
+    assert!(wire.get("clientPresent").is_none());
+    assert!(
+        wire.get("stream").is_none(),
+        "no resident stream before Phase 3"
+    );
+    assert_ne!(event.meta.id, auto_stop_failed(1_795_100_000_000).meta.id);
+}
+
+// TEAL-984: v1 envelopes go to the hub's v1 ingest in their own batch, on the same host.
+#[tokio::test(start_paused = true)]
+async fn risk_events_go_to_the_v1_ingest_beside_notifications() {
+    let lanes = Arc::new(Mutex::new(Vec::<(Lane, Value)>::new()));
+    let transport: Transport = {
+        let lanes = lanes.clone();
+        Arc::new(move |lane: Lane, body: Vec<u8>| {
+            lanes
+                .lock()
+                .unwrap()
+                .push((lane, serde_json::from_slice(&body).unwrap()));
+            Box::pin(std::future::ready(Delivery::Accepted))
+        })
+    };
+    let notifier = HostNotifier::with_transport(transport);
+    notifier.push(notification("a"));
+    let event = auto_stop_failed(1);
+    notifier.push_event(event.clone());
+    assert!(notifier.flush(Duration::from_secs(1)).await);
+    let lanes = lanes.lock().unwrap();
+    assert_eq!(lanes.len(), 2);
+    let (events, notifications): (Vec<_>, Vec<_>) =
+        lanes.iter().partition(|(lane, _)| *lane == Lane::Events);
+    assert_eq!(events[0].1["v"], 1);
+    assert_eq!(events[0].1["events"][0]["id"], json!(event.meta.id));
+    assert!(events[0].1.get("notifications").is_none());
+    assert_eq!(ids(&notifications[0].1), [notification("a").id]);
+    assert_eq!(
+        events_url(&reqwest::Url::parse("https://news.example/internal/host-notify?x=1").unwrap())
+            .as_str(),
+        "https://news.example/internal/events"
+    );
+}
+
+// TEAL-984: an envelope the hub would refuse is never queued.
+#[tokio::test]
+async fn an_invalid_event_is_not_queued() {
+    let notifier = HostNotifier::unstarted();
+    let mut event = auto_stop_failed(1);
+    if let AccountBody::RiskAutoStopFailed { t0, .. } = &mut event.body {
+        t0.reason = "not a reason".into();
+    }
+    notifier.push_event(event);
+    assert!(notifier.queued_events().is_empty());
+    notifier.push_event(auto_stop_failed(1));
+    assert_eq!(notifier.queued_events().len(), 1);
+}
+
+// §7 outbox: `risk.autoStop.failed` ranks with the priority kinds when the user's queue is full.
+#[test]
+fn an_auto_stop_failure_outlives_a_full_queue() {
+    let mut queue = Queue::<AccountEventV1>::default();
+    for index in 0..MAX_USER_OUTBOX {
+        queue.push(auto_stop_failed(index as u64));
+    }
+    queue.push(auto_stop_failed(9_999));
+    assert_eq!(queue.items.len(), MAX_USER_OUTBOX);
+    assert_eq!(queue.items.back().unwrap().meta.observed_at, 9_999);
 }

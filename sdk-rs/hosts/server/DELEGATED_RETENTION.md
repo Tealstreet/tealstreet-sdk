@@ -120,6 +120,18 @@ gateway dedupes the at-least-once delivery on `id`. 400/413/422 drop the batch
 (logged), since a resend cannot succeed. Nothing is persisted; a restart loses
 the queue.
 
+**v1 events (TEAL-984).** Kinds v0 has no spelling for, today the resident Auto SL's
+`risk.autoStop.failed`, go as `tealstreet_events` `AccountEventV1` envelopes
+(`host_notify::account_event`) to the hub's v1 ingest, `POST /internal/events` on the
+same host, bearer and `X-Tealstreet-Box` (REALTIME_EVENTS_v1 §7), as
+`{"v":1,"events":[...]}`. They share the delivery task, backoff and status rules
+above in their own queue with the same caps; `risk.autoStop.failed` ranks with the
+priority kinds. Each is checked by the events crate's `validate` before it is
+queued. Until Phase 3 an envelope carries no `stream`, and its id's natural key is
+the box's boot id and a per-boot counter. The hub answers 200 with per-envelope
+refusals (`invalid`, `unsupportedKind`, `notOwner`), which are logged by reason and
+never retried.
+
 `id` is `sha256(user \0 accountDigest \0 kind \0 naturalKey)`. `accountDigest`
 is a domain-separated hash of the owner, venue and registry name (the identity
 digest or the label), so a label never leaves the box. Every field is typed or

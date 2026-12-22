@@ -1658,7 +1658,7 @@ async fn drain_flushes_the_algo_stops_each_host_queues_after_its_dispose() {
             let delivered = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
             let transport: crate::host_notify::Transport = {
                 let delivered = delivered.clone();
-                Arc::new(move |body: Vec<u8>| {
+                Arc::new(move |_: crate::host_notify::Lane, body: Vec<u8>| {
                     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
                     delivered
                         .lock()
