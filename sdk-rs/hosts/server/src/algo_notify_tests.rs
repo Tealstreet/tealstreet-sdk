@@ -510,6 +510,8 @@ fn twap_ends_are_seen_when_they_leave_the_state_map() {
 struct Venue {
     store: RefCell<AlgoStore>,
     outcome: Cell<Option<Outcome>>,
+    /// Commands that arrived carrying a host authority.
+    authorized: Cell<usize>,
 }
 
 impl AccountPort for Venue {
@@ -529,6 +531,14 @@ impl AccountPort for Venue {
             error.outcome = outcome;
             Err(error)
         })
+    }
+    fn command_with_authority(
+        &self,
+        command: Command,
+        _: safe_cex_engine::CommandAuthority,
+    ) -> CommandFuture {
+        self.authorized.set(self.authorized.get() + 1);
+        self.command(command)
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities::BASE
@@ -556,6 +566,7 @@ async fn algo_child_rejections_notify_once_per_window_and_other_failures_never()
     let venue = Rc::new(Venue {
         store: RefCell::new(store(Vec::new())),
         outcome: Cell::new(Some(Outcome::Rejected)),
+        authorized: Cell::new(0),
     });
     let port = RejectTap {
         port: venue.clone(),
@@ -619,6 +630,31 @@ async fn algo_child_rejections_notify_once_per_window_and_other_failures_never()
     }
 }
 
+/// TEAL-872 (Claude r1 1): a placement sent under a host authority (the DELEGATED resident's)
+/// reaches the venue with it and still reports its rejection, as one sent without does.
+#[tokio::test(start_paused = true)]
+async fn a_placement_under_an_authority_still_reports_its_rejection() {
+    let (tap, notifier) = tap(true, false);
+    let venue = Rc::new(Venue {
+        store: RefCell::new(store(Vec::new())),
+        outcome: Cell::new(Some(Outcome::Rejected)),
+        authorized: Cell::new(0),
+    });
+    let port = RejectTap {
+        port: venue.clone(),
+        tap: tap.clone(),
+        algo: AlgoType::Chase,
+    };
+    let authority: safe_cex_engine::CommandAuthority =
+        std::sync::Arc::new(|| Some(Box::new(()) as safe_cex_engine::AuthorityGuard));
+    let result = port.command_with_authority(place(), authority).await;
+    assert_eq!(result.unwrap_err().outcome, Some(Outcome::Rejected));
+    assert_eq!(venue.authorized.get(), 1, "forwarded with its authority");
+    let queued = sent(&notifier);
+    assert_eq!(queued.len(), 1, "its rejection is reported");
+    assert_eq!(queued[0]["kind"], "order.rejected");
+}
+
 #[test]
 fn retried_cancel_suffixes_keep_client_stops_silent() {
     let (tap, notifier) = tap(true, false);
@@ -675,6 +711,7 @@ async fn twap_slice_chase_rejections_report_the_twap() {
     let venue = Rc::new(Venue {
         store: RefCell::new(store(Vec::new())),
         outcome: Cell::new(Some(Outcome::Rejected)),
+        authorized: Cell::new(0),
     });
     let port = RejectTap {
         port: venue,

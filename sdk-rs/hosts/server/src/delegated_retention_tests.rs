@@ -2532,6 +2532,17 @@ fn park(account: &Account, id: u64) {
     account.holders.lock().unwrap().by_id.insert(id, None);
 }
 
+/// The holds recorded for a client that maintains, as the resident's settle check reads them.
+fn seen(account: &Account) -> u64 {
+    account.holders.lock().unwrap().maintaining_holds
+}
+
+/// `seen`, read by a resident under the account's gate.
+fn counted(account: &Arc<Account>) -> impl Fn() -> u64 + 'static {
+    let account = account.clone();
+    move || seen(&account)
+}
+
 fn auto_stop_gate(registry: &Registry, account: &Arc<Account>) -> crate::resident_auto_stop::Gate {
     *account.algo_owner.lock().unwrap() = Some(Arc::downgrade(account));
     resident_auto_stop_gate_when(
@@ -2627,7 +2638,8 @@ async fn a_retired_resident_writes_nothing_before_its_dispose_arrives() {
             let provider = resident.provider();
             let gate = auto_stop_gate(&registry, &account);
             assert_eq!(
-                crate::resident_auto_stop::tests::placements_under(gate.clone()).await,
+                crate::resident_auto_stop::tests::placements_under(gate.clone(), counted(&account))
+                    .await,
                 1,
                 "control: the published resident places its stop"
             );
@@ -2661,7 +2673,7 @@ async fn a_retired_resident_writes_nothing_before_its_dispose_arrives() {
                 "the successor keeps the shared key signing"
             );
             assert_eq!(
-                crate::resident_auto_stop::tests::placements_under(gate).await,
+                crate::resident_auto_stop::tests::placements_under(gate, counted(&account)).await,
                 0,
                 "the retired resident writes nothing"
             );
@@ -2682,7 +2694,8 @@ async fn a_return_to_cosigned_waits_for_a_resident_auto_stop_write() {
             let (account, _inbox) = resident(&registry, "A");
             park(&account, 7);
             let gate = auto_stop_gate(&registry, &account);
-            let write = (gate.admit)(1, &mut || {}).expect("the resident may write");
+            let write =
+                (gate.admit)(1, seen(&account), &mut || {}).expect("the resident may write");
             assert!(matches!(
                 account.signing.return_to_browser(7, Arc::new(|_| true)),
                 Err(crate::envelope::ModeTransitionRefusal::Busy)
@@ -2694,7 +2707,7 @@ async fn a_return_to_cosigned_waits_for_a_resident_auto_stop_write() {
             ));
             registry.dispose(&account, Disposal::PageDisposed);
             assert!(
-                (gate.admit)(1, &mut || {}).is_none(),
+                (gate.admit)(1, seen(&account), &mut || {}).is_none(),
                 "no write once the key is gone"
             );
         })
@@ -2714,7 +2727,10 @@ async fn a_replaced_resident_admits_no_write_before_its_holders_are_disposed() {
             let resident = account.delegated().as_ref().unwrap().clone();
             let gate = auto_stop_gate(&registry, &account);
             assert!((gate.may_write)());
-            drop((gate.admit)(1, &mut || {}).expect("control: the published resident writes"));
+            drop(
+                (gate.admit)(1, seen(&account), &mut || {})
+                    .expect("control: the published resident writes"),
+            );
 
             let running = Arc::new(crate::algos::Running::new(registry.algos_ended.clone()));
             let (mut successor, _successor_inbox) = testing::account_on(
@@ -2739,7 +2755,7 @@ async fn a_replaced_resident_admits_no_write_before_its_holders_are_disposed() {
                 "not yet disposed"
             );
             let mut queued = 0;
-            assert!((gate.admit)(1, &mut || queued += 1).is_none());
+            assert!((gate.admit)(1, seen(&account), &mut || queued += 1).is_none());
             assert_eq!(queued, 0);
             assert!(!(gate.may_write)());
             assert!((auto_stop_gate(&registry, &successor).may_write)());
@@ -2767,11 +2783,11 @@ async fn a_round_on_an_older_revision_is_refused_at_admission() {
             );
             let mut queued = 0;
             assert!(
-                (gate.admit)(1, &mut || queued += 1).is_none(),
+                (gate.admit)(1, seen(&account), &mut || queued += 1).is_none(),
                 "revision 2 is newer"
             );
             assert_eq!(queued, 0);
-            let write = (gate.admit)(2, &mut || queued += 1);
+            let write = (gate.admit)(2, seen(&account), &mut || queued += 1);
             assert!(write.is_some(), "control: the newest revision writes");
             assert_eq!(queued, 1);
             drop(write);
@@ -2793,7 +2809,7 @@ async fn a_resident_write_is_queued_under_the_locks_publication_takes() {
             park(&account, 7);
             let gate = auto_stop_gate(&registry, &account);
             let mut locked = None;
-            let write = (gate.admit)(1, &mut || {
+            let write = (gate.admit)(1, seen(&account), &mut || {
                 locked = Some((registry.accounts.is_locked(), account.holders.is_locked()));
             });
             assert!(write.is_some());
@@ -2835,12 +2851,12 @@ async fn a_resident_write_is_queued_only_while_no_client_holds_the_account_live(
             let gate = auto_stop_gate(&registry, &account);
             let mut queued = 0;
             assert!(
-                (gate.admit)(1, &mut || queued += 1).is_none(),
+                (gate.admit)(1, seen(&account), &mut || queued += 1).is_none(),
                 "holder 7 is live"
             );
             assert_eq!(queued, 0, "a refused write queues nothing");
             park(&account, 7);
-            let write = (gate.admit)(1, &mut || queued += 1);
+            let write = (gate.admit)(1, seen(&account), &mut || queued += 1);
             assert!(write.is_some());
             assert_eq!(queued, 1);
             drop(write);
@@ -2908,6 +2924,126 @@ async fn with_the_flag_off_a_delegated_account_runs_no_resident() {
     }
 }
 
+/// TEAL-872..874: the authority a resident write goes out under is read again at each signature
+/// and IO handoff, so a write already queued is fenced: it ends once a newer revision is
+/// delivered (TEAL-873), a client holds the account live or the account is retired (TEAL-874),
+/// or the resident key can no longer sign (TEAL-872). Each has its control.
+#[tokio::test(start_paused = true)]
+async fn a_queued_resident_write_is_fenced_by_its_authority() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (account, _inbox) = resident(&registry, "A");
+            let live = account
+                .holders
+                .lock()
+                .unwrap()
+                .by_id
+                .get_mut(&7)
+                .unwrap()
+                .take();
+            let gate = auto_stop_gate(&registry, &account);
+            let authority = (gate.authority)(1, seen(&account)).expect("the resident may write");
+            assert!(
+                authority().is_some(),
+                "control: queued on the newest revision"
+            );
+
+            assert!(
+                account.deliver_risk_policy(crate::resident_auto_stop::Delivery {
+                    revision: 2,
+                    ..Default::default()
+                })
+            );
+            assert!(authority().is_none(), "revision 2 was delivered after it");
+            let authority = (gate.authority)(2, seen(&account)).unwrap();
+            assert!(authority().is_some(), "control: a write on revision 2");
+
+            *account.holders.lock().unwrap().by_id.get_mut(&7).unwrap() = live;
+            assert!(authority().is_none(), "a client holds the account live");
+            park(&account, 7);
+            assert!(authority().is_some(), "control: parked again");
+
+            // #4464 review J2: a maintaining client held the account since and left again
+            account.holders.lock().unwrap().maintaining_holds += 1;
+            assert!(authority().is_none(), "a maintaining client came and went");
+            let authority = (gate.authority)(2, seen(&account)).unwrap();
+            assert!(
+                authority().is_some(),
+                "control: a write authorized after it"
+            );
+
+            let guard = authority().unwrap();
+            assert!(
+                crate::accounts::testing::signer_busy(&account),
+                "a held guard holds a return to the browser off"
+            );
+            drop(guard);
+            registry.dispose(&account, Disposal::PageDisposed);
+            assert!(authority().is_none(), "the account is retired");
+
+            let (other, _inbox) = resident(&registry, "B");
+            park(&other, 7);
+            let gate = auto_stop_gate(&registry, &other);
+            let authority = (gate.authority)(0, seen(&other)).unwrap();
+            assert!(authority().is_some(), "control");
+            other.delegated().unwrap().revoke();
+            assert!(authority().is_none(), "the resident key is erased");
+            registry.dispose(&other, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+/// #4464 review J2 (b6fa480d): a maintaining page that joins, queues its own stop and leaves
+/// after the resident's settle check read the holder count, but before its send authority, is
+/// refused: admission and the engine's claim compare against the count the settle check read,
+/// not a fresh one taken after the page came and went. The control is the same round with no
+/// page slipping in, which places.
+#[tokio::test(start_paused = true)]
+async fn a_maintaining_page_slipping_in_after_the_settle_check_refuses_the_write() {
+    for slips in [false, true] {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = tests::registry();
+                let (account, _inbox) = resident(&registry, "A");
+                park(&account, 7);
+                let mut gate = auto_stop_gate(&registry, &account);
+                let (authority, page) =
+                    (gate.authority.clone(), (registry.clone(), account.clone()));
+                let slipped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                // the resident reads its send authority right after the settle check passes
+                gate.authority = Arc::new(move |revision, maintaining| {
+                    if slips && !slipped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        let (registry, account) = &page;
+                        let (out, _frames) = capture();
+                        assert_eq!(
+                            account.hold_registration(
+                                41,
+                                out,
+                                None,
+                                &account.name,
+                                crate::envelope::AccountSigningMode::Delegated,
+                            ),
+                            HoldOutcome::Held,
+                            "the page maintains Auto SL itself"
+                        );
+                        // it queues its own stop on its socket and leaves before the resident reads again
+                        registry.release(account, 41, Disposal::SocketClosed);
+                    }
+                    authority(revision, maintaining)
+                });
+                assert_eq!(
+                    crate::resident_auto_stop::tests::placements_under(gate, counted(&account))
+                        .await,
+                    usize::from(!slips),
+                    "slips={slips}"
+                );
+                registry.dispose(&account, Disposal::PageDisposed);
+            })
+            .await;
+    }
+}
+
 /// TEAL-873 (c): the one ingress publishes a policy's revision to the account before its algo
 /// host reads it, and the resident's gate reads it from there.
 #[tokio::test(start_paused = true)]
@@ -2934,6 +3070,23 @@ async fn a_delivered_policy_publishes_its_revision_before_the_host_reads_it() {
             registry.dispose(&account, Disposal::PageDisposed);
         })
         .await;
+}
+
+/// #4464 review A3/B3: an entry whose resident confirmed stops is kept for a rebuild that disposes
+/// the old account before building the new one, when no account holds the entry meanwhile. Its
+/// control is an entry with nothing held or confirmed, which is dropped.
+#[test]
+fn an_entry_with_confirmed_stops_outlives_its_accounts() {
+    let registry = tests::registry();
+    crate::resident_auto_stop::tests::confirm(&registry.resident_holds("A", "key"), "auto-1");
+    drop(registry.resident_holds("B", "key"));
+    let _ = registry.resident_holds("C", "key");
+    let kept = registry.resident_holds.lock().unwrap();
+    assert!(kept.contains_key(&("A".to_owned(), "key".to_owned())));
+    assert!(
+        !kept.contains_key(&("B".to_owned(), "key".to_owned())),
+        "control"
+    );
 }
 
 /// TEAL-875 (e, same box): every account built for one identity shares its resident's holds;

@@ -903,8 +903,9 @@ async fn the_resident_auto_stop_ends_with_its_algo_host() {
                         let _resident = &alive;
                         false
                     }),
-                    admit: Arc::new(|_, _| None),
+                    admit: Arc::new(|_, _, _| None),
                     delivered: Arc::new(|| 0),
+                    authority: crate::resident_auto_stop::authorizing(),
                     holds: Default::default(),
                 };
                 let host = tokio::task::spawn_local(crate::algos::run_with_identity(
