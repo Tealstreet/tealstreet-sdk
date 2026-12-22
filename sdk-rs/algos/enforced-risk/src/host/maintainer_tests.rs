@@ -1513,3 +1513,60 @@ fn a_failed_pre_entry_tighten_records_the_gate_refusal_behind_it() {
     assert_eq!(refusals[0]["decision"]["candidate"], true);
     assert_eq!(refusals[0]["lastError"]["venueCode"], "110092");
 }
+
+#[test]
+fn a_replacement_at_the_stops_own_trigger_is_recorded_as_a_resize() {
+    let mut world = World::new();
+    world.exchange = "bitrue".into();
+    world.set_orders(vec![sized("own", 0.5, 58_000.0)]);
+    world.pass();
+    let records = world.records();
+    let writes = of_type(&records, "write");
+    assert_eq!(writes[0]["action"], "replace", "{records:#?}");
+    assert_eq!(writes[0]["size"], 1.0);
+    let moves: Vec<_> = of_type(&records, "lifecycle")
+        .into_iter()
+        .filter(|r| r["event"] != "warning")
+        .collect();
+    assert_eq!(moves.len(), 1, "{records:#?}");
+    assert_eq!(moves[0]["event"], "resized");
+    assert_eq!(moves[0]["orderId"], "own");
+}
+
+#[test]
+fn a_symbol_left_with_nothing_ends_its_window_and_is_forgotten() {
+    let mut world = World::new();
+    world.state.mark_auto_stop_ownership_fresh();
+    world.set_orders(Vec::new());
+    world.venue = Box::new(refused_by_venue);
+    world.pass();
+    world.clear();
+    // an incomplete list proves nothing: the window stays open
+    let round = |world: &mut World, complete: bool| {
+        world.maintainer.begin_account_round(
+            &mut world.state,
+            ACCOUNT,
+            "bybit",
+            &[],
+            &[],
+            true,
+            complete,
+            true,
+            world.now + 1_000.0,
+        );
+        world.events.extend(world.maintainer.take_events());
+    };
+    round(&mut world, false);
+    assert!(world.records().is_empty());
+    round(&mut world, true);
+    let records = world.records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["endReason"], "flat");
+    // the side's memory went with it: its next trade records its decision afresh
+    world.clear();
+    world.positions = vec![long(1.0)];
+    world.venue = Box::new(ok_venue);
+    world.advance(60_000.0);
+    world.pass();
+    assert_eq!(of_type(&world.records(), "decision").len(), 1);
+}

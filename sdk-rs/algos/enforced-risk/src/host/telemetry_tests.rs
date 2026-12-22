@@ -215,6 +215,16 @@ fn a_moving_budget_or_liquidation_clamp_is_no_new_decision() {
     };
     telemetry.decision(K, &side(), at_max_loss, T0, &mut out);
     assert_eq!(records(&out).len(), 2);
+    // a price clamped to the venue's band follows the mark too
+    for pass in 0..20 {
+        let banded = AutoStopDecision {
+            via: Some(PriceVia::VenueBand),
+            price: Some(48_000.0 + f64::from(pass)),
+            ..clamped(48_000.0)
+        };
+        telemetry.decision(K, &side(), banded, T0, &mut out);
+    }
+    assert_eq!(records(&out).len(), 3);
 }
 
 // TS: "says how a price was reached, reading a venue band clamp structurally"

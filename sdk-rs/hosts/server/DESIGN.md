@@ -1745,9 +1745,11 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   log at warn level, the rest at info. The run loop also wakes for the next window due
   (`next_unprotected_overdue`). A window still open after 20 s logs at error level and sends one
   `resident_auto_stop.unprotected` Sentry event per episode, carrying only the verified user, user
-  tag, venue, the closed reason (`cause`), error kind and venue code: never the account name, a
-  symbol or an order id. Telling live clients `client` ends the resident's open windows
-  (`handedOver`), since their pages watch those sides from then on.
+  tag, venue, the closed reason (`target`; not `cause`, which would make it a transport warning),
+  error kind and a venue code only when short and plain: never the account name, a symbol or an
+  order id. Telling live clients `client`, or a round ending with a client writing, ends the
+  resident's open windows (`handedOver`), since their pages watch those sides from then on. A
+  symbol left with nothing ends its windows (`flat`) and its telemetry memory goes with it.
 - **Writes.** Stops are reduce-only `stop_market`, triggered at the price, good till cancelled,
   amount 0 for a Full stop, with no caller id; the resident remembers the ids it placed. They trigger
   on mark wherever the venue's metadata lists mark (`sl_trigger_type`, from the crate's

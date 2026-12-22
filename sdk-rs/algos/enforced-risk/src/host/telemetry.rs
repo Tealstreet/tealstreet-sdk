@@ -209,14 +209,15 @@ impl AutoStopDecision {
     }
 
     /// TS: decisionSignature. A mark tick, a flat side's max loss following the balance, the
-    /// committed loss and a price clamped short of a moving liquidation price are no new decision.
+    /// committed loss and a price clamped to a moving bound (liquidation, or the venue's band
+    /// around the mark) are no new decision.
     fn signature(&self) -> AutoStopDecision {
         AutoStopDecision {
             reference_price: None,
             liquidation_price: None,
             max_loss: None,
             committed_loss: None,
-            price: if self.via == Some(PriceVia::Liquidation) {
+            price: if matches!(self.via, Some(PriceVia::Liquidation | PriceVia::VenueBand)) {
                 None
             } else {
                 self.price
@@ -592,11 +593,6 @@ impl AutoStopTelemetry {
         self.sides.get(k)
     }
 
-    /// The side's last recorded decision.
-    pub fn last_decision(&self, k: &str) -> Option<&AutoStopDecision> {
-        self.last_decision.get(k)
-    }
-
     /// TS: recordAutoStopDecision. Recorded only when it changes.
     pub fn decision(
         &mut self,
@@ -936,9 +932,23 @@ impl AutoStopTelemetry {
         self.emit(k, side, now, body, out);
     }
 
-    /// TS: forgetAutoStopTelemetry (an owner change). Windows end unreported.
-    pub fn forget(&mut self) {
-        *self = AutoStopTelemetry::default();
+    /// Forgets `account`'s sides on symbols outside `held` once nothing is left there, so a
+    /// long-lived host keeps no memory of every side it ever saw. Open windows are ended first.
+    pub fn forget_sides_beyond(&mut self, account: &str, held: &BTreeSet<String>) {
+        let gone = |k: &str| {
+            let parts: Vec<&str> = k.split('\u{0}').collect();
+            parts.get(1) == Some(&account)
+                && parts.get(2).is_some_and(|symbol| !held.contains(*symbol))
+        };
+        let side_of_entry = |key: &str| key.rsplit_once('\u{0}').map_or("", |(k, _)| k).to_owned();
+        self.last_decision.retain(|k, _| !gone(k));
+        self.last_error.retain(|k, _| !gone(k));
+        self.seen_stops.retain(|k, _| !gone(k));
+        self.sides
+            .retain(|k, _| !gone(k) || self.episodes.contains_key(k));
+        self.adopted.retain(|key| !gone(&side_of_entry(key)));
+        self.cancelled.retain(|key| !gone(&side_of_entry(key)));
+        self.own_placed.retain(|key| !gone(&side_of_entry(key)));
     }
 }
 

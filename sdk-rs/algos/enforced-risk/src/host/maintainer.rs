@@ -1099,7 +1099,7 @@ impl MaintainerState {
         }
         // TEAL-631: a side no pass visits (nothing on its symbol) ends its window, once the store
         // can say so
-        if positions_loaded && orders_loaded {
+        if positions_loaded && positions_complete && orders_loaded {
             let kept: BTreeSet<String> = symbols.iter().cloned().collect();
             self.telemetry.end_windows(
                 account,
@@ -1108,6 +1108,7 @@ impl MaintainerState {
                 now,
                 &mut self.events,
             );
+            self.telemetry.forget_sides_beyond(account, &kept);
         }
         symbols
     }
@@ -1782,8 +1783,13 @@ impl SidePass {
         if !acked {
             return;
         }
+        // a replacement at the stop's own trigger only resized it (a sized stop following an add)
+        let same_trigger = from
+            .zip(to)
+            .is_some_and(|(from, to)| (to - from).abs() <= from.abs() * 1e-9);
         let event = match (kind, to) {
             (WriteAction::Resize, _) => LifecycleEvent::Resized,
+            (WriteAction::Replace, _) if same_trigger => LifecycleEvent::Resized,
             (WriteAction::Amend | WriteAction::Replace, Some(to)) => {
                 let tighter = from.is_none_or(|from| match self.side {
                     PositionSide::Long => to > from,

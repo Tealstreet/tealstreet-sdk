@@ -153,8 +153,6 @@ pub fn enabled() -> bool {
     *ENABLED.get_or_init(|| crate::config::resident_auto_stop_from_env().unwrap_or(false))
 }
 
-/// TS mayHaveTakenEffect: a refusal the venue or the engine proved, with no order it kept, did
-/// nothing; anything else may rest.
 /// A venue error's typed fields for Auto SL telemetry (TEAL-631): closed values and the venue's code.
 fn failure_fields(error: &VenueError) -> FailureFields {
     let closed = |value: serde_json::Result<Value>| {
@@ -170,10 +168,18 @@ fn failure_fields(error: &VenueError) -> FailureFields {
         code: error
             .cause_code
             .and_then(|cause| closed(serde_json::to_value(cause))),
-        venue_code: error.venue_code.clone(),
+        // a venue's code is short and plain; anything else could carry text the scrub misses
+        venue_code: error.venue_code.clone().filter(|code| {
+            (1..=32).contains(&code.len())
+                && code
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        }),
     }
 }
 
+/// TS mayHaveTakenEffect: a refusal the venue or the engine proved, with no order it kept, did
+/// nothing; anything else may rest.
 fn may_have_taken_effect(error: &VenueError) -> bool {
     if error
         .partial
@@ -905,6 +911,10 @@ impl Resident {
         };
         self.round_revision = policy.revision;
         self.maintain(&mut policy).await;
+        // a client took over mid-round: a pass that finished after it opened no window of ours
+        if self.writer_now() != Writer::Resident {
+            self.check_unprotected(true);
+        }
         // the resident has no server record yet: its ownership stays in its own memory
         policy.state.take_owned_changes();
         policy.state.take_ownership_reads();
@@ -1141,7 +1151,7 @@ impl Resident {
                 venue: Some(&record.side.exchange),
                 error_kind: fields.and_then(|fields| fields.kind.as_deref()),
                 venue_code: fields.and_then(|fields| fields.venue_code.as_deref()),
-                cause: Some(reason.as_str()),
+                target: Some(reason.as_str()),
                 ..Default::default()
             },
         );
