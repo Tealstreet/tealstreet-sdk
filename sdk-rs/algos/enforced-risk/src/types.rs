@@ -198,6 +198,16 @@ pub struct Order {
     pub extra: Option<OrderExtra>,
 }
 
+impl Order {
+    /// Attached to another order, so not the position's own stop. A venue can name a group as the parent of a
+    /// stop that stands alone, and marks that stop (Orderly, TEAL-936).
+    pub fn is_attached(&self) -> bool {
+        self.parent_id.is_some()
+            && self.extra.as_ref().and_then(|extra| extra.stop_scope)
+                != Some(OrderStopScope::Standalone)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrderExtra {

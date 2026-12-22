@@ -28,3 +28,6 @@ A limit move that races a fill is acked code 0, then failed on the orders channe
 order-detail reads `filled` at the old price (live 2026-12-16, Sentry ETG). That read ends the edit as
 "filled before BloFin applied the edit" only when the edited price/size alone differs and every
 protection field reads as stored, and never for a leg edit (it reads its entry). See README.
+
+BloFin sizes whole-position protection `-1`. Every row, TP/SL and trigger alike, lists it at amount 0, the
+amount it is placed with (TEAL-939); web knows a whole stop by that. `remaining_native` still carries the `-1`.

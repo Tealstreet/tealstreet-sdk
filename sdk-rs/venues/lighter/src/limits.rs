@@ -319,7 +319,9 @@ impl Lighter {
             if (200..300).contains(&response.status)
                 && let Some(code) = envelope.and_then(|e| e.code)
             {
-                if let Err(error) = Self::record_refusal(cx, &context, u64::from(code), &message) {
+                if let Err(error) =
+                    Self::record_refusal(cx, &context, u64::from(code), &message, &message)
+                {
                     let _ = cx.fail_plan(&plan, error.venue_error());
                     return;
                 }

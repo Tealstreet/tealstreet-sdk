@@ -1513,10 +1513,16 @@ impl BitunixFutures {
             read.serial,
             read.epoch,
         );
-        if !cx
-            .store
-            .commit_orders_snapshot([token], |current| self.apply_orders_snapshot(current, read))
-        {
+        let part = match read.axis {
+            _ if read.partial_orders() => "",
+            Axis::Tpsl => "tpsl",
+            _ => "regular",
+        };
+        if !cx.store.commit_orders_snapshot_part(
+            [token],
+            Some((part, &["regular", "tpsl"])),
+            |current| self.apply_orders_snapshot(current, read),
+        ) {
             self.debounce(cx, Axis::Orders);
             return;
         }
@@ -1612,6 +1618,20 @@ impl BitunixFutures {
             let previous = self.account.filled.entry(id).or_insert(baseline);
             if baseline.0 > previous.0 {
                 *previous = baseline;
+            }
+        }
+        if tpsl {
+            // A live update may have named a whole-position order after this read was mapped (TEAL-939).
+            for (id, native) in &mut read.native {
+                if !native.full_position && self.account.full_position_ids.contains(&native.raw_id)
+                {
+                    native.full_position = true;
+                    for row in read.orders.iter_mut().filter(|row| row.id == *id) {
+                        row.amount = 0.0;
+                        row.remaining = 0.0;
+                        row.reduce_only = true;
+                    }
+                }
             }
         }
         orders.extend(read.orders);
@@ -1775,8 +1795,16 @@ impl BitunixFutures {
         let native = NativeOrder {
             raw_id: raw.clone(),
             position_id: o.position_id.to_string(),
+            // The pending list has no type, but only a position TP/SL lists a size for a leg it
+            // does not hold; a sized TP/SL leaves that size null (live 2026-12-21, TEAL-960).
             full_position: o.kind.eq_ignore_ascii_case("POSITION_TPSL")
-                || (tpsl && o.kind.is_empty() && self.account.full_position_ids.contains(&raw)),
+                || (tpsl
+                    && o.kind.is_empty()
+                    && (self.account.full_position_ids.contains(&raw)
+                        || (!ws
+                            && ((o.tp_qty.is_some_and(|q| q.0 > 0.0) && o.tp_price.is_none())
+                                || (o.sl_qty.is_some_and(|q| q.0 > 0.0)
+                                    && o.sl_price.is_none()))))),
             attached: false,
             tp: o.tp_price.map(|n| n.0),
             sl: o.sl_price.map(|n| n.0),
@@ -1833,14 +1861,14 @@ impl BitunixFutures {
         for (price, qty, kind, leg, stop) in [
             (
                 native.tp,
-                o.tp_qty.0,
+                o.tp_qty.unwrap_or_default().0,
                 OrderType::TakeProfit,
                 "tp",
                 native.tp_stop,
             ),
             (
                 native.sl,
-                o.sl_qty.0,
+                o.sl_qty.unwrap_or_default().0,
                 OrderType::StopLoss,
                 "sl",
                 native.sl_stop,
@@ -1868,11 +1896,18 @@ impl BitunixFutures {
             row.id = id.clone();
             row.kind = kind;
             row.price = price;
-            row.amount = if tpsl { qty } else { amount };
+            // A position TP/SL closes whatever the position holds, so any size the list
+            // gives is dropped: 0 is how the stream lists it (TEAL-939).
+            let full = tpsl && native.full_position;
+            row.amount = match (full, tpsl) {
+                (true, _) => 0.0,
+                (_, true) => qty,
+                _ => amount,
+            };
             row.filled = 0.0;
             row.remaining = row.amount;
             row.side = if tpsl { side } else { side.opposite() };
-            row.reduce_only = if tpsl { !ws && reduce || ws } else { true };
+            row.reduce_only = !tpsl || ws || reduce || full;
             row.trigger_type = stop;
             // A caller ID names exactly one order: the parent, not its virtual legs.
             if !tpsl {
@@ -2066,6 +2101,15 @@ impl BitunixFutures {
                     } else if o.event != "CREATE"
                         || (!tpsl && execution_parent.is_some() && o.side.is_empty())
                     {
+                        // Only the type says an order covers the whole position, and an
+                        // UPDATE may be the first message to carry it (TEAL-939).
+                        if tpsl && o.kind.eq_ignore_ascii_case("POSITION_TPSL") {
+                            self.account.full_position_ids.insert(raw.to_owned());
+                            for n in self.account.native.values_mut().filter(|n| n.raw_id == raw) {
+                                n.full_position = true;
+                            }
+                        }
+                        let full = tpsl && self.account.full_position_ids.contains(raw);
                         if o.event == "CLOSE" {
                             self.account.terminal.insert(raw.to_owned(), cx.now);
                             self.account.full_position_ids.remove(raw);
@@ -2104,11 +2148,15 @@ impl BitunixFutures {
                                 }
                                 if tpsl {
                                     let qty = if r.kind == OrderType::TakeProfit {
-                                        o.tp_qty.0
+                                        o.tp_qty.unwrap_or_default().0
                                     } else {
-                                        o.sl_qty.0
+                                        o.sl_qty.unwrap_or_default().0
                                     };
-                                    if qty > 0.0 {
+                                    if full {
+                                        r.amount = 0.0;
+                                        r.remaining = 0.0;
+                                        r.reduce_only = true;
+                                    } else if qty > 0.0 {
                                         r.amount = qty;
                                         r.remaining = qty;
                                     }
@@ -2227,7 +2275,11 @@ impl BitunixFutures {
                     let observed = o.event == "CREATE"
                         || timestamp > 0.0
                         || (!tpsl && (o.price.0 != 0.0 || o.qty.0 != 0.0 || cumulative.is_some()))
-                        || (tpsl && (o.tp_qty.0 > 0.0 || o.sl_qty.0 > 0.0))
+                        || (tpsl
+                            && [o.tp_qty, o.sl_qty]
+                                .into_iter()
+                                .flatten()
+                                .any(|q| q.0 > 0.0))
                         || o.tp_price.is_some()
                         || o.sl_price.is_some()
                         || !o.tp_stop_type.is_empty()
