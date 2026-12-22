@@ -115,6 +115,14 @@ const rank = (readClass: InfoReadClass = 'normal') =>
   readClass === 'critical' ? 0 : readClass === 'reconciliation' ? 1 : readClass === 'normal' ? 2 : 3;
 const capacity = (readClass: InfoReadClass) =>
   readClass === 'critical' || readClass === 'reconciliation' ? 1000 : 800;
+const BACKGROUND_POOL_PREFIX = 'background-issuance:';
+const MAX_BACKGROUND_SLOTS = 12;
+const MAX_BACKGROUND_ENTRIES = 128;
+// Outlives the venue's unchanged 20 s background read deadline, so expiry only
+// recovers a slot whose worker vanished, never one a live read still holds.
+const BACKGROUND_LEASE_MS = 30_000;
+const BACKGROUND_WAIT_LEASE_MS = 2000;
+const BACKGROUND_DEBT_LIMIT_MS = capacity('bulk') * MS_PER_WEIGHT - 2000;
 type DispatchWaiter = { id: string; until: number; readClass?: InfoReadClass; agesAt?: number };
 const queueRank = (row: DispatchWaiter, now: number) =>
   row.readClass === 'bulk' && row.agesAt !== undefined && row.agesAt <= now ? 1.5 : rank(row.readClass);
@@ -123,7 +131,10 @@ let indexedDBOpenedInRealm = false;
 // spends twice the clock debt, halving burst and refill without weakening known pauses.
 const admissionCost = (weight: number, shared: boolean) =>
   weight * MS_PER_WEIGHT * (!shared && indexedDBOpenedInRealm ? 2 : 1);
+type StateUpdate<T> = (state: BudgetState, shared: boolean, peer?: BudgetState) => T;
+type Issuance = { until: number; cost: number; active: boolean; core: boolean };
 type BudgetState = {
+  issuance?: ReadonlyMap<string, Issuance>;
   spend?: Spend[];
   spendTruncatedUntil?: number;
   legacyInherited?: boolean;
@@ -145,6 +156,7 @@ function mergeRefundReceipts(a: BudgetState, b: BudgetState): BudgetState['refun
   return receipts;
 }
 const mergeState = (a: BudgetState, b: BudgetState): BudgetState => ({
+  ...(a.issuance || b.issuance ? { issuance: new Map([...(a.issuance ?? []), ...(b.issuance ?? [])]) } : {}),
   ...combineSpend(a, b),
   legacyInherited: a.legacyInherited || b.legacyInherited,
   nextAt: Math.max(a.nextAt, b.nextAt),
@@ -175,11 +187,62 @@ function storageBreadcrumb(transition: string, facts: Record<string, string | bo
   }
 }
 
+// Absolute performance time is comparable across browser realms and does not
+// jump with the system wall clock while a native request still owns its slot.
+const issuanceNow = () =>
+  typeof performance !== 'undefined' && Number.isFinite(performance.timeOrigin)
+    ? performance.timeOrigin + performance.now()
+    : Date.now();
+
+let backgroundIssuanceWarned = false;
+function warnBackgroundIssuanceUnavailable(): void {
+  if (backgroundIssuanceWarned) return;
+  backgroundIssuanceWarned = true;
+  try {
+    diagnosticConsole.warn('Hyperliquid background issuance storage is unavailable');
+  } catch {
+    /* Observation only. */
+  }
+}
+
+function normalizedIssuance(raw: BudgetState['issuance'], observedAt?: number): Map<string, Issuance> | undefined {
+  if (!(raw instanceof Map)) return undefined;
+  const now = observedAt ?? issuanceNow();
+  const rows = new Map<string, Issuance>();
+  let inspected = 0;
+  for (const [id, row] of Map.prototype.entries.call(raw) as Iterable<[string, Issuance]>) {
+    if (inspected++ === MAX_BACKGROUND_ENTRIES) break;
+    if (
+      typeof id !== 'string' ||
+      !/^[a-z0-9]+:[0-9]+$/.test(id) ||
+      id.length > 64 ||
+      !row ||
+      !Number.isFinite(row.until) ||
+      row.until <= now ||
+      row.until > now + MAX_PAUSE_MS + BACKGROUND_LEASE_MS ||
+      !Number.isFinite(row.cost) ||
+      row.cost <= 0 ||
+      row.cost > 14_400 ||
+      typeof row.active !== 'boolean' ||
+      typeof row.core !== 'boolean'
+    )
+      continue;
+    rows.set(id, {
+      until: Math.min(row.until, now + (row.active ? BACKGROUND_LEASE_MS : BACKGROUND_WAIT_LEASE_MS)),
+      cost: row.cost,
+      active: row.active,
+      core: row.core,
+    });
+  }
+  return rows;
+}
+
 function boundedState(raw: Partial<BudgetState> = {}): BudgetState {
   const now = Date.now();
   const timestamp = (value: number | undefined, maximum: number) =>
     typeof value === 'number' && Number.isFinite(value) ? Math.max(now, Math.min(value, now + maximum)) : now;
   return {
+    ...(raw.issuance instanceof Map ? { issuance: normalizedIssuance(raw.issuance) } : {}),
     spend: Array.isArray(raw.spend)
       ? Array.from(Array.prototype.slice.call(raw.spend, 0, MAX_SPEND_ROWS) as Spend[]).flatMap((row) => {
           if (
@@ -502,15 +565,18 @@ class IndexedSpendStorage {
 }
 
 export interface InfoBudgetStorage {
+  needsPeerRecovery?(key: string): boolean;
   readSpend?(key: string): Promise<SpendState>;
   spendSnapshot?(key: string): SpendState;
-  update<T>(key: string, change: (state: BudgetState, shared: boolean) => T): Promise<T>;
+  /** Read peerKey atomically with key; only key is written. */
+  update<T>(key: string, change: StateUpdate<T>, peerKey?: string): Promise<T>;
 }
 
 /** One origin database coordinates separate account workers without retaining account data. */
 export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
   private database?: Promise<IDBDatabase>;
   private retryAt = 0;
+  private issuanceRetryAt = 0;
   private localRevision = 0;
   private failureRevision = 0;
   private readonly localKeys = new Set<string>();
@@ -520,6 +586,9 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
   private readonly diagnostics: IndexedSpendStorage;
   constructor(private readonly factory: IDBFactory) {
     this.diagnostics = new IndexedSpendStorage(factory);
+  }
+  needsPeerRecovery(key: string): boolean {
+    return this.localKeys.has(key) || this.issuanceRetryAt > 0;
   }
   readSpend(key: string): Promise<SpendState> {
     return this.diagnostics.read(key);
@@ -556,15 +625,31 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
     });
     return attempt;
   }
-  update<T>(key: string, change: (state: BudgetState, shared: boolean) => T): Promise<T> {
+  update<T>(key: string, change: StateUpdate<T>, peerKey?: string): Promise<T> {
     return new Promise((resolve, reject) => {
       // Delivery may refuse early; the independent completion path still owns
       // connection retirement, cooldown and fallback reporting on failure.
-      void this.updateClock(key, change, reject).then(resolve, reject);
+      void this.updateClock(key, change, reject, peerKey).then(resolve, reject);
     });
   }
-  private async updateClock<T>(key: string, change: (state: BudgetState, shared: boolean) => T, refuse: (error: unknown) => void): Promise<T> {
+  private async updateClock<T>(
+    key: string,
+    change: StateUpdate<T>,
+    refuse: (error: unknown) => void,
+    peerKey?: string,
+  ): Promise<T> {
+    const issuancePool = key.startsWith(BACKGROUND_POOL_PREFIX);
     const local = () => {
+      if (issuancePool) {
+        // Per-realm staging keeps the slot and headroom checks; the last shared clock
+        // this realm saw still bounds headroom, and fallback admission costs double.
+        const clock = peerKey ? this.snapshots.get(peerKey) : undefined;
+        return memoryStorage.update(
+          key,
+          (state, shared, peer) => change(state, shared, clock && peer ? mergeState(peer, clock) : (clock ?? peer)),
+          peerKey,
+        );
+      }
       const snapshot = this.snapshots.get(key);
       if (snapshot) {
         memoryStorage.remember(key, snapshot);
@@ -573,40 +658,45 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
       this.localKeys.add(key);
       this.localRevision += 1;
       const before = memoryStorage.snapshot(key).generation;
-      return memoryStorage.update(key, change).finally(() => {
+      return memoryStorage.update(key, change, peerKey).finally(() => {
         const after = memoryStorage.snapshot(key).generation;
         if (after > before) this.unseen429.set(key, after);
       });
     };
     this.retryAt = Math.min(this.retryAt, Date.now() + STORAGE_COOLDOWN_MS);
-    if (this.retryAt > Date.now()) return local();
+    this.issuanceRetryAt = Math.min(this.issuanceRetryAt, Date.now() + STORAGE_COOLDOWN_MS);
+    if (this.retryAt > Date.now() || (issuancePool && this.issuanceRetryAt > Date.now())) return local();
     for (let attempt = 0; ; attempt++) {
       let callbackFailed = false;
       let callbackError: unknown;
       try {
         const database = await this.open();
-        this.diagnostics.prefetch(key);
+        if (!issuancePool) this.diagnostics.prefetch(key);
         if (this.retryAt > Date.now()) return local();
         const failureRevision = this.failureRevision;
         return await storageAttempt<T>((done, fail) => {
           const transaction = database.transaction('budgets', 'readwrite');
           const store = transaction.objectStore('budgets');
           const read = store.get(key);
+          const peer = peerKey ? store.get(peerKey) : undefined;
+          let applied = false;
           let value: T;
           let saved: BudgetState | undefined;
           let expired = false;
           let mergedRevision = this.localRevision;
           let recovered: { local429: number | undefined } | undefined;
-          read.onsuccess = () => {
-            if (expired) return;
+          const apply = () => {
+            if (expired || applied || read.readyState !== 'done' || (peer && peer.readyState !== 'done')) return;
+            applied = true;
             try {
               const {
                 spend: _ignoredSpend,
                 spendTruncatedUntil: _ignoredTruncation,
+                issuance: storedIssuance,
                 ...storedClock
               } = read.result ?? emptyState();
-              let state = boundedState(storedClock);
-              Object.assign(state, this.diagnostics.snapshot(key));
+              let state = boundedState(issuancePool ? { ...storedClock, issuance: storedIssuance } : storedClock);
+              if (!issuancePool) Object.assign(state, this.diagnostics.snapshot(key));
               mergedRevision = this.localRevision;
               if (this.localKeys.has(key)) {
                 // Grants reserve nothing, so recovery keeps the generation unless a fallback 429 never
@@ -623,7 +713,11 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
               }
               const changed = { ...state };
               try {
-                value = change(changed, true);
+                value = change(
+                  changed,
+                  true,
+                  peer ? boundedState({ ...peer.result, spend: undefined, spendTruncatedUntil: undefined, issuance: undefined }) : undefined,
+                );
               } catch (error) {
                 callbackFailed = true;
                 callbackError = error;
@@ -634,9 +728,16 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
               store.put(clock, key);
               // Deliver a proved deadline refusal while the clock write and its
               // timeout/abort protection continue independently.
-              if (callbackFailed && callbackError instanceof HttpPreparationError && callbackError.code === 'HTTP_PREPARATION_TIMED_OUT')
+              if (
+                callbackFailed &&
+                callbackError instanceof HttpPreparationError &&
+                callbackError.code === 'HTTP_PREPARATION_TIMED_OUT'
+              )
                 refuse(callbackError);
-              if (recovered || spend !== state.spend || spendTruncatedUntil !== state.spendTruncatedUntil)
+              if (
+                !issuancePool &&
+                (recovered || spend !== state.spend || spendTruncatedUntil !== state.spendTruncatedUntil)
+              )
                 void Promise.resolve()
                   .then(() => this.diagnostics.write(key, { spend, spendTruncatedUntil }))
                   .catch(() => undefined);
@@ -644,7 +745,10 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
               fail(error);
             }
           };
+          read.onsuccess = apply;
+          if (peer) peer.onsuccess = apply;
           transaction.oncomplete = () => {
+            if (issuancePool && saved) this.issuanceRetryAt = 0;
             if (saved) {
               const { spend: _spend, spendTruncatedUntil: _truncated, ...clock } = saved;
               this.snapshots.set(key, clock);
@@ -668,6 +772,11 @@ export class IndexedInfoBudgetStorage implements InfoBudgetStorage {
       } catch (error) {
         // Deadline/abort refusals are admission decisions, never storage failures.
         if (callbackFailed && error === callbackError) throw error;
+        if (issuancePool) {
+          this.issuanceRetryAt = Date.now() + STORAGE_COOLDOWN_MS;
+          warnBackgroundIssuanceUnavailable();
+          return local();
+        }
         void this.database?.then((database) => database.close()).catch(() => undefined);
         this.database = undefined;
         if (!callbackFailed && error instanceof StorageTimeoutError && attempt === 0) continue;
@@ -690,8 +799,10 @@ class MemoryInfoBudgetStorage implements InfoBudgetStorage {
   private save(key: string, state: BudgetState): void {
     const { spend, spendTruncatedUntil, ...clock } = state;
     this.states.set(key, clock);
-    this.spend.set(key, { spend, spendTruncatedUntil });
-    pruneSpendCache(this.spend);
+    if (!key.startsWith(BACKGROUND_POOL_PREFIX)) {
+      this.spend.set(key, { spend, spendTruncatedUntil });
+      pruneSpendCache(this.spend);
+    }
   }
   remember(key: string, snapshot: BudgetState): void {
     this.save(key, mergeState(this.snapshot(key), snapshot));
@@ -700,11 +811,11 @@ class MemoryInfoBudgetStorage implements InfoBudgetStorage {
     pruneSpendCache(this.spend);
     return boundedState({ ...this.states.get(key), ...this.spend.get(key) });
   }
-  async update<T>(key: string, change: (state: BudgetState, shared: boolean) => T): Promise<T> {
+  async update<T>(key: string, change: StateUpdate<T>, peerKey?: string): Promise<T> {
     const state = this.snapshot(key);
     this.save(key, state);
     const changed = { ...state };
-    const result = change(changed, false);
+    const result = change(changed, false, peerKey ? this.snapshot(peerKey) : undefined);
     this.save(key, changed);
     return result;
   }
@@ -948,7 +1059,7 @@ export class HyperliquidInfoBudget {
     this.owner = closedInfoOwner(owner);
   }
 
-  private update<T>(key: string, change: (state: BudgetState, shared: boolean) => T): Promise<T> {
+  private update<T>(key: string, change: StateUpdate<T>): Promise<T> {
     const boundary = key.indexOf('|egress=');
     if (boundary < 0) return this.backend.update(key, change);
     return this.updateInherited(key, key.slice(0, boundary), change);
@@ -1268,6 +1379,89 @@ export class HyperliquidInfoBudget {
         if (provenRefusal) void cleanup;
         else await cleanup;
       }
+    }
+  }
+
+  /** Park venue intents before their managed context exists; this never charges admission. */
+  async backgroundIssuance(
+    origin: string,
+    weight: number,
+    core: boolean,
+    signal: AbortSignal,
+  ): Promise<{ remainingMs(): number; release(): Promise<void> }> {
+    if (!Number.isInteger(weight) || weight < 1 || weight > 120) throw new HttpPreparationError('invalid');
+    core = core === true;
+    const id = `${dispatchRealm}:${++dispatchSequence}`;
+    // Old clients only write the clock key and cannot erase these anonymous staging leases.
+    const pool = `${BACKGROUND_POOL_PREFIX}${origin}`;
+    const forget = (state: BudgetState) => {
+      const rows = new Map(state.issuance);
+      rows.delete(id);
+      state.issuance = rows;
+    };
+    // A grant may have come from this realm's fallback pool; release both.
+    const release = async () => {
+      if (this.backend !== memoryStorage) await memoryStorage.update(pool, forget);
+      await this.backend.update(pool, forget);
+    };
+    try {
+      for (;;) {
+        signal.throwIfAborted();
+        if ((origin.includes('|egress=') && !this.inherited.has(origin)) || this.backend.needsPeerRecovery?.(origin))
+          await this.update(origin, () => undefined);
+        let waitMs = DISPATCH_POLL_MS;
+        const expiresAt = await this.backend.update(
+          pool,
+          (state, shared, clock) => {
+            if (!clock) return undefined;
+            const debt = {
+              ms: Math.max(0, clock.nextAt - Date.now()),
+              pause: clock.pausedUntil,
+              cost: admissionCost(weight, shared),
+            };
+            const now = Date.now();
+            waitMs = Math.min(
+              1000,
+              Math.max(DISPATCH_POLL_MS, debt.pause - now, debt.ms + debt.cost - BACKGROUND_DEBT_LIMIT_MS),
+            );
+            const leaseNow = issuanceNow();
+            const rows = normalizedIssuance(state.issuance, leaseNow) ?? new Map<string, Issuance>();
+            let own = rows.get(id);
+            if (!own && rows.size < MAX_BACKGROUND_ENTRIES) {
+              own = { until: leaseNow + BACKGROUND_WAIT_LEASE_MS, cost: debt.cost, active: false, core };
+              rows.set(id, own);
+            }
+            if (!own) return undefined;
+            if (own.active) return own.until;
+            let count = 0;
+            let reserved = 0;
+            let first: string | undefined;
+            for (const [key, row] of rows) {
+              if (row.active) {
+                count++;
+                reserved += row.cost;
+              } else if (!first || (row.core && !rows.get(first)!.core)) first = key;
+            }
+            // Staging leaves ordinary admission headroom; critical sends retain the full shared budget.
+            const ready =
+              first === id &&
+              count < MAX_BACKGROUND_SLOTS &&
+              debt.pause <= now &&
+              debt.ms + reserved + own.cost <= BACKGROUND_DEBT_LIMIT_MS;
+            own = { ...own, active: ready, until: leaseNow + (ready ? BACKGROUND_LEASE_MS : BACKGROUND_WAIT_LEASE_MS) };
+            rows.set(id, own);
+            state.issuance = rows;
+            return ready ? own.until : undefined;
+          },
+          origin,
+        );
+        signal.throwIfAborted();
+        if (expiresAt !== undefined) return { remainingMs: () => Math.max(0, expiresAt - issuanceNow()), release };
+        await waitUntil(Date.now() + waitMs, signal);
+      }
+    } catch (error) {
+      void release().catch(() => warnBackgroundIssuanceUnavailable());
+      throw error;
     }
   }
 

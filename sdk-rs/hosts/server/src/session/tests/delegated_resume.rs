@@ -26,6 +26,7 @@ fn resumable(
                 resume_from: from,
                 resumable: true,
                 builder_fee_policy: Default::default(),
+                blofin_broker_id: None,
             },
             out,
         ),

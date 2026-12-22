@@ -46,6 +46,9 @@ pub struct Verified {
     pub chat_handle: Option<ChatHandle>,
     pub expires_at_ms: u64,
     pub builder_fee_policy: BuilderFeePolicy,
+    /// The signed `blofinBrokerId` claim (TEAL-634): the BrokerID NX resolved from the
+    /// user's referring affiliate. Only a valid BrokerID is kept; anything else is none.
+    pub blofin_broker_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -89,9 +92,25 @@ struct Claims {
     builder_fee_exempt: serde_json::Value,
     #[serde(default)]
     builder_fee_policy_revision: serde_json::Value,
+    #[serde(default, deserialize_with = "blofin_broker_claim")]
+    blofin_broker_id: Option<String>,
     exp: u64,
-    #[serde(default)]
-    iat: serde_json::Value,
+}
+
+/// BloFin's payload `brokerId` as the venue accepts it: 1-32 ASCII alphanumerics.
+fn valid_blofin_broker_id(id: &str) -> bool {
+    (1..=32).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+/// Anything but a valid BrokerID string is none, and never refuses the token.
+fn blofin_broker_claim<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_str()
+        .filter(|id| valid_blofin_broker_id(id))
+        .map(str::to_owned))
 }
 
 fn chat_handle<'de, D: serde::Deserializer<'de>>(
@@ -150,21 +169,22 @@ impl Verifier {
         }
         let claims = decode::<Claims>(token, &self.key, &validation).ok()?.claims;
         let expires_at_ms = claims.exp.checked_mul(1000)?;
-        let valid_issuance = claims
-            .iat
-            .as_u64()
-            .is_some_and(|issued| issued != 0 && issued <= now_ms / 1000);
+        // The signed revision alone orders policies; `iat` is not compared with this
+        // host's clock, which a skewed box would turn into a silent fee-on.
         let revision = claims
             .builder_fee_policy_revision
             .as_str()
             .and_then(|revision| revision.parse().ok());
-        let builder_fee_policy = match (
-            valid_issuance,
-            claims.builder_fee_exempt.as_bool(),
-            revision,
-        ) {
-            (true, Some(exempt), Some(revision)) => BuilderFeePolicy::new(exempt, revision),
-            _ => BuilderFeePolicy::default(),
+        let builder_fee_policy = match (claims.builder_fee_exempt.as_bool(), revision) {
+            (Some(exempt), Some(revision)) => BuilderFeePolicy::new(exempt, revision),
+            (exempt, _) => {
+                if exempt.is_some() || !claims.builder_fee_policy_revision.is_null() {
+                    crate::state::Log::warn(
+                        "builder fee policy claim unconfirmed: exemption or revision missing or malformed; fees stay on",
+                    );
+                }
+                BuilderFeePolicy::default()
+            }
         };
         (!claims.user_id.is_empty() && Self::check_expiry(Some(expires_at_ms), now_ms).is_ok())
             .then_some(Verified {
@@ -172,6 +192,7 @@ impl Verifier {
                 chat_handle: claims.chat_handle,
                 expires_at_ms,
                 builder_fee_policy,
+                blofin_broker_id: claims.blofin_broker_id,
             })
     }
 }
@@ -312,13 +333,67 @@ mod tests {
         )
     }
 
+    fn broker_token(claim: Option<Value>) -> (String, u64) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut claims = json!({"userId": "auth0|opaque-user", "exp": now + 3600});
+        if let Some(claim) = claim {
+            claims["blofinBrokerId"] = claim;
+        }
+        let part = |value: Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string())
+        };
+        (
+            format!(
+                "{}.{}.unsigned",
+                part(json!({"alg":"RS256","typ":"JWT"})),
+                part(claims)
+            ),
+            now * 1000,
+        )
+    }
+
     #[test]
-    fn builder_fee_policy_requires_a_verified_issuance_time() {
+    fn a_blofin_broker_id_comes_only_from_a_signed_valid_claim() {
+        let (token, now) = broker_token(Some(json!("SyntheticAffil02")));
+        let verified = Verifier::unsigned().verify(&token, now).unwrap();
+        assert_eq!(
+            verified.blofin_broker_id.as_deref(),
+            Some("SyntheticAffil02")
+        );
+        assert!(
+            Verifier::new(PROXY_PUBLIC_KEY)
+                .unwrap()
+                .verify(&token, now)
+                .is_none(),
+            "the claim never bypasses signature verification"
+        );
+        for claim in [
+            None,
+            Some(Value::Null),
+            Some(json!("")),
+            Some(json!("bad-broker")),
+            Some(json!("A".repeat(33))),
+            Some(json!(42)),
+            Some(json!({"id": "SyntheticAffil02"})),
+        ] {
+            let (token, now) = broker_token(claim.clone());
+            let verified = Verifier::unsigned().verify(&token, now).unwrap();
+            assert_eq!(verified.user_id, "auth0|opaque-user", "{claim:?}");
+            assert_eq!(verified.blofin_broker_id, None, "{claim:?}");
+        }
+    }
+
+    #[test]
+    fn builder_fee_policy_does_not_depend_on_this_hosts_clock() {
+        // Absent, malformed, or ahead of a box whose clock runs behind NX.
         for issued_at in [None, Some(json!("invalid")), Some(json!(u64::MAX))] {
             let (token, now) =
                 exempt_token_with_revision(Some(json!(true)), issued_at, Some(json!("11")));
             let verified = Verifier::unsigned().verify(&token, now).unwrap();
-            assert_eq!(verified.builder_fee_policy, BuilderFeePolicy::default());
+            assert_eq!(verified.builder_fee_policy, BuilderFeePolicy::new(true, 11));
         }
     }
 

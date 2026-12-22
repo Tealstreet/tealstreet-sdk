@@ -1540,3 +1540,51 @@ fn missing_position_payload_revokes_completeness() {
     });
     assert!(!h.engine.store().positions_complete());
 }
+
+/// TEAL-933: orders are otherwise read every fourth census, 40 s apart.
+#[test]
+fn a_failed_order_list_after_a_reconnect_is_asked_for_in_the_next_census() {
+    let mut h = Harness::new();
+    h.load();
+    let socket = h.socket(true);
+    let login = |h: &mut Harness, socket| {
+        h.event(Event::WsOpened { socket });
+        h.event(Event::WsMessage {
+            socket,
+            text: r#"{"method":"public/auth","code":0}"#,
+        });
+    };
+    login(&mut h, socket);
+    h.event(Event::WsClosed { socket, code: 1006 });
+    let socket = reconnect_private(&mut h, socket);
+    login(&mut h, socket);
+    assert!(h.engine.store().loaded().orders_stale);
+    h.reply("get-positions", EMPTY);
+    h.reply("user-balance", BALANCE);
+    let failed = h.http("private/get-open-orders");
+    h.event(Event::HttpResponse {
+        request: failed.id,
+        response: safe_cex_engine::Response {
+            status: 403,
+            headers: "",
+            body: "denied",
+        },
+    });
+    let due = h.now + POLL_MS;
+    let timer = h
+        .actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            Action::SetTimer { timer, at_ms } if *at_ms == due => Some(*timer),
+            _ => None,
+        })
+        .expect("the next census");
+    h.now = due;
+    h.event(Event::TimerFired { timer });
+    h.reply("get-positions", EMPTY);
+    h.reply("user-balance", BALANCE);
+    h.reply("private/get-open-orders", EMPTY);
+    h.reply("advanced/get-open-orders", EMPTY);
+    assert!(!h.engine.store().loaded().orders_stale);
+}

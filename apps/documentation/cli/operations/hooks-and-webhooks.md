@@ -1,13 +1,13 @@
 ---
-title: Hooks & webhooks
+title: Local hooks
 sidebar_position: 2
 ---
 
-# Hooks & webhooks
+# Local hooks
 
-TradingView webhooks are currently unavailable in Tealstreet. A hosted replacement is coming.
+[TradingView webhooks](../recipes/webhook-from-tradingview.md) are currently unavailable in Tealstreet.
 
-## Local hooks
+## How local hooks work {#local-hooks}
 
 A hook is a registered command body that fires over HTTP when the local
 listener receives a `POST /hook/<id>` with a matching `X-Hook-Token`. The

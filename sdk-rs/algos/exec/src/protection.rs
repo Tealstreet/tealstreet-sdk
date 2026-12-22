@@ -329,17 +329,18 @@ fn breakeven(symbol: &str, args: &[String], store: &Value) -> Result<Evaluation,
         .filter(|o| o["symbol"] == target && o["type"] == "stop_market" && o["side"] == side)
         .cloned()
         .collect();
-    let mut actions = Vec::new();
-    if !stops.is_empty() {
-        actions.push(Action::Call("cancelOrders", json!([stops])));
-    }
     let order = protective(&target, side, mark, value, value, 0.);
     let tp = order["type"] == "take_profit_market";
-    actions.push(if actions.is_empty() {
-        Action::Order(order)
+    let actions = if stops.is_empty() {
+        vec![Action::Order(order)]
     } else {
-        Action::Replacement(order)
-    });
+        // An order we would refuse ourselves must not cost the position its stops.
+        prepare_order(order.clone(), store)?;
+        vec![
+            Action::Call("cancelOrders", json!([stops])),
+            Action::Replacement { order, stops },
+        ]
+    };
     let suffix = offset
         .map(|s| format!(" (break-even {base}, offset {s})"))
         .unwrap_or_default();

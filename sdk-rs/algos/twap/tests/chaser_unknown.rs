@@ -9,8 +9,10 @@ use safe_cex_algo_twap::factory::TwapFactory;
 use safe_cex_algos::{AccountPort, AlgoCx, AlgoStore, Change, CommandFuture, Scope};
 use safe_cex_chaser::ChaserBook;
 use safe_cex_engine::engine::{Command, CommandId};
-use safe_cex_engine::error::{ErrorKind, Outcome, VenueError};
-use safe_cex_engine::model::{Limits, Market, MinMax, Precision, Ticker};
+use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, VenueError};
+use safe_cex_engine::model::{
+    Limits, Market, MinMax, Order, OrderSide, OrderStatus, OrderType, Precision, Ticker,
+};
 use safe_cex_engine::write_plan::{Element, ElementResult, WritePlan};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -27,6 +29,7 @@ struct Port {
     emits: RefCell<Vec<(String, Value)>>,
     placement_error: RefCell<Option<VenueError>>,
     cancel_error: RefCell<Option<VenueError>>,
+    capacity_split: Cell<bool>,
 }
 
 impl AccountPort for Port {
@@ -44,6 +47,34 @@ impl AccountPort for Port {
     }
 
     fn command(&self, command: Command) -> CommandFuture {
+        if self.capacity_split.get() {
+            let cancel_id = match &command {
+                Command::CancelOrders { ids, .. } => Some(ids[0].as_str()),
+                Command::CancelOrdersWithSymbols { orders, .. } => Some(orders[0].id.as_str()),
+                _ => None,
+            };
+            let delay = cancel_id == Some("second");
+            let reply =
+                match (&command, cancel_id) {
+                    (Command::PlaceOrders { .. }, _) => {
+                        Ok(r#"["first","second","third","fourth"]"#.into())
+                    }
+                    (_, Some("first" | "fourth")) => Err(VenueError::new("Phemex trading is busy")
+                        .kind(ErrorKind::RateLimited)
+                        .outcome(Outcome::NotSent)
+                        .cause_code(ErrorCause::PhemexTradingCapacity)),
+                    (_, Some("second")) => Err(VenueError::new("Lost the cancel acknowledgement")
+                        .outcome(Outcome::Unknown)),
+                    _ => Ok("[]".into()),
+                };
+            self.commands.borrow_mut().push(command);
+            return Box::pin(async move {
+                if delay {
+                    tokio::time::sleep(Duration::from_millis(1_000)).await;
+                }
+                reply
+            });
+        }
         let reply = match &command {
             Command::PlaceOrders { command, .. } => self
                 .placement_error
@@ -344,6 +375,116 @@ async fn cancellation_case(kind: Option<ErrorKind>) {
                         .any(|(op, _)| op == "twap:outcome")
                 );
             }
+            cx.scope.dispose();
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn phemex_twap_deadline_retains_siblings_after_capacity_refusal() {
+    LocalSet::new()
+        .run_until(async {
+            let _clock = ClockGuard::new();
+            let (port, cx, factory) = fixture();
+            port.store.borrow_mut().venue = "phemex".into();
+            port.capacity_split.set(true);
+            start(&factory);
+            advance(6_000).await;
+            let commands = port.commands.borrow();
+            let ids: Vec<_> = commands
+                .iter()
+                .filter_map(|command| match command {
+                    Command::CancelOrders { ids, .. } => Some(ids[0].as_str()),
+                    Command::CancelOrdersWithSymbols { orders, .. } => Some(orders[0].id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ids, ["first", "second", "third", "fourth"]);
+            drop(commands);
+            assert_eq!(port.placements(), 1);
+            assert!(factory.active_twaps("a").is_empty());
+            for id in ["first", "second", "third", "fourth"] {
+                assert!(
+                    port.emits
+                        .borrow()
+                        .iter()
+                        .any(|(op, data)| (op == "warning" || op == "error")
+                            && data.as_str().is_some_and(|message| message.contains(id)))
+                );
+            }
+            assert!(port.emits.borrow().iter().any(|(op, data)| {
+                op == "warning"
+                    && data
+                        .as_str()
+                        .is_some_and(|message| message.contains("third may still be open"))
+            }));
+            cx.scope.dispose();
+        })
+        .await;
+}
+
+/// A sibling whose cancel answered, and whose row then ends, is not reported possibly open.
+#[tokio::test(start_paused = true)]
+async fn phemex_twap_deadline_does_not_warn_for_a_sibling_seen_cancelled() {
+    LocalSet::new()
+        .run_until(async {
+            let _clock = ClockGuard::new();
+            let (port, cx, factory) = fixture();
+            port.store.borrow_mut().venue = "phemex".into();
+            port.capacity_split.set(true);
+            start(&factory);
+            let third_cancelled = |port: &Port| {
+                port.commands.borrow().iter().any(|command| match command {
+                    Command::CancelOrders { ids, .. } => ids[0] == "third",
+                    Command::CancelOrdersWithSymbols { orders, .. } => orders[0].id == "third",
+                    _ => false,
+                })
+            };
+            for _ in 0..60 {
+                if third_cancelled(&port) {
+                    break;
+                }
+                advance(100).await;
+            }
+            assert!(third_cancelled(&port));
+            // Its private frame lands just after the cancel answered.
+            port.store.borrow_mut().orders.push(Order {
+                id: "third".into(),
+                parent_id: None,
+                status: OrderStatus::Canceled,
+                symbol: "BTCUSDT".into(),
+                kind: OrderType::Limit,
+                side: OrderSide::Buy,
+                price: 100.0,
+                amount: 1.0,
+                filled: 0.0,
+                remaining: 1.0,
+                reduce_only: false,
+                close: None,
+                client_order_id: None,
+                time_in_force: None,
+                last_update: 0.0,
+                trigger_type: None,
+                take_profit: None,
+                stop_loss: None,
+                extra: None,
+            });
+            advance(6_000).await;
+            assert!(factory.active_twaps("a").is_empty());
+            let emits = port.emits.borrow();
+            assert!(!emits.iter().any(|(_, data)| {
+                data.as_str()
+                    .is_some_and(|message| message.contains("third may still be open"))
+            }));
+            for id in ["first", "second", "fourth"] {
+                assert!(
+                    emits
+                        .iter()
+                        .any(|(op, data)| (op == "warning" || op == "error")
+                            && data.as_str().is_some_and(|message| message.contains(id)))
+                );
+            }
+            drop(emits);
             cx.scope.dispose();
         })
         .await;

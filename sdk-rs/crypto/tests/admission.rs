@@ -100,6 +100,10 @@ fn closed_statement_codec_and_non_transaction_messages() {
     assert!(!proof.current_at(16_001, 15_000));
     assert!(!proof.current_at(999, 15_000));
     assert!(!proof.current_at(u64::MAX, 15_000));
+    assert!(proof.current_within(500, 15_000, 500));
+    assert!(!proof.current_within(499, 15_000, 500));
+    assert!(!proof.current_within(16_001, 15_000, 500));
+    assert!(!proof.current_within(u64::MAX, 15_000, u64::MAX));
     let ed = proof.message(Family::Ed25519);
     assert!(ed.starts_with(b"tealstreet/admission/ed25519/v1\0"));
     assert!(!ed.starts_with(b"instruction="));
