@@ -528,6 +528,8 @@ impl Users {
             if state.rebalance_start_token.as_deref() != Some(intent.attempt.start_token.as_str()) {
                 return Err("stale-start-token");
             }
+            // A delayed delivery must not create a latch after this refusal.
+            state.rebalance_start_token = None;
             if protect_residents {
                 if has_retained_resident() {
                     return Err("delegated-resident");
@@ -536,7 +538,6 @@ impl Users {
                     return Err("live-socket");
                 }
             }
-            state.rebalance_start_token = None;
             state.drain = Some(Drain {
                 id: crate::accounts::resume_id(),
                 started: Instant::now(),
@@ -1654,6 +1655,40 @@ mod resident_movement_guard_tests {
     use super::*;
 
     #[tokio::test]
+    async fn rebalance_start_protected_refusals_spend_the_token() {
+        for retained in [false, true] {
+            let users = Users::default();
+            let socket = users.reserve_socket("fixture").unwrap();
+            let list = users.list().unwrap();
+            let token = list["users"][0]["rebalanceStartToken"].as_str().unwrap();
+            let start = |has_retained| {
+                users.start_rebalance(
+                    "fixture",
+                    DEFAULT_CAP_MS,
+                    true,
+                    RebalanceAttempt {
+                        boot_id: "boot".into(),
+                        start_token: token.into(),
+                        attempt_id: "attempt".into(),
+                    },
+                    || has_retained,
+                )
+            };
+            let reason = if retained {
+                "delegated-resident"
+            } else {
+                "live-socket"
+            };
+            assert_eq!(start(retained), Err(reason));
+            let next = users.list().unwrap();
+            assert_ne!(next["users"][0]["rebalanceStartToken"], token);
+            drop(socket);
+            assert_eq!(start(false), Err("stale-start-token"));
+            assert!(users.status("fixture")["drainId"].is_null());
+        }
+    }
+
+    #[tokio::test]
     async fn rebalance_start_replays_original_intent_after_legacy_protection() {
         let users = Users::default();
         let socket = users.reserve_socket("fixture").unwrap();
@@ -1781,7 +1816,7 @@ mod resident_movement_guard_tests {
     }
 
     #[tokio::test]
-    async fn a_protected_refusal_installs_nothing_and_keeps_the_token_for_a_later_retry() {
+    async fn a_protected_refusal_requires_a_fresh_token_for_a_later_start() {
         for refusal in ["live-socket", "delegated-resident"] {
             let users = Users::default();
             let mut socket = Some(users.reserve_socket("fixture").unwrap());
@@ -1790,24 +1825,25 @@ mod resident_movement_guard_tests {
             if resident {
                 socket = None;
             }
-            let start = |resident| {
+            let start = |token: &str, resident| {
                 users.start_rebalance(
                     "fixture",
                     DEFAULT_CAP_MS,
                     true,
-                    rebalance_attempt(&token),
+                    rebalance_attempt(token),
                     move || resident,
                 )
             };
-            assert_eq!(start(resident), Err(refusal));
+            assert_eq!(start(&token, resident), Err(refusal));
             assert!(users.status("fixture")["drainId"].is_null());
-            if socket.is_some() {
-                assert_eq!(inventory_token(&users, "fixture"), token);
-            }
+            let socket = socket.unwrap_or_else(|| users.reserve_socket("fixture").unwrap());
+            let fresh = inventory_token(&users, "fixture");
+            assert_ne!(fresh, token);
             drop(socket);
+            assert_eq!(start(&token, false), Err("stale-start-token"));
             assert!(
-                start(false).is_ok(),
-                "{refusal}: the same token succeeds once clear"
+                start(&fresh, false).is_ok(),
+                "{refusal}: a fresh token succeeds once clear"
             );
         }
     }

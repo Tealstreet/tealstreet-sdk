@@ -401,6 +401,8 @@ export const WORKER_OPTIONAL_METHODS = [
   'refreshAccountSettings',
   // ...and, while it holds an uncertain write, for orders from a fresh read.
   'refreshAccountOrders',
+  // Account shutdown closes order admission on the engine that sends the writes.
+  'stopAcceptingNewOrders',
 ] as const;
 
 const WORKER_READ_METHODS: ReadonlySet<string> = new Set([
@@ -432,6 +434,8 @@ const WORKER_READ_METHODS: ReadonlySet<string> = new Set([
   'fetchOptionChain',
   'fetchOptionChains',
   'fetchAccountGreeks',
+  // Closes local order admission; it sends nothing to the venue.
+  'stopAcceptingNewOrders',
 ]);
 
 /** Worker RPCs that dispatch venue writes: an interrupted one has an unknown outcome. */

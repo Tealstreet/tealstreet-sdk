@@ -125,7 +125,29 @@ Trading validation and compensating writes follow the legacy TS adapter.
 Normal split lots and grouped rows do not gain a whole-plan native min/max gate;
 legacy partial-placement cases remain known issues. Existing zero-size and
 trigger shape/provenance checks remain in the venue driver. Unknown
-stored protection references normalize to the TS default `last`.
+stored protection references normalize to the TS default `last`, which is
+BloFin's own default for a row that reports none, so an edit never moves an
+existing stop off its real source.
+
+A fresh standalone or conditional attached stop loss defaults to mark when the
+caller omits a trigger source (TEAL-755); take-profits keep last. A standalone
+stop or take-profit takes its leg source, then its own `triggerType`, which names
+only its own leg. Explicit TP/SL sources are sent for entry brackets; an entry
+bracket with no chosen source sends none. A replacement, with or without a stored
+source, keeps master's `last` for a source it cannot carry over.
+Order snapshots and private stream rows publish the venue-reported sources,
+including on an entry's attached legs, so an edit carries a reported mark. A
+TP/SL leg's source is only its per-leg field: live (2026-12-18, DOGE-USDT), the
+`orders-algo` push for a mark stop read `slTriggerPriceType` `mark` beside a
+generic `triggerPriceType` `last`. A later stream or snapshot row that omits an
+unchanged leg's source keeps the one that leg's own latest row reported; a
+carried source is not read-back proof for an edit. A guarded replacement's cancel
+must clear every one of master's own reference for the leg (a carried copy reads
+as last), the reference the replacement sends, and last when the entry's source
+was carried, at planning and at the final send. A merged leg sends
+`last` for an unrecognised source. See
+[BloFin's trading API](https://docs.blofin.com/index.html#trading).
+
 PARITY-EXCEPTION (AGT-46): TS refused reduce-only triggers; the port sends them
 on order-algo with the documented string `reduceOnly: "true"` and lists reduce-only
 trigger rows as reduce-only Conditionals. Close-only and non-GTC triggers stay refused.
@@ -140,6 +162,57 @@ overshoot: amount 6 with those bounds yields `[3,3,1]`.
 `WritePlan` reports per-element outcomes without selecting execution policy.
 The existing native amendment fast path retains its cancel/re-place fallback
 for a surviving TP/SL sibling after a definite refusal or failed verification.
+A cancel that removes a TP/SL leg it puts back (a sibling of a cancelled leg, or
+the held opposite leg a full-position placement merges) is re-checked when it is
+released: the kept leg must still be open on the same side at the same trigger, size
+and caller, in the same position, with the same source and execution price. Otherwise
+the cancel is refused before it is sent (TEAL-868). A row that already ended keeps its
+status when the cancel is issued, so the check sees it. Each cancel chunk checks the
+legs it and the chunks still queued remove; an earlier chunk's legs already read
+cancelled. Each chunk's put-backs go right after it, before the next chunk, so a later
+chunk's refusal or failure leaves the earlier legs restored. Cancel chunks go in
+master's order and placements in master's order, interleaved: a placement goes once
+every chunk up to the one whose legs it puts back has gone, and a chunk never overtakes
+an earlier one. A replaced plain order's read-back follows its cancel, before any
+put-back, after the same pause master leaves it: every later chunk's pause. Cancel bodies stay master's byte for byte. When a full-position merge's held
+opposite legs fall in different cancel chunks, its first chunk is treated like a chunk
+that failed in master's order: the chunks before it go as master sends them, it and
+every later chunk are withheld whole, with each merge that needs one of them, and
+placements that put no held leg back still go. Every ending of the command then names
+the withheld symbols, beside any venue error; when only withheld work remains, nothing
+is sent. When the command stops early (a later chunk's kept leg changed, at issue or at
+release, or BloFin refuses a chunk or a placement outright), every queued placement that
+needs no unsent chunk still goes, in master's order: independent orders, and put-backs
+whose held legs BloFin acknowledged cancelling: every row of an envelope-0 answer, as
+master's success path reads it (except a refused row's own sibling put-back, below), and
+the accepted rows of a partly refused chunk. Only
+placements needing an unsent or refused cancel are dropped. An unknown outcome sends
+nothing more. Every ending of a command that cancels held legs or withheld merges gives
+one account, composed from the job's own journal as it ends (`Job::account`): the withheld
+merges, each definite refusal the journal settled with its reason, then every order never
+sent. A placement row is named by its symbol (BloFin refused it, or it never left: refused
+at release, unprepared, unsigned or over the host's request budget, which always settles
+`NotSent`); a cancel row by its reason alone. BloFin's text enters every reason through
+`venue_reason`: spaces and trailing stops trimmed, and "code N" when nothing is left. An
+accepted or unknown row is never named, and an amend's refusal is left to its fallback. The
+engine-sealed unknown terminal (staged through `present_plan_failure`), BloFin's own
+unknown and definite terminals and the preflight terminal all use it;
+`every_terminal_names_each_failed_and_unsent_order` checks it over each fault at each
+request attempt, against the terminal's journal.
+
+Cancelling one leg of a TP/SL order puts its other leg back as a new order. When BloFin
+definitely refuses that order's cancel row, even under envelope `0`, the order still rests,
+so its put-back is dropped, settled `NotSent`, and the command fails (TEAL-892). Put-backs
+for confirmed rows still go. An unknown row is not a refusal: it halts the job as unknown.
+Two cases keep master's put-back even after a refusal, since a duplicate beats no stop: an
+accepted `amend-tpsl` whose read-back does not show the kept leg, and a `PlaceOrders` merge,
+whose one row also carries the caller's new leg.
+
+This fencing and ordering keep a two-part invariant against the master it replaced
+(TEAL-868): every request is one master plans and sends on its success path for the
+same plan, with the same body; and the position is never left with fewer protective
+orders than master would leave.
+
 Fallback steps are registered in the same journal, while unused branches remain
 notSent. Master's original-order protective put-back requires a proven refusal
 and no accepted replacement IDs: protective put-back kept per Sam's decision,
@@ -151,8 +224,21 @@ engine classification, reconciliation fences, custody and signing remain intact.
 After-failure dispatch follows the legacy TS envelope/message rules: normal
 batches stop on a non-success row message; TP/SL children and normal/TP-SL
 cancels continue after definite row refusals under envelope `0`. Trigger row
-failures and failing envelopes stop. `WritePlan::record` only reports outcomes;
-it neither validates payloads nor grants or refuses dispatch.
+failures and failing envelopes stop. A TP/SL row refused under envelope `0` (code
+`102014`, `tpslId:"0"`) still lets the rest go, then fails the command with BloFin's
+reason instead of an empty success (TEAL-954). On `order-tpsl`, an exact
+`102114` in an HTTP success reply to a size `-1` placement proves a duplicate
+refusal only when there is no acceptance evidence or conflicting row identity
+(TEAL-969). A TP/SL placement acknowledgement requires the exact submitted
+`clientOrderId`. A partial-success batch retains each confirmed, correlated
+placement in the journal, even if another row has no usable order ID.
+A put-back definitely refused (a row under
+envelope `0`, an error envelope or HTTP refusal, or refused before release) after BloFin
+cancelled its held leg leaves that leg gone unless another accepted put-back carried it.
+Every definite terminal then keeps its account, adds the gone note once and marks the error
+unprotected; an unknown one, engine-sealed or not, adds the note only.
+`WritePlan::record` only reports outcomes; it neither validates payloads nor grants or
+refuses dispatch.
 
 PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08; Sam to verify,
 doc #3355). The shared engine halts further writes for the action after a genuine
@@ -214,6 +300,11 @@ any row. Internal, blank, unlisted and rate-limit error envelopes make every row
 Unknown, even a matching refusal, acceptance or already-gone row. They apply no
 row acknowledgement to the Store and cannot authorize put-back or replacement.
 Success code `0` and aggregate status codes `1`/`2` retain their row semantics.
+Normal placement batches attribute rows by exact `clientOrderId`. Confirmed
+rows survive shortened or reordered replies, and unmatched requests stay Unknown.
+Repeated acknowledgements for one placement keep its ID once. Conflicting rows
+for one client ID leave that placement Unknown. Unattributed rows make the batch
+Unknown and stop serial dispatch while keeping confirmed placements.
 An uncertain error envelope emits one `order.outcome_unknown` event alongside
 the existing logical child-failure report and its per-element journal.
 
