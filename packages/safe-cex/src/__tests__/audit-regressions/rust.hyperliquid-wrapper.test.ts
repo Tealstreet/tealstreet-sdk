@@ -48,8 +48,13 @@ const placement = (overrides: Partial<PlaceOrderOpts> = {}): PlaceOrderOpts => (
   ...overrides,
 });
 
+type ReferralAnswer = { result: unknown } | { error: string };
+
 // Exercise the real JS host's command/result protocol without building WASM.
-const fixture = (options: Partial<ExchangeOptions> = {}) => {
+const fixture = (
+  options: Partial<ExchangeOptions> = {},
+  referral: () => ReferralAnswer = () => ({ result: 'alreadySet' }),
+) => {
   const result = vi.fn((_command: Record<string, unknown>): unknown => []);
   const commands: Array<Record<string, unknown>> = [];
   // Startup's own referral command, kept apart from the per-call commands each test pins.
@@ -63,7 +68,16 @@ const fixture = (options: Partial<ExchangeOptions> = {}) => {
       // not part of the native command these regressions compare.
       const { timeoutMs: _wait, ...command } = JSON.parse(json);
       if (command.op === 'setTickerSymbols' || command.op === 'setPollScale') return noActions();
-      (command.op === 'ensureReferrer' ? referrals : commands).push(command);
+      if (command.op === 'ensureReferrer') {
+        referrals.push(command);
+        const answer = referral();
+        return JSON.stringify([
+          'error' in answer
+            ? { op: 'done', command: command.command, error: answer.error }
+            : { op: 'done', command: command.command, result: JSON.stringify(answer.result) },
+        ]);
+      }
+      commands.push(command);
       return JSON.stringify([{ op: 'done', command: command.command, result: JSON.stringify(result(command)) }]);
     },
     takeFrame: () =>
@@ -109,25 +123,58 @@ const fixture = (options: Partial<ExchangeOptions> = {}) => {
 
 describe('Rust Hyperliquid wrapper', () => {
   const exchanges: RustEngineExchange[] = [];
-  const setup = (options: Partial<ExchangeOptions> = {}) => {
-    const f = fixture(options);
+  const setup = (options: Partial<ExchangeOptions> = {}, referral?: () => ReferralAnswer) => {
+    const f = fixture(options, referral);
     exchanges.push(f.exchange);
     return f;
   };
   afterEach(() => {
     exchanges.splice(0).forEach((exchange) => exchange.dispose());
+    vi.restoreAllMocks();
   });
 
-  it('asks the engine once per start to set the referral code', async () => {
-    const { exchange, referrals } = setup();
+  /** The referral retries scheduled so far: `setTimeout` calls at the retry delay. */
+  const referralRetries = (timeouts: { mock: { calls: unknown[][] } }) =>
+    timeouts.mock.calls.filter((call) => call[1] === 10_000).map((call) => call[0] as () => void);
+
+  it('asks for the referral code at start, again while the engine answers pending, and stops at its answer', async () => {
+    const timeouts = vi.spyOn(globalThis, 'setTimeout');
+    const answers: ReferralAnswer[] = [{ result: 'pending' }, { result: 'pending' }, { result: 'set' }];
+    const { exchange, referrals } = setup({}, () => answers.shift() ?? { result: 'skipped' });
     await exchange.start();
-    await vi.waitFor(() => expect(referrals).toHaveLength(1));
-    expect(referrals[0]).toMatchObject({ op: 'ensureReferrer' });
+    // Sent as startup completes: a late send would still be missed by the negative tests below.
+    expect(referrals).toEqual([{ op: 'ensureReferrer', command: expect.any(Number) }]);
+    for (const asked of [2, 3]) {
+      await vi.waitFor(() => expect(referralRetries(timeouts)).toHaveLength(asked - 1));
+      referralRetries(timeouts).at(-1)!();
+      expect(referrals).toHaveLength(asked);
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(referralRetries(timeouts)).toHaveLength(2);
   });
 
-  it('sends no referral command from a public-only account', async () => {
-    const { exchange, referrals } = setup({ key: '', secret: '', publicDataOnly: true });
+  it('keeps a refused referral write silent: no error event and no warning', async () => {
+    const { exchange, referrals } = setup({}, () => ({
+      error: 'Hyperliquid setReferrer rejected: Referrer already set',
+    }));
+    const errors = vi.fn();
+    const warnings = vi.fn();
+    exchange.on('error', errors);
+    exchange.on('warning', warnings);
     await exchange.start();
+    expect(referrals).toHaveLength(1);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(errors).not.toHaveBeenCalled();
+    expect(warnings).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { name: 'a public-only account', options: { key: '', secret: '', publicDataOnly: true } },
+    { name: 'a worker mirror', options: { workerMirror: true } },
+  ])('sends no referral command from $name', async ({ options }) => {
+    const { exchange, referrals } = setup(options as Partial<ExchangeOptions>);
+    await exchange.start().catch(() => undefined);
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(referrals).toEqual([]);
   });

@@ -216,6 +216,9 @@ const SOURCE_ORDERS_SLACK_MS = 500;
 const UNSYNCED_FENCE_GRACE_MS = 30_000;
 /** TS replaces `balance.info` on each REST balance tick; the engine caches the same payload. */
 const BALANCE_INFO_SYNC_MS = 2_000;
+/** `ensureReferrer` answers `pending` until its read lands and trading is quiet: ask again, a bounded number of times. */
+const REFERRER_RETRY_MS = 10_000;
+const REFERRER_TRIES = 30;
 // ApeX and KuCoin Spot retain their existing getAccount command aliases below.
 const orderlyClientOrderIdRule = patternClientOrderIdRule('Orderly', /^(?!-)[\x00-\x09\x0b\x0c\x0e-\x7f]{1,36}$/);
 const bitgetClientOrderIdRule = patternClientOrderIdRule('Bitget', /^[.A-Z:/a-z0-9_-]{1,32}$/, {
@@ -892,6 +895,7 @@ export class RustEngineExchange extends BaseExchange {
   private readonly startupWaiters = new Set<() => void>();
   private flushTimers: Array<ReturnType<typeof setInterval>> = [];
   private socketHealthTimer?: ReturnType<typeof setTimeout>;
+  private referrerTimer?: ReturnType<typeof setTimeout>;
   private socketHealthClock?: () => number;
   private privateSocketInitialized = false;
   private readonly bookListeners = new Map<string, Map<number, (book: OrderBook) => void>>();
@@ -2991,15 +2995,28 @@ export class RustEngineExchange extends BaseExchange {
       void this.syncLighterTier();
       this.flushTimers.push(setInterval(() => void this.syncLighterTier(), LIGHTER_TIER_SYNC_MS));
     }
-    // Once per start, from the engine that owns the account; it sends at most one
-    // setReferrer and logs any refusal itself, so a failure here is silent.
+    // Only the engine that reads and signs for the account; it sends at most one setReferrer.
     if (this.capabilityRecord?.referrer && !this.isPublicDataOnly && !this.frameFed && !this.isWorkerMirror) {
-      void this.command({ op: 'ensureReferrer' }, { report: false }).catch(() => undefined);
+      this.ensureReferrer(REFERRER_TRIES);
     }
     // Interval only: a background read never interleaves with the caller's first commands.
     if (this.capabilityRecord?.balanceInfo && !this.isPublicDataOnly) {
       this.flushTimers.push(setInterval(() => void this.syncBalanceInfo(), BALANCE_INFO_SYNC_MS));
     }
+  };
+
+  /** Unreported: a write no user asked for must never surface its failure. */
+  private ensureReferrer = (tries: number) => {
+    this.referrerTimer = undefined;
+    if (this.isDisposed) return;
+    this.command<string>({ op: 'ensureReferrer' }, { report: false }).then(
+      (answer) => {
+        if (answer !== 'pending' || tries <= 1 || this.isDisposed) return;
+        this.referrerTimer = setTimeout(() => this.ensureReferrer(tries - 1), REFERRER_RETRY_MS);
+        this.referrerTimer.unref?.();
+      },
+      () => undefined,
+    );
   };
 
   /** Native queries publish their balance metadata in the following SCXF flush. */
@@ -5113,6 +5130,8 @@ export class RustEngineExchange extends BaseExchange {
     this.stopPollingConfig = undefined;
     clearTimeout(this.socketHealthTimer);
     this.socketHealthTimer = undefined;
+    clearTimeout(this.referrerTimer);
+    this.referrerTimer = undefined;
     this.socketHealthClock = undefined;
     this.privateSocketInitialized = false;
     this.flushTimers.forEach(clearInterval);
