@@ -2765,6 +2765,49 @@ mod tests {
             .await;
     }
 
+    /// Review D2 (PR #4482): the native gap opens BEFORE the resident's confirmation read
+    /// starts, and the port has not yet projected it (it still shows a current list). The check
+    /// must fail, and a resident write planned on that projection must be refused unsent.
+    #[tokio::test(flavor = "current_thread")]
+    async fn review_a_gap_the_projection_has_not_seen_blocks_release_and_writes() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (account, _inbox) = crate::accounts::testing::account_on(
+                    OrderGap,
+                    ("A", "main", "bybit"),
+                    None,
+                    "fingerprint".into(),
+                    Arc::new(Running::new(Arc::new(tokio::sync::watch::channel(0).0))),
+                );
+                let port = Rc::new(test_port(&account));
+                let _client = account.handle.join(5, false).await.unwrap();
+                let current = read_projection(&account.handle).await.unwrap();
+                assert!(current.0.loaded.orders && !current.0.loaded.orders_stale);
+                port.apply(current, Vec::new(), false);
+                assert!(account.handle.command(
+                    5,
+                    Command::Venue {
+                        command: 1,
+                        action: safe_cex_engine::VenueAction::CancelAccountOrders,
+                    },
+                ));
+                // The port still projects the pre-gap current list.
+                assert!(
+                    port.store
+                        .borrow()
+                        .loaded
+                        .is_some_and(|l| l.orders && !l.orders_stale)
+                );
+                assert!(
+                    !resident_order_check(&port)().await,
+                    "a hold was confirmed on a projection that predates the native gap"
+                );
+                let view = port.order_view.get();
+                assert!(!account.handle.confirms_order_view(view).await);
+            })
+            .await;
+    }
+
     /// CodeRabbit (#4417): the native host refuses a command it never queued (its pending limit,
     /// its command IDs exhausted) with an `error` notice naming it. The port settles a resident
     /// write's `NotSent`, not after a 60 s wait as an unknown. A duplicate ID names an earlier

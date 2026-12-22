@@ -1163,3 +1163,284 @@ fn a_list_asked_for_behind_an_unfinished_write_never_overrules_its_answer() {
         );
     }
 }
+
+// ---- Independent review fixtures (PR #4482, not for merge) ----
+
+fn review_reconnect(h: &mut Harness) {
+    let old = h.socket();
+    h.event(Event::WsClosed {
+        socket: old,
+        code: 1006,
+    });
+    h.advance(h.now + 10_000.);
+    assert_ne!(h.socket(), old, "reconnected");
+    h.open();
+    h.message(AUTHED);
+}
+
+fn review_open(h: &Harness) -> bool {
+    h.e.store()
+        .order("one")
+        .is_some_and(|o| o.status == OrderStatus::Open)
+}
+
+fn v(n: u64) -> String {
+    format!("17000000000000000{n:02}")
+}
+
+fn at_version(row: &str, n: u64) -> String {
+    row.replace("1700000000000000001", &v(n))
+}
+
+/// Review P1: a reconnect snapshot whose cancelled copy is OLDER than the known working version
+/// cannot end the order or cover the list; a later covering snapshot does.
+#[test]
+fn review_reconnect_snapshot_with_an_older_cancelled_copy_stays_stale() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{}]}}"#,
+        at_version(ORDER, 5)
+    ));
+    assert!(!h.e.store().loaded().orders_stale);
+    review_reconnect(&mut h);
+    let older_cancel =
+        at_version(ORDER, 3).replace(r#""ordStatus":"New""#, r#""ordStatus":"Canceled""#);
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{older_cancel}]}}"#
+    ));
+    assert!(
+        h.e.store().loaded().orders_stale,
+        "a lagging copy cannot cover"
+    );
+    assert!(
+        review_open(&h),
+        "the working order must not vanish (Auto SL would re-place)"
+    );
+    // and a newer readable cancel does end it with a current list
+    review_reconnect(&mut h);
+    let newer_cancel =
+        at_version(ORDER, 6).replace(r#""ordStatus":"New""#, r#""ordStatus":"Canceled""#);
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{newer_cancel}]}}"#
+    ));
+    assert!(!h.e.store().loaded().orders_stale);
+    assert!(!review_open(&h));
+}
+
+/// Review P2: repeated incomplete reconnect snapshots keep the list stale on every retry, keep the
+/// last covered rows, back off, and the first clean snapshot restores freshness.
+#[test]
+fn review_socket_retries_never_mark_an_incomplete_snapshot_current() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    review_reconnect(&mut h);
+    let unreadable = snapshot(1)
+        .replace("one", "unread-stop")
+        .replace("Limit", "Stop")
+        .replace("New", "UntriggeredV2");
+    let mut reconnect_at = Vec::new();
+    for _ in 0..4 {
+        h.message(&unreadable);
+        assert!(h.e.store().loaded().orders_stale);
+        assert!(review_open(&h), "last covered rows kept");
+        let before = h.socket();
+        let started = h.now;
+        let mut waited = 0.;
+        while h.socket() == before {
+            waited += 1_000.;
+            assert!(waited < 200_000., "no retry after {started}");
+            h.advance(started + waited);
+        }
+        reconnect_at.push(h.now - started);
+        h.open();
+        h.message(AUTHED);
+    }
+    assert!(
+        reconnect_at.windows(2).all(|w| w[1] >= w[0]),
+        "retries back off: {reconnect_at:?}"
+    );
+    h.message(r#"{"type":"snapshot","sequence":1,"orders_p":[]}"#);
+    assert!(!h.e.store().loaded().orders_stale);
+    assert!(h.e.store().order("one").is_none());
+}
+
+/// Review P3a: replacement packets out of order: the successor (newer native version) lands
+/// first, the replace marker (older) after it. The marker must not reopen a gap or drop the order.
+#[test]
+fn review_late_replace_marker_after_its_successor_is_ignored() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    let successor = at_version(ORDER, 3)
+        .replace(
+            r#""ordStatus":"New""#,
+            r#""ordStatus":"New","execStatus":"ReAdded""#,
+        )
+        .replace("69000", "69100");
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":2,"orders_p":[{successor}]}}"#
+    ));
+    let marker = at_version(&replaced_out_order(), 2);
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":3,"orders_p":[{marker}]}}"#
+    ));
+    assert!(review_open(&h));
+    assert_eq!(h.e.store().order("one").unwrap().price, 69100.);
+}
+
+/// Review P3b: marker first, then an OLDER plain cancel of the same id in the next packet. The
+/// cancel must not end the order while the replacement is unresolved.
+#[test]
+fn review_older_cancel_after_a_replace_marker_cannot_end_the_order() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{}]}}"#,
+        at_version(ORDER, 1)
+    ));
+    let marker = at_version(&replaced_out_order(), 3);
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":2,"orders_p":[{marker}]}}"#
+    ));
+    assert!(h.e.store().loaded().orders_stale);
+    let older = at_version(ORDER, 2).replace(r#""ordStatus":"New""#, r#""ordStatus":"Canceled""#);
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":3,"orders_p":[{older}]}}"#
+    ));
+    assert!(h.e.store().loaded().orders_stale);
+    assert!(
+        review_open(&h),
+        "an older cancel cannot prove the replaced order gone"
+    );
+}
+
+/// Review P3c: marker, then its ReAdded successor in a SEPARATE incremental packet. Records whether
+/// the list becomes current again without a reconnect (liveness: Auto SL waits while stale).
+#[test]
+fn review_split_replace_packets_resolve_without_a_reconnect() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    let socket = h.socket();
+    let marker = at_version(&replaced_out_order(), 2);
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":2,"orders_p":[{marker}]}}"#
+    ));
+    assert!(h.e.store().loaded().orders_stale);
+    let successor = at_version(ORDER, 3)
+        .replace(
+            r#""ordStatus":"New""#,
+            r#""ordStatus":"New","execStatus":"ReAdded""#,
+        )
+        .replace("69000", "69100");
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":3,"orders_p":[{successor}]}}"#
+    ));
+    assert!(review_open(&h));
+    assert_eq!(h.e.store().order("one").unwrap().price, 69100.);
+    eprintln!(
+        "review P3c: stale after split replace = {}, socket unchanged = {}",
+        h.e.store().loaded().orders_stale,
+        h.socket() == socket
+    );
+}
+
+/// Review P4: a versionless cancel on the LIVE incremental stream ends a known order and leaves a
+/// current list; a versionless working copy in a reconnect snapshot cannot cover a known version.
+#[test]
+fn review_versionless_cancellation() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{}]}}"#,
+        at_version(ORDER, 2)
+    ));
+    let versionless = ORDER.replace(r#","transactTimeNs":1700000000000000001"#, "");
+    let cancel = versionless.replace(r#""ordStatus":"New""#, r#""ordStatus":"Canceled""#);
+    h.message(&format!(r#"{{"type":"incremental","timestamp":1700000000000000009,"sequence":2,"orders_p":[{cancel}]}}"#));
+    assert!(!review_open(&h), "the live stream's cancel applies");
+    assert!(!h.e.store().loaded().orders_stale);
+
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{}]}}"#,
+        at_version(ORDER, 2)
+    ));
+    review_reconnect(&mut h);
+    let moved = versionless.replace("69000", "68000");
+    h.message(&format!(
+        r#"{{"type":"snapshot","timestamp":1700000000000000009,"sequence":1,"orders_p":[{moved}]}}"#
+    ));
+    assert!(
+        h.e.store().loaded().orders_stale,
+        "a versionless copy cannot outrank a known version"
+    );
+    assert_eq!(h.e.store().order("one").unwrap().price, 69000.);
+}
+
+/// Review P5: a FILLED row of unreadable type, in a reconnect snapshot and on the live stream.
+#[test]
+fn review_filled_rows_with_unreadable_type() {
+    let filled = at_version(ORDER, 2)
+        .replace("Limit", "FutureKind")
+        .replace(r#""ordStatus":"New""#, r#""ordStatus":"Filled""#);
+    // reconnect snapshot
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    review_reconnect(&mut h);
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{filled}]}}"#
+    ));
+    assert!(
+        h.e.store().loaded().orders_stale || !review_open(&h),
+        "a current list cannot keep an order its snapshot reports filled"
+    );
+    // live stream
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":2,"orders_p":[{filled}]}}"#
+    ));
+    assert!(
+        h.e.store().loaded().orders_stale || !review_open(&h),
+        "a current list cannot keep an order a frame reports filled"
+    );
+}
+
+/// Review P6: a NEW working order the SDK cannot read, arriving on the live incremental stream
+/// (not a snapshot). The snapshot contract treats such a row as "can still rest" and holds the
+/// list stale; the incremental path must not leave a current list that omits it, or Auto SL may
+/// place a second protective stop beside it.
+#[test]
+fn review_unreadable_working_order_on_the_live_stream_cannot_leave_a_current_list() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    assert!(!h.e.store().loaded().orders_stale);
+    let unreadable = at_version(ORDER, 2)
+        .replace("one", "unread-stop")
+        .replace("Limit", "Stop")
+        .replace("New", "UntriggeredV2");
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":2,"orders_p":[{unreadable}]}}"#
+    ));
+    assert!(
+        h.e.store().loaded().orders_stale || h.e.store().order("unread-stop").is_some(),
+        "a current list omits a working order the stream reported"
+    );
+}

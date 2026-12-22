@@ -4128,6 +4128,91 @@ mod tests {
         assert_eq!(actor.host.engine.venue().0.borrow().len(), 1);
     }
 
+    /// Review D1 (PR #4482): a gap opens and is read over with IDENTICAL rows, so the order
+    /// revision never moves. A view confirmed before the gap must not authorize a resident write
+    /// or confirm a hold release after it.
+    #[test]
+    fn review_a_gap_read_over_with_identical_rows_spoils_a_pre_gap_view() {
+        let mut actor = stub_account(8192);
+        let (mut outgoing, _) = peer(&mut actor, 1);
+        actor.host.engine.store_mut().set_orders(vec![]);
+        let before = OrderView::of(actor.host.engine.store());
+        let revision = actor.host.engine.store().orders_revision();
+        actor.host.engine.handle(
+            1.,
+            Event::WsMessage {
+                socket: SocketId(0),
+                text: "order stream gap",
+            },
+        );
+        assert!(actor.host.engine.store().loaded().orders_stale);
+        {
+            let store = actor.host.engine.store_mut();
+            let mark = safe_cex_engine::order_read_cover::OrderReadMark {
+                seq: store.order_read_sequence(),
+                sent: 2.,
+                epoch: 0,
+            };
+            let scope = safe_cex_engine::order_read_cover::OrderReadScope::Account {
+                key: "all",
+                account: &["all"],
+            };
+            store.commit_orders_read(mark, scope, |_| true, Vec::new(), &[]);
+        }
+        let store = actor.host.engine.store();
+        assert!(
+            store.loaded().orders && !store.loaded().orders_stale,
+            "the gap was read over"
+        );
+        assert_eq!(
+            store.orders_revision(),
+            revision,
+            "identical rows: revision unchanged"
+        );
+        assert!(
+            !has_order_view(store, before),
+            "a pre-gap view cannot confirm a hold release"
+        );
+        let order: safe_cex_engine::model::PlaceOrderOpts =
+            serde_json::from_value(serde_json::json!({
+                "symbol": "BTC-USD", "type": "stop_market", "side": "sell", "amount": 1.0,
+                "price": 2.0, "triggerPrice": 2.0, "reduceOnly": true
+            }))
+            .unwrap();
+        actor.command_from_order_view(
+            1,
+            Command::PlaceOrders {
+                command: 70,
+                orders: vec![order.clone()],
+            },
+            before,
+        );
+        assert!(
+            actor.host.engine.venue().0.borrow().is_empty(),
+            "pre-gap view placed a stop"
+        );
+        let Outgoing::Text(text) = outgoing.try_recv().unwrap() else {
+            panic!("refusal")
+        };
+        let notice: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(notice["detail"]["outcome"], "notSent");
+        let after = OrderView::of(actor.host.engine.store());
+        assert!(has_order_view(actor.host.engine.store(), after));
+        actor.command_from_order_view(
+            1,
+            Command::PlaceOrders {
+                command: 71,
+                orders: vec![order],
+            },
+            after,
+        );
+        assert_eq!(
+            actor.host.engine.venue().0.borrow().len(),
+            1,
+            "a post-gap view may write"
+        );
+    }
+
     #[test]
     fn one_oversized_frame_reaches_every_peer_in_segments_without_disconnecting() {
         let frame = sectioned_frame(&[400, 400, 400]);

@@ -1773,6 +1773,10 @@ impl PhemexPerpetuals {
                         self.account_fill(cx, row, version);
                         if row.terminal() {
                             self.end_unreadable_order(cx, row, version);
+                        } else if row.unrecognized() {
+                            // It can still rest, as in a snapshot: the list no longer covers it.
+                            cx.hold_order_coverage();
+                            self.arm_order_snapshot_retry(cx);
                         }
                     }
                     continue;

@@ -598,3 +598,336 @@ fn cancel_symbol_cannot_report_an_empty_stale_list_as_cleared() {
         "the known ID remains cancellable"
     );
 }
+
+// ---- Independent review fixtures (PR #4482, not for merge) ----
+
+const LIVE_STOP_77: &str = r#"{"instId":"BTC-USDT-SWAP","algoId":"77","ordType":"conditional","state":"live","side":"sell","sz":"1","slTriggerPx":"36000","slOrdPx":"-1","reduceOnly":"true"}"#;
+const UNREADABLE_REGULAR: &str = r#"{"instId":"BTC-USDT-SWAP","ordId":"9","ordType":"mystery","state":"live","side":"buy","sz":"1","px":"1"}"#;
+
+/// Like `census_with`, but `None` fails the request at the transport.
+fn census_or_fail(
+    e: &mut Engine<Okx>,
+    now: f64,
+    actions: Vec<Action>,
+    mut response: impl FnMut(&HttpRequest) -> Option<String>,
+) -> Vec<Action> {
+    let mut pending = std::collections::VecDeque::from(actions);
+    let mut effects = Vec::new();
+    while let Some(action) = pending.pop_front() {
+        if let Action::Http(http) = &action {
+            let body = if http.url.contains("account-position-risk") {
+                Some(envelope(r#"{"balData":[{"ccy":"USDT","eq":"5000"}]}"#))
+            } else {
+                response(http)
+            };
+            match body {
+                Some(body) => reply(e, &action, &body, now),
+                None => e.handle(
+                    now,
+                    Event::HttpFailed {
+                        request: http.id,
+                        error: "reset",
+                    },
+                ),
+            }
+            pending.extend(prepared(e, now));
+        } else if matches!(&action, Action::SetTimer { at_ms, .. } if *at_ms == now) {
+            if let Action::SetTimer { timer, .. } = action {
+                e.handle(now, Event::TimerFired { timer });
+                pending.extend(prepared(e, now));
+            }
+        } else {
+            effects.push(action);
+        }
+    }
+    effects
+}
+
+fn fire_due_timers(e: &mut Engine<Okx>, effects: &[Action], until: f64, stop: &str) {
+    let mut timers: Vec<_> = effects
+        .iter()
+        .filter_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms <= until => Some((*at_ms, *timer)),
+            _ => None,
+        })
+        .collect();
+    timers.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (at, timer) in timers {
+        e.handle(at, Event::TimerFired { timer });
+        let actions = prepared(e, at);
+        census(e, at, actions, stop);
+    }
+}
+
+fn is_regular_page(http: &HttpRequest) -> bool {
+    http.url.contains("/trade/orders-pending")
+}
+
+/// Review O1: the FIRST census ever, with an unreadable regular (not algo) row, must load the
+/// list but keep it stale, refuse symbol-wide cancel, and retry until a clean census covers it.
+#[test]
+fn review_first_census_with_unreadable_regular_row_stays_stale_and_retries() {
+    let (mut e, actions) = first_post_ack_census();
+    let effects = census_with(&mut e, 4., actions, |_, http| {
+        if is_regular_page(http) {
+            envelope(UNREADABLE_REGULAR)
+        } else {
+            envelope("")
+        }
+    });
+    assert!(e.store().loaded().orders);
+    assert!(
+        e.store().loaded().orders_stale,
+        "unreadable working order cannot prove coverage"
+    );
+    e.handle(
+        5.,
+        Event::Command(Command::CancelSymbolOrders {
+            command: 90,
+            symbol: "BTCUSDT".into(),
+        }),
+    );
+    assert!(
+        prepared(&mut e, 5.)
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 90, .. }))),
+        "bulk cancel on an uncovered list must refuse"
+    );
+    assert_census_retries(&mut e, 4., &effects);
+}
+
+/// Review O2: an unreadable algo page followed by a TRANSPORT failure (not a venue code) on a
+/// later page must still leave a current list stale and owe a covering retry.
+#[test]
+fn review_transport_failure_after_unreadable_page_keeps_hold() {
+    let (mut e, _) = engine_with_business();
+    assert!(!e.store().loaded().orders_stale);
+    e.handle(
+        7.,
+        Event::Command(Command::Venue {
+            command: 30,
+            action: VenueAction::RefreshOrders { symbols: None },
+        }),
+    );
+    let actions = prepared(&mut e, 7.);
+    let effects = census_or_fail(&mut e, 7., actions, |http| {
+        if http.url.contains("ordType=conditional") {
+            Some(envelope(UNREADABLE_STOP))
+        } else if http.url.contains("ordType=move_order_stop") {
+            None
+        } else {
+            Some(envelope(""))
+        }
+    });
+    assert!(
+        e.store().loaded().orders_stale,
+        "the unreadable stop may still rest"
+    );
+    // Whatever retry the failure armed, a later clean census must restore freshness.
+    fire_due_timers(&mut e, &effects, 60_000., "");
+    assert!(
+        !e.store().loaded().orders_stale,
+        "a clean retry restores coverage"
+    );
+}
+
+fn private_reconnect(e: &mut Engine<Okx>, actions: Vec<Action>) -> (SocketId, f64) {
+    let mut timers: Vec<_> = actions
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((at_ms, timer)),
+            _ => None,
+        })
+        .collect();
+    timers.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (at, timer) in timers {
+        e.handle(at, Event::TimerFired { timer });
+        let found = prepared(e, at).into_iter().find_map(|action| match action {
+            Action::WsConnect { socket, url, .. } if url.ends_with("/private") => Some(socket),
+            _ => None,
+        });
+        if let Some(socket) = found {
+            e.handle(at, Event::WsOpened { socket });
+            prepared(e, at);
+            return (socket, at);
+        }
+    }
+    panic!("replacement Private socket");
+}
+
+/// Review O3: a census sent in the same millisecond in which the Private (regular orders)
+/// socket then drops cannot cover; only the Private resubscription's census can.
+#[test]
+fn review_census_sent_in_the_millisecond_private_drops_cannot_cover() {
+    let (mut e, _business, private) = engine_after_login(true);
+    assert!(!e.store().loaded().orders_stale);
+    e.handle(
+        7.,
+        Event::Command(Command::Venue {
+            command: 30,
+            action: VenueAction::RefreshOrders { symbols: None },
+        }),
+    );
+    let early = prepared(&mut e, 7.);
+    e.handle(
+        7.,
+        Event::WsClosed {
+            socket: private,
+            code: 1006,
+        },
+    );
+    let reconnect_actions = prepared(&mut e, 7.);
+    assert!(e.store().loaded().orders_stale);
+    census(&mut e, 8., early, "");
+    assert!(
+        e.store().loaded().orders_stale,
+        "the Private gap opened while that census was out"
+    );
+    let (socket, at) = private_reconnect(&mut e, reconnect_actions);
+    e.handle(
+        at,
+        Event::WsMessage {
+            socket,
+            text: LOGIN,
+        },
+    );
+    let actions = prepared(&mut e, at);
+    census(&mut e, at, actions, "");
+    assert!(
+        e.store().loaded().orders_stale,
+        "login alone is not the orders acknowledgement"
+    );
+    let actions = subscription_ack(&mut e, socket, at + 1., "orders");
+    census(&mut e, at + 1., actions, LIVE_STOP_77);
+    assert!(!e.store().loaded().orders_stale);
+    assert!(e.store().orders().iter().any(|o| o.id.starts_with("77")));
+}
+
+/// Review O4: both order sockets drop; Business re-acknowledges first. A census then cannot cover
+/// while Private is still down, and the census it gets after Private acks does.
+#[test]
+fn review_business_ack_while_private_gap_open_stays_stale() {
+    let (mut e, business, private) = engine_after_login(true);
+    e.handle(
+        5.,
+        Event::WsClosed {
+            socket: private,
+            code: 1006,
+        },
+    );
+    let private_actions = prepared(&mut e, 5.);
+    let business_actions = close_business(&mut e, business);
+    let (bsocket, at) = reconnect(&mut e, business_actions);
+    e.handle(
+        at,
+        Event::WsMessage {
+            socket: bsocket,
+            text: LOGIN,
+        },
+    );
+    let actions = prepared(&mut e, at);
+    census(&mut e, at, actions, "");
+    subscription_ack(&mut e, bsocket, at, "orders-algo");
+    let actions = subscription_ack(&mut e, bsocket, at, "algo-advance");
+    census(&mut e, at, actions, "");
+    assert!(
+        e.store().loaded().orders_stale,
+        "Private orders are still not streaming"
+    );
+    refresh(&mut e, at + 1., "");
+    assert!(e.store().loaded().orders_stale);
+    let (psocket, pat) = private_reconnect(&mut e, private_actions);
+    let pat = pat.max(at + 2.);
+    e.handle(
+        pat,
+        Event::WsMessage {
+            socket: psocket,
+            text: LOGIN,
+        },
+    );
+    let actions = prepared(&mut e, pat);
+    census(&mut e, pat, actions, "");
+    let actions = subscription_ack(&mut e, psocket, pat, "orders");
+    census(&mut e, pat, actions, LIVE_STOP_77);
+    assert!(!e.store().loaded().orders_stale);
+}
+
+/// Review O5: a streamed stop must survive an empty census sent during a Business gap, so a
+/// planner that resumes on the next covering list never places a second protective stop.
+#[test]
+fn review_streamed_stop_survives_an_uncovered_empty_census() {
+    let (mut e, business) = engine_with_business();
+    let push = format!(
+        r#"{{"arg":{{"channel":"orders-algo","instType":"SWAP"}},"data":[{}]}}"#,
+        LIVE_STOP_77.replace(r#""state":"live""#, r#""state":"live","uTime":"5""#)
+    );
+    e.handle(
+        4.5,
+        Event::WsMessage {
+            socket: business,
+            text: &push,
+        },
+    );
+    prepared(&mut e, 4.5);
+    let before: Vec<_> = e.store().orders().iter().map(|o| o.id.clone()).collect();
+    assert!(
+        before.iter().any(|id| id.starts_with("77")),
+        "streamed stop is stored: {before:?}"
+    );
+    close_business(&mut e, business);
+    refresh(&mut e, 5., "");
+    assert!(e.store().loaded().orders_stale);
+    // REST read after the push may drop the row; the list must stay stale and bulk cancel refuse.
+    e.handle(
+        6.,
+        Event::Command(Command::CancelSymbolOrders {
+            command: 91,
+            symbol: "BTCUSDT".into(),
+        }),
+    );
+    assert!(
+        prepared(&mut e, 6.)
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 91, .. })))
+    );
+    assert!(e.store().loaded().orders_stale);
+}
+
+/// Review O6: an unreadable stop that keeps resting keeps the WHOLE account stale on every retry
+/// (Auto SL waits on every symbol), with the retry capped rather than ending.
+#[test]
+fn review_a_persistent_unreadable_stop_keeps_the_account_stale_indefinitely() {
+    let (mut e, _) = engine_with_business();
+    let mut pool: Vec<(f64, safe_cex_engine::TimerId)> = Vec::new();
+    let take = |pool: &mut Vec<(f64, safe_cex_engine::TimerId)>, effects: Vec<Action>| {
+        for a in effects {
+            match a {
+                Action::SetTimer { timer, at_ms } => pool.push((at_ms, timer)),
+                Action::ClearTimer { timer } => pool.retain(|(_, t)| *t != timer),
+                _ => {}
+            }
+        }
+    };
+    let effects = refresh(&mut e, 7., UNREADABLE_STOP);
+    take(&mut pool, effects);
+    let mut censuses = Vec::new();
+    while let Some(index) = (0..pool.len()).min_by(|a, b| pool[*a].0.total_cmp(&pool[*b].0)) {
+        let (at, timer) = pool.remove(index);
+        if at > 400_000. {
+            break;
+        }
+        e.handle(at, Event::TimerFired { timer });
+        let actions = prepared(&mut e, at);
+        if actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(h) if h.url.contains("/trade/orders")))
+        {
+            censuses.push(at);
+        }
+        let effects = census(&mut e, at, actions, UNREADABLE_STOP);
+        take(&mut pool, effects);
+    }
+    eprintln!("review O6: censuses at {censuses:?}");
+    assert!(censuses.len() >= 8, "the retry chain ended: {censuses:?}");
+    assert!(e.store().loaded().orders_stale);
+}
