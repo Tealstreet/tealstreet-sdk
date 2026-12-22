@@ -1331,12 +1331,25 @@ impl AutoStopState {
             return;
         }
         if let Some(stored) = stored {
-            self.page = merge_auto_stop_owned(&self.page, &read_auto_stop_owned(stored))
-                .unwrap_or_default();
-            self.owned = merge_auto_stop_owned(&self.stored, &self.page).unwrap_or_default();
+            self.merge_read_record(stored);
             self.folded_read_started_at = math_max(self.folded_read_started_at, read.started_at);
         }
         self.read_in_flight = false;
+    }
+
+    /// A record the server read returned, merged into page memory (TS readServerRecord's fold).
+    pub fn merge_read_record(&mut self, stored: &Value) {
+        self.page =
+            merge_auto_stop_owned(&self.page, &read_auto_stop_owned(stored)).unwrap_or_default();
+        self.owned = merge_auto_stop_owned(&self.stored, &self.page).unwrap_or_default();
+    }
+
+    /// The page's one reader as a host runs it for every engine (TS readServerRecord's module
+    /// state): when its latest successful read began, its last attempt, and whether one is out.
+    pub fn set_page_reader(&mut self, folded_started_at: f64, attempt_at: f64, in_flight: bool) {
+        self.folded_read_started_at = folded_started_at;
+        self.read_attempt_at = attempt_at;
+        self.read_in_flight = in_flight;
     }
 
     // ports JS `!(a > b)`, which NaN satisfies
@@ -1469,6 +1482,11 @@ impl AutoStopState {
         ))
     }
 
+    /// Whether any own attached leg's trigger is remembered (the page memory a user change forgets).
+    pub fn remembers_own_leg_triggers(&self) -> bool {
+        !self.own_leg_triggers.is_empty()
+    }
+
     /// TS: forgetOwnAutoStops. Page memory only: the synced record belongs to the settings.
     pub fn forget_own_auto_stops(&mut self) {
         self.page = AutoStopOwned::default();
@@ -1559,7 +1577,7 @@ impl AutoStopState {
     }
 
     /// TS: autoStopOptionsOf. The core asks `ownsStop`/`ownsEntryBracket` only of the book's own
-    /// rows, so both are answered from this snapshot of `orders` (by id), read when it is taken.
+    /// rows; each is answered lazily for the order the core passes.
     pub fn auto_stop_options_of(
         &self,
         account: &str,
@@ -1569,32 +1587,32 @@ impl AutoStopState {
         side: PositionSide,
         now: f64,
     ) -> AutoStopOptions {
-        let owned: Vec<String> = orders
-            .iter()
-            .filter(|o| self.owns_auto_stop(o, orders, account, now))
-            .map(|o| o.id.clone())
-            .collect();
-        // TS: isTraderBracketedEntry: a row with a stop, neither tagged nor recorded as ours
-        let traders: Vec<String> = orders
-            .iter()
-            .filter(|o| {
-                o.stop_loss.is_some_and(|stop| stop > 0.0) && !self.is_own_entry(o, account)
-            })
-            .map(|o| o.id.clone())
-            .collect();
+        // TS: ownsStop asks of the stop the core passes, which may be a host row `orders` lacks
+        let state = self.clone();
+        let rows = orders.to_vec();
+        let owner = account.to_owned();
+        // TS: isTraderBracketedEntry, asked of the entry the core passes, its legs folded in: a
+        // stop the venue keeps on a child row (Bybit) is the entry's too
+        let recorded = self.owned.clone();
+        let account_name = account.to_owned();
+        let is_traders = move |o: &Order| {
+            o.stop_loss.is_some_and(|stop| stop > 0.0)
+                && !is_auto_stop_client_order_id(o.client_order_id.as_deref())
+                && recorded_at(&recorded, OwnedMap::Entries, &account_name, &o.id).is_none()
+        };
         AutoStopOptions {
             stop_order_id: self
                 .whole_stop_of(account, orders, symbol, side, now)
                 .map(|o| o.id.clone()),
             liquidation_price: liquidation_price_of(positions, side),
             owns_stop: Some(HostFn(Rc::new(move |order: &Order| {
-                owned.contains(&order.id)
+                state.owns_auto_stop(order, &rows, &owner, now)
             }))),
             owns_entry_bracket: Some(HostFn(Rc::new(
                 move |entry: BracketEntry<'_>| match entry {
                     // a working entry carries no `stopLoss`, so it is never the trader's bracketed row
                     BracketEntry::Entry(_) => true,
-                    BracketEntry::Order(order) => !traders.contains(&order.id),
+                    BracketEntry::Order(order) => !is_traders(order),
                 },
             ))),
             ..AutoStopOptions::default()

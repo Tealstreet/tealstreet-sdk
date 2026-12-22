@@ -17,7 +17,8 @@ use crate::types::{
 use crate::{auto_stop_book, auto_stop_opening, auto_stop_price, enforce_opening_risk};
 
 /// TS: AutoStopRefusalReason. The core's `none` reasons, and `stopLimit` (SDK TEAL-614).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum AutoStopRefusalReason {
     NotEnforced,
     Flat,

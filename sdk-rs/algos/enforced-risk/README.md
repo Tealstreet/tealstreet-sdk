@@ -6,8 +6,36 @@ The one implementation of enforced risk mode and the Auto SL maintainer's policy
 the engine only through `safe-cex-algos`' account port (`port.rs` builds the
 policy book from an `AlgoStore`). The hosted server links it for the DELEGATED
 resident's Auto SL maintainer (TEAL-835, off by default; `hosts/server/DESIGN.md`
-"Resident Auto SL"). Wiring it into the venue wasm and deleting the TypeScript
-happen in later TEAL-657 rows.
+"Resident Auto SL"). Every venue family's wasm links it with the algos
+(TEAL-836): `host/account.rs` decides an opening and prices a side's Auto SL on
+the store the algos' port reads, through the same `read_trade` and
+`cli_gate` book the CLI gate and the resident use, and the engine
+exports them as `enforcedRiskOpening` and `enforcedRiskAutoStop`
+(`hosts/wasm/js/host.d.mts`). The wasm module keeps one `RiskSession` for every
+engine, Auto SL's memory between calls as the web keeps it per page, and each
+request refreshes its settings. They decide as the web gate's `planOpening` and the
+maintainer do: Auto SL only on a side it is active for and not excluded, an add held
+to the side's frozen max loss, a trader's own stop in the auto stop's place, and the
+venue's rule for a stop riding a resting limit. What only the host holds comes in the
+request: its reservation ledger (`reservations`, which an opening's answer returns with
+the resting orders reserved), opening size neither shows (`extraEntries`), its
+farthest-bracket record as it holds it (`farthestBrackets`), the terms of stops with an
+unsettled amend (`stopTerms`, matched by id and symbol), its in-progress order rows (`inProgressOrders`, merged as
+the web's open-order list merges them) and whether
+the order only opens (`opening`). The host runs the page's one reader of the
+stored ownership record and passes it to every engine (`ownershipReader`: its last successful read,
+last attempt, whether a read is out, and the records read); a plan answer says when to start the
+next read (`ownershipReadDue`), as the web's `readServerRecord` does. Auto SL's memory is the wasm module's, as the
+web keeps it per page, and a change of the signed-in owner's lifetime (`ownerLifetime`) forgets it. A protective stop is priced from its amend record and
+the venue's own row, never the host's row, and protects nothing with neither (nor with only
+its record once the order list is complete); a row the venue lists twice counts once, a closed or cancelled row never
+holds a leg, and a candidate names no hedge leg; and
+a one-way flip gets closing credit only on the venues where the web sends reduce-only
+markets. Outside Auto SL the order's
+own stop folds into the side's plan, as `withOrderStop` does. The caller keeps the
+unconfirmed-stop latch, algo admission, the market-minimum refusal and the preview's
+Full-stop check. Switching web and mobile to them, and deleting the
+TypeScript, happen in later TEAL-657 rows.
 
 | Module                                                                                  | TypeScript it ports                                                                                      |
 | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |

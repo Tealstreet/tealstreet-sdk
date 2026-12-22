@@ -616,6 +616,13 @@ export interface WasmEngineLike {
   algoDispose?(now: number, wall: number, reason?: string): string;
   algoStopAll?(now: number, wall: number, reason?: string): string;
   algoRunning?(): boolean;
+  /** `algos` builds: enforced risk on this account (TEAL-836). JSON of {@link EnforcedRiskOpeningRequest} → {@link EnforcedRiskOpeningAnswer}. */
+  enforcedRiskOpening?(requestJson: string): string;
+  /**
+   * `algos` builds: JSON of {@link EnforcedRiskAutoStopRequest} → {@link EnforcedRiskAutoStopAnswer}. Auto SL's memory
+   * is the module's, shared by every engine as the web keeps it per page.
+   */
+  enforcedRiskAutoStop?(requestJson: string): string;
   /** A `frameFed` engine's ingest of one data-source frame; returns actions JSON. */
   applyFrame?(frame: Uint8Array, snapshot: boolean, now: number): string;
   /** A `frameFed` engine's data-source clock minus the host's, in ms. */
@@ -747,3 +754,181 @@ export function socketMessages(onMessage: (text: string) => void, onError: (erro
 
 /** Preserve binary application frames when explicitly requested by the venue. */
 export function socketMessages(onMessage: (data: string | Uint8Array) => void, onError: (error: unknown) => void, binary: boolean | undefined): (data: string | Blob | ArrayBuffer | ArrayBufferView) => void;
+
+/**
+ * Enforced risk on the engine's own account (TEAL-836): `safe_cex_enforced_risk::host::account`.
+ * The policy reads the account through the algos' port; the host passes only its synced
+ * `trade.*` settings values. Nested decision and budget shapes are script-api-core's
+ * `EnforcedRiskOutcome`/`EnforcedRiskCandidate`; a non-finite number arrives as `null`.
+ */
+export type EnforcedRiskPolicyRecord = {
+  /** `trade.enforcedRiskMode`. */
+  mode?: unknown;
+  /** `trade.enforcedRiskPlannedStops`. */
+  plannedStops?: Record<string, Record<string, { long?: number; short?: number }>>;
+  /** `trade.enforcedRiskAutoStopFrozen`. */
+  frozen?: unknown;
+  /** `trade.enforcedRiskAutoStopExcluded`. */
+  excluded?: unknown;
+  /** `trade.enforcedRiskAutoStopOwned`. */
+  owned?: unknown;
+};
+export type EnforcedRiskLegWire = { price: number; nativeSize: number; marketFilled: boolean; trigger?: number };
+/** script-api-core's `EnforcedRiskWorkingEntry`, which is assignable to it. */
+export type EnforcedRiskWorkingEntryWire = EnforcedRiskLegWire & {
+  side: 'buy' | 'sell';
+  id?: string;
+  stop?: number | null;
+  knownStops?: readonly number[];
+  bracketUnread?: boolean;
+  closeOnly?: boolean;
+  filled?: boolean;
+  worstFill?: { price: number; marketFilled: boolean };
+  latestRest?: number;
+  alternateTerms?: boolean;
+};
+export type EnforcedRiskCandidateWire = {
+  side: 'buy' | 'sell';
+  legs: EnforcedRiskLegWire[];
+  reduceOnly?: boolean;
+  closesPosition?: boolean;
+  attachedStop?: number;
+};
+/** A translatable message: `key` is the `trade.json` key, `text` its English default. */
+export type EnforcedRiskRuntimeMessage = { key: string; params: Record<string, unknown>; text: string };
+export type EnforcedRiskOutcomeWire =
+  | { send: true; nativeSize: number; capped: boolean; decision: Record<string, unknown>; sends: Record<string, unknown>[] }
+  | { send: false; decision: Record<string, unknown>; message: string; messageInfo?: Record<string, unknown> };
+export type EnforcedRiskAutoStopReason = 'notEnforced' | 'flat' | 'unknown' | 'pastMaxLoss' | 'noFit' | 'liquidation';
+/** script-api-core's `EnforcedRiskReservations`: the host's ledger for the account. */
+export type EnforcedRiskReservationsWire = { sends: unknown[]; journals: unknown[] };
+/** A stop row's terms while an amend of it is unsettled (`resolveUncertainStops`), keyed by the row's id. */
+export type EnforcedRiskStopTermsWire = {
+  id: string;
+  symbol: string;
+  price: number;
+  nativeSize: number;
+  whole: boolean;
+};
+/**
+ * The web gate's `planOpening` decision on the store book, for an order that is not an algo: it prices the side's
+ * planned stop and the order's own stop, which an algo never carries. The caller keeps what only it runs: the
+ * unconfirmed-stop latch, algo admission (an algo's plan and `algoRefused`), the market-minimum refusal of a
+ * sized-down send, and the preview's Full-stop check.
+ */
+export type EnforcedRiskOpeningRequest = {
+  account: string;
+  symbol: string;
+  policy: EnforcedRiskPolicyRecord;
+  candidate: EnforcedRiskCandidateWire;
+  gateMode: 'cap' | 'refuse';
+  preview?: boolean;
+  /** An order that only opens (a program's): no part of it is credited as closing. */
+  opening?: boolean;
+  /** Epoch ms. */
+  now: number;
+  /** Opening size neither the store nor the ledger shows: running chases and unsent TWAP slices. */
+  extraEntries?: EnforcedRiskWorkingEntryWire[];
+  /** The host's farthest-bracket record for this symbol (`readFarthestBrackets`), as it holds it: absent is unknown. */
+  farthestBrackets?: { long?: number; short?: number };
+  /** Stops with an unsettled amend, matched to a row by id and symbol. */
+  stopTerms?: EnforcedRiskStopTermsWire[];
+  /**
+   * The ledger after `withAdoptedSendRows`; the answer carries it back with the resting orders reserved. A web host
+   * must pass it: without it the host's own sends in flight are not reserved.
+   */
+  reservations?: EnforcedRiskReservationsWire;
+  /**
+   * The host's in-progress order rows as `mergeOrdersWithInProgress` keeps them (its `creating` and `rest`, after its
+   * replacement and in-place checks): safe-cex `Order`s. The export merges them as the web's open-order list does.
+   */
+  inProgressOrders?: unknown[];
+  /** As the Auto SL request's. */
+  ownershipReader?: EnforcedRiskOwnershipReader;
+  /** As the Auto SL request's. */
+  ownerLifetime?: number;
+};
+export type EnforcedRiskOpeningAnswer =
+  | { kind: 'noMarket' }
+  | {
+    kind: 'refuse';
+    reason: EnforcedRiskAutoStopReason | 'stopLimit';
+    message: EnforcedRiskRuntimeMessage;
+    /** Present when the request carried a ledger: keep it. */
+    reservations?: EnforcedRiskReservationsWire;
+  }
+  | {
+    kind: 'decision';
+    outcome: EnforcedRiskOutcomeWire;
+    worded: EnforcedRiskRuntimeMessage | null;
+    /** The admitted candidate: Auto SL's legs and attached stop as sent. */
+    candidate: EnforcedRiskCandidateWire;
+    autoStop: {
+      price: number; clampedByLiquidation: boolean; clampedByVenueBand?: boolean;
+      legs: EnforcedRiskLegWire[]; requestedSize: number; sentSize: number; minStopDistancePct?: number;
+    } | null;
+    autoSized: boolean;
+    reservations?: EnforcedRiskReservationsWire;
+  };
+export type EnforcedRiskAutoStopRequest = {
+  account: string;
+  symbol: string;
+  side: 'long' | 'short';
+  policy: EnforcedRiskPolicyRecord;
+  /** Epoch ms. */
+  now: number;
+  /** As the opening request's: the side is priced with them. */
+  extraEntries?: EnforcedRiskWorkingEntryWire[];
+  farthestBrackets?: { long?: number; short?: number };
+  stopTerms?: EnforcedRiskStopTermsWire[];
+  /** Read only. */
+  reservations?: EnforcedRiskReservationsWire;
+  inProgressOrders?: unknown[];
+  /** The page's ownership reader as the host runs it; absent, it has never read. */
+  ownershipReader?: EnforcedRiskOwnershipReader;
+  /**
+   * The signed-in owner's lifetime (the web's `getAccountOwnerLifetime()`), which moves at every sign-in and sign-out,
+   * even back to the same user: a change forgets Auto SL's memory, as the web's does. Pass it on every call.
+   */
+  ownerLifetime?: number;
+};
+/**
+ * The page's one reader of the server's `trade.enforcedRiskAutoStopOwned` (the web's `readServerRecord`), which the
+ * host runs and passes to every engine alike: when its latest successful read began, when it last tried (epoch ms,
+ * absent when never), whether a read is out, and every successful read's record merged (absent while none is stored).
+ * Reset it when `ownerLifetime` changes. `policy.owned` stays the settings' record; the engine merges the read over
+ * it.
+ */
+export type EnforcedRiskOwnershipReader = {
+  foldedStartedAt?: number;
+  attemptAt?: number;
+  inFlight?: boolean;
+  record?: unknown;
+};
+export type EnforcedRiskAutoStopResult =
+  | { kind: 'price'; price: number; clampedByLiquidation: boolean; clampedByVenueBand?: boolean }
+  | { kind: 'none'; reason: EnforcedRiskAutoStopReason; minStopDistancePct?: number }
+  | { kind: 'refused'; price: number; reason: string; minStopDistancePct?: number };
+export type EnforcedRiskAutoStopAnswer =
+  | { kind: 'noMarket' }
+  | { kind: 'notPlanned' }
+  | {
+    kind: 'plan';
+    result: EnforcedRiskAutoStopResult;
+    /** Whether the side holds a position; null while positions are not loaded. */
+    open: boolean | null;
+    wholeStopId: string | null;
+    /** The frozen max loss record after this plan, for `trade.enforcedRiskAutoStopFrozen`. */
+    frozen: unknown;
+    /**
+     * The ownership record after this plan, for `trade.enforcedRiskAutoStopOwned`: merge it into the stored record
+     * before the next plan. The engine keeps the rest of Auto SL's memory between calls itself.
+     */
+    owned: unknown;
+    /**
+     * Start the page reader's read now: `attemptAt` is this request's `now` and it is in flight. A success raises
+     * `foldedStartedAt` to that `now` and merges its record; a failure only ends the flight. The maintainer around the
+     * plan (the web's flat marker after a flat plan, its wait for a fresh order list, the writes) stays the host's.
+     */
+    ownershipReadDue: boolean;
+  };

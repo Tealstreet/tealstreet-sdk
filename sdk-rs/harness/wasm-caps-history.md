@@ -7,6 +7,316 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-21 — #4421 raises WEEX after the owner-lifetime reset
+
+`e692afd` resets Auto SL's session on a change of the owner's lifetime. Run
+[50925418237](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50925418237) at `e692afd`
+passed every other family and both combined consumers jobs. WEEX failed its byte ceiling by 75 B;
+the size is the web module its `Rust / wasm family` job reported. Rule 17 adds the 10,240 B reserve
+and rounds up to a KiB. Other caps are unchanged.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| weex | 2946123 | 2946048 | 2957312 |
+
+## 2026-12-21 — #4421 raises Bybit and Bitget after the module-wide session
+
+`06e1dda` keeps Auto SL's session once per wasm module and `22eca85` resets it on a change of
+signed-in owner. Run
+[50920608884](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50920608884) at `76eb053`
+passed every other family and both combined consumers jobs. Bybit and Bitget failed their byte
+ceilings; the sizes are the web modules their `Rust / wasm family` jobs reported. Rule 17 adds the
+10,240 B reserve and rounds up to a KiB. Other caps are unchanged.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitget | 3874833 | 3873792 | 3886080 |
+| bybit | 3626150 | 3625984 | 3637248 |
+
+## 2026-12-21 — #4421 raises WOO and KuCoin Spot after the review fixes
+
+`9d78895` through `0b50f98` fix the exports' review findings: stop rows match by market, a
+repeated or closed row counts as the web counts it, a candidate names no hedge leg, and the host
+runs the page's one ownership reader for every engine. Run
+[50907107345](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50907107345) at `0b50f98`
+passed every other family and both combined consumers jobs. WOO and KuCoin Spot failed their
+byte ceilings; the sizes are the web modules their `Rust / wasm family` jobs reported. Rule 17
+adds the 10,240 B reserve and rounds up to a KiB. Other caps are unchanged.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| kucoinspot | 3789408 | 3787776 | 3800064 |
+| woo | 4057673 | 4057088 | 4068352 |
+
+## 2026-12-21 — #4421 remeasures every module after the Auto SL session
+
+`c9e714c` returns the ownership record from a plan, `d67644f` merges master, and `245f722`
+keeps one `RiskSession` (Auto SL's memory) between export calls. Run
+[50878284255](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50878284255) measured the
+sealed merge ref `499c4dc448290a3ca6027bb27389c3c8053c0bf7`: each family in its
+`Rust / wasm family (<family>)` job, the combined package in `Rust / replay combined consumers`.
+`update-wasm-caps.mjs` applied Rule 17; KuCoin Spot and WOO had gone over by about 300 B.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 20776147 | 20777984 | 20787200 |
+| apexomni | 2999948 | 3007488 | 3010560 |
+| asterdex | 3241031 | 3248128 | 3252224 |
+| backpack | 3064935 | 3072000 | 3076096 |
+| binance | 3403962 | 3410944 | 3415040 |
+| bingx | 3260254 | 3267584 | 3270656 |
+| bitget | 3862565 | 3865600 | 3873792 |
+| bitrue | 2834892 | 2842624 | 2845696 |
+| bitunix | 2998649 | 3006464 | 3009536 |
+| blofin | 3078475 | 3086336 | 3089408 |
+| bybit | 3615230 | 3621888 | 3625984 |
+| coinbase | 3268046 | 3275776 | 3278848 |
+| cryptocom | 2734950 | 2742272 | 2745344 |
+| derive | 2850318 | 2857984 | 2861056 |
+| grvt | 3060156 | 3067904 | 3070976 |
+| hyperliquid | 3310439 | 3317760 | 3320832 |
+| kraken | 3217273 | 3224576 | 3227648 |
+| kucoin | 2805439 | 2812928 | 2816000 |
+| kucoinspot | 3776820 | 3776512 | 3787776 |
+| lighter | 3221805 | 3229696 | 3232768 |
+| mexc | 2883914 | 2891776 | 2894848 |
+| okx | 3065515 | 3073024 | 3076096 |
+| orderly | 2690093 | 2697216 | 2701312 |
+| paradex | 3209784 | 3217408 | 3220480 |
+| phemex | 3100841 | 3107840 | 3111936 |
+| polymarket | 2575349 | 2582528 | 2585600 |
+| txflow | 3080674 | 3088384 | 3091456 |
+| weex | 2935757 | 2942976 | 2946048 |
+| woo | 4046211 | 4045824 | 4057088 |
+
+## 2026-12-21 — #4421 remeasures every module after merging master `c73be7fa`
+
+`2f878eb` and `ce259d6` ask Auto SL ownership of the stop the core prices and keep a host
+row's stop scope, and `e6fcf8c` merges master `c73be7fa` (TEAL-959's Full slot ownership among
+it). Run [50772625108](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50772625108)
+measured the sealed merge ref `61e90c4fb71b2a0648baf40aac8f2610f2da7cf1`: each family in its
+`Rust / wasm family (<family>)` job, the combined package in `Rust / replay combined consumers`
+(job 156680266576). `update-wasm-caps.mjs` applied Rule 17.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 20767618 | 20770816 | 20777984 |
+| apexomni | 2996631 | 2984960 | 3007488 |
+| asterdex | 3237667 | 3225600 | 3248128 |
+| backpack | 3061582 | 3050496 | 3072000 |
+| binance | 3400639 | 3388416 | 3410944 |
+| bingx | 3256937 | 3244032 | 3267584 |
+| bitget | 3854448 | 3852288 | 3865600 |
+| bitrue | 2831569 | 2819072 | 2842624 |
+| bitunix | 2995340 | 2982912 | 3006464 |
+| blofin | 3075149 | 3062784 | 3086336 |
+| bybit | 3611556 | 3599360 | 3621888 |
+| coinbase | 3264707 | 3254272 | 3275776 |
+| cryptocom | 2731619 | 2719744 | 2742272 |
+| derive | 2846953 | 2834432 | 2857984 |
+| grvt | 3056841 | 3045376 | 3067904 |
+| hyperliquid | 3307098 | 3295232 | 3317760 |
+| kraken | 3213969 | 3202048 | 3224576 |
+| kucoin | 2802109 | 2789376 | 2812928 |
+| kucoinspot | 3766003 | 3762176 | 3776512 |
+| lighter | 3218490 | 3207168 | 3229696 |
+| mexc | 2880592 | 2868224 | 2891776 |
+| okx | 3062178 | 3049472 | 3073024 |
+| orderly | 2686753 | 2674688 | 2697216 |
+| paradex | 3206421 | 3194880 | 3217408 |
+| phemex | 3097517 | 3085312 | 3107840 |
+| polymarket | 2572018 | 2560000 | 2582528 |
+| txflow | 3077312 | 3065856 | 3088384 |
+| weex | 2932429 | 2920448 | 2942976 |
+| woo | 4035396 | 4031488 | 4045824 |
+
+## 2026-12-21 — #4421 remeasures every module after the host-row merge
+
+`d6c00c8` through `357f239` merge the host's in-progress rows as the web's open-order list
+does and price a protective stop from the venue's own row. Run
+[50756147188](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50756147188) measured the
+sealed merge ref `b611b165303fab31f6ef2d79b57f4d004177fbdd`; `update-wasm-caps.mjs` applied Rule 17
+to the 28 family artifacts. The combined module, over its cap, uploaded no package; both
+`combined consumers` jobs logged 20760007 B, raised with `nextWasmCap`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 20760007 | 20746240 | 20770816 |
+| apexomni | 2974641 | 2980864 | 2984960 |
+| asterdex | 3214541 | 3220480 | 3225600 |
+| backpack | 3039359 | 3045376 | 3050496 |
+| binance | 3377614 | 3383296 | 3388416 |
+| bingx | 3233632 | 3239936 | 3244032 |
+| bitget | 3841633 | 3823616 | 3852288 |
+| bitrue | 2808555 | 2814976 | 2819072 |
+| bitunix | 2972290 | 2977792 | 2982912 |
+| blofin | 3052145 | 3058688 | 3062784 |
+| bybit | 3588810 | 3595264 | 3599360 |
+| coinbase | 3243049 | 3249152 | 3254272 |
+| cryptocom | 2708576 | 2714624 | 2719744 |
+| derive | 2823712 | 2829312 | 2834432 |
+| grvt | 3034408 | 3040256 | 3045376 |
+| hyperliquid | 3284985 | 3291136 | 3295232 |
+| kraken | 3191645 | 3197952 | 3202048 |
+| kucoin | 2779113 | 2785280 | 2789376 |
+| kucoinspot | 3751178 | 3735552 | 3762176 |
+| lighter | 3196321 | 3202048 | 3207168 |
+| mexc | 2857523 | 2863104 | 2868224 |
+| okx | 3039124 | 3045376 | 3049472 |
+| orderly | 2663673 | 2669568 | 2674688 |
+| paradex | 3184273 | 3189760 | 3194880 |
+| phemex | 3074454 | 3080192 | 3085312 |
+| polymarket | 2548945 | 2554880 | 2560000 |
+| txflow | 3055246 | 3060736 | 3065856 |
+| weex | 2909563 | 2915328 | 2920448 |
+| woo | 4020867 | 4004864 | 4031488 |
+
+## 2026-12-21 — #4421 remeasures every module after the exports' review fixes
+
+`b6fc4e8`, `6e5f327` and `e21212a` bring the exports to the web gate's book: the frozen max
+loss, the host's bracket record, stop terms and reservation ledger, the opening-only flag and
+the resting-stop rule. Each family grew about 70 KB, KuCoin Spot and WOO, which keep speed
+defaults, about 95 KB. Run [50745326318](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50745326318)
+measured the sealed merge ref `11c9bebc6edfbea9b26fba22e1bc658bf486ed6c`. `update-wasm-caps.mjs`
+applied Rule 17 to the 28 family artifacts. The combined module, over its cap, uploaded no
+package, so its figure is the size both `Rust / combined consumers` (job 156590828452) and
+`Rust / replay combined consumers` (job 156590828325) logged, raised with `nextWasmCap`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 20735659 | 20657152 | 20746240 |
+| apexomni | 2969900 | 2909184 | 2980864 |
+| asterdex | 3209826 | 3149824 | 3220480 |
+| backpack | 3034642 | 2974720 | 3045376 |
+| binance | 3372779 | 3313664 | 3383296 |
+| bingx | 3228901 | 3169280 | 3239936 |
+| bitget | 3812502 | 3736576 | 3823616 |
+| bitrue | 2803766 | 2744320 | 2814976 |
+| bitunix | 2967496 | 2906112 | 2977792 |
+| blofin | 3047680 | 2982912 | 3058688 |
+| bybit | 3584082 | 3524608 | 3595264 |
+| coinbase | 3238323 | 3178496 | 3249152 |
+| cryptocom | 2703787 | 2644992 | 2714624 |
+| derive | 2818933 | 2758656 | 2829312 |
+| grvt | 3029693 | 2968576 | 3040256 |
+| hyperliquid | 3280206 | 3220480 | 3291136 |
+| kraken | 3186872 | 3126272 | 3197952 |
+| kucoin | 2774324 | 2715648 | 2785280 |
+| kucoinspot | 3724728 | 3640320 | 3735552 |
+| lighter | 3191530 | 3130368 | 3202048 |
+| mexc | 2852735 | 2791424 | 2863104 |
+| okx | 3034393 | 2972672 | 3045376 |
+| orderly | 2658894 | 2598912 | 2669568 |
+| paradex | 3179481 | 3118080 | 3189760 |
+| phemex | 3069664 | 3005440 | 3080192 |
+| polymarket | 2544170 | 2483200 | 2554880 |
+| txflow | 3050471 | 2990080 | 3060736 |
+| weex | 2904773 | 2843648 | 2915328 |
+| woo | 3994037 | 3909632 | 4004864 |
+
+## 2026-12-21 — #4421 remeasures every module after merging master `371945bf`
+
+The merge at `0ac141e6de` adds master's changes since `988b9151` to this PR's enforced-risk link,
+and `4666695c43` adds the opening's `extraEntries`. Run
+[50735692018](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50735692018) measured the
+sealed merge ref `9093d07afde8184e6e9a0bc1720c658332ac2c70`: each family in its `Rust / wasm family
+(<family>)` job, the combined module in `Rust / replay combined consumers` (job 156560004446).
+`update-wasm-caps.mjs` applied Rule 17 (10240 B of reserve, rounded up to the next KiB) to those
+artifacts. The master cap column is master's cap at `371945bf`, before the crate is linked.
+
+| module | master cap | measured B | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 19953664 | 20646841 | 20657152 |
+| apexomni | 2392064 | 2898599 | 2909184 |
+| asterdex | 2593792 | 3139248 | 3149824 |
+| backpack | 2421760 | 2963604 | 2974720 |
+| binance | 2754560 | 3302776 | 3313664 |
+| bingx | 2620416 | 3158523 | 3169280 |
+| bitget | 3170304 | 3726188 | 3736576 |
+| bitrue | 2188288 | 2734061 | 2744320 |
+| bitunix | 2334720 | 2895131 | 2906112 |
+| blofin | 2426880 | 2972250 | 2982912 |
+| bybit | 2967552 | 3513578 | 3524608 |
+| coinbase | 2619392 | 3167473 | 3178496 |
+| cryptocom | 2094080 | 2633903 | 2644992 |
+| derive | 2188288 | 2748267 | 2758656 |
+| grvt | 2407424 | 2957992 | 2968576 |
+| hyperliquid | 2668544 | 3209409 | 3220480 |
+| kraken | 2567168 | 3115487 | 3126272 |
+| kucoin | 2162688 | 2704623 | 2715648 |
+| kucoinspot | 2881536 | 3629286 | 3640320 |
+| lighter | 2603008 | 3119870 | 3130368 |
+| mexc | 2244608 | 2781022 | 2791424 |
+| okx | 2415616 | 2962118 | 2972672 |
+| orderly | 2034688 | 2587659 | 2598912 |
+| paradex | 2599936 | 3107321 | 3118080 |
+| phemex | 2438144 | 2994300 | 3005440 |
+| polymarket | 1910784 | 2472495 | 2483200 |
+| txflow | 2434048 | 2979469 | 2990080 |
+| weex | 2309120 | 2833339 | 2843648 |
+| woo | 3151872 | 3898587 | 3909632 |
+
+## 2026-12-19 — #4421 raises the combined and Bitunix ceilings after merging master `988b9151`
+
+The merge at `f5a410cd2edca76b1fb64031a04249dfabe94fe6` adds master's Bitunix growth (#4391) and the
+other master changes since `647c0b2` to this PR's enforced-risk link. Run
+[50418767635](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50418767635) measured the
+sealed merge ref `47583401babd1bffce28d6999347d5e92202a25a`: combined in `Rust / replay combined
+consumers` (job 155564164691) and `Rust / combined consumers` (job 155564164823), SHA-256
+`9f2468f7020cce8dc534be04fb6a5eba744f83594e5dbbf3baf1cf6901889802`; Bitunix web, Node and replay in
+`Rust / wasm family (bitunix)` (job 155564165494), SHA-256
+`5a30c7e9be3dbe21d993f5de01345ee553507f94b6e59c08ea1aa125e0a3d700`, raised by `update-wasm-caps.mjs`.
+Rule 17 adds 10240 B of reserve and rounds up to the next KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 20576006 | 20542464 | 20586496 |
+| bitunix | 2871620 | 2841600 | 2882560 |
+
+## 2026-12-18 — #4421 raises every family cap and the combined cap
+
+Every venue family links `safe-cex-enforced-risk` with the algos (TEAL-836, TEAL-657 row 3b): the
+`algos` feature carries the crate, and the engine exports `enforcedRiskOpening` and
+`enforcedRiskAutoStop`, which decide on the algos' port store. The growth is the crate's policy core
+(gate, budgets, Auto SL search, the maintainer's `plan_side`) and the safe-cex-num sizing it calls;
+ICU collation stays unlinked. KuCoin Spot and WOO, which keep speed defaults, grow most. At head
+`398701745dd9046286f516a26c632a14aae29d0c`, run [50234195947](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50234195947)
+measured each module below: each family in its `Rust / wasm family (<family>)` job, the combined
+module in `Rust / replay combined consumers` (job 154931862403). Rule 17 adds 10240 B of reserve and
+rounds up to the next KiB.
+
+| module | job | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 154931862403 | 20532067 | 19856384 | 20542464 |
+| apexomni | 154931862996 | 2879074 | 2381824 | 2889728 |
+| asterdex | 154931862999 | 3120035 | 2583552 | 3130368 |
+| backpack | 154931862932 | 2944624 | 2411520 | 2955264 |
+| binance | 154931863074 | 3283652 | 2743296 | 3294208 |
+| bingx | 154931863062 | 3139511 | 2609152 | 3149824 |
+| bitget | 154931862985 | 3704125 | 3160064 | 3715072 |
+| bitrue | 154931863007 | 2701413 | 2178048 | 2712576 |
+| bitunix | 154931863018 | 2830969 | 2283520 | 2841600 |
+| blofin | 154931863052 | 2910098 | 2375680 | 2920448 |
+| bybit | 154931863017 | 3485315 | 2955264 | 3495936 |
+| coinbase | 154931863031 | 3147887 | 2609152 | 3159040 |
+| cryptocom | 154931863077 | 2614927 | 2082816 | 2625536 |
+| derive | 154931863142 | 2729422 | 2188288 | 2740224 |
+| grvt | 154931863118 | 2939249 | 2393088 | 2950144 |
+| hyperliquid | 154931863101 | 3181026 | 2658304 | 3191808 |
+| kraken | 154931863127 | 3096629 | 2555904 | 3107840 |
+| kucoin | 154931863143 | 2677158 | 2152448 | 2688000 |
+| kucoinspot | 154931863240 | 3606101 | 2869248 | 3616768 |
+| lighter | 154931863105 | 3098156 | 2592768 | 3108864 |
+| mexc | 154931863254 | 2762611 | 2234368 | 2772992 |
+| okx | 154931863185 | 2933742 | 2403328 | 2944000 |
+| orderly | 154931863157 | 2567949 | 2034688 | 2578432 |
+| paradex | 154931863128 | 3079723 | 2588672 | 3090432 |
+| phemex | 154931863163 | 2975262 | 2423808 | 2985984 |
+| polymarket | 154931863229 | 2454232 | 1896448 | 2464768 |
+| txflow | 154931863262 | 2951088 | 2422784 | 2961408 |
+| weex | 154931863239 | 2805851 | 2298880 | 2817024 |
+| woo | 154931863098 | 3875746 | 3138560 | 3886080 |
+
 ## 2026-12-18 — #4391 raises the combined ceiling after merging master `b8a3960`
 
 At merge head `d4f81da631c98b59539af8f63e699d364a461ab8`, both optimized targets in
