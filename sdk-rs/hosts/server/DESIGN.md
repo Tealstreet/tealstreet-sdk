@@ -1751,7 +1751,7 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   retains the refusal kind and venue code. After a definite BloFin whole-stop refusal with
   `102114`, a current order view showing the observed stop gone, a complete post-refusal relist,
   or a same-side whole-stop cancellation dated after the refusal can release the hold once the slot
-  is empty. A new read cover wakes a held side even if the order rows are unchanged (TEAL-969).
+  is empty. A whole-position take profit on that side fills the slot too. A new read cover wakes a held side even if the order rows are unchanged (TEAL-969).
   A placement that is or may be resting holds its side (`Unresolved`), reserved inside the admission step before
   the command is queued, so a task cut short mid-write leaves it held; only a proven no-effect
   answer frees it. Nothing on a held side is maintained (no placement, amend or cancel), past the

@@ -792,6 +792,53 @@ async fn replay_blofin_reconnect_relist(clock: &Clock, refused_at: f64, canceled
     assert_eq!(world.venue.sent.borrow().len(), 2);
 }
 
+#[tokio::test]
+async fn blofin_whole_take_profit_holds_the_duplicate_stop_across_relists() {
+    let start = 1_000_000.0;
+    let clock = Rc::new(Clock(Cell::new(start)));
+    let previous = executor::set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    let mut take_profit = full_stop_at("91__take_profit", 70_000.0);
+    take_profit.kind = engine::OrderType::TakeProfit;
+    {
+        let mut store = world.venue.store.borrow_mut();
+        store.venue = "blofin".into();
+        store.account_orders_read_at = Some(start - 20.0);
+        store.orders = vec![take_profit];
+    }
+    *world.venue.answer.borrow_mut() = Some(Box::new(hosted_blofin_refusal));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+
+    // BloFin relists pending orders every 10 s; the take profit still fills the slot.
+    let change = Change {
+        orders_read: true,
+        ..Change::default()
+    };
+    for _ in 0..30 {
+        clock.0.set(clock.0.get() + 10_000.0);
+        world.venue.store.borrow_mut().account_orders_read_at = Some(clock.0.get());
+        world.resident.round(world.resident.wakes(&change)).await;
+    }
+    assert_eq!(
+        world.placed().len(),
+        1,
+        "a whole take profit fills the slot"
+    );
+
+    clock.0.set(clock.0.get() + 10_000.0);
+    {
+        let mut store = world.venue.store.borrow_mut();
+        store.orders.clear();
+        store.account_orders_read_at = Some(clock.0.get());
+    }
+    *world.venue.answer.borrow_mut() = None;
+    world.resident.round(world.resident.wakes(&change)).await;
+    assert_eq!(world.placed().len(), 2, "resume once the slot is free");
+    executor::set_current(previous);
+}
+
 fn hosted_blofin_refusal(command: &Command) -> Result<String, VenueError> {
     let Command::PlaceOrders { command, .. } = command else {
         panic!("expected a placement");

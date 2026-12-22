@@ -340,12 +340,16 @@ fn is_working(order: &Order) -> bool {
     order.status == OrderStatus::Open
 }
 
-fn has_whole_stop(view: StoreView<'_>, symbol: &str, side: PositionSide) -> bool {
+/// BloFin keeps one entire-position TP/SL per side, so a whole take profit fills it as well.
+fn has_whole_position_tpsl(view: StoreView<'_>, symbol: &str, side: PositionSide) -> bool {
     view.orders.iter().any(|order| {
         !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
             && !order.is_attached()
             && is_full_stop(order)
-            && is_loss_stop_for(order, symbol, side)
+            && (is_loss_stop_for(order, symbol, side)
+                || (order.order_type == OrderType::TakeProfit
+                    && order.symbol == symbol
+                    && stop_guards_side(order) == side))
     })
 }
 
@@ -727,7 +731,7 @@ impl MaintainerState {
         let Some(hold) = self.blofin_stop_slot_holds.get_mut(m) else {
             return false;
         };
-        let occupied = has_whole_stop(view, symbol, side);
+        let occupied = has_whole_position_tpsl(view, symbol, side);
         hold.seen_occupied |= occupied;
         let relisted = view
             .account_orders_read_at
@@ -1231,7 +1235,7 @@ enum Stage {
         before: BTreeSet<String>,
         price: f64,
         amount: f64,
-        whole_stop_visible: bool,
+        whole_tpsl_visible: bool,
     },
     /// applySide returned with nothing to say.
     Finish,
@@ -1666,7 +1670,7 @@ impl SidePass {
                 before,
                 price,
                 amount,
-                whole_stop_visible,
+                whole_tpsl_visible,
             } => match result {
                 SendResult::Failed {
                     message,
@@ -1692,8 +1696,8 @@ impl SidePass {
                             m.clone(),
                             BlofinStopSlotHold {
                                 refused_at: now,
-                                seen_occupied: whole_stop_visible
-                                    || has_whole_stop(ctx.view, &self.symbol, self.side),
+                                seen_occupied: whole_tpsl_visible
+                                    || has_whole_position_tpsl(ctx.view, &self.symbol, self.side),
                             },
                         );
                     } else {
@@ -2283,9 +2287,9 @@ impl SidePass {
             before,
             price,
             amount: sized,
-            whole_stop_visible: view.exchange_name == "blofin"
+            whole_tpsl_visible: view.exchange_name == "blofin"
                 && sized == 0.0
-                && has_whole_stop(view, &symbol, side),
+                && has_whole_position_tpsl(view, &symbol, side),
         };
         Ok(Some(Action::PlaceStop {
             symbol,
