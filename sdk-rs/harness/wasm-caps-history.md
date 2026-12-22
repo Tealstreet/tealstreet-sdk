@@ -5603,3 +5603,21 @@ bitunix and blofin have 5,615 B, 6,097 B and 9,264 B left.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | combined | 19942674 | 19942400 | 19953664 | 10990 | `77d1f2e1a4fffd3f4903952fe103234e924b6fbbe06353be9c04812ec930d900` |
+
+## 2026-12-22 — TEAL-935 order freshness after a reconnect (#4482)
+
+Head `9ccc5481c6`, measured by its own CI family artifacts (run 51026690374, merge ref `1a6ce1cb11`, whose tree
+equals the head's). The growth is the shared engine's freshness generation and unreadable-order notices, the
+nuke's cancel-by-id fallback, and the OKX and Phemex coverage holds. Modules over their cap, or with under
+1 KiB left, are raised. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other families are unchanged
+and the master bot restores their reserves; combined keeps 53,580 B.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| blofin | 2429191 | 2426880 | 2440192 | 11001 | `cf929fc2783e0babc69fcb7eaeb498df7523f8ebbe934ad513e657cad1691b1c` |
+| derive | 2190081 | 2188288 | 2200576 | 10495 | `f845ba0a20266906b7c259f9011b03211c7fd8c9361d6b5292f4b9896fea8062` |
+| kucoinspot | 2881644 | 2881536 | 2892800 | 11156 | `5060994757696e19eba69f3b799b905ccfa8c3a525421ca7efbab8654fcb7dcd` |
+| okx | 2418587 | 2415616 | 2428928 | 10341 | `e45af4f4d4dbbf3a9267e14a5fa6598b81e1f37541a66b32d2d32c2595e65bd5` |
+| orderly | 2037212 | 2034688 | 2048000 | 10788 | `ab7822f6ceb5826f264f358b715decf7056127905007fbcfdd9e776c601b0a50` |
+| phemex | 2442689 | 2438144 | 2453504 | 10815 | `24b10a88e33022532f0c68827b7f4a745d06255e2774c5e37b0af60a21e594a4` |
+| woo | 3151315 | 3151872 | 3162112 | 10797 | `10361f01444dd4e4914ec4d35a277aed30484fefc9c5baee4d740d3d029f7e38` |
