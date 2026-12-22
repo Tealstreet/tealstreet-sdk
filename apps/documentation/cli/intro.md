@@ -29,7 +29,7 @@ and a few host-process commands also works in the web CLI. See
 
 :::note TradingView webhooks
 
-TradingView webhooks are currently unavailable in Tealstreet. A hosted replacement is coming.
+[TradingView webhooks](./recipes/webhook-from-tradingview.md) are currently unavailable in Tealstreet.
 
 :::
 
@@ -66,7 +66,7 @@ TradingView webhooks are currently unavailable in Tealstreet. A hosted replaceme
 | Understand `$entry`, `$bid`, math, offsets      | [Variables & constants](./reference/variables.md)      |
 | Master `;`, `&`, loops, `wait`, `if`, retry     | [Workflow](./reference/workflow.md)                    |
 | Customize the status footer / where output goes | [Output](./reference/output.md)                        |
-| Check current webhook support                   | [Hooks & webhooks](./operations/hooks-and-webhooks.md) |
+| Run commands through a local HTTP hook           | [Local hooks](./operations/hooks-and-webhooks.md)      |
 | Pair the web terminal to a standalone listener  | [Pairing](./operations/pairing.md)                     |
 
 ---

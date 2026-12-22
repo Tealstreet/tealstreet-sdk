@@ -44,6 +44,27 @@ Position population proof and the venue rejection audit are documented in
 [`POSITION_COMPLETENESS.md`](POSITION_COMPLETENESS.md). Consumers must require
 `loaded.positionsComplete` before interpreting an empty table as flat.
 
+`loaded.ordersStale` (STATUS loaded bit 6) means a socket that carries account
+orders closed or reopened, and the account has not been listed whole since.
+`loaded.orders` stays true and the last rows stay visible, so reads and cancels
+keep working. A writer that acts on a missing order, as automatic stop loss does,
+must wait for it to clear, with a limit: some venues list orders again slowly, or
+not at all after a failed read. An older source never sends the bit.
+
+- `set_orders` and `commit_orders_snapshot` end a gap, so call them only with the
+  whole account's orders. For one part, or rows kept after a failed or discarded
+  read, use `set_orders_part` / `commit_orders_snapshot_part`.
+- `commit_orders_read` ends a gap once every key of its account scope was read by
+  requests sent after it, with no market refused and no row unreadable.
+  `set_orders_loaded` never does.
+- A Business socket counts only where `Venue::business_carries_orders` says so
+  (OKX stop orders).
+- On venues without `commit_orders_read`, a list asked for before the reopen and
+  answered after it still ends the gap. So does a list with an unreadable row, on
+  most of them: a clear flag does not prove that an order nobody could read is absent.
+- A list read while the socket is still down clears the flag until the socket
+  reopens.
+
 ## Crates
 
 ### Hosted account stop diagnostics
@@ -330,17 +351,17 @@ its separate source. Test fixtures deliberately inject both sources through the
 
 ## Builder-fee exemption (TEAL-571)
 
-`EngineOptions::builder_fee_exempt` (`builderFeeExempt`, default false) is the only public
-switch. `build_with_signer_in_context` reads it once and sets the internal
-`Options::builder_fee_exempt` of every venue that attaches a builder or integrator fee:
-Hyperliquid (`builder`, `maxBuilderFee` approval), Lighter (integrator `L2TxAttributes`,
-tier and approval reads), AsterDEX V3 (`builder`/`feeRate`) and GRVT (`OrderWithBuilderFee`,
-`b`/`bf`, authorization gate, hosted statement). An exempt order carries no fee field and
-never waits on or reads an approval. Broker attribution (OKX tag, Binance/Bybit/Bitget/KuCoin/
-Backpack/BloFin codes, Orderly `broker_id`, Paradex partner) is not a fee and is unchanged;
-Derive's `REFERRAL_CODE` is referral attribution only. Hosted servers take the value from
-the verified proxy token, never from init fields (`hosts/server/DESIGN.md` Authentication).
-`registry/tests/builder_fee_exempt.rs` pins that the switch reaches each fee venue.
+The registry resolves `EngineOptions::builder_fee_exempt` (`builderFeeExempt`, default false)
+with the venue and effective account mode using the `builderFee` table in
+`construction-rules.json`. Web approval callers use the same table. LOCAL, COSIGNED and
+DELEGATED engines share the trading policy. Public-only engines have no builder fees.
+
+The decision covers Hyperliquid (including spot), Lighter (including Robinhood),
+AsterDEX V3 and GRVT. Venue adapters consume it before assembling orders or requesting
+approval. Orderly broker identity, Paradex partner data and Derive referral attribution
+are separate venue fields. Hosted servers take the exemption from the verified proxy
+token (`hosts/server/DESIGN.md`, Authentication). `registry/tests/builder_fee_policy.rs`
+covers the decision matrix.
 
 ## Account transport routing
 

@@ -220,6 +220,62 @@ pub fn auto_stop_add_floor(book: &Book, side: PositionSide) -> Option<(f64, f64)
     binds.then_some((price, percent))
 }
 
+/// From searchAutoStop. Every price an entry on `side` may fill or activate at: the working opening
+/// orders (a stop-limit's limit too), the extra entries that open, and `legs`. The host's floor
+/// check walks these same entries (TEAL-858).
+pub(crate) fn auto_stop_entry_prices(book: &Book, side: PositionSide, legs: &[Leg]) -> Vec<f64> {
+    let entry_side = entry_side_of(side);
+    let mut entry_prices: Vec<f64> = Vec::new();
+    for order in &book.orders {
+        if !is_working_opening_order(order, entry_side, book.leg_of.as_ref())
+            || (book.native_remaining)(order) == 0.0
+        {
+            continue;
+        }
+        entry_prices.push(order.price);
+        let limit = order
+            .extra
+            .as_ref()
+            .and_then(|extra| extra.conditional_order_price);
+        if order.order_type != OrderType::Limit
+            && order.order_type != OrderType::Market
+            && valid_price(limit)
+        {
+            entry_prices.extend(limit);
+        }
+    }
+    for entry in book.extra_entries.iter().flatten() {
+        if entry.side != entry_side || entry.close_only || entry.native_size == 0.0 {
+            continue;
+        }
+        entry_prices.push(entry.price);
+        entry_prices.extend(entry.trigger);
+    }
+    for leg in legs {
+        entry_prices.push(leg.price);
+        entry_prices.extend(leg.trigger);
+    }
+    entry_prices
+}
+
+/// From searchAutoStop. The nearest stop that strands no entry: one tick past the deepest of
+/// `entry_prices` and the reference.
+pub(crate) fn auto_stop_entry_bound(
+    entry_prices: &[f64],
+    reference: f64,
+    tick: f64,
+    is_long: bool,
+) -> f64 {
+    let deepest = entry_prices.iter().fold(reference, |deep, &price| {
+        if is_long {
+            math_min(deep, price)
+        } else {
+            math_max(deep, price)
+        }
+    });
+    first_tick_past(deepest, tick, is_long)
+}
+
 /// TS: searchAutoStop. TS defaults: `nearestOnly` false, `fromNear` false, `applyAddFloor` true.
 // ports JS `!(a > b)`, which NaN satisfies
 #[allow(clippy::neg_cmp_op_on_partial_ord)]
@@ -253,49 +309,13 @@ pub(crate) fn search_auto_stop(
     let entry_side = entry_side_of(side);
     let legs: &[Leg] = options.candidate_legs.as_deref().unwrap_or(&[]);
     // every price an entry on the side may fill or activate at
-    let mut entry_prices: Vec<f64> = Vec::new();
-    for order in &book.orders {
-        if !is_working_opening_order(order, entry_side, book.leg_of.as_ref())
-            || (book.native_remaining)(order) == 0.0
-        {
-            continue;
-        }
-        entry_prices.push(order.price);
-        let limit = order
-            .extra
-            .as_ref()
-            .and_then(|extra| extra.conditional_order_price);
-        if order.order_type != OrderType::Limit
-            && order.order_type != OrderType::Market
-            && valid_price(limit)
-        {
-            entry_prices.extend(limit);
-        }
-    }
-    for entry in book.extra_entries.iter().flatten() {
-        if entry.side != entry_side || entry.close_only || entry.native_size == 0.0 {
-            continue;
-        }
-        entry_prices.push(entry.price);
-        entry_prices.extend(entry.trigger);
-    }
-    for leg in legs {
-        entry_prices.push(leg.price);
-        entry_prices.extend(leg.trigger);
-    }
+    let entry_prices = auto_stop_entry_prices(book, side, legs);
     if position.native_size <= 0.0 && entry_prices.is_empty() {
         return SearchedAutoStop::none(Reason::Flat);
     }
     if entry_prices.iter().any(|price| !valid_price(Some(*price))) {
         return SearchedAutoStop::none(Reason::Unknown);
     }
-    let deepest = entry_prices.iter().fold(reference, |deep, &price| {
-        if is_long {
-            math_min(deep, price)
-        } else {
-            math_max(deep, price)
-        }
-    });
     let stop_order_id = options.stop_order_id.as_deref();
     let owned = auto_stop_owns(book, side, stop_order_id, options.owns_stop.as_ref());
     // The walk prices the owned stops as one market stop, while a host move changes only a trigger:
@@ -373,7 +393,7 @@ pub(crate) fn search_auto_stop(
             && model.committed_loss.is_finite()
             && model.committed_loss <= model.max_loss + LOSS_EPSILON
     };
-    let entry_bound = first_tick_past(deepest, tick, is_long);
+    let entry_bound = auto_stop_entry_bound(&entry_prices, reference, tick, is_long);
     // nearer to the market is nearer on both sides: a long's stop is higher, a short's lower
     let past = |at: f64, bound: f64| if is_long { at < bound } else { at > bound };
     let binding_floor = candidate
@@ -698,9 +718,7 @@ pub fn auto_stop_book(
     let standalone: Vec<&Rc<Order>> = tightened
         .orders
         .iter()
-        .filter(|order| {
-            &order.symbol == symbol && guards_side(order, side) && order.parent_id.is_none()
-        })
+        .filter(|order| &order.symbol == symbol && guards_side(order, side) && !order.is_attached())
         .collect();
     // the host stops the rest only beside sized position stops (its gap stop); anything else the
     // gate judges as it stands
