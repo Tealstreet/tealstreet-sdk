@@ -20,6 +20,43 @@ J/oXFIM7efD4gC6HoRJa+OkoMsFwoMtJ+hDWXotO3qLejMFR2T2bgqu9g5EHtIle
 FBzrmart0nDEAIIY+92qGqUCAwEAAQ==
 -----END PUBLIC KEY-----";
 
+/// User ids of tokens Flowstack's key verified start with this. It comes from
+/// WHICH KEY verified the token, never from a claim.
+pub const FLOWSTACK_USER_PREFIX: &str = "fs:";
+
+/// Whether an authenticated user id is in Flowstack's namespace.
+pub(crate) fn is_flowstack_user(user_id: &str) -> bool {
+    user_id.trim_start().starts_with(FLOWSTACK_USER_PREFIX)
+}
+
+/// The `iss` every Flowstack token carries.
+const FLOWSTACK_ISSUER: &str = "https://api.flowstack.build";
+
+/// `<app-slug>:<32 hex>`, the slug being a DNS label, as Flowstack issues it.
+fn valid_flowstack_user_id(user_id: &str) -> bool {
+    let Some((app, id)) = user_id.split_once(':') else {
+        return false;
+    };
+    (1..=63).contains(&app.len())
+        && !app.starts_with('-')
+        && !app.ends_with('-')
+        && app
+            .bytes()
+            .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+        && id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The app a Flowstack user signed in through; `None` for Tealstreet's users.
+pub(crate) fn flowstack_app(user_id: &str) -> Option<&str> {
+    let (app, _) = user_id
+        .strip_prefix(FLOWSTACK_USER_PREFIX)?
+        .split_once(':')?;
+    Some(app)
+}
+
 /// A validated public chat handle, never an email or an account name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatHandle(String);
@@ -65,6 +102,15 @@ struct Claims {
     exp: u64,
 }
 
+/// All that is read from a Flowstack token: the other claims are Tealstreet's own.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FlowstackClaims {
+    user_id: String,
+    iss: String,
+    exp: u64,
+}
+
 /// Anything but `true` keeps the fee, and never refuses the token.
 fn exempt_claim<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
     Ok(serde_json::Value::deserialize(deserializer)? == serde_json::Value::Bool(true))
@@ -95,6 +141,8 @@ fn chat_handle<'de, D: serde::Deserializer<'de>>(
 
 pub struct Verifier {
     key: DecodingKey,
+    /// A second issuer, off unless configured ([`Verifier::with_flowstack`]).
+    flowstack: Option<DecodingKey>,
     #[cfg(feature = "test-support")]
     unsigned: bool,
 }
@@ -116,9 +164,32 @@ impl Verifier {
     pub fn new(public_key_pem: &str) -> Result<Self, jsonwebtoken::errors::Error> {
         Ok(Self {
             key: DecodingKey::from_rsa_pem(public_key_pem.as_bytes())?,
+            flowstack: None,
             #[cfg(feature = "test-support")]
             unsigned: false,
         })
+    }
+
+    /// Also accepts tokens signed by `FLOWSTACK_PUBLIC_KEY`, an SPKI PEM that an env
+    /// file may hold on one line with `\n` escapes. Unset or blank changes nothing.
+    pub fn with_flowstack(mut self, public_key_pem: Option<&str>) -> Result<Self, String> {
+        let pem = public_key_pem.unwrap_or_default().replace("\\n", "\n");
+        let pem = pem.trim();
+        if pem.is_empty() {
+            return Ok(self);
+        }
+        let body = |pem: &str| pem.split_whitespace().collect::<String>();
+        if !pem.starts_with("-----BEGIN PUBLIC KEY-----") {
+            return Err("FLOWSTACK_PUBLIC_KEY must be an SPKI public key PEM".into());
+        }
+        if body(pem) == body(PROXY_PUBLIC_KEY) {
+            return Err("FLOWSTACK_PUBLIC_KEY must differ from the Tealstreet key".into());
+        }
+        self.flowstack = Some(
+            DecodingKey::from_rsa_pem(pem.as_bytes())
+                .map_err(|_| "FLOWSTACK_PUBLIC_KEY is not an RSA public key")?,
+        );
+        Ok(self)
     }
 
     /// Loopback test servers: claims are checked as ever, the signature is not,
@@ -131,8 +202,38 @@ impl Verifier {
         }
     }
 
-    /// RS256 only, `exp` required and unexpired, `userId` a nonempty string.
+    /// RS256 only, `exp` required and unexpired, `userId` a nonempty string. The key
+    /// that verified the token decides its user's namespace.
     pub fn verify(&self, token: &str, now_ms: u64) -> Option<Verified> {
+        let live = |exp: u64| {
+            let expires_at_ms = exp.checked_mul(1000)?;
+            Self::check_expiry(Some(expires_at_ms), now_ms).ok()?;
+            Some(expires_at_ms)
+        };
+        if let Some(claims) = self.claims::<Claims>(&self.key, token) {
+            return (!claims.user_id.is_empty() && !is_flowstack_user(&claims.user_id)).then_some(
+                Verified {
+                    user_id: claims.user_id,
+                    chat_handle: claims.chat_handle,
+                    expires_at_ms: live(claims.exp)?,
+                    builder_fee_exempt: claims.builder_fee_exempt,
+                    blofin_broker_id: claims.blofin_broker_id,
+                },
+            );
+        }
+        let claims = self.claims::<FlowstackClaims>(self.flowstack.as_ref()?, token)?;
+        (claims.iss == FLOWSTACK_ISSUER && valid_flowstack_user_id(&claims.user_id)).then_some(
+            Verified {
+                user_id: format!("{FLOWSTACK_USER_PREFIX}{}", claims.user_id),
+                chat_handle: None,
+                expires_at_ms: live(claims.exp)?,
+                builder_fee_exempt: false,
+                blofin_broker_id: None,
+            },
+        )
+    }
+
+    fn claims<T: serde::de::DeserializeOwned>(&self, key: &DecodingKey, token: &str) -> Option<T> {
         let mut validation = Validation::new(Algorithm::RS256);
         validation.leeway = 0;
         validation.set_required_spec_claims(&["exp"]);
@@ -140,16 +241,7 @@ impl Verifier {
         if self.unsigned {
             validation.insecure_disable_signature_validation();
         }
-        let claims = decode::<Claims>(token, &self.key, &validation).ok()?.claims;
-        let expires_at_ms = claims.exp.checked_mul(1000)?;
-        (!claims.user_id.is_empty() && Self::check_expiry(Some(expires_at_ms), now_ms).is_ok())
-            .then_some(Verified {
-                user_id: claims.user_id,
-                chat_handle: claims.chat_handle,
-                expires_at_ms,
-                builder_fee_exempt: claims.builder_fee_exempt,
-                blofin_broker_id: claims.blofin_broker_id,
-            })
+        Some(decode::<T>(token, key, &validation).ok()?.claims)
     }
 }
 
@@ -170,6 +262,174 @@ mod tests {
     use super::*;
     use base64::Engine as _;
     use serde_json::{Value, json};
+
+    struct Issuer {
+        sign: jsonwebtoken::EncodingKey,
+        public_pem: String,
+    }
+
+    fn openssl(args: &[&str], input: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("openssl")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("openssl generates the test keys");
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "openssl {args:?}");
+        output.stdout
+    }
+
+    impl Issuer {
+        fn generate() -> Self {
+            let bits = ["-pkeyopt", "rsa_keygen_bits:2048"];
+            let private = openssl(&["genpkey", "-algorithm", "RSA", bits[0], bits[1]], b"");
+            Self {
+                sign: jsonwebtoken::EncodingKey::from_rsa_pem(&private).unwrap(),
+                public_pem: String::from_utf8(openssl(&["pkey", "-pubout"], &private)).unwrap(),
+            }
+        }
+
+        fn token(&self, claims: Value) -> String {
+            let header = jsonwebtoken::Header::new(Algorithm::RS256);
+            jsonwebtoken::encode(&header, &claims, &self.sign).unwrap()
+        }
+    }
+
+    const NOW: u64 = 1_800_000_000_000;
+    const EXP: u64 = 9_999_999_999;
+
+    fn issuers() -> (Issuer, Issuer, Verifier) {
+        let (tealstreet, flowstack) = (Issuer::generate(), Issuer::generate());
+        let verifier = Verifier::new(&tealstreet.public_pem)
+            .unwrap()
+            .with_flowstack(Some(&flowstack.public_pem))
+            .unwrap();
+        (tealstreet, flowstack, verifier)
+    }
+
+    const USER: &str = "my-app:0123456789abcdef0123456789abcdef";
+
+    fn claims(user: &str) -> Value {
+        json!({"userId": user, "iss": FLOWSTACK_ISSUER, "iat": 1, "exp": EXP})
+    }
+
+    #[test]
+    fn the_verifying_key_and_never_a_claim_decides_the_namespace() {
+        let (tealstreet, flowstack, verifier) = issuers();
+        let user = |token: &str| verifier.verify(token, NOW).map(|verified| verified.user_id);
+        assert_eq!(
+            user(&flowstack.token(claims(USER))),
+            Some(format!("fs:{USER}"))
+        );
+        for claimed in ["auth0|1", USER] {
+            let token = tealstreet.token(claims(claimed));
+            assert_eq!(user(&token).as_deref(), Some(claimed));
+        }
+        for claimed in [&format!("fs:{USER}"), "fs:", " fs:u1"] {
+            let token = tealstreet.token(claims(claimed));
+            assert_eq!(user(&token), None, "{claimed:?}");
+        }
+    }
+
+    #[test]
+    fn a_forged_claim_verifies_under_neither_key() {
+        let (tealstreet, flowstack, verifier) = issuers();
+        let stranger = Issuer::generate();
+        for issuer in [&tealstreet, &flowstack] {
+            let token = issuer.token(claims(USER));
+            let parts: Vec<_> = token.split('.').collect();
+            for claimed in ["auth0|victim", &USER.replace('0', "1")] {
+                let other = stranger.token(claims(claimed));
+                assert!(verifier.verify(&other, NOW).is_none());
+                let payload = other.split('.').nth(1).unwrap();
+                let forged = format!("{}.{payload}.{}", parts[0], parts[2]);
+                assert!(verifier.verify(&forged, NOW).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn flowstack_tokens_carry_no_tealstreet_claims() {
+        let (tealstreet, flowstack, verifier) = issuers();
+        let mut claims = claims(USER);
+        claims["chatHandle"] = json!("Trader");
+        claims["builderFeeExempt"] = json!(true);
+        claims["blofinBrokerId"] = json!("SyntheticAffil02");
+        assert_eq!(
+            verifier.verify(&flowstack.token(claims.clone()), NOW),
+            Some(Verified {
+                user_id: format!("fs:{USER}"),
+                chat_handle: None,
+                expires_at_ms: EXP * 1000,
+                builder_fee_exempt: false,
+                blofin_broker_id: None,
+            })
+        );
+        let verified = verifier.verify(&tealstreet.token(claims), NOW).unwrap();
+        assert!(verified.builder_fee_exempt && verified.blofin_broker_id.is_some());
+    }
+
+    #[test]
+    fn a_flowstack_token_needs_its_issuer_expiry_and_user_shape() {
+        let (_, flowstack, verifier) = issuers();
+        let with = |field: &str, value: Value| {
+            let mut claims = claims(USER);
+            claims[field] = value;
+            verifier.verify(&flowstack.token(claims), NOW)
+        };
+        for iss in [Value::Null, json!("https://api.flowstack.build/")] {
+            assert_eq!(with("iss", iss), None);
+        }
+        assert_eq!(with("exp", Value::Null), None);
+        assert_eq!(with("aud", json!("tealstreet")), None);
+        let token = flowstack.token(claims(USER));
+        assert!(verifier.verify(&token, EXP * 1000 - 1).is_some());
+        assert!(verifier.verify(&token, EXP * 1000).is_none());
+        let hex = "a".repeat(32);
+        for user in [
+            String::new(),
+            "auth0|1".into(),
+            hex.clone(),
+            format!(":{hex}"),
+            format!("app:{hex}0"),
+            format!("app:{}", &hex[1..]),
+            format!("app:{}", hex.to_uppercase()),
+            format!("App:{hex}"),
+            format!("-app:{hex}"),
+            format!("app-:{hex}"),
+            format!("fs:app:{hex}"),
+            format!(" app:{hex}"),
+            format!("app:{hex}\n"),
+            format!("{}:{hex}", "a".repeat(64)),
+        ] {
+            assert_eq!(with("userId", json!(user)), None, "{user:?}");
+        }
+    }
+
+    #[test]
+    fn flowstack_tokens_need_their_own_key_configured() {
+        let (tealstreet, flowstack, _) = issuers();
+        let token = flowstack.token(claims(USER));
+        for unset in [None, Some(""), Some(" ")] {
+            let verifier = Verifier::new(&tealstreet.public_pem).unwrap();
+            let verifier = verifier.with_flowstack(unset).unwrap();
+            assert!(verifier.verify(&token, NOW).is_none());
+        }
+        let configured = |pem: &str| {
+            let verifier = Verifier::new(PROXY_PUBLIC_KEY).unwrap();
+            verifier.with_flowstack(Some(pem))
+        };
+        let one_line = flowstack.public_pem.replace('\n', "\\n");
+        assert!(configured(&one_line).unwrap().verify(&token, NOW).is_some());
+        for refused in [PROXY_PUBLIC_KEY, "not a key", "-----BEGIN PUBLIC KEY-----"] {
+            assert!(configured(refused).is_err());
+        }
+    }
 
     fn token(handle: Option<Value>) -> (String, u64) {
         let now = std::time::SystemTime::now()

@@ -1638,7 +1638,16 @@ impl Session {
         Ok(())
     }
 
+    /// An init's settings as this socket's user may choose them.
+    fn permitted_settings(&self, mut init: InitPayload) -> InitPayload {
+        if crate::auth::is_flowstack_user(self.user()) {
+            init.drop_client_broker();
+        }
+        init
+    }
+
     async fn init(&mut self, init: InitPayload) -> Result<(), Close> {
+        let init = self.permitted_settings(init);
         let out = self.out.with_instance_id(init.instance_id.as_deref());
         if init.account_name.len() > SESSION_NAME_BYTES {
             out.send(envelope::session_refused(
@@ -1963,6 +1972,8 @@ impl Session {
                         envelope::InitRefusalReasonClass::Unknown,
                         ProbeRefusal::CAPACITY.into(),
                     )
+                } else if let Some(reason) = envelope::ResidentRefusal::from_message(&error) {
+                    envelope::init_resident_refused(&init.account_name, reason)
                 } else {
                     envelope::error(Some(&init.account_name), &error)
                 });
@@ -2510,6 +2521,7 @@ impl Session {
         let interval = self.joined[name].client.publication.borrow().clone();
         let result = match serde_json::from_value::<InitPayload>(data["settings"].clone()) {
             Ok(init) if init.account_name == name => {
+                let init = self.permitted_settings(init);
                 let joined = &self.joined[name];
                 let account = joined.account.clone();
                 let admitted_mode = joined.admitted_mode;
@@ -4553,6 +4565,63 @@ mod tests {
         };
         let session = Session::new(registry, Arc::new(Metrics::default()), identity, out);
         (session, sent)
+    }
+
+    #[tokio::test]
+    async fn only_a_flowstack_socket_loses_its_own_broker_and_builder_choice() {
+        let registry = crate::accounts::tests::registry();
+        let chosen = |venue: &str| InitPayload {
+            exchange_name: venue.into(),
+            hyperliquid_builder: Some(envelope::HyperliquidBuilder {
+                address: format!("0x{}", "1".repeat(40)),
+                fee_tenths_bps: 50.0,
+            }),
+            okx_broker_id: Some("SyntheticSub1".into()),
+            ..acct_init()
+        };
+        let (flowstack, _sent) = user_session(registry.clone(), "fs:app:u");
+        let (tealstreet, _sent) = user_session(registry.clone(), "u");
+        for (venue, field) in [("hyperliquid", "hyperliquidBuilder"), ("okx", "extra")] {
+            let options = |session: &Session| {
+                let init = session.permitted_settings(chosen(venue));
+                crate::accounts::engine_options(&init, false)
+            };
+            let kept = options(&flowstack);
+            assert!(kept.get(field).is_none(), "{venue}");
+            assert_eq!(kept["brokerAttribution"], true);
+            assert!(options(&tealstreet).get(field).is_some(), "{venue}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_flowstack_init_over_the_cap_gets_the_typed_refusal() {
+        let mut registry = Registry::new(
+            crate::threads::EngineThreads::start(1).unwrap(),
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_secs(60),
+        )
+        .with_flowstack_limits(crate::config::FlowstackLimits {
+            per_box: 1,
+            per_app: 1,
+        });
+        crate::accounts::testing::set_join_admission(&mut registry, false);
+        let registry = Arc::new(registry);
+        let public = |name: &str| InitPayload {
+            account_name: name.into(),
+            public_only: Some(true),
+            ..acct_init()
+        };
+        let (mut session, mut sent) = user_session(registry.clone(), "fs:app:u");
+        session.init(public("one")).await.unwrap();
+        while sent.try_recv().is_ok() {}
+        session.init(public("two")).await.unwrap();
+        let mut refused = false;
+        while let Ok(frame) = sent.try_recv() {
+            refused |= format!("{frame:?}").contains("flowstack-app-limit");
+        }
+        assert!(refused);
+        assert_eq!(registry.account_count(), 1);
+        session.close();
     }
 
     #[tokio::test]

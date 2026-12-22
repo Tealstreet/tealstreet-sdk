@@ -79,6 +79,9 @@ Images do not contain credentials and the workflows do not deploy hosts.
 | `TEALSTREET_ENGINE_THREADS`                                                     | number of CPUs | Account actor threads (see Runtime)                                                                                                                                                                    |
 | `TEALSTREET_DELEGATED_RESIDENTS_PER_USER`                                       | `64`           | Positive integer cap on each user's live, retained and pending DELEGATED residents                                                                                                                     |
 | `TEALSTREET_DELEGATED_RESIDENTS_PER_BOX`                                        | `4096`         | Positive integer cap on the box's live, retained and pending DELEGATED residents                                                                                                                       |
+| `FLOWSTACK_PUBLIC_KEY` | unset | SPKI PEM of the second token issuer (see Authentication), on one line with `\n` escapes in an env file; unset refuses its tokens, a malformed key or Tealstreet's own refuses startup |
+| `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_BOX` | `20` | Positive integer cap on the accounts all `fs:` users hold on the box together |
+| `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_APP` | `5` | Positive integer cap on the accounts one Flowstack app's users hold on the box |
 | `TEALSTREET_DIAGNOSTIC_BUILD`                                                   | `0`            | `1` enables `diagnostic:server-health` frames for verbose clients                                                                                                                                      |
 | `TEALSTREET_HOST_NOTIFY_URL`, `TEALSTREET_HOST_NOTIFY_TOKEN`                    | unset          | AGT-37 host notification lane to the gateway; unset URL is off. The token is required with the URL, and `TEALSTREET_BOX` (else `TEALSTREET_ROUTER_BOX_ID`) names the box. See `DELEGATED_RETENTION.md` |
 | `TEALSTREET_DELEGATED_ORDER_FRAMES`                                             | `0`            | Startup opt-in for hosted venues' `order.*` frames: `0` disables, `1` enables only with compiled protocol support and hosted signing/origin support; other nonempty values refuse startup              |
@@ -655,6 +658,13 @@ explicit user action; no speculative restore or automatic cross-box replay runs.
 ## Authentication
 
 - **Token check:** `proxyToken` is an RS256 JWT, verified with today's `PROXY_PUBLIC_KEY`. That key is copied verbatim into `src/auth.rs`.
+- **Second issuer, Flowstack:** `FLOWSTACK_PUBLIC_KEY` adds one more RS256 key; unset, only Tealstreet's key is accepted.
+  - The key that verified the token decides the namespace, never a claim: Flowstack's users are always `fs:<app-slug>:<32 hex>`, and a Tealstreet token naming an `fs:` id is refused.
+  - A Flowstack token needs `iss` `https://api.flowstack.build`, an unexpired `exp` and a `userId` of exactly `<app-slug>:<32 hex>`; nothing else in it is read, `kid` included. `chatHandle`, `builderFeeExempt` and `blofinBrokerId` are ignored, and so are an init's `hyperliquidBuilder` and `okxBrokerId`, so its orders carry the server's own broker codes.
+  - Neither issuer's token may carry `aud`: the verifier expects none and refuses one.
+  - Renewal is the ordinary one: the client reconnects with the renewed token and its resume id, and a resume binds to the user, so a token for another user takes nothing over.
+  - `fs:` users together hold at most `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_BOX` accounts on a box, and one app's users at most `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_APP` (`src/accounts/flowstack_cap.rs`): live, parked, retained, public-only and in construction, in either signing mode. A new one past that gets the resident-limit refusal with `reason:"flowstack-box-limit"` or `"flowstack-app-limit"` and `transient:true`; existing accounts rejoin and rebuild. Tealstreet's users are never counted or refused by either. A join holds its slot from the start of its possession proof.
+  - `fs:` users' sockets take at most an eighth of `TEALSTREET_MAX_CONNECTIONS` (512 by default); past that an upgrade answers 503.
 - **Claims:** it needs a nonempty string `userId` claim and an unexpired `exp`.
   - Once verified, the `userId` binds both the socket and any resume.
   - Optional `chatHandle` is the authenticated user's `chat_users.username`,

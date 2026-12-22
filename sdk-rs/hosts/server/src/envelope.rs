@@ -119,6 +119,14 @@ pub struct InitPayload {
     pub verbose: Option<bool>,
 }
 
+impl InitPayload {
+    /// Drops the client's own choice of broker or builder, leaving the server's defaults.
+    pub(crate) fn drop_client_broker(&mut self) {
+        self.hyperliquid_builder = None;
+        self.okx_broker_id = None;
+    }
+}
+
 impl std::fmt::Debug for InitPayload {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("InitPayload { .. }")
@@ -859,6 +867,12 @@ pub(crate) enum ResidentRefusal {
     Box,
     #[serde(rename = "retained-replacement-unavailable")]
     Replacement,
+    /// Flowstack's users share one cap on this box, in either signing mode.
+    #[serde(rename = "flowstack-box-limit")]
+    FlowstackBox,
+    /// One Flowstack app's share of that cap.
+    #[serde(rename = "flowstack-app-limit")]
+    FlowstackApp,
 }
 
 impl ResidentRefusal {
@@ -871,13 +885,30 @@ impl ResidentRefusal {
             Self::Replacement => {
                 "The retained account is unavailable for replacement. Check that it is disconnected"
             }
+            Self::FlowstackBox => {
+                "Flowstack's hosted account limit has been reached. Please try again shortly"
+            }
+            Self::FlowstackApp => {
+                "This app's hosted account limit has been reached. Please try again shortly"
+            }
         }
     }
 
+    /// Capacity others may free: retrying later can succeed.
+    pub(crate) fn transient(self) -> bool {
+        matches!(self, Self::Box | Self::FlowstackBox | Self::FlowstackApp)
+    }
+
     pub(crate) fn from_message(message: &str) -> Option<Self> {
-        [Self::User, Self::Box, Self::Replacement]
-            .into_iter()
-            .find(|reason| reason.message() == message)
+        [
+            Self::User,
+            Self::Box,
+            Self::Replacement,
+            Self::FlowstackBox,
+            Self::FlowstackApp,
+        ]
+        .into_iter()
+        .find(|reason| reason.message() == message)
     }
 }
 
@@ -886,7 +917,7 @@ pub(crate) fn init_resident_refused(name: &str, reason: ResidentRefusal) -> Stri
         "msg",
         json!({"op":"error", "accountName":name,
         "data":[reason.message(), {"forceToast":true, "initRefused":true, "kind":"admission",
-        "reason":reason, "transient": reason == ResidentRefusal::Box, "outcome":"notSent", "attached":false}]}),
+        "reason":reason, "transient": reason.transient(), "outcome":"notSent", "attached":false}]}),
     )
 }
 
@@ -1435,6 +1466,8 @@ mod resident_refusal_tests {
             ResidentRefusal::User,
             ResidentRefusal::Box,
             ResidentRefusal::Replacement,
+            ResidentRefusal::FlowstackBox,
+            ResidentRefusal::FlowstackApp,
         ] {
             let frame: Value =
                 serde_json::from_str(&init_resident_refused("account", reason)).unwrap();
