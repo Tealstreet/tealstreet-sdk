@@ -3,8 +3,10 @@
 
 use super::*;
 use crate::host::fixtures::*;
+use crate::host::telemetry::UNPROTECTED_REPORT_AFTER_MS;
 use crate::settings::MaxLoss;
 use crate::types::OrderExtra;
+use serde_json::{Value, json};
 
 fn sized(id: &str, size: f64, price: f64) -> Order {
     Order {
@@ -22,6 +24,7 @@ fn fail(message: &str) -> SendResult {
     SendResult::Failed {
         message: message.into(),
         may_have_taken_effect: false,
+        fields: Default::default(),
     }
 }
 
@@ -1206,6 +1209,7 @@ fn arriving_by_id_never_owns_a_stop_at_the_sent_price() {
             Action::PlaceStop { .. } => SendResult::Failed {
                 message: "timed out".into(),
                 may_have_taken_effect: true,
+                fields: Default::default(),
             },
             _ => SendResult::Done { ids: Vec::new() },
         });
@@ -1290,4 +1294,222 @@ fn bitunix_counts_the_put_back_from_the_old_stop_gone_and_waits_20_s_at_most() {
     world.advance(1_000.0);
     world.pass();
     assert_eq!(world.placed().len(), 1);
+}
+
+// TEAL-631 telemetry, as the TS maintainer test "records the rejected first stop with its venue
+// code and the window from start through overdue to stopLive" runs it
+
+fn of_type<'a>(records: &'a [Value], kind: &str) -> Vec<&'a Value> {
+    records.iter().filter(|r| r["type"] == kind).collect()
+}
+
+fn refused_by_venue(action: &Action, _: &mut Vec<Rc<Order>>) -> SendResult {
+    match action {
+        Action::PlaceStop { .. } => SendResult::Failed {
+            message: "TriggerPrice too far from mark price".into(),
+            may_have_taken_effect: false,
+            fields: FailureFields {
+                outcome: Some("rejected".into()),
+                kind: Some("rejected".into()),
+                code: None,
+                venue_code: Some("110092".into()),
+            },
+        },
+        _ => SendResult::Done { ids: Vec::new() },
+    }
+}
+
+#[test]
+fn records_a_refused_first_stop_and_its_window_through_overdue_to_stop_live() {
+    let mut world = World::new();
+    world.state.mark_auto_stop_ownership_fresh();
+    world.set_orders(Vec::new());
+    world.venue = Box::new(refused_by_venue);
+    world.pass();
+    let records = world.records();
+    let decision = &of_type(&records, "decision")[0];
+    assert_eq!(decision["account"], "main");
+    assert_eq!(decision["exchange"], "bybit");
+    assert_eq!(decision["side"], "long");
+    assert_eq!(decision["decision"]["result"], "price");
+    assert_eq!(decision["decision"]["price"], 58_000.0);
+    assert_eq!(decision["decision"]["via"], "maxLoss");
+    assert_eq!(decision["decision"]["positionSize"], 1.0);
+    assert_eq!(decision["decision"]["entryPrice"], 60_000.0);
+    assert_eq!(decision["decision"]["stops"], 0);
+    let writes = of_type(&records, "write");
+    let phases: Vec<_> = writes
+        .iter()
+        .map(|w| w["phase"].as_str().unwrap())
+        .collect();
+    assert_eq!(phases, ["sent", "rejected", "retryScheduled"]);
+    assert_eq!(writes[0]["action"], "place");
+    assert_eq!(writes[0]["price"], 58_000.0);
+    assert_eq!(writes[1]["error"]["venueCode"], "110092");
+    assert_eq!(
+        writes[1]["error"]["message"],
+        "TriggerPrice too far from mark price"
+    );
+    assert_eq!(writes[2]["retryInMs"], WHOLE_PENDING_MS);
+    assert_eq!(writes[2]["error"]["venueCode"], "110092");
+    let windows = of_type(&records, "unprotected");
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0]["phase"], "start");
+    assert_eq!(windows[0]["reason"], "placementRejected");
+    assert_eq!(windows[0]["decision"]["result"], "price");
+    let warnings: Vec<_> = of_type(&records, "lifecycle")
+        .into_iter()
+        .filter(|r| r["event"] == "warning")
+        .collect();
+    assert_eq!(warnings.len(), 1, "{records:#?}");
+
+    // one overdue per episode, however often the host's timer fires
+    assert_eq!(
+        world.maintainer.next_unprotected_overdue(),
+        Some(T0 + UNPROTECTED_REPORT_AFTER_MS)
+    );
+    world.clear();
+    world.advance(UNPROTECTED_REPORT_AFTER_MS);
+    for _ in 0..5 {
+        world.maintainer.check_unprotected(world.now);
+        world.events.extend(world.maintainer.take_events());
+    }
+    let records = world.records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["phase"], "overdue");
+    assert_eq!(records[0]["durationMs"], UNPROTECTED_REPORT_AFTER_MS);
+    assert_eq!(records[0]["lastError"]["venueCode"], "110092");
+    assert_eq!(world.maintainer.next_unprotected_overdue(), None);
+
+    // the venue takes the retry; the window stays open until the stop shows
+    world.clear();
+    world.venue = Box::new(ok_venue);
+    world.pass();
+    let records = world.records();
+    let phases: Vec<_> = of_type(&records, "write")
+        .iter()
+        .map(|w| w["phase"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(phases, ["sent", "acked"]);
+    assert_eq!(of_type(&records, "write")[1]["orderIds"], json!(["stop"]));
+    assert!(of_type(&records, "unprotected").is_empty());
+    world.clear();
+    world.set_orders(vec![stop("stop", 58_000.0)]);
+    world.advance(1_000.0);
+    world.pass();
+    let records = world.records();
+    let windows = of_type(&records, "unprotected");
+    assert_eq!(windows.len(), 1, "{records:#?}");
+    assert_eq!(windows[0]["phase"], "end");
+    assert_eq!(windows[0]["endReason"], "stopLive");
+    assert_eq!(
+        windows[0]["durationMs"],
+        UNPROTECTED_REPORT_AFTER_MS + 1_000.0
+    );
+    // its own placement is never a stop taken over
+    assert!(of_type(&records, "lifecycle").is_empty(), "{records:#?}");
+}
+
+#[test]
+fn records_each_acked_move_as_a_tighten_and_one_decision_per_change() {
+    let mut world = World::new();
+    world.pass();
+    world.pass();
+    let records = world.records();
+    assert_eq!(of_type(&records, "decision").len(), 1);
+    let writes = of_type(&records, "write");
+    assert_eq!(writes[0]["action"], "amend");
+    assert_eq!(writes[0]["orderId"], "a");
+    assert_eq!(writes[1]["phase"], "acked");
+    let moves: Vec<_> = of_type(&records, "lifecycle")
+        .into_iter()
+        .filter(|r| r["event"] == "tightened")
+        .collect();
+    assert_eq!(moves[0]["orderId"], "a");
+    assert_eq!(moves[0]["from"], 57_000.0);
+    assert_eq!(moves[0]["to"], 58_000.0);
+    // the side has stops throughout: no window opens
+    assert!(of_type(&records, "unprotected").is_empty());
+}
+
+#[test]
+fn a_side_seen_flat_ends_its_window() {
+    let mut world = World::new();
+    world.state.mark_auto_stop_ownership_fresh();
+    world.set_orders(Vec::new());
+    world.venue = Box::new(refused_by_venue);
+    world.pass();
+    world.clear();
+    world.positions = Vec::new();
+    world.advance(4_000.0);
+    world.pass();
+    let records = world.records();
+    let windows = of_type(&records, "unprotected");
+    assert_eq!(windows.len(), 1, "{records:#?}");
+    assert_eq!(windows[0]["endReason"], "flat");
+    assert_eq!(windows[0]["durationMs"], 4_000.0);
+}
+
+#[test]
+fn a_failed_pre_entry_tighten_records_the_gate_refusal_behind_it() {
+    let mut world = World::new();
+    world.exchange = "bitrue".into();
+    world.set_orders(vec![stop("loose", 57_000.0)]);
+    world.venue = Box::new(refused_by_venue);
+    let legs = vec![Leg {
+        price: 60_000.0,
+        native_size: 0.001,
+        market_filled: true,
+        trigger: None,
+    }];
+    let plan = {
+        let book = book(&world.orders, MaxLoss::Amount { value: 100.0 });
+        let remaining_native = |_: &Order| None;
+        let view = StoreView {
+            exchange_name: "bitrue",
+            orders: &world.orders,
+            positions: &world.positions,
+            positions_loaded: true,
+            positions_complete: true,
+            orders_loaded: true,
+            market: Some(&world.market),
+            live_book: Some(&book),
+            remaining_native: &remaining_native,
+        };
+        plan_side(
+            &world.pricing,
+            &mut world.state,
+            ACCOUNT,
+            &view,
+            SYMBOL,
+            PositionSide::Long,
+            Some(&legs),
+            T0,
+        )
+        .unwrap()
+    };
+    let mut pass = SidePass::tighten(ACCOUNT, SYMBOL, PositionSide::Long, K, M, plan, legs);
+    let mut step = world.step(|pass, ctx| pass.next(ctx), &mut pass);
+    while let PassStep::Send(action) = step {
+        let result = (world.venue)(&action, &mut world.orders);
+        step = world.step(|pass, ctx| pass.resolve(ctx, result.clone()), &mut pass);
+    }
+    assert!(matches!(
+        pass.tighten_result(),
+        Some(TightenResult::Failed(_))
+    ));
+    let records = world.records();
+    let writes = of_type(&records, "write");
+    assert_eq!(writes[0]["action"], "replace");
+    assert_eq!(writes[0]["orderId"], "loose");
+    let refusals = of_type(&records, "gateRefusal");
+    assert_eq!(refusals.len(), 1, "{records:#?}");
+    assert!(
+        refusals[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("TriggerPrice too far from mark price")
+    );
+    assert_eq!(refusals[0]["decision"]["candidate"], true);
+    assert_eq!(refusals[0]["lastError"]["venueCode"], "110092");
 }

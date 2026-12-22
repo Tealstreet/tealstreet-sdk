@@ -566,7 +566,7 @@ impl Replay {
                     self.timers
                         .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone()));
                 }
-                Event::ClearWarning { .. } | Event::NearLiquidation { .. } => {}
+                Event::ClearWarning { .. } | Event::NearLiquidation { .. } | Event::Record(_) => {}
             }
         }
     }
@@ -612,6 +612,7 @@ impl Replay {
             return SendResult::Failed {
                 message: error.str().to_string(),
                 may_have_taken_effect: answer.get("outcome").str() == "unknown",
+                fields: Default::default(),
             };
         }
         let placed: Vec<String> = answer

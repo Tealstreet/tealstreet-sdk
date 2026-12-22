@@ -1,6 +1,7 @@
 //! One info line per order-affecting command, so "who placed this order" is
 //! answerable from the journal. Every field comes from an allowlist: keys,
 //! signatures and proxy tokens can never reach a line.
+use safe_cex_enforced_risk::host::client_order_id::is_auto_stop_client_order_id;
 use safe_cex_engine::engine::Command;
 use safe_cex_engine::error::VenueError;
 use serde_json::{Map, Value, json};
@@ -151,26 +152,12 @@ fn pick(source: &Value, fields: &[&str]) -> Map<String, Value> {
         .collect()
 }
 
-/// Tealstreet's auto stop loss mints these client order IDs (NX `autoStopClientOrderId.ts`, TEAL-547): Hyperliquid
-/// `0x74736173` plus 24 lowercase hex characters, `tsasl` plus 12-31 alphanumerics elsewhere.
-fn is_auto_stop_client_order_id(id: &str) -> bool {
-    let hyperliquid = id.strip_prefix("0x74736173").is_some_and(|rest| {
-        rest.len() == 24 && rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    });
-    let tagged = id.strip_prefix("tsasl").is_some_and(|rest| {
-        (12..=31).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_alphanumeric())
-    });
-    hyperliquid || tagged
-}
-
 /// An order's audited fields, with `autoStop: true` on one auto stop loss placed (TEAL-631), so a support engineer
 /// can tell its stops from the trader's in the journal.
 fn order_fields(order: &Value) -> Map<String, Value> {
     let mut fields = pick(order, &COMMAND_FIELDS);
-    if order["clientOrderId"]
-        .as_str()
-        .is_some_and(is_auto_stop_client_order_id)
-    {
+    // the one matcher of Auto SL's tag (NX `autoStopClientOrderId.ts`, TEAL-547)
+    if is_auto_stop_client_order_id(order["clientOrderId"].as_str()) {
         fields.insert("autoStop".into(), true.into());
     }
     fields

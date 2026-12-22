@@ -99,6 +99,45 @@ needs this crate imported there first, so it lands after the import (TEAL-657).
 Host messages are `host::messages::RuntimeMessage`: the web's `trade.enforced-risk-runtime-*` key, its
 params, and the English default, so a host translates them as the web does today.
 
+### Auto SL telemetry (TEAL-631)
+
+`host::telemetry` records every Auto SL decision, write, lifecycle event, unprotected window and gate
+refusal, so a support engineer can say why a position had no stop or why an add was refused. It only
+records: nothing in it changes what the maintainer does. The maintainer emits each record as
+`Event::Record`, beside its other events, so every host reports the same records through its own
+existing diagnostic path. No host builds them.
+
+- **Shape.** An `AutoStopRecord` serializes to NX `autoStopTelemetry.ts`'s `AutoStopRecord` JSON
+  (`account`, `exchange`, `symbol`, `side`, `at`, `type`, ...). `diagnostic_line()` is the one
+  `auto-sl <type> key=value` text with dotted keys and no braces. A host logs that line.
+- **Decision.** The plan's core answer, how its price was reached (`maxLoss`, `liquidation`,
+  `venueBand`), position size and entry, max loss, committed loss (left out when unbounded), stop
+  state, buffer and stop count. A decision is recorded only when it changes: a mark tick, a
+  balance-driven max loss or a moving liquidation clamp is not a change.
+- **Writes.** Each place, replace, amend, resize and cancel is recorded as `sent`, then `acked`
+  (with ids), `rejected` or `unknown` (with `SendResult::Failed`'s `fields`: outcome, kind, SDK
+  cause code, venue code), or `accountChanged`. A refusal's backoff is recorded as `retryScheduled`.
+- **Lifecycle.** `tightened` and `loosened` (from and to), `resized`, `adopted` (a stop the
+  maintainer did not place, once), `stopGone` (gone without the maintainer's cancel: the venue
+  cancelled it, it triggered or it filled) and `warning`.
+- **Unprotected windows.** An open side with no working standalone loss stop starts a window with
+  its reason: the core's, `placementRejected`, `moveFailed`, `awaitingConfirmation` or `placing`.
+  It ends with `stopLive`, `flat`, `inactive`, `excluded` or `handedOver`. A window still open after
+  `UNPROTECTED_REPORT_AFTER_MS` (20 s) is recorded `overdue` once per episode, carrying its decision
+  and the last venue error. The crate has no clock: the host calls
+  `MaintainerState::check_unprotected` from its timer (`next_unprotected_overdue`), and
+  `end_unprotected_windows` when it stops maintaining an account.
+- **Gate refusals.** A failed pre-entry tighten records the refusal with its candidate decision.
+  A host's own gate records its refusals with `record_gate_refusal`.
+- **No secrets.** Venue and warning text passes `safe_cex_engine::diagnostic::scrub` and is cut to
+  300 characters before it enters a record. The account in a record is the host's label, never a
+  credential. A host's Sentry event carries closed fields only.
+
+The server's resident (`hosts/server/src/resident_auto_stop.rs`) journals every record and sends
+one `resident_auto_stop.unprotected` Sentry event per overdue window. The web keeps its own
+`autoStopTelemetry.ts` until it runs this crate's maintainer (TEAL-657), and then forwards these
+records instead.
+
 ### Auto SL add sizing
 
 For an add to an open position, Auto SL caps size using a stop at least

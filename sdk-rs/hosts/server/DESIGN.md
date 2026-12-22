@@ -1739,6 +1739,15 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   one with no wake (a detach), is seen at its next read.
 - **Holds.** The maintainer keeps the web's 15 s loosening hold, 30 s own-write hold and its skip
   of attached legs, against writers it cannot see (a LOCAL page).
+- **Telemetry (TEAL-631).** Every Auto SL record the crate emits (`Event::Record`: decisions,
+  writes with the venue's code, lifecycle, unprotected windows, gate refusals; see the crate's
+  README) is one journal line, `resident auto-sl <type> key=value ...`. A window and a failed write
+  log at warn level, the rest at info. The run loop also wakes for the next window due
+  (`next_unprotected_overdue`). A window still open after 20 s logs at error level and sends one
+  `resident_auto_stop.unprotected` Sentry event per episode, carrying only the verified user, user
+  tag, venue, the closed reason (`cause`), error kind and venue code: never the account name, a
+  symbol or an order id. Telling live clients `client` ends the resident's open windows
+  (`handedOver`), since their pages watch those sides from then on.
 - **Writes.** Stops are reduce-only `stop_market`, triggered at the price, good till cancelled,
   amount 0 for a Full stop, with no caller id; the resident remembers the ids it placed. They trigger
   on mark wherever the venue's metadata lists mark (`sl_trigger_type`, from the crate's
