@@ -182,8 +182,9 @@ struct RetiredStopFills {
     children: HashSet<String>,
     order: VecDeque<(String, Option<NonZeroU64>)>,
     forgotten_through: Option<u64>,
-    // The latest settled closure per symbol and side, which a lagging resident may still read.
-    closures: Vec<FilledStopGroup>,
+    // Every retired closure that a side's latest close settled, which a lagging resident may
+    // still read. A newer close on that side replaces them.
+    closures: Vec<(FilledStopGroup, NonZeroU64)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -205,11 +206,22 @@ impl RetiredStopFills {
             self.children.remove(&leaf);
             self.forget(at);
         }
-        if let Some(closure) = closure {
-            self.closures
-                .retain(|prior| prior.symbol != closure.symbol || prior.side != closure.side);
-            self.closures.push(closure);
+        let (Some(closure), Some(closed_at)) = (closure, fill.closed_at) else {
+            return;
+        };
+        let same_side = |(prior, _): &(FilledStopGroup, NonZeroU64)| {
+            prior.symbol == closure.symbol && prior.side == closure.side
+        };
+        if self
+            .closures
+            .iter()
+            .any(|entry| same_side(entry) && (entry.1 > closed_at || entry.0 == closure))
+        {
+            return;
         }
+        self.closures
+            .retain(|entry| !same_side(entry) || entry.1 == closed_at);
+        self.closures.push((closure, closed_at));
     }
 
     fn unknown(&self, leaf: &str, at: Option<NonZeroU64>) -> bool {
@@ -2115,10 +2127,14 @@ impl Orderly {
         let closes = &self.account.stop_side_closes;
         for fill in &mut self.account.stop_fills {
             // An undated fill cannot order itself against a close.
-            let (true, Some((symbol, side)), Some(_)) = (fill.consistent, fill.scope(), fill.at)
+            let (true, Some((symbol, side)), Some(at)) = (fill.consistent, fill.scope(), fill.at)
             else {
                 continue;
             };
+            // Keep the close that first settled it: retired closures are grouped by it.
+            if fill.closed_at.is_some_and(|close_at| close_at >= at) {
+                continue;
+            }
             let observed_at = closes
                 .iter()
                 .find_map(|(closed_symbol, closed_side, close_at)| {
@@ -2133,7 +2149,7 @@ impl Orderly {
             .retired_stop_fills
             .closures
             .iter()
-            .cloned()
+            .map(|(closure, _)| closure.clone())
             .collect();
         for fill in &self.account.stop_fills {
             let (Some((symbol, side)), Some(at)) = (fill.scope(), fill.at) else {

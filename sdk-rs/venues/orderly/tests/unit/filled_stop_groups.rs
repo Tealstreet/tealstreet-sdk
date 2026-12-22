@@ -893,3 +893,35 @@ fn orderly_stop_fill_distinct_executions_may_report_different_last_quantities() 
         assert_eq!(settled, confirmed, "second trade {second_trade}");
     }
 }
+
+#[test]
+fn orderly_stop_fills_settled_by_one_flat_update_all_publish() {
+    let (mut engine, socket) = ready_with(ORDER, "[]", POSITIONS);
+    for group in [600, 610, 620] {
+        let child = group + 1;
+        ws(
+            &mut engine,
+            socket,
+            &format!(
+                r#"{{"topic":"algoexecutionreportv2","ts":3100,"data":{{"algoOrderId":{child},"rootAlgoOrderId":{group},"symbol":"PERP_BTC_USDC","algoType":"STOP_LOSS","algoStatus":"FILLED","side":"SELL","triggerPrice":49000,"quantity":1,"executedQuantity":1,"executedPrice":49000,"tradeId":{child}}}}}"#
+            ),
+        );
+    }
+    stream_position(&mut engine, socket, 3200, 0, 1);
+    let published = |engine: &support::Driver| {
+        let groups = engine.store().filled_stop_groups().unwrap();
+        let mut ids: Vec<_> = groups.iter().map(|g| g.group_id.clone()).collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(published(&engine), ["600", "610", "620"]);
+    // A later update on the same flat side keeps every closure that close settled.
+    stream_position(&mut engine, socket, 3300, 0, 2);
+    assert_eq!(published(&engine), ["600", "610", "620"]);
+    // Retiring for a newer settled stop keeps them; a newer retired close replaces them.
+    let _ = engine.take_frame(3300.0);
+    settled_stop(&mut engine, socket, 0, 3);
+    assert_eq!(published(&engine), ["100000", "600", "610", "620"]);
+    settled_stop(&mut engine, socket, 1, 4);
+    assert_eq!(published(&engine), ["100000", "100002"]);
+}
