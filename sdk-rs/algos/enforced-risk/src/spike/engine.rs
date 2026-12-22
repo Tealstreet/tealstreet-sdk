@@ -1690,7 +1690,8 @@ impl SpikeEngine {
                     messages::unknown(&summary, reason.as_deref()),
                 ));
                 unknown = true;
-                done = true;
+                // a resting limit or a running chase stays, so the stop below cancels it
+                done = !matches!(order.pending, Pending::Resting { .. } | Pending::Chasing);
             }
             (
                 Pending::Resting { sent, rest_ms, .. } | Pending::Cancelling { sent, rest_ms },
@@ -1729,7 +1730,7 @@ impl SpikeEngine {
                 // an answer that does not fit what the order was waiting for: not confirmed
                 events.push((SpikeEventKind::Unknown, messages::unknown(&summary, None)));
                 unknown = true;
-                done = true;
+                done = !matches!(order.pending, Pending::Resting { .. } | Pending::Chasing);
             }
         }
         if stopped && !done {

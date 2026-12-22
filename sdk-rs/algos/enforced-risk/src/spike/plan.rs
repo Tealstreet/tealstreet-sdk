@@ -476,6 +476,22 @@ mod tests {
     }
 
     #[test]
+    fn a_close_that_rounds_up_never_exceeds_the_position() {
+        // 90% of 0.0018 is 0.00162, which rounds to 0.002: the close is capped at 0.0018
+        let orders = plan(
+            &close(90.0, CloseSide::Any, Execution::Market {}),
+            "Main",
+            "BTCUSDT",
+            42_000.0,
+            60_000.0,
+            &btc_view(0.0018),
+        )
+        .unwrap();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].size(), 0.0018);
+    }
+
+    #[test]
     fn a_full_close_keeps_the_reported_size() {
         let orders = plan(
             &close(100.0, CloseSide::Long, Execution::Market {}),

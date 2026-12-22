@@ -177,6 +177,18 @@ fn side_size(action: &SpikeAction) -> (OrderSide, f64) {
 }
 
 #[test]
+fn a_disarmed_rule_sharing_a_window_never_records() {
+    let mut disarmed = sams_rule();
+    disarmed["id"] = json!("r2");
+    disarmed["armed"] = json!(false);
+    let mut host = Host::new(&[sams_rule(), disarmed], 1.0);
+    host.price(0.0, 42_000.0);
+    let claims = records(&host.price(1_000.0, 42_400.0));
+    let ids: Vec<_> = claims.iter().map(|claim| claim.rule_id.as_str()).collect();
+    assert_eq!(ids, vec!["r1"]);
+}
+
+#[test]
 fn sams_rule_fires_once_on_a_scripted_btc_spike() {
     let mut host = Host::new(&[sams_rule()], 1.0);
     // a quiet minute around 42,000, then +320 in 20 s
@@ -444,6 +456,58 @@ fn a_limit_rests_for_the_window_then_reports_its_fill() {
         kinds(&steps),
         vec![SpikeEventKind::Partial, SpikeEventKind::Done]
     );
+}
+
+#[test]
+fn an_up_spike_limit_rests_at_the_last_price_not_the_low() {
+    let rule = rule_with(
+        json!([{ "kind": "reduceOnly", "side": "sell", "size": 0.5, "execution": { "style": "limit" } }]),
+        json!({ "mode": "once" }),
+    );
+    let mut host = Host::new(&[rule], 1.0);
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.05)).remove(0);
+    assert_eq!(claim.crossing.direction, super::rules::Direction::Up);
+    assert_eq!(claim.crossing.price, 42_400.05);
+    let (_, action) = one_send(&host.land(&claim.id));
+    let PlannedExecution::Limit { price, rest_ms } = action.execution() else {
+        panic!("{action:?}");
+    };
+    // a sell rounds up to the tick, so it rests above the market rather than crossing it
+    assert!((price - 42_400.1).abs() < 1e-6, "{price}");
+    assert_eq!(rest_ms, 60_000.0);
+}
+
+#[test]
+fn a_duplicate_answer_for_a_resting_limit_cancels_it() {
+    let rule = rule_with(
+        json!([{ "kind": "open", "side": "buy", "size": 0.5, "execution": { "style": "limit" } }]),
+        json!({ "mode": "once" }),
+    );
+    let mut host = Host::new(&[rule], 0.0);
+    host.price(0.0, 42_400.0);
+    let claim = records(&host.price(1_000.0, 42_080.0)).remove(0);
+    let (id, _) = one_send(&host.land(&claim.id));
+    host.placed(id, 0.5);
+    let steps = host.placed(id, 0.5);
+    assert!(
+        kinds(&steps).contains(&SpikeEventKind::Unknown),
+        "{steps:?}"
+    );
+    assert_eq!(cancels(&steps), vec![(id, vec![format!("o{id}")])]);
+    assert!(host.engine.busy());
+    let steps = host.resolve(
+        id,
+        ActionResult::Ended {
+            filled: 0.0,
+            reason: None,
+        },
+    );
+    assert!(
+        kinds(&steps).contains(&SpikeEventKind::Expired),
+        "{steps:?}"
+    );
+    assert!(!host.engine.busy());
 }
 
 #[test]
@@ -1033,7 +1097,7 @@ fn no_past_deadline_is_reported_while_a_later_order_runs() {
 }
 
 #[test]
-fn an_answer_that_fits_nothing_is_reported_and_ends_the_firing() {
+fn an_answer_that_fits_nothing_is_reported_and_stops_the_chase() {
     let rule = rule_with(
         json!([{ "kind": "reduceOnly", "side": "sell", "size": 0.5, "execution": { "style": "chase" } }]),
         json!({ "mode": "once" }),
@@ -1053,6 +1117,16 @@ fn an_answer_that_fits_nothing_is_reported_and_ends_the_firing() {
     assert_eq!(
         kinds(&steps),
         vec![SpikeEventKind::Unknown, SpikeEventKind::Stopped]
+    );
+    // the chase may still be working, so it is stopped rather than forgotten
+    assert_eq!(cancels(&steps), vec![(chase, Vec::new())]);
+    assert!(host.engine.busy());
+    host.resolve(
+        chase,
+        ActionResult::Ended {
+            filled: 0.0,
+            reason: None,
+        },
     );
     assert!(!host.engine.busy());
 }
