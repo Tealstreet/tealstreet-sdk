@@ -511,6 +511,40 @@ fn a_duplicate_answer_for_a_resting_limit_cancels_it() {
 }
 
 #[test]
+fn an_unknown_answer_for_a_resting_limit_cancels_it() {
+    let rule = rule_with(
+        json!([{ "kind": "open", "side": "buy", "size": 0.5, "execution": { "style": "limit" } }]),
+        json!({ "mode": "once" }),
+    );
+    let mut host = Host::new(&[rule], 0.0);
+    host.price(0.0, 42_400.0);
+    let claim = records(&host.price(1_000.0, 42_080.0)).remove(0);
+    let (id, _) = one_send(&host.land(&claim.id));
+    host.placed(id, 0.5);
+    let steps = host.resolve(
+        id,
+        ActionResult::Unknown {
+            reason: Some("lost".into()),
+        },
+    );
+    assert!(
+        kinds(&steps).contains(&SpikeEventKind::Unknown),
+        "{steps:?}"
+    );
+    assert_eq!(cancels(&steps), vec![(id, vec![format!("o{id}")])]);
+    assert!(sends(&steps).is_empty());
+    assert!(host.engine.busy());
+    host.resolve(
+        id,
+        ActionResult::Ended {
+            filled: 0.0,
+            reason: None,
+        },
+    );
+    assert!(!host.engine.busy());
+}
+
+#[test]
 fn a_limit_that_fills_before_expiry_is_never_cancelled() {
     let rule = rule_with(
         json!([{ "kind": "open", "side": "buy", "size": 0.5, "execution": { "style": "limit", "restMs": 5_000 } }]),
