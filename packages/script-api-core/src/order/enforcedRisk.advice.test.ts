@@ -537,10 +537,9 @@ describe('actionable risk advice', () => {
       ],
     });
     const edit = { orderId: 'edit', fromPrice: price(75), toPrice: price(99) };
-    expect(decideStopEdit(book, side, { ...edit, toPrice: price(79.5) }, 'refuse')).toMatchObject({
-      kind: 'refuse',
-      reason: 'stopNotFound',
-    });
+    // short of its limit it still protects nothing, before or after: the edit changes no risk and passes (TEAL-493),
+    // but a snap never lands on such a tick, which the walk does not price
+    expect(decideStopEdit(book, side, { ...edit, toPrice: price(79.5) }, 'refuse')).toEqual({ kind: 'allow' });
     expect(decideStopEdit(book, side, edit, 'snap')).toMatchObject({ kind: 'refuse', maxLossPrice: null });
     const controls = [
       { book: { ...book, orders: book.orders.filter((order) => order.id !== 'entry') }, expected: 94.5 },

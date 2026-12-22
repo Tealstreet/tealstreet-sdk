@@ -16298,15 +16298,9 @@ describe("Luke's review (TEAL-485)", () => {
         const book = sideOf(restingLimitBook);
         const past = sideOf(withStop(restingLimitBook, 'sl', 60_020));
         const move = edit(book, 'sl', past.stops[1].price);
-        // fired, it rests past the market and closes nothing, as before the edit
+        // fired, it rests past the market and closes nothing, as before the edit: it changes no risk and passes (TEAL-493)
         expect(venueOf(past, isLong)).toBeCloseTo(venueOf(book, isLong), 9);
-        expect(decideStopEdit(bookOf(book, isLong), side, move, 'refuse')).toEqual({
-          kind: 'refuse',
-          reason: 'stopNotFound',
-          maxLossPrice: null,
-          messageInfo: expect.any(Object),
-          message: `Stop not moved. Its limit at ${isLong ? 60_010 : 59_990} is past the market: fired, it would rest unfilled and close nothing.`,
-        });
+        expect(decideStopEdit(bookOf(book, isLong), side, move, 'refuse')).toEqual({ kind: 'allow' });
         // with nothing resting the model holds no stop either way, and the edit passes with no close warning
         expect(decideStopEdit(cancelled(bookOf(book, isLong), 'e1'), side, move, 'refuse')).toEqual({ kind: 'allow' });
         // a limit short of the market is still a close by stop
