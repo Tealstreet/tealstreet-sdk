@@ -89,6 +89,9 @@ info('userRole', { role: 'user' }, { user: USER });
 info('userAbstraction', 'disabled', { user: USER });
 info('userFees', { userCrossRate: '0.00045', userAddRate: '0.00015' }, { user: USER });
 info('maxBuilderFee', 10, { user: USER, builder: BUILDER.b });
+// Rust alone reads the master's referral record; already referred, so no setReferrer follows.
+info('referral', { referredBy: { referrer: '0xb2f44d7297312f52e599591b0038d702d3248c3e', code: 'TEALSTREET' } }, { user: USER });
+records.at(-1).impl = 'rust';
 
 const position = (coin, size, price, leverage = 10, mode = 'cross') => ({ type: 'oneWay', position: {
   coin, szi: String(size), entryPx: String(price), positionValue: String(Math.abs(size) * price),
