@@ -1595,6 +1595,8 @@
     "connection-status-datafeed": "Datafeed",
     "connection-status-last-time": "Last",
     "connection-status-timeout": "Timeout",
+    "startup-settings-network-error": "Could not reach the server to load your settings. Check your internet connection. Retrying automatically.",
+    "startup-cloud-accounts-timeout": "Your synced accounts took too long to load. Check your internet connection, then try again.",
     "connection-status-public-ws": "Public WS",
     "connection-status-private-ws": "Private WS",
     "connection-status-ok": "OK",
