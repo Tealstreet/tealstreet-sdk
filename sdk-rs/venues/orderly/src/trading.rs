@@ -1672,31 +1672,31 @@ impl Orderly {
                 mode,
                 restore,
             } => {
-                put_back = match restore {
+                match restore {
                     // An unknown outcome may have placed it: nothing is ever resent then.
-                    Restore::Prior { stop, take } if !lost => Some(
-                        self.pair(cx, symbol, side, mode, stop, take)
-                            .map(|mut step| {
+                    Restore::Prior { stop, take } if !lost => {
+                        match self.pair(cx, symbol, side, mode, stop, take) {
+                            Ok(mut step) => {
                                 if let Effect::Pair { restore, .. } = &mut step.effect {
                                     *restore = Restore::Protection;
                                 }
-                                step
-                            }),
-                    ),
+                                put_back = Some(step);
+                            }
+                            Err(e) => unprotected = Some((symbol.clone(), e)),
+                        }
+                    }
                     Restore::Prior { .. } => {
                         cx.notice(
                             Level::Error,
                             code::CHILD_LEG_FAILED,
                             format!("Orderly cancelled the previous stop on {symbol}, and the new stop may still be open. Check open orders"),
                         );
-                        None
                     }
                     Restore::Protection => {
-                        unprotected = Some(symbol.clone());
-                        None
+                        unprotected = Some((symbol.clone(), error.message.clone()));
                     }
-                    Restore::Nothing => None,
-                };
+                    Restore::Nothing => {}
+                }
                 if let Some(job) = self
                     .trading
                     .active
@@ -1731,25 +1731,31 @@ impl Orderly {
             }
             _ => {}
         }
-        if let Some(symbol) = &unprotected {
-            let text = if lost {
-                format!(
-                    "Orderly could not confirm the stop on {symbol} was put back, so it may have no stop. Check open orders"
+        if let Some((symbol, detail)) = &unprotected {
+            // A lost put-back keeps the venue's words in `venue_message` (ambiguous_write).
+            let (what, detail) = if lost {
+                (
+                    format!(
+                        "Orderly could not confirm the stop on {symbol} was put back, so it may have no stop"
+                    ),
+                    "",
                 )
             } else {
-                format!(
-                    "Orderly could not put back the stop on {symbol}, so it has no stop. Check open orders"
+                (
+                    format!("Orderly could not put back the stop on {symbol}, so it has no stop"),
+                    detail.trim_end_matches('.'),
                 )
             };
-            cx.notice(Level::Error, code::CHILD_LEG_FAILED, text.clone());
-            error.message = safe_cex_engine::error::with_detail(&text, &error.message);
-        }
-        if let Some(Err(e)) = &put_back {
-            let text = format!(
-                "Orderly could not put back the stop, so it has no stop: {e}. Check open orders"
+            cx.notice(
+                Level::Error,
+                code::CHILD_LEG_FAILED,
+                format!("{what}. Check open orders"),
             );
-            cx.notice(Level::Error, code::CHILD_LEG_FAILED, text.clone());
-            error.message = safe_cex_engine::error::with_detail(&text, &error.message);
+            error.message = if detail.is_empty() {
+                format!("{what}. Check open orders")
+            } else {
+                format!("{what}: {detail}. Check open orders")
+            };
         }
         cx.command_error(request.command, &error.message);
         let Some(job) = self
@@ -1768,7 +1774,7 @@ impl Orderly {
             .is_some_and(|first| first.outcome == Some(Outcome::Unknown));
         if lost && !earlier_unknown {
             job.error = Some(error.outcome(Outcome::Unknown));
-        } else if unprotected.is_some() || matches!(put_back, Some(Err(_))) {
+        } else if unprotected.is_some() {
             // A side left without its stop outranks the refusal that caused it.
             let outcome = if lost || earlier_unknown {
                 Some(Outcome::Unknown)
@@ -1784,7 +1790,7 @@ impl Orderly {
         if !job.keep_going {
             job.steps.clear();
         }
-        if let Some(Ok(step)) = put_back {
+        if let Some(step) = put_back {
             job.steps.push_front(step);
         }
         self.trade_next(cx);
