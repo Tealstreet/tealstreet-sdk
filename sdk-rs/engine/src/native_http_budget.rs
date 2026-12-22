@@ -39,8 +39,24 @@ impl<V: Venue> Engine<V> {
         }
     }
 
-    /// A host refusal before legacy HTTP preparation is a typed pre-send fact.
+    /// A budget refusal before legacy HTTP preparation is a typed pre-send fact.
     pub fn legacy_http_budget_refused(&mut self, now: f64, request: RequestId, message: &str) {
+        self.legacy_http_not_sent(
+            now,
+            request,
+            crate::request_context::Error::Invalid,
+            VenueError::new(message).kind(ErrorKind::RateLimited),
+        );
+    }
+
+    /// The host proved this unmanaged request never reached the transport.
+    pub fn legacy_http_not_sent(
+        &mut self,
+        now: f64,
+        request: RequestId,
+        reason: crate::request_context::Error,
+        error: VenueError,
+    ) {
         self.assert_live();
         if self.io.core.managed_http.contains_key(&request) {
             return;
@@ -71,19 +87,14 @@ impl<V: Venue> Engine<V> {
             io: &mut self.io,
         }
         .with_startup_delivery(pending.startup, |cx| {
-            let error = VenueError::new(message)
-                .kind(ErrorKind::RateLimited)
-                .outcome(crate::Outcome::NotSent);
+            let mut error = error.outcome(crate::Outcome::NotSent);
+            error.kind.get_or_insert(reason.kind());
             cx.io
                 .core
                 .startup_causes
                 .failed(&mut cx.io.core.startup_delivery, &error, true);
-            self.venue.on_http_preparation_failed(
-                cx,
-                pending.value,
-                crate::request_context::Error::Invalid,
-                error,
-            );
+            self.venue
+                .on_http_preparation_failed(cx, pending.value, reason, error);
         });
         self.io.core.budget_write_delivery = previous;
         self.finish_event_scope(now);
