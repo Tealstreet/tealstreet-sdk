@@ -31,6 +31,7 @@ anything read them. `setTickerInterest` lets a host say what it reads.
   `setTickerSymbols` (Kraken, MEXC, WEEX, BingX spot) get the same set there, where an empty
   set still means every ticker. Every other venue ignores it, and so does HyroTrader.
 - **Options** keep their own interest (`option-tickers.md`). Naming a ticker interest never
-  drops an option the host has active or in a chain view.
+  drops an option the host has active or in a chain view. An option named only in the ticker
+  interest streams until the next call leaves it out.
 - **Hosted and shared-feed accounts** are not narrowed: a hosted client sending the command
   is told it is unsupported, because one engine serves several clients.
