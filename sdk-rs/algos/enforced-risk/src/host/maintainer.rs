@@ -1367,6 +1367,10 @@ impl SidePass {
         let owner = k.split('\u{0}').next().unwrap_or_default();
         ctx.maintainer
             .note_shared_stops(owner, &account, &view, now);
+        // every pass sees the slot, even one that keeps its stop and never reaches the placement wait
+        if let Some(hold) = ctx.maintainer.blofin_stop_slot_holds.get_mut(&m) {
+            hold.seen_occupied |= has_whole_position_tpsl(view, &symbol, side);
+        }
         let plan = plan_side(
             ctx.pricing,
             ctx.state,

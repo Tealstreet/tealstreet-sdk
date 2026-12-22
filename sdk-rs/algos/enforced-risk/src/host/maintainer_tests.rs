@@ -660,6 +660,43 @@ fn blofin_duplicate_stop_waits_for_the_order_view_to_show_the_slot_free() {
     assert_eq!(world.placed().len(), 2);
 }
 
+// TEAL-969: the refused stop's blocker shows up only later, as an own whole stop; when it goes,
+// a fresh view frees the slot although no relist or dated cancellation follows.
+#[test]
+fn blofin_duplicate_stop_resumes_after_a_kept_blocker_goes() {
+    let mut world = World::new();
+    world.exchange = "blofin".into();
+    world.positions = vec![long(1.0)];
+    world.set_orders(Vec::new());
+    world.venue = Box::new(|_, _| SendResult::Failed {
+        message: "TP/SL orders for the entire position are already set.".into(),
+        may_have_taken_effect: false,
+        venue_code: Some("102114".into()),
+    });
+    world.pass();
+    world.advance(crate::host::state::OWNERSHIP_GIVE_UP_MS + 1.0);
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    // an own whole stop is kept, so its passes never reach the placement wait
+    world
+        .state
+        .set_stored_owned(&serde_json::json!({ "ids": { ACCOUNT: ["blocker"] }, "fresh": true }));
+    world.set_orders(vec![full("blocker", 57_000.0)]);
+    for _ in 0..4 {
+        world.advance(FIRST_STOP_MAX_BACKOFF_MS);
+        world.pass();
+    }
+    assert_eq!(world.placed().len(), 1, "the slot holds a whole stop");
+    world.set_orders(Vec::new());
+    world.advance(FIRST_STOP_MAX_BACKOFF_MS);
+    world.pass();
+    assert_eq!(
+        world.placed().len(),
+        2,
+        "the slot was seen taken, then free"
+    );
+}
+
 // TS: "does not loosen a stop another session has just tightened for an add it cannot see"
 #[test]
 fn holds_loosening_after_another_session_tightens() {
