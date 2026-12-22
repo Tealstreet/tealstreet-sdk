@@ -133,6 +133,7 @@ enum CommandIn {
     FetchBalanceInfo {
         command: u32,
     },
+    #[cfg(feature = "command-referrer")]
     EnsureReferrer {
         command: u32,
     },
@@ -263,6 +264,7 @@ enum Op {
     FetchAccountTier,
     SetAccountTier,
     FetchBalanceInfo,
+    #[cfg(feature = "command-referrer")]
     EnsureReferrer,
     RefreshSettings,
     RefreshOrders,
@@ -498,6 +500,7 @@ struct FetchBalanceInfoIn {
     command: u32,
 }
 
+#[cfg(feature = "command-referrer")]
 #[derive(Deserialize)]
 #[serde(expecting = "struct variant CommandIn::EnsureReferrer with 1 element")]
 struct EnsureReferrerIn {
@@ -858,6 +861,7 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             let FetchBalanceInfoIn { command } = payload(json)?;
             CommandIn::FetchBalanceInfo { command }
         }
+        #[cfg(feature = "command-referrer")]
         Op::EnsureReferrer => {
             let EnsureReferrerIn { command } = payload(json)?;
             CommandIn::EnsureReferrer { command }
@@ -1156,6 +1160,7 @@ impl From<CommandIn> for Command {
                 command,
                 action: crate::VenueAction::FetchBalanceInfo,
             },
+            #[cfg(feature = "command-referrer")]
             CommandIn::EnsureReferrer { command } => Self::Venue {
                 command,
                 action: crate::VenueAction::EnsureReferrer,
@@ -1681,6 +1686,7 @@ mod tests {
             }
         );
     }
+    #[cfg(feature = "command-referrer")]
     #[test]
     fn ensure_referrer_op_decodes_to_a_venue_action() {
         assert_eq!(

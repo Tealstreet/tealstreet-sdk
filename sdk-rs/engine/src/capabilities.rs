@@ -83,7 +83,7 @@ pub struct Capabilities {
     /// Conservative default for reduce-only MARKET support; individual Market records take precedence.
     pub reduce_only_market: bool,
     /// The `EnsureReferrer` venue action (Hyperliquid). Not in frames: only the
-    /// account's own engine sends it, never a mirror.
+    /// engine that reads and signs for the account sends it, never a mirror.
     pub referrer: bool,
 }
 

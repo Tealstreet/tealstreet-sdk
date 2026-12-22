@@ -61,6 +61,9 @@ polling-control = []
 command-tracking = []
 # Hyperliquid signed account-wide dead-man switch decoder.
 command-schedule-cancel = []
+# Hyperliquid's once-per-start referral code: its op decoder and the silent
+# terminal of a write no user asked for.
+command-referrer = []
 book-deltas = []
 command-order-book = []
 command-asterdex = ["command-order-book"]

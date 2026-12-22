@@ -707,7 +707,8 @@ pub enum VenueAction {
     /// is read, for hosts that expose it as `balance.info`.
     FetchBalanceInfo,
     /// Hyperliquid: set Tealstreet's referral code on an account that has none.
-    /// Hosts send it once per account start where `Capabilities::referrer` says so.
+    /// Hosts repeat it while it answers `"pending"`, where `Capabilities::referrer` says so.
+    #[cfg(feature = "command-referrer")]
     EnsureReferrer,
 }
 
@@ -967,6 +968,11 @@ impl Command {
             | Self::SetMarginType { .. }
             | Self::SetPositionMode { .. }
             | Self::SetStpMode { .. } => Intent::Setting,
+            #[cfg(feature = "command-referrer")]
+            Self::Venue {
+                action: VenueAction::EnsureReferrer,
+                ..
+            } => Intent::Setting,
             Self::Venue { .. } => Intent::Place,
             Self::FetchOptionChain { .. }
             | Self::FetchOptionChains { .. }
@@ -2289,6 +2295,9 @@ struct IoCore {
     /// Setting commands in flight: a venue may issue its request after the dispatch window,
     /// so the request registry alone cannot say a command was a setting.
     setting_commands: std::collections::HashSet<CommandId>,
+    /// Writes no user asked for (Hyperliquid's setReferrer): their terminal is silent.
+    #[cfg(feature = "command-referrer")]
+    background_writes: std::collections::HashSet<CommandId>,
     #[cfg(feature = "order-locks")]
     active_commands: std::collections::HashSet<CommandId>,
     #[cfg(feature = "order-locks")]
@@ -2591,6 +2600,8 @@ impl Default for IoCore {
             #[cfg(feature = "order-locks")]
             order_locks: crate::order_locks::OrderLocks::default(),
             setting_commands: Default::default(),
+            #[cfg(feature = "command-referrer")]
+            background_writes: Default::default(),
             #[cfg(feature = "order-locks")]
             active_commands: Default::default(),
             #[cfg(feature = "order-locks")]
@@ -3660,6 +3671,13 @@ impl<P> Cx<'_, P> {
         self.core().command_error(command, message)
     }
 
+    /// A write no user asked for (Hyperliquid's setReferrer): its terminal emits no
+    /// Unknown-outcome event, queues no order reconcile and is no credential evidence.
+    #[cfg(feature = "command-referrer")]
+    pub fn background_write(&mut self, command: CommandId) {
+        self.io.core.background_writes.insert(command);
+    }
+
     /// A native startup failure with explicit section membership; no error text is retained.
     pub fn startup_read_failure(&mut self, sections: crate::startup::Sections, error: &VenueError) {
         if self.io.core.startup_delivery.sections == sections {
@@ -4460,9 +4478,14 @@ impl crate::engine::CoreCx<'_> {
         for message in reports {
             self.command_error(command, message);
         }
+        #[cfg(feature = "command-referrer")]
+        let background = self.io.core.background_writes.remove(&command);
+        #[cfg(not(feature = "command-referrer"))]
+        let background = false;
         // A credential-free route's auth-kind refusal is no credential evidence.
         let engine_unknown = self.io.core.request_contexts.engine_unknown(command);
-        let credential_evidence = self.io.core.request_contexts.owner_credentialed(command);
+        let credential_evidence =
+            !background && self.io.core.request_contexts.owner_credentialed(command);
         #[cfg(feature = "order-locks")]
         let cancel = self.io.core.request_contexts.owner_intent(command)
             == Some(crate::classify::Intent::Cancel);
@@ -4505,7 +4528,7 @@ impl crate::engine::CoreCx<'_> {
             // A managed write the lock never held still reconciles: a full read.
             let scope = scope
                 .or(unscoped)
-                .or_else(|| (write_sealed && unknown).then_some(None));
+                .or_else(|| (write_sealed && unknown && !background).then_some(None));
             if let Some(scope) = scope.filter(|_| unknown || absent || !marked.is_empty()) {
                 // A rate limit or credential refusal must not fan out reads now.
                 let delay = match result.as_ref().err().and_then(|error| error.kind) {
@@ -4571,7 +4594,8 @@ impl crate::engine::CoreCx<'_> {
             self.io.core.unknown_outcome_telemetry,
         ) {
             (Notice::CommandFailed { error, .. }, Some(source), telemetry)
-                if error.outcome == Some(crate::Outcome::Unknown)
+                if !background
+                    && error.outcome == Some(crate::Outcome::Unknown)
                     && (telemetry.is_some() || source.journal && !source.projected) =>
             {
                 let facts = crate::EngineUnknownOutcome {
@@ -7455,6 +7479,8 @@ impl<V: Venue> Engine<V> {
                 cx.io.begin_command_entry(Some(command));
                 // A venue action is never a setting; a reused id drops an earlier label.
                 cx.io.core.setting_commands.remove(&command);
+                #[cfg(feature = "command-referrer")]
+                cx.io.core.background_writes.remove(&command);
                 let intent = Command::Venue {
                     command,
                     action: action.clone(),
@@ -7470,8 +7496,11 @@ impl<V: Venue> Engine<V> {
                         VenueAction::ScheduleCancel { .. }
                             | VenueAction::CancelAccountOrders
                             | VenueAction::SetAccountTier { .. }
-                            | VenueAction::EnsureReferrer
                     );
+                    #[cfg(feature = "command-referrer")]
+                    if action == VenueAction::EnsureReferrer {
+                        cx.io.core.request_contexts.budget_read_only_dispatch = false;
+                    }
                 }
                 self.venue.on_venue_action(&mut cx, command, action);
                 #[cfg(not(target_arch = "wasm32"))]
