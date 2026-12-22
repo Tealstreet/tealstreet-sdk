@@ -1889,6 +1889,11 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   refused `notSent` once the account was replaced or retired, a client holds it live, a newer
   revision was delivered (TEAL-873), or the key was returned to the browser or erased (TEAL-872);
   a held lease keeps a return to the browser `mode_transition_busy` for one signature or claim.
+  A `notSent` or `rejected` answer whose authority no longer yields a guard is the gate ending
+  after admission, not the venue refusing: the resident answers the maintainer `AccountChanged`,
+  so it never enters the maintainer's first-stop refusal backoff (10 s doubling to 180 s). It
+  settles again when a maintaining client was held since (2 s from the answer) and otherwise
+  replans at once, on the newer revision when one was delivered (#4464 second review).
   A request already claimed may still reach the wire. On a venue whose command writes the engine
   cannot fence (`Venue::fences_command_writes` false: coinbase, grvt, kraken, kucoin, mexc,
   orderly, paradex, phemex, polymarket, woo) every resident write is refused `notSent`, so the
@@ -1924,6 +1929,12 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     any maintaining client held the account after the write's settle check read the count, live or gone; but it learns of the claimed one only from
     `auto-stop-owned`, which clients do not read yet (TEAL-918). On an untagged venue with no
     optimistic row (Bybit, Binance) it can place a second stop until that stop shows;
+  - a departing page's own stop that shows within the takeover settle, on a venue where it
+    carries no auto stop tag. The settle lets it show first, but the resident reads an untagged
+    stop as the trader's: on Bybit it places its own beside it (two stops, or the second
+    overwriting the first in Bybit's one Set Trading Stop slot), and on Bitget the page's
+    tagged stop is adopted, so the tag protects there, not the settle. This closes with
+    TEAL-871's tags and the TEAL-648 ownership record (#4464 second review);
   - a departing page's own placement past the takeover settle. The resident sees only store
     rows: a placement the page had in flight that shows after `TAKEOVER_SETTLE` (2 s), or whose
     outcome stayed Unknown with no row, is not seen, and the resident may place beside it. The

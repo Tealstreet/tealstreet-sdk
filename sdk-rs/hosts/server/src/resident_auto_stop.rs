@@ -1712,6 +1712,16 @@ impl Resident {
                 ..
             }
         );
+        // #4464 second review: a write its authority fenced after admission (a maintaining page
+        // held, a newer revision delivered or the key returned before the claim) is the account
+        // changing, not the venue refusing: it settles or replans, never the refusal backoff
+        let fenced = matches!(
+            result,
+            SendResult::Failed {
+                may_have_taken_effect: false,
+                ..
+            }
+        ) && authority().is_none();
         // a placement that is or may be resting holds its side until the store shows it
         if let Some((key, symbol, side, tag)) = placement {
             let ids = match &result {
@@ -1757,6 +1767,16 @@ impl Resident {
             }
         }
         self.after_write();
+        if fenced {
+            // `after_write` started the settle if a maintaining client was held since
+            let (key, at) = if executor::now_ms() < self.settle_until {
+                (TAKEOVER_RECHECK, self.settle_until)
+            } else {
+                (REPLAN_RECHECK, executor::now_ms())
+            };
+            self.rechecks.insert(key.to_owned(), at);
+            return SendResult::AccountChanged;
+        }
         result
     }
 

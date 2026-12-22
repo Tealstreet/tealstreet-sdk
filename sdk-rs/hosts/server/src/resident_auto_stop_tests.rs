@@ -3996,3 +3996,82 @@ async fn a_maintaining_client_gone_before_the_first_read_still_costs_the_settle(
     assert_eq!(world.placed().len(), 1);
     set_current(previous);
 }
+
+// #4464 second review: a maintaining page that joins and leaves after admission, before the
+// engine claims the write, fences it `notSent` at the claim. Like the same page slipping in
+// before admission (J2), the resident settles again and places once the settle has passed, never
+// taking the fence for a venue refusal and backing the first stop off for 10 s (doubling to 180 s).
+#[tokio::test]
+async fn a_write_fenced_at_the_claim_settles_again_rather_than_backing_off() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    let holds = world.maintaining_holds.clone();
+    let fenced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    world.resident.gate.authority = Arc::new(move |_, maintaining| {
+        let (holds, fenced) = (holds.clone(), fenced.clone());
+        Some(Arc::new(move || {
+            // a maintaining page joins and leaves after admission, before the engine claims
+            if !fenced.swap(true, SeqCst) {
+                holds.fetch_add(1, SeqCst);
+            }
+            (holds.load(SeqCst) <= maintaining)
+                .then(|| Box::new(()) as safe_cex_algos::AuthorityGuard)
+        }))
+    });
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert!(world.placed().is_empty(), "fenced at the claim");
+    assert_eq!(
+        world.resident.rechecks.get(TAKEOVER_RECHECK).copied(),
+        Some(1_002_000.0),
+        "it settles again from the fence"
+    );
+    clock.set(1_002_200.0);
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1, "placed once the settle passed");
+}
+
+// #4464 second review (TEAL-873): a newer revision delivered after admission, before the engine
+// claims the write, fences it too; the resident maintains on the newer one at once rather than
+// backing the first stop off. The control is a venue refusal under an authority still in force,
+// which keeps the maintainer's refusal backoff.
+#[tokio::test]
+async fn a_write_fenced_by_a_newer_revision_replans_rather_than_backing_off() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let placed = async |fenced_by_revision: bool| {
+        let clock = ClockGuard::at(1_000_000.0);
+        let mut world = world();
+        let delivered = world.delivered.clone();
+        let refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        world.resident.gate.authority = Arc::new(move |revision, _| {
+            let (delivered, refused) = (delivered.clone(), refused.clone());
+            Some(Arc::new(move || {
+                if !refused.swap(true, SeqCst) {
+                    if fenced_by_revision {
+                        // revision 2 lands between admission and the claim
+                        delivered.store(2, SeqCst);
+                    } else {
+                        // the control: refused once while the authority stays in force
+                        return None;
+                    }
+                }
+                (delivered.load(SeqCst) <= revision)
+                    .then(|| Box::new(()) as safe_cex_algos::AuthorityGuard)
+            }))
+        });
+        world.resident.deliver(&delivery(1, true));
+        world.resident.round(true).await;
+        let first = world.placed().len();
+        world.resident.deliver(&delivery(2, true));
+        clock.set(1_000_100.0);
+        world.resident.round(true).await;
+        (first, world.placed().len())
+    };
+    assert_eq!(
+        placed(true).await,
+        (0, 1),
+        "maintained on revision 2 at once"
+    );
+    assert_eq!(placed(false).await, (0, 0), "control: a refusal backs off");
+}
