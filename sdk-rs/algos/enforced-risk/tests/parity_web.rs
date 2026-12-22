@@ -534,6 +534,8 @@ impl Replay {
                 positions_loaded: true,
                 positions_complete: true,
                 orders_loaded: true,
+                orders_stale: false,
+                account_orders_read_at: None,
                 market: Some(&self.market),
                 live_book: Some(&book),
                 remaining_native: &remaining_native,
@@ -614,6 +616,7 @@ impl Replay {
             return SendResult::Failed {
                 message: error.str().to_string(),
                 may_have_taken_effect: answer.get("outcome").str() == "unknown",
+                venue_code: answer.opt("venueCode").map(|code| code.str().to_owned()),
             };
         }
         let placed: Vec<String> = answer

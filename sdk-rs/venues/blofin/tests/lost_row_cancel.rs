@@ -573,7 +573,7 @@ fn acknowledged_listed_dropped() -> Harness {
         Event::Command(Command::PlaceOrders { command: 3, orders }),
     );
     h.collect();
-    h.reply("batch-orders", ENTRY_13_ACCEPTED);
+    h.reply_batch(ENTRY_13_ACCEPTED);
     assert!(answer(&h, 3).is_ok(), "{:?}", answer(&h, 3));
     assert!(
         h.e.store().order("13").is_none(),
@@ -739,10 +739,8 @@ fn a_symbol_cancel_of_an_acknowledged_tpsl_ends_its_kept_leg() {
         Event::Command(Command::PlaceOrders { command: 3, orders }),
     );
     h.collect();
-    h.reply(
-        "order-tpsl",
-        r#"{"code":"0","msg":"success","data":{"tpslId":"92","code":"0"}}"#,
-    );
+    let request = h.take("order-tpsl");
+    h.accept_tpsl(request, "92");
     assert!(answer(&h, 3).is_ok(), "{:?}", answer(&h, 3));
     h.ws(TAKE_PROFIT);
     let mut h = drop_listed(h, &["92__take_profit"]);

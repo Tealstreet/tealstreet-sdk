@@ -11,6 +11,7 @@ fn refuse(message: &str) -> SendResult {
     SendResult::Failed {
         message: message.into(),
         may_have_taken_effect: false,
+        venue_code: None,
     }
 }
 
