@@ -42,6 +42,15 @@ describe('diagnostic URLs', () => {
 });
 
 test.each([
+  ['double-encoded', `lost %252Fhooks%252Fv1%252Fwh_01%252F${hookSecret} upstream`],
+  ['escaped secret characters', `lost /hooks/v1/wh_01/${hookSecret.slice(0, 4)}%6B${hookSecret.slice(4)} upstream`],
+])('does not leak a %s webhook secret', (_, text) => {
+  const stripped = stripDiagnosticUrlQueries(text);
+  expect(stripped).not.toContain(hookSecret.slice(4));
+  expect(diagnosticUrl(`https://connect-tyo.tealstreet.io${text.split(' ')[1]}`)).not.toContain(hookSecret.slice(4));
+});
+
+test.each([
   ['relative', 'GET /private?signature=fixture-secret failed'],
   ['encoded', encodeURIComponent('https://venue.example/private?signature=fixture-secret')],
   ['JSON escaped', String.raw`lost https:\/\/venue.example\/private?signature=fixture-secret`],

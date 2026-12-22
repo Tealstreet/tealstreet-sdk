@@ -1,6 +1,7 @@
 // A webhook URL's last segment is its secret (REALTIME_EVENTS_v1 §13.3, TEAL-656): plain,
-// JSON-escaped or percent-encoded slashes, any case. The webhook id before it is kept.
-const HOOK_SECRET = /((?:\/|\\\/|%2F)hooks(?:\/|\\\/|%2F)v1(?:\/|\\\/|%2F)[^/\\%\s?#"'<>`]+(?:\/|\\\/|%2F))[^/\\%\s?#&"'<>`]+/gi;
+// JSON-escaped or percent-encoded slashes, any case, escapes inside the secret included. The
+// webhook id before it is kept; one exposed only by decoding redacts the whole string.
+const HOOK_SECRET = /((?:\/|\\\/|%2F)hooks(?:\/|\\\/|%2F)v1(?:\/|\\\/|%2F)[^/\\%\s?#"'<>`]+(?:\/|\\\/|%2F))(?:%(?!2F)[0-9A-F]{2}|[^/\\%\s?#&"'<>`])+/gi;
 
 /** Replaces a webhook URL's secret segment; every diagnostic sink applies it. */
 export const redactHookSecrets = (text: string): string => text.replace(HOOK_SECRET, '$1[REDACTED]');
@@ -214,7 +215,7 @@ const redactAssignments = (message: string): string => {
 
 const redactParameterValues = (message: string): string =>
   redactAssignments(
-    message
+    redactHookSecrets(message)
       .replace(/\bBearer\s+[A-Za-z0-9._~+\/-]+=*/gi, 'Bearer [REDACTED]')
       .replace(/([?&]([^?&#\s="'<>]+)=)([^&#\s"'<>]*)/g, (match, prefix, key) =>
         isDiagnosticSecretKey(key, true) ? `${prefix}${REDACTED}` : match,

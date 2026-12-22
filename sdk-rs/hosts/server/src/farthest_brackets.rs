@@ -223,6 +223,10 @@ impl Folder {
     }
 }
 
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<f64>, D::Error> {
+    Option::deserialize(deserializer)
+}
+
 fn valid_price(price: f64) -> bool {
     price.is_finite() && price > 0.0
 }
@@ -239,6 +243,8 @@ struct Record {
     account: String,
     symbol: String,
     side: Side,
+    /// Present on every record, `null` when none is held: an omitted price is malformed.
+    #[serde(deserialize_with = "present")]
     price: Option<f64>,
     version: String,
     generation: String,

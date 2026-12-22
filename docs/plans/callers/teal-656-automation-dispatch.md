@@ -47,8 +47,9 @@ maxAttempts }`; the classifier carries none yet.
 ## Failures without a receipt
 
 `400 {reason: "invalidEnvelope"}`, `403 {reason: "badSignature" | "expired" |
-"fingerprintDiffers"}` and `503 {reason: "unavailable"}`. Nothing ran. The DO settles the
-intent not-sent.
+"fingerprintDiffers"}` and `503 {reason: "unavailable"}`, and Access's own 4xx refusals. Nothing
+ran. The DO settles the intent not-sent. A `500 {reason: "unknown"}` (the route's task failed) or
+no answer at all proves nothing: the DO keeps the intent unknown and reconciles it.
 
 ## Receipt (200)
 
@@ -85,8 +86,10 @@ round trip), `draining`, `fenced`, `busy`, `unavailable`.
    `N$`, `N%`, `N%bal`, `N%pos`) converted as `parseSizeAndConvertIfUsd` converts it,
    `baseToNativeContracts` included, rounded as `roundParsedSize`. A limit converts at its own
    price, `best` and a chase at the side's best price, a market order at the last price.
-3. The size cap, on the rounded order's USD notional (inverse: contracts × contract size). It
-   refuses; it never shrinks.
+3. The size cap, on the rounded order's USD notional (inverse: contracts × contract size), every
+   close leg included (at the last price). It refuses the whole action; it never shrinks. A linear
+   market quoted in anything but a USD quote (`safe_cex_symbols::USD_QUOTES`) cannot be compared
+   with it and refuses `sizeUnavailable` when a cap is set.
 4. The enforced-risk interim (§14), for openings only: reduce-only orders and closes pass. A
    missing or older reported revision refuses `riskPolicyStale`; enforced risk on refuses
    `enforcedRiskOn`.
@@ -94,6 +97,12 @@ round trip), `draining`, `fenced`, `busy`, `unavailable`.
    under every label the box knows for the account and rechecks expiry, intent age, drain,
    DELEGATED mode and fence after the answer (TEAL-837, `teal-837-farthest-bracket-fold.md`).
    `expired` can then arrive inside a 200 receipt, not only as a 403 at verify.
+6. Before the hand-off the resident must still be DELEGATED (else `noSession`). The algo host
+   sends no order at or past the deadline (the intent's time plus 10 s, or `expiresAtMs` if
+   sooner): before the first leg that is `expired`; a later close leg past it is that leg's
+   `refused`/`notSent`, and the action is `unknown` if an earlier leg was sent.
+   A chase is capped at its planning quote; it then reprices a fixed size, so its notional
+   follows the market.
 
 **Interim placeholder.** The resident's reported policy comes from TEAL-656 checkbox 1 (SDK
 #4425, `Running::automation_risk_policy`). Until that lands, `reported_risk_policy` returns
@@ -103,7 +112,8 @@ none, so every automated opening refuses `riskPolicyStale`; closes and reduce-on
 
 - **NX router (checkbox 4):** sign every dispatch as above, compute the fingerprint with the
   same canonical form (a parity test against this route's `fingerprint`), send outside
-  `exclusive()` with a 60 s deadline, and treat a non-200 as not sent. Provision
+  `exclusive()` with a 60 s deadline, and settle not-sent only on the refusals above (a 4xx or
+  `503`), never on a `500` or a timeout. Provision
   `TEALSTREET_AUTOMATION_DISPATCH_PUBLIC_KEY` on every box before the front door opens.
 - **Not here yet:** counting a running dispatch as signing work for a resident transfer's seal
   (`RESIDENT_TRANSFER_v1` §4) waits for that protocol; the route already runs to completion when

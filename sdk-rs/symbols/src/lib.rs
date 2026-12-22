@@ -12,5 +12,6 @@ pub use converter::{
 };
 pub use resolver::{
     BaseQuote, MarketFacts, MatchStep, Resolution, ResolveRefusal, TradingViewUnmapped,
-    TradingViewVenue, base_quote, resolve_market, tradingview_symbol, tradingview_venue,
+    TradingViewVenue, USD_QUOTES, base_quote, resolve_market, tradingview_symbol,
+    tradingview_venue,
 };

@@ -424,9 +424,7 @@ pub async fn fold_brackets(
     };
     let started = std::time::Instant::now();
     // The route acts only while both the envelope and its intent are live.
-    let deadline = crate::order_contract::key_time(&dispatch.intent_id)
-        .map_or(0, |created| created + ENVELOPE_TTL_MS)
-        .min(dispatch.expires_at_ms);
+    let deadline = deadline_ms(dispatch);
     let result = match (opening.as_ref(), folder) {
         (Ok(None), _) => return Ok(None),
         (Err(cause), _) => Err(*cause),
@@ -747,6 +745,9 @@ pub fn plan(action: &Action, limits: &Limits, view: &View<'_>) -> Result<Plan, R
                                 .min(full),
                             None => full,
                         };
+                        sizing
+                            .check_cap(amount, None, limits)
+                            .map_err(|r| refuse(r, market_ref))?;
                         orders.push(close_order(&market.symbol, position.side, amount));
                     }
                 }
@@ -777,6 +778,9 @@ pub fn plan(action: &Action, limits: &Limits, view: &View<'_>) -> Result<Plan, R
                                 .min(full),
                             None => full,
                         };
+                        sizing
+                            .check_cap(amount, None, limits)
+                            .map_err(|r| refuse(r, None))?;
                         orders.push(close_order(&market.symbol, position.side, amount));
                     }
                 }
@@ -1044,12 +1048,14 @@ impl<'a> Sizing<'a> {
         let Some(cap) = limits.max_order_usd else {
             return Ok(());
         };
+        // Only a linear USD-quoted or inverse USD market can be compared with a USD cap.
         let notional = if self.market.is_inverse == Some(true) {
             amount * self.contract_size()
-        } else {
+        } else if crate::symbols::USD_QUOTES.contains(&self.market.quote.as_str()) {
             amount * self.contract_size() * self.conversion_price(price)?
+        } else {
+            return Err(Reason::SizeUnavailable);
         };
-        // Only a linear USD-quoted or inverse USD market can be compared with a USD cap.
         if !notional.is_finite() || !cap.is_finite() {
             return Err(Reason::SizeUnavailable);
         }
@@ -1172,10 +1178,19 @@ impl Receipt<'_> {
     }
 }
 
+/// The route acts only while both the envelope and its intent are live.
+fn deadline_ms(dispatch: &Dispatch) -> u64 {
+    crate::order_contract::key_time(&dispatch.intent_id)
+        .map_or(0, |created| created + ENVELOPE_TTL_MS)
+        .min(dispatch.expires_at_ms)
+}
+
 /// The work the algo host runs on the resident's own port.
 pub struct Run {
     pub work: Work,
     pub intent_id: String,
+    /// No leg starts at or past it (`deadline_ms`).
+    pub deadline_ms: u64,
     /// Fields every order audit line of this dispatch carries (`Receipt::audit_fields`).
     pub audit: serde_json::Map<String, Value>,
     pub reply: tokio::sync::oneshot::Sender<RunResult>,
@@ -1326,9 +1341,14 @@ pub async fn run(
     let run = Run {
         work: planned.work.clone(),
         intent_id: dispatch.intent_id.clone(),
+        deadline_ms: deadline_ms(&dispatch),
         audit: receipt.audit_fields(),
         reply,
     };
+    // The planning read and any fold were awaited: a Cosigned return may have ended DELEGATED.
+    if account.delegated().is_none() {
+        return refuse(&who, &receipt, Reason::NoSession);
+    }
     // A send the host never took started nothing.
     if algos
         .send(crate::algos::AlgoInput::Automation(Box::new(run)))

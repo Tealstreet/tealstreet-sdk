@@ -329,6 +329,16 @@ async fn an_answer_that_does_not_acknowledge_every_label_refuses() {
         ),
         ("not a record list", 200, json!({"ok": true})),
         (
+            "the other side's read with no price at all",
+            200,
+            json!({"records": [main_ok.clone(),
+                {"account": "Main", "symbol": "BTCUSDT", "side": "short",
+                    "version": "0", "generation": "0"},
+                phone(json!(90_000.0)),
+                {"account": "Phone", "symbol": "BTCUSDT", "side": "short", "price": null,
+                    "version": "0", "generation": "0"}]}),
+        ),
+        (
             "the other side folded rather than read for the right label",
             200,
             json!({"records": [main_ok.clone(),

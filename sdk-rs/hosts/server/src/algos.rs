@@ -1084,6 +1084,7 @@ async fn run_automation_orders(
     venue: String,
     orders: Vec<Value>,
     intent_id: String,
+    deadline_ms: u64,
     audit: serde_json::Map<String, Value>,
     reply: oneshot::Sender<crate::automation::RunResult>,
 ) {
@@ -1093,6 +1094,22 @@ async fn run_automation_orders(
     for mut order in orders {
         let not_sent =
             |message: &str| Err(serde_json::json!({"message": message, "outcome": "notSent"}));
+        // A leg starting past the envelope's life is not sent; earlier legs keep their outcome.
+        if crate::accounts::now_ms() >= deadline_ms {
+            if receipts.is_empty() {
+                let _ = reply.send(crate::automation::RunResult::Refused(
+                    crate::automation::Reason::Expired,
+                ));
+                return;
+            }
+            receipts.push(crate::session::delegated_intent_receipt(
+                &intent,
+                None,
+                0,
+                not_sent("not sent: the automation expired"),
+            ));
+            continue;
+        }
         let Some(params) = order.as_object_mut() else {
             receipts.push(crate::session::delegated_intent_receipt(
                 &intent,
@@ -1146,7 +1163,11 @@ async fn run_automation_orders(
             }
         };
         let legs = crate::order_contract::bracket_protective_legs(&venue, &command);
-        command["command"] = port.next_command_id().into();
+        let id = port.next_command_id();
+        command["command"] = id.into();
+        // The resident's own write: a pre-dispatch refusal settles it, partial evidence is kept.
+        port.resident_commands.borrow_mut().insert(id);
+        let _unmark = Unmark(Rc::downgrade(&port), id);
         let Ok(typed) = safe_cex_engine::command::decode_command(&command.to_string()) else {
             receipts.push(crate::session::delegated_intent_receipt(
                 &intent,
@@ -2250,9 +2271,13 @@ pub(crate) async fn run_with_identity(
                 }
                 Some(AlgoInput::Automation(run)) => {
                     use crate::automation::{Reason, RunResult, Work};
-                    let crate::automation::Run { work, intent_id, audit, reply } = *run;
+                    let crate::automation::Run { work, intent_id, deadline_ms, audit, reply } = *run;
                     if !running.io_allowed() {
                         let _ = reply.send(RunResult::Refused(Reason::Fenced));
+                        continue;
+                    }
+                    if crate::accounts::now_ms() >= deadline_ms {
+                        let _ = reply.send(RunResult::Refused(Reason::Expired));
                         continue;
                     }
                     match work {
@@ -2282,7 +2307,7 @@ pub(crate) async fn run_with_identity(
                             });
                         }
                         Work::Orders(orders) => {
-                            cx.spawn(run_automation_orders(port.clone(), who.venue.clone(), orders, intent_id, audit, reply));
+                            cx.spawn(run_automation_orders(port.clone(), who.venue.clone(), orders, intent_id, deadline_ms, audit, reply));
                         }
                         Work::Nothing => {
                             let _ = reply.send(RunResult::Orders(Vec::new()));

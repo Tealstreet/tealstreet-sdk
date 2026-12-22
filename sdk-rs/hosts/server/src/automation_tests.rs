@@ -450,6 +450,54 @@ fn the_size_cap_refuses_rather_than_shrinks_on_the_converted_order() {
 }
 
 #[test]
+fn every_close_leg_is_held_to_the_cap_and_one_over_refuses_the_whole_close() {
+    let mut book = Book::new();
+    book.positions = vec![
+        position("ETHUSDT", PositionSide::Long, 0.01, 2_500.),
+        position("BTCUSDT", PositionSide::Long, 1., 50_000.),
+    ];
+    let cap = Limits {
+        max_order_usd: Some(100.),
+        symbols: None,
+    };
+    let symbol = action(json!({"kind":"close","target":{"kind":"symbol","symbol":"BTCUSDT"}}));
+    let longs = action(json!({"kind":"close","target":{"kind":"longs"}}));
+    for close in [&symbol, &longs] {
+        let refused = plan(close, &cap, &book.view("bybit")).unwrap_err();
+        assert_eq!(refused.reason, Reason::OverSizeCap);
+    }
+    // Under the cap, the same close runs: $25 of ETH.
+    let eth = action(json!({"kind":"close","target":{"kind":"symbol","symbol":"ETHUSDT"}}));
+    assert_eq!(
+        orders(&plan(&eth, &cap, &book.view("bybit")).unwrap()).len(),
+        1
+    );
+}
+
+#[test]
+fn a_cap_is_not_compared_with_a_notional_in_a_non_usd_quote() {
+    let mut book = Book::new();
+    let mut ethbtc = market("ETHBTC", 1., false);
+    ethbtc.quote = "BTC".into();
+    book.markets.push(ethbtc);
+    book.tickers.push(ticker("ETHBTC", 0.05));
+    let buy = action(json!({"kind":"order","side":"buy","symbol":"ETHBTC",
+        "size":{"kind":"percent","percent":10,"scope":"balance","defaultScope":"balance"},
+        "entry":{"kind":"market"},"reduceOnly":true,"postOnly":false}));
+    book.positions = vec![position("ETHBTC", PositionSide::Short, 10., 0.05)];
+    let cap = Limits {
+        max_order_usd: Some(100.),
+        symbols: None,
+    };
+    assert_eq!(
+        plan(&buy, &cap, &book.view("bybit")).unwrap_err().reason,
+        Reason::SizeUnavailable
+    );
+    // Without a cap there is nothing to compare, so it plans.
+    assert!(plan(&buy, &Limits::default(), &book.view("bybit")).is_ok());
+}
+
+#[test]
 fn a_limit_with_a_relative_stop_is_a_venue_valid_place_order() {
     let book = Book::new();
     let limit = action(json!({"kind":"order","side":"buy","symbol":"BTCUSDT.P",

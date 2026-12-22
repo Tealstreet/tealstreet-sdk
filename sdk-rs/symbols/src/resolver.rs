@@ -10,7 +10,7 @@ use crate::converter::{KNOWN_QUOTES, VENUES, to_binance};
 /// Quotes a trader means interchangeably when the exact one is not listed.
 /// Crypto quotes (`ETHBTC`) are only known from a market's own `quote`, never
 /// guessed from a symbol: `WBTC` is not `W`/`BTC`.
-const USD_QUOTES: [&str; 8] = [
+pub const USD_QUOTES: [&str; 8] = [
     "USDT", "USDC", "USDG", "USD1", "FDUSD", "USDY", "USDD", "USD",
 ];
 
