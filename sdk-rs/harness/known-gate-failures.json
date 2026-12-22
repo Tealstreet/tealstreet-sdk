@@ -149,6 +149,9 @@
     },
     "okxOrderTopicAcks20261222": {
       "note": "TEAL-935 (SDK #4482) holds OKX order freshness until each socket's order topics are acknowledged, so the OKX private-tape generator now records those subscribe acknowledgements at the login's time. Each tape differs from its predecessor only by those 3 (6 on EEA) records; every other record, timestamps included, is identical. The added frames move the quarter-point checkpoints, so declared paths were re-keyed by tape record: against base 2a8eb03b38's Rust on the old tapes and this PR's Rust on the new ones, the TS and Rust states are identical at every record both replays sample (22 okx/okxdemo, 30 okxeu/okxeudemo) and the final accounts are identical. Lines at newly sampled records joined the diagnostic that already declares the same path and values; the EEA checkpoint 19 BTC margin lines (an inverse order frame before its cancel) joined TEAL-271, which declares those values on okx. Rehashed okx 4e9c2e6d.. -> e32f2289.., okxeu a84ce9cb.. -> 861830c8.., okxdemo e49ccb56.. -> c3a594d8.., okxeudemo 638679cd.. -> 2165edb7.., okx-legs 4b17e61c.. -> 0838e1f9.. (legs keys unchanged)."
+    },
+    "blofinClientIdEcho20261222": {
+      "note": "TEAL-969 (SDK #4481) requires the exact clientOrderId echo on BloFin placement acknowledgements, and the BloFin private-tape generator now echoes it, as live BloFin did on 2026-12-22. The tape differs from its predecessor only in those echoes. Rehashed blofin 9276017a.. -> 32f9c493..; the declared paths are unchanged."
     }
   },
   "failures": [
@@ -3966,7 +3969,7 @@
     },
     {
       "venue": "blofin",
-      "tapeSha256": "9276017a678740a2c93fb17bf58c092f921816286af99f1cc9671409f67e09f2",
+      "tapeSha256": "32f9c493240cf07f5465e3c0833f07afd1a7eb8634d5d6e1798f4892ba062a85",
       "tape": "sdk-rs/harness/tapes/blofin-private.jsonl",
       "diagnostics": [
         {

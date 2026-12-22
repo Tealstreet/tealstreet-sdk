@@ -928,8 +928,8 @@ impl Store {
         true
     }
 
-    #[cfg(all(test, feature = "order-locks"))]
-    pub(crate) fn account_read_cover(&self) -> Option<f64> {
+    /// Earliest request release time covered by the last complete account order read.
+    pub fn account_read_cover(&self) -> Option<f64> {
         self.read_covers.account()
     }
 
