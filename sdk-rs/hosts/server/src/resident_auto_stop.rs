@@ -729,6 +729,8 @@ impl Unresolved {
             positions_loaded: loaded.positions,
             positions_complete: loaded.positions_complete,
             orders_loaded: loaded.orders,
+            orders_stale: loaded.orders_stale,
+            account_orders_read_at: store.account_orders_read_at,
             market: None,
             live_book: None,
             remaining_native: &remaining_native,

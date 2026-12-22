@@ -1364,6 +1364,7 @@ fn cancelling_first_never_places_beside_the_stop_it_reprices() {
                 Action::Cancel { .. } => SendResult::Failed {
                     message: "cancel failed".into(),
                     may_have_taken_effect: answer,
+                    venue_code: None,
                 },
                 other => ok_venue(other, orders),
             });
