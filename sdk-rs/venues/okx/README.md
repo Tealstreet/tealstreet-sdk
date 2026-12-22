@@ -536,7 +536,10 @@ signer and broker tag as the corresponding Global swaps venue. Demo uses
 `openapi.okx.com`, `wspap.okx.com`, and `x-simulated-trading: 1`.
 Balances use trading-account cash and available amounts for each currency.
 An account push received during the balance read takes precedence for the
-currencies it contains. The Spot position section is empty.
+currencies it contains. A refresh requested during a read, such as after a
+reconnect, is followed by another read. The USD total waits for a price only
+when OKX gives no valuation, and catches up when that price arrives. The Spot
+position section is empty.
 
 Amounts are in base units. Regular market orders use `tgtCcy=base_ccy` and
 disable OKX's automatic size reduction for insufficient funds. Use a sized
@@ -553,7 +556,8 @@ See [OKX place order](https://www.okx.com/docs-v5/en/#order-book-trading-trade-p
 and [OKX algo orders](https://www.okx.com/docs-v5/en/#order-book-trading-algo-trading-post-place-algo-order).
 
 Fills can be read for the whole account, unlike the swap venues: Spot has no
-income ledger to name the traded symbols.
+income ledger to name the traded symbols. OKX trade IDs are unique per
+instrument only, so rows are keyed by instrument and trade ID.
 
 From the repository root, build the family's WASM with
 `bash sdk-rs/harness/build.sh --venue okx`. Generate a lifecycle tape with
