@@ -56,6 +56,10 @@ CPU-contention timeouts in scripted child fixtures. The full test glob, per-chil
 
 ## Generated WASM caps (AGT-23, 2026-11-19)
 
+Phemex family and combined builds run Binaryen's instruction outlining pass
+after the two standard size passes. Both shipped bindings retain their existing
+caps and go through the same replay validation.
+
 Sam approved generated caps in place of hand-edited rule-17 commits: on #3640
 those cap raises cost four extra CI/review rounds and `wasm-budget.mjs` was the
 recurring merge conflict.
