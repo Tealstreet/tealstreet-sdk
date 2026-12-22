@@ -318,10 +318,10 @@ fn spot_free_amounts_publish_when_the_spot_read_answers_before_the_perp_balance(
     }
 }
 
-/// USDC there backs perps and spot buys alike, so neither `total - hold` nor the venue's available
-/// amount is enough alone. Every run holds an open BTC perp.
+/// Collateral there backs perps and spot orders alike, so neither `total - hold` nor the venue's
+/// available amount is enough alone. Every run holds an open BTC perp.
 #[test]
-fn unified_and_portfolio_usdc_is_free_up_to_the_lower_of_unheld_and_available() {
+fn unified_and_portfolio_collateral_is_free_up_to_the_lower_of_unheld_and_available() {
     for mode in ["unifiedAccount", "portfolioMargin"] {
         let mut r = run_as(mode, true, Some(SPOT_META), "", "30");
         assert!(r.e.store().position("BTC-PERP").is_some(), "{mode}");
@@ -344,13 +344,15 @@ fn unified_and_portfolio_usdc_is_free_up_to_the_lower_of_unheld_and_available() 
         push_spot(
             &mut r,
             3000.0,
-            r#"{"balances":[{"coin":"USDC","token":0,"total":"900","hold":"100"},{"coin":"USDH","token":5,"total":"70","hold":"20"},{"coin":"UBTC","token":1,"total":"0.5","hold":"0.1"}],"tokenToAvailableAfterMaintenance":[[0,"320.5"],[5,"7"]]}"#,
+            r#"{"balances":[{"coin":"USDC","token":0,"total":"900","hold":"100"},{"coin":"USDH","token":5,"total":"70","hold":"20"},{"coin":"HYPE","token":150,"total":"100","hold":"80"},{"coin":"UBTC","token":1,"total":"0.5","hold":"0.1"}],"tokenToAvailableAfterMaintenance":[[0,"320.5"],[5,"7"],[150,"60"]]}"#,
         );
         let wallet = spot_wallet(&r);
         assert_eq!(wallet["USDC"]["free"], 320.5, "{mode}");
         assert_eq!(wallet["USDC"]["total"], 900.0, "{mode}");
-        // HYPE/USDH spends USDH, whose own hold is what limits it.
-        assert_eq!(wallet["USDH"]["free"], 50.0, "{mode}");
+        // Other listed collateral: one limited by the venue's amount, one by its hold.
+        assert_eq!(wallet["USDH"]["free"], 7.0, "{mode}");
+        assert_eq!(wallet["HYPE"]["free"], 20.0, "{mode}");
+        // The venue lists no amount for UBTC, so only its hold limits it.
         assert_eq!(wallet["UBTC"]["free"], 0.4, "{mode}");
     }
 }

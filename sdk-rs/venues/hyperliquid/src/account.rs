@@ -262,6 +262,11 @@ fn backoff_ms(tries: u32) -> f64 {
     2_000.0 * f64::from(1u32 << tries.min(4).saturating_sub(1))
 }
 
+/// Coin, total, hold and the venue's available amount. A coin missing from
+/// `tokenToAvailableAfterMaintenance` has no such limit, only its hold; USDC missing from it, or
+/// an unreadable amount, is `None`: unknown.
+type SpotHolding = (String, f64, f64, Option<f64>);
+
 #[derive(Default)]
 pub struct Account {
     pub started: bool,
@@ -341,8 +346,8 @@ pub struct Account {
     spot_filled: HashMap<String, (String, f64)>,
     spot_fill_orders: VecDeque<String>,
     spot_fill_tids: HashSet<u64>,
-    /// Merged spot holdings (coin, total, hold) from the last spot state.
-    spot_holdings: Option<Vec<(String, f64, f64)>>,
+    /// Merged spot holdings from the last spot state.
+    spot_holdings: Option<Vec<SpotHolding>>,
     published_coins: Option<Vec<CoinBalance>>,
     /// Token 0's `tokenToAvailableAfterMaintenance` from that same state.
     spot_usdc_available: Option<f64>,
@@ -2994,20 +2999,18 @@ impl Hyperliquid {
             free: Option<f64>,
             upnl: f64,
         }
-        struct Wallet<'a>(&'a [(String, f64, f64)], bool, Option<f64>);
+        struct Wallet<'a>(&'a [SpotHolding], bool, Option<f64>);
         impl Serialize for Wallet<'_> {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
                 let Self(holdings, shared, available) = *self;
                 let unlisted = (shared && holdings.iter().all(|(coin, ..)| coin != "USDC"))
-                    .then_some(("USDC", 0.0, 0.0));
+                    .then_some(("USDC", 0.0, 0.0, available));
                 let rows = holdings
                     .iter()
-                    .map(|(coin, total, hold)| (coin.as_str(), *total, *hold));
-                serializer.collect_map(rows.chain(unlisted).map(|(coin, total, used)| {
-                    let mut free = Some((total - used).max(0.0));
-                    if shared && coin == "USDC" {
-                        free = available.and_then(|cap| free.map(|free| free.min(cap).max(0.0)));
-                    }
+                    .map(|(coin, total, hold, cap)| (coin.as_str(), *total, *hold, *cap));
+                serializer.collect_map(rows.chain(unlisted).map(|(coin, total, used, cap)| {
+                    let cap = if shared { cap } else { Some(f64::INFINITY) };
+                    let free = cap.map(|cap| (total - used).min(cap).max(0.0));
                     (
                         coin,
                         Coin {
@@ -3045,7 +3048,7 @@ impl Hyperliquid {
         };
         let coins: Vec<CoinBalance> = holdings
             .iter()
-            .map(|(coin, total, _)| CoinBalance {
+            .map(|(coin, total, ..)| CoinBalance {
                 base: coin.clone(),
                 amount: *total,
                 notional: total * self.spot_mark_price(cx, coin),
@@ -3170,11 +3173,15 @@ impl Hyperliquid {
             self.account.spot_revision += 1;
             return;
         }
-        let available = state
-            .token_to_available_after_maintenance
-            .iter()
-            .find(|(token, _)| *token == 0)
-            .map(|(_, n)| n.0);
+        let listed = |id: u32| {
+            state
+                .token_to_available_after_maintenance
+                .iter()
+                .find(|(token, _)| *token == id)
+                .map(|(_, n)| n.0)
+        };
+        let available = listed(0);
+        let usdc_available = available.filter(|free| free.is_finite());
         if self.account.spot_authoritative_ws && (!ws || available.is_none()) {
             return;
         }
@@ -3186,10 +3193,19 @@ impl Hyperliquid {
                     .filter(|b| {
                         !b.coin.trim().is_empty() && b.total.is_finite() && b.hold.is_finite()
                     })
-                    .map(|b| (b.coin.trim().to_owned(), b.total, b.hold))
+                    .map(|b| {
+                        let coin = b.coin.trim();
+                        let cap = if coin == "USDC" {
+                            usdc_available
+                        } else {
+                            let cap = b.token.and_then(listed).unwrap_or(f64::INFINITY);
+                            (!cap.is_nan()).then_some(cap)
+                        };
+                        (coin.to_owned(), b.total, b.hold, cap)
+                    })
                     .collect(),
             );
-            self.account.spot_usdc_available = available.filter(|free| free.is_finite());
+            self.account.spot_usdc_available = usdc_available;
             self.account.spot_free_due = true;
             self.publish_spot_free(cx);
             if self.account.mode == Mode::Standard {
