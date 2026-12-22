@@ -1181,6 +1181,7 @@ test('capabilities decode the words engine/src/capabilities.rs pins', () => {
     orderReadCovers: false,
     enforcesReduceOnly: false,
     reduceOnlyMarket: false,
+    referrer: false,
     account: 'afterLoad',
     cancelAll: 'eachPlacedSymbol',
     leverageQuery: 'onMetadata',

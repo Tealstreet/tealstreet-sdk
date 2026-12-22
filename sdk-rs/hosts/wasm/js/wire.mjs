@@ -1176,6 +1176,8 @@ export class Frame {
       record.optionCapabilities = record.options ? optionCapabilities(word) : null;
     }
     record.reduceOnlyMarket = section.length >= 16 && (this.view.getUint32(section.offset + 12, true) & 1) !== 0;
+    // Never framed: a mirror never asks for the referral code, only the engine that signs does.
+    record.referrer = false;
     return record;
   }
 
