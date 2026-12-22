@@ -4432,6 +4432,30 @@ mod tests {
         assert!(!read(31., "stop", &[]));
     }
 
+    /// TEAL-935: a gap read over with the same rows moves no `orders_revision`, so only the
+    /// freshness generation tells a view confirmed before the gap from one after it.
+    #[test]
+    fn a_gap_read_over_with_identical_rows_still_moves_the_freshness_generation() {
+        const ACCOUNT: &[&str] = &["all"];
+        let mut store = Store::default();
+        store.set_orders(Vec::new());
+        let (revision, freshness) = (store.orders_revision(), store.orders_freshness());
+        store.mark_orders_stale(10.);
+        let mark = OrderReadMark {
+            seq: store.order_read_sequence(),
+            sent: 11.,
+            epoch: 0,
+        };
+        let scope = OrderReadScope::Account {
+            key: "all",
+            account: ACCOUNT,
+        };
+        store.commit_orders_read(mark, scope, |_| true, Vec::new(), &[]);
+        assert!(!store.loaded().orders_stale);
+        assert_eq!(store.orders_revision(), revision);
+        assert_ne!(store.orders_freshness(), freshness);
+    }
+
     /// A market that changed while the list was out keeps its old rows, so a stop only the list
     /// showed is still missing.
     #[test]
