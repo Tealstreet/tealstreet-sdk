@@ -361,6 +361,47 @@ fn a_census_started_before_the_resubscription_cannot_cover_the_gap() {
     );
 }
 
+/// A read sent in the same millisecond as the resubscription, but before it, saw the stream gap.
+#[test]
+fn a_census_sent_in_the_resubscription_millisecond_but_before_it_cannot_cover_the_gap() {
+    const LIVE_STOP: &str = r#"{"instId":"BTC-USDT-SWAP","algoId":"77","ordType":"conditional","state":"live","side":"sell","sz":"1","slTriggerPx":"36000","slOrdPx":"-1","reduceOnly":"true"}"#;
+    let (mut e, business) = engine_with_business();
+    let reconnect_actions = close_business(&mut e, business);
+    let (socket, at) = reconnect(&mut e, reconnect_actions);
+    e.handle(
+        at,
+        Event::WsMessage {
+            socket,
+            text: LOGIN,
+        },
+    );
+    let actions = prepared(&mut e, at);
+    census(&mut e, at, actions, "");
+    e.handle(
+        at + 1.,
+        Event::Command(Command::Venue {
+            command: 30,
+            action: VenueAction::RefreshOrders { symbols: None },
+        }),
+    );
+    let early = prepared(&mut e, at + 1.);
+    subscription_ack(&mut e, socket, at + 1., "orders-algo");
+    let resubscribed = subscription_ack(&mut e, socket, at + 1., "algo-advance");
+    census(&mut e, at + 2., early, "");
+    assert!(
+        e.store().loaded().orders_stale,
+        "a read sent before the resubscription cannot prove the stop absent"
+    );
+    census(&mut e, at + 3., resubscribed, LIVE_STOP);
+    assert!(!e.store().loaded().orders_stale);
+    assert!(
+        e.store()
+            .orders()
+            .iter()
+            .any(|order| order.id.starts_with("77"))
+    );
+}
+
 #[test]
 fn a_post_reconnect_census_missing_an_algo_page_stays_stale() {
     let (mut e, business) = engine_with_business();
