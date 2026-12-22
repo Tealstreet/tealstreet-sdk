@@ -216,6 +216,12 @@ export const deserializeCommandError = (value: unknown): Error & SerializedComma
   return Object.assign(new Error(details.message), details);
 };
 
+export const isPhemexTradingCapacityRefusal = (value: unknown): value is Error => {
+  if (!(value instanceof Error)) return false;
+  const { causeCode, kind, outcome } = value as Error & Partial<SerializedCommandError>;
+  return causeCode === 'PHEMEX_TRADING_CAPACITY' && kind === 'rateLimited' && outcome === 'notSent';
+};
+
 const isOrderIdentityReceipt = (value: unknown): value is OrderIdentityReceipt => {
   if (value === null || typeof value !== 'object') return false;
   const row = value as Record<string, unknown>;

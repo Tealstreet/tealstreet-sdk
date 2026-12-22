@@ -596,6 +596,10 @@ fn map_order_with_unit(
         }
     }
     let client = (!r.client_order_id.is_empty()).then(|| r.client_order_id.to_string());
+    let reduce_only = r.reduce_only == Some(true)
+        || (m.is_spot != Some(true)
+            && r.client_order_id
+                .starts_with(crate::trading::REDUCE_ONLY_ID_PREFIX));
     Ok(Mapped {
         order: Order {
             id: r.order_id.into_owned(),
@@ -609,7 +613,7 @@ fn map_order_with_unit(
             amount: amount_base,
             filled: filled_base,
             remaining,
-            reduce_only: r.reduce_only.unwrap_or(false),
+            reduce_only,
             close: None,
             time_in_force: tif,
             last_update: now,
@@ -617,6 +621,7 @@ fn map_order_with_unit(
             take_profit: None,
             stop_loss: None,
             extra: Some(OrderExtra {
+                stop_scope: crate::trading::standalone_stop(kind, reduce_only),
                 remaining_native: Some(amount - filled),
                 filled_in_placement_units: Some(filled),
                 ..Default::default()
