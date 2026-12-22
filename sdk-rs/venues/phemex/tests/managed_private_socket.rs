@@ -1699,3 +1699,122 @@ fn review_unreadable_working_order_on_the_live_stream_cannot_leave_a_current_lis
         "a current list omits a working order the stream reported"
     );
 }
+
+/// Review B (#4482 option b): sets the unreadable-only hold on a fresh reconnect snapshot.
+fn review_b_hold(h: &mut Harness) -> SocketId {
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    review_reconnect(h);
+    let unreadable = snapshot(1)
+        .replace("one", "unread-stop")
+        .replace("Limit", "Stop")
+        .replace("New", "UntriggeredV2");
+    h.message(&unreadable);
+    assert!(h.e.store().loaded().orders_stale);
+    assert_eq!(
+        h.unreadable,
+        [("orders.unreadable", "unread-stop".to_owned())]
+    );
+    h.socket()
+}
+
+/// Review B1: a socket that DIES while the hold is on still reconnects, and the next snapshot
+/// (the order gone) makes the list current and clears the notice.
+#[test]
+fn review_b_a_dead_socket_under_the_unreadable_hold_still_reconnects() {
+    let mut h = Harness::new();
+    let held = review_b_hold(&mut h);
+    let until = h.now + 30_000.;
+    keep_alive(&mut h, until);
+    assert_eq!(h.socket(), held);
+    h.event(Event::WsClosed {
+        socket: held,
+        code: 1006,
+    });
+    let until = h.now + 15_000.;
+    h.advance(until);
+    assert_ne!(
+        h.socket(),
+        held,
+        "a dead socket is reconnected despite the hold"
+    );
+    h.open();
+    h.message(AUTHED);
+    h.message(r#"{"type":"snapshot","sequence":1,"orders_p":[]}"#);
+    assert!(
+        !h.e.store().loaded().orders_stale,
+        "the gone order no longer holds the list"
+    );
+    assert_eq!(
+        h.unreadable.last().unwrap(),
+        &("orders.readable", "unread-stop".to_owned())
+    );
+    assert_eq!(
+        h.unreadable
+            .iter()
+            .filter(|(c, _)| *c == "orders.unreadable")
+            .count(),
+        1
+    );
+}
+
+/// Review B2: a SILENT socket (no pongs) under the hold is still replaced by the heartbeat.
+#[test]
+fn review_b_a_silent_socket_under_the_unreadable_hold_still_reconnects() {
+    let mut h = Harness::new();
+    let held = review_b_hold(&mut h);
+    let until = h.now + 120_000.;
+    h.advance(until);
+    assert_ne!(
+        h.socket(),
+        held,
+        "a socket answering no pings is replaced despite the hold"
+    );
+}
+
+/// Review B3: while the hold is on, a second cause of staleness (a working row on a market the
+/// catalogue lacks) must re-arm the snapshot retry, not be masked by the hold.
+#[test]
+fn review_b_a_second_stale_cause_under_the_hold_is_not_masked() {
+    let mut h = Harness::new();
+    let held = review_b_hold(&mut h);
+    let unlisted = at_version(ORDER, 3)
+        .replace("\"one\"", "\"other\"")
+        .replace("BTCUSDT", "ZZZUSDT");
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":2,"orders_p":[{unlisted}]}}"#
+    ));
+    let until = h.now + 30_000.;
+    keep_alive(&mut h, until);
+    assert_ne!(
+        h.socket(),
+        held,
+        "the uncatalogued working row re-arms the refresh"
+    );
+}
+
+/// Review B4: a stream that never delivers the unreadable order's end (missed terminal row) keeps
+/// the socket for the hold, then the 15-minute backstop refreshes it once; the new snapshot
+/// listing the order again holds the list without telling the user a second time.
+#[test]
+fn review_b_a_missed_terminal_row_is_refreshed_by_the_backstop() {
+    let mut h = Harness::new();
+    let held = review_b_hold(&mut h);
+    let until = h.now + 600_000.;
+    keep_alive(&mut h, until);
+    assert_eq!(h.socket(), held, "no refresh for ten minutes");
+    assert!(h.e.store().loaded().orders_stale);
+    let until = h.now + 360_000.;
+    keep_alive(&mut h, until);
+    assert_ne!(h.socket(), held, "the backstop refreshes the stream");
+    h.open();
+    h.message(AUTHED);
+    let unreadable = snapshot(1)
+        .replace("one", "unread-stop")
+        .replace("Limit", "Stop")
+        .replace("New", "UntriggeredV2");
+    h.message(&unreadable);
+    assert!(h.e.store().loaded().orders_stale);
+    assert_eq!(h.unreadable.len(), 1, "told once, never repeated");
+}

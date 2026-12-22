@@ -27,6 +27,8 @@ use serde_json::value::RawValue;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
+/// How long an unreadable-only hold keeps the stream before one refresh (TEAL-935 B4).
+const UNREADABLE_BACKSTOP_MS: f64 = 15. * 60_000.;
 const CURRENCIES: [&str; 2] = ["USDT", "USDC"];
 const RETAINED_EVENTS: usize = 20_000;
 const SNAPSHOT_DEADLINE_MS: f64 = 20_000.;
@@ -247,6 +249,8 @@ pub struct State {
     /// The list is stale only because working orders the SDK cannot read still rest: a new
     /// snapshot would list them again, so the stream is not refreshed until they end.
     unreadable_hold: bool,
+    /// Under the hold, a rare refresh in case the stream never delivers the order's end.
+    unreadable_backstop: Option<TimerId>,
     sequence: Option<u64>,
     next_id: Cell<u64>,
     terminals: HashMap<String, u64>,
@@ -1817,7 +1821,9 @@ impl PhemexPerpetuals {
                             self.account.unreadable_hold = true;
                         }
                         cx.hold_order_coverage();
-                        if !self.account.unreadable_hold {
+                        if self.account.unreadable_hold {
+                            self.arm_unreadable_backstop(cx);
+                        } else {
                             self.arm_order_snapshot_retry(cx);
                         }
                     }
@@ -1938,7 +1944,9 @@ impl PhemexPerpetuals {
                 if !safe_snapshot {
                     cx.store.set_orders_part(cx.store.orders().to_vec(), None);
                     cx.hold_order_coverage();
-                    if !self.account.unreadable_hold {
+                    if self.account.unreadable_hold {
+                        self.arm_unreadable_backstop(cx);
+                    } else {
                         self.arm_order_snapshot_retry(cx);
                     }
                 }
@@ -3092,7 +3100,32 @@ impl PhemexPerpetuals {
         }
     }
 
+    fn arm_unreadable_backstop(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.unreadable_backstop.is_none() {
+            self.account.unreadable_backstop = Some(cx.set_timer(UNREADABLE_BACKSTOP_MS));
+        }
+    }
+
     pub(crate) fn account_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
+        if self.account.unreadable_backstop == Some(timer) {
+            self.account.unreadable_backstop = None;
+            if self.account.unreadable_hold
+                && cx.store.loaded().orders_stale
+                && let Some(feed) = self.account.feed
+            {
+                if self.trading.settled() {
+                    cx.notice(
+                        Level::Warn,
+                        code::STREAM_UNAVAILABLE,
+                        "Phemex orders still unreadable; refreshing the private stream once",
+                    );
+                    cx.retire_socket(feed, RetireReason::Closed);
+                } else {
+                    self.arm_unreadable_backstop(cx);
+                }
+            }
+            return true;
+        }
         if self.account.snapshot_retry == Some(timer) {
             self.account.snapshot_retry = None;
             if cx.store.loaded().orders_stale

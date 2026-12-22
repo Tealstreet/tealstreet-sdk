@@ -412,8 +412,7 @@ impl Adapter {
         cancels
     }
     /// Cancels by id the open orders the store shows for `target` (every symbol for an
-    /// account-wide target). Nothing to cancel is no failure.
-    /// Cancels by id the open orders the store shows for `target`; answers how many were accepted.
+    /// account-wide target) and answers how many were accepted; nothing to cancel is no failure.
     async fn cancel_known_orders(&self, target: &str) -> Result<usize, Value> {
         let every = target == ACCOUNT_TARGET || target == "all symbols";
         let store = self.snapshot();
