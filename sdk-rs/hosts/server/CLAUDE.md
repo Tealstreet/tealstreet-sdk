@@ -957,7 +957,9 @@ Contract: `DESIGN.md` "Create-only rebalance starts".
 `src/resident_auto_stop.rs` runs the enforced-risk crate's Auto SL maintainer natively for a
 DELEGATED account, behind `TEALSTREET_RESIDENT_AUTO_STOP` (on by default since Sam's 2026-12-18
 ship decision; `0` off), a delivered policy and no live holder. Contract and what is still missing:
-`DESIGN.md` "Resident Auto SL". Its decisions are the crate's; change policy in the crate (TS
+`DESIGN.md` "Resident Auto SL". Held placements outlive a box restart or move only through the
+ownership record's `holds` map, which clients are to save from `auto-stop-owned` (TEAL-875; TEAL-918).
+Its decisions are the crate's; change policy in the crate (TS
 parity), never here. It is inert until TEAL-656 delivers a risk policy. **Do not ship TEAL-656**
 before the auto stop caller-id tag, TEAL-838 (client stand-down), TEAL-648 recording of resident
 stops, TEAL-871..875 and TEAL-898 (hold and uncertainty gaps) land; #4425, which delivers it, is

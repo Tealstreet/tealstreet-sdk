@@ -4,7 +4,7 @@ use safe_cex_algos::projection::{self, Snapshot};
 use safe_cex_algos::{AccountPort, AlgoCx, AlgoStore, Change, CommandFuture, Registry, Scope};
 use safe_cex_chaser::ActiveChaser;
 use safe_cex_engine::engine::{Command, CommandId, Fill, VenueAction};
-use safe_cex_engine::error::{ErrorKind, Outcome, VenueError};
+use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, VenueError};
 use safe_cex_engine::model::OrderStatus;
 use safe_cex_native::{AccountHandle, Outgoing};
 use serde_json::Value;
@@ -59,6 +59,10 @@ pub enum AlgoInput {
     },
     /// A client delivered the account's risk policy (TEAL-835, §14), for the resident's Auto SL.
     RiskPolicy(Box<crate::resident_auto_stop::Delivery>),
+    /// A registration was held (TEAL-838): the resident re-reads its writer and re-advertises it.
+    AutoStopHolders,
+    /// A registration left (TEAL-838): the resident re-reads its writer at once.
+    AutoStopHolderLeft,
     /// The account is going away: settle algos, then dispose the engine.
     /// The reason reaches the order audit log and the client. With no browser
     /// to tell, `stopped` keeps the notice for the account's next init.
@@ -85,6 +89,11 @@ pub type Emit = Box<dyn Fn(String) + Send>;
 pub struct Holding {
     pub live: Vec<u64>,
     pub parked: bool,
+    /// A live holder maintains Auto SL itself (TEAL-838): the resident does not write.
+    pub client_writes_auto_stop: bool,
+    /// How many holds by a client that maintains Auto SL itself the account has recorded: a
+    /// rise the resident did not see as a live writer is a client that came and went.
+    pub maintaining_holds: u64,
 }
 
 /// Sends a frame, if given, to every live holder; says who holds the account.
@@ -2160,20 +2169,46 @@ async fn run_algo_host(
     let resident_stopped = Rc::new(Cell::new(false));
     let resident_auto_stop = auto_stop.map(|gate| {
         let (tx, rx) = mpsc::unbounded_channel();
-        let (held, reach) = (port.clone(), port.clone());
+        let (held, reach, last_word) = (port.clone(), port.clone(), port.clone());
         let resident = crate::resident_auto_stop::Resident::new(
             port.clone(),
             &name,
             &who.user,
             gate,
-            Box::new(move || !(held.broadcast)(None).live.is_empty()),
+            Box::new(move || {
+                let holding = (held.broadcast)(None);
+                crate::resident_auto_stop::Presence {
+                    live: !holding.live.is_empty(),
+                    writing: holding.client_writes_auto_stop,
+                    maintaining_holds: holding.maintaining_holds,
+                }
+            }),
             Box::new(move |frame| {
                 (reach.broadcast)(Some(frame));
             }),
             resident_stopped.clone(),
             resident_marker(&port),
         );
-        cx.spawn(resident.run(rx));
+        let account = name.clone();
+        cx.spawn(async move {
+            use futures_util::FutureExt;
+            let ended = std::panic::AssertUnwindSafe(resident.run(rx))
+                .catch_unwind()
+                .await;
+            // a panicking resident never reached its own exits: pages standing down for it would
+            // stay stood down until they reconnect, so it says `client` here (TEAL-838)
+            if let Err(panic) = ended {
+                let frame = crate::envelope::msg(
+                    &account,
+                    "auto-stop-writer",
+                    serde_json::json!({ "autoStopWriter": "client" }),
+                );
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    (last_word.broadcast)(Some(frame))
+                }));
+                std::panic::resume_unwind(panic);
+            }
+        });
         tx
     });
     let tell_resident = |input: crate::resident_auto_stop::Input| {
@@ -2616,6 +2651,12 @@ async fn run_algo_host(
                 Some(AlgoInput::RiskPolicy(delivery)) => {
                     tell_resident(crate::resident_auto_stop::Input::Deliver(delivery));
                 }
+                Some(AlgoInput::AutoStopHolders) => {
+                    tell_resident(crate::resident_auto_stop::Input::Joined);
+                }
+                Some(AlgoInput::AutoStopHolderLeft) => {
+                    tell_resident(crate::resident_auto_stop::Input::Left);
+                }
                 Some(AlgoInput::Joined { socket, device, replaces, outbox, delivery }) => {
                     tell_resident(crate::resident_auto_stop::Input::Joined);
                     publish();
@@ -2857,8 +2898,8 @@ impl Drop for NukeReply {
     }
 }
 
-/// A command's completion as the chaser sees it. The kind travels too: the
-/// chaser retries a cancel only on a transport kind.
+/// A command's completion as the chaser sees it. The Phemex capacity cause
+/// distinguishes local saturation from venue throttling for retry decisions.
 fn completion(notice: &Value) -> Result<String, VenueError> {
     match (notice["result"].as_str(), notice["error"].as_str()) {
         (Some(result), _) => Ok(result.to_owned()),
@@ -2871,6 +2912,12 @@ fn completion(notice: &Value) -> Result<String, VenueError> {
                 Some("notSent") => Some(Outcome::NotSent),
                 _ => None,
             };
+            if error.kind == Some(ErrorKind::RateLimited)
+                && error.outcome == Some(Outcome::NotSent)
+                && notice["detail"]["causeCode"].as_str() == Some("PHEMEX_TRADING_CAPACITY")
+            {
+                error.cause_code = Some(ErrorCause::PhemexTradingCapacity);
+            }
             Err(error)
         }
         (None, None) => Ok("null".into()),
@@ -3013,7 +3060,7 @@ mod tests {
                         "main",
                         "A",
                         gate,
-                        Box::new(|| false),
+                        Box::new(crate::resident_auto_stop::Presence::default),
                         Box::new(|_| {}),
                         Rc::new(Cell::new(false)),
                         resident_marker(&port),
@@ -4586,6 +4633,22 @@ mod tests {
         ] {
             assert_eq!(error_kind(kind.as_str()), Some(kind));
         }
+    }
+
+    #[test]
+    fn phemex_trading_capacity_keeps_its_cause_for_hosted_algos() {
+        let mut notice = json!({
+            "type": "done", "command": 7, "error": "Phemex trading is busy",
+            "detail": {
+                "kind": "rateLimited", "outcome": "notSent", "causeCode": "PHEMEX_TRADING_CAPACITY"
+            }
+        });
+        assert_eq!(
+            completion(&notice).unwrap_err().cause_code,
+            Some(ErrorCause::PhemexTradingCapacity)
+        );
+        notice["detail"]["outcome"] = json!("unknown");
+        assert_eq!(completion(&notice).unwrap_err().cause_code, None);
     }
 
     #[test]

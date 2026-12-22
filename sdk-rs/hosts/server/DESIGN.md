@@ -1624,9 +1624,21 @@ This has landed as the crate `safe-cex-remote-signer` (`sdk-rs/hosts/remote-sign
 `sign.timeout` records the SHA-256 `request_id_hash`, original `sent_socket_id`
 (or null before enqueue/after duplicate-ID waiting), current server `socket_id`,
 monotonic `request_age_ms`, `attachment_age_ms`, `last_heard_age_ms` and a closed
-`cause` (`unanswered`, `suspended`, `duplicate`). Attachment age is time on the
+`cause` (`unanswered`, `suspended`, `duplicate`, `held`). Attachment age is time on the
 current link attachment, not the lifetime of the browser tab. The original
 15-second deadline and all response/ownership/fatal guards are unchanged.
+
+**Silent browser (TEAL-824).** COSIGNED signs only in the page; a hidden tab's
+page can stop running while its worker keeps the socket heard. A sign request
+that times out on the current socket after a frame was heard marks the link
+silent. While silent, an HTTP `GET` sign request (a read) is sent only when no
+other request waits on the browser; the rest wait inside their own 15 s and fail
+NotSent as `held` (`Signing provider is unavailable`, not counted toward the
+fatal streak), never sent. Writes, WS logins and setup are asked as before. Any
+`sign-res` from the signing socket, even one past its deadline, an `attach`, a
+return or a promotion ends the silence and releases held reads at once. The one
+read still asked is how a woken page is noticed. A hidden COSIGNED tab cannot
+co-sign; DELEGATED is the mode that trades in the background.
 
 After all authenticated Session resolvers decline a reply,
 `sign.response_unmatched` records the same ID hash (null for a malformed ID),
@@ -1714,19 +1726,47 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   resident key can still sign (`ResidentCopy::available`, false on a poisoned lock), the account
   is still the published one (its holders not disposed: a settings successor sharing the key
   keeps it signing, and the old host reads its `Dispose` only later), the account's disposal has
-  not begun, and no client holds it live. Each send rechecks, so a client that attaches mid-round
+  not begun, and no live client writes it (a standing-down holder does not). Each send rechecks, so a client that attaches mid-round
   ends the round, as does a delivery queued during it; queued deliveries are all applied before
   the next round. `Account::deliver_risk_policy` is the one ingress (TEAL-656 wires its message
   to it): it publishes the revision on the account (`Running::risk_revision`) before the algo
   host reads it, so a round on an older revision yields, and stops before its next write, even
-  while the newer one still waits in the host's inbox. No client advertises standing down yet (TEAL-838), so a held account is the
-  client's. It never takes the TEAL-648 lease.
+  while the newer one still waits in the host's inbox. A client whose DELEGATED init (or resume)
+  carries `autoStopStandsDown: true` (TEAL-838; web and mobile send it for a DELEGATED registration)
+  does not count as a writer; every hold path records it before the hold (a refused hold restores
+  what it was), and any other mode clears it. The algo host reads whether any live holder
+  maintains, and a count of maintaining holds ever recorded (a held socket that stops standing
+  down counts too); any other live holder makes the account the client's. It never takes the TEAL-648 lease.
 - **Advertisement.** When the writer changes it broadcasts `msg` op `auto-stop-writer` with
-  `{autoStopWriter: "resident" | "client"}` to live holders.
+  `{autoStopWriter: "resident" | "client"}` to live holders, and sends it again to each joiner
+  even when it did not change: a joiner is answered as its join is taken, also while a write waits
+  up to `WRITE_ANSWER` (60 s) on the venue, since the box counts a standing-down joiner as no writer
+  from its hold on. While a write waits, a joiner (one that maintains Auto SL itself included) and a
+  stop are answered with the writer the resident acts as (a stop sends nothing until then); the
+  change goes out once that write
+  settles, after its hold is recorded and the holds record (`auto-stop-owned`) published, so a page
+  told `client` knows the resident's stop. It says `client` on every exit: a stop, and a panic (the
+  algo host's task guard); an abort (dropping the resident: an algo host dispose or router fence)
+  says it at once, even with a write unanswered, since nothing runs after it. A standing-down
+  client stops its own maintainer while it reads `resident`, and holds back after each init or
+  reconnect until it hears (5 s at most); an older box sends nothing and an older client sends no
+  flag, so both fail toward the client writing. A same-socket re-init records the flag again, so a
+  flip is heard.
+- **Takeover settle.** When the resident becomes the writer after live clients were told `client`
+  (in a round or not), or after a client that maintains held since its last read (the count
+  rising, from zero, so one that came and went before any read counts), it says it writes at once
+  but waits `TAKEOVER_SETTLE` (2 s, the web's takeover settle) from that moment before its next
+  write, so a placement that client had in flight shows first. A holder released or parked on a
+  socket close wakes it, so the settle usually starts then; a departure it hears during a write, or
+  one with no wake (a detach), is seen at its next read.
 - **Holds.** The maintainer keeps the web's 15 s loosening hold, 30 s own-write hold and its skip
   of attached legs, against writers it cannot see (a LOCAL page).
 - **Writes.** Stops are reduce-only `stop_market`, triggered at the price, good till cancelled,
-  amount 0 for a Full stop, with no caller id; the resident remembers the ids it placed. A journal
+  amount 0 for a Full stop, with no caller id; the resident remembers the ids it placed. They trigger
+  on mark wherever the venue's metadata lists mark (`sl_trigger_type`, from the crate's
+  `auto_stop_trigger`, TEAL-755); elsewhere no source is sent and the venue's default stands.
+  KuCoin Futures keeps its default (last) until it keeps mark fresh without an open book. The
+  price is still chosen against last, so a stop within the mark/last spread may trigger at once. A journal
   line `resident auto stop <kind>` precedes each write's order audit line. Outcomes map as TS
   `mayHaveTakenEffect`: `notSent` and `rejected` with no kept order took no effect (the maintainer
   backs off); anything else, an unreadable placement answer included, may rest. A placement that
@@ -1746,14 +1786,43 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   re-sent; the caller-id tag is the real fix (TEAL-871). No row ends that hold, not even the stop
   landing at the price it was sent at after the plan has moved (Claude r2), since nothing tells
   it from a trader's stop there; adopting it by price is not done. **The concession:** while no
-  client is attached, that side has no maintained stop and no time limit until the holds go (a
-  box restart or move) or a client attaches. Each such hold is reported as
+  client maintains (none attached, or only pages standing down, TEAL-838), that side has no
+  maintained stop and no time limit: a standing-down page hears `resident` and writes nothing, and
+  nothing tells it which side is held until the web reads the holds record (TEAL-918). Each such hold is reported as
   `resident_auto_stop.unresolved`: an error journal line and a Sentry event, throttled per
   fingerprint. Both carry only the closed fields `signer.failing` does (verified user, user tag,
   venue name), never the account name, symbol or an order id. The holds live in the registry by
   `(user, registry_name)` (`Registry::resident_holds`), so an account rebuilt on this box (new
-  settings, a replacement) inherits the holds still open; a box restart or move loses them
-  (TEAL-875, with TEAL-648). A rebuild does not carry confirmed ownership: once a predecessor saw
+  settings, a replacement) inherits the holds still open. **Across a box restart or move
+  (TEAL-875)** they live in the TEAL-648 ownership record (`trade.enforcedRiskAutoStopOwned`), in
+  one map, `holds`: account -> `["symbol","buy"|"sell"]` -> `{at, held, ids}`, `at` epoch ms
+  (`resident_held_record.rs`). **Copies merge per side, the later `at` whole, held winning a tie.**
+  It is not merged like the record's other maps: split into a held and a released map, each capped
+  on its own, the cap could keep one half of a pair and so drop a live hold or revive a released
+  one. At most 200 sides are kept per account, and only released ones are dropped to keep to it.
+  Only symbol, side and venue ids are recorded, never key material.
+  The box keeps that record beside the holds and sends it, whenever it changed since they last
+  heard it and to every socket that joins, to live holders as `msg` op `auto-stop-owned`
+  `{autoStopOwned: {holds}}`; the client merges it into its ownership record and saves it.
+  A delivered policy's `owned` is merged into the box's record (the box's own later releases win,
+  so a stale copy never revives a hold) and every side it holds that the box does not is held
+  again. What copies may carry is bounded: they never take the account past 200 held
+  sides, a side with over 16 ids is held without them, and a time ahead of this box's clock counts
+  as now. A restored hold reconciles like any other, and also ends once its
+  write is past `WRITE_ANSWER` and an authoritative orders read shows no live protective stop of
+  its symbol and side under any id, so an id-less one does not hold for ever. A hold of this box's
+  own that another box released ends the same way. Until then it is recorded held after that
+  release, so a saved copy keeps it, and without ids, which at the new time could claim a stop the
+  trader took before it. Where another box later held a different placement of the side, either may
+  rest, so the side is held without ids and ends only on that evidence. A restored hold found resting claims its ids
+  as the resident's own only where the trader has not taken them (`disowned`) since it was held.
+  An account whose last hold ended loses its release times with the registry entry, so a stale
+  copy can hold a side again after a rebuild; that fails closed and ends as above.
+  **The gap:** the record reaches
+  durable storage only through a client, and the resident writes only while none is attached, so a
+  hold made and then lost to a restart before any client joined is gone; the restored resident then
+  relies on the store, where any stop that rests reads as the trader's (TEAL-871).
+  A rebuild does not carry confirmed ownership: once a predecessor saw
   its stop and dropped the hold, its successor reads that stop as the trader's (TEAL-871).
   A placement cut short before its answer (its task ended mid-write) is reported as unresolved
   too. The algo port settles the account's pre-dispatch refusals and keeps partial-effect
@@ -1763,7 +1832,7 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   `accounts` lock, then the account's holders lock, the order `stop` takes them. It checks that
   the account is still the registry's current entry for its key (a replacement is installed
   before the old account's holders are disposed), that its holders are not disposed, that no
-  client is live, and that no revision newer than the round's was delivered
+  live client writes it (`Holders::client_writes_auto_stop`), and that no revision newer than the round's was delivered
   (`deliver_risk_policy` publishes under the holders lock). Then it holds the resident key
   (`AccountSigner::hold_resident`, the barrier a signature in flight uses) and queues the command.
   A client attaching, a replacement, retirement or a delivery lands wholly before or after it. The
@@ -1786,8 +1855,11 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     stops, while that page reads the resident's untagged stop as the trader's. Two Tealstreet
     users who register one venue key as DELEGATED get a resident each, and each reads the other's
     untagged stop as the trader's and places its own; only the tag prevents that doubling;
-  - clients standing down (TEAL-838), and the resident's stops recorded in the TEAL-648
-    ownership record;
+  - the resident's stops recorded in the TEAL-648 ownership record (clients standing down,
+    TEAL-838, is in place), and the web reading the holds record (TEAL-918): until it does, a
+    side held without an id has no writer while pages stand down, a page handed back `client`
+    after a write cannot tell the resident's not-yet-shown stop from the trader's, and the 2 s
+    takeover settle is a timer, not a wait for the departing page's own writes to settle;
   - an unknown placement correlated through that tag (TEAL-871);
   - the engine send authority (TEAL-872, #4426): a queued resident write that outlives its
     signer hold (an AGT-383 return landing after `WRITE_ANSWER`) could otherwise be signed by the
@@ -1796,9 +1868,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   - queued writes fenced at native dispatch by account incarnation, since native
     `begin_disposal` still permits I/O, including the legacy owner-less writes of 11 venues
     (TEAL-874);
-  - held placements kept across a box restart or move, with TEAL-648 (TEAL-875; the same-box
-    part is in place). Until then an unknown placement's side is free again after a full
-    **box restart**, and its stop may be sent a second time;
+  - clients saving `auto-stop-owned` into the ownership record, and the settings route
+    and SQL merge keeping its `holds` map (TEAL-918; the box half, TEAL-875, is in place). Until then an
+    unknown placement's side is free again after a full **box restart**, and its stop may be sent
+    a second time;
   - the resident's confirmed ownership kept across an **account rebuild** (TEAL-871): once the
     predecessor has seen its stop and dropped the hold, a successor reads it as the trader's and,
     on a plan move, places beside it (Codex r4 1);
@@ -1809,10 +1882,22 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   - the hold and uncertainty gaps Codex r5 found (TEAL-898): a partial fill or an incomplete
     positions read releases a hold; a confirmed stop turning Updating or Canceling, or the orders
     going unloaded, lets a second placement through; an unknown amend or cancel is resent; and
-    the Hyperliquid/Bitrue place-then-cancel repricing.
-- **Holders.** Any live socket makes the client the writer, including one that maintains no Auto
-  SL (mobile). Then nobody maintains the account: it fails safe, and TEAL-838's stand-down signal
-  is what lets the resident keep writing beside such a client.
+    the Hyperliquid/Bitrue place-then-cancel repricing;
+  - the rest of the web's one-whole-stop rules (TEAL-959). The crate keeps NX master's: the
+    single slot on Bybit, HyroTrader, Orderly venues, Bitunix and paper, and Bitunix's 5 s wait
+    for a stop it puts back. Like the web on every frame, the resident notes Bitunix's shared
+    stops on every round woken by rows, writer or not, so taking over mid-put-back still waits; a
+    stop shared and unshared within one round's sends is missed. The opening tighten's pieces
+    (`takesWholeStopAlone`, its put-back wait) are not ported: no host runs the tighten yet. WOO, BloFin and OKX follow NX #12009 once it
+    merges; until then the resident could place its own whole stop over the trader's there.
+    Orderly, WOO, BloFin and Bitunix never adopt a whole stop as an older build's
+    (`NO_LEGACY_ADOPTION_VENUES`). Orderly and Bitunix add price-based paths TEAL-871 has to weigh
+    for the resident: a slot stop owned by the trigger Auto SL last kept there
+    (`keep_own_slot_trigger_recorded`, `adopt_own_legs_after_fill`), which is how it knows its own
+    stop after a take profit rebuilds it under a new id.
+- **Holders.** Any live socket that does not stand down makes the client the writer. A client that
+  stands down (TEAL-838) keeps the resident writing beside it; one that maintains no Auto SL and
+  sends no flag (an older mobile build) leaves nobody maintaining the account: it fails safe.
 - **Not yet.** `risk.*` events (warnings go to the journal), sizing automated openings, running
   chases/TWAPs in the book, and the store extras the CLI reads (`currency_balances`,
   `balance_info`, `contracts_native`): a percent max loss on a coin-margined or unified account can

@@ -10,6 +10,7 @@ import { roundUpToMultiple } from '@tealstreet/math/src/roundUpToMultiple';
 import { OrderSide, OrderStatus, OrderType, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { nativePositionSize } from '@tealstreet/safe-cex/src/utils/nativePositionSize';
 import { walkLossDirection } from '@tealstreet/safe-cex/src/utils/risk';
+import { isAttachedOrder } from './attachedLegs';
 import { riskMessage } from './enforcedRiskMessages';
 import { DEFAULT_MIN_STOP_DISTANCE_PCT, isValidMinStopDistancePct } from './enforcedRiskSettings';
 import { pnlInRiskCurrency, positionValueInRiskCurrency, quoteToRiskCurrency } from './riskCurrency';
@@ -4157,7 +4158,7 @@ export const autoStopBook = (book: EnforcedRiskBook, side: PositionSide, price: 
   const position = sidePosition(book, side);
   if (!position || !(position.nativeSize > 0)) return tightened;
   const standalone = tightened.orders.filter(
-    (order) => order.symbol === book.ctx.market.symbol && guardsSide(order, side) && order.parentId === undefined,
+    (order) => order.symbol === book.ctx.market.symbol && guardsSide(order, side) && !isAttachedOrder(order),
   );
   // the host stops the rest only beside sized position stops (its gap stop); a side with no stop yet, a whole stop, a
   // native conditional stop or one of unknown scope gets none, and the gate judges it as it stands

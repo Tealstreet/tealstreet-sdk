@@ -1031,16 +1031,81 @@ fn tells_the_next_position_again_after_flat() {
     assert_eq!(notices(&world).len(), 2);
 }
 
+fn view_of<'a>(
+    exchange_name: &'a str,
+    market: &'a Market,
+    remaining_native: &'a dyn Fn(&Order) -> Option<f64>,
+) -> StoreView<'a> {
+    StoreView {
+        exchange_name,
+        orders: &[],
+        positions: &[],
+        positions_loaded: true,
+        positions_complete: true,
+        orders_loaded: true,
+        market: Some(market),
+        live_book: None,
+        remaining_native,
+    }
+}
+
 // TS: placementAmountOf — the native size in the order's own unit, None where it cannot convert
 #[test]
 fn converts_a_placement_amount() {
+    let market = market();
     let order = sized("a", 2.0, 58_000.0);
-    assert_eq!(placement_amount_of(&order, None, 3.0), Some(3.0));
-    assert_eq!(placement_amount_of(&order, Some(0.0), 3.0), None);
-    let converted = placement_amount_of(&order, Some(4.0), 3.0).unwrap();
+    let none = |_: &Order| None;
+    assert_eq!(
+        placement_amount_of(&view_of("bybit", &market, &none), &order, 3.0),
+        Some(3.0)
+    );
+    let zero = |_: &Order| Some(0.0);
+    assert_eq!(
+        placement_amount_of(&view_of("bybit", &market, &zero), &order, 3.0),
+        None
+    );
+    let four = |_: &Order| Some(4.0);
+    let converted = placement_amount_of(&view_of("bybit", &market, &four), &order, 3.0).unwrap();
     assert_eq!(
         converted,
         number_from_string(&js_to_precision(3.0 * 2.0 / 4.0, 12.0).unwrap())
+    );
+    assert_eq!(
+        placement_amount_of(&view_of("bybit", &market, &four), &order, f64::NAN),
+        None
+    );
+}
+
+// TEAL-866: KuCoin Futures rows keep base amounts, but its replacement takes total contracts
+#[test]
+fn a_kucoin_resize_is_total_contracts_with_the_filled_ones() {
+    // XBTUSDTM: 0.001 BTC a contract; a stop of 12 contracts, 2 filled, 10 (0.01 BTC) left
+    let market = Market {
+        contract_size: Some(0.001),
+        ..market()
+    };
+    let order = Order {
+        amount: 0.012,
+        filled: 0.002,
+        ..sized("k", 0.01, 58_000.0)
+    };
+    let ten = |_: &Order| Some(10.0);
+    let view = view_of("kucoin", &market, &ten);
+    // two contracts left is a total of four; the ratio sent 0.002, which KuCoin reads as contracts
+    let total = placement_amount_of(&view, &order, 2.0).unwrap();
+    assert!((total - 4.0).abs() < 1e-9, "{total}");
+    let unfilled = Order {
+        filled: 0.0,
+        ..order.clone()
+    };
+    assert_eq!(placement_amount_of(&view, &unfilled, 2.0), Some(2.0));
+    let unknown = Market {
+        contract_size: None,
+        ..market.clone()
+    };
+    assert_eq!(
+        placement_amount_of(&view_of("kucoin", &unknown, &ten), &order, 2.0),
+        None
     );
 }
 
@@ -1165,4 +1230,64 @@ fn arriving_by_id_never_owns_a_stop_at_the_sent_price() {
     let (owned, amended) = moved(MaintainerState::arriving_by_id());
     assert!(!owned);
     assert!(amended.is_empty(), "{amended:?}");
+}
+
+// TS: "protects the side by itself when none comes" (TEAL-939): only its take profit was cancelled,
+// so Bitunix may place the trader's stop again; nothing of ours goes into that gap for 5 s
+#[test]
+fn bitunix_waits_for_the_traders_stop_to_be_put_back() {
+    let mut world = World::new();
+    world.exchange = "bitunix".into();
+    world.set_orders(vec![untagged(stop("77__9__sl", 55_000.0))]);
+    world.pass();
+    assert!(world.placed().is_empty());
+    world.set_orders(Vec::new());
+    world.pass();
+    assert!(world.placed().is_empty());
+    assert_eq!(world.recheck(), Some(PUT_BACK_MS));
+    world.advance(4_500.0);
+    world.pass();
+    assert!(world.placed().is_empty());
+    world.advance(1_000.0);
+    world.pass();
+    assert_eq!(world.placed(), vec![(58_000.0, 0.0)]);
+}
+
+// TS: "counts from when the old stop is gone, and waits 20 seconds at most" (TEAL-939)
+#[test]
+fn bitunix_counts_the_put_back_from_the_old_stop_gone_and_waits_20_s_at_most() {
+    let shared = untagged(stop("77__9__sl", 55_000.0));
+    let leaving = Order {
+        status: OrderStatus::Canceling,
+        ..shared.clone()
+    };
+    let mut world = World::new();
+    world.exchange = "bitunix".into();
+    world.set_orders(vec![shared.clone()]);
+    world.pass();
+    world.set_orders(vec![leaving.clone()]);
+    world.pass();
+    world.advance(8_000.0);
+    world.set_orders(Vec::new());
+    world.pass();
+    world.advance(4_500.0);
+    world.pass();
+    assert!(world.placed().is_empty());
+    world.advance(1_000.0);
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+
+    // still shown as being cancelled: the wait ends 20 s after it started leaving
+    let mut world = World::new();
+    world.exchange = "bitunix".into();
+    world.set_orders(vec![shared]);
+    world.pass();
+    world.set_orders(vec![leaving]);
+    world.pass();
+    world.advance(19_500.0);
+    world.pass();
+    assert!(world.placed().is_empty());
+    world.advance(1_000.0);
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
 }

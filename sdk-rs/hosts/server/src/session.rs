@@ -567,6 +567,12 @@ impl Session {
             let requested_mode = envelope::AccountSigningMode::requested(&probe.init);
             let interval = probe.init.publication().expect("validated init");
             let candidate = completed.candidate.ok();
+            // Retire before minting, as the other joins do: a fresh resident asks the
+            // device to sign while it is built, and a later retire drops that request (TEAL-965).
+            let joined_before = self.joined.contains_key(&completed.account_name);
+            if !joined_before {
+                self.out.retire_account(&completed.account_name);
+            }
             out = out.account(&completed.account_name);
             let stop_out = crate::out::JoinStopOut::default();
             let account = match probe.permit {
@@ -601,10 +607,11 @@ impl Session {
                         .expect("the retiring host buffered its stop before the successor joins");
                     }
                     self.metrics.note_init();
-                    if self
-                        .joined
-                        .get(&completed.account_name)
-                        .is_none_or(|joined| !Arc::ptr_eq(&joined.account, &account))
+                    if joined_before
+                        && self
+                            .joined
+                            .get(&completed.account_name)
+                            .is_none_or(|joined| !Arc::ptr_eq(&joined.account, &account))
                     {
                         self.out.retire_account(&completed.account_name);
                     }
@@ -618,6 +625,7 @@ impl Session {
                         stop_out.bind(&out.account(&completed.account_name));
                         return Ok(());
                     }
+                    account.auto_stop_holders_changed();
                     if let Some(joined) = self.joined.get_mut(&completed.account_name)
                         && Arc::ptr_eq(&joined.account, &account)
                     {
@@ -1818,15 +1826,31 @@ impl Session {
             let outcome = self
                 .registry
                 .with_current_fee_policy(&account, self.socket, || {
+                    let stood_down = account.note_auto_stop_stand_down(
+                        self.socket,
+                        &init.account_name,
+                        init.auto_stop_stands_down,
+                        requested_mode,
+                    );
                     if account.link.is_some() && account.delegated().is_none() {
-                        account.hold_registration(
+                        let outcome = account.hold_registration(
                             self.socket,
                             out.outbox(),
                             self.identity.token.clone(),
                             &init.account_name,
                             requested_mode,
-                        )
+                        );
+                        if outcome != crate::accounts::HoldOutcome::Held {
+                            // a refused re-init leaves the socket's existing hold counted as it was
+                            account.restore_auto_stop_stand_down(
+                                self.socket,
+                                &init.account_name,
+                                stood_down,
+                            );
+                        }
+                        outcome
                     } else {
+                        // a re-init may flip `autoStopStandsDown`: the resident re-reads it and answers
                         account.update_reply_outbox(self.socket, out.outbox(), &init.account_name);
                         crate::accounts::HoldOutcome::Held
                     }
@@ -1839,6 +1863,7 @@ impl Session {
             let joined = self.joined.get_mut(&init.account_name).unwrap();
             let previous = std::mem::replace(&mut joined.out, out.clone());
             previous.retire_order_receipts();
+            account.auto_stop_holders_changed();
             previous.finish_registration(&out);
             if self
                 .resnapshot(&init.account_name, Some(interval.clone()))
