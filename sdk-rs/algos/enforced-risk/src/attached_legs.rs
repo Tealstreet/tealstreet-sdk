@@ -9,7 +9,7 @@ use std::rc::Rc;
 use safe_cex_num::{math_max, math_min};
 
 use crate::core::exposure::is_working_opening_order;
-use crate::types::{Order, OrderSide, OrderStatus, OrderType, PtrKey};
+use crate::types::{Order, OrderHook, OrderSide, OrderStatus, OrderType, PositionSide, PtrKey};
 
 const LEG_TYPES: [OrderType; 2] = [OrderType::StopLoss, OrderType::TakeProfit];
 /// The core's `WORKING_STOP`: a leg being cancelled protects nothing, so it gives its entry no level.
@@ -47,8 +47,14 @@ pub fn attached_leg_entry(order: &Order, orders: &[Rc<Order>]) -> Option<Rc<Orde
 }
 
 /// TS: isWorkingOpeningRow. The core's working opening order, never an entry's attached leg.
-pub fn is_working_opening_row(order: &Rc<Order>, side: OrderSide, orders: &[Rc<Order>]) -> bool {
-    attached_leg_entry(order, orders).is_none() && is_working_opening_order(order, side, None)
+/// `leg_of` is the book's hedge-leg reader, for a host walking the book as the core does.
+pub fn is_working_opening_row(
+    order: &Rc<Order>,
+    side: OrderSide,
+    orders: &[Rc<Order>],
+    leg_of: Option<&OrderHook<Option<PositionSide>>>,
+) -> bool {
+    attached_leg_entry(order, orders).is_none() && is_working_opening_order(order, side, leg_of)
 }
 
 fn known_level(value: Option<f64>) -> bool {
