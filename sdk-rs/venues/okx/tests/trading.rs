@@ -563,6 +563,66 @@ fn an_idempotent_cancel_51400_completes_without_an_error_and_reconciles() {
     }
 }
 
+/// TEAL-929: one stop already gone, its sibling cancelled. The replacement is refused with
+/// `OrderFenced` and nothing sent, then admitted once the orders are read again.
+#[test]
+fn a_gone_stop_blocks_the_replacement_only_until_orders_are_read_again() {
+    use safe_cex_engine::{ErrorCause, Method, Outcome, model::*};
+    let mut e = trading_engine();
+    for id in ["91_sl", "92_sl"] {
+        e.store_mut().upsert_order(stored(id, OrderType::StopLoss));
+    }
+    e.handle(
+        5.,
+        Event::Command(Command::CancelOrders {
+            command: 2,
+            ids: vec!["91_sl".into(), "92_sl".into()],
+        }),
+    );
+    let out = prepared(&mut e, 5.);
+    reply(
+        &mut e,
+        http(&out),
+        r#"{"code":"0","data":[{"algoId":"91","sCode":"51400","sMsg":"gone"},{"algoId":"92","sCode":"0","sMsg":""}]}"#,
+        6.,
+    );
+    let mut reads = prepared(&mut e, 6.);
+    assert!(matches!(terminals(&reads, 2)[..], [Ok(_)]), "{reads:?}");
+
+    let stop = |command| {
+        Event::Command(Command::PlaceOrders {
+            command,
+            orders: vec![order(
+                r#"{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":36500,"triggerPrice":36500,"reduceOnly":true}"#,
+            )],
+        })
+    };
+    let is_write = |a: &Action| matches!(a, Action::Http(r) if r.method == Method::Post);
+    e.handle(7., stop(3));
+    let refused = prepared(&mut e, 7.);
+    let [Err(error)] = &terminals(&refused, 3)[..] else {
+        panic!("{refused:?}")
+    };
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert_eq!(error.cause_code, Some(ErrorCause::OrderFenced));
+    assert!(!refused.iter().any(is_write));
+    reads.extend(refused);
+
+    let mut at = 8.;
+    while let Some(read) = (!reads.is_empty()).then(|| reads.remove(0)) {
+        if matches!(&read, Action::Http(r) if r.method == Method::Get) {
+            reply(&mut e, &read, r#"{"code":"0","data":[]}"#, at);
+            reads.extend(prepared(&mut e, at));
+            at += 1.;
+            assert!(at < 60., "the orders read never ends");
+        }
+    }
+    e.handle(at, stop(4));
+    let sent = prepared(&mut e, at);
+    assert!(terminals(&sent, 4).is_empty(), "{sent:?}");
+    assert_eq!(sent.iter().filter(|a| is_write(a)).count(), 1, "{sent:?}");
+}
+
 #[test]
 fn an_idempotent_cancel_does_not_hide_a_sibling_failure() {
     use safe_cex_engine::model::*;

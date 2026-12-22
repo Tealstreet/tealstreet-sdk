@@ -491,6 +491,7 @@ pub fn settle(
                 .collect();
             data["error"] =
                 json!({"message":message,"outcome":if not_sent {"notSent"} else {"unknown"}});
+            crate::order_contract::copy_error_classification(&error, &mut data["error"]);
         }
     }
     out.action_outcome(name, data)
@@ -753,7 +754,7 @@ mod tests {
             ),
             (
                 "cancelAll",
-                Err(json!({"message":"ambiguous","outcome":"unknown"})),
+                Err(json!({"message":"ambiguous","outcome":"unknown","causeCode":"WRITE_TIMEOUT"})),
                 "unknown",
             ),
             (
@@ -770,9 +771,25 @@ mod tests {
             if expected == "unknown" {
                 assert_eq!(frame["d"]["error"]["outcome"], "unknown");
                 assert!(frame["d"]["result"].is_null());
+                if kind == "cancelAll" {
+                    assert_eq!(frame["d"]["error"]["causeCode"], "WRITE_TIMEOUT");
+                }
             }
         }
     }
+    #[tokio::test]
+    async fn phemex_capacity_receipt_keeps_its_classification_for_actions() {
+        let error = json!({"message":"Trading is busy","kind":"rateLimited","outcome":"notSent",
+            "causeCode":"PHEMEX_TRADING_CAPACITY"});
+        for kind in ["place", "cancelOrders", "amend"] {
+            let (out, mut sent, _) = Out::channel(4);
+            settle(&out, "main", &json!("intent"), 1, kind, Err(error.clone()));
+            let frame: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
+            assert_eq!(frame["d"]["outcome"], "refused", "{kind}");
+            assert_eq!(frame["d"]["error"], error, "{kind}");
+        }
+    }
+
     #[tokio::test]
     async fn full_write_results_require_completion_and_preserve_partial_uncertainty() {
         for (kind, answer, expected) in [

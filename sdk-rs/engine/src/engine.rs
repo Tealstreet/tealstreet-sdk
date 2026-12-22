@@ -64,6 +64,30 @@ impl Default for PollTimerBounds {
 /// Correlates a [`Command`] with its [`Notice::CommandDone`].
 pub type CommandId = u32;
 
+/// A host's send authority for one command (TEAL-872). Each call is one commitment: `Some` is a
+/// guard that keeps the authority in force until it drops (the host's revocation refuses `Busy`
+/// meanwhile, never waits), `None` refuses the send `notSent`. The engine holds a guard from signing
+/// activation until the signature completes, and across each transport claim.
+#[cfg(not(target_arch = "wasm32"))]
+pub type CommandAuthority = std::sync::Arc<dyn Fn() -> Option<AuthorityGuard> + Send + Sync>;
+
+/// Keeps a `CommandAuthority` in force while it lives.
+#[cfg(not(target_arch = "wasm32"))]
+pub type AuthorityGuard = Box<dyn std::any::Any + Send>;
+
+/// The guards a signing attempt holds, handed to the host with its work
+/// (`Engine::take_signing_authority`): held until the work itself ends.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub struct SigningLease(#[allow(dead_code)] Vec<AuthorityGuard>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Debug for SigningLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SigningLease({})", self.0.len())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Get,
@@ -309,6 +333,14 @@ mod merged_scope_auth_tests {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Notice {
+    /// Pre-context background scheduling; never an HTTP admission grant. Only a
+    /// host that answered token 0 receives these; others may ignore them.
+    BackgroundRead {
+        token: u32,
+        weight: u32,
+        url: Option<String>,
+        core: bool,
+    },
     /// Definitive evidence from a credential-bearing private account read.
     AccountAuth {
         credential: CredentialSlot,
@@ -662,6 +694,10 @@ pub enum VenueAction {
     /// (`None`: the account) until a read sent after this ask lands
     /// (docs/plans/RUST_FRAME_FED_READ_COVER.md §5.2).
     RefreshOrders { symbols: Option<Vec<String>> },
+    RefreshOrdersWithToken {
+        symbols: Option<Vec<String>>,
+        token: String,
+    },
     /// Register native identities for the next source census; never cancels or seals a write.
     #[cfg(feature = "command-bitget")]
     RegisterCancelChecks {
@@ -717,6 +753,7 @@ fn fence_refusal(message: &str, hold: Option<&str>) -> VenueError {
         None => VenueError::new(message),
     }
     .outcome(crate::Outcome::NotSent)
+    .cause_code(crate::ErrorCause::OrderFenced)
 }
 
 // Each warning and terminal detail owns its existing action; summary guidance is a fallback.
@@ -1088,6 +1125,11 @@ impl<'a> Response<'a> {
 }
 
 pub enum Event<'a> {
+    /// Host issuance scheduling, before a background read owns an HTTP context.
+    BackgroundReadAdmission {
+        token: u32,
+        expires_at: f64,
+    },
     /// Host polling policy: a factor on each poll's own cadence (resolved SDK
     /// tick over its metadata tick); infinity pauses optional venue polling.
     PollScaleChanged {
@@ -1887,13 +1929,9 @@ pub(crate) const ORDERS_REFRESH_DEADLINE_MS: f64 = 30_000.;
 #[derive(Default)]
 struct OrdersRefresh {
     in_flight: Option<RefreshRead>,
-    /// Asks since that read began: the newest epoch, the merged scope, and
-    /// the earliest it may be read (a refused read's follow-up waits).
-    pending: Option<(u64, Option<Vec<String>>, f64)>,
-    /// The asks pending were already re-read once after a lost read.
-    retried: bool,
-    /// That re-read was lost too: only a new ask starts another.
-    stalled: bool,
+    /// New asks are coalesced separately from work that already spent its retry.
+    pending: Vec<(u64, Option<Vec<String>>)>,
+    retries: Vec<(u64, Option<Vec<String>>, f64)>,
 }
 
 /// The refresh read out, and what its landed parts have proved so far.
@@ -1903,17 +1941,39 @@ struct RefreshRead {
     epoch: u64,
     scope: Option<Vec<String>>,
     deadline: f64,
+    retried: bool,
     /// The account scope keys committed (Bybit's categories): an account
     /// read lands only once every key has.
     keys: Vec<String>,
+    mutation_at_first_commit: Option<u64>,
+    symbols: Vec<(String, Option<u64>)>,
     /// Symbols a commit refused (the stream changed them after the release);
     /// `refused_all` when a whole scope was refused.
     refused: Vec<String>,
     refused_all: bool,
+    unproven: bool,
     /// The earliest send and order-lock epoch among the landed parts: a
     /// complete read is only as new as its oldest part (H3).
     sent: f64,
     released: u64,
+}
+
+#[cfg(feature = "order-locks")]
+impl RefreshRead {
+    fn symbol_covered(&self, symbol: &str, revision: &dyn Fn(Option<&str>) -> u64) -> bool {
+        self.symbols
+            .iter()
+            .any(|(name, commit)| name == symbol && *commit == Some(revision(Some(symbol))))
+    }
+
+    fn owed_symbols(&self, revision: &dyn Fn(Option<&str>) -> u64) -> Vec<String> {
+        self.scope
+            .iter()
+            .flatten()
+            .filter(|symbol| !self.symbol_covered(symbol, revision))
+            .cloned()
+            .collect()
+    }
 }
 
 #[cfg(feature = "order-locks")]
@@ -1929,42 +1989,84 @@ impl OrdersRefresh {
         Some(a)
     }
 
-    /// Demand a read at or after `epoch` for `scope`, no sooner than `not_before`.
+    /// Retry attempted scopes without consuming the allowance of pending asks.
     fn demand(&mut self, epoch: u64, scope: Option<Vec<String>>, not_before: f64) {
-        self.pending = Some(match self.pending.take() {
-            Some((_, pending, waits)) => {
-                (epoch, Self::merge(pending, scope), waits.max(not_before))
-            }
-            None => (epoch, scope, not_before),
-        });
+        self.retries.push((epoch, scope, not_before));
     }
 
-    /// A page's own ask reads now: only an automatic follow-up waits.
     fn ask(&mut self, epoch: u64, scope: Option<Vec<String>>) {
-        self.demand(epoch, scope, f64::NEG_INFINITY);
-        if let Some((.., at)) = &mut self.pending {
-            *at = f64::NEG_INFINITY;
-        }
-        self.retried = false;
-        self.stalled = false;
+        self.pending.retain(|(_, pending)| *pending != scope);
+        self.pending.push((epoch, scope));
     }
 
-    /// The scope to read now, when asks wait, none is due later, and no read is out.
     fn start(&mut self, now: f64) -> Option<Option<Vec<String>>> {
-        if self.stalled
-            || self.in_flight.is_some()
-            || self.pending.as_ref().is_some_and(|(.., at)| *at > now)
-        {
+        if self.in_flight.is_some() {
             return None;
         }
-        let (epoch, scope, _) = self.pending.take()?;
+        let mut due = None;
+        self.retries.retain_mut(|(epoch, scope, at)| {
+            if *at > now {
+                return true;
+            }
+            let scope = scope.take();
+            due = Some(match due.take() {
+                Some((older, pending)) => ((*epoch).max(older), Self::merge(pending, scope)),
+                None => (*epoch, scope),
+            });
+            false
+        });
+        let (epoch, scope, retried) = if let Some((epoch, scope)) = due {
+            (epoch, scope, true)
+        } else {
+            let mut ready = None;
+            self.pending.retain_mut(|(asked, symbols)| {
+                let cooling = |symbol: Option<&str>| {
+                    self.retries.iter().any(|(epoch, retry, _)| {
+                        *asked <= *epoch
+                            && retry.as_ref().is_none_or(|covered| {
+                                symbol.is_some_and(|symbol| covered.iter().any(|row| row == symbol))
+                            })
+                    })
+                };
+                let eligible = if let Some(symbols) = symbols {
+                    let mut eligible = Vec::new();
+                    symbols.retain(|symbol| {
+                        if cooling(Some(symbol)) {
+                            return true;
+                        }
+                        eligible.push(symbol.clone());
+                        false
+                    });
+                    if eligible.is_empty() {
+                        return !symbols.is_empty();
+                    }
+                    Some(eligible)
+                } else {
+                    if cooling(None) {
+                        return true;
+                    }
+                    None
+                };
+                ready = Some(match ready.take() {
+                    Some((epoch, pending)) => ((*asked).max(epoch), Self::merge(pending, eligible)),
+                    None => (*asked, eligible),
+                });
+                symbols.as_ref().is_some_and(|symbols| !symbols.is_empty())
+            });
+            let (epoch, scope) = ready?;
+            (epoch, scope, false)
+        };
         self.in_flight = Some(RefreshRead {
             epoch,
             scope: scope.clone(),
             deadline: now + ORDERS_REFRESH_DEADLINE_MS,
+            retried,
             keys: Vec::new(),
+            mutation_at_first_commit: None,
+            symbols: Vec::new(),
             refused: Vec::new(),
             refused_all: false,
+            unproven: false,
             sent: f64::INFINITY,
             released: u64::MAX,
         });
@@ -1974,17 +2076,45 @@ impl OrdersRefresh {
     /// One commit of a read released at `epoch` (and `sent`) landed. Once the
     /// read out has landed whole, it answers every ask opened by its release
     /// but for the symbols it refused: the scope still owed, and when.
+    #[inline(never)]
     fn landed(
         &mut self,
         epoch: u64,
         sent: f64,
-        account: Option<(&str, &[&str])>,
+        scope: crate::order_read_cover::OrderReadScope<'_>,
         refused: Option<&[String]>,
+        unproven: &[String],
+        revision: &dyn Fn(Option<&str>) -> u64,
     ) -> Option<(Option<Vec<String>>, f64)> {
+        use crate::order_read_cover::OrderReadScope;
         let read = self.in_flight.as_mut().filter(|read| read.epoch <= epoch)?;
-        match refused {
-            None => read.refused_all = true,
-            Some(refused) => {
+        if let OrderReadScope::Symbols(symbols) = scope {
+            let asked = read.scope.as_ref()?;
+            if !symbols
+                .iter()
+                .any(|symbol| asked.iter().any(|wanted| wanted == symbol))
+            {
+                return None;
+            }
+            for &symbol in symbols {
+                let accepted = refused.is_some_and(|rows| !rows.iter().any(|row| row == symbol))
+                    && !unproven.iter().any(|row| row.is_empty() || row == symbol);
+                let revision = accepted.then(|| revision(Some(symbol)));
+                if let Some((_, latest)) = read.symbols.iter_mut().find(|(name, _)| name == symbol)
+                {
+                    *latest = revision;
+                } else {
+                    read.symbols.push((symbol.to_owned(), revision));
+                }
+            }
+        }
+        let account_landed = matches!(scope, OrderReadScope::Account { .. });
+        if account_landed {
+            let last_mutation = revision(None);
+            let first_mutation = *read.mutation_at_first_commit.get_or_insert(last_mutation);
+            read.refused_all |= first_mutation != last_mutation || refused.is_none();
+            read.unproven |= !unproven.is_empty();
+            if let Some(refused) = refused {
                 for symbol in refused {
                     if !read.refused.contains(symbol) {
                         read.refused.push(symbol.clone());
@@ -1994,7 +2124,7 @@ impl OrdersRefresh {
         }
         read.sent = read.sent.min(sent);
         read.released = read.released.min(epoch);
-        if let Some((key, keys)) = account {
+        if let OrderReadScope::Account { key, account: keys } = scope {
             if !read.keys.iter().any(|landed| landed == key) {
                 read.keys.push(key.to_owned());
             }
@@ -2005,35 +2135,59 @@ impl OrdersRefresh {
                 return None;
             }
         }
-        let read = self.in_flight.take().expect("checked above");
-        let mut scope = read.scope;
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|(asked, ..)| *asked <= read.released)
+        if !account_landed
+            && !read.scope.as_ref().is_some_and(|asked| {
+                asked
+                    .iter()
+                    .all(|symbol| read.symbols.iter().any(|(landed, _)| landed == symbol))
+            })
         {
-            let (_, pending, _) = self.pending.take().expect("checked above");
-            scope = Self::merge(scope, pending);
+            return None;
         }
-        let owed = if read.refused_all {
-            scope
+        let read = self.in_flight.take().expect("checked above");
+        let owed = if account_landed {
+            (read.unproven || read.refused_all || !read.refused.is_empty())
+                .then(|| read.scope.clone())
         } else {
-            let refused = read.refused.into_iter();
-            let owed: Vec<String> = match &scope {
-                None => refused.collect(),
-                Some(asked) => refused.filter(|symbol| asked.contains(symbol)).collect(),
-            };
-            if owed.is_empty() {
-                return None;
-            }
-            Some(owed)
+            let symbols = read.owed_symbols(revision);
+            (!symbols.is_empty()).then_some(Some(symbols))
         };
-        Some((owed, read.sent + crate::frame_fed::REFRESH_FOLLOW_UP_MS))
+        let clean = owed.is_none();
+        self.pending.retain_mut(|(asked, pending)| {
+            if *asked > read.released {
+                return true;
+            }
+            if account_landed {
+                return !clean;
+            }
+            let Some(symbols) = pending else {
+                return true;
+            };
+            symbols.retain(|symbol| !read.symbol_covered(symbol, revision));
+            !symbols.is_empty()
+        });
+        self.retries.retain_mut(|(epoch, scope, _)| {
+            if *epoch > read.released {
+                return true;
+            }
+            if account_landed {
+                return !clean;
+            }
+            let Some(symbols) = scope else {
+                return true;
+            };
+            symbols.retain(|symbol| !read.symbol_covered(symbol, revision));
+            !symbols.is_empty()
+        });
+        if read.retried {
+            return None;
+        }
+        Some((owed?, read.sent + crate::frame_fed::REFRESH_FOLLOW_UP_MS))
     }
 
     /// A read out past its deadline frees its slot: its asks wait again, to
     /// be re-read once; after that only a new ask starts another.
-    fn expire(&mut self, now: f64) {
+    fn expire(&mut self, now: f64, revision: &dyn Fn(Option<&str>) -> u64) {
         if self
             .in_flight
             .as_ref()
@@ -2042,18 +2196,27 @@ impl OrdersRefresh {
             return;
         }
         let read = self.in_flight.take().expect("checked above");
-        self.demand(read.epoch, read.scope, f64::NEG_INFINITY);
-        self.stalled = std::mem::replace(&mut self.retried, true);
+        if !read.retried {
+            let scope = read.scope.as_ref().map(|_| read.owed_symbols(revision));
+            if scope.as_ref().is_none_or(|symbols| !symbols.is_empty()) {
+                self.demand(read.epoch, scope, f64::NEG_INFINITY);
+            }
+        }
     }
 
     /// When the reconcile timer must wake: the read out's deadline, or a
     /// follow-up waiting for its time.
     fn deadline(&self) -> Option<f64> {
-        match (&self.in_flight, &self.pending) {
-            (Some(read), _) => Some(read.deadline),
-            (None, Some((.., at))) if at.is_finite() && !self.stalled => Some(*at),
-            _ => None,
-        }
+        self.in_flight
+            .as_ref()
+            .map(|read| read.deadline)
+            .or_else(|| {
+                self.retries
+                    .iter()
+                    .map(|(.., at)| *at)
+                    .filter(|at| at.is_finite())
+                    .min_by(f64::total_cmp)
+            })
     }
 }
 
@@ -2061,6 +2224,9 @@ struct IoCore {
     websocket_write_host: bool,
     independent_write_plans: bool,
     native_independent_write_plans: bool,
+    /// `Venue::fences_command_writes`: no command write of this venue may escape the
+    /// command's host authority, so the unguarded write paths refuse (TEAL-872).
+    fences_command_writes: bool,
     websocket_write_issuer: u64,
     write_failure_text: Option<fn(&VenueError) -> String>,
     unknown_outcome_telemetry: Option<crate::UnknownOutcomeTelemetry>,
@@ -2385,6 +2551,7 @@ impl Default for IoCore {
             websocket_write_host: false,
             independent_write_plans: false,
             native_independent_write_plans: false,
+            fences_command_writes: false,
             websocket_write_issuer: 0,
             write_failure_text: None,
             unknown_outcome_telemetry: None,
@@ -3396,6 +3563,18 @@ impl<P> Cx<'_, P> {
         self.core().event(level, code, message, fields)
     }
 
+    pub fn background_read(&mut self, token: u32, weight: u32, url: Option<String>, core: bool) {
+        self.io
+            .core
+            .actions
+            .push(Action::Notice(Notice::BackgroundRead {
+                token,
+                weight,
+                url,
+                core,
+            }));
+    }
+
     pub fn deactivate(&mut self) {
         count_auth_failure(&mut self.io.core, None);
         self.io
@@ -3807,7 +3986,7 @@ impl<P> Cx<'_, P> {
         let committed = self
             .store
             .commit_orders_read(read, scope, in_scope, rows, unproven);
-        self.orders_read_landed(read, scope, committed.as_deref());
+        self.orders_read_landed(read, scope, committed.as_deref(), unproven);
         committed
     }
 
@@ -3821,17 +4000,14 @@ impl<P> Cx<'_, P> {
         read: crate::order_read_cover::OrderReadMark,
         scope: crate::order_read_cover::OrderReadScope<'_>,
         refused: Option<&[String]>,
+        unproven: &[String],
     ) {
-        let account = match scope {
-            crate::order_read_cover::OrderReadScope::Account { key, account } => {
-                Some((key, account))
-            }
-            crate::order_read_cover::OrderReadScope::Symbols(_) => None,
-        };
         let core = &mut self.io.core;
-        if let Some((owed, not_before)) = core
-            .orders_refresh
-            .landed(read.epoch, read.sent, account, refused)
+        if let Some((owed, not_before)) =
+            core.orders_refresh
+                .landed(read.epoch, read.sent, scope, refused, unproven, &|symbol| {
+                    self.store.orders_coverage_revision(symbol)
+                })
         {
             let epoch = core.order_locks.advance();
             core.orders_refresh.demand(epoch, owed, not_before);
@@ -3850,6 +4026,12 @@ impl<P> Cx<'_, P> {
         (self.io.core.order_response_token == Some(epoch)).then_some(read)
     }
 
+    /// Orders are delivered again from now. A venue whose order topics come back only after its
+    /// socket opens says so, or a list read in between would end the stream gap too early.
+    pub fn orders_stream_resumed(&mut self) {
+        self.io.core.sockets.orders_stale = true;
+    }
+
     /// `commit_orders_read` for rows drawn from several independent reads: the
     /// cover and the refusals go by the earliest of `earliest` and this
     /// response's own release, never the last leg's alone (H9).
@@ -3866,7 +4048,7 @@ impl<P> Cx<'_, P> {
         let committed = self
             .store
             .commit_orders_read(read, scope, in_scope, rows, unproven);
-        self.orders_read_landed(read, scope, committed.as_deref());
+        self.orders_read_landed(read, scope, committed.as_deref(), unproven);
         committed
     }
 
@@ -4389,6 +4571,11 @@ impl crate::engine::CoreCx<'_> {
             Err(error) => {
                 let mut error = error.with_ip_whitelist_hint();
                 error.clear_unsafe_protective_refusal();
+                if error.outcome == Some(crate::Outcome::Unknown) {
+                    error.cause_code = engine_unknown
+                        .and_then(|source| source.cause)
+                        .or(error.cause_code);
+                }
                 if error
                     .cause_code
                     .is_some_and(crate::ErrorCause::expected_refusal)
@@ -4842,6 +5029,15 @@ pub trait Venue {
         &[]
     }
 
+    /// Whether a Business socket carries account orders, so that losing it leaves the order list
+    /// stale as losing a Private one does.
+    fn business_carries_orders() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
     /// Whether this venue uses managed sockets. Engine<V> reads it statically,
     /// so a venue that does not declare it compiles every managed path out.
     #[inline]
@@ -4856,6 +5052,19 @@ pub trait Venue {
     /// statically, so a venue that does not declare it compiles group paths out.
     #[inline]
     fn http_mutation_barriers() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
+    /// Whether every write a command makes is a managed request owned by that command's entry
+    /// (or an execution it joins), so a host send authority reaches it (TEAL-872). A venue with
+    /// any unmanaged command write (`Cx::request` plus a legacy signing selection) keeps false,
+    /// and `Engine::set_command_authority` refuses it: a host cannot fence that venue's writes.
+    /// A venue declaring it cannot mint command repairs or admit native independent writes.
+    #[inline]
+    fn fences_command_writes() -> bool
     where
         Self: Sized,
     {
@@ -4984,6 +5193,16 @@ pub trait Venue {
         false
     }
 
+    /// Whether an explicit symbol belongs to this source's orders census.
+    fn refreshes_orders_symbol(&self, _symbol: &str) -> bool {
+        true
+    }
+
+    /// Whether a tokenized refresh can prove an account-wide orders census.
+    fn refreshes_account_orders(&self) -> bool {
+        self.refreshes_orders()
+    }
+
     /// A repair root ended or a snapshot mint was refused. Runs outside any
     /// command entry, like `reconcile_uncertain`; it grants no new authority.
     #[cfg(feature = "repair-mutations")]
@@ -5082,6 +5301,14 @@ pub trait Venue {
     /// belong to this engine's account. `false` when unreadable: nothing applied.
     fn restore_restart_state(&mut self, _store: &crate::store::Store, _state: &[u8]) -> bool {
         false
+    }
+    /// Host scheduling reply for an unissued background intent; zero negotiates support.
+    fn on_background_read_admission(
+        &mut self,
+        _cx: &mut Cx<'_, Self::Pending>,
+        _token: u32,
+        _expires_at: f64,
+    ) {
     }
     /// Frame-fed: after each ingested frame, derive or prune venue state from
     /// the store (orders, positions, loaded flags).
@@ -5614,6 +5841,16 @@ fn new_core(
 }
 
 impl<V: Venue> Engine<V> {
+    /// `new`, held on the heap. The venue registry has one branch per venue, and a debug build
+    /// keeps every branch's engine in that one frame: by value they filled a 2 MiB test stack.
+    #[inline(never)]
+    pub fn boxed(
+        venue: V,
+        entropy: Option<crate::entropy::Entropy>,
+    ) -> Result<Box<Self>, VenueError> {
+        Ok(Box::new(Self::new(venue, entropy)?))
+    }
+
     pub fn new(venue: V, entropy: Option<crate::entropy::Entropy>) -> Result<Self, VenueError> {
         let http_release = V::http_release();
         let (store, mut core) = new_core(
@@ -5639,8 +5876,10 @@ impl<V: Venue> Engine<V> {
                 socket_capabilities: V::socket_capabilities(),
             },
         )?;
+        core.sockets.business_orders = V::business_carries_orders();
         core.independent_write_plans = V::independent_write_plans();
         core.native_independent_write_plans = V::native_independent_write_plans();
+        core.fences_command_writes = V::fences_command_writes();
         core.write_failure_text = V::write_failure_text();
         core.unknown_outcome_telemetry = V::unknown_outcome_telemetry();
         core.command_failure_summary = V::command_failure_summary;
@@ -6410,8 +6649,7 @@ impl<V: Venue> Engine<V> {
             _ => {}
         }
         self.handle_received(now, event);
-        self.store
-            .retain_visible_cancels(&self.io.core.visible_cancel_commands);
+        self.settle_store();
         if self.io.core.public_feed_watch.is_due(now) {
             let core = &mut self.io.core;
             core.actions
@@ -6460,8 +6698,7 @@ impl<V: Venue> Engine<V> {
             self.io.receive_command_wait(id, Some(deadline), now);
         }
         self.handle_received(now, Event::Command(command));
-        self.store
-            .retain_visible_cancels(&self.io.core.visible_cancel_commands);
+        self.settle_store();
         self.io.core.command_waits.end_receipt();
         #[cfg(feature = "repair-mutations")]
         self.flush_repair_notices(now);
@@ -6504,8 +6741,20 @@ impl<V: Venue> Engine<V> {
         }
         self.io.core.visible_cancel_commands.extend(kept);
         self.flush_http_owner_retirements();
+        self.settle_store();
+    }
+
+    /// What an entry point owes the store once its event is handled.
+    fn settle_store(&mut self) {
         self.store
             .retain_visible_cancels(&self.io.core.visible_cancel_commands);
+        self.settle_orders_gap();
+    }
+
+    fn settle_orders_gap(&mut self) {
+        if std::mem::take(&mut self.io.core.sockets.orders_stale) {
+            self.store.mark_orders_stale(self.io.core.dispatch_now);
+        }
     }
 
     fn handle_received(&mut self, now: f64, event: Event<'_>) {
@@ -6762,18 +7011,20 @@ impl<V: Venue> Engine<V> {
             && let Some(delivery) = delivery.as_ref()
             && delivery.context.operation() == crate::request_context::Operation::Mutation
         {
+            let kind = self.io.core.http_failure_kind;
+            let failure = VenueError::http_failure(error, kind);
+            let cause = failure
+                .cause_code
+                .unwrap_or_else(|| crate::ErrorCause::interrupted_write(kind));
             let recorded = self.io.core.request_contexts.result(
                 delivery,
-                crate::request_context::WriteResult::Failed(VenueError::http_failure(
-                    error,
-                    self.io.core.http_failure_kind,
-                )),
+                crate::request_context::WriteResult::Failed(failure),
             );
             if recorded.is_ok() && released_unknown {
                 self.io
                     .core
                     .request_contexts
-                    .remember_engine_unknown(delivery, None);
+                    .remember_engine_unknown(delivery, None, Some(cause));
             }
         }
         if let Some(delivery) = delivery.as_ref() {
@@ -6865,9 +7116,11 @@ impl<V: Venue> Engine<V> {
         self.store.set_clock(now);
         // A new event cannot borrow an in-flight managed command's generation.
         // Sibling legs originate under Cx authority, not a repeated wire command.
+        // TEAL-872: nor a pruned command's authority, which its host has not cleared yet
         if let Event::Command(command) = &event
             && let Some(id) = command.completion_id()
-            && self.io.core.request_contexts.command_live(id, now)
+            && (self.io.core.request_contexts.command_live(id, now)
+                || self.io.core.request_contexts.holds_bound_authority(id))
         {
             self.duplicate_command();
             return;
@@ -6973,6 +7226,9 @@ impl<V: Venue> Engine<V> {
             io: &mut self.io,
         };
         match event {
+            Event::BackgroundReadAdmission { token, expires_at } => self
+                .venue
+                .on_background_read_admission(&mut cx, token, expires_at),
             Event::Command(Command::RepairSubscription(topic)) => {
                 self.repair_subscription(now, &topic);
             }
@@ -7148,15 +7404,80 @@ impl<V: Venue> Engine<V> {
             }
             Event::Command(Command::Venue {
                 command,
-                action: VenueAction::RefreshOrders { symbols: _symbols },
+                action: VenueAction::RefreshOrdersWithToken { ref symbols, .. },
+            }) if !cfg!(feature = "order-locks")
+                || cx.io.core.frame_fed
+                || !self.venue.refreshes_orders()
+                || symbols.as_ref().map_or_else(
+                    || !self.venue.refreshes_account_orders(),
+                    |symbols| {
+                        symbols
+                            .iter()
+                            .any(|symbol| !self.venue.refreshes_orders_symbol(symbol))
+                    },
+                ) =>
+            {
+                cx.refuse_before_entry(
+                    command,
+                    VenueError::new("This source cannot refresh orders for the requested scope")
+                        .kind(ErrorKind::Unsupported)
+                        .outcome(crate::Outcome::NotSent),
+                );
+            }
+            Event::Command(Command::Venue {
+                command,
+                action:
+                    VenueAction::RefreshOrders {
+                        symbols: Some(ref symbols),
+                    },
+            }) if symbols.iter().all(String::is_empty) => {
+                cx.done(command, "null".into());
+            }
+            Event::Command(Command::Venue {
+                command,
+                action: VenueAction::RefreshOrders { symbols: None },
+            }) if self.venue.refreshes_orders() && !self.venue.refreshes_account_orders() => {
+                if !cx.io.core.frame_fed {
+                    self.venue.reconcile_uncertain(&mut cx, None);
+                }
+                cx.done(command, "null".into());
+            }
+            Event::Command(Command::Venue {
+                command,
+                action:
+                    _action @ (VenueAction::RefreshOrders { .. }
+                    | VenueAction::RefreshOrdersWithToken { .. }),
             }) => {
                 // Every ask opens a newer epoch, so only a read released after
                 // it answers it; one read in flight at a time (H3, H7).
                 #[cfg(feature = "order-locks")]
                 if !cx.io.core.frame_fed && self.venue.refreshes_orders() {
                     let epoch = cx.io.core.order_locks.advance();
+                    let symbols = match _action {
+                        VenueAction::RefreshOrdersWithToken { symbols, token } => {
+                            if !cx
+                                .store
+                                .set_orders_read_token(epoch, token, symbols.as_deref())
+                            {
+                                cx.refuse_before_entry(
+                                    command,
+                                    VenueError::new(
+                                        "Orders refresh token is invalid or the source is busy",
+                                    )
+                                    .outcome(crate::Outcome::NotSent),
+                                );
+                                return;
+                            }
+                            symbols
+                        }
+                        VenueAction::RefreshOrders { symbols } => symbols.map(|mut symbols| {
+                            symbols.retain(|symbol| !symbol.is_empty());
+                            symbols
+                        }),
+                        _ => unreachable!(),
+                    };
                     let refresh = &mut cx.io.core.orders_refresh;
-                    refresh.ask(epoch, _symbols);
+                    refresh.ask(epoch, symbols);
                     if let Some(scope) = refresh.start(now) {
                         cx.io.queue_reconcile(scope, now);
                     }
@@ -7804,7 +8125,7 @@ impl<V: Venue> Engine<V> {
         // A refresh read that never landed frees its slot; its asks retry once.
         // A refused read's follow-up starts once its time comes.
         let refresh = &mut self.io.core.orders_refresh;
-        refresh.expire(now);
+        refresh.expire(now, &|symbol| self.store.orders_coverage_revision(symbol));
         if let Some(scope) = refresh.start(now) {
             self.io.queue_reconcile(scope, now);
         }
@@ -8756,6 +9077,64 @@ impl<V: Venue> Engine<V> {
         false
     }
 
+    /// Gives `command` a send authority before it is handled (TEAL-872). It binds to the command
+    /// entry the command's handling creates, and every managed request that entry owns, or every
+    /// physical execution the command joins, sends only under one of its guards. False when
+    /// `command` already has an authority or is still live at `now`: a duplicate never replaces
+    /// another's, and the engine refuses that command as a duplicate too.
+    /// Legacy unmanaged requests carry no owner, so it cannot reach them: false on a venue that
+    /// does not declare `Venue::fences_command_writes`, and the host refuses that command.
+    /// `now` is the time the command will be handled at.
+    ///
+    /// The contract a revocation gets: once it returns, nothing of the command is claimed and no
+    /// signing of it starts. Signing already running ends first only while its guards are held:
+    /// a host signing apart from the engine keeps each attempt's `SigningLease`
+    /// (`take_signing_authority`) with that work until it completes or is dropped; guards left
+    /// here go when the engine discards the attempt (its deadline, a group sibling's failure).
+    /// The claim is the commitment: a request claimed before it may still reach the wire, since
+    /// its transport runs after the claim and holds no guard. A held guard makes the revocation
+    /// refuse (`Busy`), never wait.
+    ///
+    /// A pruned entry's command keeps its authority for its own later contexts. A fresh command
+    /// with that id is refused at receipt as a duplicate, before the venue sees it, until the
+    /// binding is cleared: a direct engine consumer clears (`clear_command_authority`) a
+    /// command's binding itself once that command is over, or its id stays refused. Nor may it
+    /// reuse an id before that command's `CommandDone`/`CommandFailed`: a command the engine
+    /// still holds unbound (a cancel held for a placement's acknowledgement) would take the
+    /// authority set for the reuse.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_command_authority(
+        &mut self,
+        now: f64,
+        command: CommandId,
+        authority: CommandAuthority,
+    ) -> bool {
+        V::fences_command_writes()
+            && self
+                .io
+                .core
+                .request_contexts
+                .set_authority(command, authority, now)
+    }
+
+    /// Drops `command`'s authority. Its entry's retirement drops it too, but a pruned entry
+    /// keeps it: the host clears that once its command is over.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn clear_command_authority(&mut self, command: CommandId) {
+        self.io.core.request_contexts.clear_authority(command);
+    }
+
+    /// Drops every command's authority, for a host draining all its commands.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn clear_command_authorities(&mut self) {
+        self.io.core.request_contexts.clear_authorities();
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
+    pub fn has_command_authority(&self, command: CommandId) -> bool {
+        self.io.core.request_contexts.has_authority(command)
+    }
+
     /// Actions produced since the previous drain, in order.
     pub fn drain_actions(&mut self) -> std::vec::Drain<'_, Action> {
         self.assert_live();
@@ -8778,6 +9157,8 @@ impl<V: Venue> Engine<V> {
             self.fence_socket_actions(self.io.core.dispatch_now);
         }
         self.flush_preflight_readiness(self.io.core.dispatch_now);
+        // Draining can itself retire a socket.
+        self.settle_orders_gap();
         if self.store.take_rejected_empty_catalogue() {
             push_event(
                 &mut self.io.core.actions,
@@ -9384,6 +9765,12 @@ struct SocketRoles {
     private: Vec<SocketId>,
     /// Closes per role whose replacement connect has not happened yet.
     awaiting_reconnect: [u32; 3],
+    /// `V::business_carries_orders()`, copied once by `Engine::new`.
+    business_orders: bool,
+    /// Per role, sockets that closed, for any reason, and have not been reopened.
+    gaps: [u32; 3],
+    /// The store has yet to be told its orders may miss what a gap hid.
+    orders_stale: bool,
 }
 
 impl SocketRoles {
@@ -9404,6 +9791,23 @@ impl SocketRoles {
     fn opened(&mut self, socket: SocketId) {
         if let Some((_, _, opened)) = self.live.iter_mut().find(|(id, _, _)| *id == socket) {
             *opened = true;
+        }
+        self.end_gap(socket);
+    }
+
+    fn carries_orders(&self, role: u8) -> bool {
+        role == 1 || role == 2 && self.business_orders
+    }
+
+    /// A list read while the stream was down misses what changed before it came back, so the
+    /// reopened stream marks the orders stale again.
+    fn end_gap(&mut self, socket: SocketId) {
+        if let Some(role) = self.role_of(socket)
+            && self.carries_orders(role)
+            && self.gaps[role as usize] > 0
+        {
+            self.gaps[role as usize] -= 1;
+            self.orders_stale = true;
         }
     }
 
@@ -9438,6 +9842,10 @@ impl SocketRoles {
                 self.awaiting_reconnect[role as usize].saturating_add(1);
         }
         self.private.retain(|id| *id != socket);
+        if self.carries_orders(role) {
+            self.gaps[role as usize] = self.gaps[role as usize].saturating_add(1);
+            self.orders_stale = true;
+        }
         true
     }
 

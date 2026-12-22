@@ -15,6 +15,9 @@ pub struct AlgoStore {
     /// The venue name, for the few venue-specific rules ported from TS.
     pub venue: String,
     pub orders: Vec<Order>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub filled_stop_groups:
+        Option<std::sync::Arc<std::collections::VecDeque<safe_cex_engine::model::FilledStopGroup>>>,
     pub positions: Vec<Position>,
     pub tickers: HashMap<String, Ticker>,
     pub markets: HashMap<String, Market>,
@@ -26,6 +29,8 @@ pub struct AlgoStore {
     pub coins: Option<Vec<CoinBalance>>,
     /// The frame status section's loaded flags; `None` until one arrives.
     pub loaded: Option<Loaded>,
+    /// Account-wide order read coverage, on the engine's wall clock.
+    pub account_orders_read_at: Option<f64>,
     /// Native instrument labels by symbol (TS `market.info` classification),
     /// for the TradFi placement guard. `None` until the venue sends the
     /// section; a symbol absent from a present map has no labels.

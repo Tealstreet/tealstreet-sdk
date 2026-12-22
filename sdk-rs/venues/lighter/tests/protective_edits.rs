@@ -387,10 +387,17 @@ fn putback_unknown_never_claims_restored_or_both_refused() {
     ] {
         let (mut e, _, mut t) = boot();
         let r = begin_restore(&mut e, &mut t);
+        let putback = tx(&r)["ClientOrderIndex"].to_string();
         reply_at(&mut e, NOW + 100.0, &r, status, body);
         let out = advance(&mut e, &mut t, NOW + 1500.0);
         assert!(!out.iter().any(|a|matches!(a,Action::Http(r) if r.url.contains("sendTx")||r.url.contains("nextNonce"))),"{out:?}");
         assert!(out.iter().any(|a|matches!(a,Action::Notice(Notice::CommandFailed{error,..}) if error.outcome==Some(Outcome::Unknown)&&error.protection.is_none()&&error.message.contains("Check your open orders"))),"{out:?}");
+        // Decoder-path Unknowns end in the venue's journal: the put-back that may
+        // have landed is listed unknown, never dropped with the replacement's refusal.
+        if status == 200 {
+            let unknown = format!("unknown order indexes: [\"{putback}\"]");
+            assert!(out.iter().any(|a|matches!(a,Action::Notice(Notice::CommandFailed{error,..}) if error.message.contains(&unknown))),"{status} {body}: {out:?}");
+        }
     }
 }
 #[test]

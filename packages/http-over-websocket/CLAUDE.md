@@ -73,7 +73,15 @@ behavior changes, update or delete that snapshot in the same PR.
   `onTunnelFailing`), unsigned public-intent reads move to the HTTP proxy:
   new ones at once, and one still waiting in tunnel readiness abandons that
   preparation (nothing has been sent) and re-prepares on the proxy within its
-  original deadline. Signed requests wait for the outage, as before.
+  original deadline. A tunnel that fails no handshake but is still not ready at
+  the 30 s readiness cap (dial stuck on the 8443 lane, or open without clock sync
+  or auth) moves that public read the same way, logging one warning instead of a
+  relay failure (TEAL-819). That move takes only the fleet's own
+  `/api/exchange_proxy`, never direct or the public CORS proxy, so a Binance
+  public read (which resolves to one of those everywhere else) is rerouted on
+  the fleet route the account's own reads take (TEAL-982, Sentry F2S/F3A: the
+  market list used to fail at the cap with 60 s of its budget left). Signed
+  requests wait for the outage, as before.
 - `ReconnectingWebSocket` handles connection resilience
 - Token-based authentication with expiry checking
 - Latency tracking for tunnel (client↔proxy) and exchange (proxy↔exchange)
@@ -294,3 +302,11 @@ no new polling timer or keepalive protocol is introduced.
 Node/Bun WebSocket upgrade refusals with HTTP 401/403 use the same visible auth
 error reporting and Bad auth state as `rpc.auth` failures. Other transport
 failures stay informational; opaque browser errors do not imply an auth refusal.
+
+Managed HOW bindings expose `wasHandedOff()` as diagnostic evidence only. It turns
+true after `send`/`sendPrepared` returns successfully, and stays false when the
+Promise executor rejects before socket acceptance. Charge/refund state is separate.
+
+Managed bound requests expose `handedOffAt()` alongside `wasHandedOff()`. The
+timestamp is sampled immediately after the request frame's socket send, before
+latency probes and diagnostic logging on both prepared and legacy paths; failed socket calls leave it absent. It grants no admission authority.

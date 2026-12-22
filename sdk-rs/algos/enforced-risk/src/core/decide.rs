@@ -15,7 +15,7 @@ use super::entry_stop::{
     minimal_cancel, project_entry_stop_replacement, same_entry, without_cancelled_remainders,
     without_entries,
 };
-use super::exact::{ExactBudget, ExactOpening, exact_venue_worlds};
+use super::exact::{ExactBudget, ExactOpening, ExactOptions, exact_venue_worlds};
 use super::exposure::{
     classify_exposure, conversion_ready, costs_ready, entry_side_of, holds_position_on, is_hedged,
     is_working_opening_order, model_trade, pending_close_size, side_of_order, side_position,
@@ -848,9 +848,11 @@ pub(crate) fn exact_opening(
             side,
             policy,
             &position,
-            None,
-            Some(&opening),
-            Some(&budget),
+            ExactOptions {
+                opening: Some(&opening),
+                budget: Some(&budget),
+                ..ExactOptions::default()
+            },
         )?;
         Some((
             math_max_of(exact.worlds.iter().map(|world| world.loss)),
@@ -923,7 +925,16 @@ pub(crate) fn exact_opening(
     if available_size < lot_step - EPSILON || capped_at.is_some_and(|cap| available_size <= cap) {
         return decision;
     }
-    let before = exact_venue_worlds(book, side, policy, &position, None, None, Some(&budget));
+    let before = exact_venue_worlds(
+        book,
+        side,
+        policy,
+        &position,
+        ExactOptions {
+            budget: Some(&budget),
+            ..ExactOptions::default()
+        },
+    );
     let committed_loss = match before {
         None => match &decision {
             Decision::Cap(cap) => cap.committed_loss,

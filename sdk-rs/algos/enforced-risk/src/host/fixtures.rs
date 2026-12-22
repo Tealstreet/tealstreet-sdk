@@ -164,6 +164,7 @@ pub fn book(orders: &[Rc<Order>], max_loss: MaxLoss) -> Book {
         policy: AccountPolicy::Enforced(EnforcedPolicy {
             max_loss,
             buffer_bps: 5.0,
+            min_stop_distance_percent: None,
         }),
         adjusted_balance: 10_000.0,
         positions: Vec::new(),
@@ -239,6 +240,7 @@ impl Pricing for FixedPrice {
     ) -> AutoStopOpening {
         let at = self.at();
         AutoStopOpening::Price(AutoStopOpeningAt {
+            min_stop_distance_percent: None,
             price: at.price,
             clamped_by_liquidation: at.clamped_by_liquidation,
             clamped_by_venue_band: false,
@@ -352,6 +354,8 @@ impl World {
             positions_loaded: true,
             positions_complete: self.positions_complete,
             orders_loaded: true,
+            orders_stale: false,
+            account_orders_read_at: None,
             market: Some(&self.market),
             live_book: Some(&book),
             remaining_native: &remaining_native,

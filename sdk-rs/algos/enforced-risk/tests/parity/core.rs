@@ -1,6 +1,7 @@
 //! Runners for `parity/families.ts`: the policy core over generated books.
 
 use super::book;
+use super::leaf::obj;
 use super::wire::Wire;
 use safe_cex_enforced_risk as er;
 use safe_cex_enforced_risk::types::{
@@ -26,13 +27,29 @@ pub const FAMILIES: &[&str] = &[
     "autoStopPrice",
     "autoStopBook",
     "autoStopOpening",
+    "autoStopOpeningFloor",
+    "autoStopPriceFloor",
     "decideEntryStopAmend",
+    "decideStopEdit",
+    "decideStopCloser",
+    "decideOpeningAmend",
     "unknownBracketMessage",
     "beyondUnknownMessage",
 ];
 
 pub fn run(family: &str, input: &Wire) -> Option<Wire> {
     Some(match family {
+        "decideStopEdit" | "decideStopCloser" => Wire::of(&er::decide_stop_edit(
+            &book::build(input.get("book")),
+            input.get("side").read(),
+            &input.get("edit").read(),
+            input.get("mode").read(),
+        )),
+        "decideOpeningAmend" => Wire::of(&er::decide_opening_amend(
+            &book::build(input.get("book")),
+            &input.get("amend").read(),
+            input.get("mode").read(),
+        )),
         "isWorkingOpeningOrder" => {
             let built = book::build(input.get("book"));
             let index = input.get("index").num() as usize;
@@ -75,7 +92,7 @@ pub fn run(family: &str, input: &Wire) -> Option<Wire> {
         "readEnforcedRiskBudget" => {
             let side: PositionSide = input.get("side").read();
             let assumed: Option<AssumedFill> = input.maybe("assumedFill");
-            let built = book::build(input.get("book"));
+            let built = book::build_for_legacy_auto_stop(input.get("book"));
             let auto_stop = input.opt("autoStop").filter(|w| !w.is_null()).map(|w| {
                 let mut options: AutoStopOpeningOptions = w.read();
                 (options.owns_stop, options.owns_entry_bracket) = ownership(&built, w);
@@ -116,7 +133,7 @@ pub fn run(family: &str, input: &Wire) -> Option<Wire> {
         }
         "autoStopPrice" => {
             let side: PositionSide = input.get("side").read();
-            let built = book::build(input.get("book"));
+            let built = book::build_for_legacy_auto_stop(input.get("book"));
             let mut options: AutoStopOptions = input.get("options").read();
             (options.owns_stop, options.owns_entry_bracket) =
                 ownership(&built, input.get("options"));
@@ -133,11 +150,41 @@ pub fn run(family: &str, input: &Wire) -> Option<Wire> {
         "autoStopOpening" => {
             let side: PositionSide = input.get("side").read();
             let legs: Vec<Leg> = input.get("legs").read();
-            let built = book::build(input.get("book"));
+            let built = book::build_for_legacy_auto_stop(input.get("book"));
             let mut options: AutoStopOpeningOptions = input.get("options").read();
             (options.owns_stop, options.owns_entry_bracket) =
                 ownership(&built, input.get("options"));
             Wire::of(&er::auto_stop_opening(&built, side, &legs, &options))
+        }
+        "autoStopOpeningFloor" => {
+            let side: PositionSide = input.get("side").read();
+            let legs: Vec<Leg> = input.get("legs").read();
+            let built = book::build(input.get("book"));
+            let mut options: AutoStopOpeningOptions = input.get("options").read();
+            (options.owns_stop, options.owns_entry_bracket) =
+                ownership(&built, input.get("options"));
+            let floor = match er::auto_stop_add_floor(&built, side) {
+                Some((price, percent)) => {
+                    obj([("price", Wire::Num(price)), ("percent", Wire::Num(percent))])
+                }
+                None => Wire::Null,
+            };
+            obj([
+                ("floor", floor),
+                (
+                    "opening",
+                    Wire::of(&er::auto_stop_opening(&built, side, &legs, &options)),
+                ),
+            ])
+        }
+        "autoStopPriceFloor" => {
+            let side: PositionSide = input.get("side").read();
+            let built = book::build(input.get("book"));
+            let mut options: AutoStopOptions = input.get("options").read();
+            options.candidate_legs = Some(input.get("legs").read());
+            (options.owns_stop, options.owns_entry_bracket) =
+                ownership(&built, input.get("options"));
+            Wire::of(&er::auto_stop_price(&built, side, &options))
         }
         "decideEntryStopAmend" => {
             let side: PositionSide = input.get("side").read();
@@ -159,6 +206,83 @@ pub fn run(family: &str, input: &Wire) -> Option<Wire> {
         }
         _ => return None,
     })
+}
+
+/// The active-floor shapes `autoStopOpeningFloor` must keep drawing (TEAL-828): a cap the floor caused, one
+/// at the floor that admits as many whole lots as without it, caps with the floor exactly on or between
+/// ticks, the short-side reference 2.2 at tick 0.001 whose stop is 2.211, a floor past a learned venue
+/// band priced at the floor, and a floor past the liquidation buffer answered `liquidation`.
+pub const FLOOR_SHAPES: &[&str] = &[
+    "floorCapsSize",
+    "floorKeepsWholeLots",
+    "floorCapsOnTick",
+    "floorCapsBetweenTicks",
+    "shortFloorAt2.211",
+    "floorPastBand",
+    "floorPastLiquidation",
+    "floorNamesNoFit",
+    "floorNamesRefusal",
+];
+
+/// The core's trade-room refusals (`TRADE_ROOM_REFUSALS`), as the oracle spells them.
+const TRADE_ROOM_REASONS: [&str; 4] = [
+    "overRisked",
+    "noStop",
+    "notFullyStopped",
+    "needsAttachedStop",
+];
+
+/// Which `FLOOR_SHAPES` one oracle case is: read from the TypeScript's own answer, and for
+/// `floorPastBand` from the draw's forced `edge`, which set the learned band nearer than the floor.
+pub fn floor_shapes(family: &str, input: &Wire, expected: &Wire) -> Vec<&'static str> {
+    let floor = expected.get("floor");
+    let opening = expected.get("opening");
+    if family != "autoStopOpeningFloor" || floor.is_null() {
+        return Vec::new();
+    }
+    // TEAL-844: no size fits under the floor, and the smallest fits without it
+    if opening.opt("minStopDistancePct").is_some() {
+        match opening.get("kind").str() {
+            "none" if opening.get("reason").str() == "noFit" => return vec!["floorNamesNoFit"],
+            "refused"
+                if TRADE_ROOM_REASONS.contains(&opening.get("reason").str())
+                    && opening.get("price").num() == floor.get("price").num() =>
+            {
+                return vec!["floorNamesRefusal"];
+            }
+            _ => {}
+        }
+    }
+    if opening.get("kind").str() == "none" {
+        return match opening.get("reason").str() {
+            "liquidation" => vec!["floorPastLiquidation"],
+            _ => Vec::new(),
+        };
+    }
+    if opening.get("kind").str() != "price" {
+        return Vec::new();
+    }
+    let attributed = opening.opt("minStopDistancePct").is_some();
+    let capped = opening.get("sentSize").num() < opening.get("requestedSize").num();
+    let at_floor = opening.get("price").num() == floor.get("price").num();
+    let mut shapes = Vec::new();
+    if attributed {
+        shapes.push("floorCapsSize");
+        match input.get("grid").str() {
+            "exact" => shapes.push("floorCapsOnTick"),
+            "between" => shapes.push("floorCapsBetweenTicks"),
+            _ => {}
+        }
+    } else if at_floor && capped {
+        shapes.push("floorKeepsWholeLots");
+    }
+    if at_floor && input.opt("edge").is_some_and(|edge| edge.str() == "band") {
+        shapes.push("floorPastBand");
+    }
+    if input.get("side").str() == "short" && floor.get("price").num() == 2.211 {
+        shapes.push("shortFloorAt2.211");
+    }
+    shapes
 }
 
 /// `families.ts`' `owned`: the ownership tables as the host predicates, an extra entry by identity.
