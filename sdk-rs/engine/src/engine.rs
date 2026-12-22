@@ -712,6 +712,28 @@ pub enum VenueAction {
 const UNSUPPORTED_VENUE_ACTION: &str = "This action is not supported on this venue";
 /// Unreadable orders told at once; more are still held stale, just not named again.
 const UNREADABLE_ORDERS_TOLD: usize = 32;
+
+/// The `orders.unreadable` event for one working order the venue reports but the SDK can't read.
+/// Auto SL and risk checks wait on the account's order list until it ends or reads.
+fn unreadable_order_event(id: &str, symbol: &str) -> LogEvent {
+    let market = if symbol.is_empty() {
+        "an unknown market"
+    } else {
+        symbol
+    };
+    LogEvent {
+        level: Level::Warn,
+        code: log_code::ORDERS_UNREADABLE,
+        message: format!(
+            "Tealstreet can't read order {id} on {market}, so this account's open orders can't be \
+             confirmed. Check that order on the exchange."
+        ),
+        fields: vec![
+            ("orderId", Value::from(id)),
+            ("symbol", Value::from(symbol)),
+        ],
+    }
+}
 /// A repair on a feed that has carried no data this long reconnects it instead.
 /// Venue data-silence windows that a repair should agree with use this value.
 #[cfg(feature = "managed-sockets")]
@@ -4017,23 +4039,8 @@ impl<P> Cx<'_, P> {
             return;
         }
         known.push((id.to_owned(), symbol.to_owned()));
-        let market = if symbol.is_empty() {
-            "an unknown market"
-        } else {
-            symbol
-        };
-        self.event(
-            Level::Warn,
-            log_code::ORDERS_UNREADABLE,
-            format!(
-                "Auto SL is paused: Tealstreet can't read order {id} on {market}, so this \
-                 account's open orders can't be confirmed. Check that order on the exchange."
-            ),
-            vec![
-                ("orderId", Value::from(id)),
-                ("symbol", Value::from(symbol)),
-            ],
-        );
+        let event = unreadable_order_event(id, symbol);
+        self.event(event.level, event.code, event.message, event.fields);
     }
 
     /// `id` ended or became readable: clears its `orders.unreadable` notice.
@@ -4066,7 +4073,7 @@ impl<P> Cx<'_, P> {
         self.event(
             Level::Info,
             log_code::ORDERS_READABLE,
-            format!("Order {id} no longer blocks Auto SL."),
+            format!("Tealstreet can read this account's order {id} again."),
             vec![
                 ("orderId", Value::from(id)),
                 ("symbol", Value::from(symbol)),
@@ -6506,6 +6513,17 @@ impl<V: Venue> Engine<V> {
 
     pub fn health(&self) -> &Health {
         &self.io.core.health
+    }
+
+    /// The `orders.unreadable` notices still outstanding, for a host to replay to a client that
+    /// joins after they were told: the live event is told once, the state outlasts it.
+    pub fn unreadable_order_events(&self) -> Vec<LogEvent> {
+        self.io
+            .core
+            .unreadable_orders
+            .iter()
+            .map(|(id, symbol)| unreadable_order_event(id, symbol))
+            .collect()
     }
 
     /// Native hosts surface a rejected trusted-provider update as an ordinary notice.

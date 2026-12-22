@@ -1206,6 +1206,16 @@ impl<V: Venue, T: Transport> Account<V, T> {
         if let Some(failure) = &self.startup_failure {
             let _ = outgoing.try_send(Outgoing::Text(failure.notice.clone()));
         }
+        // Told once live; a client joining later still learns which orders hold the list stale.
+        for event in self.host.engine.unreadable_order_events() {
+            let text = encode_notice(ServerNotice::Event {
+                level: event.level.as_str(),
+                code: event.code,
+                message: &event.message,
+                fields: NoticeFields(&event.fields),
+            });
+            let _ = outgoing.try_send(Outgoing::Text(text));
+        }
         self.peers.insert(
             client,
             Peer {
@@ -4641,6 +4651,61 @@ mod tests {
         assert_eq!(
             text.as_ref(),
             r#"{"type":"startupFailed","detail":{"message":"key rejected","kind":"authInvalid"}}"#
+        );
+    }
+
+    struct TellsUnreadable;
+    impl Venue for TellsUnreadable {
+        type Pending = ();
+        fn start(&mut self, cx: &mut Cx<'_, ()>) {
+            cx.order_unreadable("stop-1", "BTCUSDT");
+            cx.order_unreadable("stop-2", "ETHUSDT");
+            cx.order_readable("stop-2");
+        }
+        fn on_open(&mut self, _: &mut Cx<'_, ()>, _: SocketId) {}
+        fn on_message(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: &str) {}
+        fn on_close(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: u16) {}
+        fn on_response(&mut self, _: &mut Cx<'_, ()>, _: (), _: Response<'_>) {}
+        fn on_request_failed(&mut self, _: &mut Cx<'_, ()>, _: (), _: &str) {}
+        fn on_timer(&mut self, _: &mut Cx<'_, ()>, _: TimerId) {}
+        fn on_command(&mut self, _: &mut Cx<'_, ()>, _: Command) {}
+        fn book(&self, _: &str) -> Option<&Book> {
+            None
+        }
+        fn books(&self) -> Box<dyn Iterator<Item = (&str, &Book)> + '_> {
+            Box::new(std::iter::empty())
+        }
+    }
+
+    /// TEAL-935 (reviewers A and B, #4482): an order told unreadable before a client joins is
+    /// still named to that client, and one already cleared is not.
+    #[tokio::test]
+    async fn an_outstanding_unreadable_order_reaches_clients_that_join_later() {
+        let mut actor = Account::new(
+            Host::new(
+                safe_cex_engine::test_support::seeded_engine(TellsUnreadable),
+                NoTransport,
+            ),
+            ServerConfig::default(),
+        );
+        let now = (actor.host.clock)();
+        actor.host.engine.start(now);
+        actor.execute();
+        let (outgoing, mut messages) = mpsc::channel(8);
+        actor
+            .join(7, outgoing, watch::channel(false).0, false)
+            .unwrap();
+        assert!(matches!(messages.recv().await, Some(Outgoing::Frame(_))));
+        let Some(Outgoing::Text(text)) = messages.recv().await else {
+            panic!("the outstanding unreadable order was not replayed");
+        };
+        let notice: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(notice["code"], "orders.unreadable", "{notice}");
+        assert_eq!(notice["fields"]["orderId"], "stop-1", "{notice}");
+        assert_eq!(notice["fields"]["symbol"], "BTCUSDT", "{notice}");
+        assert!(
+            messages.try_recv().is_err(),
+            "the cleared order is not replayed"
         );
     }
 

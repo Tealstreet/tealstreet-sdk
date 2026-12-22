@@ -8,6 +8,10 @@ the store's freshness generation, which every gap advances) and live freshness i
 turn as dispatch. A hold release needs that view unchanged on the port after the native read. When freshness drops during an await, the resident records the
 write's outcome and stops planning until the next covering frame.
 A matching native order read confirms each hold that was ready to release before that read.
+Outstanding `orders.unreadable` notices are engine state (`Engine::unreadable_order_events`): the
+native host replays them to every client that joins after they were told, right after its
+snapshot, so a client that was away still learns which orders hold Auto SL. `orders.readable`
+clears one; a client rebuilds its set from a join's replay.
 
 Read the repository root `AGENTS.md` and this directory's `DESIGN.md` before
 changing server behavior. Validate scoped Rust changes with
