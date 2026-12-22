@@ -3339,6 +3339,16 @@ mod strict_codecs {
                         .as_str()
                         .unwrap()
                         .to_owned(),
+                    serde_json::to_value(ExchangeName::Okxspot)
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                    serde_json::to_value(ExchangeName::Okxdemospot)
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
                     serde_json::to_value(ExchangeName::Okxeu)
                         .unwrap()
                         .as_str()

@@ -274,9 +274,10 @@ pub(crate) fn trigger_refuses_caller_id(
     let close = order.get("close").and_then(Value::as_bool) == Some(true);
     match venue {
         "blofin" | "phemex" | "okx" | "okxdemo" | "okxeu" | "okxeudemo" | "okxspot"
-        | "okxdemospot" | "bitget"
-        | "bitgetusdc" | "bitgetinverse" | "kucoin" | "bitunix" | "apexomni" | "cryptocom"
-        | "binance" | "binancespot" | "binancepm" => trigger_shape(order),
+        | "okxdemospot" | "bitget" | "bitgetusdc" | "bitgetinverse" | "kucoin" | "bitunix"
+        | "apexomni" | "cryptocom" | "binance" | "binancespot" | "binancepm" => {
+            trigger_shape(order)
+        }
         "bingx" | "paradex" => trigger_shape(order) || close,
         // Coinbase's adapter (futures and spot) refuses only a stop-market or close-only caller ID.
         "coinbase" | "coinbasespot" => {

@@ -3877,7 +3877,7 @@
       "enabled": true,
       "enabledInDev": true,
       "enableInPreview": true,
-      "supportedOnMobile": true,
+      "supportedOnMobile": false,
       "supportsTestnet": false,
       "orderbookTickDelay": 250,
       "prettyName": "OKX Spot",

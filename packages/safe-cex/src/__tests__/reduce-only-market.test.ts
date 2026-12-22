@@ -52,6 +52,8 @@ const unsupported = [
   'hyrotrader',
   'krakenspot',
   'kucoinspot',
+  'okxdemospot',
+  'okxspot',
 ];
 
 describe('reduce-only MARKET metadata', () => {

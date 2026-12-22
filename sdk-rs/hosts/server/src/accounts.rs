@@ -1643,7 +1643,14 @@ const BYBIT_SITE_VENUES: [&str; 3] = ["bybit", "bybitinverse", "bybitspot"];
 /// Venues that read the Hyperliquid builder and vault; the browser sends the
 /// builder with every account's init, whatever its venue.
 const HYPERLIQUID_VENUES: [&str; 2] = ["hyperliquid", "hyperliquidspot"];
-const OKX_VENUES: [&str; 6] = ["okx", "okxeu", "okxdemo", "okxeudemo", "okxspot", "okxdemospot"];
+const OKX_VENUES: [&str; 6] = [
+    "okx",
+    "okxeu",
+    "okxdemo",
+    "okxeudemo",
+    "okxspot",
+    "okxdemospot",
+];
 
 /// A Bybit site on another venue would change nothing the browser engine does,
 /// so the init is refused rather than trusted to route.

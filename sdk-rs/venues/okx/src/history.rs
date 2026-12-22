@@ -466,7 +466,9 @@ impl Okx {
         }
         let public = matches!(query, Query::PublicTrades { .. });
         let keyless = self.credentials.is_none() && !public;
-        let empty_fills = matches!(&query, Query::Fills { symbol: None, .. });
+        // Swaps keep the TypeScript reader's symbol-scoped fills. Spot has no income ledger
+        // to name the traded symbols, so its account-wide read must reach the venue.
+        let empty_fills = !self.is_spot() && matches!(&query, Query::Fills { symbol: None, .. });
         let open_window = matches!(
             &query,
             Query::Fills {
@@ -1015,7 +1017,7 @@ impl Okx {
                 } else {
                     time * 1000.0
                 };
-                if r.symbol.as_deref() != Some(m.symbol.as_str())
+                if r.symbol.as_deref().is_some_and(|symbol| symbol != m.symbol)
                     || !matches!(row.side, "buy" | "sell")
                     || !r.within(time_ms)
                     || r.order_id

@@ -549,6 +549,9 @@ market buy sizing for `conditional` and regular market orders only.
 See [OKX place order](https://www.okx.com/docs-v5/en/#order-book-trading-trade-post-place-order)
 and [OKX algo orders](https://www.okx.com/docs-v5/en/#order-book-trading-algo-trading-post-place-algo-order).
 
+Fills can be read for the whole account, unlike the swap venues: Spot has no
+income ledger to name the traded symbols.
+
 From the repository root, build the family's WASM with
 `bash sdk-rs/harness/build.sh --venue okx`. Generate a lifecycle tape with
 `node sdk-rs/harness/private-tape-okx-spot.mjs --venue okxspot --out /tmp/okxspot.jsonl`

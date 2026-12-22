@@ -421,6 +421,8 @@ describe('exchangeMetadata', () => {
         'okxdemo',
         'okxeu',
         'okxeudemo',
+        'okxspot',
+        'okxdemospot',
       ].forEach((name) => {
         expect(isExchangeSupportedOnMobile(name), `${name}: variant should not be mobile-enabled`).toBe(false);
       });

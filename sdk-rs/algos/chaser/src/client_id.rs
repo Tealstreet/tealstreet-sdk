@@ -88,7 +88,14 @@ mod tests {
     #[test]
     fn okx_minted_ids_carry_the_broker_code() {
         let minter = ClientIdMinter::default();
-        for venue in ["okx", "okxdemo", "okxeu", "okxeudemo", "okxspot", "okxdemospot"] {
+        for venue in [
+            "okx",
+            "okxdemo",
+            "okxeu",
+            "okxeudemo",
+            "okxspot",
+            "okxdemospot",
+        ] {
             let id = minter.mint(venue).unwrap();
             assert!(id.starts_with("4415b2ef965e42BC"), "{venue}: {id}");
         }

@@ -285,3 +285,32 @@ fn the_history_axes_request_spot() {
         );
     }
 }
+
+#[test]
+fn account_wide_fills_reach_the_venue_and_keep_every_cash_market() {
+    use safe_cex_engine::Query;
+    let mut engine = account(false);
+    let query = Query::Fills {
+        symbol: None,
+        order_id: None,
+        from_ms: None,
+        to_ms: None,
+        limit: Some(1),
+    };
+    engine.handle(3.0, Event::Command(Command::Query { command: 1, query }));
+    let read = take_http(&mut prepared(&mut engine, 3.0));
+    let url = &request(&read).url;
+    assert!(url.contains("/trade/fills?instType=SPOT&limit="), "{url}");
+    let row = r#"{"instId":"BTC-USDT","instType":"SPOT","tradeId":"7","billId":"8","ordId":"9","side":"buy","fillPx":"40000","fillSz":"0.001","fee":"-0.000001","feeCcy":"BTC","ts":"1700000000000","fillTime":"1700000000000"}"#;
+    reply(&mut engine, &read, &envelope(row), 4.0);
+    let body = actions(&mut engine)
+        .into_iter()
+        .find_map(|action| match action {
+            Action::Notice(safe_cex_engine::Notice::CommandDone { result, .. }) => Some(result),
+            _ => None,
+        })
+        .expect("the read completes");
+    let fills: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(fills[0]["symbol"], "BTCUSDT");
+    assert_eq!(fills[0]["qty"], 0.001);
+}

@@ -1337,6 +1337,8 @@ const OkxSpotMetadata: ExchangeMetadata = {
   ...OkxMetadata,
   exchangeName: 'okxspot',
   prettyName: 'OKX Spot',
+  // Web first (TEAL-756); mobile has not been reviewed for cash orders.
+  supportedOnMobile: false,
   marginTypes: [],
   positionModes: [PositionMode.OneWay],
   hideMarginTypeSelector: true,

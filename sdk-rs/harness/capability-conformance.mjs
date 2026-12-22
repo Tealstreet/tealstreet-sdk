@@ -229,7 +229,8 @@ export function checkAdvertisedCommands(create, label) {
 
 // Construction data only; this does not say which capabilities any venue has.
 export function constructionProfiles(venue) {
-  const base = { publicDataOnly: true, testnet: true };
+  // OKX Spot refuses `testnet`: its simulated venue is the separate okxdemospot name.
+  const base = { publicDataOnly: true, testnet: venue !== 'okxspot' };
   // TxFlow and Derive classify public-only trading as Unsupported. Reach private
   // command ingress with a valid testnet setup, never a refusal exemption.
   // A 0x01-prefixed scalar is nonzero and below the secp256k1 order. This key
