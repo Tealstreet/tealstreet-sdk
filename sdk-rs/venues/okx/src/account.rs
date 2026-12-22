@@ -2382,7 +2382,8 @@ impl Okx {
                     let Ok(row) = serde_json::from_str::<OrderRow<'_>>(item.get()) else {
                         let row =
                             serde_json::from_str::<RowIdentity>(item.get()).unwrap_or_default();
-                        if cx.store.market_by_id(&row.inst_id).is_some() {
+                        // No readable instrument is unreadable, as the census rejects it.
+                        if row.inst_id.is_empty() || cx.store.market_by_id(&row.inst_id).is_some() {
                             self.unreadable_stream_order(
                                 cx,
                                 &row.inst_id,
@@ -2395,6 +2396,10 @@ impl Okx {
                         }
                         return;
                     };
+                    if row.inst_id.is_empty() {
+                        self.unreadable_stream_order(cx, "", row.ord_id, row.algo_id, row.state);
+                        return;
+                    }
                     if cx.store.market_by_id(row.inst_id).is_none() {
                         cx.notice(
                             Level::Warn,

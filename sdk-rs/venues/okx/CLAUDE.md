@@ -9,7 +9,7 @@ acknowledges its order topics and a subsequent census covers regular and algo or
 An acknowledgement timeout or a channel connection-limit termination prompts a managed reconnect.
 An unreadable algo page marks coverage incomplete and schedules a paced retry. A working order the
 private stream reports but cannot read (undecodable, or mapping to no order) does the same: the stream
-decodes row by row, holds coverage and asks for a census. Each unreadable working order is told once
+decodes row by row, holds coverage and asks for a census, as it does for a working row with no `instId`. Each unreadable working order is told once
 through `orders.unreadable`; a readable row or a committed census without it sends `orders.readable`.
 Symbol-wide cancels require a current list. An uncovered census retains acknowledged order IDs for cancellation.
 

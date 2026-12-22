@@ -818,6 +818,25 @@ fn a_working_update_on_an_uncatalogued_instrument_holds_coverage() {
     );
 }
 
+/// Reviewer A (#4482): a working stream row with no `instId` holds coverage, as the census rejects
+/// the same row. A numeric one reads as its text, an uncatalogued market, on both paths alike.
+#[test]
+fn review_a4482_a_working_stream_row_with_no_inst_id_holds_coverage() {
+    let (mut e, business) = engine_with_business();
+    let row = UNREADABLE_STOP.replace(r#""instId":"BTC-USDT-SWAP","#, "");
+    let frame =
+        format!(r#"{{"arg":{{"channel":"orders-algo","instType":"SWAP"}},"data":[{row}]}}"#);
+    e.handle(
+        6.,
+        Event::WsMessage {
+            socket: business,
+            text: &frame,
+        },
+    );
+    let _ = prepared(&mut e, 6.);
+    assert!(e.store().loaded().orders_stale);
+}
+
 /// TEAL-935: an unreadable working row in a census is told once across retries.
 #[test]
 fn an_unreadable_census_row_is_told_once_across_retries() {
