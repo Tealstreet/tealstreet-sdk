@@ -1766,6 +1766,27 @@ fn losing_the_lease_mid_firing_stops_it_and_cancels_its_orders_at_once() {
 
 #[test]
 fn only_the_holder_and_a_leaderless_account_reach_the_feed() {
+    // the holder says why it did not act
+    let rule = rule_with(
+        sams_rule()["actions"].clone(),
+        json!({ "mode": "repeat", "cooldownMs": 120_000 }),
+    );
+    let mut rule = rule;
+    rule["trigger"]["direction"] = json!("up");
+    let mut host = Host::new(&[rule], 1.0);
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0)).remove(0);
+    host.engine.record_result(
+        &claim.id,
+        RecordResult::ClaimedElsewhere,
+        &host.view,
+        1_100.0,
+    );
+    host.price(2_000.0, 42_000.0);
+    let cooling = host.price(3_000.0, 42_400.0);
+    assert_eq!(not_fired(&cooling), vec![NotFiredReason::CoolingDown]);
+    assert!(events(&cooling)[0].feed);
+
     let mut host = Host::new(&[up_rule()], 1.0);
     host.engine.set_standing(Standing::Standby, false, 0.0);
     host.price(0.0, 42_000.0);
@@ -1805,19 +1826,18 @@ fn the_row_that_ends_a_stall_reports_it_to_telemetry_only() {
 }
 
 #[test]
-fn a_move_that_ages_out_between_rows_lets_the_next_spike_fire() {
+fn a_move_that_aged_out_before_the_next_row_lets_that_row_fire() {
     let mut host = Host::new(&[up_rule()], 1.0);
     host.price(0.0, 42_000.0);
     let claim = records(&host.price(1_000.0, 42_400.0)).remove(0);
     host.engine
         .record_result(&claim.id, RecordResult::Failed, &host.view, 1_100.0);
-    // rows keep the feed alive at 42,400; the 42,000 low ages out of the window
-    for t in (5_000..=65_000).step_by(5_000) {
-        host.price(t as f64, 42_400.0);
+    // rows every 8 s keep the feed alive at 42,400 while the 42,000 low is still in the window
+    for t in (9_000..=57_000).step_by(8_000) {
+        assert!(records(&host.price(t as f64, 42_400.0)).is_empty());
     }
-    host.engine.tick(&host.view, 66_000.0);
-    host.price(67_000.0, 42_100.0);
-    assert_eq!(records(&host.price(68_000.0, 42_500.0)).len(), 1);
+    // by 65 s the low has aged out, with no call in between: the row's own +300 is a new edge
+    assert_eq!(records(&host.price(65_000.0, 42_700.0)).len(), 1);
 }
 
 #[test]
@@ -2364,4 +2384,150 @@ fn waking_at_next_wake_meets_a_fractional_stall() {
         kinds(&host.engine.tick(&host.view, wake)),
         vec![SpikeEventKind::PricesStalled]
     );
+}
+
+#[test]
+fn a_hedged_close_sizes_its_second_leg_when_it_goes() {
+    let rule = rule_with(
+        json!([{ "kind": "close", "percent": 50, "side": "any", "execution": { "style": "market" } }]),
+        json!({ "mode": "once" }),
+    );
+    let mut host = Host::new(&[rule], 0.0);
+    host.view = hedged_view();
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0)).remove(0);
+    let (long, action) = one_send(&host.land(&claim.id));
+    assert_eq!(side_size(&action), sell(1.0));
+    // the short shrank to 0.5 while the long leg was out
+    host.view.positions[1].contracts = 0.5;
+    let (_, action) = one_send(&host.placed(long, 1.0));
+    assert_eq!(side_size(&action), (OrderSide::Buy, 0.25));
+}
+
+#[test]
+fn an_older_settings_move_never_releases_a_newer_latch() {
+    let mut second = up_rule();
+    second["id"] = json!("r2");
+    let mut host = Host::new(&[up_rule(), second], 1.0);
+    host.engine.set_settings_current(true, 5, &host.view, 0.0);
+    host.price(0.0, 42_000.0);
+    let claims = records(&host.price(1_000.0, 42_400.0));
+    assert_eq!(claims.len(), 2);
+    host.engine.record_result(
+        &claims[1].id,
+        RecordResult::SettingsMoved,
+        &host.view,
+        1_100.0,
+    );
+    host.engine.record_result(
+        &claims[0].id,
+        RecordResult::SettingsMoved,
+        &host.view,
+        1_200.0,
+    );
+    // both moved at revision 5: still stale at 5, current again at 6
+    assert!(
+        records(
+            &host
+                .engine
+                .set_settings_current(true, 5, &host.view, 1_300.0)
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        records(
+            &host
+                .engine
+                .set_settings_current(true, 6, &host.view, 1_400.0)
+        )
+        .len(),
+        2
+    );
+
+    // a latch at 6 is not released by an answer for a claim made at 5
+    let mut host = Host::new(&[up_rule()], 1.0);
+    host.engine.set_settings_current(true, 6, &host.view, 0.0);
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0)).remove(0);
+    host.engine
+        .record_result(&claim.id, RecordResult::SettingsMoved, &host.view, 1_100.0);
+    assert!(
+        records(
+            &host
+                .engine
+                .set_settings_current(true, 6, &host.view, 1_200.0)
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn a_newer_crossing_while_one_is_held_records_the_first() {
+    let mut host = Host::new(&[up_rule()], 1.0);
+    host.engine.set_settings_current(false, 0, &host.view, 0.0);
+    host.price(0.0, 42_000.0);
+    host.price(1_000.0, 42_400.0);
+    host.price(1_500.0, 42_000.0);
+    let steps = host.price(2_000.0, 42_400.0);
+    assert_eq!(not_fired(&steps), vec![NotFiredReason::StaleSettings]);
+    assert!(!events(&steps)[0].feed);
+}
+
+#[test]
+fn a_held_crossing_of_a_rule_spent_meanwhile_is_recorded() {
+    let rule = up_rule();
+    let mut host = Host::new(std::slice::from_ref(&rule), 1.0);
+    host.engine.set_settings_current(false, 0, &host.view, 0.0);
+    host.price(0.0, 42_000.0);
+    host.price(1_000.0, 42_400.0);
+    let mut firings = Firings::new();
+    firings.insert(
+        "r1".into(),
+        vec![StoredFiring {
+            id: "web-2:Main:r1:1:1".into(),
+            armed_at: ARMED_AT,
+            fired_at: None,
+            host: None,
+        }],
+    );
+    host.engine
+        .configure(&[rule], &firings, &host.view, 1_200.0);
+    let steps = host
+        .engine
+        .set_settings_current(true, 1, &host.view, 1_300.0);
+    assert_eq!(not_fired(&steps), vec![NotFiredReason::ClaimedElsewhere]);
+    assert!(records(&steps).is_empty());
+}
+
+#[test]
+fn a_held_rule_reports_to_the_feed_only_on_the_holder() {
+    let mut host = Host::new(&[up_rule()], 1.0);
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0)).remove(0);
+    host.engine
+        .record_result(&claim.id, RecordResult::RuleChanged, &host.view, 1_100.0);
+    host.engine.set_standing(Standing::Standby, false, 1_200.0);
+    host.price(2_000.0, 42_000.0);
+    let steps = host.price(3_000.0, 42_400.0);
+    assert_eq!(not_fired(&steps), vec![NotFiredReason::Standby]);
+    assert!(!events(&steps)[0].feed);
+}
+
+#[test]
+fn an_engine_with_no_key_does_not_ask_for_a_save() {
+    let mut engine = SpikeEngine::new("web-1", "Main", None);
+    assert!(
+        engine
+            .configure(&[sams_rule()], &Firings::new(), &btc_view(1.0), 0.0)
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_stall_due_when_the_lease_arrives_is_reported() {
+    let mut host = Host::new(&[sams_rule()], 1.0);
+    host.engine.set_standing(Standing::Standby, false, 0.0);
+    host.price(0.0, 42_000.0);
+    let steps = host.engine.set_standing(Standing::Holder, false, 20_000.0);
+    assert_eq!(kinds(&steps), vec![SpikeEventKind::PricesStalled]);
 }

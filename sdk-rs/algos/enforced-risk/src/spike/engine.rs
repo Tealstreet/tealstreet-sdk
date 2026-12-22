@@ -668,7 +668,14 @@ impl SpikeEngine {
             return steps;
         }
         for index in 0..self.rules.len() {
-            if let Some((crossing, _)) = self.rules[index].held.take() {
+            if self.rules[index].spent {
+                // fired meanwhile, here or elsewhere
+                drop_held(
+                    &mut self.rules[index],
+                    NotFiredReason::ClaimedElsewhere,
+                    &mut steps,
+                );
+            } else if let Some((crossing, _)) = self.rules[index].held.take() {
                 self.on_crossing(index, crossing, now, &mut steps);
             }
             self.advance(index, view, now, &mut steps);
@@ -691,6 +698,10 @@ impl SpikeEngine {
             }
         }
         self.standing = standing;
+        if standing == Standing::Holder {
+            // a stall already due when the lease arrived is this holder's to report
+            self.report_stalls(now, &mut steps);
+        }
         if standing != Standing::Holder {
             let reason = match standing {
                 Standing::Fallback => NotFiredReason::Fallback,
@@ -732,7 +743,7 @@ impl SpikeEngine {
                 Ok(rule) if self.runs(&rule) => rule,
                 Ok(rule) => {
                     // written under this label for a venue account whose key has since changed
-                    if rule.account == self.account {
+                    if rule.account == self.account && self.account_key.is_some() {
                         self.report_refusal(
                             &RuleRefusal {
                                 rule_id: Some(rule.id.clone()),
@@ -955,6 +966,9 @@ impl SpikeEngine {
     ) -> Vec<Step> {
         let mut steps = Vec::new();
         let mut changed: BTreeSet<WindowKey> = BTreeSet::new();
+        // the window as it stands before this row's price, once aged samples are gone: a move
+        // that aged out un-crosses the rule even if no call came between the rows
+        let mut before: BTreeMap<WindowKey, Option<Moves>> = BTreeMap::new();
         let holder = self.standing == Standing::Holder;
         for (key, window) in self.windows.iter_mut().filter(|(key, _)| key.0 == symbol) {
             if let Some(watch) = self.watches.get_mut(key) {
@@ -981,6 +995,7 @@ impl SpikeEngine {
             }
             window.feed(now);
             window.evict(now);
+            before.insert(key.clone(), window.moves());
             if let Some(price) = last
                 && window.sample(now, price)
             {
@@ -999,7 +1014,11 @@ impl SpikeEngine {
                 continue;
             };
             let crossing = crossing_of(&self.rules[index].rule, &moves);
-            let was_crossed = self.rules[index].crossed;
+            let was_crossed =
+                self.rules[index].crossed
+                    && before.get(&key).copied().flatten().is_some_and(|moves| {
+                        crossing_of(&self.rules[index].rule, &moves).is_some()
+                    });
             self.rules[index].crossed = crossing.is_some();
             let Some(crossing) = crossing else { continue };
             if was_crossed || !changed.contains(&key) {
@@ -1061,15 +1080,17 @@ impl SpikeEngine {
         if self.rules[index].spent {
             return;
         }
-        let eligible = if self.rules[index].stale {
-            Err(NotFiredReason::AwaitingRule)
-        } else {
-            self.eligibility(&self.rules[index], now)
+        // standing first: a host that is not the holder reports nothing to the feed for it
+        let eligible = match self.eligibility(&self.rules[index], now) {
+            Ok(()) if self.rules[index].stale => Err(NotFiredReason::AwaitingRule),
+            other => other,
         };
         if let Err(reason) = eligible {
             let state = &mut self.rules[index];
             if reason == NotFiredReason::StaleSettings {
-                // the read is under way: fire if it lands in time, else report the miss then
+                // the read is under way: fire if it lands in time, else report the miss then;
+                // a newer crossing replaces a held one, which is recorded
+                drop_held(state, NotFiredReason::StaleSettings, steps);
                 state.held = Some((crossing, now + SETTINGS_WAIT_MS));
                 return;
             }
@@ -1198,6 +1219,8 @@ impl SpikeEngine {
                     SpikeEventKind::NotFired,
                     messages::not_fired(&state.rule.symbol, reason),
                 );
+                // the account moved to another host while the claim was out: that host reports
+                event.feed = !firing.lost_lease;
                 event.rule_id = Some(state.rule.id.clone());
                 event.firing_id = Some(firing.firing.id);
                 event.crossing = Some(firing.firing.crossing);
@@ -1238,7 +1261,13 @@ impl SpikeEngine {
                     state.held_after_move = true;
                 }
                 self.settings_current = false;
-                self.moved_at_revision = Some(firing.firing.critical_revision);
+                // an older answer never releases a newer latch
+                self.moved_at_revision = Some(
+                    self.moved_at_revision
+                        .map_or(firing.firing.critical_revision, |moved| {
+                            moved.max(firing.firing.critical_revision)
+                        }),
+                );
             }
             RecordResult::Failed => self.claim_failed(index, &mut steps),
         }
@@ -1382,7 +1411,50 @@ impl SpikeEngine {
                 // orders before it left: it goes once the view shows that
                 break;
             }
-            let action = active.queued.pop().expect("queued");
+            let mut action = active.queued.pop().expect("queued");
+            if let SpikeAction::Close { position_side, .. } = &action {
+                // each leg of a `close` is sized from the view when it goes, so a leg that waited
+                // for the one before it never uses a size read before that leg was answered
+                let leg = match position_side {
+                    PositionSide::Long => CloseSide::Long,
+                    PositionSide::Short => CloseSide::Short,
+                };
+                if let SpikeActionSpec::Close {
+                    percent, execution, ..
+                } = &rule.actions[active.next_action - 1]
+                {
+                    let spec = SpikeActionSpec::Close {
+                        percent: *percent,
+                        side: leg,
+                        execution: *execution,
+                    };
+                    match plan(
+                        &spec,
+                        &rule.account,
+                        &rule.symbol,
+                        active.firing.crossing.price,
+                        rule.trigger.window_ms,
+                        view,
+                    ) {
+                        Ok(mut orders) if orders.len() == 1 => action = orders.remove(0),
+                        Ok(_) => {}
+                        Err(skip) => {
+                            let action_index = active.next_action - 1;
+                            let mut event = SpikeEvent::new(
+                                SpikeEventKind::Skipped,
+                                messages::skipped(action_index, skip),
+                            );
+                            event.rule_id = Some(rule.id.clone());
+                            event.firing_id = Some(active.firing.id.clone());
+                            event.action = Some(action_index);
+                            event.order = Some(action);
+                            event.skip = Some(skip);
+                            steps.push(Step::Event(event));
+                            continue;
+                        }
+                    }
+                }
+            }
             if let Err(skip) = recheck(&action, &rule.account, view) {
                 // a lock, or Auto SL's labels, changed since the action was planned
                 let action_index = active.next_action - 1;
