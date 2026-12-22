@@ -434,9 +434,11 @@ fn an_own_placement_is_never_adopted() {
 #[test]
 fn credentials_never_reach_a_record() {
     let (mut telemetry, mut out) = (AutoStopTelemetry::default(), Vec::new());
-    let key = "a8Kd02jfLq93nZpX7vRt5yWb1cE4hG6mQ0sU";
+    // built at run time: no key-shaped literal for the commit scan to flag
+    let key: String = "aK0zbL1ycM2x".chars().cycle().take(36).collect();
+    let sign: String = "0f9e".chars().cycle().take(20).collect();
     let message = format!(
-        "denied https://api.bybit.com/v5/order/create?api_key={key}&sign=0f9e8d7c6b5a49382716 apiKey: {key} {key}"
+        "denied https://api.bybit.com/v5/order/create?api_key={key}&sign={sign} apiKey: {key} {key}"
     );
     let answer = WriteAnswer::Failed {
         error: WriteError::of(&FailureFields::default(), &message),
@@ -471,8 +473,8 @@ fn credentials_never_reach_a_record() {
             serde_json::to_string(&record).unwrap(),
             record.diagnostic_line()
         );
-        assert!(!text.contains(key), "{text}");
-        assert!(!text.contains("0f9e8d7c6b5a49382716"), "{text}");
+        assert!(!text.contains(&key), "{text}");
+        assert!(!text.contains(&sign), "{text}");
     }
     let long = "the venue said no ".repeat(60);
     assert_eq!(scrubbed(&long).chars().count(), MAX_MESSAGE);

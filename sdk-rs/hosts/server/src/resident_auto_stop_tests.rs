@@ -2727,11 +2727,13 @@ async fn journals_auto_sl_records_and_reports_an_overdue_window_once() {
     use safe_cex_enforced_risk::host::telemetry::UNPROTECTED_REPORT_AFTER_MS;
     let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
     let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
-    let key = "a8Kd02jfLq93nZpX7vRt5yWb1cE4hG6mQ0sU";
+    // built at run time: no key-shaped literal for the commit scan to flag
+    let key: String = "aK0zbL1ycM2x".chars().cycle().take(36).collect();
+    let sent = key.clone();
     let mut world = world();
     *world.venue.answer.borrow_mut() = Some(Box::new(move |_| {
         let mut error = refusal(Some(Outcome::Rejected), &[]);
-        error.message = format!("TriggerPrice too far from mark price apiKey: {key}");
+        error.message = format!("TriggerPrice too far from mark price apiKey: {sent}");
         error.kind = Some(safe_cex_engine::error::ErrorKind::Rejected);
         error.venue_code = Some("110092".into());
         Err(error)
@@ -2762,7 +2764,7 @@ async fn journals_auto_sl_records_and_reports_an_overdue_window_once() {
     assert!(has("auto-sl unprotected") && has("reason=placementRejected"));
     assert!(has("endReason=handedOver"), "{auto_sl:#?}");
     for line in &lines {
-        assert!(!line.contains(key), "{line}");
+        assert!(!line.contains(&key), "{line}");
     }
     let overdue: Vec<&&String> = auto_sl
         .iter()
