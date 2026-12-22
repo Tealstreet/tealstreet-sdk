@@ -2641,6 +2641,10 @@ impl Registry {
             return Err("The server is restarting; reconnecting".into());
         }
         let delegated = setup.is_some();
+        // The session refuses this first; no other caller may install such a key either.
+        if delegated && crate::auth::is_flowstack_user(user) {
+            return Err(crate::envelope::DELEGATED_NOT_OFFERED.into());
+        }
         let requested = if delegated {
             crate::envelope::AccountSigningMode::Delegated
         } else {

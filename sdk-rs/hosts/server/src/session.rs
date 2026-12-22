@@ -1638,6 +1638,13 @@ impl Session {
         Ok(())
     }
 
+    fn refuse_delegated_not_offered(&mut self, name: &str) {
+        self.handovers.forget(name);
+        self.drop_early(name);
+        self.handover_out(name)
+            .send(envelope::delegated_not_offered(name));
+    }
+
     /// An init's settings as this socket's user may choose them.
     fn permitted_settings(&self, mut init: InitPayload) -> InitPayload {
         if crate::auth::is_flowstack_user(self.user()) {
@@ -1727,6 +1734,10 @@ impl Session {
         ));
         self.cancel_verification(&init.account_name);
         if init.signing_mode.as_deref() == Some("delegated") {
+            if crate::auth::is_flowstack_user(self.user()) {
+                self.refuse_delegated_not_offered(&init.account_name);
+                return Ok(());
+            }
             if init.resume == Some(true) {
                 self.resume_delegated(init, out, interval).await;
             } else {
@@ -2310,6 +2321,10 @@ impl Session {
         };
         if msg.op == "delegated-key-req" {
             self.cancel_verification(&name);
+            if crate::auth::is_flowstack_user(self.user()) {
+                self.refuse_delegated_not_offered(&name);
+                return;
+            }
             let venue = self.handover_venue(&name, &msg.data);
             if let Some(venue) = venue
                 .as_ref()
@@ -4591,6 +4606,98 @@ mod tests {
             assert_eq!(kept["brokerAttribution"], true);
             assert!(options(&tealstreet).get(field).is_some(), "{venue}");
         }
+    }
+
+    /// The first refusal reason and whether a handover key was offered.
+    fn delegated_answer(sent: &mut crate::out::Receiver) -> (Option<String>, bool) {
+        let (mut reason, mut offered) = (None, false);
+        while let Ok(frame) = sent.try_recv() {
+            let frame: Value = serde_json::from_str(&frame).unwrap();
+            offered |= frame["d"]["op"] == "delegated-key";
+            if frame["d"]["op"] == "error" {
+                reason = reason.or(frame["d"]["data"][1]["reason"].as_str().map(str::to_owned));
+            }
+        }
+        (reason, offered)
+    }
+
+    #[tokio::test]
+    async fn a_flowstack_user_is_refused_every_delegated_request() {
+        let registry = crate::accounts::tests::registry();
+        let key_req = r#"{"t":"msg","d":{"op":"delegated-key-req","accountName":"acct","data":{"exchangeName":"bybit"}}}"#;
+        let init = |extra: Value| {
+            let mut data = json!({"accountName": "acct", "exchangeName": "bybit", "key": "k",
+                "signingMode": "delegated"});
+            data.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            json!({"t": "init", "d": data}).to_string()
+        };
+        let requests = [
+            key_req.to_owned(),
+            init(json!({})),
+            init(json!({"claimDelegated": true})),
+            init(json!({"resume": true, "resumeProof": "p"})),
+        ];
+        let not_offered = Some("delegated_not_offered".to_owned());
+        let (mut flowstack, mut sent) = user_session(registry.clone(), "fs:app:u");
+        for request in &requests {
+            flowstack.handle(request).await.unwrap();
+            let answer = delegated_answer(&mut sent);
+            assert_eq!(answer, (not_offered.clone(), false), "{request}");
+        }
+        assert_eq!(registry.account_count(), 0);
+        // Tealstreet's users are offered the handover key as before.
+        let (mut tealstreet, mut sent) = user_session(registry.clone(), "u");
+        tealstreet.handle(key_req).await.unwrap();
+        assert_eq!(delegated_answer(&mut sent), (None, true));
+        for request in &requests[1..] {
+            tealstreet.handle(request).await.unwrap();
+            assert_ne!(delegated_answer(&mut sent).0, not_offered, "{request}");
+        }
+        flowstack.close();
+        tealstreet.close();
+    }
+
+    #[tokio::test]
+    async fn a_flowstack_user_still_opens_a_cosigned_account() {
+        let registry = crate::accounts::tests::registry();
+        let (mut session, mut sent) = user_session(registry.clone(), "fs:app:u");
+        for mode in [None, Some("cosigned".to_owned())] {
+            session
+                .init(InitPayload {
+                    signing_mode: mode,
+                    ..acct_init()
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(delegated_answer(&mut sent).0, None);
+        assert_eq!(registry.account_count(), 1);
+        assert!(session.joined["acct"].account.delegated().is_none());
+        session.close();
+    }
+
+    #[tokio::test]
+    async fn the_registry_itself_installs_no_flowstack_key() {
+        let registry = crate::accounts::tests::registry();
+        let pair = || crate::delegated::DelegatedPair::new("k".into(), "s".into(), None);
+        let init = InitPayload {
+            signing_mode: Some("delegated".into()),
+            exchange_name: "bybit".into(),
+            ..acct_init()
+        };
+        let open = |user: &'static str| {
+            registry.obtain_delegated(user, &init, 1, None, Arc::new(|_| true), pair())
+        };
+        assert_eq!(
+            open("fs:app:u").await.err().as_deref(),
+            Some(envelope::DELEGATED_NOT_OFFERED)
+        );
+        assert_ne!(
+            open("u").await.err().as_deref(),
+            Some(envelope::DELEGATED_NOT_OFFERED)
+        );
     }
 
     #[tokio::test]

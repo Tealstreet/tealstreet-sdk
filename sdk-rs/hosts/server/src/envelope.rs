@@ -713,6 +713,29 @@ pub fn delegated_released(account_name: &str) -> String {
     )
 }
 
+/// Flowstack's users are offered COSIGNED only: their keys never reach this box.
+pub(crate) const DELEGATED_NOT_OFFERED: &str =
+    "Delegated is not available for this account. Connect it in Cosigned mode.";
+
+pub(crate) fn delegated_not_offered(account_name: &str) -> String {
+    msg(
+        account_name,
+        "error",
+        json!([
+            DELEGATED_NOT_OFFERED,
+            {
+                "forceToast": true,
+                "initRefused": true,
+                "kind": "admission",
+                "reason": "delegated_not_offered",
+                "transient": false,
+                "requestedMode": AccountSigningMode::Delegated,
+                "attached": false,
+            }
+        ]),
+    )
+}
+
 /// Resident mode describes the account, not authority granted to this candidate.
 pub fn init_mode_transition_refused(
     account_name: &str,
