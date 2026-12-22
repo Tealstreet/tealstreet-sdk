@@ -39,6 +39,16 @@ fn run(spot: bool, spot_meta: Option<&str>, spot_first: bool) -> Run {
 
 /// `max_fee` answers maxBuilderFee: "30" approves the default 10, "0" does not.
 fn run_with_fee(spot: bool, spot_meta: Option<&str>, spot_first: bool, max_fee: &str) -> Run {
+    let first = if spot_first {
+        "spotMetaAndAssetCtxs"
+    } else {
+        ""
+    };
+    run_as("disabled", spot, spot_meta, first, max_fee)
+}
+
+/// `mode` answers userAbstraction; `first` is the read answered before others in its batch.
+fn run_as(mode: &str, spot: bool, spot_meta: Option<&str>, first: &str, max_fee: &str) -> Run {
     let mut e = support::private_engine(options(spot), support::TEST_SECRET.into(), false);
     e.start(1000.0);
     let (mut socket, mut reads, mut sends) = (None, Vec::new(), Vec::new());
@@ -48,10 +58,8 @@ fn run_with_fee(spot: bool, spot_meta: Option<&str>, spot_first: bool, max_fee: 
         if actions.is_empty() {
             break;
         }
-        if spot_first {
-            actions.sort_by_key(
-                |a| !matches!(a, Action::Http(r) if kind(r) == "spotMetaAndAssetCtxs"),
-            );
+        if !first.is_empty() {
+            actions.sort_by_key(|a| !matches!(a, Action::Http(r) if kind(r) == first));
         }
         for a in actions {
             match a {
@@ -68,7 +76,7 @@ fn run_with_fee(spot: bool, spot_meta: Option<&str>, spot_first: bool, max_fee: 
                         },
                         "metaAndAssetCtxs" => META.into(),
                         "perpDexs" => "[null]".into(),
-                        "userAbstraction" => "\"disabled\"".into(),
+                        "userAbstraction" => format!("\"{mode}\""),
                         "maxBuilderFee" => max_fee.into(),
                         "userFees" => r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#.into(),
                         "clearinghouseState" => STATE.into(),
@@ -289,6 +297,19 @@ fn merged_spot_publishes_each_coins_free_amount_apart_from_perp_margin() {
         serde_json::json!({"USDC": {"total": 500.0, "used": 450.0, "free": 50.0, "upnl": 0.0}})
     );
     assert_eq!(*r.e.store().balance(), perp);
+}
+
+#[test]
+fn spot_free_amounts_publish_when_the_spot_read_answers_before_the_perp_balance() {
+    for mode in ["disabled", "unifiedAccount"] {
+        let r = run_as(mode, true, Some(SPOT_META), "spotClearinghouseState", "30");
+        let info: Value =
+            serde_json::from_str(r.e.store().balance_info_json().expect(mode)).unwrap();
+        assert_eq!(
+            info["spotCollateralCurrencies"]["UBTC"]["free"], 0.4,
+            "{mode}"
+        );
+    }
 }
 
 #[test]
