@@ -25,7 +25,11 @@ export const MAX_ORDER_NOTIONAL = 100;
 export const MAX_CASE_NOTIONAL = 200;
 /** Above the venue's $10 minimum with room for a price move while the order is built. */
 const MIN_NOTIONAL = 12;
-const PARTIAL_NOTIONAL = 60;
+/** As large as the caps allow, stop price included: more of a level is left to rest. */
+const PARTIAL_NOTIONAL = 88;
+/** Scans without a usable market before a case gives up; a scan is not an attempt. */
+const EMPTY_SCANS = 10;
+const SCAN_MS = 15_000;
 const READ_MS = 1_000;
 /** `activeAssetData` and the open-order lists weigh 20 each of 1,200 a minute, shared with the engine. */
 const HEAVY_READ_MS = 3_000;
@@ -50,6 +54,7 @@ export const CHECKS = {
   'cancel-live-stop': 'A plain cancel of a live attached stop whose level has filled',
   'flat-attached': 'What happens to a live attached stop when the position goes flat',
   'cancel-partial': 'What happens to the stop when a partly filled level is cancelled',
+  'attached-fires': 'An attached stop fires once its level has filled, in part or whole',
   'remainder-when-stop-fires': "What happens to a partly filled level's remainder when its stop fires",
   'late-fill-stop': 'An untouched level filling with mark already past its stop: does the stop fire at once',
 };
@@ -60,7 +65,7 @@ export const CASES = {
   ladder: ['several-levels', 'order-limit-count'],
   fills: ['stop-after-partial', 'stop-after-full', 'attached-live', 'cancel-live-stop', 'flat-attached'],
   'partial-cancel': ['cancel-partial'],
-  'stop-fires': ['remainder-when-stop-fires'],
+  'stop-fires': ['attached-fires', 'remainder-when-stop-fires'],
   'late-fill': ['late-fill-stop'],
 };
 
@@ -106,6 +111,8 @@ export function readStatus(answer) {
   return { found: true, state, at: answer.order.statusTimestamp, oid: row.oid, cloid: row.cloid ?? undefined, size, left,
     filled: state === 'filled' ? size : Math.max(0, size - left),
     trigger: Number(row.triggerPx) || undefined, isTrigger: Boolean(row.isTrigger), reduceOnly: Boolean(row.reduceOnly),
+    // The venue calls a waiting stop `open` too (live, 2026-12-22), so its own wording is kept.
+    condition: row.triggerCondition, kind: row.orderType,
     children: (row.children ?? []).map((child) => child.cloid).filter(Boolean) };
 }
 /** Open orders with each level's waiting children listed after it, once each. */
@@ -146,6 +153,9 @@ export function createReads({ request, origin, user, sleep = delay }) {
     status: async (cloid) => readStatus(await info({ type: 'orderStatus', user, oid: cloid })),
     frontendOrders: () => info({ type: 'frontendOpenOrders', user }),
     openOrders: () => info({ type: 'openOrders', user }),
+    /** What an order traded. A cancelled order's `sz` does not say. */
+    traded: async (oid) => (await info({ type: 'userFills', user })).filter((fill) => fill.oid === oid)
+      .reduce((total, fill) => total + Number(fill.sz), 0),
     rateLimit: () => info({ type: 'userRateLimit', user }),
     positions: async () => (await info({ type: 'clearinghouseState', user })).assetPositions
       .map(({ position }) => ({ coin: position.coin, size: Number(position.szi), entry: Number(position.entryPx) }))
@@ -319,9 +329,16 @@ async function choose(reads, pick, count) {
 /** A market whose best ask one small order can take whole, leaving a remainder resting. */
 export function thinAsk(rows, { stopBelowAsk = false } = {}) {
   return rows.map((row) => ({ ...row, askNotional: row.ask.price * row.ask.size }))
-    .filter((row) => row.askNotional >= MIN_NOTIONAL && row.askNotional + 2 * MIN_NOTIONAL <= MAX_ORDER_NOTIONAL &&
+    .filter((row) => row.askNotional >= MIN_NOTIONAL && row.askNotional + MIN_NOTIONAL <= PARTIAL_NOTIONAL &&
       (!stopBelowAsk || row.mark < priceDown(row.ask.price - tickOf(row.ask.price, row.szDecimals), row.szDecimals)))
     .sort((a, b) => a.askNotional - b.askNotional)[0];
+}
+/** Quiet markets, least traded first, with room for a level that is alone at the best bid. */
+export function quietBids(rows) {
+  return rows.flatMap((row) => {
+    const level = priceUp(row.bid.price + tickOf(row.bid.price, row.szDecimals), row.szDecimals);
+    return level < row.ask.price ? [{ ...row, level }] : [];
+  }).sort((a, b) => a.volume - b.volume);
 }
 /** A market with room between mark and ask for a level whose stop sits just under mark. */
 export function wideSpread(rows) {
@@ -337,7 +354,7 @@ export function wideSpread(rows) {
 
 // ---------------------------------------------------------------- the run
 
-export async function runGridProof({ port, reads, coin = 'ETH', cases = Object.keys(CASES), attempts = 6, waitMs = 120_000,
+export async function runGridProof({ port, reads, coin = 'ETH', cases = Object.keys(CASES), attempts = 10, waitMs = 120_000,
   write = () => {}, signal, sleep = delay, now = () => Date.now(), mint = mintCloid }) {
   const results = new Map(cases.flatMap((name) => CASES[name]).map((id) => [id,
     { id, requirement: CHECKS[id], status: 'unproven', answer: 'not observed', evidence: [] }]));
@@ -407,6 +424,8 @@ export async function runGridProof({ port, reads, coin = 'ETH', cases = Object.k
     else if (venue.found) settle(id, 'failed', `the venue finds it (${venue.state}), the SDK lookup does not`, evidence);
     else settle(id, 'failed', `not found (${venue.state})`, evidence);
   };
+  /** After a lost reply the engine holds new orders until it has read the account afresh. */
+  const reconnect = async () => { await port.stop(); await port.start(); };
   const ours = (row) => row.cloid !== undefined && port.sent.has(row.cloid);
   const cancelLevel = async (market, cloid) => {
     const row = await reads.status(cloid);
@@ -501,6 +520,7 @@ export async function runGridProof({ port, reads, coin = 'ETH', cases = Object.k
         const placed = await place({ coin: market.coin, type: 'limit', side: 'buy', price, amount: sizeFor(MIN_NOTIONAL, price, market.szDecimals) }, { drop });
         foundBy(`limit-found${suffix}`, await lookups(market.coin, placed.cloid), { reply: placed.reply, sends: port.sent.get(placed.cloid)?.sends });
         await cancelLevel(market.coin, placed.cloid);
+        if (drop) await reconnect();
       }
       quoted = await quote(market);
       const half = sizeFor(MIN_NOTIONAL * 1.05, quoted.bid.price, market.szDecimals);
@@ -511,10 +531,12 @@ export async function runGridProof({ port, reads, coin = 'ETH', cases = Object.k
           amount: sum(half, half, market.szDecimals), reduceOnly: true }, { drop });
         stops.push(placed.cloid);
         foundBy(`stop-found${drop ? '-dropped' : ''}`, await lookups(market.coin, placed.cloid), { reply: placed.reply, sends: port.sent.get(placed.cloid)?.sends });
+        if (drop) await reconnect();
       }
       for (const drop of [false, true]) {
         const placed = await place({ coin: market.coin, type: 'market', side: 'sell', amount: half, near: quoted.bid.price, reduceOnly: true }, { drop });
         foundBy(`close-found${drop ? '-dropped' : ''}`, await lookups(market.coin, placed.cloid), { reply: placed.reply, sends: port.sent.get(placed.cloid)?.sends });
+        if (drop) await reconnect();
       }
       await flatStops('flat-standing', market, stops);
     },
@@ -563,9 +585,9 @@ export async function runGridProof({ port, reads, coin = 'ETH', cases = Object.k
     },
 
     async fills(market) {
-      for (let attempt = 0; attempt < attempts && wants(...CASES.fills); attempt++) {
-        const quoted = await quote(market);
-        const placed = await place(level(quoted, quoted.bid.price, down(quoted, 0.04), attempt < attempts / 2 ? PARTIAL_NOTIONAL : MIN_NOTIONAL * 2));
+      const watch = async (quoted, price, notional) => {
+        const placed = await place(level(quoted, price, down(quoted, 0.04), notional));
+        if (placed.reply === 'rejected' || placed.reply === 'notSent') return;
         const child = childOf(placed);
         await port.stop();
         const connected = () => port.connected;
@@ -575,7 +597,7 @@ export async function runGridProof({ port, reads, coin = 'ETH', cases = Object.k
             const stop = await childState(child), again = await reads.status(placed.cloid);
             // The level must still be part-filled after the stop was read.
             if (OPEN.has(again.state) && again.filled < again.size) settle('stop-after-partial', 'shown',
-              OPEN.has(stop.state) && stop.state !== 'waitingForFill' ? `live for ${stop.size === row.size ? "the level's full size" : 'another size'}`
+              OPEN.has(stop.state) && stop.state !== 'waitingForFill' ? `open for ${stop.size === row.size ? "the level's full size" : 'another size'}`
                 : `not live (${stop.state})`, { level: again, stop, connected: connected() });
           }
           return !OPEN.has(row.state) && row;
@@ -583,111 +605,114 @@ export async function runGridProof({ port, reads, coin = 'ETH', cases = Object.k
         if (filled?.state === 'filled') {
           const stop = await childState(child);
           const lives = OPEN.has(stop.state) && stop.state !== 'waitingForFill';
-          settle('stop-after-full', lives ? 'shown' : 'failed', lives ? `live for ${stop.size === filled.size ? "the level's full size" : 'another size'}`
+          settle('stop-after-full', lives ? 'shown' : 'failed', lives ? `open for ${stop.size === filled.size ? "the level's full size" : 'another size'}`
             : `not live (${stop.state})`, { level: filled, stop, connected: connected() });
           await port.start();
           if (lives) {
-            foundBy('attached-live', await lookups(market.coin, child), markerOf(child));
+            foundBy('attached-live', await lookups(quoted.coin, child), markerOf(child));
             if (wants('cancel-live-stop')) {
-              const ended = await cancelLevel(market.coin, child);
-              const still = await positionOn(market.coin);
+              const ended = await cancelLevel(quoted.coin, child);
+              const still = await positionOn(quoted.coin);
               settle('cancel-live-stop', OPEN.has(ended.state) ? 'failed' : 'shown', OPEN.has(ended.state) ? 'the stop stayed' : `cancelled (${ended.state})`,
                 { stop: ended, position: still });
             } else if (wants('flat-attached')) {
-              const size = await positionOn(market.coin);
+              const size = await positionOn(quoted.coin);
               if (size > 0) {
-                await place({ coin: market.coin, type: 'market', side: 'sell', amount: size, near: quoted.bid.price, reduceOnly: true });
-                await flatStops('flat-attached', market, [child]);
+                await place({ coin: quoted.coin, type: 'market', side: 'sell', amount: size, near: quoted.bid.price, reduceOnly: true });
+                await flatStops('flat-attached', quoted, [child]);
               }
             }
           }
         }
+      };
+      const others = CASES.fills.filter((id) => id !== 'stop-after-partial');
+      for (let attempt = 0; attempt < attempts && wants(...others); attempt++) {
+        const quoted = await quote(market);
+        await watch(quoted, quoted.bid.price, MIN_NOTIONAL * 2);
         if (!await clean(market)) refuse('cleanup-incomplete');
       }
+      // A busy market fills a level this small in one trade. A quiet one trades in smaller pieces.
+      await forced((rows, tries) => { const quiet = quietBids(rows); return quiet[tries % quiet.length]; },
+        () => wants('stop-after-partial'), (quiet) => watch(quiet, quiet.level, PARTIAL_NOTIONAL));
     },
 
-    async 'partial-cancel'() {
-      for (let attempt = 0; attempt < attempts && wants('cancel-partial'); attempt++) {
-        const market = await choose(reads, (rows) => thinAsk(rows), 100);
-        if (!market) { await pause(5_000); continue; }
-        active = market;
-        const placed = await place(crossing(market, down(market, 0.04)));
-        const part = await until(async () => { const row = await reads.status(placed.cloid); return row.filled > 0 && row; }, 5_000, 300);
-        if (part && OPEN.has(part.state) && part.filled < part.size) {
-          const ended = await cancelLevel(market.coin, placed.cloid);
-          if (!OPEN.has(ended.state) && ended.state !== 'filled') {
-            await pause(3_000);
-            const stop = await reads.status(childOf(placed)), size = await positionOn(market.coin);
-            const lives = OPEN.has(stop.state);
-            if (size > 0) settle('cancel-partial', 'shown', lives ? `the stop stays (${stop.state})` : `the stop is removed (${stop.state}); the filled part is unprotected`,
-              { level: ended, stop, position: size });
-          }
-        }
-        if (!await clean(market)) refuse('cleanup-incomplete');
-      }
-    },
+    'partial-cancel': () => forced((rows) => thinAsk(rows), () => wants('cancel-partial'), async (market) => {
+      const placed = await place(crossing(market, down(market, 0.04)));
+      // When the ask has gone the level rests at the best bid, where it can still part-fill.
+      const part = await until(async () => { const row = await reads.status(placed.cloid); return (row.filled > 0 || !OPEN.has(row.state)) && row; }, 60_000, 500);
+      if (!part || !OPEN.has(part.state) || part.filled >= part.size) { record('no-partial', { level: part }); return; }
+      const ended = await cancelLevel(market.coin, placed.cloid);
+      if (OPEN.has(ended.state) || ended.state === 'filled') { record('no-partial', { level: ended }); return; }
+      await pause(3_000);
+      const stop = await reads.status(childOf(placed)), size = await positionOn(market.coin);
+      if (size > 0) settle('cancel-partial', 'shown', OPEN.has(stop.state) ? `the stop stays (${stop.state})`
+        : `the stop is removed (${stop.state}); the filled part is unprotected`, { level: ended, stop, position: size });
+    }),
 
-    async 'stop-fires'() {
-      for (let attempt = 0; attempt < attempts && wants('remainder-when-stop-fires'); attempt++) {
-        const market = await choose(reads, (rows) => thinAsk(rows, { stopBelowAsk: true }), 100);
-        if (!market) { await pause(5_000); continue; }
-        active = market;
-        const tick = tickOf(market.ask.price, market.szDecimals);
-        const placed = await place(crossing(market, priceDown(market.ask.price - tick, market.szDecimals)));
-        const child = childOf(placed);
-        const fired = await until(async () => { const row = await reads.status(child); return ['triggered', 'filled'].includes(row.state) && row; }, 20_000, 300);
-        const atFire = fired && await reads.status(placed.cloid);
-        if (atFire && atFire.filled > 0 && atFire.filled < atFire.size) {
-          await pause(3_000);
-          const rest = await reads.status(placed.cloid);
-          // A remainder that filled before this read says nothing about what the venue did to it.
-          if (rest.state !== 'filled') settle('remainder-when-stop-fires', 'shown', OPEN.has(rest.state) ? 'the remainder keeps resting with no stop'
-            : `the venue ends the remainder (${rest.state})`, { level: rest, stop: await reads.status(child), position: await positionOn(market.coin) });
-        } else record('no-partial-at-fire', { level: atFire ?? await reads.status(placed.cloid), stop: await reads.status(child) });
-        if (!await clean(market)) refuse('cleanup-incomplete');
-      }
-    },
+    'stop-fires': () => forced((rows) => thinAsk(rows, { stopBelowAsk: true }), () => wants('remainder-when-stop-fires'), async (market) => {
+      const tick = tickOf(market.ask.price, market.szDecimals);
+      const placed = await place(crossing(market, priceDown(market.ask.price - tick, market.szDecimals)));
+      const child = childOf(placed);
+      const fired = await until(async () => { const row = await reads.status(child); return ['triggered', 'filled'].includes(row.state) && row; }, 20_000, 500);
+      if (!fired) { record('stop-not-fired', { level: await reads.status(placed.cloid), stop: await reads.status(child) }); return; }
+      const atFire = await reads.traded((await reads.status(placed.cloid)).oid);
+      settle('attached-fires', 'shown', 'it fires', { stop: fired, levelTraded: atFire });
+      await pause(3_000);
+      const rest = await reads.status(placed.cloid), traded = await reads.traded(rest.oid);
+      // The venue ends a remainder with a state of its own, and its `sz` then hides the partial
+      // fill, so the fills decide. A remainder that filled says nothing about what was done to it.
+      if (traded > 0 && traded < rest.size && rest.state !== 'filled') settle('remainder-when-stop-fires', 'shown',
+        OPEN.has(rest.state) ? 'the remainder keeps resting with no stop' : `the venue ends the remainder (${rest.state})`,
+        { level: rest, traded, stop: await reads.status(child), position: await positionOn(market.coin) });
+      else record('no-partial-at-fire', { level: rest, traded });
+    }),
 
-    async 'late-fill'() {
-      for (let attempt = 0; attempt < attempts && wants('late-fill-stop'); attempt++) {
-        const market = await choose(reads, wideSpread, 40);
-        if (!market) { await pause(5_000); continue; }
-        active = market;
-        const placed = await place(level(market, market.level, market.stop, MIN_NOTIONAL));
-        const child = childOf(placed);
-        let passed = false;
-        const first = await until(async () => {
-          const mark = await reads.mark(market.coin), row = await reads.status(placed.cloid);
-          if (row.filled > 0 || !OPEN.has(row.state)) return row;
-          passed = mark <= market.stop;
-          return undefined;
-        }, waitMs, HEAVY_READ_MS);
-        if (first?.filled > 0 && passed) {
-          let held = 0;
-          const fired = await until(async () => {
-            const stop = await reads.status(child);
-            if (['triggered', 'filled'].includes(stop.state)) return stop;
-            held = await reads.mark(market.coin) <= market.stop ? held + 1 : 0;
-            return held >= 5 && stop;
-          }, 40_000, HEAVY_READ_MS);
-          const stop = fired || await reads.status(child);
-          if (['triggered', 'filled'].includes(stop.state)) settle('late-fill-stop', 'shown', `the stop appears and fires, ${stop.at - first.at} ms after the fill`, { level: first, stop });
-          else if (held >= 5) settle('late-fill-stop', 'failed', `the stop did not fire (${stop.state})`, { level: first, stop });
-          else record('mark-recovered', { level: first, stop });
-        } else record('no-late-fill', { level: first ?? await reads.status(placed.cloid), passed });
-        if (!await clean(market)) refuse('cleanup-incomplete');
-      }
-    },
+    'late-fill': () => forced(wideSpread, () => wants('late-fill-stop'), async (market) => {
+      const placed = await place(level(market, market.level, market.stop, MIN_NOTIONAL));
+      if (placed.reply === 'rejected' || placed.reply === 'notSent') return;
+      const child = childOf(placed);
+      let passed = false;
+      const first = await until(async () => {
+        const mark = await reads.mark(market.coin), row = await reads.status(placed.cloid);
+        if (row.filled > 0 || !OPEN.has(row.state)) return row;
+        passed = mark <= market.stop;
+        return undefined;
+      }, waitMs, HEAVY_READ_MS);
+      if (!(first?.filled > 0 && passed)) { record('no-late-fill', { level: first ?? await reads.status(placed.cloid), passed }); return; }
+      let held = 0;
+      const fired = await until(async () => {
+        const stop = await reads.status(child);
+        if (['triggered', 'filled'].includes(stop.state)) return stop;
+        held = await reads.mark(market.coin) <= market.stop ? held + 1 : 0;
+        return held >= 5 && stop;
+      }, 40_000, HEAVY_READ_MS);
+      const stop = fired || await reads.status(child);
+      if (['triggered', 'filled'].includes(stop.state)) settle('late-fill-stop', 'shown', `the stop appears and fires, ${stop.at - first.at} ms after the fill`, { level: first, stop });
+      else if (held >= 5) settle('late-fill-stop', 'failed', `the stop did not fire (${stop.state})`, { level: first, stop });
+      else record('mark-recovered', { level: first, stop });
+    }),
   };
   /** Takes the whole best ask and leaves a remainder. Not post-only: a post-only level cannot be made to part-fill on demand. */
   const crossing = (market, stop) => ({ coin: market.coin, type: 'limit', side: 'buy', price: market.ask.price, stopLoss: stop,
-    amount: sum(market.ask.size, sizeFor(MIN_NOTIONAL, market.ask.price, market.szDecimals), market.szDecimals) });
+    amount: sizeFor(PARTIAL_NOTIONAL, market.ask.price, market.szDecimals) });
   const flatStops = async (id, market, cloids) => {
     if (!await until(async () => await positionOn(market.coin) === 0, SETTLE_MS)) return;
     await until(async () => (await Promise.all(cloids.map(reads.status))).every((row) => !OPEN.has(row.state)), SETTLE_MS);
     const stops = await Promise.all(cloids.map(reads.status));
     const states = [...new Set(stops.map((row) => row.state))].join(', ');
     settle(id, 'shown', stops.every((row) => !OPEN.has(row.state)) ? `the venue removes them (${states})` : `they stay (${states})`, { stops });
+  };
+
+  /** Runs `attempt` on a chosen market until its checks are settled, cleaning up after each. */
+  const forced = async (pick, wanted, attempt) => {
+    for (let tries = 0, empty = 0; tries < attempts && empty < EMPTY_SCANS && wanted();) {
+      const market = await choose(reads, (rows) => pick(rows, tries), 100);
+      if (!market) { empty++; await pause(SCAN_MS); continue; }
+      tries++;
+      active = market;
+      await attempt(market);
+      if (!await clean(market)) refuse('cleanup-incomplete');
+    }
   };
 
   let active, reason, cleaned = true;
@@ -728,7 +753,7 @@ export async function planGridProof({ reads, coin = 'ETH' }) {
   const brief = (row) => row && { coin: row.coin, bid: row.bid, ask: row.ask, mark: row.mark };
   return { coin, bid, ask, mark: market.mark, minimumSize: sizeFor(MIN_NOTIONAL, bid.price, market.szDecimals),
     caps: { order: MAX_ORDER_NOTIONAL, case: MAX_CASE_NOTIONAL },
-    'partial-cancel': brief(thinAsk(rows)), 'stop-fires': brief(thinAsk(rows, { stopBelowAsk: true })), 'late-fill': brief(wideSpread(rows)) };
+    'partial-cancel': brief(thinAsk(rows)), 'stop-fires': brief(thinAsk(rows, { stopBelowAsk: true })), 'late-fill': brief(wideSpread(rows)), 'post-only partial': brief(quietBids(rows)[0]) };
 }
 
 export function report({ checks, cleaned, reason }) {
@@ -742,7 +767,7 @@ export function report({ checks, cleaned, reason }) {
 export function proofArgs(args) {
   const { values } = parseArgs({ args, options: {
     live: { type: 'boolean' }, mainnet: { type: 'boolean' }, testnet: { type: 'boolean' }, 'credentials-stdin': { type: 'boolean' },
-    coin: { type: 'string', default: 'ETH' }, case: { type: 'string', multiple: true }, attempts: { type: 'string', default: '6' },
+    coin: { type: 'string', default: 'ETH' }, case: { type: 'string', multiple: true }, attempts: { type: 'string', default: '10' },
     'wait-seconds': { type: 'string', default: '120' }, out: { type: 'string' }, help: { type: 'boolean' },
   } });
   if (values.help) return { help: true };
@@ -765,7 +790,7 @@ export function scrubber(secretValues) {
 }
 
 const HELP = `yarn rust:grid-proof-hyperliquid (--mainnet|--testnet) [--live] [--credentials-stdin]
-  [--coin ETH] [--case <name>]... [--attempts 6] [--wait-seconds 120] [--out <private.jsonl>]
+  [--coin ETH] [--case <name>]... [--attempts 10] [--wait-seconds 120] [--out <private.jsonl>]
 Without --live it only reads public data and prints what it would trade.
 Cases: ${Object.keys(CASES).join(', ')}
 Exit: 0 all shown, 1 failed or refused, 2 cleanup incomplete, 3 something stayed unproven.`;

@@ -7,7 +7,7 @@ export function fakeHyperliquid({ coin = 'ETH', szDecimals = 4, bid = 2000, ask 
   // Behaviour switches, each a way the real venue might differ.
   partial = true, fillLevels = true, cancelKeepsStop = false, flatRemovesStops = true, waitingHasCloid = true,
   stopFires = true, remainderSurvives = true, dropStops = false, orphanStops = false, lateMark } = {}) {
-  const orders = new Map();
+  const orders = new Map(), fills = [];
   let nextOid = 1_000, position = 0, requests = 0;
   const market = { coin, szDecimals, bid, ask, bidSize, askSize, mark };
   const open = (order) => ['open', 'waitingForFill'].includes(order.state);
@@ -18,6 +18,7 @@ export function fakeHyperliquid({ coin = 'ETH', szDecimals = 4, bid = 2000, ask 
     for (const order of orders.values()) if (open(order) && order.reduceOnly && order.state === 'open') end(order, 'reduceOnlyCanceled');
   };
   const fill = (order, size) => {
+    fills.push({ oid: order.oid, sz: String(size), coin });
     order.left = round(order.left - size);
     position = round(position + (order.buy ? size : -size));
     if (order.left === 0) end(order, 'filled');
@@ -48,8 +49,10 @@ export function fakeHyperliquid({ coin = 'ETH', szDecimals = 4, bid = 2000, ask 
     }
     triggers();
   };
+  // As seen live, an order the venue ended reports its whole size as untraded.
+  const left = (order) => order.state.endsWith('anceled') ? order.size : order.left;
   const row = (order) => ({ coin, oid: order.oid, cloid: order.state === 'waitingForFill' && !waitingHasCloid ? null : order.cloid,
-    side: order.buy ? 'B' : 'A', limitPx: String(order.price), sz: String(order.left), origSz: String(order.size),
+    side: order.buy ? 'B' : 'A', limitPx: String(order.price), sz: String(left(order)), origSz: String(order.size),
     reduceOnly: order.reduceOnly, isTrigger: order.trigger !== undefined, triggerPx: String(order.trigger ?? 0), isPositionTpsl: false,
     orderType: order.trigger === undefined ? 'Limit' : 'Stop Market', tif: order.tif ?? null, timestamp: 1, triggerCondition: 'N/A',
     children: [...orders.values()].filter((child) => child.parent === order.oid && open(child)).map(row) });
@@ -102,6 +105,7 @@ export function fakeHyperliquid({ coin = 'ETH', szDecimals = 4, bid = 2000, ask 
       case 'clearinghouseState': return body.dex ? { ...state(), assetPositions: [] } : state();
       case 'l2Book': return { coin, time: Date.now(), levels: [[{ px: String(market.bid), sz: String(bidSize), n: 1 }], [{ px: String(market.ask), sz: String(askSize), n: 1 }]] };
       case 'activeAssetData': return { user: body.user, coin, markPx: String(market.mark), leverage: { type: 'cross', value: 10 }, maxTradeSzs: ['100', '100'], availableToTrade: ['1000', '1000'] };
+      case 'userFills': return fills;
       case 'userRateLimit': return { cumVlm: '0', nRequestsUsed: requests, nRequestsCap: 10_000 };
       case 'perpDexs': return [null];
       case 'spotMetaAndAssetCtxs': return [{ universe: [], tokens: [] }, []];

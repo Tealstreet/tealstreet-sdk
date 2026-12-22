@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CASES, CHECKS, MARKER, MAX_ORDER_NOTIONAL, createReads, flattenOrders, mintCloid, priceDecimals, priceDown, priceUp, proofArgs,
+import { CASES, CHECKS, MARKER, MAX_ORDER_NOTIONAL, createReads, flattenOrders, mintCloid, priceDecimals, priceDown, priceUp, proofArgs, quietBids,
   readStatus, report, runGridProof, scrubber, sizeFor, tapWrites, thinAsk, tickOf, wideSpread } from './grid-proof-hyperliquid.mjs';
 import { PROOF_USER, fakeHyperliquid } from './grid-proof-venue.mjs';
 
 /** Runs the cases with a virtual clock and a port that speaks the venue's wire directly. */
 async function prove(options, { cases, signal, attempts = 3, onPlace } = {}) {
   const venue = fakeHyperliquid(options), rows = [];
-  let clock = 0, connected = false, dropped = false;
+  let clock = 0, connected = false, dropped = false, held = false;
   const sent = new Map(), connectedAtFill = [];
   const reads = createReads({ origin: 'https://venue.invalid', user: PROOF_USER, sleep: async () => {},
     request: async ({ url, body }) => ({ status: 200, body: JSON.stringify(venue.answer(new URL(url).pathname, JSON.parse(body))) }) });
@@ -15,9 +15,11 @@ async function prove(options, { cases, signal, attempts = 3, onPlace } = {}) {
     stop_market: (o) => ({ trigger: { isMarket: true, triggerPx: String(o.price), tpsl: 'sl' } }) };
   const port = {
     sent, dropNext() { dropped = true; }, get connected() { return connected; },
-    async start() { connected = true; }, async stop() { connected = false; },
+    async start() { connected = true; }, async stop() { connected = held = false; },
     async place(order) {
       assert.ok(connected);
+      // The engine's own rule after a lost reply: nothing new until it reads the account afresh.
+      if (held) throw Object.assign(new Error('An earlier order has not been confirmed'), { outcome: 'notSent' });
       onPlace?.(order);
       const buy = order.side === 'buy', price = order.type === 'market' ? venue.market.mark * (buy ? 1.05 : 0.95) : order.price;
       const wires = [{ a: 0, b: buy, p: String(price), s: String(order.amount), r: Boolean(order.reduceOnly), t: kinds[order.type](order), c: order.clientOrderId }];
@@ -25,7 +27,7 @@ async function prove(options, { cases, signal, attempts = 3, onPlace } = {}) {
         t: { trigger: { isMarket: true, triggerPx: String(order.stopLoss), tpsl: 'sl' } }, c: mintCloid() });
       for (const wire of wires) sent.set(wire.c, { cloid: wire.c, sends: 1, parent: wire === wires[0] ? undefined : wires[0].c });
       const { statuses } = venue.answer('/exchange', { action: { type: 'order', orders: wires, grouping: wires.length > 1 ? 'normalTpsl' : 'na' } }).response.data;
-      if (dropped) { dropped = false; throw Object.assign(new Error('lost'), { outcome: 'unknown' }); }
+      if (dropped) { dropped = false; held = true; throw Object.assign(new Error('lost'), { outcome: 'unknown' }); }
       if (statuses[0].error) throw Object.assign(new Error(statuses[0].error), { outcome: 'rejected' });
     },
     async cancel(orders) { venue.answer('/exchange', { action: { type: 'cancel', cancels: orders.map(({ oid }) => ({ o: oid })) } }); },
@@ -73,6 +75,12 @@ test('market choice needs a small best ask, and a stop that is not yet past', ()
   const wide = wideSpread([{ ...row, mark: 0.157 }]);
   assert.ok(wide.stop < 0.157 && wide.stop < wide.level && wide.level < row.ask.price && wide.level > row.bid.price);
   assert.equal(wideSpread([{ ...row, bid: { price: 0.15717, size: 1 } }]), undefined);
+});
+
+test('a quiet market leaves room for a level alone at the best bid', () => {
+  const row = { coin: 'A', szDecimals: 0, volume: 2, bid: { price: 0.15695, size: 1 }, ask: { price: 0.15718, size: 1 } };
+  const picked = quietBids([row, { ...row, coin: 'B', volume: 1 }, { ...row, coin: 'C', ask: { price: 0.15696, size: 1 } }]);
+  assert.deepEqual(picked.map(({ coin, level }) => [coin, level]), [['B', 0.15696], ['A', 0.15696]]);
 });
 
 test('a venue answer is read without inventing an order', () => {
