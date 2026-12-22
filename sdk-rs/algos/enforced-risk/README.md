@@ -17,6 +17,12 @@ happen in later TEAL-657 rows.
 | `cli_gate.rs`, `port.rs`                                                                | `packages/cli-core/src/order/enforcedRisk/` (`gateCliAlgoStart` and its book)                            |
 | `host/`                                                                                 | the web host's `apps/web/src/order/enforcedRisk{Opening,AutoStop,AutoStopState,AutoStopExclusion}.ts`    |
 
+`stop_trigger::auto_stop_trigger` is the one choice of an Auto SL stop's trigger source (TEAL-755):
+mark wherever the venue's exchange metadata lists it, else none, keeping the venue's default
+(after safe-cex `resolveEnforcedRiskStopTrigger`). Hosts send it as `sl_trigger_type`.
+KuCoin Futures is excepted (`MARK_UNMAINTAINABLE`): its mark goes stale without an open book, which a
+mark stop's amend refuses. The TypeScript resolver has no such exception and still picks mark there. Auto SL prices still reference last (`ticker_last`), not the trigger source.
+
 `decide_stop_edit` and `decide_opening_amend` judge captured stop terms and resting-entry amends.
 Both preserve the TypeScript decisions, including snap prices, capped sizes, cancellation advice
 and warning metadata. The `decideStopEdit` and `decideOpeningAmend` parity families exercise
@@ -110,7 +116,10 @@ trade-room `refused` at the floor's own price, where the floor puts the open tra
 past its max loss. That `refused` is still decided on the real book, the trader's
 stops put back, and the host words it `auto_no_fit_distance` only where the gate
 refuses there. A floor `noFit` is final and worded the same; without the field,
-`auto_no_fit` and the gate's own wording stay.
+`auto_no_fit` and the gate's own wording stay. Either way the host first checks that
+one lot fits on the real book with its stop one tick past every entry the search walks
+past (`auto_stop_entry_prices`: working entries, extra entries and the order's legs),
+so a resting entry deeper than the order cannot hide the floor (TEAL-858).
 
 The seeded Auto SL parity cases explicitly use the legacy tick bound. Both
 harnesses supply a positive distance small enough to leave that bound in force.
@@ -130,3 +139,16 @@ clamps to the floor. An add that fits its max loss at the floor, but whose
 floor lies past the liquidation buffer, answers `liquidation` and is not sized
 down. An add too large for its max loss at the floor is a `noFit` first and is
 capped as usual.
+
+### Auto SL resize amounts
+
+`host::maintainer::placement_amount_of` converts a sized stop's native target back to the amount
+its amend sends. On KuCoin Futures that amount is the replacement's total contracts, so the
+order's filled contracts (`filled / contract_size`, as the venue's replacement subtracts them) are
+added back. A stop with fills and no known multiplier refuses the resize (TEAL-866). The web's
+`placementAmountOf` can still convert there from `filledInPlacementUnits`, which the crate's
+`Order` does not carry. Every other venue scales by the row's own native ratio.
+
+KuCoin auto stops are Whole today, so the maintainer never computes this amount for KuCoin. If
+they become Sized, the venue's protective preflight still refuses to replace a partly filled stop
+before cancelling it; this keeps the amount right for the stops it does replace.

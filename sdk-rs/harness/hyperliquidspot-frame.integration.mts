@@ -66,7 +66,32 @@ test('compiled Hyperliquid Spot keeps accepted native IDs for cancel and validat
     const writes = r.requests.filter((request) => new URL(request.url).pathname === '/exchange').map((request) => JSON.parse(request.body).action);
     assert.deepEqual(writes[1], { type: 'cancel', cancels: [{ a: 10001, o: 901 }] });
     assert.equal(writes[0].orders[0].r, false);
+    // A spot order never needs the approval, and this account confirms none (TEAL-950).
     assert.equal(writes[0].builder, undefined);
+  } finally { r.dispose(); }
+});
+// A sell only reduces, and a standalone spot account never confirms an approval at startup.
+test('compiled Hyperliquid Spot sells without the builder', async () => {
+  const r = rig();
+  try {
+    await r.start();
+    await r.command({ op: 'placeOrders', orders: [{ symbol: 'PURR/USDC', type: 'limit', side: 'sell', amount: 0.25, price: 110 }] });
+    const [write] = r.requests.filter((request) => new URL(request.url).pathname === '/exchange').map((request) => JSON.parse(request.body).action);
+    assert.equal(write.orders[0].b, false);
+    assert.equal(write.builder, undefined);
+  } finally { r.dispose(); }
+});
+// A spot buy's cancel-then-replace amend reads no approval and is never refused for one.
+test('compiled Hyperliquid Spot amends an unapproved buy without the builder', async () => {
+  const r = rig();
+  try {
+    await r.start();
+    await r.command({ op: 'placeOrders', orders: [{ symbol: 'PURR/USDC', type: 'limit', side: 'buy', amount: 0.25, price: 90 }] });
+    await r.command({ op: 'amendOrder', id: '901', price: 101 });
+    const writes = r.requests.filter((request) => new URL(request.url).pathname === '/exchange').map((request) => JSON.parse(request.body).action);
+    assert.deepEqual(writes.map((action) => action.type), ['order', 'cancel', 'order']);
+    assert.equal(writes[2].builder, undefined);
+    assert.equal(r.requests.some((request) => request.body?.includes('maxBuilderFee')), false);
   } finally { r.dispose(); }
 });
 // Above the 100 mid an amend may execute, so it cancels then replaces.

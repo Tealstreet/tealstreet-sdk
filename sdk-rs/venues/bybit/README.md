@@ -477,3 +477,15 @@ larger than the position flattened it, and in the same millisecond Bybit deactiv
 became, a Partial stop set through trading-stop and the Full `StopLoss`. A standalone
 reduce-only `Stop` survived, as did both resting limit buys, one of them still carrying its
 attached Partial stop: an unfilled entry's stop is an order attribute until it fills.
+
+## No stop-loss on an order (TEAL-963)
+
+Bybit sends an order's `stopLoss` as `""` or `"0"` when it has none. The mapper marks
+that row `OrderExtra::stop_loss_absent` (ORDERS trigger-word bit 19), and the frame
+reader publishes it as an own `stopLoss: undefined`, which Max loss per trade's venue
+read takes as "this entry has no stop" rather than "not reported". An absent field, a
+priced stop (which becomes the `__stop_loss` leg) and every HyroTrader row stay unmarked.
+The writer never sends the bit beside a stop price or a working `__stop_loss` leg: a
+clearing frame may be an older one, and only a census removes the leg. It covers Bybit linear, inverse, spot, Demo and
+the `paper` venue, which share this mapper. Web's `orderWithStopEvidence` read the same
+fact from `info.stopLoss`, which Rust rows do not carry.
