@@ -3579,6 +3579,15 @@ impl crate::engine::IoCore {
         })
     }
 
+    /// Whether a managed request of `owner` is signing now. Its guards were taken from the
+    /// observers present when it began, and the host may hold them apart (`take_signing_authority`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn signing_for(&self, owner: Owner) -> bool {
+        self.managed_http.values().any(|managed| {
+            managed.lifecycle.context().owner() == owner && managed.lifecycle.is_signing()
+        })
+    }
+
     #[inline(never)]
     fn activate_http_signing(
         &mut self,

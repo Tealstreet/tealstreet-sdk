@@ -855,6 +855,36 @@ fn a_resident_owns_an_id_only_on_the_symbol_and_side_it_placed() {
     );
 }
 
+// Rust only (#4464 CodeRabbit): on a venue whose ids repeat across symbols, two resident stops
+// sharing an id are two stops: the second never moves the first's scope away, so both stay its
+// own, and the id on a third symbol is still scoped elsewhere. The control is one stop.
+#[test]
+fn a_resident_owns_one_id_on_each_symbol_it_placed_it() {
+    let mut resident = state().resident();
+    let own = untagged(stop("77", 57_000.0));
+    let second = Order {
+        symbol: "ETHUSDT".into(),
+        ..own.clone()
+    };
+    let third = Order {
+        symbol: "SOLUSDT".into(),
+        ..own.clone()
+    };
+    resident.remember_own_auto_stop_on("77", ACCOUNT, SYMBOL, PositionSide::Long, T0);
+    assert!(
+        !resident.owns_auto_stop(&second, &[], ACCOUNT, T0),
+        "control: scoped to the first"
+    );
+    resident.remember_own_auto_stop_on("77", ACCOUNT, "ETHUSDT", PositionSide::Long, T0 + 1.0);
+    assert!(
+        resident.owns_auto_stop(&own, &[], ACCOUNT, T0 + 1.0),
+        "the first stays its own"
+    );
+    assert!(resident.owns_auto_stop(&second, &[], ACCOUNT, T0 + 1.0));
+    assert!(!resident.owns_auto_stop(&third, &[], ACCOUNT, T0 + 1.0));
+    assert_eq!(resident.scoped_own_stops(ACCOUNT).count(), 2);
+}
+
 // Rust only (#4464 review A3): an id scoped to another symbol drops only its ownership there, never
 // a disown: a tagged stop the trader took under a colliding id stays the trader's.
 #[test]

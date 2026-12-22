@@ -683,6 +683,45 @@ mod planned_execution {
         }
     }
 
+    /// #4464 CodeRabbit: a command with a host authority that would join while the shared write is
+    /// signing is refused, since the signature's guards were taken before it joined and its
+    /// revocation could return while the signature is made. The controls: a joiner without an
+    /// authority still joins, and one with an authority joins before signing begins.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_joiner_with_an_authority_is_refused_while_the_shared_write_signs() {
+        for (authorized, signing) in [(true, true), (false, true), (true, false)] {
+            let host = crate::test_support::Revocable::default();
+            let mut e = crate::test_support::seeded_engine(Shared::default());
+            e.start(0.);
+            command(&mut e, 0., FOUNDER);
+            let tokens = prepared(&e.drain_actions().collect::<Vec<_>>());
+            if signing {
+                e.http_prepared(
+                    1.,
+                    tokens[0],
+                    Prepared {
+                        id: tokens[0].attempt().request.0,
+                        expires_at: None,
+                    },
+                );
+                let actions = e.drain_actions().collect::<Vec<_>>();
+                assert!(actions.iter().any(|a| matches!(a, Action::Sign { .. })));
+            }
+            if authorized {
+                assert!(e.set_command_authority(1., LATE, host.authority()));
+            }
+            command(&mut e, 1., LATE);
+            let joined = e.venue.joined.last().unwrap();
+            if authorized && signing {
+                assert_eq!(joined, &Err(Error::State));
+                assert!(host.revoke(), "it holds no guard, and it rides nothing");
+            } else {
+                assert!(joined.is_ok(), "authorized={authorized} signing={signing}: {joined:?}");
+            }
+        }
+    }
+
     #[test]
     fn followers_receive_the_founders_one_write_and_single_projection() {
         let (mut e, token, _) = shared_write(&[FOLLOWER]);

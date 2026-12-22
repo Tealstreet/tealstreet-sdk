@@ -294,6 +294,20 @@ impl crate::engine::CoreCx<'_> {
         if self.io.core.request_contexts.tracked_owner(root) {
             return Err(Error::Invalid);
         }
+        // #4464 CodeRabbit: a joiner with a host send authority holds no guard of a signature
+        // already begun, so its revocation could return while that signature is made
+        #[cfg(not(target_arch = "wasm32"))]
+        if let crate::request_context::Owner::Command { id, .. } = root.owner()
+            && self
+                .io
+                .core
+                .request_contexts
+                .command_authority(id)
+                .is_some()
+            && self.io.core.signing_for(execution.0.owner())
+        {
+            return Err(Error::State);
+        }
         self.sweep_executions();
         let joined =
             self.io

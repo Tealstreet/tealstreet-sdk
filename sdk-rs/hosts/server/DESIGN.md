@@ -1722,8 +1722,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   from its hold on. While a write waits, a joiner (one that maintains Auto SL itself included) and a
   stop are answered with the writer the resident acts as (a stop sends nothing until then); the
   change goes out once that write
-  settles, after its hold is recorded and the holds record (`auto-stop-owned`) published, so a page
-  told `client` knows the resident's stop. It says `client` on every exit: a stop, and a panic (the
+  settles, after its hold is recorded and the holds record (`auto-stop-owned`) published, so the
+  record that names the resident's stop goes out before a page is told `client`. A page knows the
+  stop from it only once clients read that record (TEAL-918, below). It says `client` on every exit: a stop, and a panic (the
   algo host's task guard); an abort (dropping the resident: an algo host dispose or router fence)
   says it at once, even with a write unanswered, since nothing runs after it. A standing-down
   client stops its own maintainer while it reads `resident`, and holds back after each init or
@@ -1736,7 +1737,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   but waits `TAKEOVER_SETTLE` (2 s, the web's takeover settle) from that moment before its next
   write, so a placement that client had in flight shows first. A holder released or parked on a
   socket close wakes it, so the settle usually starts then; a departure it hears during a write, or
-  one with no wake (a detach), is seen at its next read.
+  one with no wake (a detach), is seen at its next read. A maintaining client that joins, queues
+  its own stop and leaves after a write's settle check read the count, before that write's
+  admission, makes admission refuse it (the count rose past the one it carries), and the settle
+  starts again from the refusal, with a recheck when it ends (#4464 review J2).
 - **Holds.** The maintainer keeps the web's 15 s loosening hold, 30 s own-write hold and its skip
   of attached legs, against writers it cannot see (a LOCAL page).
 - **Writes.** Stops are reduce-only `stop_market`, triggered at the price, good till cancelled,
@@ -1877,7 +1881,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   `accounts` lock, then the account's holders lock, the order `stop` takes them. It checks that
   the account is still the registry's current entry for its key (a replacement is installed
   before the old account's holders are disposed), that its holders are not disposed, that no
-  live client writes it (`Holders::client_writes_auto_stop`), and that no revision newer than the round's was delivered
+  live client writes it (`Holders::client_writes_auto_stop`), that no maintaining hold was
+  recorded since the count the write's settle check read (`Holders::maintaining_holds`, passed to
+  `Gate::admit`; #4464 review J2), and that no revision newer than the round's was delivered
   (`deliver_risk_policy` publishes under the holders lock). Then it holds the resident key
   (`AccountSigner::hold_resident`, the barrier a signature in flight uses) and queues the command.
   A client attaching, a replacement, retirement or a delivery lands wholly before or after it. The
@@ -1888,11 +1894,25 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   **Queued writes are fenced (TEAL-872..874).** The command goes out under a send authority
   (`Gate::authority`, `AccountPort::command_with_authority`) that the engine reads again before
   each signature and IO handoff it owns (`Engine::set_command_authority`, #4426). It runs the same
-  checks as admission under the same locks, for the round's revision, and then takes a signing
+  checks as admission under the same locks, for the round's revision and against the same
+  maintaining count admission was given (the settle check's, never one read later), and then takes a signing
   lease on the resident key (`AccountSigner::resident_authority`). So a write already queued is
   refused `notSent` once the account was replaced or retired, a client holds it live, a newer
   revision was delivered (TEAL-873), or the key was returned to the browser or erased (TEAL-872);
   a held lease keeps a return to the browser `mode_transition_busy` for one signature or claim.
+  Retirement (`Registry::stop`) does not wait for a held lease: it sets `disposed` under the
+  locks every lease is taken under, so a lease is either taken before it began or refused, and a
+  claim already under way may finish after it returns, its side held in the shared holds for a
+  successor. Waiting there would deadlock against a claim reading a second observer's authority
+  under those locks, or block an async thread for a native signing task's lease. A command
+  carrying a host authority cannot join a shared execution (a HyroTrader intent) while its write
+  is signing (`Cx::join_execution` refuses `State`): the signature's guards were taken from the
+  members present when it began (#4464 CodeRabbit).
+  A `notSent` or `rejected` answer whose authority no longer yields a guard is the gate ending
+  after admission, not the venue refusing: the resident answers the maintainer `AccountChanged`,
+  so it never enters the maintainer's first-stop refusal backoff (10 s doubling to 180 s). It
+  settles again when a maintaining client was held since (2 s from the answer) and otherwise
+  replans at once, on the newer revision when one was delivered (#4464 second review).
   A request already claimed may still reach the wire. On a venue whose command writes the engine
   cannot fence (`Venue::fences_command_writes` false: coinbase, grvt, kraken, kucoin, mexc,
   orderly, paradex, phemex, polymarket, woo) every resident write is refused `notSent`, so the
@@ -1925,9 +1945,15 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   - a page that maintains Auto SL itself and joins after a resident write was claimed. While a
     resident write is in flight it is told `resident`, and `client` once that write settles
     (TEAL-838); a write still queued is refused by its send authority, which also refuses once
-    any maintaining client held the account after the write was authorized, live or gone; but it learns of the claimed one only from
+    any maintaining client held the account after the write's settle check read the count, live or gone; but it learns of the claimed one only from
     `auto-stop-owned`, which clients do not read yet (TEAL-918). On an untagged venue with no
     optimistic row (Bybit, Binance) it can place a second stop until that stop shows;
+  - a departing page's own stop that shows within the takeover settle, on a venue where it
+    carries no auto stop tag. The settle lets it show first, but the resident reads an untagged
+    stop as the trader's: on Bybit it places its own beside it (two stops, or the second
+    overwriting the first in Bybit's one Set Trading Stop slot), and on Bitget the page's
+    tagged stop is adopted, so the tag protects there, not the settle. This closes with
+    TEAL-871's tags and the TEAL-648 ownership record (#4464 second review);
   - a departing page's own placement past the takeover settle. The resident sees only store
     rows: a placement the page had in flight that shows after `TAKEOVER_SETTLE` (2 s), or whose
     outcome stayed Unknown with no row, is not seen, and the resident may place beside it. The
