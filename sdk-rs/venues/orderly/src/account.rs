@@ -182,22 +182,33 @@ struct RetiredStopFills {
     children: HashSet<String>,
     order: VecDeque<(String, Option<NonZeroU64>)>,
     forgotten_through: Option<u64>,
-    // A side's newest batch of retired closures, keyed by the newest close among them, which a
-    // lagging resident may still read. A child settled by a newer close starts the next batch.
-    closures: Vec<(FilledStopGroup, NonZeroU64)>,
+    // Retired closures with the engine time they retired. Hosts read the store once per coalesced
+    // batch, so a closure stays published for a fixed time, never only until a later settlement.
+    closures: VecDeque<(FilledStopGroup, f64)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl RetiredStopFills {
     const CHILDREN: usize = 4096;
-    const CLOSURES_PER_SIDE: usize = 4096;
+    const CLOSURES: usize = 256;
+    const CLOSURE_RETENTION_MS: f64 = 10.0 * 60_000.0;
+
+    fn expire_closures(&mut self, now: f64) {
+        while self
+            .closures
+            .front()
+            .is_some_and(|(_, retired_at)| now - retired_at > Self::CLOSURE_RETENTION_MS)
+        {
+            self.closures.pop_front();
+        }
+    }
 
     fn forget(&mut self, at: Option<NonZeroU64>) {
         let through = self.forgotten_through.get_or_insert(0);
         *through = (*through).max(at.map_or(0, NonZeroU64::get));
     }
 
-    fn retire(&mut self, fill: &StopFill, closure: Option<FilledStopGroup>) {
+    fn retire(&mut self, fill: &StopFill, closure: Option<FilledStopGroup>, now: f64) {
         if self.children.insert(fill.leaf_id.clone()) {
             self.order.push_back((fill.leaf_id.clone(), fill.at));
         }
@@ -207,34 +218,14 @@ impl RetiredStopFills {
             self.children.remove(&leaf);
             self.forget(at);
         }
-        let (Some(closure), Some(closed_at)) = (closure, fill.closed_at) else {
+        let Some(closure) = closure else {
             return;
         };
-        let (symbol, side) = (closure.symbol.clone(), closure.side);
-        let same_side = |(prior, _): &(FilledStopGroup, NonZeroU64)| {
-            prior.symbol == symbol && prior.side == side
-        };
-        // A child settling late joins the side's newest batch, so it is still published.
-        let batch = self
-            .closures
-            .iter()
-            .filter(|entry| same_side(entry))
-            .map(|entry| entry.1)
-            .max()
-            .map_or(closed_at, |newest| newest.max(closed_at));
-        self.closures.retain(|entry| {
-            !same_side(entry) || (entry.1 == batch && entry.0.group_id != closure.group_id)
-        });
-        self.closures.push((closure, batch));
-        if self
-            .closures
-            .iter()
-            .filter(|entry| same_side(entry))
-            .count()
-            > Self::CLOSURES_PER_SIDE
-            && let Some(oldest) = self.closures.iter().position(same_side)
-        {
-            self.closures.remove(oldest);
+        self.closures.retain(|(prior, _)| *prior != closure);
+        self.closures.push_back((closure, now));
+        self.expire_closures(now);
+        if self.closures.len() > Self::CLOSURES {
+            self.closures.pop_front();
         }
     }
 
@@ -2108,19 +2099,14 @@ impl Orderly {
                 }
             }
         }
-        let mut retiring = Vec::new();
         for ((fill, kept), closure) in fills.into_iter().zip(keep).zip(closures) {
             if kept {
                 self.account.stop_fills.push_back(fill);
             } else {
-                retiring.push((fill, closure));
+                self.account
+                    .retired_stop_fills
+                    .retire(&fill, closure, cx.now);
             }
-        }
-        // Newest close first, so an older closure retired in the same pass joins that batch.
-        retiring
-            .sort_by_key(|(fill, closure)| std::cmp::Reverse(closure.as_ref().and(fill.closed_at)));
-        for (fill, closure) in retiring {
-            self.account.retired_stop_fills.retire(&fill, closure);
         }
     }
 
@@ -2148,14 +2134,10 @@ impl Orderly {
         let closes = &self.account.stop_side_closes;
         for fill in &mut self.account.stop_fills {
             // An undated fill cannot order itself against a close.
-            let (true, Some((symbol, side)), Some(at)) = (fill.consistent, fill.scope(), fill.at)
+            let (true, Some((symbol, side)), Some(_)) = (fill.consistent, fill.scope(), fill.at)
             else {
                 continue;
             };
-            // Keep the close that first settled it; retirement orders a pass by it.
-            if fill.closed_at.is_some_and(|close_at| close_at >= at) {
-                continue;
-            }
             let observed_at = closes
                 .iter()
                 .find_map(|(closed_symbol, closed_side, close_at)| {
@@ -2165,6 +2147,7 @@ impl Orderly {
             fill.closed_at = fill.closed_at.max(observed_at);
         }
         self.retire_stop_fills(cx, 0);
+        self.account.retired_stop_fills.expire_closures(cx.now);
         let mut groups: VecDeque<_> = self
             .account
             .retired_stop_fills

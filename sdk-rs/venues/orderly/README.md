@@ -55,9 +55,10 @@ the fill was delivered, a dated close confirms it, and fresh orders show no
 live group leg. A position side keeps only its newest settled child, and at
 most 256 children are tracked; capacity retires settled children first, then
 ones that are stalled or have no closure. A retired child leaves a tombstone
-(the latest 4096). Its closure joins its side's newest retired
-batch, even when it settled late at an older close, and stays published until a
-child settled by a newer close on that side retires (at most 4096 per side). A report for a tombstoned child, or for an untracked child dated no later
+(the latest 4096). Its closure stays published for 10 minutes of engine time
+after it retires, whatever settles later; hosts read the store once per
+coalesced batch, so a later settlement must never withdraw it. At most 256
+retired closures are kept across all sides, oldest first out. A report for a tombstoned child, or for an untracked child dated no later
 than the newest forgotten one (or undated), is unknown: it is never delivered
 and proves no closure. Distinct native executions of one child may carry
 different last quantities; only copies of the same execution must agree.

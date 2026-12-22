@@ -864,7 +864,7 @@ fn orderly_stop_fill_evidence_stays_bounded_in_a_long_lived_account() {
     assert!(live <= 256, "{live} unsettled children retained");
     assert!(retired <= 4096, "{retired} retired children retained");
     let groups = engine.store().filled_stop_groups().unwrap();
-    assert!(groups.len() <= 2, "{} published closures", groups.len());
+    assert!(groups.len() <= 258, "{} published closures", groups.len());
     assert!(
         groups
             .iter()
@@ -918,12 +918,35 @@ fn orderly_stop_fills_settled_by_one_flat_update_all_publish() {
     // A later update on the same flat side keeps every closure that close settled.
     stream_position(&mut engine, socket, 3300, 0, 2);
     assert_eq!(published(&engine), ["600", "610", "620"]);
-    // Retiring for a newer settled stop keeps them; a newer retired close replaces them.
+    // Later settlements on the side retire them, and retirement alone never withdraws them.
     let _ = engine.take_frame(3300.0);
     settled_stop(&mut engine, socket, 0, 3);
-    assert_eq!(published(&engine), ["100000", "600", "610", "620"]);
     settled_stop(&mut engine, socket, 1, 4);
-    assert_eq!(published(&engine), ["100000", "100002"]);
+    assert_eq!(
+        published(&engine),
+        ["100000", "100002", "600", "610", "620"]
+    );
+    // The retention window ends them; the side's newest settled stop is still tracked.
+    later_position(&mut engine, socket, 11_000, 5);
+    assert_eq!(published(&engine), ["100002"]);
+}
+
+/// A flat position update delivered after the retired-closure window has passed.
+fn later_position(
+    engine: &mut support::Driver,
+    socket: safe_cex_engine::SocketId,
+    at: u64,
+    seq: u64,
+) {
+    engine.handle(
+        2000.0 + 10.0 * 60_000.0 + 1.0,
+        Event::WsMessage {
+            socket,
+            text: &format!(
+                r#"{{"topic":"position","ts":{at},"data":{{"positions":[{{"symbol":"PERP_BTC_USDC","position_qty":0,"average_open_price":50000,"mark_price":51000,"margin_mode":"CROSS","seq":{seq}}}]}}}}"#
+            ),
+        },
+    );
 }
 
 #[test]
@@ -956,37 +979,51 @@ fn orderly_stop_fill_settling_after_newer_closes_stays_published() {
     ws(&mut engine, socket, &leg("CANCELLED", 10_100));
     stream_position(&mut engine, socket, 10_200, 0, 4);
     assert!(published(&engine, "600"));
-    // It joined the newest retired batch, which a stop settled by a newer close replaces.
+    // Later settlements do not withdraw it; the retention window does.
     let _ = engine.take_frame(10_200.0);
     settled_stop(&mut engine, socket, 2, 5);
+    settled_stop(&mut engine, socket, 3, 6);
+    assert!(published(&engine, "600"));
+    later_position(&mut engine, socket, 11_000, 7);
     assert!(!published(&engine, "600"));
 }
 
 #[test]
 fn orderly_stop_fills_retired_together_keep_the_late_closure() {
-    let (mut engine, socket) = ready_with(ORDER, "[]", POSITIONS);
-    let stop = |group: u64, at: u64| {
-        format!(
-            r#"{{"topic":"algoexecutionreportv2","ts":{at},"data":{{"algoOrderId":{},"rootAlgoOrderId":{group},"symbol":"PERP_BTC_USDC","algoType":"STOP_LOSS","algoStatus":"FILLED","side":"SELL","triggerPrice":49000,"quantity":1,"executedQuantity":1,"executedPrice":49000,"tradeId":{}}}}}"#,
-            group + 1,
-            group + 1
-        )
-    };
-    let leg = |status: &str, at: u64| {
-        format!(
-            r#"{{"topic":"algoexecutionreportv2","ts":{at},"data":{{"algoOrderId":802,"rootAlgoOrderId":800,"symbol":"PERP_BTC_USDC","algoType":"TAKE_PROFIT","algoStatus":"{status}","side":"SELL","triggerPrice":52000,"quantity":1}}}}"#
-        )
-    };
-    ws(&mut engine, socket, &leg("NEW", 3000));
-    ws(&mut engine, socket, &stop(800, 3100));
-    stream_position(&mut engine, socket, 3200, 0, 1);
-    ws(&mut engine, socket, &stop(900, 3300));
-    stream_position(&mut engine, socket, 3500, 0, 2);
-    ws(&mut engine, socket, &stop(910, 3600));
-    ws(&mut engine, socket, &leg("CANCELLED", 3650));
-    stream_position(&mut engine, socket, 3700, 0, 3);
-    let groups = engine.store().filled_stop_groups().unwrap();
-    let mut ids: Vec<_> = groups.iter().map(|g| g.group_id.as_str()).collect();
-    ids.sort();
-    assert_eq!(ids, ["800", "900", "910"]);
+    for leg_ends_first in [false, true] {
+        let (mut engine, socket) = ready_with(ORDER, "[]", POSITIONS);
+        let stop = |group: u64, at: u64| {
+            format!(
+                r#"{{"topic":"algoexecutionreportv2","ts":{at},"data":{{"algoOrderId":{},"rootAlgoOrderId":{group},"symbol":"PERP_BTC_USDC","algoType":"STOP_LOSS","algoStatus":"FILLED","side":"SELL","triggerPrice":49000,"quantity":1,"executedQuantity":1,"executedPrice":49000,"tradeId":{}}}}}"#,
+                group + 1,
+                group + 1
+            )
+        };
+        let leg = |status: &str, at: u64| {
+            format!(
+                r#"{{"topic":"algoexecutionreportv2","ts":{at},"data":{{"algoOrderId":802,"rootAlgoOrderId":800,"symbol":"PERP_BTC_USDC","algoType":"TAKE_PROFIT","algoStatus":"{status}","side":"SELL","triggerPrice":52000,"quantity":1}}}}"#
+            )
+        };
+        ws(&mut engine, socket, &leg("NEW", 3000));
+        ws(&mut engine, socket, &stop(800, 3100));
+        stream_position(&mut engine, socket, 3200, 0, 1);
+        ws(&mut engine, socket, &stop(900, 3300));
+        stream_position(&mut engine, socket, 3500, 0, 2);
+        if leg_ends_first {
+            ws(&mut engine, socket, &leg("CANCELLED", 3550));
+            ws(&mut engine, socket, &stop(910, 3600));
+        } else {
+            ws(&mut engine, socket, &stop(910, 3600));
+            ws(&mut engine, socket, &leg("CANCELLED", 3650));
+        }
+        stream_position(&mut engine, socket, 3700, 0, 3);
+        let groups = engine.store().filled_stop_groups().unwrap();
+        let mut ids: Vec<_> = groups.iter().map(|g| g.group_id.as_str()).collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            ["800", "900", "910"],
+            "leg ends first: {leg_ends_first}"
+        );
+    }
 }
