@@ -2475,7 +2475,7 @@ impl Registry {
         let key = (user.to_owned(), name.to_owned());
         let flowstack_slot = self
             .flowstack_cap
-            .reserve(&self.accounts.lock().unwrap(), &key)
+            .reserve(&self.accounts, &key)
             .map_err(|reason| reason.message().to_owned())?;
         {
             let mut pending = self.pending_inits.lock().unwrap();

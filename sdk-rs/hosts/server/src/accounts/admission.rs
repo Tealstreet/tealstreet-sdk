@@ -223,7 +223,7 @@ impl Registry {
         let key = (user.to_owned(), registry_name.clone());
         let flowstack_slot = self
             .flowstack_cap
-            .reserve(&self.accounts.lock().unwrap(), &key)
+            .reserve(&self.accounts, &key)
             .map_err(ProbeRefusal::resident)?;
         let strategy = self.proof_strategy(user, init)?;
         let fairness = self

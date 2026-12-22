@@ -14,9 +14,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::from_env()?;
     let resident_limits = ResidentLimits::from_env()?;
     let flowstack_limits = FlowstackLimits::from_env()?;
-    let flowstack_key = std::env::var("FLOWSTACK_PUBLIC_KEY").ok();
-    let verifier = Verifier::new(PROXY_PUBLIC_KEY)?.with_flowstack(flowstack_key.as_deref())?;
-    if flowstack_key.is_some_and(|key| !key.trim().is_empty()) {
+    let flowstack_jwks = std::env::var("FLOWSTACK_JWKS").ok();
+    let verifier = Verifier::new(PROXY_PUBLIC_KEY)?.with_flowstack(flowstack_jwks.as_deref())?;
+    if flowstack_jwks.is_some_and(|jwks| !jwks.trim().is_empty()) {
         Log::info(&format!("Flowstack tokens accepted: {flowstack_limits:?}"));
     }
     let host_notify = safe_cex_exchange_server::host_notify::Config::from_env()?;

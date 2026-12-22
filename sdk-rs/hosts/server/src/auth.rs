@@ -1,7 +1,11 @@
 //! Tealstreet proxy JWT verification, as `getVerifiedProxyUserId` in NX
 //! `services/exchange-server/src/server.ts`.
-use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use jsonwebtoken::jwk::{AlgorithmParameters, Jwk, JwkSet};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use serde::Deserialize;
+use std::collections::HashMap;
 
 pub(crate) const TOKEN_EXPIRED: &str = "Tealstreet proxy token expired";
 
@@ -20,7 +24,7 @@ J/oXFIM7efD4gC6HoRJa+OkoMsFwoMtJ+hDWXotO3qLejMFR2T2bgqu9g5EHtIle
 FBzrmart0nDEAIIY+92qGqUCAwEAAQ==
 -----END PUBLIC KEY-----";
 
-/// User ids of tokens Flowstack's key verified start with this. It comes from
+/// User ids of tokens Flowstack's keys verified start with this. It comes from
 /// WHICH KEY verified the token, never from a claim.
 pub const FLOWSTACK_USER_PREFIX: &str = "fs:";
 
@@ -139,10 +143,41 @@ fn chat_handle<'de, D: serde::Deserializer<'de>>(
     Ok(value.as_str().and_then(ChatHandle::parse))
 }
 
+/// One configured key and its `kid`, refusing what could not tell the issuers apart.
+fn flowstack_key(jwk: &Jwk) -> Result<(String, DecodingKey), &'static str> {
+    let kid = jwk.common.key_id.clone().unwrap_or_default();
+    if kid.is_empty() {
+        return Err("a key has no kid");
+    }
+    let AlgorithmParameters::RSA(rsa) = &jwk.algorithm else {
+        return Err("a key is not RSA");
+    };
+    let n = URL_SAFE_NO_PAD
+        .decode(&rsa.n)
+        .map_err(|_| "a modulus is not base64url")?;
+    let n = &n[n.iter().take_while(|byte| **byte == 0).count()..];
+    if n.len() < 256 {
+        return Err("a key is shorter than 2048 bits");
+    }
+    if proxy_key_der().windows(n.len()).any(|window| window == n) {
+        return Err("a key is Tealstreet's own");
+    }
+    let key = DecodingKey::from_jwk(jwk).map_err(|_| "a key is not a valid RSA public key")?;
+    Ok((kid, key))
+}
+
+fn proxy_key_der() -> Vec<u8> {
+    let body: String = PROXY_PUBLIC_KEY
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect();
+    STANDARD.decode(body).expect("the bundled key parses")
+}
+
 pub struct Verifier {
     key: DecodingKey,
-    /// A second issuer, off unless configured ([`Verifier::with_flowstack`]).
-    flowstack: Option<DecodingKey>,
+    /// A second issuer's keys by `kid`, none unless configured ([`Verifier::with_flowstack`]).
+    flowstack: HashMap<String, DecodingKey>,
     #[cfg(feature = "test-support")]
     unsigned: bool,
 }
@@ -164,31 +199,29 @@ impl Verifier {
     pub fn new(public_key_pem: &str) -> Result<Self, jsonwebtoken::errors::Error> {
         Ok(Self {
             key: DecodingKey::from_rsa_pem(public_key_pem.as_bytes())?,
-            flowstack: None,
+            flowstack: HashMap::new(),
             #[cfg(feature = "test-support")]
             unsigned: false,
         })
     }
 
-    /// Also accepts tokens signed by `FLOWSTACK_PUBLIC_KEY`, an SPKI PEM that an env
-    /// file may hold on one line with `\n` escapes. Unset or blank changes nothing.
-    pub fn with_flowstack(mut self, public_key_pem: Option<&str>) -> Result<Self, String> {
-        let pem = public_key_pem.unwrap_or_default().replace("\\n", "\n");
-        let pem = pem.trim();
-        if pem.is_empty() {
+    /// Also accepts tokens signed by the keys of `FLOWSTACK_JWKS`,
+    /// `{"keys":[{"kty":"RSA","kid","n","e"}]}`: a list, so a rotation can keep the old
+    /// key until its last token expires. Unset or blank changes nothing.
+    pub fn with_flowstack(mut self, jwks: Option<&str>) -> Result<Self, String> {
+        let jwks = jwks.unwrap_or_default().trim();
+        if jwks.is_empty() {
             return Ok(self);
         }
-        let body = |pem: &str| pem.split_whitespace().collect::<String>();
-        if !pem.starts_with("-----BEGIN PUBLIC KEY-----") {
-            return Err("FLOWSTACK_PUBLIC_KEY must be an SPKI public key PEM".into());
+        let set: JwkSet =
+            serde_json::from_str(jwks).map_err(|error| format!("FLOWSTACK_JWKS: {error}"))?;
+        for jwk in &set.keys {
+            let (kid, key) =
+                flowstack_key(jwk).map_err(|reason| format!("FLOWSTACK_JWKS: {reason}"))?;
+            if self.flowstack.insert(kid, key).is_some() {
+                return Err("FLOWSTACK_JWKS: a kid is repeated".into());
+            }
         }
-        if body(pem) == body(PROXY_PUBLIC_KEY) {
-            return Err("FLOWSTACK_PUBLIC_KEY must differ from the Tealstreet key".into());
-        }
-        self.flowstack = Some(
-            DecodingKey::from_rsa_pem(pem.as_bytes())
-                .map_err(|_| "FLOWSTACK_PUBLIC_KEY is not an RSA public key")?,
-        );
         Ok(self)
     }
 
@@ -221,7 +254,8 @@ impl Verifier {
                 },
             );
         }
-        let claims = self.claims::<FlowstackClaims>(self.flowstack.as_ref()?, token)?;
+        let kid = decode_header(token).ok()?.kid?;
+        let claims = self.claims::<FlowstackClaims>(self.flowstack.get(&kid)?, token)?;
         (claims.iss == FLOWSTACK_ISSUER && valid_flowstack_user_id(&claims.user_id)).then_some(
             Verified {
                 user_id: format!("{FLOWSTACK_USER_PREFIX}{}", claims.user_id),
@@ -248,7 +282,6 @@ impl Verifier {
 /// A proxy token for `user` that only [`Verifier::unsigned`] accepts.
 #[cfg(feature = "test-support")]
 pub fn unsigned_token(user: &str, exp_seconds: u64) -> String {
-    use base64::Engine as _;
     let part = |value: serde_json::Value| {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string())
     };
@@ -260,12 +293,12 @@ pub fn unsigned_token(user: &str, exp_seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine as _;
     use serde_json::{Value, json};
 
     struct Issuer {
         sign: jsonwebtoken::EncodingKey,
         public_pem: String,
+        jwk: Value,
     }
 
     fn openssl(args: &[&str], input: &[u8]) -> Vec<u8> {
@@ -288,16 +321,39 @@ mod tests {
         fn generate() -> Self {
             let bits = ["-pkeyopt", "rsa_keygen_bits:2048"];
             let private = openssl(&["genpkey", "-algorithm", "RSA", bits[0], bits[1]], b"");
+            let modulus = openssl(&["rsa", "-noout", "-modulus"], &private);
+            let modulus = String::from_utf8(modulus).unwrap();
+            let hex = modulus.trim().strip_prefix("Modulus=").unwrap();
+            let n: Vec<u8> = (0..hex.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+                .collect();
+            let n = URL_SAFE_NO_PAD.encode(n);
             Self {
+                jwk: json!({"kty": "RSA", "kid": n[..16], "n": n, "e": "AQAB"}),
                 sign: jsonwebtoken::EncodingKey::from_rsa_pem(&private).unwrap(),
                 public_pem: String::from_utf8(openssl(&["pkey", "-pubout"], &private)).unwrap(),
             }
         }
 
+        fn kid(&self) -> &str {
+            self.jwk["kid"].as_str().unwrap()
+        }
+
         fn token(&self, claims: Value) -> String {
-            let header = jsonwebtoken::Header::new(Algorithm::RS256);
+            self.token_as(claims, Some(self.kid()))
+        }
+
+        fn token_as(&self, claims: Value, kid: Option<&str>) -> String {
+            let mut header = jsonwebtoken::Header::new(Algorithm::RS256);
+            header.kid = kid.map(str::to_owned);
             jsonwebtoken::encode(&header, &claims, &self.sign).unwrap()
         }
+    }
+
+    fn jwks(issuers: &[&Issuer]) -> String {
+        let keys: Vec<_> = issuers.iter().map(|issuer| &issuer.jwk).collect();
+        json!({ "keys": keys }).to_string()
     }
 
     const NOW: u64 = 1_800_000_000_000;
@@ -307,7 +363,7 @@ mod tests {
         let (tealstreet, flowstack) = (Issuer::generate(), Issuer::generate());
         let verifier = Verifier::new(&tealstreet.public_pem)
             .unwrap()
-            .with_flowstack(Some(&flowstack.public_pem))
+            .with_flowstack(Some(&jwks(&[&flowstack])))
             .unwrap();
         (tealstreet, flowstack, verifier)
     }
@@ -412,22 +468,65 @@ mod tests {
     }
 
     #[test]
-    fn flowstack_tokens_need_their_own_key_configured() {
-        let (tealstreet, flowstack, _) = issuers();
-        let token = flowstack.token(claims(USER));
-        for unset in [None, Some(""), Some(" ")] {
-            let verifier = Verifier::new(&tealstreet.public_pem).unwrap();
-            let verifier = verifier.with_flowstack(unset).unwrap();
-            assert!(verifier.verify(&token, NOW).is_none());
-        }
-        let configured = |pem: &str| {
-            let verifier = Verifier::new(PROXY_PUBLIC_KEY).unwrap();
-            verifier.with_flowstack(Some(pem))
+    fn a_flowstack_token_is_checked_against_the_key_its_kid_names() {
+        let (tealstreet, old, _) = issuers();
+        let next = Issuer::generate();
+        let user = |issuers: &[&Issuer], token: &str| {
+            Verifier::new(&tealstreet.public_pem)
+                .unwrap()
+                .with_flowstack(Some(&jwks(issuers)))
+                .unwrap()
+                .verify(token, NOW)
+                .map(|verified| verified.user_id)
         };
-        let one_line = flowstack.public_pem.replace('\n', "\\n");
-        assert!(configured(&one_line).unwrap().verify(&token, NOW).is_some());
-        for refused in [PROXY_PUBLIC_KEY, "not a key", "-----BEGIN PUBLIC KEY-----"] {
-            assert!(configured(refused).is_err());
+        let (old_token, next_token) = (old.token(claims(USER)), next.token(claims(USER)));
+        let fs = Some(format!("fs:{USER}"));
+        // Mid-rotation both verify; dropping the old key stops only its tokens.
+        for token in [&old_token, &next_token] {
+            assert_eq!(user(&[&old, &next], token), fs);
+        }
+        assert_eq!(user(&[&next], &next_token), fs);
+        assert_eq!(user(&[&next], &old_token), None);
+        for kid in [None, Some(""), Some("unknown"), Some(next.kid())] {
+            let token = old.token_as(claims(USER), kid);
+            assert_eq!(user(&[&old, &next], &token), None, "{kid:?}");
+        }
+        // Tealstreet's tokens ignore the kid, as they always have.
+        for kid in [None, Some(old.kid())] {
+            let token = tealstreet.token_as(claims(USER), kid);
+            assert_eq!(user(&[&old], &token).as_deref(), Some(USER));
+        }
+    }
+
+    #[test]
+    fn the_configured_keys_are_optional_and_strictly_checked() {
+        let flowstack = Issuer::generate();
+        let configured = |jwks: Option<&str>| {
+            let verifier = Verifier::new(PROXY_PUBLIC_KEY).unwrap();
+            verifier.with_flowstack(jwks)
+        };
+        let token = flowstack.token(claims(USER));
+        for unset in [None, Some(""), Some(" "), Some(r#"{"keys":[]}"#)] {
+            assert!(configured(unset).unwrap().verify(&token, NOW).is_none());
+        }
+        let edited = |field: &str, value: Value| {
+            let mut jwk = flowstack.jwk.clone();
+            jwk[field] = value;
+            json!({ "keys": [jwk] }).to_string()
+        };
+        // The modulus of a 4096-bit SPKI key ends 5 bytes before its end.
+        let der = proxy_key_der();
+        let own = &der[der.len() - 5 - 512..der.len() - 5];
+        for refused in [
+            "not json".to_owned(),
+            "{}".to_owned(),
+            flowstack.public_pem.clone(),
+            jwks(&[&flowstack, &flowstack]),
+            edited("kid", Value::Null),
+            edited("n", json!("AQAB")),
+            edited("n", json!(URL_SAFE_NO_PAD.encode(own))),
+        ] {
+            assert!(configured(Some(&refused)).is_err(), "{refused}");
         }
     }
 

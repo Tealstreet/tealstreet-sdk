@@ -66,17 +66,18 @@ impl FlowstackCap {
         Ok(())
     }
 
-    /// `None` for Tealstreet's users, who are outside the cap.
+    /// `None` for Tealstreet's users, who are outside the cap and never take the lock.
     pub(super) fn reserve(
         &self,
-        accounts: &AccountEntries,
+        accounts: &LabelState<AccountEntries>,
         key: &Key,
     ) -> Result<Option<Reservation>, ResidentRefusal> {
         if !is_flowstack_user(&key.0) {
             return Ok(None);
         }
+        let accounts = accounts.lock().unwrap();
         let mut pending = self.pending.lock().unwrap();
-        self.check(accounts, &pending, key)?;
+        self.check(&accounts, &pending, key)?;
         *pending.entry(key.clone()).or_default() += 1;
         Ok(Some(Reservation {
             pending: self.pending.clone(),
