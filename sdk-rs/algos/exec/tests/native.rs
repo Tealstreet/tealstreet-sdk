@@ -1163,7 +1163,9 @@ async fn nuke_cancels_known_ids_before_closing_when_a_symbol_cancel_is_refused_u
         }
         let events=port.events.borrow();let result=&events.iter().find(|(op,e)|op=="exec-result"&&e["reqId"]=="r").unwrap().1;
         assert_ne!(result["success"],true,"the refused symbol cancel is still reported: {result}");
-        assert!(result["error"].as_str().unwrap().contains("BTCUSDT cancel"),"{result}");cx.scope.dispose();
+        assert!(result["error"].as_str().unwrap().contains("BTCUSDT cancel"),"{result}");
+        assert_eq!(result["errorDetails"]["cancelledByIdCount"],1,"the accepted cancel by id is counted: {result}");
+        assert!(result["error"].as_str().unwrap().contains("1 order cancel(s) by id"),"{result}");cx.scope.dispose();
     }).await;
 }
 

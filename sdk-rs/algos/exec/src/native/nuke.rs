@@ -17,6 +17,7 @@ impl Adapter {
         let mut failures = Vec::new();
         let mut ids = Vec::new();
         let mut completed = 0;
+        let mut cancelled_by_id = 0;
         let mut closed = 0;
         let mut cancelled = 0;
         let mut swept = 0;
@@ -67,10 +68,14 @@ impl Adapter {
                     Err(error) => {
                         // A cancel refused unsent (OKX while its order list is stale) still lets
                         // the orders the store shows be cancelled by id before any close.
-                        if error["outcome"] == "notSent"
-                            && let Err(fallback) = self.cancel_known_orders(&target).await
-                        {
-                            failures.push(named(fallback, "cancel by id", &target));
+                        // Counted apart from `completed`, which would drop the refusal's outcome.
+                        if error["outcome"] == "notSent" {
+                            match self.cancel_known_orders(&target).await {
+                                Ok(count) => cancelled_by_id += count,
+                                Err(fallback) => {
+                                    failures.push(named(fallback, "cancel by id", &target))
+                                }
+                            }
                         }
                         failures.push(named(error, "cancel", &target));
                         #[cfg(feature = "options")]
@@ -303,7 +308,12 @@ impl Adapter {
                 .collect::<Vec<_>>()
                 .join(", ");
             error["message"] = json!(warned(format!(
-                "Nuke completed {completed} operation(s), {} failed: {}. Open orders: {}",
+                "Nuke completed {completed} operation(s){}, {} failed: {}. Open orders: {}",
+                if cancelled_by_id > 0 {
+                    format!(" and {cancelled_by_id} order cancel(s) by id")
+                } else {
+                    String::new()
+                },
                 failures.len(),
                 failures
                     .iter()
@@ -317,6 +327,7 @@ impl Adapter {
             error["failedLegs"] = json!(failures);
             error["acceptedCloseCount"] = json!(closed);
             error["cancelledSymbolCount"] = json!(cancelled);
+            error["cancelledByIdCount"] = json!(cancelled_by_id);
             error["stoppedChasers"] = stopped["stoppedChasers"].clone();
             error["stoppedTwaps"] = stopped["stoppedTwaps"].clone();
             if unknown {
@@ -400,7 +411,8 @@ impl Adapter {
     }
     /// Cancels by id the open orders the store shows for `target` (every symbol for an
     /// account-wide target). Nothing to cancel is no failure.
-    async fn cancel_known_orders(&self, target: &str) -> Result<(), Value> {
+    /// Cancels by id the open orders the store shows for `target`; answers how many were accepted.
+    async fn cancel_known_orders(&self, target: &str) -> Result<usize, Value> {
         let every = target == ACCOUNT_TARGET || target == "all symbols";
         let store = self.snapshot();
         let orders: Vec<Value> = rows(&store, "orders")
@@ -415,11 +427,12 @@ impl Adapter {
             .map(|order| json!({"id": order["id"], "symbol": order["symbol"]}))
             .collect();
         if orders.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
+        let count = orders.len();
         self.nuke_command("cancelOrders", json!([orders]))
             .await
-            .map(|_| ())
+            .map(|_| count)
     }
     async fn nuke_command(&self, method: &str, args: Value) -> Result<Value, Value> {
         let capabilities = self.cx.port.capabilities();
