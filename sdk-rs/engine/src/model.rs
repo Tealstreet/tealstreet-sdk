@@ -515,6 +515,11 @@ pub struct OrderExtra {
     pub take_profit_known: bool,
     #[serde(skip)]
     pub stop_loss_known: bool,
+    /// The venue's own row says this order has no stop-loss (Bybit's empty or `0`), as
+    /// opposed to not saying. ORDERS bit 19; readers publish it as an own undefined
+    /// `stopLoss` (TEAL-963).
+    #[serde(skip)]
+    pub stop_loss_absent: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tp_trigger_type: Option<StopTriggerType>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -538,7 +543,8 @@ pub struct OrderExtra {
 
 /// ORDERS' per-row trigger word: bits 0-7 the take-profit trigger and 8-15 the
 /// stop-loss trigger (0 none, else the type + 1), bit 16 `OrderExtra::native_algo`,
-/// and bits 17-18 the stop scope (0 unknown, 1 position, 2 standalone).
+/// bits 17-18 the stop scope (0 unknown, 1 position, 2 standalone) and bit 19
+/// `OrderExtra::stop_loss_absent`.
 /// Decoders mask each field, so a bit an older build does not know is ignored.
 pub mod order_trigger_word {
     pub const TP_SHIFT: u32 = 0;
@@ -547,6 +553,7 @@ pub mod order_trigger_word {
     pub const NATIVE_ALGO: u32 = 1 << 16;
     pub const STOP_SCOPE_SHIFT: u32 = 17;
     pub const STOP_SCOPE_MASK: u32 = 3;
+    pub const STOP_LOSS_ABSENT: u32 = 1 << 19;
 
     pub fn stop_scope(word: u32) -> Option<super::StopScope> {
         match (word >> STOP_SCOPE_SHIFT) & STOP_SCOPE_MASK {
@@ -567,6 +574,11 @@ pub mod order_trigger_word {
             | (trigger(extra.sl_trigger_type) << SL_SHIFT)
             | scope_word(extra.stop_scope)
             | if extra.native_algo { NATIVE_ALGO } else { 0 }
+            | if extra.stop_loss_absent {
+                STOP_LOSS_ABSENT
+            } else {
+                0
+            }
     }
 }
 
@@ -697,6 +709,10 @@ pub struct Loaded {
     pub positions: bool,
     #[serde(rename = "positionsComplete")]
     pub positions_complete: bool,
+    /// The private stream dropped and no full order list has arrived since: `orders` stays
+    /// loaded with the last rows, which may miss what changed during the gap.
+    #[serde(rename = "ordersStale")]
+    pub orders_stale: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]

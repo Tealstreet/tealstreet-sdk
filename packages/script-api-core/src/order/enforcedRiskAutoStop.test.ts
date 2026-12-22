@@ -884,6 +884,81 @@ it.each([
 );
 
 it.each([
+  { maxLoss: 1.9, floor: 1e-12, expected: { kind: 'price', sentSize: 1 } },
+  { maxLoss: 1.9, floor: undefined, expected: { kind: 'none', reason: 'noFit', minStopDistancePct: 0.5 } },
+  // at a 2% floor the position alone loses 2: the gate refuses there, and the host decides it on the real book
+  { maxLoss: 1.9, floor: 2, expected: { kind: 'refused', price: 98, reason: 'overRisked', minStopDistancePct: 2 } },
+  // no lot fits without the floor either, so the refusal is the max loss's, not the floor's
+  { maxLoss: 1, floor: undefined, expected: { kind: 'none', reason: 'noFit' } },
+  { maxLoss: 0.45, floor: undefined, expected: { kind: 'refused', price: 99.5, reason: 'overRisked' } },
+])(
+  'names the floor on a no-fit only when it alone kept every lot out ($maxLoss, $floor)',
+  ({ maxLoss, floor, expected }) => {
+    // TEAL-844: long 1 @ 100, an add at 101; at the 0.5% floor one lot loses 0.5 + 1.5 = 2, closer it loses less
+    const book = enforcedRiskBook({
+      ...kept(Long, 1, 100),
+      referencePrice: 100,
+      maxLoss: { kind: 'amount', value: maxLoss },
+      bufferBps: 0,
+    });
+    if (book.policy.kind !== 'enforced') throw new Error('expected an enforced policy');
+    const zeroFeeBook = {
+      ...book,
+      lotStep: 1,
+      policy: { ...book.policy, ...(floor !== undefined && { minStopDistancePct: floor }) },
+      ctx: { ...book.ctx, market: { ...book.ctx.market, takerFee: 0 } },
+    };
+    const legs = [{ price: 101, nativeSize: 100, marketFilled: true }];
+    const result = autoStopOpening(zeroFeeBook, Long, legs);
+    expect(result).toMatchObject(expected);
+    if (!('minStopDistancePct' in expected)) expect(result).not.toHaveProperty('minStopDistancePct');
+    // only the opening names the floor: where it sizes nothing, autoStopPrice answers the same kind without it
+    const priced = autoStopPrice(zeroFeeBook, Long, { candidateLegs: legs });
+    if (result.kind !== 'price') expect(priced.kind).toBe(result.kind);
+    expect(priced).not.toHaveProperty('minStopDistancePct');
+  },
+);
+
+// Codex review of #4414 (CX-F3): a search cut short by its probe cap does not blame the floor while one lot fits
+it('does not name the floor when the probe cap ends a search that one lot would pass', () => {
+  const book = enforcedRiskBook({
+    ...kept(Long, 1, 100),
+    referencePrice: 100,
+    maxLoss: { kind: 'amount', value: 2.02 },
+    bufferBps: 0,
+  });
+  const zeroFeeBook = { ...book, lotStep: 1, ctx: { ...book.ctx, market: { ...book.ctx.market, takerFee: 0 } } };
+  expect(autoStopOpening(zeroFeeBook, Long, [{ price: 101, nativeSize: 1, marketFilled: true }]).kind).toBe('price');
+  const result = autoStopOpening(zeroFeeBook, Long, [{ price: 101, nativeSize: 2 ** 33, marketFilled: true }]);
+  expect(result).toEqual({ kind: 'none', reason: 'noFit' });
+});
+
+// Codex review of #4414 (CX-F2): a binding floor that rounds to no price still names itself
+it('names a floor that rounds to no price', () => {
+  const market = { ...enforcedRiskBook().ctx.market, precision: { amount: 1, price: 1 }, takerFee: 0 };
+  const book = enforcedRiskBook({
+    ...kept(Long, 1, 3),
+    market,
+    referencePrice: 3,
+    bufferBps: 0,
+    maxLoss: { kind: 'amount', value: 2.5 },
+  });
+  if (book.policy.kind !== 'enforced') throw new Error('expected an enforced policy');
+  const floored = { ...book, lotStep: 1, policy: { ...book.policy, minStopDistancePct: 74 } };
+  expect(autoStopOpening(floored, Long, [{ price: 3, nativeSize: 1, marketFilled: true }])).toEqual({
+    kind: 'none',
+    reason: 'noFit',
+    minStopDistancePct: 74,
+  });
+  // review of #4414 at 7480589: with no tick to stand at, an order that closes part first is never refused at price 0
+  expect(
+    autoStopOpening(floored, Long, [{ price: 3, nativeSize: 3, marketFilled: true }], {
+      candidate: { side: OrderSide.Sell },
+    }),
+  ).toEqual({ kind: 'none', reason: 'noFit' });
+});
+
+it.each([
   { side: Long, price: 2.189, floor: undefined },
   { side: Short, price: 2.211, floor: undefined },
   { side: Long, price: 2.189, floor: 0.5 },

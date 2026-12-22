@@ -58,6 +58,14 @@ impl Harness {
     pub fn with_signing_entropy(fill: safe_cex_engine::entropy::Fill) -> Self {
         Self::with_entropy(INSTRUMENT, false, 0.0, Some(fill))
     }
+    /// `with_instruments` whose signatures draw from `fill`.
+    #[allow(dead_code)]
+    pub fn with_instruments_and_signing_entropy(
+        instruments: &str,
+        fill: safe_cex_engine::entropy::Fill,
+    ) -> Self {
+        Self::with_entropy(instruments, false, 0.0, Some(fill))
+    }
     /// Trusted setup with the venue's refs adjusted, e.g. a missing passphrase ref.
     #[allow(dead_code)]
     pub fn with_identities(adjust: impl FnOnce(&mut safe_cex_engine::signing::Identities)) -> Self {

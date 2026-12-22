@@ -27,6 +27,10 @@ const MAX_PAYLOAD: usize = 1_048_576;
 const MAX_OPERATIONS: usize = 32;
 const MAX_PARTS: usize = 256;
 const LIGHTER_SIGNATURE: usize = 80;
+tokio::task_local! {
+    /// Whether the sign work in progress is for a read (`Inner::sign`).
+    static READ: bool;
+}
 /// `WebSocketRemoteSigner.MAX_CONSECUTIVE_FAILURES` and `FATAL_MIN_STREAK_MS`.
 pub const MAX_CONSECUTIVE_FAILURES: u32 = 10;
 pub const FATAL_MIN_STREAK: std::time::Duration = std::time::Duration::from_millis(30_000);
@@ -498,7 +502,12 @@ impl Inner {
         let diagnostic_started = tokio::time::Instant::now();
         let deadline = Instant::now() + crate::link::SIGN_TIMEOUT;
         let response = loop {
-            match self.link.round_trip(&id, &request).await {
+            let answer = if READ.try_with(|read| *read).unwrap_or(false) {
+                self.link.read_round_trip(&id, &request).await
+            } else {
+                self.link.round_trip(&id, &request).await
+            };
+            match answer {
                 Err(Failure::Duplicate) if Instant::now() < deadline => {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
@@ -507,7 +516,9 @@ impl Inner {
         };
         let response = match response {
             Ok(response) => response,
-            Err(Failure::Suspended | Failure::Aborted) => return Err(SignError::Unavailable),
+            Err(Failure::Suspended | Failure::Aborted | Failure::Held) => {
+                return Err(SignError::Unavailable);
+            }
             // Silence is a slow page, not a failed signer: the socket's worker
             // answers echoes while the page's thread is too busy to sign.
             Err(failure @ (Failure::Duplicate | Failure::TimedOut)) => {
@@ -585,6 +596,13 @@ impl Inner {
         self: Arc<Self>,
         request: SignRequest,
     ) -> Result<SignResult, SignError> {
+        // Only an HTTP GET is a read the link may hold for a silent browser;
+        // writes, WS logins and setup keep their own request each time.
+        let read = request.context.method == "GET";
+        READ.scope(read, self.sign_work(request)).await
+    }
+
+    async fn sign_work(self: Arc<Self>, request: SignRequest) -> Result<SignResult, SignError> {
         if self.family == Family::Coinbase {
             return self.sign_coinbase(&request).await;
         }

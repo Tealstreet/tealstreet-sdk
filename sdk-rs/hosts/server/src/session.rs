@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 pub(crate) mod bounds;
 mod history_completeness;
 mod order_actions;
-mod order_frames;
+pub(crate) mod order_frames;
 mod settings;
 #[cfg(test)]
 use bounds::EARLY_TOPICS;
@@ -155,6 +155,7 @@ pub struct Session {
     /// Marks this socket's builds builder-fee exempt while the session lives.
     _builder_fee_policy: Option<crate::accounts::BuilderFeeExemptSocket>,
     _blofin_broker: Option<crate::accounts::BlofinBrokerSocket>,
+    _resumed_from: Option<crate::accounts::ResumedFromSocket>,
     /// Settings refusals already sent per account and registration, so backoff
     /// retries are quiet; cleared before an init proceeds to account obtain.
     refused: HashMap<String, RefusalNotifications>,
@@ -231,6 +232,7 @@ const TAKEOVER_WAIT: std::time::Duration = std::time::Duration::from_secs(12);
 /// A private account's first snapshot waits for its orders and positions, so a
 /// fresh build never shows the client an empty account; past this it goes anyway.
 /// Forced past a reconnect or a hidden tab: the user pressed an emergency control.
+const BUILDER_FEE_REBUILD_NOT_SENT: &str = "This account is being rebuilt for a builder fee change; the order was not sent. Retry once it reloads.";
 const NUKE_WAITING: &str = "Nuke is waiting for this account's positions and orders to load. It runs once they are known, and fails if they have not loaded within 30s.";
 
 pub const SNAPSHOT_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -334,6 +336,7 @@ impl Session {
             taken_over: Arc::new(tokio::sync::Notify::new()),
             _builder_fee_policy: builder_fee_policy,
             _blofin_broker: blofin_broker,
+            _resumed_from: None,
             refused: HashMap::new(),
             early: HashMap::new(),
             early_journal: bounds::EarlyJournal::default(),
@@ -564,6 +567,12 @@ impl Session {
             let requested_mode = envelope::AccountSigningMode::requested(&probe.init);
             let interval = probe.init.publication().expect("validated init");
             let candidate = completed.candidate.ok();
+            // Retire before minting, as the other joins do: a fresh resident asks the
+            // device to sign while it is built, and a later retire drops that request (TEAL-965).
+            let joined_before = self.joined.contains_key(&completed.account_name);
+            if !joined_before {
+                self.out.retire_account(&completed.account_name);
+            }
             out = out.account(&completed.account_name);
             let stop_out = crate::out::JoinStopOut::default();
             let account = match probe.permit {
@@ -598,10 +607,11 @@ impl Session {
                         .expect("the retiring host buffered its stop before the successor joins");
                     }
                     self.metrics.note_init();
-                    if self
-                        .joined
-                        .get(&completed.account_name)
-                        .is_none_or(|joined| !Arc::ptr_eq(&joined.account, &account))
+                    if joined_before
+                        && self
+                            .joined
+                            .get(&completed.account_name)
+                            .is_none_or(|joined| !Arc::ptr_eq(&joined.account, &account))
                     {
                         self.out.retire_account(&completed.account_name);
                     }
@@ -615,6 +625,7 @@ impl Session {
                         stop_out.bind(&out.account(&completed.account_name));
                         return Ok(());
                     }
+                    account.auto_stop_holders_changed();
                     if let Some(joined) = self.joined.get_mut(&completed.account_name)
                         && Arc::ptr_eq(&joined.account, &account)
                     {
@@ -1157,6 +1168,11 @@ impl Session {
             self.identity.user.clone(),
             self.identity.token.clone(),
         ) {
+            self._resumed_from = Some(crate::accounts::ResumedFromSocket::mark(
+                &self.registry,
+                self.socket,
+                from.clone(),
+            ));
             let outputs = Arc::new(Mutex::new(HashMap::<String, Out>::new()));
             let (routes, socket_out) = (outputs.clone(), self.out.clone());
             let outbox = move |name: &str| {
@@ -1810,15 +1826,31 @@ impl Session {
             let outcome = self
                 .registry
                 .with_current_fee_policy(&account, self.socket, || {
+                    let stood_down = account.note_auto_stop_stand_down(
+                        self.socket,
+                        &init.account_name,
+                        init.auto_stop_stands_down,
+                        requested_mode,
+                    );
                     if account.link.is_some() && account.delegated().is_none() {
-                        account.hold_registration(
+                        let outcome = account.hold_registration(
                             self.socket,
                             out.outbox(),
                             self.identity.token.clone(),
                             &init.account_name,
                             requested_mode,
-                        )
+                        );
+                        if outcome != crate::accounts::HoldOutcome::Held {
+                            // a refused re-init leaves the socket's existing hold counted as it was
+                            account.restore_auto_stop_stand_down(
+                                self.socket,
+                                &init.account_name,
+                                stood_down,
+                            );
+                        }
+                        outcome
                     } else {
+                        // a re-init may flip `autoStopStandsDown`: the resident re-reads it and answers
                         account.update_reply_outbox(self.socket, out.outbox(), &init.account_name);
                         crate::accounts::HoldOutcome::Held
                     }
@@ -1831,6 +1863,7 @@ impl Session {
             let joined = self.joined.get_mut(&init.account_name).unwrap();
             let previous = std::mem::replace(&mut joined.out, out.clone());
             previous.retire_order_receipts();
+            account.auto_stop_holders_changed();
             previous.finish_registration(&out);
             if self
                 .resnapshot(&init.account_name, Some(interval.clone()))
@@ -3249,6 +3282,7 @@ impl Session {
         let (pending, out, name) = (joined.client.pending.clone(), out, name.to_owned());
         let waiter =
             after_load.then(|| (handle.clone(), pending.clone(), out.clone(), name.clone()));
+        let running = joined.account.running.clone();
         let refusal_venue = joined.account.venue.clone();
         let refusal_op = method.to_owned();
         let audit_refusal = crate::audit::ORDER_METHODS.contains(&method);
@@ -3306,11 +3340,14 @@ impl Session {
             {
                 audit.stages.queued = Some(std::time::Instant::now());
             }
-            let failure = match handle.input(client, &command.to_string()) {
-                Ok(true) => None,
+            let failure = match running
+                .unless_commands_fenced(|| handle.input(client, &command.to_string()))
+            {
+                Some(Ok(true)) => None,
                 // Not queued, so not submitted: a definite failure, never retried.
-                Ok(false) => Some("account is busy; command not sent".to_owned()),
-                Err(refused) => Some(refused.notice.to_string()),
+                Some(Ok(false)) => Some("account is busy; command not sent".to_owned()),
+                Some(Err(refused)) => Some(refused.notice.to_string()),
+                None => Some(BUILDER_FEE_REBUILD_NOT_SENT.to_owned()),
             };
             if let Some(message) = failure
                 && let Some(mut pending) = pending.lock().unwrap().remove(&id)
@@ -3333,10 +3370,12 @@ impl Session {
                     );
                 }
                 let mut detail = failure_detail("Error", &message, false);
-                if matches!(
-                    pending.reply,
-                    methods::Reply::Intent { .. } | methods::Reply::Action { .. }
-                ) {
+                if message == BUILDER_FEE_REBUILD_NOT_SENT
+                    || matches!(
+                        pending.reply,
+                        methods::Reply::Intent { .. } | methods::Reply::Action { .. }
+                    )
+                {
                     detail["outcome"] = "notSent".into();
                 }
                 settle(&out, &name, pending, Err(detail));
@@ -3470,6 +3509,12 @@ impl Session {
             }
         }
         if let Some(user) = &self.identity.user {
+            let resumable = self.identity.resumable && !self.moved;
+            self.registry.owe_closing_joiner_fee_stops(
+                self.socket,
+                user,
+                resumable.then_some(self.resume_id.as_str()),
+            );
             self.registry.park(self.resume_id.clone(), user, parked);
             self.registry
                 .bind_resume_proof(&self.resume_id, &self.resume_proof);

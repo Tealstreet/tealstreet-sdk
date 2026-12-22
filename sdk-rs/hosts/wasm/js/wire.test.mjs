@@ -819,6 +819,22 @@ test('stop scope is additive and unknown encodings stay unknown', () => {
   }
 });
 
+test("the venue's no-stop-loss bit (TEAL-963) is additive to triggers and scope", () => {
+  const frame = withStrings(numericFrame([revisedTable(SECTION.ORDERS)]));
+  const count = 2;
+  const data = Math.ceil((frame.first(SECTION.ORDERS).offset + 4 + count * 20) / 8) * 8;
+  const words = data + count * ORDER_COLUMNS.length * 8 + count * 32;
+  const view = new DataView(frame.buffer);
+  const original = view.getUint32(words, true);
+  assert.equal(frame.orders().stopLossAbsent(0), false);
+  view.setUint32(words, original | ORDER_TRIGGER_WORD.STOP_LOSS_ABSENT | (1 << ORDER_TRIGGER_WORD.STOP_SCOPE_SHIFT), true);
+  assert.equal(frame.orders().stopLossAbsent(0), true);
+  assert.equal(frame.orders().stopLossAbsent(1), false);
+  assert.equal(frame.orders().stopScope(0), 'position');
+  assert.equal(frame.orders().tpTriggerType(0), 'mark_price');
+  assert.equal(frame.orders().slTriggerType(0), 'index_price');
+});
+
 test('revised table extensions cannot borrow bytes from a later section', () => {
   const readers = new Map([[SECTION.MARKETS, 'markets'], [SECTION.TICKERS, 'tickers'], [SECTION.ORDERS, 'orders'], [SECTION.POSITIONS, 'positions'], [SECTION.SETTINGS, 'settings'], [SECTION.FILLS, 'fills']]);
   for (const [kind, reader] of readers) {

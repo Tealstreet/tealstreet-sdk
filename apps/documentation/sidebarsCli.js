@@ -44,7 +44,6 @@ const sidebars = {
       items: [
         'operations/listener',
         'operations/hooks-and-webhooks',
-        'recipes/webhook-from-tradingview',
         'operations/trusted-clients',
         'operations/pairing',
         'operations/recording',

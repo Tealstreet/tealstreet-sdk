@@ -151,6 +151,8 @@ pub struct Account {
     holders: LabelState<Holders>,
     /// Private accounts' algo host (chaser, TWAP, exec); it also owns disposal.
     pub algos: Option<mpsc::UnboundedSender<crate::algos::AlgoInput>>,
+    /// The algo host runs a resident Auto SL maintainer (TEAL-838): it hears holders leave.
+    resident_auto_stop: bool,
     /// Lets algo replies reach the account's signing socket without a cycle.
     algo_owner: Arc<Mutex<Option<std::sync::Weak<Account>>>>,
     /// Every symbol a placement was attempted on, by a client or an algo.
@@ -491,6 +493,13 @@ struct Holders {
     detached_labels: std::collections::HashSet<(u64, String)>,
     /// The socket the signer and proxy token follow.
     signing: Option<u64>,
+    /// Registrations whose init said they stand their Auto SL maintainer down while the
+    /// resident writes (TEAL-838, §15.1): they never count as a writer.
+    auto_stop_stands_down: std::collections::HashSet<(u64, String)>,
+    /// Holds recorded for a registration that did not stand down (TEAL-838), ever: the resident
+    /// compares it with what it last read, so a client that joined and left between its reads
+    /// still costs the takeover settle.
+    maintaining_holds: u64,
 }
 
 impl Holders {
@@ -501,6 +510,27 @@ impl Holders {
                 .retention
                 .as_ref()
                 .is_some_and(|retention| retention.labels.contains(name))
+    }
+
+    /// Whether a live holder maintains Auto SL itself: one with a label whose init did not say it
+    /// stands down, or one holding no label at all. The resident writes only while none does.
+    fn client_writes_auto_stop(&self) -> bool {
+        self.by_id
+            .iter()
+            .filter(|(_, live)| live.is_some())
+            .any(|(id, _)| {
+                let mut live_labels = self
+                    .labels
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, live)| live.is_some())
+                    .peekable();
+                live_labels.peek().is_none()
+                    || live_labels.any(|(label, _)| {
+                        !self.auto_stop_stands_down.contains(&(*id, label.clone()))
+                    })
+            })
     }
 
     fn insert(&mut self, id: u64, live: Option<Live>) {
@@ -651,6 +681,8 @@ impl Holders {
         self.confirmed.retain(|(holder, _), _| *holder != id);
         self.delegated_holds.retain(|(holder, _)| *holder != id);
         self.detached_labels.retain(|(holder, _)| *holder != id);
+        self.auto_stop_stands_down
+            .retain(|(holder, _)| *holder != id);
         self.init_order.retain(|holder| *holder != id);
         self.by_id.remove(&id);
     }
@@ -687,6 +719,16 @@ impl Account {
             self.user.clone(),
             self.registry_name().to_owned(),
             self.fingerprint.clone(),
+        )
+    }
+
+    /// Builder-fee claims follow the registry key, not the fingerprint: a device
+    /// parked on DELEGATED may come back as COSIGNED, which fingerprints differently.
+    fn fee_notice_key(&self) -> NoticeKey {
+        (
+            self.user.clone(),
+            self.registry_name().to_owned(),
+            String::new(),
         )
     }
 
@@ -826,6 +868,12 @@ impl Account {
         )
     }
 
+    /// Raised by every change of the resident signer (an upgrade, a return, a
+    /// re-claim), and odd while one is in progress: a mode generation.
+    pub(crate) fn signing_generation(&self) -> u64 {
+        self.signing.label_version()
+    }
+
     pub fn is_public(&self) -> bool {
         self.public_only
     }
@@ -946,8 +994,17 @@ impl Account {
             }
             Some(_) => {
                 holders.delegated_holds.remove(&(id, label.to_owned()));
+                holders
+                    .auto_stop_stands_down
+                    .remove(&(id, label.to_owned()));
             }
             None => {}
+        }
+        if !holders
+            .auto_stop_stands_down
+            .contains(&(id, label.to_owned()))
+        {
+            holders.maintaining_holds += 1;
         }
         holders
             .labels
@@ -1020,10 +1077,100 @@ impl Account {
         holders.retention.is_some() || holders.by_id.values().any(Option::is_none)
     }
 
+    /// TEAL-835: the one ingress for a client's risk policy; TEAL-656 wires its message here.
+    /// The revision is published to the account before the algo host reads it, so a resident
+    /// round on an older one stops before its next write. False when no algo host reads it.
+    pub fn deliver_risk_policy(&self, delivery: crate::resident_auto_stop::Delivery) -> bool {
+        {
+            // under the holders lock, as the resident gate admits: a write on an older revision
+            // is queued wholly before this one is published, or refused
+            // a poisoned lock refuses every resident write, so publishing without it is safe
+            let _holders = self.holders.lock();
+            self.running.note_risk_revision(delivery.revision);
+        }
+        self.algos.as_ref().is_some_and(|algos| {
+            algos
+                .send(crate::algos::AlgoInput::RiskPolicy(Box::new(delivery)))
+                .is_ok()
+        })
+    }
+
+    /// TEAL-838: records whether this registration stands its Auto SL maintainer down. Only a
+    /// DELEGATED request can: any other mode maintains. Every hold path calls it before its hold,
+    /// under its own lock, so the joiner never counts as a writer for a moment;
+    /// `auto_stop_holders_changed` after the hold tells the resident. Returns whether it stood
+    /// down before, for `restore_auto_stop_stand_down` when the hold is refused.
+    pub(crate) fn note_auto_stop_stand_down(
+        &self,
+        socket: u64,
+        label: &str,
+        init_stands_down: Option<bool>,
+        requested: crate::envelope::AccountSigningMode,
+    ) -> bool {
+        let stands_down = init_stands_down == Some(true)
+            && requested == crate::envelope::AccountSigningMode::Delegated;
+        let Ok(mut holders) = self.holders.lock() else {
+            return false;
+        };
+        let holders = &mut *holders;
+        // never pruned here: a joining socket's note precedes its hold, so another join's note
+        // would drop it; `Holders::remove` clears a leaving socket's entries
+        let key = (socket, label.to_owned());
+        if stands_down {
+            !holders.auto_stop_stands_down.insert(key)
+        } else {
+            let was = holders.auto_stop_stands_down.remove(&key);
+            // a hold that stood down now maintains: the resident must hear it even if the
+            // socket leaves before its next read
+            if was {
+                holders.maintaining_holds += 1;
+            }
+            was
+        }
+    }
+
+    /// TEAL-838: undoes a note whose hold was refused, so the refused init neither changes how
+    /// the socket's existing hold is counted nor leaves an entry behind. `previous` is what
+    /// `note_auto_stop_stand_down` returned.
+    pub(crate) fn restore_auto_stop_stand_down(&self, socket: u64, label: &str, previous: bool) {
+        let Ok(mut holders) = self.holders.lock() else {
+            return;
+        };
+        let key = (socket, label.to_owned());
+        if previous {
+            holders.auto_stop_stands_down.insert(key);
+        } else {
+            holders.auto_stop_stands_down.remove(&key);
+        }
+    }
+
+    /// TEAL-838: a registration was held; the resident re-reads who writes and tells every live
+    /// holder, the new one included, who it is (`auto-stop-writer`).
+    pub(crate) fn auto_stop_holders_changed(&self) {
+        if let Some(algos) = &self.algos {
+            let _ = algos.send(crate::algos::AlgoInput::AutoStopHolders);
+        }
+    }
+
+    /// TEAL-838: a registration left; the resident re-reads who writes now, so taking over from
+    /// a client that maintained starts its settle at once rather than at the next idle round.
+    pub(crate) fn auto_stop_holder_left(&self) {
+        if !self.resident_auto_stop {
+            return;
+        }
+        if let Some(algos) = &self.algos {
+            let _ = algos.send(crate::algos::AlgoInput::AutoStopHolderLeft);
+        }
+    }
+
     /// Sends a frame, if given, to every live socket holding this account.
     fn reach_live(&self, text: Option<String>) -> crate::algos::Holding {
         let holders = self.holders.lock().unwrap();
-        let mut holding = crate::algos::Holding::default();
+        let mut holding = crate::algos::Holding {
+            client_writes_auto_stop: holders.client_writes_auto_stop(),
+            maintaining_holds: holders.maintaining_holds,
+            ..Default::default()
+        };
         for (id, holder) in &holders.by_id {
             match holder {
                 Some(live) => {
@@ -1083,6 +1230,28 @@ impl Account {
             .collect()
     }
 
+    /// One outbox per holding socket, its first live label's when it holds several: a
+    /// stop notice is one event per socket, not one per registration on it. `joining`
+    /// is told through its own output instead.
+    fn live_socket_outboxes(&self, joining: u64) -> Vec<Outbox> {
+        let holders = self.holders.lock().unwrap();
+        let mut outboxes = Vec::new();
+        for (id, live) in holders.by_id.iter().filter(|(id, _)| **id != joining) {
+            let labelled = holders.labels.get(id).and_then(|labels| {
+                labels
+                    .iter()
+                    .filter_map(|(label, live)| live.as_ref().map(|live| (label, live)))
+                    .min_by(|a, b| a.0.cmp(b.0))
+                    .map(|(_, live)| live.outbox.clone())
+            });
+            if let Some(outbox) = labelled.or_else(|| live.as_ref().map(|live| live.outbox.clone()))
+            {
+                outboxes.push(outbox);
+            }
+        }
+        outboxes
+    }
+
     /// Signing and the proxy token follow this socket, which already holds the account.
     pub fn sign_through_socket(&self, id: u64, outbox: Outbox, token: Option<(String, u64)>) {
         self.hold(id, Live { outbox, token });
@@ -1101,6 +1270,83 @@ impl Account {
             live.outbox = outbox;
         }
     }
+}
+
+/// TEAL-835: the resident Auto SL gate a private account's algo host gets while the box flag is
+/// on. It holds the signer, account and registry weakly, so it never extends their lives, and
+/// reads at each write whether this account is still published (the registry's current entry
+/// for its key, its holders not yet disposed) and the resident key can still sign: false once
+/// replaced, retired, COSIGNED, revoked or wiped. Replacement is read from the registry, which
+/// installs a successor before the old account's holders are disposed, and retirement from the
+/// holders, not the algo host's `Dispose`, which arrives later; a settings successor sharing the
+/// key keeps it signing, so the key alone cannot fence the old account.
+/// The resident Auto SL gate a build gives its algo host, when the box flag is on.
+fn resident_auto_stop_gate_when(
+    enabled: bool,
+    public_only: bool,
+    signing: &Arc<AccountSigner>,
+    owner: &Arc<Mutex<Option<std::sync::Weak<Account>>>>,
+    registry: &Arc<LabelState<AccountEntries>>,
+    holds: crate::resident_auto_stop::Holds,
+) -> Option<crate::resident_auto_stop::Gate> {
+    if !enabled || public_only {
+        return None;
+    }
+    let (signing, owner) = (Arc::downgrade(signing), owner.clone());
+    let (registry, publishing) = (Arc::downgrade(registry), Arc::downgrade(registry));
+    let account = move || {
+        owner
+            .lock()
+            .ok()
+            .and_then(|owner| owner.as_ref().and_then(std::sync::Weak::upgrade))
+    };
+    let (current, delivered) = (account.clone(), account.clone());
+    let admitting = signing.clone();
+    Some(crate::resident_auto_stop::Gate {
+        may_write: Arc::new(move || {
+            current().is_some_and(|account| {
+                publishing.upgrade().is_some_and(|entries| {
+                    entries
+                        .lock()
+                        .is_ok_and(|accounts| is_current(&accounts, &account))
+                }) && account
+                    .holders
+                    .lock()
+                    .is_ok_and(|holders| !holders.disposed)
+            }) && signing
+                .upgrade()
+                .is_some_and(|signing| signing.resident_available())
+        }),
+        admit: Arc::new(move |revision, enqueue| {
+            let account = account()?;
+            // the accounts lock before the holders lock, as `stop` takes them
+            let entries = registry.upgrade()?;
+            let accounts = entries.lock().ok()?;
+            let holders = account.holders.lock().ok()?;
+            if !is_current(&accounts, &account)
+                || holders.disposed
+                || holders.client_writes_auto_stop()
+                || account.running.risk_revision() > revision
+            {
+                return None;
+            }
+            let hold = admitting.upgrade()?.hold_resident()?;
+            enqueue();
+            Some(hold)
+        }),
+        delivered: Arc::new(move || {
+            delivered().map_or(0, |account| account.running.risk_revision())
+        }),
+        holds,
+    })
+}
+
+/// Whether `account` is still the registry's entry for its key: a replacement installs its
+/// successor before the old account's holders are disposed.
+fn is_current(accounts: &AccountEntries, account: &Arc<Account>) -> bool {
+    accounts
+        .get(&(account.user.clone(), account.registry_name().to_owned()))
+        .is_some_and(|current| Arc::ptr_eq(current, account))
 }
 
 /// How an account's algo host reaches its sockets, without a cycle back to it.
@@ -1208,6 +1454,11 @@ struct InitAttempt<'a> {
     bars: &'a Mutex<DelegatedBars>,
     parked: &'a Mutex<HashMap<String, Parked>>,
     notices: &'a Notices,
+    /// The resume ID the publishing init's session resumed from; set before `publish`.
+    joining_resumed_from: Option<String>,
+    /// The publishing init's socket, told a fee retirement it causes through its output.
+    joining_socket: Option<u64>,
+    fee_stop_joiners: &'a FeeStopJoiners,
     /// A DELEGATED claim: the bar its `ProbePermit` saw on arrival (`None`: no bar).
     /// It lifts only that bar; one set after it arrived is a newer choice and wins.
     claim: Option<Option<tokio::time::Instant>>,
@@ -1330,7 +1581,15 @@ impl InitAttempt<'_> {
                 != account.builder_fee_policy.lock().unwrap().exempt
         {
             // Before the successor is visible, so no parked session can miss it.
-            claim_fee_stop_for_parked(self.parked, self.notices, current);
+            claim_fee_stop_for_parked(
+                self.parked,
+                self.notices,
+                current,
+                self.joining_resumed_from.as_deref(),
+            );
+            if let Some(socket) = self.joining_socket {
+                note_fee_stop_joiner(self.fee_stop_joiners, socket, current);
+            }
             let until = tokio::time::Instant::now() + retention::DELEGATED_RETENTION;
             let released = self
                 .fee_release_source
@@ -1416,6 +1675,9 @@ pub struct Registry {
     /// Lock order: `accounts` before this.
     delegated_bars: Mutex<DelegatedBars>,
     released_twaps: ReleasedTwaps,
+    /// TEAL-835: each account's resident Auto SL held placements, by `(user, registry_name)`,
+    /// so a rebuilt account's resident inherits them; memory only, never past this box.
+    resident_holds: Mutex<HashMap<(String, String), crate::resident_auto_stop::Holds>>,
     /// Resumable sessions still open, by resume id: a resume of one whose drop
     /// the server has not seen yet (no close frame) takes it over.
     open: Mutex<HashMap<String, OpenSession>>,
@@ -1444,6 +1706,9 @@ pub struct Registry {
     builder_fee_policies: Mutex<HashMap<u64, BuilderFeePolicy>>,
     /// Sessions whose verified proxy token names a BloFin BrokerID (TEAL-634).
     blofin_broker_sockets: Mutex<HashMap<u64, String>>,
+    /// The resume ID each open socket resumed from, while it lives.
+    resumed_from_sockets: Mutex<HashMap<u64, String>>,
+    fee_stop_joiners: FeeStopJoiners,
     /// The last forced-reset repair of each (user, account, topic) in this process.
     repairs: Mutex<HashMap<(String, String, String), std::time::Instant>>,
     /// AGT-37 box -> gateway lane; `None` emits nothing and arms no timer.
@@ -1456,6 +1721,9 @@ pub struct Registry {
     construction_test_plans: HashMap<String, RoutingPlan>,
     #[cfg(test)]
     e2e_venue: Option<crate::delegated_e2e_io::MockVenue>,
+    /// Overrides the box's resident Auto SL flag for builds in this registry.
+    #[cfg(test)]
+    resident_auto_stop_override: Option<bool>,
     #[cfg(test)]
     local_proof_bindings:
         HashMap<(String, String), Arc<safe_cex_crypto::admission::identity::Projection>>,
@@ -1562,12 +1830,15 @@ type NoticeKey = (String, String, String);
 struct NoticeState {
     records: HashMap<NoticeKey, StopRecord>,
     waiters: HashMap<(NoticeKey, String), NoticeWaiter>,
+    /// Builder-fee retirements whose host has reported, and live holders been told.
+    reported: HashMap<u64, tokio::time::Instant>,
 }
 
 impl NoticeState {
     fn expire(&mut self) {
         self.records
             .retain(|_, record| record.at.elapsed() < NOTICE_TTL);
+        self.reported.retain(|_, at| at.elapsed() < NOTICE_TTL);
         let records = &self.records;
         self.waiters
             .retain(|(key, owner), _| records.get(key).is_some_and(|r| r.owed.contains_key(owner)));
@@ -1710,6 +1981,9 @@ fn fill_fee_stop(
     generation: u64,
     kept: &crate::algos::Kept,
 ) {
+    notices
+        .reported
+        .insert(generation, tokio::time::Instant::now());
     let Some(record) = notices.records.get_mut(key) else {
         return;
     };
@@ -1736,19 +2010,39 @@ fn release_fee_stop_claim(notices: &Notices, account: &Account) {
         let mut notices = notices.lock().unwrap();
         fill_fee_stop(
             &mut notices,
-            &account.notice_key(),
+            &account.fee_notice_key(),
             generation,
             &crate::algos::Kept::default(),
         );
     }
 }
 
+/// Fee retirements each socket is told only through its own joining or releasing output.
+type FeeStopJoiners = Mutex<HashMap<u64, Vec<std::sync::Weak<Account>>>>;
+
+/// Records that `socket` hears `retired`'s claimed fee stop live: if it parks before the
+/// retired host reports, that output is closing, so `park` owes the stop to its session.
+fn note_fee_stop_joiner(joiners: &FeeStopJoiners, socket: u64, retired: &Arc<Account>) {
+    let mut joiners = joiners.lock().unwrap();
+    joiners.retain(|_, retired| {
+        retired.retain(|account| account.strong_count() > 0);
+        !retired.is_empty()
+    });
+    joiners
+        .entry(socket)
+        .or_default()
+        .push(Arc::downgrade(retired));
+}
+
 /// Claims a builder-fee stop for every session parked on `account`, before its
 /// successor can be published or a park can expire. Callers hold the accounts lock.
+/// `joining` is the resume ID the session causing the retirement resumed from: it is
+/// told through its joining output, so that park claims nothing.
 fn claim_fee_stop_for_parked(
     parked: &Mutex<HashMap<String, Parked>>,
     notices: &Notices,
     account: &Arc<Account>,
+    joining: Option<&str>,
 ) {
     let mut claim = account.fee_stop_claim.lock().unwrap();
     if claim.is_some() {
@@ -1760,11 +2054,12 @@ fn claim_fee_stop_for_parked(
         .lock()
         .unwrap()
         .iter()
-        .filter(|(_, parked)| {
-            parked
-                .accounts
-                .iter()
-                .any(|(held, _)| Arc::ptr_eq(held, account))
+        .filter(|(resume, parked)| {
+            joining != Some(resume.as_str())
+                && parked
+                    .accounts
+                    .iter()
+                    .any(|(held, _)| Arc::ptr_eq(held, account))
         })
         .map(|(resume, _)| resume.clone())
         .collect();
@@ -1773,7 +2068,7 @@ fn claim_fee_stop_for_parked(
     }
     let mut notices = notices.lock().unwrap();
     notices.expire();
-    let record = notices.record(&account.notice_key());
+    let record = notices.record(&account.fee_notice_key());
     for owner in owners {
         record.owed.entry(owner).or_default().push(OwedStop {
             generation: Some(generation),
@@ -1882,6 +2177,37 @@ impl Drop for BlofinBrokerSocket {
     fn drop(&mut self) {
         self.registry
             .blofin_broker_sockets
+            .lock()
+            .unwrap()
+            .remove(&self.socket);
+    }
+}
+
+/// A socket that resumed a session: a builder-fee retirement its own init causes tells
+/// it live, so the park it resumed is owed nothing, however often that ID is retried.
+pub(crate) struct ResumedFromSocket {
+    registry: Arc<Registry>,
+    socket: u64,
+}
+
+impl ResumedFromSocket {
+    pub(crate) fn mark(registry: &Arc<Registry>, socket: u64, resume_id: String) -> Self {
+        registry
+            .resumed_from_sockets
+            .lock()
+            .unwrap()
+            .insert(socket, resume_id);
+        Self {
+            registry: registry.clone(),
+            socket,
+        }
+    }
+}
+
+impl Drop for ResumedFromSocket {
+    fn drop(&mut self) {
+        self.registry
+            .resumed_from_sockets
             .lock()
             .unwrap()
             .remove(&self.socket);
@@ -2253,6 +2579,7 @@ impl Registry {
             parked: Mutex::default(),
             delegated_bars: Mutex::default(),
             released_twaps: ReleasedTwaps::default(),
+            resident_holds: Mutex::default(),
             open: Mutex::default(),
             threads,
             ids: AtomicU64::new(1),
@@ -2272,6 +2599,8 @@ impl Registry {
             presence: Arc::default(),
             builder_fee_policies: Mutex::default(),
             blofin_broker_sockets: Mutex::default(),
+            resumed_from_sockets: Mutex::default(),
+            fee_stop_joiners: Mutex::default(),
             repairs: Mutex::default(),
             host_notify: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -2280,6 +2609,8 @@ impl Registry {
             construction_test_plans: HashMap::new(),
             #[cfg(test)]
             e2e_venue: None,
+            #[cfg(test)]
+            resident_auto_stop_override: None,
             #[cfg(test)]
             local_proof_bindings: HashMap::new(),
         }
@@ -2402,6 +2733,22 @@ impl Registry {
     /// Server-allocated, process-unique IDs for sockets, park holders and clients.
     pub fn next_id(&self) -> u64 {
         self.ids.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn resident_auto_stop_enabled(&self) -> bool {
+        #[cfg(test)]
+        if let Some(enabled) = self.resident_auto_stop_override {
+            return enabled;
+        }
+        crate::resident_auto_stop::enabled()
+    }
+
+    fn resumed_from(&self, socket: u64) -> Option<String> {
+        self.resumed_from_sockets
+            .lock()
+            .unwrap()
+            .get(&socket)
+            .cloned()
     }
 
     pub(crate) fn blofin_broker_id(&self, socket: u64) -> Option<String> {
@@ -2752,6 +3099,9 @@ impl Registry {
             bars: &self.delegated_bars,
             parked: &self.parked,
             notices: &self.notices,
+            joining_resumed_from: None,
+            joining_socket: None,
+            fee_stop_joiners: &self.fee_stop_joiners,
             claim: None,
             key,
             authority,
@@ -3123,14 +3473,29 @@ impl Registry {
                             account.broadcast_signing_mode();
                         }
                     }
-                    match self.with_current_fee_policy(&account, holder, || {
-                        account.hold_requested(
+                    let outcome = self.with_current_fee_policy(&account, holder, || {
+                        let stood_down = account.note_auto_stop_stand_down(
+                            holder,
+                            &init.account_name,
+                            init.auto_stop_stands_down,
+                            requested,
+                        );
+                        let outcome = account.hold_requested(
                             holder,
                             Live { outbox, token },
                             &init.account_name,
                             Some(requested),
-                        )
-                    }) {
+                        );
+                        if outcome != HoldOutcome::Held {
+                            account.restore_auto_stop_stand_down(
+                                holder,
+                                &init.account_name,
+                                stood_down,
+                            );
+                        }
+                        outcome
+                    });
+                    match outcome {
                         HoldOutcome::Held => {}
                         // An in-place return to COSIGNED won the race since the mode check.
                         HoldOutcome::Released => return Err(DELEGATED_RELEASED.into()),
@@ -3148,14 +3513,29 @@ impl Registry {
                     {
                         break 'existing;
                     }
-                    match self.with_current_fee_policy(&account, holder, || {
-                        account.hold_requested(
+                    let outcome = self.with_current_fee_policy(&account, holder, || {
+                        let stood_down = account.note_auto_stop_stand_down(
+                            holder,
+                            &init.account_name,
+                            init.auto_stop_stands_down,
+                            requested,
+                        );
+                        let outcome = account.hold_requested(
                             holder,
                             Live { outbox, token },
                             &init.account_name,
                             Some(requested),
-                        )
-                    }) {
+                        );
+                        if outcome != HoldOutcome::Held {
+                            account.restore_auto_stop_stand_down(
+                                holder,
+                                &init.account_name,
+                                stood_down,
+                            );
+                        }
+                        outcome
+                    });
+                    match outcome {
                         HoldOutcome::Held => {}
                         HoldOutcome::Released => return Err(DELEGATED_RELEASED.into()),
                         HoldOutcome::Refused => return Err("account stopped".into()),
@@ -3233,7 +3613,14 @@ impl Registry {
             return Err("The user is draining; reconnecting".into());
         }
         *account.algo_owner.lock().unwrap() = Some(Arc::downgrade(&account));
+        let stood_down = account.note_auto_stop_stand_down(
+            holder,
+            &init.account_name,
+            init.auto_stop_stands_down,
+            requested,
+        );
         if !account.hold_before_publication(holder, live, &init.account_name, requested) {
+            account.restore_auto_stop_stand_down(holder, &init.account_name, stood_down);
             account.handle.dispose();
             return Err("account stopped".into());
         }
@@ -3246,6 +3633,8 @@ impl Registry {
                 }
             });
         }
+        attempt.joining_resumed_from = self.resumed_from(holder);
+        attempt.joining_socket = Some(holder);
         let replaced = match attempt.publish(&self.accounts, &account) {
             Ok(replaced) => replaced,
             Err(error) => {
@@ -3277,15 +3666,8 @@ impl Registry {
                 .is_some_and(|source| Arc::ptr_eq(source, &replaced));
             if fee_policy_changed {
                 let others = released.then(|| replaced.released_registrations(holder));
-                let mut recipients = replaced.live_outboxes();
-                let same =
-                    |a: &Outbox, b: &Outbox| std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b));
-                if !recipients
-                    .iter()
-                    .any(|live| same(live, &joining_stop_outbox))
-                {
-                    recipients.push(joining_stop_outbox);
-                }
+                let mut recipients = replaced.live_socket_outboxes(holder);
+                recipients.push(joining_stop_outbox);
                 self.dispose_for(
                     &replaced,
                     Disposal::BuilderFeePolicyChanged {
@@ -3547,6 +3929,15 @@ impl Registry {
                     held.clone(),
                 )
             });
+        let algo_auto_stop = resident_auto_stop_gate_when(
+            self.resident_auto_stop_enabled(),
+            public_only,
+            &signing,
+            &algo_owner,
+            &self.accounts,
+            self.resident_holds(user, registry_name),
+        );
+        let resident_auto_stop = algo_auto_stop.is_some();
         let (algos, algo_inbox) = if public_only {
             (None, None)
         } else {
@@ -3588,6 +3979,7 @@ impl Registry {
         .flatten()
         .any(|route| route.authorize || route.tunnel_url.is_some());
         let authority = authority.clone();
+        let running_guard = running.clone();
         #[cfg(test)]
         let e2e_venue = self.e2e_venue.clone();
         let request_budget =
@@ -3604,7 +3996,12 @@ impl Registry {
             if let Some(user) = &config.report_user {
                 transport = transport.with_report_user(user.clone());
             }
-            transport = transport.with_io_guard(Arc::new(move || authority.check().is_ok()));
+            // A fee retirement fences this engine: a write queued on it before the fence
+            // must not reach the venue with the old fee policy after the successor publishes.
+            let retired = running_guard.clone();
+            transport = transport.with_io_guard(Arc::new(move || {
+                authority.check().is_ok() && !retired.commands_fenced()
+            }));
             #[cfg(test)]
             let transport = crate::delegated_e2e_io::Io::new(transport, e2e_venue);
             let result =
@@ -3630,6 +4027,7 @@ impl Registry {
                                 algo_twap_owner,
                                 algo_identity,
                                 algo_notify,
+                                algo_auto_stop,
                                 inbox,
                             ));
                             #[cfg(test)]
@@ -3662,6 +4060,7 @@ impl Registry {
             proxy_authority_required,
             fingerprint,
             holders: LabelState::default(),
+            resident_auto_stop,
             algos,
             algo_owner,
             placed: placed_symbols,
@@ -3736,6 +4135,7 @@ impl Registry {
             };
             (last, holders.disposed, delegated_live, delegated)
         };
+        account.auto_stop_holder_left();
         if delegated {
             // AGT-79: a page dispose detaches only its own holder. The account and its
             // resident signer stop with the last live DELEGATED holder; a parked one may
@@ -3808,6 +4208,7 @@ impl Registry {
                 (false, leaving, false)
             }
         };
+        account.auto_stop_holder_left();
         if stop {
             self.dispose_departed_delegated(account, disposal);
         } else if !still_held {
@@ -3890,12 +4291,19 @@ impl Registry {
     ) -> Vec<crate::algos::Kept> {
         let mut notices = self.notices.lock().unwrap();
         notices.expire();
-        deliver_owed(
+        let mut delivered = deliver_owed(
             &mut notices,
             &account.notice_key(),
             from,
             Some((resume_id, out, label)),
-        )
+        );
+        delivered.extend(deliver_owed(
+            &mut notices,
+            &account.fee_notice_key(),
+            from,
+            Some((resume_id, out, label)),
+        ));
+        delivered
     }
 
     /// Takes what `from` is owed, or the told-once notice, as though every frame sent.
@@ -3910,7 +4318,9 @@ impl Registry {
         let mut notices = self.notices.lock().unwrap();
         notices.expire();
         let key = (user.to_owned(), name.to_owned(), fingerprint.to_owned());
-        let delivered = deliver_owed(&mut notices, &key, from, None);
+        let mut delivered = deliver_owed(&mut notices, &key, from, None);
+        let fee_key = (user.to_owned(), name.to_owned(), String::new());
+        delivered.extend(deliver_owed(&mut notices, &fee_key, from, None));
         (!delivered.is_empty()).then(|| {
             delivered
                 .into_iter()
@@ -3957,6 +4367,30 @@ impl Registry {
         })
     }
 
+    /// A session parking on an account whose fee retirement has not reported yet would
+    /// be told live through an output that is closing: it is owed the stop instead.
+    fn owe_parking_fee_stop(&self, account: &Account, resume_id: &str) {
+        let Some(generation) = *account.fee_stop_claim.lock().unwrap() else {
+            return;
+        };
+        let mut notices = self.notices.lock().unwrap();
+        notices.expire();
+        if notices.reported.contains_key(&generation) {
+            return;
+        }
+        let stops = notices
+            .record(&account.fee_notice_key())
+            .owed
+            .entry(resume_id.to_owned())
+            .or_default();
+        if !stops.iter().any(|stop| stop.generation == Some(generation)) {
+            stops.push(OwedStop {
+                generation: Some(generation),
+                kept: None,
+            });
+        }
+    }
+
     /// Fills the claim this retirement's parked sessions took, then tells live holders.
     fn keep_fee_stop_for_parked(
         &self,
@@ -3964,11 +4398,13 @@ impl Registry {
         live: Option<crate::algos::StopNotice>,
     ) -> crate::algos::StopNotice {
         let generation = *account.fee_stop_claim.lock().unwrap();
-        let key = account.notice_key();
+        let key = account.fee_notice_key();
         let notices = self.notices.clone();
         Box::new(move |kept| {
+            // Live holders are told under the same lock `park` takes, so a holder
+            // parking now is either told here or owed a claim, never neither.
+            let mut notices = notices.lock().unwrap();
             if let Some(generation) = generation {
-                let mut notices = notices.lock().unwrap();
                 notices.expire();
                 fill_fee_stop(&mut notices, &key, generation, &kept);
             }
@@ -4147,6 +4583,24 @@ impl Registry {
                     .labels
                     .get(&holder)
                     .is_none_or(|labels| labels.contains_key(label)))
+    }
+
+    /// The held placements of `(user, registry_name)`'s resident Auto SL, shared by every
+    /// account built for it on this box. An entry lives while a hold does: one with none left
+    /// is dropped when the next account for it is built.
+    pub(crate) fn resident_holds(
+        &self,
+        user: &str,
+        registry_name: &str,
+    ) -> crate::resident_auto_stop::Holds {
+        let mut holds = self.resident_holds.lock().unwrap();
+        holds.retain(|_, held| {
+            Arc::strong_count(held) > 1 || !held.lock().is_ok_and(|held| held.is_empty())
+        });
+        holds
+            .entry((user.to_owned(), registry_name.to_owned()))
+            .or_default()
+            .clone()
     }
 
     /// Disposes regardless of other holders (a rebuilt init or a fatal signer).
@@ -4463,9 +4917,6 @@ impl Registry {
             }
             holders.by_id.keys().copied().collect()
         };
-        if matches!(disposal, Disposal::BuilderFeePolicyChanged { .. }) {
-            claim_fee_stop_for_parked(&self.parked, &self.notices, account);
-        }
         Log::info(&format!(
             "dispose {}: {reason} (disposal={}, holders {holders:?})",
             account.name,
@@ -4659,6 +5110,26 @@ impl Registry {
         Ok(status)
     }
 
+    pub(crate) fn start_rebalance_user_drain(
+        &self,
+        user: &str,
+        cap_ms: u64,
+        protect_residents: bool,
+        attempt: crate::user_drain::RebalanceAttempt,
+    ) -> Result<Value, &'static str> {
+        if attempt.boot_id != self.router_leases.boot_id() {
+            return Err("source-restarted");
+        }
+        let status =
+            self.user_drains
+                .start_rebalance(user, cap_ms, protect_residents, attempt, || {
+                    self.has_retained_delegated(user)
+                })?;
+        self.algos_ended
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+        Ok(status)
+    }
+
     pub(crate) fn has_retained_delegated(&self, user: &str) -> bool {
         let accounts = self.accounts.lock().unwrap();
         accounts.values().any(|account| {
@@ -4802,6 +5273,22 @@ impl Registry {
         self.scan_live_label(user, venue, label, true, |_, _| {})
     }
 
+    /// The event link's accounts for `user` (REALTIME_EVENTS_v1 §8): every
+    /// private account here, in either signing mode. Empty while stopping.
+    pub(crate) fn event_link_accounts(&self, user: &str) -> Vec<Arc<Account>> {
+        if self.stopping.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let Ok(accounts) = self.accounts.lock() else {
+            return Vec::new();
+        };
+        accounts
+            .values()
+            .filter(|account| account.user == user && !account.public_only)
+            .cloned()
+            .collect()
+    }
+
     pub(crate) fn live_algo_accounts(&self, user: &str) -> Option<LiveAlgoAccounts> {
         let membership = self.accounts.version();
         if !membership.is_multiple_of(2) || self.stopping.load(Ordering::Acquire) {
@@ -4914,6 +5401,29 @@ impl Registry {
             .any(|(holder, _)| holder == user)
     }
 
+    /// A closing socket's fee retirements it was told of only live: one whose host has not
+    /// reported is owed to its session under `resume_id`, or to no one if it cannot resume.
+    pub(crate) fn owe_closing_joiner_fee_stops(
+        &self,
+        socket: u64,
+        user: &str,
+        resume_id: Option<&str>,
+    ) {
+        let retired = self.fee_stop_joiners.lock().unwrap().remove(&socket);
+        let Some(resume_id) = resume_id else {
+            return;
+        };
+        for account in retired
+            .into_iter()
+            .flatten()
+            .filter_map(|account| account.upgrade())
+        {
+            if account.user == user {
+                self.owe_parking_fee_stop(&account, resume_id);
+            }
+        }
+    }
+
     /// Moves a closing socket's private accounts under `resume_id` for the grace
     /// window. Their signers suspend: signs already sent wait for a resume.
     /// COSIGNED retirement stays marked when holders clear, so a late close cannot park it.
@@ -4932,6 +5442,7 @@ impl Registry {
             {
                 continue;
             }
+            self.owe_parking_fee_stop(&account, &resume_id);
             let park_holder = self.next_id();
             {
                 let mut holders = account.holders.lock().unwrap();
@@ -4970,11 +5481,14 @@ impl Registry {
                 account.hand_over(&mut holders, holder);
             }
             self.retain_delegated(&account, Vec::new());
+            account.auto_stop_holder_left();
             parked.push((account, park_holder));
         }
         if parked.is_empty() {
             return;
         }
+        let parking: Vec<Arc<Account>> =
+            parked.iter().map(|(account, _)| account.clone()).collect();
         self.parked.lock().unwrap().insert(
             resume_id.clone(),
             Parked {
@@ -4985,6 +5499,11 @@ impl Registry {
                 proof: None,
             },
         );
+        // A retirement claimed after this loop removed the holder but before this insert
+        // saw neither a live holder nor this park; the per-generation owe dedupes.
+        for account in &parking {
+            self.owe_parking_fee_stop(account, &resume_id);
+        }
         let registry = self.clone();
         let grace = self.resume_grace;
         tokio::spawn(async move {
@@ -5240,6 +5759,13 @@ impl Registry {
         let current = accounts
             .get(&key)
             .is_some_and(|current| Arc::ptr_eq(current, &account));
+        // The resumed socket is new: say again that it stands down, before it holds (TEAL-838).
+        let stood_down = account.note_auto_stop_stand_down(
+            socket,
+            label,
+            init.auto_stop_stands_down,
+            crate::envelope::AccountSigningMode::Delegated,
+        );
         // A disposed, replaced or expired account is never revived by a resume.
         let held = current
             && (!incoming.confirmed()
@@ -5255,6 +5781,8 @@ impl Registry {
             ) == HoldOutcome::Held;
         if held {
             self.record_reused_fee_policy(&account, &key, incoming);
+        } else {
+            account.restore_auto_stop_stand_down(socket, label, stood_down);
         }
         held.then_some(account)
     }
@@ -5566,6 +6094,7 @@ pub mod testing {
             proxy_authority_required: false,
             fingerprint,
             holders: LabelState::default(),
+            resident_auto_stop: false,
             algos: Some(algos),
             algo_owner: Arc::default(),
             placed: PlacedSymbols::default(),
@@ -5899,6 +6428,43 @@ pub mod testing {
         inbox: mpsc::UnboundedReceiver<crate::algos::AlgoInput>,
         notify: Option<crate::algo_notify::AlgoNotify>,
     ) -> Arc<Account> {
+        run_algos_with(account, link, inbox, notify, None)
+    }
+
+    /// Whether a signature or resident write in flight holds the account's signer, which refuses
+    /// a return to the browser `Busy`.
+    #[cfg(test)]
+    pub(crate) fn signer_busy(account: &Account) -> bool {
+        matches!(
+            account.signing.return_to_browser(0, Arc::new(|_| true)),
+            Err(crate::envelope::ModeTransitionRefusal::Busy)
+        )
+    }
+
+    /// The resident Auto SL gate the flag on gives `account`, published in `registry` (TEAL-835).
+    #[cfg(test)]
+    pub(crate) fn resident_auto_stop_gate_on(
+        registry: &Registry,
+        account: &Arc<Account>,
+    ) -> Option<crate::resident_auto_stop::Gate> {
+        super::resident_auto_stop_gate_when(
+            true,
+            account.public_only,
+            &account.signing,
+            &account.algo_owner,
+            &registry.accounts,
+            Default::default(),
+        )
+    }
+
+    /// `run_algos_notifying` with the resident Auto SL gate the build would give (TEAL-835).
+    pub(crate) fn run_algos_with(
+        account: Arc<Account>,
+        link: Arc<SignerLink>,
+        inbox: mpsc::UnboundedReceiver<crate::algos::AlgoInput>,
+        notify: Option<crate::algo_notify::AlgoNotify>,
+        auto_stop: Option<crate::resident_auto_stop::Gate>,
+    ) -> Arc<Account> {
         *account.algo_owner.lock().unwrap() = Some(Arc::downgrade(&account));
         let owner = account.algo_owner.clone();
         let (emit, broadcast) = algo_reach(owner);
@@ -5919,6 +6485,7 @@ pub mod testing {
             account.twap_owner.clone(),
             account.identity.clone(),
             notify,
+            auto_stop,
             inbox,
         ));
         account
@@ -7231,7 +7798,7 @@ pub(crate) mod tests {
     /// The builder-fee claim publication takes, then the retired host's report.
     fn retire_for_fee(registry: &Registry, account: &Arc<Account>, kept: &str) {
         let _accounts = registry.accounts.lock().unwrap();
-        claim_fee_stop_for_parked(&registry.parked, &registry.notices, account);
+        claim_fee_stop_for_parked(&registry.parked, &registry.notices, account, None);
         drop(_accounts);
         (registry.keep_fee_stop_for_parked(account, None))(kept.into());
     }
@@ -7260,7 +7827,7 @@ pub(crate) mod tests {
                 registry.park("phone".into(), "u", vec![(account.clone(), 7)]);
                 registry.park("laptop".into(), "u", vec![(account.clone(), 8)]);
                 let _accounts = registry.accounts.lock().unwrap();
-                claim_fee_stop_for_parked(&registry.parked, &registry.notices, &account);
+                claim_fee_stop_for_parked(&registry.parked, &registry.notices, &account, None);
                 drop(_accounts);
 
                 let (live, mut output) = mpsc::unbounded_channel();
@@ -7363,7 +7930,7 @@ pub(crate) mod tests {
                 let (account, _algos) = held_account();
                 registry.park("phone".into(), "u", vec![(account.clone(), 7)]);
                 let _accounts = registry.accounts.lock().unwrap();
-                claim_fee_stop_for_parked(&registry.parked, &registry.notices, &account);
+                claim_fee_stop_for_parked(&registry.parked, &registry.notices, &account, None);
                 drop(_accounts);
                 // Its park ends before the retired host reports; the claim does not.
                 registry.parked.lock().unwrap().clear();
@@ -7399,7 +7966,7 @@ pub(crate) mod tests {
                 let (account, _algos) = held_account();
                 registry.park("phone".into(), "u", vec![(account.clone(), 7)]);
                 let _accounts = registry.accounts.lock().unwrap();
-                claim_fee_stop_for_parked(&registry.parked, &registry.notices, &account);
+                claim_fee_stop_for_parked(&registry.parked, &registry.notices, &account, None);
                 drop(_accounts);
 
                 // Waiting, then its account output retires before the report.
@@ -7442,6 +8009,188 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_fee_claim_reaches_its_owner_on_a_differently_fingerprinted_successor() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = registry();
+                let (delegated, _algos) = held_account_with(None, "delegated-build".into());
+                registry.park("phone".into(), "u", vec![(delegated.clone(), 7)]);
+                retire_for_fee(&registry, &delegated, "stopped");
+                let (cosigned, _algos) = held_account_with(None, "cosigned-build".into());
+                assert_eq!(cosigned.registry_name(), delegated.registry_name());
+                let (out, mut rx, _) = crate::out::Out::channel(8);
+                assert_eq!(
+                    summaries(registry.deliver_notices(
+                        &cosigned,
+                        Some("phone"),
+                        "phone-2",
+                        &out.account("acct"),
+                        "acct"
+                    )),
+                    ["stopped"]
+                );
+                assert_eq!(texts(&mut rx).len(), 1);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn the_joining_session_is_told_live_and_the_park_it_resumed_owes_nothing() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = registry();
+                let (account, _algos) = held_account();
+                account.hold(
+                    8,
+                    Live {
+                        outbox: Arc::new(|_| true),
+                        token: None,
+                    },
+                );
+                registry.park("phone".into(), "u", vec![(account.clone(), 7)]);
+                registry.park("laptop".into(), "u", vec![(account.clone(), 8)]);
+                // The phone's session, resumed from its park on any socket, rebuilds.
+                let _accounts = registry.accounts.lock().unwrap();
+                claim_fee_stop_for_parked(
+                    &registry.parked,
+                    &registry.notices,
+                    &account,
+                    Some("phone"),
+                );
+                drop(_accounts);
+                (registry.keep_fee_stop_for_parked(&account, None))("stopped".into());
+                assert_eq!(
+                    registry.take_notice("u", "acct", &account.fingerprint, Some("phone")),
+                    None
+                );
+                assert_eq!(
+                    registry
+                        .take_notice("u", "acct", &account.fingerprint, Some("laptop"))
+                        .map(|kept| kept.summary())
+                        .as_deref(),
+                    Some("stopped")
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_holder_parking_before_the_report_is_owed_the_stop_and_after_it_is_not() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = registry();
+                for (resume, park_first, owed) in [("laptop", true, true), ("tablet", false, false)]
+                {
+                    let (account, _algos) = held_account();
+                    account.hold(
+                        8,
+                        Live {
+                            outbox: Arc::new(|_| true),
+                            token: None,
+                        },
+                    );
+                    // Live at the claim, so in no parked snapshot.
+                    let _accounts = registry.accounts.lock().unwrap();
+                    claim_fee_stop_for_parked(&registry.parked, &registry.notices, &account, None);
+                    drop(_accounts);
+                    let report = registry.keep_fee_stop_for_parked(&account, None);
+                    if park_first {
+                        registry.park(resume.into(), "u", vec![(account.clone(), 8)]);
+                        report("stopped".into());
+                    } else {
+                        report("stopped".into());
+                        registry.park(resume.into(), "u", vec![(account.clone(), 8)]);
+                    }
+                    assert_eq!(
+                        registry
+                            .take_notice("u", "acct", &account.fingerprint, Some(resume))
+                            .is_some(),
+                        owed,
+                        "{resume}"
+                    );
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_joiner_closing_before_its_fee_report_is_owed_the_stop_once() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = registry();
+                for (resume, close_first, resumable, owed) in [
+                    ("closed-early", true, true, true),
+                    ("closed-late", false, true, false),
+                    ("not-resumable", true, false, false),
+                ] {
+                    let (account, _algos) = held_account();
+                    // The joining socket 9 is told through its own output, so no park claims.
+                    let _accounts = registry.accounts.lock().unwrap();
+                    claim_fee_stop_for_parked(&registry.parked, &registry.notices, &account, None);
+                    note_fee_stop_joiner(&registry.fee_stop_joiners, 9, &account);
+                    drop(_accounts);
+                    let report = registry.keep_fee_stop_for_parked(&account, None);
+                    let close = || {
+                        registry.owe_closing_joiner_fee_stops(9, "u", resumable.then_some(resume))
+                    };
+                    if close_first {
+                        close();
+                        report("stopped".into());
+                    } else {
+                        report("stopped".into());
+                        close();
+                    }
+                    assert_eq!(
+                        registry
+                            .take_notice("u", "acct", &account.fingerprint, Some(resume))
+                            .is_some(),
+                        owed,
+                        "{resume}"
+                    );
+                    assert!(
+                        registry
+                            .take_notice("u", "acct", &account.fingerprint, Some(resume))
+                            .is_none(),
+                        "{resume} is told once"
+                    );
+                    assert!(registry.fee_stop_joiners.lock().unwrap().is_empty());
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_fee_stop_tells_each_socket_once_however_many_labels_it_holds() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (account, _algos) = held_account();
+                let (registrations, sockets) = (
+                    account.live_outboxes().len(),
+                    account.live_socket_outboxes(0).len(),
+                );
+                let live = || Live {
+                    outbox: Arc::new(|_| true),
+                    token: None,
+                };
+                for label in ["acct", "acct-copy"] {
+                    assert_eq!(
+                        account.hold_requested(8, live(), label, None),
+                        HoldOutcome::Held
+                    );
+                }
+                account.hold(9, live());
+                assert_eq!(account.live_outboxes().len(), registrations + 3);
+                assert_eq!(account.live_socket_outboxes(0).len(), sockets + 2);
+                assert_eq!(
+                    account.live_socket_outboxes(8).len(),
+                    sockets + 1,
+                    "the joiner is told apart"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
     async fn an_empty_fee_stop_report_owes_nothing() {
         tokio::task::LocalSet::new()
             .run_until(async {
@@ -7449,7 +8198,7 @@ pub(crate) mod tests {
                 let (account, _algos) = held_account();
                 registry.park("phone".into(), "u", vec![(account.clone(), 7)]);
                 let _accounts = registry.accounts.lock().unwrap();
-                claim_fee_stop_for_parked(&registry.parked, &registry.notices, &account);
+                claim_fee_stop_for_parked(&registry.parked, &registry.notices, &account, None);
                 drop(_accounts);
                 (registry.keep_fee_stop_for_parked(&account, None))(Default::default());
                 assert!(registry.notices.lock().unwrap().records.is_empty());
@@ -8044,6 +8793,44 @@ pub(crate) mod tests {
         }
         assert_eq!(build_fingerprint(&claimed), build_fingerprint(&plain));
         assert!(!build_fingerprint(&claimed).contains("builderFeeExempt"));
+    }
+
+    /// TEAL-835's gate reaches the algo host a real build starts, only with the box flag on.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn a_registry_build_gives_its_algo_host_the_resident_auto_stop_gate_only_when_enabled() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for enabled in [true, false] {
+                    let mut init = init_frame("");
+                    init.account_name = "acct".into();
+                    let mut registry = testing::e2e_registry(
+                        "u",
+                        crate::delegated_e2e_io::MockVenue::for_hyperliquid(
+                            init.key.clone(),
+                            String::new(),
+                        ),
+                    );
+                    let inner = Arc::get_mut(&mut registry).unwrap();
+                    testing::set_join_admission(inner, false);
+                    inner.resident_auto_stop_override = Some(enabled);
+                    let socket = registry.next_id();
+                    let account = registry
+                        .obtain("u", &init, false, socket, None, Arc::new(|_| true))
+                        .await
+                        .unwrap();
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while account.running.test_auto_stop_gated.load(Ordering::Acquire)
+                            != enabled
+                        {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| panic!("algo host gate with the flag {enabled}"));
+                }
+            })
+            .await;
     }
 
     #[cfg(target_os = "linux")]

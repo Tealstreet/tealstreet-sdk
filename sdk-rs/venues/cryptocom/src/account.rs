@@ -657,7 +657,12 @@ impl Cryptocom {
             let read = self.account.positions_read;
             self.account.fresh_positions.failed(cx, 0, read, &fresh);
         }
+        self.owe_orders_while_stale(cx);
         self.schedule_reconcile(cx);
+    }
+    /// Until a list lands after a stream gap, every census reads orders, not each fourth.
+    fn owe_orders_while_stale(&mut self, cx: &Cx<'_, Pending>) {
+        self.account.reconcile_owed |= cx.store.loaded().orders_stale;
     }
     pub(crate) fn account_item(
         &mut self,
@@ -1016,6 +1021,7 @@ impl Cryptocom {
                     if self.account.reconcile_owed {
                         self.reconcile(cx);
                     }
+                    self.owe_orders_while_stale(cx);
                 }
             }
         }
@@ -1062,6 +1068,8 @@ impl Cryptocom {
                     cx.protocol_now() as u64
                 )),
             );
+            // Orders are otherwise read every fourth census; the stream just missed some.
+            self.account.reconcile_owed = true;
             self.reconcile(cx);
         }
     }
