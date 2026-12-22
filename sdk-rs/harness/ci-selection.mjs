@@ -60,9 +60,9 @@ export function externallyImportedVenues(sources) {
 }
 
 // AGENTS.md: write paths must RUN combined consumers, never merely select it out.
-// Venue crates, native ownership, the Rust bridge and its tests (#3521/#3523);
+// Venue crates, native ownership, hosted drain guards, and the Rust bridge;
 // `*.wasm.test.*` run only in that job.
-const WRITE_PATH = /^(?:sdk-rs\/(?:venues\/|hosts\/native\/)|packages\/safe-cex\/src\/(?:exchanges\/rust\/|__tests__\/(?:.*\/)?rust\.|.*\.wasm\.test\.))/;
+const WRITE_PATH = /^(?:sdk-rs\/(?:venues\/|hosts\/(?:native\/|server\/src\/(?:accounts|http|user_drain)\.rs$))|packages\/safe-cex\/src\/(?:exchanges\/rust\/|__tests__\/(?:.*\/)?rust\.|.*\.wasm\.test\.))/;
 
 export function selectCi({ paths, manifests, full = false, documents = { paths: new Set(), unresolved: false }, externalImports = new Set() }) {
   if (!Array.isArray(paths) || paths.some(path => typeof path !== 'string' || !path || path.startsWith('/') || path.split('/').includes('..')))

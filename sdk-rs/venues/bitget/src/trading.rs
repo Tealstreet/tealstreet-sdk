@@ -108,6 +108,7 @@ pub(crate) const CODES: CodeTable = CodeTable {
         refused(40011, ErrorKind::AuthInvalid),
         refused(40012, ErrorKind::AuthInvalid),
         refused(40037, ErrorKind::AuthInvalid),
+        refused(40099, ErrorKind::AuthInvalid),
         refused(40014, ErrorKind::AuthPermission),
         refused(40018, ErrorKind::AuthPermission),
         // Balance and margin refusals (cross-checked against ccxt's Bitget map).
@@ -5722,6 +5723,19 @@ mod code_tests {
                 "{code}"
             );
         }
+    }
+
+    /// A demo-trading key used on live refuses every write before it reaches the book.
+    #[test]
+    fn a_wrong_environment_key_refuses_the_write() {
+        let answer = Native {
+            code: NativeCode::Int(40099),
+            message: "exchange environment is incorrect",
+        };
+        assert_eq!(
+            CODES.verdict(&answer, Intent::Place),
+            Verdict::Refused(ErrorKind::AuthInvalid)
+        );
     }
 }
 

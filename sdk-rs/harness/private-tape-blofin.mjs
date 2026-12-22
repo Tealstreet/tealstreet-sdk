@@ -241,7 +241,11 @@ http('POST', '/api/v1/trade/order-tpsl', '', ok({ tpslId: '700', code: '0', msg:
   reduceOnly: 'true',
   slTriggerPrice: '55000',
   slOrderPrice: '-1',
+  slTriggerPriceType: 'mark',
 });
+// The frozen TypeScript reference still leaves the stop on Last.
+const stopPlacement = records.at(-1);
+stopPlacement.tsRequestBody = { ...stopPlacement.requestBody, slTriggerPriceType: 'last' };
 ws(PRIVATE, {
   arg: { channel: 'orders-algo' },
   data: [
@@ -254,6 +258,7 @@ ws(PRIVATE, {
       marginMode: 'cross',
       size: '0.2',
       slTriggerPrice: '55000',
+      slTriggerPriceType: 'mark',
       // Documented inactive sibling fields may be null in native TPSL rows.
       tpTriggerPrice: null,
       tpOrderPrice: null,
@@ -338,6 +343,7 @@ ws(PRIVATE, {
       marginMode: 'cross',
       size: '0.2',
       slTriggerPrice: '55000',
+      slTriggerPriceType: 'mark',
       state: 'canceled',
     },
     { ...conditional, state: 'canceled' },

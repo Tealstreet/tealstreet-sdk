@@ -31,6 +31,7 @@ export function buildHyperliquidSpotTape() {
   ws(400, 'userFills', { user: HYPERLIQUID_SPOT_REPLAY.applicationId, isSnapshot: false, fills: [fill] });
   const caller = `0x${'01'.repeat(16)}`;
   command(1000, 'placeOrders', { orders: [{ symbol: 'PURR/USDC', type: 'market', side: 'buy', amount: 0.25, clientOrderId: caller }] });
+  // A spot order never needs the builder approval (TEAL-950), and this account confirms none.
   http('/exchange', { action: { type: 'order', orders: [{ a: 10001, b: true, p: '105', s: '0.25', r: false, t: { limit: { tif: 'Gtc' } }, c: caller }], grouping: 'na' }, nonce: SPOT_EPOCH, signature: { r: '0x00', s: '0x00', v: 27 } },
     { status: 'ok', response: { type: 'order', data: { statuses: [{ filled: { oid: 1001, totalSz: '0.25', avgPx: '100' } }] } } });
   for (const op of ['fetchFills', 'fetchOrderHistory', 'fetchIncome']) command(2000, op, { symbol: 'PURR/USDC' });

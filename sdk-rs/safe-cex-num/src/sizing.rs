@@ -1,21 +1,55 @@
 //! Native sizing, currency and account leverage calculations.
 use crate::{adjust, fixed_number, handle_rounding_error, math_round};
 use safe_cex_types::{Balance, Market};
-fn contract_size(market: &Market) -> f64 {
+/// The market facts native sizing reads, so a caller's own projection of a market (the
+/// enforced-risk crate's) sizes without building a full `Market`.
+pub trait SizingMarket {
+    fn contract_size(&self) -> Option<f64>;
+    fn is_inverse(&self) -> Option<bool>;
+    fn is_spot(&self) -> Option<bool>;
+    /// `market.info?.isQuanto`, for truthiness.
+    fn is_quanto(&self) -> bool;
+    fn base(&self) -> &str;
+    fn quote(&self) -> &str;
+    fn amount_precision(&self) -> f64;
+}
+impl SizingMarket for Market {
+    fn contract_size(&self) -> Option<f64> {
+        self.contract_size
+    }
+    fn is_inverse(&self) -> Option<bool> {
+        self.is_inverse
+    }
+    fn is_spot(&self) -> Option<bool> {
+        self.is_spot
+    }
+    fn is_quanto(&self) -> bool {
+        self.info
+            .as_ref()
+            .and_then(|value| value.get("isQuanto"))
+            .is_some_and(safe_cex_types::retained_json::RetainedJsonInput::is_truthy)
+    }
+    fn base(&self) -> &str {
+        &self.base
+    }
+    fn quote(&self) -> &str {
+        &self.quote
+    }
+    fn amount_precision(&self) -> f64 {
+        self.precision.amount
+    }
+}
+fn contract_size<M: SizingMarket + ?Sized>(market: &M) -> f64 {
     market
-        .contract_size
+        .contract_size()
         .filter(|v| *v != 0.0 && !v.is_nan())
         .unwrap_or(1.0)
 }
-fn inverse(market: &Market) -> bool {
-    market.is_inverse == Some(true)
+fn inverse<M: SizingMarket + ?Sized>(market: &M) -> bool {
+    market.is_inverse() == Some(true)
 }
-fn quanto(market: &Market) -> bool {
-    market
-        .info
-        .as_ref()
-        .and_then(|value| value.get("isQuanto"))
-        .is_some_and(safe_cex_types::retained_json::RetainedJsonInput::is_truthy)
+fn quanto<M: SizingMarket + ?Sized>(market: &M) -> bool {
+    market.is_quanto()
 }
 fn present(value: Option<f64>, message: &str) -> Option<f64> {
     match value.filter(|v| *v != 0.0 && !v.is_nan()) {
@@ -70,7 +104,11 @@ pub fn convert_from_base_size_to_native(size: f64, market: &Market, price: f64) 
         market.precision.amount,
     )
 }
-pub fn convert_from_native_size_to_quote(size: f64, market: &Market, price: f64) -> f64 {
+pub fn convert_from_native_size_to_quote<M: SizingMarket + ?Sized>(
+    size: f64,
+    market: &M,
+    price: f64,
+) -> f64 {
     let units = size * contract_size(market);
     default_precision(if inverse(market) {
         units
@@ -78,7 +116,11 @@ pub fn convert_from_native_size_to_quote(size: f64, market: &Market, price: f64)
         units * price
     })
 }
-pub fn convert_from_native_size_to_base(size: f64, market: &Market, price: f64) -> f64 {
+pub fn convert_from_native_size_to_base<M: SizingMarket + ?Sized>(
+    size: f64,
+    market: &M,
+    price: f64,
+) -> f64 {
     let units = size * contract_size(market);
     default_precision(if inverse(market) {
         units / price
@@ -103,9 +145,9 @@ pub fn convert_margin_to_size_currency(
         convert_from_quote_size_to_native(margin, market, price)
     }
 }
-pub fn convert_size_to_margin_currency(
+pub fn convert_size_to_margin_currency<M: SizingMarket + ?Sized>(
     size: f64,
-    market: &Market,
+    market: &M,
     price: f64,
     btc_price: Option<f64>,
 ) -> f64 {
@@ -120,9 +162,9 @@ pub fn convert_size_to_margin_currency(
         convert_from_native_size_to_quote(size, market, price)
     }
 }
-pub fn convert_from_margin_to_quote(
+pub fn convert_from_margin_to_quote<M: SizingMarket + ?Sized>(
     margin: f64,
-    market: &Market,
+    market: &M,
     price: Option<f64>,
     btc_price: Option<f64>,
 ) -> f64 {
@@ -152,16 +194,19 @@ pub fn get_size_currency(market: Option<&Market>) -> &str {
         &m.base
     }
 }
-pub fn get_margin_currency<'a>(market: Option<&'a Market>, fallback: &'a str) -> &'a str {
+pub fn get_margin_currency<'a, M: SizingMarket + ?Sized>(
+    market: Option<&'a M>,
+    fallback: &'a str,
+) -> &'a str {
     let Some(m) = market else {
         return fallback;
     };
     if quanto(m) {
         "BTC"
-    } else if m.is_spot == Some(true) {
+    } else if m.is_spot() == Some(true) {
         ""
     } else {
-        let v = if inverse(m) { &m.base } else { &m.quote };
+        let v = if inverse(m) { m.base() } else { m.quote() };
         if v.is_empty() { fallback } else { v }
     }
 }
@@ -172,12 +217,12 @@ pub fn get_contract_type(market: Option<&Market>) -> &'static str {
         _ => "Linear",
     }
 }
-pub fn calculate_pnl_in_margin_currency(
+pub fn calculate_pnl_in_margin_currency<M: SizingMarket + ?Sized>(
     size: f64,
     entry: f64,
     exit: f64,
     is_long: bool,
-    market: &Market,
+    market: &M,
     btc_price: Option<f64>,
 ) -> f64 {
     let units = size * contract_size(market);
@@ -193,11 +238,11 @@ pub fn calculate_pnl_in_margin_currency(
     };
     handle_rounding_error(if is_long { pnl } else { -pnl })
 }
-pub fn convert_margin_risk_to_native_size(
+pub fn convert_margin_risk_to_native_size<M: SizingMarket + ?Sized>(
     risk: f64,
     entry: f64,
     stop: f64,
-    market: &Market,
+    market: &M,
     btc_price: Option<f64>,
 ) -> f64 {
     let raw = if inverse(market) {
@@ -207,10 +252,12 @@ pub fn convert_margin_risk_to_native_size(
             / (entry - stop).abs()
             / contract_size(market)
     };
-    let quotient = raw / market.precision.amount;
+    let quotient = raw / market.amount_precision();
     let nearest = math_round(quotient);
     let exact = (quotient - nearest).abs() <= quotient.abs().max(1.0) * 1e-12;
-    handle_rounding_error(if exact { nearest } else { quotient.floor() } * market.precision.amount)
+    handle_rounding_error(
+        if exact { nearest } else { quotient.floor() } * market.amount_precision(),
+    )
 }
 pub use safe_cex_position_math::{
     calculate_position_account_leverage, calculate_total_account_leverage, calculate_total_notional,
