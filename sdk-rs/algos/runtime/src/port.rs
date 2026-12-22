@@ -26,6 +26,8 @@ pub type CommandFuture = Pin<Box<dyn Future<Output = Result<String, VenueError>>
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Change {
     pub orders: bool,
+    /// Account-wide order read coverage changed, even if the rows did not.
+    pub orders_read: bool,
     pub positions: bool,
     pub tickers: bool,
     pub fills: Vec<Fill>,

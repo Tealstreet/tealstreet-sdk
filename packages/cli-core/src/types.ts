@@ -82,6 +82,8 @@ export interface ExchangeLike {
     emit: (event: string, ...args: unknown[]) => void;
   };
   // Order management methods (optional, for trading commands)
+  isDisposed?: boolean;
+  stopAcceptingNewOrders?: () => void | Promise<void>;
   placeOrder?: (opts: PlaceOrderOpts) => Promise<string[]>;
   placeOrders?: (opts: PlaceOrderOpts[]) => Promise<string[]>;
   updateOrder?: (opts: UpdateOrderOpts) => Promise<string[]>;

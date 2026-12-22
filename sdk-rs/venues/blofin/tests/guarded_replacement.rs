@@ -97,7 +97,7 @@ fn a_refused_replacement_puts_the_original_entry_and_legs_back_once() {
         body(&replacement)[0]["attachAlgoOrders"][0]["slTriggerPrice"],
         "56000"
     );
-    h.respond(replacement, REFUSED);
+    h.respond_batch(replacement, REFUSED);
     let restore = h.take("batch-orders");
     let p = body(&restore);
     assert_eq!(p[0]["side"], "buy");
@@ -133,9 +133,9 @@ fn a_refused_put_back_is_typed_unprotected_and_never_retried() {
     partly_filled(&mut h);
     edit_stop(&mut h, 56000.0);
     let replacement = to_replacement(&mut h);
-    h.respond(replacement, REFUSED);
+    h.respond_batch(replacement, REFUSED);
     let restore = h.take("batch-orders");
-    h.respond(restore, REFUSED);
+    h.respond_batch(restore, REFUSED);
     let error = failure(&h).expect("nothing stands");
     assert_eq!(error.protection, Some(Protection::Unprotected));
     assert!(writes(&h).is_empty(), "{:?}", writes(&h));
@@ -157,7 +157,7 @@ fn documented_http400_replacement_refusal_puts_the_original_back_once() {
     let restore = h.take("batch-orders");
     assert_eq!(body(&restore)[0]["size"], "6");
     assert_eq!(body(&restore)[0]["slTriggerPrice"], "55000");
-    h.respond(
+    h.respond_batch(
         restore,
         r#"{"code":"0","data":[{"orderId":"13","code":"0"}]}"#,
     );
@@ -213,7 +213,7 @@ fn a_rate_limited_put_back_is_unknown_not_unprotected() {
     partly_filled(&mut h);
     edit_stop(&mut h, 56000.0);
     let replacement = to_replacement(&mut h);
-    h.respond(replacement, REFUSED);
+    h.respond_batch(replacement, REFUSED);
     let restore = h.take("batch-orders");
     h.respond_status(restore, 429, RATE_LIMITED);
     assert_unknown_stop(&h);
@@ -266,7 +266,7 @@ fn a_put_back_keeps_each_legs_trigger_reference() {
                 }),
             );
             let replacement = to_replacement(&mut h);
-            h.respond(replacement, REFUSED);
+            h.respond_batch(replacement, REFUSED);
             let restore = body(&h.take("batch-orders"));
             for p in [&restore[0], &restore[0]["attachAlgoOrders"][0]] {
                 assert_eq!(p["tpTriggerPrice"], "65000", "{leg}: {restore}");
@@ -647,7 +647,7 @@ fn a_cancel_of_the_stop_while_it_is_replaced_is_refused_visibly() {
             .any(|e| e.message.contains("already in flight")),
         "the cancel waits out the edit, visibly"
     );
-    h.respond(replacement, REFUSED);
+    h.respond_batch(replacement, REFUSED);
     assert_eq!(
         h.pending
             .iter()
@@ -664,7 +664,7 @@ fn a_later_cancel_of_the_original_follows_it_to_the_put_back_entry() {
     partly_filled(&mut h);
     edit_stop(&mut h, 56000.0);
     let replacement = to_replacement(&mut h);
-    h.respond(replacement, REFUSED);
+    h.respond_batch(replacement, REFUSED);
     let restore = h.take("batch-orders");
     let client = body(&restore)[0]["clientOrderId"]
         .as_str()
@@ -700,7 +700,7 @@ fn a_put_back_sealed_on_a_5xx_says_its_outcome_is_unknown() {
         partly_filled(&mut h);
         edit_stop(&mut h, 56000.0);
         let replacement = to_replacement(&mut h);
-        h.respond(replacement, REFUSED);
+        h.respond_batch(replacement, REFUSED);
         let restore = h.take("batch-orders");
         h.respond_status(restore, status, "");
         let error = failure(&h).expect("the engine seals the Plan");
@@ -782,7 +782,7 @@ fn dispatched_ambiguity_native_rate_row_cannot_authorize_put_back() {
     partly_filled(&mut h);
     edit_stop(&mut h, 56000.0);
     let replacement = to_replacement(&mut h);
-    h.respond(replacement, r#"{"code":"1","msg":"All operations failed","data":[{"orderId":"0","code":"429","msg":"Too Many Requests"}]}"#);
+    h.respond_batch(replacement, r#"{"code":"1","msg":"All operations failed","data":[{"orderId":"0","code":"429","msg":"Too Many Requests"}]}"#);
     assert!(
         writes(&h).is_empty(),
         "a native rate row must never release a put-back"
@@ -809,7 +809,7 @@ fn unknown_native_replacement_rows_never_authorize_put_back() {
             "code": "1", "msg": "All operations failed",
             "data": [{"orderId": "0", "code": code, "msg": message}],
         });
-        h.respond(replacement, &response.to_string());
+        h.respond_batch(replacement, &response.to_string());
         assert!(
             writes(&h).is_empty(),
             "{code}: never put back an unknown replacement"
@@ -829,7 +829,7 @@ fn assert_unproven_replacement_never_puts_back(row: serde_json::Value) {
     let response = serde_json::json!({
         "code": "1", "msg": "All operations failed", "data": [row],
     });
-    h.respond(replacement, &response.to_string());
+    h.respond_batch(replacement, &response.to_string());
     assert!(
         writes(&h).is_empty(),
         "unproven replacement must never authorize put-back"
@@ -891,7 +891,7 @@ fn partially_accepted_split_replacement_never_puts_back_the_old_remainder() {
     assert_eq!(rows[0]["size"], "3");
     assert_eq!(rows[1]["size"], "3");
     assert_eq!(rows[2]["size"], "1");
-    h.respond(replacement, r#"{"code":"2","data":[{"orderId":"100","code":"0"},{"orderId":"0","code":"103003","msg":"refused"},{"orderId":"0","code":"103003","msg":"refused"}]}"#);
+    h.respond_batch(replacement, r#"{"code":"2","data":[{"orderId":"100","code":"0"},{"orderId":"0","code":"103003","msg":"refused"},{"orderId":"0","code":"103003","msg":"refused"}]}"#);
     let error = failure(&h).expect("partial replacement");
     let outcomes = error.elements.as_ref().expect("all replacement effects");
     assert_eq!(outcomes.len(), 7);

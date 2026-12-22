@@ -2786,6 +2786,7 @@ mod tests {
             orders,
             positions,
             positions_complete: false,
+            orders_stale: false,
         };
         assert_eq!(
             first_unloaded(Loaded::default(), true, true),

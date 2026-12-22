@@ -4,6 +4,9 @@ Lighter placements complete only on venue proof (an `accountOrders` row or a
 failed `tx`), never on the `sendTx` ACK alone; plain limit amends are one native
 modify, completed only by its executed `tx`. A failed or unproven transaction
 resyncs the nonce. See `sdk-rs/venues/lighter/README.md` (AGT-45, AGT-77).
+The one `21104` fresh-nonce retry belongs to each transaction, not each command; only a
+definitive lone `21104` refusal with nothing earlier acknowledged ends `Rejected` with cause
+`STALE_NONCE` (TEALSTREET-NEXT-FC5). Every other case: see the README and `Request::Submit`.
 
 **API key type.** A 64-hex secret is an ECDSA (secp256k1) key: Lighter setup
 (`LocalSigner::from_setup_with_lighter_principal`) declares it

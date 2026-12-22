@@ -4102,6 +4102,7 @@ dependencies = [
  "safe-cex-algos",
  "safe-cex-engine",
  "safe-cex-num",
+ "safe-cex-types",
  "serde",
  "serde_json",
 ]

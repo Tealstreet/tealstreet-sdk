@@ -296,11 +296,13 @@ impl<P> Cx<'_, P> {
     }
 
     /// Commit an accepted whole Orders snapshot inside the exact live
-    /// Background Read DATA delivery of `read`, as `Store::commit_orders_snapshot`.
+    /// Background Read DATA delivery of `read`, as `Store::commit_orders_snapshot_part`:
+    /// `part` is `None` when the read listed the whole account.
     pub fn commit_repair_snapshot<I, F>(
         &mut self,
         read: &Context,
         tokens: I,
+        part: Option<(&str, &[&str])>,
         publish: F,
     ) -> Option<SnapshotReceipt>
     where
@@ -314,7 +316,10 @@ impl<P> Cx<'_, P> {
         }
         let tokens: Vec<OrderSnapshotToken> = tokens.into_iter().collect();
         let began = tokens.iter().map(|token| token.1).min()?;
-        if !self.store.commit_orders_snapshot(tokens, publish) {
+        if !self
+            .store
+            .commit_orders_snapshot_part(tokens, part, publish)
+        {
             return None;
         }
         let orders_revision = self.store.orders_revision();

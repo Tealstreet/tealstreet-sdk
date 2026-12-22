@@ -1,7 +1,8 @@
 //! Whole-family adoption controls against identifiable native private production.
 mod support;
+use safe_cex_engine::model::{MarginType, OrderStatus, Position, PositionMode, PositionSide};
 use safe_cex_engine::{Action, Engine, Event, HttpRequest, Response, SocketChannel, SocketId};
-use safe_cex_engine::{RequestId, TimerId};
+use safe_cex_engine::{Command, RequestId, TimerId};
 use safe_cex_venue_phemex::PhemexPerpetuals;
 use std::collections::HashMap;
 use support::Options;
@@ -15,6 +16,32 @@ const ORDER: &str = r#"{"orderID":"one","symbol":"BTCUSDT","side":"Buy","posSide
 
 fn snapshot(sequence: u64) -> String {
     format!(r#"{{"type":"snapshot","sequence":{sequence},"orders_p":[{ORDER}]}}"#)
+}
+
+const CANCELLED: &str = r#"{"code":0,"data":{"orderID":"one","ordStatus":"Canceled"}}"#;
+
+fn protected_long(e: &mut Engine<PhemexPerpetuals>) {
+    e.store_mut().update_ticker("BTCUSDT", |t| {
+        t.mark = 69_000.;
+        t.last = 69_000.;
+        t.index = 69_000.;
+    });
+    e.store_mut().set_positions(vec![Position {
+        id: "BTCUSDT".into(),
+        symbol: "BTCUSDT".into(),
+        side: PositionSide::Long,
+        entry_price: 70000.,
+        notional: 34500.,
+        leverage: 10.,
+        margin_type: Some(MarginType::Cross),
+        position_mode: Some(PositionMode::Oneway),
+        unrealized_pnl: 0.,
+        realized_pnl: None,
+        contracts: 0.5,
+        liquidation_price: 0.,
+        margin_size: None,
+        last_update: None,
+    }]);
 }
 
 struct Harness {
@@ -450,4 +477,109 @@ fn retired_private_epoch_cannot_publish_into_a_fresh_snapshot() {
     assert_eq!(h.e.store().order("one").unwrap().price, 69000.);
     h.message(&snapshot(2).replace("69000", "70000"));
     assert_eq!(h.e.store().order("one").unwrap().price, 70000.);
+}
+
+/// TEAL-933: an order ended by this engine while the stream was coming back. The list is asked
+/// for after that, so it is whole: an order that is gone must not stay listed.
+#[test]
+fn an_order_change_before_the_subscription_does_not_spoil_the_list() {
+    for late in [false, true] {
+        let mut h = Harness::new();
+        h.advance(NOW + 4_000.);
+        h.open();
+        h.message(AUTHED);
+        h.message(&snapshot(1));
+        let old = h.socket();
+        h.event(Event::WsClosed {
+            socket: old,
+            code: 1006,
+        });
+        h.e.handle_command(
+            h.now,
+            safe_cex_engine::Command::CancelOrders {
+                command: 1,
+                ids: vec!["one".into()],
+            },
+            None,
+        )
+        .unwrap();
+        h.collect();
+        h.advance(h.now + 5_000.);
+        assert_ne!(h.socket(), old, "dialled");
+        if !late {
+            h.respond("/g-orders/cancel", CANCELLED);
+        }
+        h.open();
+        h.message(AUTHED);
+        if late {
+            h.respond("/g-orders/cancel", CANCELLED);
+        }
+        h.message(r#"{"type":"snapshot","sequence":1,"orders_p":[]}"#);
+        assert_eq!(h.e.store().loaded().orders_stale, late);
+    }
+}
+
+/// The list was asked for while a cancel waited for its answer, so it may show either side of
+/// it. Taken as the truth, it would undo the cancel, and a stop being moved would be lost.
+#[test]
+fn a_list_asked_for_behind_an_unfinished_write_never_overrules_its_answer() {
+    const STOP: &str = r#"{"orderID":"one","symbol":"BTCUSDT","side":"Sell","posSide":"Merged","orderType":"Stop","ordStatus":"Untriggered","orderQtyRq":"0.5","cumQtyRq":"0","leavesQtyRq":"0","priceRp":"0","stopPxRp":"68000","stopDirection":"Falling","trigger":"ByMarkPrice","execInst":"CloseOnTrigger"}"#;
+    for (moved, listed) in [(false, true), (true, true), (true, false)] {
+        let mut h = Harness::new();
+        h.advance(NOW + 4_000.);
+        h.open();
+        h.message(AUTHED);
+        let row = if moved { STOP } else { ORDER };
+        h.message(&format!(
+            r#"{{"type":"snapshot","sequence":1,"orders_p":[{row}]}}"#
+        ));
+        let old = h.socket();
+        h.event(Event::WsClosed {
+            socket: old,
+            code: 1006,
+        });
+        h.advance(h.now + 5_000.);
+        assert_ne!(h.socket(), old, "dialled");
+        let command = if moved {
+            // One-way mode, as the account read reports it.
+            h.respond("currency=USDT", r#"{"code":0,"data":{"account":{"currency":"USDT","accountBalanceRv":"1000","totalUsedBalanceRv":"0"},"positions":[{"symbol":"BTCUSDT","currency":"USDT","posMode":"OneWay","posSide":"Merged","size":"0","leverageRr":"-10","crossMargin":true}]}}"#);
+            protected_long(&mut h.e);
+            Command::AmendOrder {
+                command: 1,
+                id: "one".into(),
+                price: Some(67900.),
+                amount: None,
+            }
+        } else {
+            Command::CancelOrders {
+                command: 1,
+                ids: vec!["one".into()],
+            }
+        };
+        h.e.handle_command(h.now, command, None).unwrap();
+        h.collect();
+        h.open();
+        h.message(AUTHED);
+        let rows = if listed { row } else { "" };
+        h.message(&format!(
+            r#"{{"type":"snapshot","sequence":1,"orders_p":[{rows}]}}"#
+        ));
+        assert!(
+            h.e.store().loaded().orders_stale,
+            "moved: {moved}, listed: {listed}, sent: {:?}",
+            h.http
+                .iter()
+                .map(|r| r.url.as_str().to_owned())
+                .collect::<Vec<_>>()
+        );
+        h.http.retain(|request| request.url.contains("/cancel"));
+        h.respond("/g-orders/cancel", CANCELLED);
+        let replaced = h.http.iter().any(|r| r.url.contains("/g-orders/create"));
+        assert_eq!(replaced, moved, "listed: {listed}");
+        assert!(
+            h.e.store()
+                .order("one")
+                .is_none_or(|order| order.status != OrderStatus::Open)
+        );
+    }
 }

@@ -1717,6 +1717,10 @@ impl Venue for Hyperliquid {
             cx.release_setting(&BUILDER_HOLD);
         }
         self.account.builder_approved = source;
+        // A source confirming the approval answers an amend waiting on its own read.
+        if source == Some(true) && self.trading.builder_wait.is_some() {
+            self.builder_result(cx);
+        }
     }
     /// Source side: the venue's existing setting re-reads, never a write.
     fn refresh_settings(&mut self, cx: &mut Cx<'_, Pending>, symbol: Option<&str>) {
