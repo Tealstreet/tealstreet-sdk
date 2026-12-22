@@ -296,12 +296,7 @@ impl Hyperliquid {
         after.last_update = cx.now;
         after.client_order_id = (!wire.c.is_empty()).then(|| wire.c.clone());
         let grouping = if keep_full { "positionTpsl" } else { "na" };
-        let builder = self
-            .trading
-            .active
-            .as_ref()
-            .and_then(|job| job.amend_builder.clone())
-            .filter(|_| self.account.builder_approved == Some(true));
+        let builder = self.placement_builder(std::slice::from_ref(&wire));
         Ok((
             Action::Order {
                 orders: vec![wire],
@@ -486,9 +481,10 @@ impl Hyperliquid {
         order.client_order_id = Some(wire.c.clone());
         Ok((
             Action::Order {
+                // A put-back restores protection, so it never needs an approval it may lack.
+                builder: self.reducing_builder(),
                 orders: vec![wire],
                 grouping,
-                builder: None,
             },
             Effect::Place(vec![Placement { at: cx.now, order }]),
         ))

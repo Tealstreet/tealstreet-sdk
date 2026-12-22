@@ -475,7 +475,7 @@ impl BybitLinear {
             let _ = cx.fail_context(&context, failure.error);
             return;
         }
-        if !crate::account::valid_snapshot_list(response.body, "") {
+        if !crate::account::valid_snapshot_list(response.body, "", None) {
             let _ = cx.fail_context(&context, malformed());
             return;
         }

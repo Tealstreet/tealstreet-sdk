@@ -4,6 +4,8 @@ Terminal-based crypto trading interface built on Bun. Interactive REPL for direc
 
 **Remote signing lives in `services/exchange-server/`.** The legacy in-CLI `serve` mode + `serve-config.ts` (instance keypair, paired sessions, relay config) was deleted in the listener rebuild — only `src/tasks-store.ts` survives from that subtree for `~/.tealstreet/tasks.json` persistence. **The local loopback listener (`src/listener/`) is the WS+HTTP surface the browser talks to** on `127.0.0.1:53219`. Bound when the REPL launches, closed on REPL exit. See [`operations/listener.md`](../documentation/cli/operations/listener.md) for the end-to-end spec — wire shapes, auth, kill switches, ops.
 
+TradingView webhook delivery is unavailable on the current Tealstreet service. The standalone CLI still contains the old relay client pending its removal. Local HTTP hooks and browser-to-CLI loopback pairing are available.
+
 ## ⚠️ RULE — keep the user-facing docs in sync
 
 **User-facing CLI docs live in [`apps/documentation/cli/`](../documentation/cli/)** as a dedicated Docusaurus content-docs instance and ship to `docs.tealstreet.io/cli` on the next build. They are committed directly — no sync script, no mirror.
@@ -25,7 +27,7 @@ Concrete pairings:
 | Chain operators / loops / repeat / if / wait / retry behavior                                                                                | [`cli/reference/workflow.md`](../documentation/cli/reference/workflow.md)                                                                                                                                                                      |
 | New / removed `$constant` or math grammar                                                                                                    | [`cli/reference/variables.md`](../documentation/cli/reference/variables.md)                                                                                                                                                                    |
 | `set @x` / `sets @x` / `track max/min @x` / alias / capture syntax                                                                           | [`cli/reference/aliases-and-vars.md`](../documentation/cli/reference/aliases-and-vars.md)                                                                                                                                                      |
-| Recipe-shaped patterns (trailing stop, bracket, fan-out, TWAP, listener-from-web)                                                           | [`cli/quickstart.md`](../documentation/cli/quickstart.md) and the matching `cli/recipes/*.md` deep-dive                                                                                                                                        |
+| Recipe-shaped patterns (trailing stop, bracket, fan-out, TWAP, listener-from-web)                                                            | [`cli/quickstart.md`](../documentation/cli/quickstart.md) and the matching `cli/recipes/*.md` deep-dive                                                                                                                                        |
 | Local hook subsystem                                                                                                                         | [`cli/operations/hooks-and-webhooks.md`](../documentation/cli/operations/hooks-and-webhooks.md)                                                                                                                                                |
 | Trusted-clients allowlist + pairing UX                                                                                                       | [`cli/operations/trusted-clients.md`](../documentation/cli/operations/trusted-clients.md) and `operations/pairing.md`                                                                                                                          |
 | Recording / SQLite schema changes                                                                                                            | [`cli/operations/recording.md`](../documentation/cli/operations/recording.md)                                                                                                                                                                  |
@@ -567,6 +569,13 @@ yarn logs          # Tail ~/.tealstreet/cli.log
 
 ## Gotchas
 
+- **Builder Fee Opt Out (TEAL-571).** `platform-adapter.ts:createExchange` passes
+  `builderFeeExempt` from `src/builder-fee-policy.ts`, which reads NX's
+  `GET /api/cli/builder-fee-policy` with the login's proxy token (30 s reuse, one
+  read in flight). Signed out, expired, a non-2xx (404 from an older server
+  included), a bad body or a network error all answer `false`: the engine keeps
+  the builder fee, as web does for an unknown answer. A running engine keeps the
+  value it was built with; reconnect or restart picks up a change.
 - Uses **Bun** runtime, not Node.js — `bun-types` in tsconfig
 - Watch mode terminal takeover: must recreate readline after raw mode (corrupts state)
 - **TWAP duration crosses one seam, `twapTaskParamsToOptions`**: task ms → `TwapOptions` minutes. Merge #6595 (2026-08-10) silently dropped it and every CLI TWAP stalled after slice 1 until TEAL-193; `twap-seam.test.ts` now fails if `repl.ts` stops using it.

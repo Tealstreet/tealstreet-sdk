@@ -5953,12 +5953,19 @@ fn frame_fed_omitted_source_reread_settles_replacement_warning() {
 fn frame_fed_cancel_then_place_omitted_source_reread_settles_replacement_warning() {
     let closing = r#""type":"LIMIT","side":"SELL","origQty":"0.1","executedQty":"0","price":"61000","positionSide":"BOTH","timeInForce":"GTC","clientOrderId":"client","reduceOnly":true"#;
     let stop = r#""type":"STOP_MARKET","side":"SELL","origQty":"0.1","executedQty":"0","price":"0","stopPrice":"59000","positionSide":"BOTH","workingType":"MARK_PRICE","reduceOnly":true"#;
+    // TEALSTREET-NEXT-F94: BingX sends `positionID` and `stopGuaranteed` on every
+    // stop row, and the re-read row is CANCELLED, sized or full-position (quantity 0).
+    let live_stop = r#""type":"STOP_MARKET","side":"SELL","origQty":"0.1","executedQty":"0","price":"0","stopPrice":"59000","positionSide":"BOTH","workingType":"MARK_PRICE","reduceOnly":true,"positionID":0,"stopGuaranteed":"false","takeProfit":{"type":"","quantity":0,"stopPrice":0,"price":0,"workingType":""},"stopLoss":{"type":"","quantity":0,"stopPrice":0,"price":0,"workingType":""}"#;
+    let full_stop = r#""type":"STOP_MARKET","side":"SELL","origQty":"0","executedQty":"0","price":"0","stopPrice":"59000","positionSide":"BOTH","workingType":"MARK_PRICE","closePosition":true,"reduceOnly":false,"positionID":0,"stopGuaranteed":"false","takeProfit":{"type":"","quantity":0,"stopPrice":0,"price":0,"workingType":""},"stopLoss":{"type":"","quantity":0,"stopPrice":0,"price":0,"workingType":""}"#;
     let linked = r#""stopLoss":{"type":"STOP_MARKET","quantity":0.1,"stopPrice":57000,"price":0,"workingType":"MARK_PRICE"}"#;
+    let stop_stream = r#""o":"STOP_MARKET","p":"0","sp":"59000","wt":"MARK_PRICE""#;
     for (fields, stream, price) in [
         (closing, r#""o":"LIMIT","p":"61000","f":"GTC""#, 61500.0),
+        (stop, stop_stream, 58500.0),
+        (live_stop, stop_stream, 58500.0),
         (
-            stop,
-            r#""o":"STOP_MARKET","p":"0","sp":"59000","wt":"MARK_PRICE""#,
+            full_stop,
+            r#""o":"STOP_MARKET","p":"0","sp":"59000","wt":"MARK_PRICE","cp":true"#,
             58500.0,
         ),
     ] {
@@ -5991,7 +5998,7 @@ fn frame_fed_cancel_then_place_omitted_source_reread_settles_replacement_warning
                 price: Some(price),
                 amount: None,
             }));
-            if fields == stop {
+            if fields != closing {
                 page.respond("/quote/premiumIndex", 200, PREMIUM);
             }
             finish_protection_price_reads(&mut page);

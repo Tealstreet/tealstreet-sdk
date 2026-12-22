@@ -347,6 +347,8 @@ async fn native_restore_is_refused(chaser: bool) {
                 Box::new(|_| crate::algos::Holding {
                     live: vec![1],
                     parked: false,
+                    client_writes_auto_stop: true,
+                    maintaining_holds: 0,
                 }),
                 None,
                 account.placed.clone(),

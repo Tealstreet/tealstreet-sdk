@@ -117,3 +117,28 @@ a label on a live store order or still queued unsent (`unsent`, released at send
 when its job ends); keep all three if the window changes. Releasing a
 label on a terminal event instead was rejected: an IOC is terminal in its own
 ACK, so a host resending that ID would get through, and a missed event leaks.
+
+## Reduce-only and stop scope (TEAL-955)
+
+Advanced Trade has no reduce-only field on create, order reads or the user
+feed. A reduce-only or close order gets the client ID prefix `tealstreet-ro-`
+(`trading::REDUCE_ONLY_ID_PREFIX`), minted by the engine, or for a reduce-only
+order by the SDK's `mintClientOrderId`; every derivative row with that ID reads
+`reduce_only`, so it survives stream updates and reloads. Spot rows never do. A
+caller ID with the prefix on an order not asking for reduce-only is refused
+NotSent. Any other caller ID keeps reduce-only only until its first row update:
+a typed ID, and every DELEGATED reduce-only limit or market, which carries the
+intent UUID (`order_contract::client_order_id`).
+Coinbase does not enforce reduce-only, yet enforced risk (exposure and the loss
+walk) now trusts these rows as unable to flip a position. Auto SL's stop is
+sized and cannot be resized here, so after any partial reduction (a take profit
+filling, a close on Coinbase's own site) it is larger than the position and can
+open a reverse position the risk gate does not count (known TEAL-955 trade-off).
+Auto SL stops placed before TEAL-955 keep plain IDs, still read as attached,
+and are neither recognised nor consolidated; cancel them by hand.
+Every row names its client ID as `parent_id`; a reduce-only stop also carries
+`stop_scope: Standalone`, so Auto SL reads it as the position's own stop and the
+parent still marks it protective. Coinbase cannot edit a stop, so Auto SL's move
+is refused NotSent and shown as a warning. DRB rows report native reduce-only
+and take a parent only from `primary_order_id`/`trigger_order_id` (OTO and
+triggered children), so a lone DRB stop has none; not yet checked live.

@@ -11,6 +11,11 @@ pub(super) struct State {
     grants: Vec<Grant>,
     active: Option<Active>,
 }
+impl State {
+    pub(super) fn cancelling(&self) -> bool {
+        self.active.is_some()
+    }
+}
 struct Grant {
     symbol: String,
     entitlement: Entitlement,

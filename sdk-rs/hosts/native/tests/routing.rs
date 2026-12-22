@@ -1798,6 +1798,7 @@ async fn routed_signed_network_notices(
             Notice::CommandError { message, .. } => message.clone(),
             // Debug rendering above inspects every remaining field.
             Notice::CommandProgress { .. }
+            | Notice::BackgroundRead { .. }
             | Notice::Deactivate
             | Notice::AccountAuth { .. }
             | Notice::OrderTriggered { .. }
