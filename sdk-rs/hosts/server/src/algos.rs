@@ -4,7 +4,7 @@ use safe_cex_algos::projection::{self, Snapshot};
 use safe_cex_algos::{AccountPort, AlgoCx, AlgoStore, Change, CommandFuture, Registry, Scope};
 use safe_cex_chaser::ActiveChaser;
 use safe_cex_engine::engine::{Command, CommandId, Fill, VenueAction};
-use safe_cex_engine::error::{ErrorKind, Outcome, VenueError};
+use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, VenueError};
 use safe_cex_engine::model::OrderStatus;
 use safe_cex_native::{AccountHandle, Outgoing};
 use serde_json::Value;
@@ -1392,7 +1392,7 @@ impl Port {
 /// `completion` for a resident write, keeping the native evidence that part of it took effect
 /// (`partial_effects`, as a DELEGATED receipt reads it): a rejection that kept an order must not
 /// read as no effect, so it carries the kept ids and is unknown.
-fn resident_completion(notice: &Value) -> Result<String, VenueError> {
+pub(super) fn resident_completion(notice: &Value) -> Result<String, VenueError> {
     completion(notice).map_err(|mut error| {
         let detail = &notice["detail"];
         if crate::session::order_frames::partial_effects(detail) {
@@ -2461,20 +2461,27 @@ impl Drop for NukeReply {
     }
 }
 
-/// A command's completion as the chaser sees it. The kind travels too: the
-/// chaser retries a cancel only on a transport kind.
+/// A command's completion as the chaser sees it. The Phemex capacity cause
+/// distinguishes local saturation from venue throttling for retry decisions.
 fn completion(notice: &Value) -> Result<String, VenueError> {
     match (notice["result"].as_str(), notice["error"].as_str()) {
         (Some(result), _) => Ok(result.to_owned()),
         (None, Some(message)) => {
             let mut error = VenueError::new(message);
             error.kind = notice["detail"]["kind"].as_str().and_then(error_kind);
+            error.venue_code = notice["detail"]["venueCode"].as_str().map(str::to_owned);
             error.outcome = match notice["detail"]["outcome"].as_str() {
                 Some("unknown") => Some(Outcome::Unknown),
                 Some("rejected") => Some(Outcome::Rejected),
                 Some("notSent") => Some(Outcome::NotSent),
                 _ => None,
             };
+            if error.kind == Some(ErrorKind::RateLimited)
+                && error.outcome == Some(Outcome::NotSent)
+                && notice["detail"]["causeCode"].as_str() == Some("PHEMEX_TRADING_CAPACITY")
+            {
+                error.cause_code = Some(ErrorCause::PhemexTradingCapacity);
+            }
             Err(error)
         }
         (None, None) => Ok("null".into()),
@@ -2738,6 +2745,16 @@ mod tests {
                 assert!(rx.try_recv().is_err(), "an unknown error proves nothing");
                 port.settle(&json!({"type": "done", "command": 4, "result": "null"}));
                 assert_eq!(rx.try_recv().unwrap().unwrap(), "null", "control");
+
+                let mut duplicate = waiting(7, true);
+                port.settle(
+                    &json!({"type":"done","command":7,"error":"Position stop already set",
+                    "detail":{"kind":"rejected","outcome":"rejected","venueCode":"102114"}}),
+                );
+                let settled = duplicate.try_recv().unwrap().unwrap_err();
+                assert_eq!(settled.kind, Some(ErrorKind::Rejected));
+                assert_eq!(settled.outcome, Some(Outcome::Rejected));
+                assert_eq!(settled.venue_code.as_deref(), Some("102114"));
 
                 let kept = |id| {
                     json!({"type": "done", "command": id, "error": "refused", "detail": {
@@ -3945,6 +3962,22 @@ mod tests {
         ] {
             assert_eq!(error_kind(kind.as_str()), Some(kind));
         }
+    }
+
+    #[test]
+    fn phemex_trading_capacity_keeps_its_cause_for_hosted_algos() {
+        let mut notice = json!({
+            "type": "done", "command": 7, "error": "Phemex trading is busy",
+            "detail": {
+                "kind": "rateLimited", "outcome": "notSent", "causeCode": "PHEMEX_TRADING_CAPACITY"
+            }
+        });
+        assert_eq!(
+            completion(&notice).unwrap_err().cause_code,
+            Some(ErrorCause::PhemexTradingCapacity)
+        );
+        notice["detail"]["outcome"] = json!("unknown");
+        assert_eq!(completion(&notice).unwrap_err().cause_code, None);
     }
 
     #[test]

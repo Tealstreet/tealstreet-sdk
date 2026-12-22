@@ -29,6 +29,8 @@ pub struct AlgoStore {
     pub coins: Option<Vec<CoinBalance>>,
     /// The frame status section's loaded flags; `None` until one arrives.
     pub loaded: Option<Loaded>,
+    /// Account-wide order read coverage, on the engine's wall clock.
+    pub account_orders_read_at: Option<f64>,
     /// Native instrument labels by symbol (TS `market.info` classification),
     /// for the TradFi placement guard. `None` until the venue sends the
     /// section; a symbol absent from a present map has no labels.

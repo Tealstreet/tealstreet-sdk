@@ -17,8 +17,6 @@ pub struct SocketStats {
     pub last_close_at: u64,
     pub closes: u32,
     pub close_streak: u32,
-    /// Open transports lost, including host closes without a venue close code.
-    pub disconnects: u32,
 }
 
 impl SocketStats {
@@ -41,16 +39,14 @@ pub struct SocketHealth {
     pub private: SocketStats,
 }
 
-/// `store.socketHealth` keeps the public aggregate and also reports Business
-/// separately for consumers of its order updates.
+/// `store.socketHealth` as `summarizeSocketHealth` derives it: public and business
+/// sockets are public, the private channel is private.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SocketSummary {
     pub public_healthy: bool,
     pub private_healthy: bool,
     pub public_initialized: bool,
     pub private_initialized: bool,
-    pub business_initialized: bool,
-    pub business_disconnect_count: u32,
     pub public_last_message: Option<u64>,
     pub private_last_message: Option<u64>,
     pub public: SocketDiagnostics,
@@ -99,8 +95,6 @@ impl SocketHealth {
             private_healthy: private.is_none_or(|stats| stats.healthy(now)),
             public_initialized: !public.is_empty(),
             private_initialized: private.is_some(),
-            business_initialized: self.business.initialized(),
-            business_disconnect_count: self.business.disconnects,
             public_last_message: last(&public),
             private_last_message: last(private.as_slice()),
             public: SocketDiagnostics::of(&[&self.public, &self.business]),
@@ -202,7 +196,6 @@ impl SocketTracker {
         self.with(&record, |stats| {
             stats.open -= u32::from(record.open);
             stats.initialized -= u32::from(record.initialized);
-            stats.disconnects = stats.disconnects.saturating_add(u32::from(record.open));
             if let Some(code) = code {
                 stats.last_close_code = Some(code);
                 stats.last_close_at = now;
@@ -270,37 +263,6 @@ mod tests {
         assert!(fresh.private_healthy && fresh.public_healthy && fresh.public_initialized);
         let stale = health.summary(1_000 + SOCKET_STALE_MS);
         assert!(stale.private_initialized && !stale.private_healthy && !stale.public_healthy);
-    }
-
-    #[test]
-    fn business_only_disconnects_have_their_own_summary() {
-        let mut tracker = SocketTracker::default();
-        let cell = tracker.cell();
-        let summary = || cell.lock().unwrap().summary(wall_ms());
-        let connect = |tracker: &mut SocketTracker, id, channel| {
-            tracker.connecting(id, Some(channel), false);
-            tracker.opened(id);
-            tracker.received(id);
-        };
-        let private = SocketId(1);
-        let business = SocketId(2);
-        connect(&mut tracker, private, SocketChannel::Private);
-        connect(&mut tracker, SocketId(3), SocketChannel::Public);
-        connect(&mut tracker, business, SocketChannel::Business);
-        let up = summary();
-        assert!(up.public_initialized && up.private_initialized && up.business_initialized);
-        assert_eq!(up.business_disconnect_count, 0);
-
-        tracker.closed(business, None);
-        let down = summary();
-        assert!(down.public_initialized && down.private_initialized && !down.business_initialized);
-        assert_eq!(down.business_disconnect_count, 1);
-        assert_eq!(down.public.close_count_total, 0);
-
-        connect(&mut tracker, SocketId(4), SocketChannel::Business);
-        let back = summary();
-        assert!(back.business_initialized);
-        assert_eq!(back.business_disconnect_count, 1);
     }
 
     #[test]

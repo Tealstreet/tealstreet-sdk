@@ -3721,8 +3721,6 @@ pub fn socket_health(summary: SocketSummary) -> Value {
         "privateHealthy": summary.private_healthy,
         "publicInitialized": summary.public_initialized,
         "privateInitialized": summary.private_initialized,
-        "businessInitialized": summary.business_initialized,
-        "businessDisconnectCount": summary.business_disconnect_count,
         "publicLastMessage": summary.public_last_message,
         "privateLastMessage": summary.private_last_message,
         "publicCloseCode": summary.public.close_code,
@@ -7442,8 +7440,6 @@ mod tests {
             private_healthy: true,
             public_initialized: true,
             private_initialized: true,
-            business_initialized: false,
-            business_disconnect_count: 2,
             public_last_message: Some(5),
             private_last_message: Some(7),
             public: safe_cex_native::SocketDiagnostics {
@@ -7456,8 +7452,7 @@ mod tests {
         assert_eq!(
             health,
             json!({"publicHealthy":true,"privateHealthy":true,"publicInitialized":true,
-                "privateInitialized":true,"businessInitialized":false,"businessDisconnectCount":2,
-                "publicLastMessage":5,"privateLastMessage":7,
+                "privateInitialized":true,"publicLastMessage":5,"privateLastMessage":7,
                 "publicCloseCode":1006,"publicCloseCountTotal":3,"publicCloseStreak":1,
                 "publicReconnectPaused":false,"privateCloseCode":null,"privateCloseCountTotal":0,
                 "privateCloseStreak":0,"privateReconnectPaused":false})
