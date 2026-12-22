@@ -244,6 +244,9 @@ pub struct State {
     snapshot_revision: Option<u64>,
     snapshot_retry: Option<TimerId>,
     snapshot_retry_attempt: u8,
+    /// The list is stale only because working orders the SDK cannot read still rest: a new
+    /// snapshot would list them again, so the stream is not refreshed until they end.
+    unreadable_hold: bool,
     sequence: Option<u64>,
     next_id: Cell<u64>,
     terminals: HashMap<String, u64>,
@@ -1340,6 +1343,7 @@ impl PhemexPerpetuals {
                     .trading
                     .settled()
                     .then_some(self.account.order_revision);
+                self.account.unreadable_hold = false;
                 cx.set_socket_interests(
                     epoch.feed(),
                     vec![Interest::from_wire_args("aop_p.subscribe")],
@@ -1408,6 +1412,7 @@ impl PhemexPerpetuals {
             if !cx.store.loaded().orders_stale {
                 cx.hold_order_coverage();
             }
+            self.account.unreadable_hold = false;
             self.arm_order_snapshot_retry(cx);
         }
         handled
@@ -1494,6 +1499,7 @@ impl PhemexPerpetuals {
             );
             return true;
         }
+        let was_current = cx.store.loaded().orders && !cx.store.loaded().orders_stale;
         // Decode every row before mutating; malformed arrays cannot erase prior state.
         let orders = message
             .orders_p
@@ -1531,6 +1537,7 @@ impl PhemexPerpetuals {
             });
         if replacement_rows.unresolved {
             cx.hold_order_coverage();
+            self.account.unreadable_hold = false;
             self.arm_order_snapshot_retry(cx);
         }
         let positions = match positions {
@@ -1556,6 +1563,8 @@ impl PhemexPerpetuals {
             }
         };
         let mut unproven_orders = replacement_rows.unresolved;
+        // Working rows the SDK cannot read: (id, symbol).
+        let mut unreadable = Vec::<(String, String)>::new();
         let mut covered_versions = HashMap::<&str, bool>::new();
         for (index, row) in orders.iter().flatten().enumerate() {
             if replacement_rows.skipped.contains(&index) {
@@ -1576,6 +1585,9 @@ impl PhemexPerpetuals {
                 continue;
             }
             unproven_orders |= !row.terminal();
+            if !row.terminal() {
+                unreadable.push((row.order_id.to_string(), row.symbol.to_ascii_uppercase()));
+            }
             cx.notice(
                 Level::Warn,
                 code::ROW_SKIPPED,
@@ -1585,12 +1597,26 @@ impl PhemexPerpetuals {
                 ),
             );
         }
-        unproven_orders |= covered_versions.into_iter().any(|(id, covered)| {
-            !covered
-                && cx.store.order(id).is_some_and(|order| {
-                    !matches!(order.status, OrderStatus::Canceled | OrderStatus::Closed)
-                })
-        });
+        let uncovered: Vec<&str> = covered_versions
+            .into_iter()
+            .filter(|(id, covered)| {
+                !covered
+                    && cx.store.order(id).is_some_and(|order| {
+                        !matches!(order.status, OrderStatus::Canceled | OrderStatus::Closed)
+                    })
+            })
+            .map(|(id, _)| id)
+            .collect();
+        unproven_orders |= !uncovered.is_empty();
+        // Nothing but unreadable working rows keeps this frame from covering the account.
+        let only_unreadable = !unreadable.is_empty()
+            && !replacement_rows.unresolved
+            && uncovered
+                .iter()
+                .all(|id| unreadable.iter().any(|(unread, _)| unread == id));
+        for (id, symbol) in &unreadable {
+            cx.order_unreadable(id, symbol);
+        }
         if orders.as_ref().is_some_and(|rows| {
             rows.iter().enumerate().any(|(index, row)| {
                 let symbol = row.symbol.to_ascii_uppercase();
@@ -1607,6 +1633,7 @@ impl PhemexPerpetuals {
                 "Phemex working order market unavailable; preserving previous orders",
             );
             cx.hold_order_coverage();
+            self.account.unreadable_hold = false;
             self.arm_order_snapshot_retry(cx);
             return true;
         }
@@ -1753,10 +1780,10 @@ impl PhemexPerpetuals {
             self.account.sequence = Some(sequence);
         }
         if let Some(rows) = orders {
-            let safe_snapshot = snapshot
-                && !unproven_orders
-                && self.account.snapshot_revision == Some(self.account.order_revision)
+            // Unsafe for any reason but its rows: a write, or a change since the login.
+            let settled_list = self.account.snapshot_revision == Some(self.account.order_revision)
                 && self.trading.settled();
+            let safe_snapshot = snapshot && !unproven_orders && settled_list;
             let mut staged = Vec::new();
             for (index, row) in rows.iter().enumerate() {
                 if cx.store.market(&row.symbol.to_ascii_uppercase()).is_none() {
@@ -1788,8 +1815,13 @@ impl PhemexPerpetuals {
                         }
                     } else if !snapshot && row.unrecognized() {
                         // It can still rest, as in a snapshot: the list no longer covers it.
+                        if was_current {
+                            self.account.unreadable_hold = true;
+                        }
                         cx.hold_order_coverage();
-                        self.arm_order_snapshot_retry(cx);
+                        if !self.account.unreadable_hold {
+                            self.arm_order_snapshot_retry(cx);
+                        }
                     }
                     continue;
                 }
@@ -1830,6 +1862,9 @@ impl PhemexPerpetuals {
                     self.account
                         .order_replacements
                         .remove(row.order_id.as_ref());
+                }
+                if !snapshot {
+                    cx.order_readable(&row.order_id);
                 }
                 if native_version > 0 {
                     self.account
@@ -1898,15 +1933,26 @@ impl PhemexPerpetuals {
             self.account.order_revision += 1;
             self.wake_replacements(cx);
             if snapshot {
+                // A snapshot lists every working order: one it shows readable or not at all is gone.
+                let still: Vec<&str> = unreadable.iter().map(|(id, _)| id.as_str()).collect();
+                cx.unreadable_orders_listed(&still);
+                self.account.unreadable_hold = !safe_snapshot && only_unreadable && settled_list;
                 if !safe_snapshot {
                     cx.store.set_orders_part(cx.store.orders().to_vec(), None);
                     cx.hold_order_coverage();
-                    self.arm_order_snapshot_retry(cx);
+                    if !self.account.unreadable_hold {
+                        self.arm_order_snapshot_retry(cx);
+                    }
                 }
                 self.account.snapshot = true;
                 self.orders_reconcile(cx);
             } else if !self.account.order_replacements.is_empty() {
                 cx.hold_order_coverage();
+                self.account.unreadable_hold = false;
+                self.arm_order_snapshot_retry(cx);
+            } else if self.account.unreadable_hold && !cx.has_unreadable_orders() {
+                // The orders that held the list stale have ended: a new snapshot now covers it.
+                self.account.unreadable_hold = false;
                 self.arm_order_snapshot_retry(cx);
             }
             let owed: Vec<_> = self
@@ -3021,6 +3067,7 @@ impl PhemexPerpetuals {
     /// and its legs end, so a current list never keeps an order a frame reported over.
     fn end_unreadable_order(&mut self, cx: &mut Cx<'_, Pending>, row: &OrderRow<'_>, version: u64) {
         let Some(status) = row.status() else { return };
+        cx.order_readable(&row.order_id);
         self.account
             .remember_terminal(row.order_id.to_string(), version);
         // A pending cancel or update has not ended the order; this row does.
@@ -3053,7 +3100,9 @@ impl PhemexPerpetuals {
             if cx.store.loaded().orders_stale
                 && let Some(feed) = self.account.feed
             {
-                if self.trading.settled() {
+                if self.account.unreadable_hold && cx.has_unreadable_orders() {
+                    // A new snapshot would list the same unreadable orders: keep this stream.
+                } else if self.trading.settled() {
                     self.account.snapshot_retry_attempt =
                         self.account.snapshot_retry_attempt.saturating_add(1);
                     cx.notice(

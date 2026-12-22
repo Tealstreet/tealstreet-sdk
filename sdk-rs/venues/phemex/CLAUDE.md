@@ -67,5 +67,9 @@ a cached copy never survives it. A row with a finished status ends its order and
 order type is unreadable, in a snapshot or an incremental frame. A working row it cannot read leaves
 the list incomplete on the live stream too, as in a snapshot.
 A frame refused before its orders land still holds coverage while replacement evidence is pending.
-Reconnect with backoff for a new account snapshot once trading is settled.
+Reconnect with backoff for a new account snapshot once trading is settled, except while the list
+is stale only because unreadable working orders still rest: a new snapshot would list them again, so
+the stream is kept until they end or read, then refreshed once. Each such order is told once through
+the engine's `orders.unreadable` notice and cleared by `orders.readable` (TEAL-935; per-symbol
+coverage is TEAL-992).
 Keep the stream open while a stop replacement still needs it for the cancel.

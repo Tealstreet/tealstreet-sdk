@@ -61,6 +61,8 @@ struct Harness {
     public: Vec<SocketId>,
     sent: Vec<(SocketId, String)>,
     closed: Vec<SocketId>,
+    /// `orders.unreadable` / `orders.readable` notices, with their `orderId`.
+    unreadable: Vec<(&'static str, String)>,
 }
 
 impl Harness {
@@ -81,6 +83,7 @@ impl Harness {
             public: vec![],
             sent: vec![],
             closed: vec![],
+            unreadable: vec![],
         };
         h.e.set_public_feed_policy(policy).unwrap();
         h.e.start(NOW);
@@ -115,6 +118,19 @@ impl Harness {
                 Action::WsSend { socket, text } => self.sent.push((socket, text)),
                 Action::WsClose { socket } if self.private.contains(&socket) => {
                     self.closed.push(socket)
+                }
+                Action::Notice(safe_cex_engine::Notice::Event(event))
+                    if event.code.starts_with("orders.unreadable")
+                        || event.code.starts_with("orders.readable") =>
+                {
+                    let id = event
+                        .fields
+                        .iter()
+                        .find(|(name, _)| *name == "orderId")
+                        .and_then(|(_, value)| value.as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    self.unreadable.push((event.code, id));
                 }
                 _ => {}
             }
@@ -442,13 +458,133 @@ fn an_unrecognized_working_order_keeps_the_snapshot_stale_until_a_retry() {
         "the old rows are still the last known coverage"
     );
 
-    h.advance(NOW + 20_000.);
-    assert_ne!(h.socket(), replacement);
+    // TEAL-935: a new snapshot would list the same unreadable stop, so the stream is kept.
+    keep_alive(&mut h, NOW + 120_000.);
+    assert_eq!(
+        h.socket(),
+        replacement,
+        "no refresh while the unreadable stop rests"
+    );
+    assert!(h.e.store().loaded().orders_stale);
+    // The stop ends: one refresh brings a covering snapshot.
+    let ended = at_version(ORDER, 2)
+        .replace("one", "unread-stop")
+        .replace(r#""ordStatus":"New""#, r#""ordStatus":"Canceled""#);
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":2,"orders_p":[{ended}]}}"#
+    ));
+    keep_alive(&mut h, NOW + 140_000.);
+    assert_ne!(
+        h.socket(),
+        replacement,
+        "the ended stop no longer holds the stream"
+    );
     h.open();
     h.message(AUTHED);
     h.message(r#"{"type":"snapshot","sequence":1,"orders_p":[]}"#);
     assert!(!h.e.store().loaded().orders_stale);
     assert!(h.e.store().order("one").is_none());
+}
+
+/// Advances to `until` in steps, answering the server so only an order snapshot retry can
+/// replace the private socket.
+fn keep_alive(h: &mut Harness, until: f64) {
+    while h.now < until {
+        let next = (h.now + 1_000.).min(until);
+        h.advance(next);
+        if !h.closed.contains(&h.socket()) {
+            h.message(PONG);
+        }
+    }
+}
+
+fn unreadable_working(version: u64) -> String {
+    at_version(ORDER, version)
+        .replace("one", "unread-stop")
+        .replace("Limit", "Stop")
+        .replace("New", "UntriggeredV2")
+}
+
+/// TEAL-935: one notice per unreadable working order, cleared once a row ends it or reads.
+#[test]
+fn an_unreadable_working_order_is_told_once_and_cleared_when_it_ends() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    for (sequence, version) in [(2, 2), (3, 3)] {
+        let row = unreadable_working(version);
+        h.message(&format!(
+            r#"{{"type":"incremental","sequence":{sequence},"orders_p":[{row}]}}"#
+        ));
+    }
+    assert_eq!(
+        h.unreadable,
+        [("orders.unreadable", "unread-stop".to_owned())],
+        "told once, however often it is seen"
+    );
+    let ended = at_version(ORDER, 4)
+        .replace("one", "unread-stop")
+        .replace(r#""ordStatus":"New""#, r#""ordStatus":"Canceled""#);
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":4,"orders_p":[{ended}]}}"#
+    ));
+    assert_eq!(
+        h.unreadable,
+        [
+            ("orders.unreadable", "unread-stop".to_owned()),
+            ("orders.readable", "unread-stop".to_owned())
+        ]
+    );
+}
+
+/// TEAL-935: a readable row of the same order clears its notice too.
+#[test]
+fn an_unreadable_order_that_becomes_readable_clears_its_notice() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    let row = unreadable_working(2);
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":2,"orders_p":[{row}]}}"#
+    ));
+    let readable = at_version(ORDER, 3).replace("one", "unread-stop");
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":3,"orders_p":[{readable}]}}"#
+    ));
+    assert_eq!(h.unreadable.last().unwrap().0, "orders.readable");
+    assert!(h.e.store().order("unread-stop").is_some());
+}
+
+/// TEAL-935: a snapshot that no longer lists a told unreadable order clears its notice.
+#[test]
+fn a_snapshot_without_the_unreadable_order_clears_its_notice() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    let row = unreadable_working(1);
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{row}]}}"#
+    ));
+    assert_eq!(
+        h.unreadable,
+        [("orders.unreadable", "unread-stop".to_owned())]
+    );
+    h.event(Event::WsClosed {
+        socket: h.socket(),
+        code: 1006,
+    });
+    h.advance(h.now + 10_000.);
+    h.open();
+    h.message(AUTHED);
+    h.message(r#"{"type":"snapshot","sequence":1,"orders_p":[]}"#);
+    assert_eq!(h.unreadable.len(), 2);
+    assert_eq!(
+        h.unreadable[1],
+        ("orders.readable", "unread-stop".to_owned())
+    );
+    assert!(!h.e.store().loaded().orders_stale);
 }
 
 #[test]
@@ -1278,8 +1414,8 @@ fn review_reconnect_snapshot_with_an_older_cancelled_copy_stays_stale() {
     assert!(!review_open(&h));
 }
 
-/// Review P2: repeated incomplete reconnect snapshots keep the list stale on every retry, keep the
-/// last covered rows, back off, and the first clean snapshot restores freshness.
+/// Review P2: an incomplete reconnect snapshot keeps the list stale and the last covered rows.
+/// Since TEAL-935 (b) it no longer tears the stream down while only an unreadable row holds it.
 #[test]
 fn review_socket_retries_never_mark_an_incomplete_snapshot_current() {
     let mut h = Harness::new();
@@ -1291,27 +1427,33 @@ fn review_socket_retries_never_mark_an_incomplete_snapshot_current() {
         .replace("one", "unread-stop")
         .replace("Limit", "Stop")
         .replace("New", "UntriggeredV2");
-    let mut reconnect_at = Vec::new();
-    for _ in 0..4 {
-        h.message(&unreadable);
+    h.message(&unreadable);
+    // TEAL-935 (lead, option b): a refresh would list the same row, so the stream is kept.
+    let kept = h.socket();
+    for _ in 0..3 {
+        let until = h.now + 30_000.;
+        keep_alive(&mut h, until);
+        assert_eq!(
+            h.socket(),
+            kept,
+            "no refresh while only the unreadable row holds it"
+        );
         assert!(h.e.store().loaded().orders_stale);
         assert!(review_open(&h), "last covered rows kept");
-        let before = h.socket();
-        let started = h.now;
-        let mut waited = 0.;
-        while h.socket() == before {
-            waited += 1_000.;
-            assert!(waited < 200_000., "no retry after {started}");
-            h.advance(started + waited);
-        }
-        reconnect_at.push(h.now - started);
-        h.open();
-        h.message(AUTHED);
     }
-    assert!(
-        reconnect_at.windows(2).all(|w| w[1] >= w[0]),
-        "retries back off: {reconnect_at:?}"
+    let readable = at_version(ORDER, 2).replace("one", "unread-stop");
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":2,"orders_p":[{readable}]}}"#
+    ));
+    let until = h.now + 20_000.;
+    keep_alive(&mut h, until);
+    assert_ne!(
+        h.socket(),
+        kept,
+        "once it reads, one refresh covers the account"
     );
+    h.open();
+    h.message(AUTHED);
     h.message(r#"{"type":"snapshot","sequence":1,"orders_p":[]}"#);
     assert!(!h.e.store().loaded().orders_stale);
     assert!(h.e.store().order("one").is_none());
