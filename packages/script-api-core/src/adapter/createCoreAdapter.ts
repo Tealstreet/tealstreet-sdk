@@ -181,6 +181,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         },
       },
       ...(batchAdmission ? { batchAdmission } : {}),
+      ...(host.classifyExposure ? { classify: host.classifyExposure } : {}),
       market: (symbol) => requireMarket(symbol, account),
       positions: (symbol) =>
         (host.getStore(account)?.positions ?? exchange.store?.positions ?? EMPTY).filter(

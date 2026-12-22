@@ -1,11 +1,10 @@
 //! `parity/book.ts` in Rust: a book built from its data and id-keyed hook tables, with the same miss
 //! rules, and a book written out the same way, each present hook evaluated over its own rows.
 
-use super::leaf::obj;
-use super::wire::Wire;
-use safe_cex_enforced_risk::currency::RiskCurrencyContext;
-use safe_cex_enforced_risk::settings::AccountPolicy;
-use safe_cex_enforced_risk::types::{
+use super::wire::{Res, Wire, obj};
+use crate::currency::RiskCurrencyContext;
+use crate::settings::AccountPolicy;
+use crate::types::{
     Book, EntryStopReplacement, Fill, Order, PerSide, Position, PositionSide, ReservationRef,
     WorkingEntry,
 };
@@ -14,68 +13,68 @@ use std::rc::Rc;
 
 type Table<T> = Rc<BTreeMap<String, T>>;
 
-fn table<T: serde::de::DeserializeOwned>(hooks: &Wire, key: &str) -> Option<Table<T>> {
-    hooks.members(key).map(|rows| {
-        Rc::new(
-            rows.iter()
-                .map(|(id, value)| (id.clone(), value.read()))
-                .collect(),
-        )
-    })
+fn table<T: serde::de::DeserializeOwned>(hooks: &Wire, key: &str) -> Res<Option<Table<T>>> {
+    hooks
+        .members(key)?
+        .map(|rows| {
+            Ok(Rc::new(
+                rows.iter()
+                    .map(|(id, value)| Ok((id.clone(), value.read()?)))
+                    .collect::<Res<_>>()?,
+            ))
+        })
+        .transpose()
 }
 
-/// Compare to the legacy TS pricing with a positive distance that rounds away
-/// at the reference price. Rust's default and configured floor have their own controls.
-pub fn build_for_legacy_auto_stop(spec: &Wire) -> Book {
-    let mut book = build(spec);
-    if let AccountPolicy::Enforced(policy) = &mut book.policy {
-        policy.min_stop_distance_percent = Some(LEGACY_STOP_DISTANCE_PERCENT);
-    }
-    book
-}
-
-pub const LEGACY_STOP_DISTANCE_PERCENT: f64 = f64::MIN_POSITIVE;
-
-pub fn build(spec: &Wire) -> Book {
+/// The book a spec describes (`parity/book.ts` `bookOf`).
+pub fn build(spec: &Wire) -> Res<Book> {
     let hooks = spec.get("hooks");
-    let native: BTreeMap<String, f64> = hooks.get("nativeRemaining").read();
+    let native: BTreeMap<String, f64> = match hooks.opt("nativeRemaining") {
+        Some(rows) if !rows.is_null() => rows.read()?,
+        _ => BTreeMap::new(),
+    };
     let orders: Vec<Rc<Order>> = spec
         .get("orders")
-        .read::<Vec<Order>>()
+        .read::<Vec<Order>>()?
         .into_iter()
         .map(Rc::new)
         .collect();
     let extra_entries: Option<Vec<Rc<WorkingEntry>>> = spec
-        .maybe::<Vec<WorkingEntry>>("extraEntries")
+        .maybe::<Vec<WorkingEntry>>("extraEntries")?
         .map(|entries| entries.into_iter().map(Rc::new).collect());
 
     // a `null` bracket stop is an answer, not a miss
-    let bracket_stop_of = hooks.members("bracketStopOf").map(|rows| {
-        let rows: Table<Option<f64>> = Rc::new(
-            rows.iter()
-                .map(|(id, value)| (id.clone(), value.maybe_number()))
-                .collect(),
-        );
-        Rc::new(move |order: &Rc<Order>| rows.get(&order.id).copied())
-            as Rc<dyn Fn(&Rc<Order>) -> Option<Option<f64>>>
-    });
-    let known_stops_of = table::<Vec<f64>>(hooks, "knownStopsOf").map(|rows| {
+    let bracket_stop_of = hooks
+        .members("bracketStopOf")?
+        .map(|rows| {
+            let rows: Table<Option<f64>> = Rc::new(
+                rows.iter()
+                    .map(|(id, value)| Ok((id.clone(), value.maybe_number()?)))
+                    .collect::<Res<_>>()?,
+            );
+            Ok::<_, String>(
+                Rc::new(move |order: &Rc<Order>| rows.get(&order.id).copied())
+                    as Rc<dyn Fn(&Rc<Order>) -> Option<Option<f64>>>,
+            )
+        })
+        .transpose()?;
+    let known_stops_of = table::<Vec<f64>>(hooks, "knownStopsOf")?.map(|rows| {
         Rc::new(move |order: &Rc<Order>| rows.get(&order.id).cloned())
             as Rc<dyn Fn(&Rc<Order>) -> _>
     });
-    let bracket_unread_of = table::<bool>(hooks, "bracketUnreadOf").map(|rows| {
+    let bracket_unread_of = table::<bool>(hooks, "bracketUnreadOf")?.map(|rows| {
         Rc::new(move |order: &Rc<Order>| rows.get(&order.id).copied().unwrap_or(false))
             as Rc<dyn Fn(&Rc<Order>) -> _>
     });
-    let leg_of = table::<PositionSide>(hooks, "legOf").map(|rows| {
+    let leg_of = table::<PositionSide>(hooks, "legOf")?.map(|rows| {
         Rc::new(move |order: &Rc<Order>| rows.get(&order.id).copied())
             as Rc<dyn Fn(&Rc<Order>) -> _>
     });
-    let worst_fill_of = table::<Fill>(hooks, "worstFillOf").map(|rows| {
+    let worst_fill_of = table::<Fill>(hooks, "worstFillOf")?.map(|rows| {
         Rc::new(move |order: &Rc<Order>| rows.get(&order.id).cloned())
             as Rc<dyn Fn(&Rc<Order>) -> _>
     });
-    let entry_stop_replacement_of = table::<EntryStopReplacement>(hooks, "entryStopReplacementOf")
+    let entry_stop_replacement_of = table::<EntryStopReplacement>(hooks, "entryStopReplacementOf")?
         .map(|rows| {
             Rc::new(move |order: &Rc<Order>| rows.get(&order.id).cloned())
                 as Rc<dyn Fn(&Rc<Order>) -> _>
@@ -86,8 +85,8 @@ pub fn build(spec: &Wire) -> Book {
         .map(|rows| {
             // looked up by the entry itself, as hosts do; a later row for the same entry replaces it, as `Map.set` does
             let mut by_entry: Vec<(Rc<WorkingEntry>, ReservationRef)> = Vec::new();
-            for row in rows.arr() {
-                let index = row.get("index").num() as usize;
+            for row in rows.arr()? {
+                let index = row.get("index").num()? as usize;
                 let Some(entry) = extra_entries
                     .as_ref()
                     .and_then(|entries| entries.get(index))
@@ -95,8 +94,8 @@ pub fn build(spec: &Wire) -> Book {
                     continue;
                 };
                 let reservation = ReservationRef {
-                    send_id: row.get("sendId").str().to_string(),
-                    order_id: row.maybe("orderId"),
+                    send_id: row.get("sendId").str()?.to_string(),
+                    order_id: row.maybe("orderId")?,
                 };
                 match by_entry
                     .iter_mut()
@@ -106,29 +105,31 @@ pub fn build(spec: &Wire) -> Book {
                     None => by_entry.push((entry.clone(), reservation)),
                 }
             }
-            Rc::new(move |entry: &Rc<WorkingEntry>| {
+            Ok::<_, String>(Rc::new(move |entry: &Rc<WorkingEntry>| {
                 by_entry
                     .iter()
                     .find(|(known, _)| Rc::ptr_eq(known, entry))
                     .map(|(_, reservation)| reservation.clone())
-            }) as Rc<dyn Fn(&Rc<WorkingEntry>) -> Option<ReservationRef>>
-        });
+            })
+                as Rc<dyn Fn(&Rc<WorkingEntry>) -> Option<ReservationRef>>)
+        })
+        .transpose()?;
 
-    Book {
-        ctx: spec.get("ctx").read::<RiskCurrencyContext>(),
-        policy: spec.get("policy").read::<AccountPolicy>(),
-        adjusted_balance: spec.get("adjustedBalance").num(),
-        positions: spec.get("positions").read::<Vec<Position>>(),
+    Ok(Book {
+        ctx: spec.get("ctx").read::<RiskCurrencyContext>()?,
+        policy: spec.get("policy").read::<AccountPolicy>()?,
+        adjusted_balance: spec.get("adjustedBalance").num()?,
+        positions: spec.get("positions").read::<Vec<Position>>()?,
         positions_loaded: spec.get("positionsLoaded").is_true(),
         orders,
         native_remaining: Rc::new(move |order: &Rc<Order>| {
             native.get(&order.id).copied().unwrap_or(order.remaining)
         }),
-        reference_price: spec.maybe("referencePrice"),
-        lot_step: spec.maybe("lotStep"),
-        planned_stops: spec.maybe::<PerSide>("plannedStops"),
+        reference_price: spec.maybe("referencePrice")?,
+        lot_step: spec.maybe("lotStep")?,
+        planned_stops: spec.maybe::<PerSide>("plannedStops")?,
         farthest_brackets: spec
-            .maybe::<PerSide>("farthestBrackets")
+            .maybe::<PerSide>("farthestBrackets")?
             .unwrap_or_default(),
         reduce_only_market: spec.get("reduceOnlyMarket").is_true(),
         attached_stop_on_resting: spec.get("attachedStopOnResting").is_true(),
@@ -140,9 +141,9 @@ pub fn build(spec: &Wire) -> Book {
         worst_fill_of,
         extra_entries,
         reservation_of,
-        frozen_max_loss: spec.maybe::<PerSide>("frozenMaxLoss"),
-        auto_stop_max_adverse_move_bps: spec.maybe::<PerSide>("autoStopMaxAdverseMoveBps"),
-    }
+        frozen_max_loss: spec.maybe::<PerSide>("frozenMaxLoss")?,
+        auto_stop_max_adverse_move_bps: spec.maybe::<PerSide>("autoStopMaxAdverseMoveBps")?,
+    })
 }
 
 /// `bookOut`: `{ value }` per row, with `value` left out where the hook answered undefined.
@@ -162,6 +163,7 @@ fn over<T, F: Fn(&Rc<Order>) -> Option<T>>(
     )
 }
 
+/// `parity/book.ts` `bookOut`: the book's data, and each present hook over its own rows.
 pub fn out(book: &Book) -> Wire {
     let orders = &book.orders;
     let mut hooks = BTreeMap::new();

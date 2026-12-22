@@ -20,6 +20,7 @@ All of these are state that lives in the CLI, not the exchange.
 | [Budget](#budget)                         | Cumulative notional cap on new exposure       | Cap persistent; spend per-session |
 | [Whitelist](#whitelist)                   | Symbols that survive `close longs/shorts/all` | Persistent                        |
 | [Enforced risk mode](#enforced-risk-mode) | Opening orders on perps and futures           | Your web app setting, synced      |
+| [Auto SL](#auto-sl)                       | A stop at your max loss on every open side    | Your web app setting, synced      |
 
 ---
 
@@ -283,6 +284,58 @@ account the same name in the CLI as in the web app. Amending an order
 exempt, as in the web app: sizing a copy down would desync it from its leader.
 Spot and options are never governed. The last read setting is kept in `enforced-risk.json` (see
 [Config files](../operations/config-files.md#files)).
+
+`risk status` prints the settings the CLI is applying and how old its read is.
+The rules themselves come from the same engine the web app uses, so the CLI
+never applies a different version of them.
+
+---
+
+## Auto SL {#auto-sl}
+
+Auto SL (automatic stop loss) is part of enforced risk mode: while it is on,
+every open position on a governed account keeps a reduce-only stop at the
+price where it would lose your max loss, and the stop moves when the position
+changes. Enable it in Enforced Risk settings in the web or mobile app, where
+positions that are already past their max loss are excluded. The setting syncs
+across devices. Use `autosl status` to check it or `autosl off` to turn it off
+on every device.
+
+**The interactive CLI maintains Auto SL, one device at a time.** Each account
+is maintained by exactly one of your devices, chosen by the server (a lease),
+so two devices never place a stop for the same position:
+
+- **An open web app tab takes over from the CLI at once.** The CLI asks for
+  the lease as a background device; a browser tab you are looking at takes it
+  from the CLI, and from then on the CLI places and moves no stop on that
+  account, not even one it was in the middle of. A device that already holds
+  the lease keeps it while it is open. When it closes, the CLI takes over at
+  once, or within about 10 seconds if it closed without saying so.
+- **The CLI writes only while it holds the lease.** While another device holds
+  it, while the CLI is waiting for an answer, or while its connection to the
+  server is down, the CLI places, moves and cancels nothing. It never falls
+  back to acting on its own.
+- **It stands down when it cannot see the account.** If no update from the
+  account's private stream (orders, positions, fills) reaches the CLI for 10
+  seconds, it releases the lease so a device that can see the account takes
+  over, and asks for it again when updates resume.
+- **It writes nothing on out-of-date settings.** A settings change on another
+  device reaches the CLI within seconds; until the CLI has read the new
+  settings, and whenever its last read is more than a minute old, it places
+  and moves nothing.
+- **It runs only in the interactive CLI.** One-shot commands
+  (`tealstreet buy ...`, `tealstreet exec ...`) never maintain Auto SL.
+- **An opening order tightens the stop first, from the CLI that sends it.**
+  When an order you type in the interactive CLI adds to a side Auto SL
+  protects, the CLI moves that side's stop to the price that holds with the
+  order included before it sends the order, even while another device
+  maintains the account, as the web app does. If the stop cannot be moved, or
+  the settings are out of date, the order is refused and nothing is sent.
+
+Leaving the CLI (`exit`, Ctrl+D), turning Auto SL off, removing the account or
+logging out releases the lease, so another device takes over at once. Auto SL
+warnings (a stop that could not be placed, a position near liquidation) print
+once above the prompt and on the alert bar.
 
 ---
 

@@ -145,6 +145,7 @@ export { bySymbol } from './adapter/HostBindings';
 export type {
   HostAccount,
   HostAcknowledgedOpening,
+  HostAdmissionOutcome,
   HostBindings,
   HostExchange,
   HostOpeningAdmission,

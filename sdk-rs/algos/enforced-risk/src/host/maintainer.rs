@@ -225,6 +225,15 @@ struct Backoff {
     retry_at: f64,
 }
 
+/// A side stop placed outside a pass (a tighten's): the stops resting before it, its price and
+/// amount (0 is a Full stop).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SentSideStop {
+    pub before: BTreeSet<String>,
+    pub price: f64,
+    pub amount: f64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct SentStop {
     before: BTreeSet<String>,
@@ -557,7 +566,7 @@ impl MaintainerState {
     }
 
     /// TS warnOnce: compares the text, as TS compares the translated string.
-    fn warn_once(&mut self, m: &str, message: RuntimeMessage) {
+    pub fn warn_once(&mut self, m: &str, message: RuntimeMessage) {
         if self.warned.get(m) == Some(&message.text) {
             return;
         }
@@ -708,6 +717,73 @@ impl MaintainerState {
             awaiting.extend(ids.iter().cloned());
         }
         self.recheck_after(k, WHOLE_PENDING_MS);
+    }
+
+    /// TS placeSideStop after its send: a refusal backs off, an unknown outcome waits for a frame
+    /// rather than sending a second, a placement is recorded as auto stop loss's and held until a
+    /// frame shows it. The failure's message where the send failed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn side_stop_answered(
+        &mut self,
+        state: &mut AutoStopState,
+        account: &str,
+        k: &str,
+        m: &str,
+        sent: SentSideStop,
+        result: &SendResult,
+        now: f64,
+    ) -> Option<String> {
+        let SentSideStop {
+            before,
+            price,
+            amount,
+        } = sent;
+        let held = SentStop {
+            before,
+            price,
+            size: amount,
+        };
+        match result {
+            SendResult::Failed {
+                message,
+                may_have_taken_effect,
+            } => {
+                if *may_have_taken_effect {
+                    self.hold_for_frame(k, &[], now);
+                    self.stop_awaiting_frame.insert(k.to_owned(), held);
+                } else {
+                    let delay = math_min(
+                        self.first_stop_refusals
+                            .get(m)
+                            .map_or(WHOLE_PENDING_MS / 2.0, |refusal| refusal.delay)
+                            * 2.0,
+                        FIRST_STOP_MAX_BACKOFF_MS,
+                    );
+                    self.first_stop_refusals.insert(
+                        m.to_owned(),
+                        Backoff {
+                            delay,
+                            retry_at: now + delay,
+                        },
+                    );
+                    self.recheck_after(k, delay);
+                }
+                Some(message.clone())
+            }
+            _ => {
+                let ids: &[String] = match result {
+                    SendResult::Done { ids } => ids,
+                    _ => &[],
+                };
+                self.clear_first_stop_refusal(k, m);
+                for id in ids {
+                    state.remember_own_auto_stop(id, account, now);
+                }
+                self.hold_for_frame(k, ids, now);
+                self.stop_awaiting_frame.insert(k.to_owned(), held);
+                None
+            }
+        }
     }
 
     fn whole_pending(&self, k: &str, now: f64) -> bool {
@@ -1604,62 +1680,25 @@ impl SidePass {
                 before,
                 price,
                 amount,
-            } => match result {
-                SendResult::Failed {
-                    message,
-                    may_have_taken_effect,
-                } => {
-                    if may_have_taken_effect {
-                        ctx.maintainer.hold_for_frame(&k, &[], now);
-                        ctx.maintainer.stop_awaiting_frame.insert(
-                            k.clone(),
-                            SentStop {
-                                before,
-                                price,
-                                size: amount,
-                            },
-                        );
-                    } else {
-                        let delay = math_min(
-                            ctx.maintainer
-                                .first_stop_refusals
-                                .get(&m)
-                                .map_or(WHOLE_PENDING_MS / 2.0, |refusal| refusal.delay)
-                                * 2.0,
-                            FIRST_STOP_MAX_BACKOFF_MS,
-                        );
-                        ctx.maintainer.first_stop_refusals.insert(
-                            m.clone(),
-                            Backoff {
-                                delay,
-                                retry_at: now + delay,
-                            },
-                        );
-                        ctx.maintainer.recheck_after(&k, delay);
-                    }
-                    Err(PassError::Move(Param::Text(message)))
+            } => {
+                let answered = ctx.maintainer.side_stop_answered(
+                    ctx.state,
+                    &self.account,
+                    &k,
+                    &m,
+                    SentSideStop {
+                        before,
+                        price,
+                        amount,
+                    },
+                    &result,
+                    now,
+                );
+                match answered {
+                    Some(message) => Err(PassError::Move(Param::Text(message))),
+                    None => Ok(After::Done),
                 }
-                _ => {
-                    let ids = match result {
-                        SendResult::Done { ids } => ids,
-                        _ => Vec::new(),
-                    };
-                    ctx.maintainer.clear_first_stop_refusal(&k, &m);
-                    for id in &ids {
-                        ctx.state.remember_own_auto_stop(id, &self.account, now);
-                    }
-                    ctx.maintainer.hold_for_frame(&k, &ids, now);
-                    ctx.maintainer.stop_awaiting_frame.insert(
-                        k.clone(),
-                        SentStop {
-                            before,
-                            price,
-                            size: amount,
-                        },
-                    );
-                    Ok(After::Done)
-                }
-            },
+            }
             other => {
                 self.stage = other;
                 return PassStep::Finished;

@@ -16,6 +16,7 @@ import type { StoreData } from '@tealstreet/safe-cex/src/generated/StoreData';
 import type { CommandOutcome } from '@tealstreet/safe-cex/src/commandOutcome';
 
 import type {
+  BatchOrderResult,
   ClosePositionResult,
   HistoricalPosition,
   OpeningOrderSizing,
@@ -23,6 +24,9 @@ import type {
   RunCommandResult,
 } from '../api/CoreApi.types';
 import type { MaybePromise } from './AdapterContext';
+import type { classifyExposure } from '../order/enforcedRisk';
+
+export type ClassifyExposure = typeof classifyExposure;
 
 /**
  * What a HOST supplies so `createCoreAdapter` can build a `CoreAdapter` for
@@ -112,9 +116,40 @@ export interface HostWriteEvent {
 export interface HostOpeningAdmission {
   readonly orders: readonly PlaceOrderOpts[];
   readonly sizing?: readonly OpeningOrderSizing[];
-  /** Shared acknowledgement for opening parts only; closes dispatch without waiting for it. */
-  readonly beforeSend?: () => Promise<void>;
-  readonly reserve: () => (outcome: { readonly ids?: readonly string[]; readonly error?: unknown }) => void;
+  /**
+   * Shared acknowledgement for opening parts only; closes dispatch without waiting for it. `legs` are the opening
+   * parts about to be sent, their closes already dispatched; an answer per leg (in order) gives the terms that leg
+   * is sent with instead (undefined: as it is).
+   */
+  readonly beforeSend?: (
+    legs: readonly HostOpeningLeg[],
+  ) => Promise<void | readonly (HostAdmittedOpening | undefined)[]>;
+  readonly reserve: () => (outcome: HostAdmissionOutcome) => void;
+}
+
+/**
+ * What the call's sends answered. `results`, from an acknowledged dispatch, is every original order's own receipt, so
+ * a host can settle each admitted opening on its part even where the shared `ids`/`error` cannot be mapped.
+ */
+export interface HostAdmissionOutcome {
+  readonly ids?: readonly string[];
+  readonly error?: unknown;
+  readonly results?: readonly BatchOrderResult[];
+}
+
+/** One opening part as the body split it: `index` is its order's place in the call. */
+export interface HostOpeningLeg {
+  readonly index: number;
+  readonly order: PlaceOrderOpts;
+}
+
+/**
+ * What an acknowledgement admitted at the send: the opening goes with this order (same symbol, side and type, never
+ * larger, already rounded), and reports `sizing`. The body checks it before it freezes the order.
+ */
+export interface HostAdmittedOpening {
+  readonly order: PlaceOrderOpts;
+  readonly sizing?: OpeningOrderSizing;
 }
 
 /** Admission of one opening part, independently settled even when another part fails. */
@@ -122,8 +157,8 @@ export interface HostAcknowledgedOpening {
   readonly order: PlaceOrderOpts;
   readonly sizing?: OpeningOrderSizing;
   readonly reserve: HostOpeningAdmission['reserve'];
-  /** Reject to withhold only this opening. No order writes belong in this callback. */
-  readonly beforeSend: (signal: AbortSignal) => Promise<void>;
+  /** Reject to withhold only this opening; resolve with its admitted terms to send those. No order writes here. */
+  readonly beforeSend: (signal: AbortSignal) => Promise<void | HostAdmittedOpening>;
 }
 
 /** Per-opening admission and settlement, selected synchronously for the captured account. */
@@ -208,6 +243,12 @@ export interface HostBindings {
   admitOpeningOrders?(account: string, orders: readonly PlaceOrderOpts[]): HostOpeningAdmission | undefined;
   /** Select synchronously. Undefined (including mode OFF) retains the existing admission path. */
   openingOrderPolicy?(account: string): HostOpeningOrderPolicy | undefined;
+  /**
+   * How a placement splits into what it closes and what it opens, for a host whose risk policy is the Rust crate (the
+   * CLI, TEAL-751): the close it sends first must be the one its own gate then admits the opening against. Omitted,
+   * the TypeScript policy's `classifyExposure` decides.
+   */
+  classifyExposure?: ClassifyExposure;
 
   /**
    * When set, EVERY write refuses with this message and nothing reaches a

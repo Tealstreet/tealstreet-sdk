@@ -188,9 +188,16 @@ before editing:
   Distinct child placement intents retain the caller's timestamp across the wait,
   and account replacement withholds openings without losing earlier close receipts.
   The existing admission's optional `beforeSend` also selects partial dispatch:
-  its shared hook runs once for openings, never before closes. Its shared reservation
+  its shared hook runs once for openings, never before closes, with the opening
+  legs as split (`HostOpeningLeg`: the host prices those, not the unsplit order).
+  A `beforeSend` (either contract) may answer the terms admitted at the send
+  (`HostAdmittedOpening`); the body checks them (same symbol, side and type,
+  never larger, already rounded) and sends them, so an admission decided only at
+  the send (the CLI's Auto SL) cuts size or adds its stop before the order freezes. Its shared reservation
   stays uncertain for mixed/split or multi-ID native receipts until fresh venue evidence;
-  only one ID per original opening proves the shared mapping. Empty receipts stay unknown. The
+  only one ID per original opening proves the shared mapping. Empty receipts stay unknown. The settlement also
+  carries `results` (`HostAdmissionOutcome`: every original order's parts), so a host can settle each opening on its
+  own receipt (the CLI does). The
   per-opening policy supplies independent settlement. Without either acknowledgement
   contract, native payloads, dispatch timing and receipts remain unchanged.
   Cancels never consult the policy. Hosts without the mode (mobile) omit it. The standalone CLI's commands gate

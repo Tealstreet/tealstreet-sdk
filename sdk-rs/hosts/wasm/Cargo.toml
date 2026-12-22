@@ -12,6 +12,8 @@ crate-type = ["cdylib", "rlib"]
 # the combined build link them (LOCAL worker algos run on Rust).
 algos = ["dep:safe-cex-algos", "dep:safe-cex-chaser", "dep:safe-cex-algo-twap"]
 algos-exec = ["algos", "dep:safe-cex-exec"]
+# Enforced risk and Auto SL over JSON for TS hosts (the CLI, TEAL-751): the combined build only.
+enforced-risk = ["dep:safe-cex-enforced-risk"]
 hosted-operation-proof = ["kraken", "safe-cex-engine/test-support"]
 # Nondefault offline qualification: fixed public fixture credentials only.
 bingx-spot-replay = ["bingx", "dep:safe-cex-venue-bingx", "dep:safe-cex-crypto", "safe-cex-engine/command-order-book"]
@@ -55,6 +57,7 @@ weex = ["safe-cex-venues/weex", "text-ingress", "dispatch-signing"]
 phemex = ["safe-cex-venues/phemex", "text-ingress", "dispatch-signing", "hosted-signing"]
 default = [
     "algos-exec",
+    "enforced-risk",
     "cold-subscriptions",
     "bitunix",
     "derive",
@@ -109,6 +112,7 @@ safe-cex-algos = { path = "../../algos/runtime", default-features = false, featu
 safe-cex-chaser = { path = "../../algos/chaser", optional = true }
 safe-cex-algo-twap = { path = "../../algos/twap", optional = true }
 safe-cex-exec = { path = "../../algos/exec", optional = true }
+safe-cex-enforced-risk = { path = "../../algos/enforced-risk", optional = true }
 
 [lints]
 workspace = true

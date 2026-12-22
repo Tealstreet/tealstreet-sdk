@@ -2,15 +2,14 @@
 //! `host/`; `parity/web/oracle.ts` prints their answers to seeded cases and any divergence fails. The checks are
 //! `#[ignore]`d without an NX checkout; run them with `--include-ignored`, and one family by its test name.
 
-#[allow(dead_code)]
 mod parity {
-    pub mod book;
-    pub mod leaf;
-    pub mod wire;
+    pub mod diff;
+    #[allow(dead_code)] // the case rewrite is `parity.rs`'s; this binary uses the book half
+    pub mod legacy;
 }
 
-use parity::book;
-use parity::wire::{Wire, diff};
+use parity::diff::diff;
+use parity::legacy;
 use safe_cex_enforced_risk::host::maintainer::{
     Action, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult, SidePass,
     StoreView,
@@ -24,6 +23,8 @@ use safe_cex_enforced_risk::host::owned_record::{merge_auto_stop_owned, read_aut
 use safe_cex_enforced_risk::host::state::{
     AutoStopState, HostPosition, is_full_slot_stop, is_full_stop, is_loss_stop_for, stop_trigger_of,
 };
+use safe_cex_enforced_risk::js::book;
+use safe_cex_enforced_risk::js::wire::Wire;
 use safe_cex_enforced_risk::settings::with_enforced_risk_defaults;
 use safe_cex_enforced_risk::types::{
     AutoStopOpening, BracketEntry, Candidate, GateMode, Market, Order, Position, PositionSide,
@@ -52,20 +53,27 @@ const FAMILIES: [&str; 8] = [
 const MAX_REPORTED_PER_FAMILY: usize = 5;
 
 fn side_of(wire: &Wire) -> PositionSide {
-    wire.read()
+    wire.read().unwrap()
 }
 
 fn orders_of(wire: &Wire) -> Vec<Rc<Order>> {
-    wire.read::<Vec<Order>>().into_iter().map(Rc::new).collect()
+    wire.read::<Vec<Order>>()
+        .unwrap()
+        .into_iter()
+        .map(Rc::new)
+        .collect()
 }
 
 /// The store's position rows: the crate's `Position` and the `liquidationPrice` it does not carry.
 fn positions_of(wire: &Wire) -> Vec<HostPosition> {
     wire.arr()
+        .unwrap()
         .iter()
         .map(|row| HostPosition {
-            position: row.read::<Position>(),
-            liquidation_price: row.opt("liquidationPrice").and_then(Wire::maybe_number),
+            position: row.read::<Position>().unwrap(),
+            liquidation_price: row
+                .opt("liquidationPrice")
+                .and_then(|price| price.maybe_number().unwrap()),
         })
         .collect()
 }
@@ -76,7 +84,7 @@ fn state_of(input: &Wire) -> AutoStopState {
         .opt("mode")
         .map_or(serde_json::Value::Null, Wire::to_json);
     let mut settings = with_enforced_risk_defaults(&mode);
-    settings.min_stop_distance_percent = Some(book::LEGACY_STOP_DISTANCE_PERCENT);
+    settings.min_stop_distance_percent = Some(legacy::LEGACY_STOP_DISTANCE_PERCENT);
     let owned = input.opt("record").or(input.opt("owned"));
     AutoStopState::new(
         settings,
@@ -101,7 +109,7 @@ fn id_or_null(order: Option<Rc<Order>>) -> Wire {
 
 /// A runtime message as the oracle reads it back from the web's i18n calls: key, params, text.
 fn message_wire(message: &RuntimeMessage) -> Wire {
-    Wire::from_json(serde_json::to_value(message).expect("a runtime message serializes"))
+    Wire::from_json(serde_json::to_value(message).expect("a runtime message serializes")).unwrap()
 }
 
 fn worded_wire(message: Option<RuntimeMessage>) -> Wire {
@@ -121,8 +129,8 @@ fn reason_text(reason: AutoStopRefusalReason) -> &'static str {
 }
 
 fn run(family: &str, input: &Wire) -> Option<Wire> {
-    let now = || input.get("now").num();
-    let exchange = || input.get("exchangeName").str().to_string();
+    let now = || input.get("now").num().unwrap();
+    let exchange = || input.get("exchangeName").str().unwrap().to_string();
     let book_orders = || orders_of(input.get("book").get("orders"));
     let seeded_state = || {
         let mut state = state_of(input);
@@ -138,10 +146,11 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
             object(vec![
                 (
                     "merged",
-                    merge_auto_stop_owned(&a, &b)
-                        .map_or(Wire::Null, |merged| Wire::from_json(merged.to_json())),
+                    merge_auto_stop_owned(&a, &b).map_or(Wire::Null, |merged| {
+                        Wire::from_json(merged.to_json()).unwrap()
+                    }),
                 ),
-                ("read", Wire::from_json(a.to_json())),
+                ("read", Wire::from_json(a.to_json()).unwrap()),
             ])
         }
         "web.ownership" => {
@@ -202,8 +211,11 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
             let state = seeded_state();
             let orders = book_orders();
             let positions = positions_of(input.get("book").get("positions"));
-            let entries: Vec<WorkingEntry> =
-                input.get("book").maybe("extraEntries").unwrap_or_default();
+            let entries: Vec<WorkingEntry> = input
+                .get("book")
+                .maybe("extraEntries")
+                .unwrap()
+                .unwrap_or_default();
             let side = side_of(input.get("side"));
             let options =
                 state.auto_stop_options_of(ACCOUNT, &orders, &positions, SYMBOL, side, now());
@@ -253,7 +265,7 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
             let name = exchange();
             let exchange_name = input.get("withExchange").is_true().then_some(name.as_str());
             book::out(&state.core_book_of(
-                &book::build(input.get("book")),
+                &book::build(input.get("book")).unwrap(),
                 ACCOUNT,
                 SYMBOL,
                 side_of(input.get("side")),
@@ -264,8 +276,8 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
         "web.decideOpening" => {
             let state = seeded_state();
             let name = exchange();
-            let candidate: Candidate = input.get("candidate").read();
-            let mode: GateMode = input.get("gateMode").read();
+            let candidate: Candidate = input.get("candidate").read().unwrap();
+            let mode: GateMode = input.get("gateMode").read().unwrap();
             let options = OpeningOptions {
                 preview: input.get("preview").is_true(),
                 account: ACCOUNT,
@@ -274,7 +286,7 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
             let positions = positions_of(input.get("book").get("positions"));
             match decide_enforced_risk_opening(
                 &state,
-                &book::build_for_legacy_auto_stop(input.get("book")),
+                &book::build(&legacy::legacy_auto_stop_book(input.get("book"))).unwrap(),
                 &candidate,
                 mode,
                 input.get("autoStopLoss").is_true(),
@@ -309,10 +321,10 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
             }
         }
         "web.autoStopWorded" => {
-            let candidate: Candidate = input.get("candidate").read();
-            let mode: GateMode = input.get("gateMode").read();
+            let candidate: Candidate = input.get("candidate").read().unwrap();
+            let mode: GateMode = input.get("gateMode").read().unwrap();
             let outcome = safe_cex_enforced_risk::enforce_opening_risk(
-                &book::build(input.get("book")),
+                &book::build(input.get("book")).unwrap(),
                 &candidate,
                 mode,
             );
@@ -323,7 +335,7 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
             ])
         }
         "web.pastMaxLossAlone" => Wire::Bool(past_max_loss_alone(
-            &book::build(input.get("book")),
+            &book::build(input.get("book")).unwrap(),
             side_of(input.get("side")),
         )),
         "web.maintainer" => Replay::new(input).run(),
@@ -376,18 +388,24 @@ impl Replay {
         Replay {
             state,
             maintainer: MaintainerState::default(),
-            exchange: input.get("venue").str().to_string(),
+            exchange: input.get("venue").str().unwrap().to_string(),
             side: side_of(input.get("side")),
-            market: input.get("market").read(),
+            market: input.get("market").read().unwrap(),
             spec: input.get("spec").clone(),
             orders: Vec::new(),
             positions: Wire::Arr(Vec::new()),
             echo: input.get("echo").is_true(),
-            answers: input.get("answers").arr().iter().cloned().collect(),
-            owner: input.get("owner").str().to_string(),
-            lifetime: input.get("lifetime").str().to_string(),
-            events: input.get("events").arr().to_vec(),
-            end: input.get("end").num(),
+            answers: input
+                .get("answers")
+                .arr()
+                .unwrap()
+                .iter()
+                .cloned()
+                .collect(),
+            owner: input.get("owner").str().unwrap().to_string(),
+            lifetime: input.get("lifetime").str().unwrap().to_string(),
+            events: input.get("events").arr().unwrap().to_vec(),
+            end: input.get("end").num().unwrap(),
             now: 0.0,
             timers: Vec::new(),
             seq: 0,
@@ -398,7 +416,7 @@ impl Replay {
 
     fn run(mut self) -> Wire {
         for event in std::mem::take(&mut self.events) {
-            self.fire_until(event.get("at").num());
+            self.fire_until(event.get("at").num().unwrap());
             // the gate's leg record for an own market entry, written as the oracle's event drew it
             if let Some(leg) = event.opt("leg") {
                 self.state.remember_own_auto_stop_leg(
@@ -406,7 +424,7 @@ impl Replay {
                     &self.exchange,
                     SYMBOL,
                     self.side,
-                    leg.get("trigger").num(),
+                    leg.get("trigger").num().unwrap(),
                     leg.get("restless").is_true(),
                     T0 + self.now,
                 );
@@ -415,8 +433,9 @@ impl Replay {
             if let Some(entries) = event.opt("entries") {
                 let ids: Vec<String> = entries
                     .arr()
+                    .unwrap()
                     .iter()
-                    .map(|id| id.str().to_string())
+                    .map(|id| id.str().unwrap().to_string())
                     .collect();
                 self.state
                     .remember_own_auto_stop_entries(&ids, ACCOUNT, T0 + self.now);
@@ -475,7 +494,7 @@ impl Replay {
             members.insert("orders".into(), Wire::of(&orders));
             members.insert("positions".into(), self.positions.clone());
         }
-        book::build(&spec)
+        book::build(&spec).unwrap()
     }
 
     /// The account round, then every side's pass. TS starts them all at once and each awaits its imports before
@@ -610,13 +629,19 @@ impl Replay {
             .unwrap_or(Wire::Obj(BTreeMap::new()));
         if let Some(error) = answer.opt("error") {
             return SendResult::Failed {
-                message: error.str().to_string(),
-                may_have_taken_effect: answer.get("outcome").str() == "unknown",
+                message: error.str().unwrap().to_string(),
+                may_have_taken_effect: answer.get("outcome").str().unwrap() == "unknown",
             };
         }
         let placed: Vec<String> = answer
             .opt("ids")
-            .map(|ids| ids.arr().iter().map(|id| id.str().to_string()).collect())
+            .map(|ids| {
+                ids.arr()
+                    .unwrap()
+                    .iter()
+                    .map(|id| id.str().unwrap().to_string())
+                    .collect()
+            })
             .unwrap_or_default();
         if self.echo {
             self.echoed(action, &placed);
@@ -659,8 +684,8 @@ impl Replay {
                         "id": id, "status": "open", "symbol": SYMBOL, "type": "stop_market",
                         "side": side, "price": price, "amount": amount, "filled": 0, "remaining": amount,
                         "reduceOnly": true, "lastUpdate": 0,
-                    }))
-                    .read();
+                    })).unwrap()
+                    .read().unwrap();
                     stop.client_order_id = Some(format!("tsasl{id:x<16}"));
                     self.orders.push(Rc::new(stop));
                 }
@@ -708,9 +733,9 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
     };
     for line in lines.lines() {
         let line = line.expect("oracle line");
-        let case = Wire::from_json(serde_json::from_str(&line).expect("oracle JSON"));
-        let family = case.get("family").str().to_string();
-        let id = case.get("id").num();
+        let case = Wire::from_json(serde_json::from_str(&line).expect("oracle JSON")).unwrap();
+        let family = case.get("family").str().unwrap().to_string();
+        let id = case.get("id").num().unwrap();
         let input = case.get("input");
         let expected = case.get("output");
         *checked.cases.entry(family.clone()).or_default() += 1;

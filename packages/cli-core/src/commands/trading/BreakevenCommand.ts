@@ -125,6 +125,7 @@ export class BreakevenCommand extends TradingBaseCommand {
 
     // Prepared before the cancel: an order we would refuse ourselves must not cost the position its stops.
     // It carries no size to go stale: amount 0 is the whole position, resolved when the order is sent.
+    // Read `placeOrder` after preparing: a size-less stop installs the wrapper that hands Auto SL's Full slot over.
     const replacement = prepareCliOrder(
       exchange,
       {

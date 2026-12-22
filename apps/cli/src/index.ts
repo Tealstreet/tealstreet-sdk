@@ -157,6 +157,32 @@ program
     showAuthStatus();
   });
 
+// ============ Enforced Risk / Auto SL ============
+// Same names as the REPL commands. A shell command reads and changes the synced setting only: Auto SL is maintained
+// by the interactive CLI alone, so `autosl status` here says so instead of a lease standing.
+const shellPrinter = {
+  printInfo: (text: string) => printOutput(text),
+  printSuccess: (text: string) => printOutput(chalk.green(text)),
+  printWarning: (text: string) => printOutput(chalk.yellow(text)),
+  printError: (text: string) => printOutput(chalk.red(text)),
+};
+
+program
+  .command('autosl [action]')
+  .description('Show Auto SL (status) or turn it off on every device (off). Enable it in the web or mobile app.')
+  .action(async (action?: string) => {
+    const { runAutoStopCommand } = await import('./auto-stop/commands');
+    process.exit((await runAutoStopCommand(shellPrinter, action ?? '')) ? 0 : 1);
+  });
+
+program
+  .command('risk [action]')
+  .description('Show the enforced risk settings the CLI applies (status)')
+  .action(async (action?: string) => {
+    const { runRiskCommand } = await import('./auto-stop/commands');
+    process.exit((await runRiskCommand(shellPrinter, action ?? '')) ? 0 : 1);
+  });
+
 // ============ Account Commands ============
 const accountCmd = program.command('account').alias('accounts').description('Manage accounts');
 

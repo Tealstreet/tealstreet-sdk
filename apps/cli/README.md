@@ -93,6 +93,9 @@ High-level entry points:
 - `src/logger.ts` + `src/log-classify.ts` — console interception, severity taxonomy, operational-noise routing
 - `src/scroll-region.ts` + `src/status-line.ts` + `src/footer.ts` + `src/footer-segments.ts` — the pinned output surfaces (alert bar + status footer, both at the bottom, over one shared ANSI scroll region that always starts at row 1)
 - `src/audit-log.ts` — durable append-only write-op trail + command tracing (`audit` command)
+- `src/enforced-risk-settings.ts` + `src/auto-stop/` — the synced enforced-risk settings and the REPL's Auto SL
+  host (`risk`, `autosl` commands). Web/mobile prepare activation. The CLI reads the synced preparation and hosts
+  the enforced-risk crate through the combined wasm engine.
 
 Account add/import surfaces must use
 `@tealstreet/safe-cex/src/accounts/buildExchangeAccountConfig`; do not add
@@ -288,6 +291,10 @@ known currency PnL and shows `—` for its percentage when valuation is unknown.
 **Command tracing**: write-ops can be recorded to a durable append-only
 `~/.tealstreet/audit.log` with per-invocation `runId` + fill attribution
 (`src/audit-log.ts`, `audit` command).
+
+**Auto SL** runs only in the REPL (`startRepl` → `src/auto-stop/`): it holds the account's news-gateway
+maintainer lease (shared with the web app's key, claimed as a hidden device) and writes stops only while it
+holds a live grant. See `CLAUDE.md` → "Auto SL in the REPL".
 
 ## Building & Releasing
 

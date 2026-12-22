@@ -53,6 +53,8 @@ pub struct TradeRead {
     /// The ticker's raw bid and ask, `None` without a ticker.
     pub bid: Option<f64>,
     pub ask: Option<f64>,
+    /// A quanto market's BTC price (TS `btcPriceOf`); the engine lists no quanto market.
+    pub btc_price: Option<f64>,
 }
 
 fn positive(value: f64) -> bool {
@@ -311,6 +313,7 @@ pub fn read_trade(store: &AlgoStore, extras: &StoreExtras, symbol: &str) -> Opti
         lot_step: native_lot_step(&market, &store.venue),
         bid: ticker.map(|t| t.bid),
         ask: ticker.map(|t| t.ask),
+        btc_price: None,
         market,
     })
 }

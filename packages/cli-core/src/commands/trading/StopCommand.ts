@@ -182,7 +182,9 @@ export class StopCommand extends TradingBaseCommand {
           triggerPrice,
           amount,
         };
-        await exchange.placeOrder(prepareCliOrder(exchange, stopOrder));
+        // read `placeOrder` after preparing: a size-less stop installs the wrapper that hands Auto SL's Full slot over
+        const prepared = prepareCliOrder(exchange, stopOrder);
+        await exchange.placeOrder(prepared);
       }
 
       this.printSuccess(ctx, triggerIdx !== -1 ? 'Placing a limit stop order' : 'Placing a stop order');
