@@ -34,6 +34,7 @@ use std::collections::VecDeque;
 
 mod cancellations;
 mod placements;
+pub(crate) mod price;
 mod protective;
 mod write_plan;
 use cancellations::Cancellations;
@@ -56,6 +57,8 @@ pub(crate) struct Ordinary {
     command: Command,
     stage: Stage,
     protection: Option<Box<partial::Readiness>>,
+    /// Symbols whose current price this command has read (`price.rs`).
+    priced: Vec<String>,
     hyro: Option<HyroCall>,
 }
 
@@ -74,6 +77,10 @@ struct HyroCall {
 enum Stage {
     Idle,
     ProtectiveRead {
+        context: Context,
+    },
+    Price {
+        symbol: String,
         context: Context,
     },
     Mode {
@@ -374,6 +381,7 @@ impl BybitLinear {
                 command,
                 stage: Stage::Idle,
                 protection: None,
+                priced: Vec::new(),
                 hyro: None,
             },
         );
@@ -534,6 +542,19 @@ impl BybitLinear {
             };
             self.trading.ordinary.insert(id, entry);
             return;
+        }
+        match self.prepare_price(cx, id, &entry) {
+            Ok(Some(stage)) => {
+                entry.stage = stage;
+                self.trading.ordinary.insert(id, entry);
+                return;
+            }
+            Err(error) => {
+                cx.command_error(id, error.message.clone());
+                let _ = cx.fail_preflight(&entry.preflight, error);
+                return;
+            }
+            Ok(None) => {}
         }
         let job = match self.plan_job(cx, &entry.command) {
             Some(Ok(job)) => job,
@@ -1105,6 +1126,9 @@ impl BybitLinear {
         match &mut entry.stage {
             Stage::ProtectiveRead { context } if *context == request.context => {
                 self.on_protective_read(cx, request.command, entry, &response)
+            }
+            Stage::Price { context, .. } if *context == request.context => {
+                self.on_price_response(cx, request.command, entry, &response)
             }
             Stage::Mode { context, .. } if *context == request.context => {
                 self.on_mode_response(cx, request.command, entry, &response)
@@ -2058,7 +2082,7 @@ impl BybitLinear {
             self.after_hyro(cx, &key, request.command);
             return;
         }
-        if let Stage::ProtectiveRead { context } = &entry.stage
+        if let Stage::ProtectiveRead { context } | Stage::Price { context, .. } = &entry.stage
             && *context == request.context
         {
             let _ = cx.fail_preflight(&entry.preflight, error.outcome(Outcome::NotSent));

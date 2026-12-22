@@ -2061,6 +2061,18 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 self.tickers();
                 return;
             }
+            // One engine serves every client, and hosted clients name tickers with
+            // `SetTickerSymbols`: one client's interest must not narrow another's.
+            Command::SetTickerInterest { .. } => {
+                self.send(
+                    client,
+                    Outgoing::Text(encode_notice(ServerNotice::Error {
+                        command: None,
+                        error: "ticker interest is not supported on a shared account",
+                    })),
+                );
+                return;
+            }
             // Shared and intent-neutral: the engine warns when nothing is live.
             Command::RepairSubscription(_) => {
                 self.handle(command);
@@ -2368,6 +2380,7 @@ fn command_id(command: &mut Command) -> Option<&mut u32> {
         | Command::FetchCandles { command, .. }
         | Command::Venue { command, .. } => Some(command),
         Command::SetTickerSymbols { .. }
+        | Command::SetTickerInterest { .. }
         | Command::SubscribeOrderBook { .. }
         | Command::UnsubscribeOrderBook { .. }
         | Command::SubscribeCandles { .. }

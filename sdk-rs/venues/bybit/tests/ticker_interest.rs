@@ -1,0 +1,554 @@
+//! Linear, inverse and spot tickers stream by interest once the host names one
+//! (TEAL-943); until then, and under `All`, every listed ticker streams.
+mod support;
+
+use safe_cex_engine::model::{OrderSide, OrderStatus, OrderType};
+use safe_cex_engine::protective_amend::fresh_reference;
+use safe_cex_engine::ticker_interest::TickerInterest;
+use safe_cex_engine::{Command, Event, model::StopTriggerType};
+use safe_cex_venue_bybit::Variant;
+use std::collections::BTreeSet;
+use support::{Harness, Options};
+
+const EMPTY: &str = r#"{"retCode":0,"retMsg":"OK","result":{"list":[],"nextPageCursor":""}}"#;
+const VARIANTS: [Variant; 3] = [Variant::Linear, Variant::Inverse, Variant::Spot];
+
+fn feed(variant: Variant) -> &'static str {
+    match variant {
+        Variant::Inverse => "/v5/public/inverse",
+        Variant::Spot => "/v5/public/spot",
+        _ => "/v5/public/linear",
+    }
+}
+
+/// `BTCUSDT` or, for inverse, `BTCUSD`.
+fn sym(variant: Variant, base: &str) -> String {
+    format!(
+        "{base}{}",
+        if variant.is_inverse() { "USD" } else { "USDT" }
+    )
+}
+
+fn native(variant: Variant, text: &str) -> String {
+    let text = with_sol(text);
+    if !variant.is_inverse() {
+        return text;
+    }
+    text.replace("BTCUSDT", "BTCUSD")
+        .replace("ETHUSDT", "ETHUSD")
+        .replace("SOLUSDT", "SOLUSD")
+        .replace("LinearPerpetual", "InversePerpetual")
+        .replace("\"USDT\"", "\"USD\"")
+        .replace("1190.000", "10")
+        .replace("0.001", "1")
+}
+
+/// A signed-in engine with its public feed open. `interest` is named before the
+/// feed opens, as a host does at startup.
+fn ready(variant: Variant, interest: Option<TickerInterest>) -> Harness {
+    let mut h = Harness::started(Options {
+        variant,
+        key: Some("key".into()),
+        secret: Some("secret".into()),
+        ..Options::default()
+    });
+    if let Some(interest) = interest {
+        h.command(Command::SetTickerInterest { interest });
+    }
+    for (path, body) in [
+        ("/v5/account/info", support::ACCOUNT_INFO.to_owned()),
+        ("/v5/account/fee-rate", EMPTY.to_owned()),
+        ("status=PreLaunch", EMPTY.to_owned()),
+        (
+            "/v5/market/instruments-info",
+            native(variant, support::INSTRUMENTS),
+        ),
+        ("/v5/market/tickers", native(variant, support::TICKERS)),
+    ] {
+        if h.has_request(path) {
+            h.respond(path, 200, &body);
+        }
+    }
+    for path in [feed(variant), "/v5/private"] {
+        let socket = h.socket(path).expect("socket");
+        h.event(Event::WsOpened { socket });
+    }
+    h.message(
+        "/v5/private",
+        r#"{"success":true,"ret_msg":"","op":"auth","conn_id":"c"}"#,
+    );
+    h.flush_subscriptions();
+    h
+}
+
+/// Time passing on healthy sockets, where only BTC, the anchor, is busy enough to tick.
+fn run(h: &mut Harness, variant: Variant, ms: f64) {
+    let until = h.now + ms;
+    while h.now < until {
+        h.advance((until - h.now).min(5_000.0));
+        if streaming(h, variant).contains("BTC") {
+            snapshot(h, variant, &sym(variant, "BTC"), "66000");
+        }
+        for path in [feed(variant), "/v5/private"] {
+            if h.socket(path).is_some() {
+                h.message(path, r#"{"success":true,"ret_msg":"pong","op":"ping"}"#);
+            }
+        }
+    }
+}
+
+/// The last ticker subscribes and unsubscribes, in order.
+fn moves(h: &Harness, variant: Variant) -> Vec<String> {
+    let mut sent = h.sent_on(feed(variant));
+    sent.retain(|text| text.contains("tickers."));
+    sent
+}
+
+fn symbols(list: &[String]) -> TickerInterest {
+    TickerInterest::Symbols(list.to_vec())
+}
+
+fn name(h: &mut Harness, interest: TickerInterest) {
+    h.command(Command::SetTickerInterest { interest });
+    h.flush_subscriptions();
+}
+
+/// The bases whose ticker is live on the feed's current socket.
+fn streaming(h: &Harness, variant: Variant) -> BTreeSet<String> {
+    let mut live = BTreeSet::new();
+    for text in h.sent_on(feed(variant)) {
+        let message: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for topic in message["args"].as_array().into_iter().flatten() {
+            let Some(symbol) = topic.as_str().unwrap().strip_prefix("tickers.") else {
+                continue;
+            };
+            let base = symbol[..3].to_owned();
+            match message["op"].as_str() {
+                Some("subscribe") => assert!(live.insert(base), "subscribed twice: {text}"),
+                Some("unsubscribe") => assert!(live.remove(&base), "not subscribed: {text}"),
+                _ => unreachable!(),
+            }
+        }
+    }
+    live
+}
+
+/// `list`, beside the busiest market that keeps a feed with anything on it alive.
+fn bases(list: &[&str]) -> BTreeSet<String> {
+    let anchor = (!list.is_empty()).then_some("BTC");
+    list.iter()
+        .copied()
+        .chain(anchor)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The support fixtures' BTC and ETH, and ETH's rows again as SOL.
+fn with_sol(body: &str) -> String {
+    let mut body: serde_json::Value = serde_json::from_str(body).unwrap();
+    let list = body["result"]["list"].as_array_mut().unwrap();
+    let eth = list.iter().find(|row| row["symbol"] == "ETHUSDT").unwrap();
+    let sol = eth.to_string().replace("ETH", "SOL");
+    list.push(serde_json::from_str(&sol).unwrap());
+    body.to_string()
+}
+
+fn snapshot(h: &mut Harness, variant: Variant, symbol: &str, last: &str) {
+    h.message(
+        feed(variant),
+        &format!(
+            r#"{{"topic":"tickers.{symbol}","type":"snapshot","data":{{"symbol":"{symbol}","lastPrice":"{last}","markPrice":"{last}","indexPrice":"{last}"}}}}"#
+        ),
+    );
+}
+
+fn position(h: &mut Harness, symbol: &str, size: &str) {
+    let side = if size == "0" { "" } else { "Buy" };
+    let category = if symbol.ends_with("USD") {
+        "inverse"
+    } else {
+        "linear"
+    };
+    h.message(
+        "/v5/private",
+        &format!(
+            r#"{{"topic":"position","data":[{{"category":"{category}","symbol":"{symbol}","side":"{side}","size":"{size}","entryPrice":"3000","avgPrice":"3000","positionValue":"3000","unrealisedPnl":"0","leverage":"10","positionIdx":0}}]}}"#
+        ),
+    );
+    h.flush_subscriptions();
+}
+
+/// The latest open refresh read, answered with ETH and SOL at `price` and BTC at 1.
+fn refresh(h: &mut Harness, variant: Variant, price: &str) {
+    let body = native(variant, support::TICKERS)
+        .replace("\"3000.00\"", &format!("\"{price}\""))
+        .replace("\"66666.60\"", "\"1\"");
+    h.respond("/v5/market/tickers", 200, &body);
+}
+
+fn last(h: &Harness, symbol: &str) -> f64 {
+    h.engine.store().ticker(symbol).unwrap().last
+}
+
+#[test]
+fn every_ticker_streams_until_a_host_names_an_interest() {
+    for variant in VARIANTS {
+        let mut h = ready(variant, None);
+        assert_eq!(
+            streaming(&h, variant),
+            bases(&["ETH", "SOL"]),
+            "{variant:?}"
+        );
+        // Today's hosts already send this list for options; it must never narrow perps.
+        h.command(Command::SetTickerSymbols {
+            symbols: vec![sym(variant, "ETH")],
+        });
+        run(&mut h, variant, 120_000.0);
+        assert_eq!(
+            streaming(&h, variant),
+            bases(&["ETH", "SOL"]),
+            "{variant:?}"
+        );
+        assert!(
+            !h.has_request("/v5/market/tickers"),
+            "{variant:?}: no refresh"
+        );
+    }
+}
+
+#[test]
+fn a_named_interest_subscribes_growth_now_and_releases_the_rest_later() {
+    for variant in VARIANTS {
+        let (btc, eth) = (sym(variant, "ETH"), sym(variant, "SOL"));
+        let mut h = ready(variant, Some(symbols(std::slice::from_ref(&btc))));
+        assert_eq!(streaming(&h, variant), bases(&["ETH"]), "{variant:?}");
+        name(&mut h, symbols(&[eth, "NOTLISTED".into()]));
+        assert_eq!(
+            streaming(&h, variant),
+            bases(&["ETH", "SOL"]),
+            "{variant:?}"
+        );
+        run(&mut h, variant, 29_000.0);
+        assert_eq!(
+            streaming(&h, variant),
+            bases(&["ETH", "SOL"]),
+            "{variant:?}"
+        );
+        run(&mut h, variant, 2_000.0);
+        assert_eq!(streaming(&h, variant), bases(&["SOL"]), "{variant:?}");
+        name(&mut h, symbols(&[]));
+        run(&mut h, variant, 31_000.0);
+        assert_eq!(
+            streaming(&h, variant),
+            bases(&[]),
+            "{variant:?}: empty is not all"
+        );
+    }
+}
+
+#[test]
+fn a_list_opened_and_closed_quickly_moves_no_subscription() {
+    let v = Variant::Linear;
+    let mut h = ready(v, Some(symbols(&["ETHUSDT".into()])));
+    name(&mut h, TickerInterest::All);
+    assert_eq!(streaming(&h, v), bases(&["ETH", "SOL"]));
+    let sent = moves(&h, v).len();
+    for _ in 0..5 {
+        name(&mut h, symbols(&["ETHUSDT".into()]));
+        run(&mut h, v, 3_000.0);
+        name(&mut h, TickerInterest::All);
+    }
+    assert_eq!(moves(&h, v).len(), sent);
+    name(&mut h, symbols(&["ETHUSDT".into()]));
+    run(&mut h, v, 31_000.0);
+    assert_eq!(streaming(&h, v), bases(&["ETH"]));
+}
+
+/// What broke in February 2026 (f17b440592d, reverted by fbc55201f7c): rows outside the
+/// active set kept their startup price for good, because nothing said a list was open.
+#[test]
+fn an_opened_list_is_priced_by_one_read_and_then_streams_every_row() {
+    for variant in VARIANTS {
+        let (btc, eth) = (sym(variant, "ETH"), sym(variant, "SOL"));
+        let mut h = ready(variant, Some(symbols(std::slice::from_ref(&btc))));
+        snapshot(&mut h, variant, &btc, "70000");
+        name(&mut h, TickerInterest::All);
+        refresh(&mut h, variant, "3100");
+        assert_eq!(
+            last(&h, &eth),
+            3100.0,
+            "{variant:?}: seeded before its stream"
+        );
+        assert_eq!(
+            last(&h, &btc),
+            70_000.0,
+            "{variant:?}: a live row keeps its stream"
+        );
+        snapshot(&mut h, variant, &eth, "3200");
+        assert_eq!(last(&h, &eth), 3200.0, "{variant:?}");
+        run(&mut h, variant, 120_000.0);
+        assert!(
+            !h.has_request("/v5/market/tickers"),
+            "{variant:?}: all stream"
+        );
+    }
+}
+
+#[test]
+fn a_seed_never_overwrites_a_row_the_stream_delivered_first() {
+    let v = Variant::Linear;
+    let mut h = ready(v, Some(symbols(&[])));
+    name(&mut h, TickerInterest::All);
+    snapshot(&mut h, v, "SOLUSDT", "3200");
+    refresh(&mut h, v, "3100");
+    assert_eq!(last(&h, "SOLUSDT"), 3200.0);
+}
+
+#[test]
+fn a_row_nobody_declared_is_read_every_thirty_seconds() {
+    for variant in VARIANTS {
+        let eth = sym(variant, "SOL");
+        let mut h = ready(variant, Some(symbols(&[sym(variant, "ETH")])));
+        for price in ["3100", "3200"] {
+            assert!(!h.has_request("/v5/market/tickers"), "{variant:?}");
+            run(&mut h, variant, 30_000.0);
+            refresh(&mut h, variant, price);
+            assert_eq!(last(&h, &eth), price.parse::<f64>().unwrap(), "{variant:?}");
+        }
+        // A failed read is reported and the next one still runs.
+        run(&mut h, variant, 30_000.0);
+        h.respond("/v5/market/tickers", 503, "unavailable");
+        run(&mut h, variant, 30_000.0);
+        refresh(&mut h, variant, "3300");
+        assert_eq!(last(&h, &eth), 3300.0, "{variant:?}");
+    }
+}
+
+#[test]
+fn a_position_in_an_unwatched_symbol_streams_from_its_first_event_until_it_closes() {
+    for variant in [Variant::Linear, Variant::Inverse] {
+        let eth = sym(variant, "SOL");
+        let mut h = ready(variant, Some(symbols(&[sym(variant, "ETH")])));
+        position(&mut h, &eth, "1");
+        assert_eq!(
+            streaming(&h, variant),
+            bases(&["ETH", "SOL"]),
+            "{variant:?}"
+        );
+        run(&mut h, variant, 300_000.0);
+        assert_eq!(
+            streaming(&h, variant),
+            bases(&["ETH", "SOL"]),
+            "{variant:?}"
+        );
+        position(&mut h, &eth, "0");
+        run(&mut h, variant, 31_000.0);
+        assert_eq!(streaming(&h, variant), bases(&["ETH"]), "{variant:?}");
+    }
+}
+
+/// The data-silence watch redials a feed whose streams go quiet for a minute.
+#[test]
+fn a_narrow_or_empty_set_is_not_redialled_for_silence() {
+    for variant in VARIANTS {
+        for named in [vec![], vec![sym(variant, "SOL")]] {
+            let mut h = ready(variant, Some(symbols(&named)));
+            let socket = h.socket(feed(variant));
+            run(&mut h, variant, 300_000.0);
+            assert_eq!(h.socket(feed(variant)), socket, "{variant:?} {named:?}");
+        }
+    }
+}
+
+#[test]
+fn a_live_order_streams_until_it_ends() {
+    for variant in VARIANTS {
+        let (topic, category) = match variant {
+            Variant::Spot => ("order", "spot"),
+            Variant::Inverse => ("order", "inverse"),
+            _ => ("order", "linear"),
+        };
+        let eth = sym(variant, "SOL");
+        let mut h = ready(variant, Some(symbols(&[])));
+        let mut event = |status: &str| {
+            h.message(
+                "/v5/private",
+                &format!(
+                    r#"{{"topic":"{topic}","data":[{{"category":"{category}","symbol":"{eth}","orderId":"1","side":"Buy","orderType":"Limit","orderStatus":"{status}","price":"2000","qty":"1","leavesQty":"1","cumExecQty":"0","timeInForce":"GTC"}}]}}"#
+                ),
+            );
+            run(&mut h, variant, 31_000.0);
+            streaming(&h, variant)
+        };
+        assert_eq!(event("New"), bases(&["SOL"]), "{variant:?}");
+        assert_eq!(event("Cancelled"), bases(&[]), "{variant:?}");
+    }
+}
+
+#[test]
+fn an_open_book_streams_its_ticker() {
+    let v = Variant::Linear;
+    let mut h = ready(v, Some(symbols(&[])));
+    h.command(Command::SubscribeOrderBook {
+        symbol: "SOLUSDT".into(),
+    });
+    h.flush_subscriptions();
+    assert_eq!(streaming(&h, v), bases(&["SOL"]));
+    h.command(Command::UnsubscribeOrderBook {
+        symbol: "SOLUSDT".into(),
+    });
+    run(&mut h, v, 31_000.0);
+    assert_eq!(streaming(&h, v), bases(&[]));
+}
+
+#[test]
+fn a_reconnect_resubscribes_the_named_set_and_the_held_position() {
+    for variant in [Variant::Linear, Variant::Inverse] {
+        let mut h = ready(variant, Some(symbols(&[])));
+        let eth = sym(variant, "SOL");
+        position(&mut h, &eth, "1");
+        snapshot(&mut h, variant, &eth, "3100");
+        let old = h.socket(feed(variant)).unwrap();
+        h.event(Event::WsClosed {
+            socket: old,
+            code: 1006,
+        });
+        for _ in 0..60 {
+            if h.socket(feed(variant)) != Some(old) {
+                break;
+            }
+            h.advance(1_000.0);
+        }
+        let fresh = h.socket(feed(variant)).unwrap();
+        assert_ne!(fresh, old);
+        h.event(Event::WsOpened { socket: fresh });
+        h.flush_subscriptions();
+        assert_eq!(streaming(&h, variant), bases(&["SOL"]), "{variant:?}");
+    }
+}
+
+fn conditional(symbol: &str, trigger: f64) -> Command {
+    let mut order = support::order();
+    order.symbol = symbol.into();
+    order.kind = OrderType::Conditional;
+    order.price = None;
+    order.amount = 1.0;
+    order.trigger_price = Some(trigger);
+    Command::PlaceOrders {
+        command: 7,
+        orders: vec![order],
+    }
+}
+
+const ONE_WAY: &str = r#"{"retCode":0,"result":{"list":[{"symbol":"SOLUSDT","positionIdx":0}]}}"#;
+
+#[test]
+fn a_trigger_on_an_unstreamed_symbol_reads_the_price_before_choosing_its_side() {
+    let v = Variant::Linear;
+    let mut h = ready(v, Some(symbols(&[])));
+    run(&mut h, v, 10_000.0);
+    // Stored 3000 would call 3050 a rise; the market is already above it.
+    h.command(conditional("SOLUSDT", 3050.0));
+    h.respond(
+        "/v5/position/list?category=linear&symbol=SOLUSDT",
+        200,
+        ONE_WAY,
+    );
+    assert!(!h.has_request("/v5/order/create"));
+    refresh(&mut h, v, "3100");
+    let create = h.take("/v5/order/create");
+    let body = create.body.unwrap();
+    assert!(body.contains("\"triggerDirection\":\"2\""), "{body}");
+    assert_eq!(
+        last(&h, "SOLUSDT"),
+        3000.0,
+        "the read stays out of the store"
+    );
+}
+
+#[test]
+fn a_trigger_whose_price_cannot_be_read_is_not_sent() {
+    let v = Variant::Linear;
+    let mut h = ready(v, Some(symbols(&[])));
+    run(&mut h, v, 10_000.0);
+    h.command(conditional("SOLUSDT", 3050.0));
+    h.respond(
+        "/v5/position/list?category=linear&symbol=SOLUSDT",
+        200,
+        ONE_WAY,
+    );
+    h.respond("/v5/market/tickers", 200, EMPTY);
+    assert!(!h.has_request("/v5/order/create"));
+    let error = h.result(7).unwrap().as_ref().unwrap_err();
+    assert!(error.contains("wasn't sent"), "{error}");
+}
+
+#[test]
+fn a_trigger_on_a_live_ticker_or_without_an_interest_reads_no_price() {
+    let v = Variant::Linear;
+    let mut h = ready(v, Some(symbols(&["SOLUSDT".into()])));
+    snapshot(&mut h, v, "SOLUSDT", "3100");
+    h.command(conditional("SOLUSDT", 3050.0));
+    h.respond(
+        "/v5/position/list?category=linear&symbol=SOLUSDT",
+        200,
+        ONE_WAY,
+    );
+    assert!(
+        h.take("/v5/order/create")
+            .body
+            .unwrap()
+            .contains("\"triggerDirection\":\"2\"")
+    );
+
+    let mut h = ready(v, None);
+    run(&mut h, v, 10_000.0);
+    h.command(conditional("SOLUSDT", 3050.0));
+    h.respond(
+        "/v5/position/list?category=linear&symbol=SOLUSDT",
+        200,
+        ONE_WAY,
+    );
+    assert!(
+        h.take("/v5/order/create")
+            .body
+            .unwrap()
+            .contains("\"triggerDirection\":\"1\"")
+    );
+}
+
+#[test]
+fn a_spot_stop_typed_against_an_unstreamed_price_is_retyped_on_its_first_tick() {
+    let v = Variant::Spot;
+    let mut h = ready(v, Some(symbols(&[])));
+    // Stored 3000: a sell trigger at 3050 reads as a take-profit. The market is 3100.
+    h.message("/v5/private", r#"{"topic":"order","data":[{"category":"spot","symbol":"SOLUSDT","orderId":"stop","orderStatus":"Untriggered","orderType":"Market","stopOrderType":"tpslOrder","side":"Sell","price":"0","triggerPrice":"3050","qty":"0.1","cumExecQty":"0","leavesQty":"0.1"}]}"#);
+    h.flush_subscriptions();
+    assert_eq!(streaming(&h, v), bases(&["SOL"]));
+    snapshot(&mut h, v, "SOLUSDT", "3100");
+    let order = h.engine.store().order("stop").unwrap();
+    assert_eq!(
+        (order.kind, order.side, order.status),
+        (OrderType::StopLoss, OrderSide::Sell, OrderStatus::Open)
+    );
+}
+
+#[test]
+fn a_read_price_never_stands_in_for_a_live_one_on_a_held_symbol() {
+    let v = Variant::Linear;
+    let mut h = ready(v, Some(symbols(&[])));
+    position(&mut h, "SOLUSDT", "1");
+    snapshot(&mut h, v, "SOLUSDT", "3100");
+    run(&mut h, v, 30_000.0);
+    refresh(&mut h, v, "2000");
+    assert_eq!(last(&h, "SOLUSDT"), 3100.0);
+    assert!(
+        fresh_reference(
+            h.engine.store(),
+            "SOLUSDT",
+            StopTriggerType::MarkPrice,
+            h.now
+        )
+        .is_none()
+    );
+}

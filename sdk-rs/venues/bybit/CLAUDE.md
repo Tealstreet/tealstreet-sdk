@@ -5,8 +5,24 @@ Bybit's sparse ticker freshness contract lives in
 
 Option tickers stream only for held and working options, open option books or candles,
 and the options named by `SetTickerSymbols`; linear, inverse and spot tickers never read
-that set (TEAL-429, `src/option_stream.rs`). Contract:
+that set, only `SetTickerInterest` (next section) (TEAL-429, `src/option_stream.rs`). Contract:
 [`docs/plans/callers/option-tickers.md`](../../../docs/plans/callers/option-tickers.md#streaming-by-interest-teal-429).
+
+**Linear, inverse and spot tickers stream by interest once a host names one** (TEAL-943,
+`src/ticker_interest.rs`, `SetTickerInterest`). Until then every ticker streams. Rules that
+are easy to break:
+
+- The engine adds position and live-order symbols, open books, candles and trades itself;
+  never make a host responsible for them. A host adds its own algos.
+- Each feed with any ticker on it also streams its busiest market. A feed quiet for a
+  minute is redialled, and one quiet market alone would be.
+- A released ticker lingers 30 s. Rows that do not stream are read over REST every 30 s,
+  and once when a host opens every market.
+- A REST read never overwrites a row this socket has delivered: linear deltas omit
+  unchanged fields, so a wrong value would stay. It never counts as a fresh reference.
+- A conditional, stop or trailing order on a symbol with no live price reads the price
+  before it is sent (`trading/ordinary/price.rs`), and is refused `notSent` without one.
+- Hyro keeps its own capped set and ignores the interest.
 
 Bybit REST mutation release budgets and their per-order batch floor
 are documented in [`sdk-rs/venues/bybit/README.md`](README.md#bybit-rest-write-pacing).

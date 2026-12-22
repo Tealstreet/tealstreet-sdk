@@ -1614,7 +1614,9 @@ impl Venue for Grvt {
         }
         match command {
             // The engine repairs subscriptions itself; it never forwards this.
-            Command::SetTickerSymbols { .. } | Command::RepairSubscription(_) => {}
+            Command::SetTickerSymbols { .. }
+            | Command::SetTickerInterest { .. }
+            | Command::RepairSubscription(_) => {}
             Command::Venue { command, .. } => {
                 safe_cex_engine::unsupported_venue_action(cx, command)
             }

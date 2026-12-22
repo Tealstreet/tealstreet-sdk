@@ -8,6 +8,7 @@ use crate::model::CancelOrderRef;
 #[cfg(feature = "command-asterdex")]
 use crate::model::StpMode;
 use crate::model::{Interval, PlaceOrderOpts, PositionSide};
+use crate::ticker_interest::TickerInterest;
 use crate::{Command, Query, SubscriptionTopic};
 use serde::Deserialize;
 
@@ -31,6 +32,10 @@ enum CommandIn {
     },
     SetTickerSymbols {
         symbols: Vec<String>,
+    },
+    /// `null` streams every ticker; a list, even an empty one, streams only what it names.
+    SetTickerInterest {
+        symbols: Option<Vec<String>>,
     },
     SubscribeOrderBook {
         symbol: String,
@@ -230,6 +235,7 @@ enum Op {
     #[cfg(feature = "command-options")]
     FetchAccountGreeks,
     SetTickerSymbols,
+    SetTickerInterest,
     SubscribeOrderBook,
     UnsubscribeOrderBook,
     SubscribeCandles,
@@ -310,6 +316,12 @@ struct FetchAccountGreeksIn {
 #[serde(expecting = "struct variant CommandIn::SetTickerSymbols with 1 element")]
 struct SetTickerSymbolsIn {
     symbols: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::SetTickerInterest with 1 element")]
+struct SetTickerInterestIn {
+    symbols: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -694,6 +706,10 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             let SetTickerSymbolsIn { symbols } = payload(json)?;
             CommandIn::SetTickerSymbols { symbols }
         }
+        Op::SetTickerInterest => {
+            let SetTickerInterestIn { symbols } = payload(json)?;
+            CommandIn::SetTickerInterest { symbols }
+        }
         Op::SubscribeOrderBook => {
             let SubscribeOrderBookIn { symbol } = payload(json)?;
             CommandIn::SubscribeOrderBook { symbol }
@@ -1044,6 +1060,9 @@ impl From<CommandIn> for Command {
                 },
             },
             CommandIn::SetTickerSymbols { symbols } => Self::SetTickerSymbols { symbols },
+            CommandIn::SetTickerInterest { symbols } => Self::SetTickerInterest {
+                interest: symbols.map_or(TickerInterest::All, TickerInterest::Symbols),
+            },
             CommandIn::SubscribeOrderBook { symbol } => Self::SubscribeOrderBook { symbol },
             CommandIn::UnsubscribeOrderBook { symbol } => Self::UnsubscribeOrderBook { symbol },
             CommandIn::SubscribeCandles { symbol, interval } => {

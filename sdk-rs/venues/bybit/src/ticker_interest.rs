@@ -1,0 +1,306 @@
+//! Linear, inverse and spot tickers stream by interest once the host names one
+//! (TEAL-943). Until `SetTickerInterest` arrives every listed ticker streams. A named
+//! set streams beside every symbol the account holds, works or has a book, candles or
+//! trades open on. The other rows are read over REST every 30 s, so a reader nobody
+//! declared sees a price at most that old, never one frozen at startup. Hyro keeps its
+//! own capped set, and options keep theirs (`option_stream.rs`).
+use crate::{BybitLinear, Category, Pending, Query, Rest, Then};
+use safe_cex_engine::log::code;
+use safe_cex_engine::model::Ticker;
+use safe_cex_engine::ticker_interest::{TickerInterest, account_symbols};
+use safe_cex_engine::{Cx, Level, TimerId};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// A released ticker keeps streaming this long, so a list opened and closed, or an
+/// order replaced, costs no unsubscribe and resubscribe.
+const LINGER_MS: f64 = 30_000.0;
+/// How often the tickers that do not stream are read.
+const REFRESH_MS: f64 = 30_000.0;
+
+#[derive(Default)]
+pub(crate) struct State {
+    interest: TickerInterest,
+    /// The streamed symbols under a named interest; a released one carries when it stops.
+    streamed: BTreeMap<String, Option<f64>>,
+    release_timer: Option<TimerId>,
+    refresh_timer: Option<TimerId>,
+    refreshing: HashSet<Category>,
+    /// Each feed's busiest market. It streams beside any other, because a feed that
+    /// hears nothing for a minute is redialled, and one quiet market alone would be.
+    anchors: HashMap<Category, String>,
+}
+
+impl State {
+    fn named(&self) -> Option<&[String]> {
+        match &self.interest {
+            TickerInterest::All => None,
+            TickerInterest::Symbols(symbols) => Some(symbols),
+        }
+    }
+}
+
+impl BybitLinear {
+    /// Whether this non-option ticker is in the desired stream set.
+    pub(crate) fn ticker_streams(&self, symbol: &str) -> bool {
+        self.ticker_interest.named().is_none() || self.ticker_interest.streamed.contains_key(symbol)
+    }
+
+    /// Whether some tickers may not stream, so a stored price can be up to a refresh old.
+    pub(crate) fn ticker_interest_named(&self) -> bool {
+        self.ticker_interest.named().is_some()
+    }
+
+    /// The stored price is not from this socket's stream, so it may be a refresh old.
+    pub(crate) fn ticker_unstreamed(&self, symbol: &str) -> bool {
+        self.ticker_interest_named() && !self.public.heard_tickers.contains(symbol)
+    }
+
+    pub(crate) fn set_ticker_interest(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        interest: TickerInterest,
+    ) {
+        if self.variant.is_hyro() || interest == self.ticker_interest.interest {
+            return;
+        }
+        let was_all = self.ticker_interest.named().is_none();
+        self.ticker_interest.interest = interest;
+        // A frame-fed engine streams nothing; it only prices its orders by this.
+        if cx.frame_fed() {
+            return;
+        }
+        if self.ticker_interest_named() {
+            if was_all {
+                self.release_every_ticker(cx);
+                self.arm_ticker_refresh(cx);
+            }
+            self.sync_ticker_streams(cx);
+            return;
+        }
+        self.ticker_interest.streamed.clear();
+        for timer in [
+            self.ticker_interest.release_timer.take(),
+            self.ticker_interest.refresh_timer.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            cx.clear_timer(timer);
+        }
+        self.sync_ticker_feeds(cx);
+        // Hundreds of subscribes are paced; the opened list is priced by one read first.
+        self.refresh_unstreamed_tickers(cx);
+    }
+
+    /// Every ticker was streaming: each one lingers before the named set takes over.
+    fn release_every_ticker(&mut self, cx: &Cx<'_, Pending>) {
+        let until = cx.now + LINGER_MS;
+        let selected = self.category;
+        for category in self.ticker_categories() {
+            self.select_category(category);
+            if !self.public.open {
+                continue;
+            }
+            let released: Vec<String> = cx
+                .store
+                .markets()
+                .iter()
+                .filter(|market| self.owns_symbol(&market.symbol))
+                .map(|market| market.symbol.clone())
+                .collect();
+            let streamed = &mut self.ticker_interest.streamed;
+            streamed.extend(released.into_iter().map(|symbol| (symbol, Some(until))));
+        }
+        self.select_category(selected);
+    }
+
+    fn ticker_categories(&self) -> Vec<Category> {
+        let mut categories = self.categories();
+        categories.retain(|category| *category != Category::Option);
+        categories
+    }
+
+    /// What the host named, what the account cannot go without, and each feed's anchor.
+    fn wanted_tickers(&mut self, cx: &Cx<'_, Pending>) -> BTreeSet<String> {
+        let mut wanted = self.read_tickers(cx);
+        for category in self.ticker_categories() {
+            let listed = |symbol: &str| {
+                self.category_for(symbol) == category && cx.store.market(symbol).is_some()
+            };
+            if !wanted.iter().any(|symbol| listed(symbol)) {
+                continue;
+            }
+            let known = self.ticker_interest.anchors.get(&category);
+            let anchor = known.filter(|symbol| listed(symbol)).cloned().or_else(|| {
+                let rows = cx.store.tickers().iter().filter(|row| listed(&row.symbol));
+                rows.max_by(|a, b| a.quote_volume.total_cmp(&b.quote_volume))
+                    .map(|row| row.symbol.clone())
+            });
+            if let Some(anchor) = anchor {
+                wanted.insert(anchor.clone());
+                self.ticker_interest.anchors.insert(category, anchor);
+            }
+        }
+        wanted
+    }
+
+    fn read_tickers(&self, cx: &Cx<'_, Pending>) -> BTreeSet<String> {
+        let named = self.ticker_interest.named().unwrap_or_default();
+        named
+            .iter()
+            .chain(self.books.keys())
+            .chain(self.candles.keys().map(|(symbol, _)| symbol))
+            .chain(self.trade_subscribers.keys())
+            .map(String::as_str)
+            .chain(account_symbols(cx.store))
+            .filter(|symbol| self.category_for(symbol) != Category::Option)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Follows the named set, the account and open feeds. Growth subscribes now; a
+    /// symbol no longer wanted lingers first.
+    pub(crate) fn sync_ticker_streams(&mut self, cx: &mut Cx<'_, Pending>) {
+        if !self.ticker_interest_named() || cx.frame_fed() {
+            return;
+        }
+        let wanted = self.wanted_tickers(cx);
+        let streamed = &mut self.ticker_interest.streamed;
+        let mut changed = false;
+        for (symbol, until) in streamed.iter_mut() {
+            if wanted.contains(symbol) {
+                *until = None;
+            } else {
+                until.get_or_insert(cx.now + LINGER_MS);
+            }
+        }
+        streamed.retain(|_, until| {
+            let keep = until.is_none_or(|until| until > cx.now);
+            changed |= !keep;
+            keep
+        });
+        for symbol in wanted {
+            streamed.entry(symbol).or_insert_with(|| {
+                changed = true;
+                None
+            });
+        }
+        let next = streamed.values().flatten().copied().min_by(f64::total_cmp);
+        if let Some(next) = next
+            && self.ticker_interest.release_timer.is_none()
+        {
+            self.ticker_interest.release_timer = Some(cx.set_timer((next - cx.now).max(1.0)));
+        }
+        if changed {
+            self.sync_ticker_feeds(cx);
+        }
+    }
+
+    fn sync_ticker_feeds(&mut self, cx: &mut Cx<'_, Pending>) {
+        let selected = self.category;
+        for category in self.ticker_categories() {
+            self.select_category(category);
+            if let Some(symbols) = self
+                .ticker_interest
+                .named()
+                .map(|_| &self.ticker_interest.streamed)
+            {
+                // A resubscribed ticker starts again from its own snapshot.
+                let public = &mut self.public;
+                public
+                    .heard_tickers
+                    .retain(|symbol| symbols.contains_key(symbol));
+                public
+                    .ticker_references
+                    .retain(|symbol, _| symbols.contains_key(symbol));
+            }
+            self.sync_public_interests(cx);
+        }
+        self.select_category(selected);
+    }
+
+    pub(crate) fn on_ticker_interest_timer(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        timer: TimerId,
+    ) -> bool {
+        if self.ticker_interest.release_timer == Some(timer) {
+            self.ticker_interest.release_timer = None;
+            self.sync_ticker_streams(cx);
+            return true;
+        }
+        if self.ticker_interest.refresh_timer == Some(timer) {
+            self.refresh_unstreamed_tickers(cx);
+            self.arm_ticker_refresh(cx);
+            return true;
+        }
+        false
+    }
+
+    fn arm_ticker_refresh(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.ticker_interest.refresh_timer = Some(cx.set_poll_timer(REFRESH_MS));
+    }
+
+    /// One read per category with a listed ticker the stream has not delivered.
+    fn refresh_unstreamed_tickers(&mut self, cx: &mut Cx<'_, Pending>) {
+        if !self.tickers_ready || cx.now < self.discovery_paused_until {
+            return;
+        }
+        let selected = self.category;
+        for category in self.ticker_categories() {
+            self.select_category(category);
+            let missing = cx.store.markets().iter().any(|market| {
+                self.owns_symbol(&market.symbol)
+                    && !self.public.heard_tickers.contains(&market.symbol)
+            });
+            if missing && self.ticker_interest.refreshing.insert(category) {
+                let query = Query::new().str("category", self.paths.category);
+                self.send_discovery(
+                    cx,
+                    Rest::get("/v5/market/tickers", query).streamed(),
+                    Then::TickerRefresh(Vec::new()),
+                );
+            }
+        }
+        self.select_category(selected);
+    }
+
+    pub(crate) fn on_ticker_refresh(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        tickers: Vec<Ticker>,
+        failure: Option<String>,
+    ) {
+        self.ticker_interest.refreshing.remove(&self.category);
+        if let Some(error) = failure {
+            cx.notice(
+                Level::Warn,
+                code::REQUEST_FAILED,
+                format!("Failed to refresh Bybit tickers: {error}"),
+            );
+            return;
+        }
+        for ticker in tickers {
+            // The stream has answered since the read went out, and is newer.
+            if self.public.heard_tickers.contains(&ticker.symbol) {
+                continue;
+            }
+            if let Some(ticker) = self.listed_ticker(cx.store, ticker) {
+                let symbol = ticker.symbol.clone();
+                cx.store.update_ticker(&symbol, |row| *row = ticker);
+            }
+        }
+    }
+
+    /// A stream snapshot: from here the stream owns this row until it is released.
+    pub(crate) fn note_ticker_heard(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
+        // A frame already in flight when its topic was dropped owns nothing.
+        if self.public.heard_tickers.contains(symbol) || !self.ticker_streams(symbol) {
+            return;
+        }
+        self.public.heard_tickers.insert(symbol.to_owned());
+        if self.ticker_interest_named() {
+            self.reclassify_unpriced_tpsl(cx, Some(symbol));
+        }
+    }
+}

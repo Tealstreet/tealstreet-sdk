@@ -3360,6 +3360,8 @@ mod tests {
             r#"{"op":"subscribeCandles","symbol":"BTCUSDT","interval":"1m"}"#,
             r#"{"op":"unsubscribeCandles","symbol":"BTCUSDT","interval":"1m"}"#,
             r#"{"op":"setTickerSymbols","symbols":["BTCUSDT"]}"#,
+            r#"{"op":"setTickerInterest","symbols":["BTCUSDT"]}"#,
+            r#"{"op":"setTickerInterest","symbols":null}"#,
             r#"{"op":"setPollScale","scale":4}"#,
             r#"{"op":"setPollScale","scale":null}"#,
             r#"{"op":"publicFeedUpdate","tickers":[]}"#,

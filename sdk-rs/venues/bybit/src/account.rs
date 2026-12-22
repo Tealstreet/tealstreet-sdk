@@ -204,6 +204,8 @@ pub struct Mapped {
     /// A spot TP/SL classified with neither a trigger direction nor a price
     /// to compare against; reclassified once tickers are seeded.
     unpriced_tpsl: bool,
+    /// A spot TP/SL typed by its trigger against the stored last price.
+    price_typed: bool,
 }
 
 pub struct MappedPosition {
@@ -843,7 +845,8 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
         Some("tpslOrder" | "OcoOrder" | "BidirectionalTpslOrder")
     );
     let last = store.ticker(&o.symbol).map_or(0.0, |ticker| ticker.last);
-    let unpriced_tpsl = spot_tpsl && o.trigger_direction.is_none() && last <= 0.0;
+    let price_typed = spot_tpsl && o.trigger_direction.is_none();
+    let unpriced_tpsl = price_typed && last <= 0.0;
     let spot_tpsl_kind = spot_tpsl.then(|| {
         let below = match o.trigger_direction {
             Some(1) => false,
@@ -1040,6 +1043,7 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
         position_bound,
         trailing_profit: wire_type == "TrailingProfit",
         unpriced_tpsl,
+        price_typed,
         terminal,
         fill_cursor: Cursor::seed_with_average(
             filled,
@@ -2923,7 +2927,8 @@ impl BybitLinear {
         let Some(order) = mapped.orders.first() else {
             return;
         };
-        if mapped.unpriced_tpsl {
+        // An unstreamed ticker's price is up to a refresh old: retype on its first tick.
+        if mapped.unpriced_tpsl || (mapped.price_typed && self.ticker_unstreamed(&order.symbol)) {
             self.account.unpriced_tpsl.insert(order.id.clone());
         } else {
             self.account.unpriced_tpsl.remove(&order.id);
@@ -2931,9 +2936,19 @@ impl BybitLinear {
     }
 
     /// Spot TP/SL rows read before the ticker seed were labelled against a
-    /// zero price; relabel them from their trigger now that one exists.
-    pub(crate) fn reclassify_unpriced_tpsl(&mut self, cx: &mut Cx<'_, Pending>) {
+    /// zero price; relabel them from their trigger now that one exists. `symbol` limits
+    /// it to the one ticker that just arrived.
+    pub(crate) fn reclassify_unpriced_tpsl(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        symbol: Option<&str>,
+    ) {
         for id in std::mem::take(&mut self.account.unpriced_tpsl) {
+            if symbol.is_some_and(|symbol| cx.store.order(&id).is_some_and(|o| o.symbol != symbol))
+            {
+                self.account.unpriced_tpsl.insert(id);
+                continue;
+            }
             if let Some(kind) = cx
                 .store
                 .order(&id)

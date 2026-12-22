@@ -302,6 +302,8 @@ pub struct TradingState {
     /// Settles cancel-alls whose order read has landed.
     unlisted_timer: Option<safe_cex_engine::TimerId>,
     pub(crate) hyro: crate::hyro::State,
+    /// Prices read for an order whose ticker was not live (`ordinary/price.rs`).
+    price_reads: HashMap<String, ordinary::price::PriceRead>,
     gone_before_cancel: std::collections::HashSet<String>,
 }
 
@@ -997,15 +999,11 @@ impl BybitLinear {
         .flatten();
         let direction = match trigger_price.filter(|_| !self.variant.is_spot()) {
             Some(trigger) => {
-                let ticker = cx
-                    .store
-                    .ticker(&opts.symbol)
+                let reference =
+                    ordinary::price::reference(opts).unwrap_or(StopTriggerType::LastPrice);
+                let compare = self
+                    .current_price(cx, &opts.symbol, reference)
                     .ok_or_else(|| format!("Ticker {} not found", opts.symbol))?;
-                let compare = match trigger_by(opts) {
-                    Some("MarkPrice") => ticker.mark,
-                    Some("IndexPrice") => ticker.index,
-                    _ => ticker.last,
-                };
                 Some(if trigger > compare { "1" } else { "2" })
             }
             None => None,
@@ -1329,18 +1327,16 @@ impl BybitLinear {
 
     /// Trailing stops trail the whole position by the distance from last price.
     fn trailing_stop(&self, cx: &Cx<'_, Pending>, opts: &PlaceOrderOpts) -> Result<String, String> {
-        let (Some(ticker), Some(market)) =
-            (cx.store.ticker(&opts.symbol), cx.store.market(&opts.symbol))
-        else {
+        let (Some(last), Some(market)) = (
+            self.current_price(cx, &opts.symbol, StopTriggerType::LastPrice),
+            cx.store.market(&opts.symbol),
+        ) else {
             return Err(format!("Ticker {} not found", opts.symbol));
         };
         let target = opts
             .price
             .ok_or_else(|| format!("A trailing stop needs a price ({})", opts.symbol))?;
-        let distance = num::adjust(
-            ticker.last.max(target) - ticker.last.min(target),
-            market.precision.price,
-        );
+        let distance = num::adjust(last.max(target) - last.min(target), market.precision.price);
         Ok(Body::new()
             .str("category", self.category_for(&opts.symbol).as_str())
             .str("symbol", &opts.symbol)

@@ -40,6 +40,9 @@ mod legacy {
         SetTickerSymbols {
             symbols: Vec<String>,
         },
+        SetTickerInterest {
+            symbols: Option<Vec<String>>,
+        },
         SubscribeOrderBook {
             symbol: String,
         },
@@ -288,6 +291,12 @@ mod legacy {
                     },
                 },
                 CommandIn::SetTickerSymbols { symbols } => Self::SetTickerSymbols { symbols },
+                CommandIn::SetTickerInterest { symbols } => Self::SetTickerInterest {
+                    interest: symbols.map_or(
+                        crate::ticker_interest::TickerInterest::All,
+                        crate::ticker_interest::TickerInterest::Symbols,
+                    ),
+                },
                 CommandIn::SubscribeOrderBook { symbol } => Self::SubscribeOrderBook { symbol },
                 CommandIn::UnsubscribeOrderBook { symbol } => Self::UnsubscribeOrderBook { symbol },
                 CommandIn::SubscribeCandles { symbol, interval } => {
@@ -544,6 +553,11 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
         vec![
             ("op", r#""setTickerSymbols""#),
             ("symbols", r#"["BTCUSDT","ETHUSDT"]"#),
+        ],
+        vec![("op", r#""setTickerInterest""#), ("symbols", "null")],
+        vec![
+            ("op", r#""setTickerInterest""#),
+            ("symbols", r#"["BTCUSDT"]"#),
         ],
         vec![
             ("op", r#""subscribeOrderBook""#),
