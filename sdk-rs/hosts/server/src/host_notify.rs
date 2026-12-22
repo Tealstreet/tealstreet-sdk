@@ -35,9 +35,9 @@ const MAX_LABEL: usize = 64;
 /// Startup-only environment. An unset URL turns the whole lane off.
 #[derive(Clone)]
 pub struct Config {
-    url: reqwest::Url,
-    token: String,
-    box_id: String,
+    pub(crate) url: reqwest::Url,
+    pub(crate) token: String,
+    pub(crate) box_id: String,
 }
 
 impl std::fmt::Debug for Config {
@@ -120,6 +120,18 @@ impl Kind {
             self,
             Self::Shutdown | Self::ShutdownWarning | Self::AlgoStopped
         )
+    }
+
+    /// The realtime events kind; its `id_spelling` is this kind's `as_str`.
+    pub fn event_kind(self) -> tealstreet_events::v1::AccountKind {
+        use tealstreet_events::v1::AccountKind;
+        match self {
+            Self::Fill => AccountKind::Fill,
+            Self::OrderRejected => AccountKind::OrderRejected,
+            Self::AlgoStopped => AccountKind::AlgoStopped,
+            Self::ShutdownWarning => AccountKind::ShutdownWarning,
+            Self::Shutdown => AccountKind::Shutdown,
+        }
     }
 
     pub fn as_str(self) -> &'static str {
@@ -394,9 +406,9 @@ pub fn restart_shutdown() -> Draft {
 }
 
 /// `sha256(user \0 accountDigest \0 kind \0 naturalKey)` as 64 lowercase hex digits.
+/// The events crate's `event_id`, the one construction the hub and router share.
 pub fn notification_id(user: &str, account_digest: &str, kind: Kind, natural_key: &str) -> String {
-    let input = [user, account_digest, kind.as_str(), natural_key].join("\0");
-    hex(&safe_cex_crypto::sha256(input.as_bytes()))
+    tealstreet_events::v1::event_id(user, account_digest, kind.event_kind(), natural_key)
 }
 
 /// One venue order's key, the same on every resident of that venue account and

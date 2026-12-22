@@ -30,7 +30,14 @@ const POSITION_READ_TIMEOUT_MS: f64 = 10_000.0;
 const GROUP_PROOF_BOUND_MS: u32 = 10_000;
 const GROUP_PENDING_MESSAGE: &str = "is awaiting confirmation of its grouped placement";
 const RATE_MESSAGE: &str = "Lighter rate limit is active; wait before retrying. Limits can apply to IP, account or transaction quota.";
+/// A 21104 the fresh-nonce retry could not clear: the transaction was not accepted.
+const NONCE_REASON: &str =
+    "another tab, device or app may be using this API key at the same time. Try again.";
 const MAX_CLIENT_INDEX: u64 = (1 << 48) - 1;
+/// Prefixes an Unknown message's JSON list of order indexes that may rest; the
+/// engine-sealed telemetry hook reads it back (TEAL-913).
+pub(crate) const UNKNOWN_INDEXES: &str = "; unknown order indexes: ";
+const PLACED_INDEXES: &str = "; previously placed order indexes: ";
 
 #[derive(Default)]
 pub struct Trading {
@@ -72,7 +79,11 @@ struct Job {
     /// The builder (or exemption) decided once when the job first reaches the
     /// fee gate, so the gate, approval and signing never disagree mid-job.
     builder: Option<Option<sign::Builder>>,
+    /// The current transaction has spent its one fresh-nonce retry (TEALSTREET-NEXT-FC5:
+    /// a multi-order cancel spent one budget for every transaction).
     retried_nonce: bool,
+    /// A nonce refusal is in this job's journal; a later uncertain write presents over it.
+    nonce_refused: bool,
     amend: Option<Order>,
     /// What a proven plain limit modify leaves on the stored row (TEAL-219).
     modify_target: Option<placement::ModifyTarget>,
@@ -96,6 +107,9 @@ struct Job {
     submission_request: Option<safe_cex_engine::RequestId>,
     /// A decoded reply already reported this job's Unknown.
     unknown_reported: bool,
+    /// The queue head's current transaction cannot rest: the venue definitively
+    /// refused it, or it failed NotSent before release. Cleared when it submits again.
+    head_refused: bool,
 }
 struct UnknownJournal {
     placed: Vec<String>,
@@ -118,7 +132,7 @@ impl Job {
             .collect();
         unknown.extend(self.proof.iter().flat_map(placement::Proof::unresolved));
         // While a proof owns the acknowledged step, the queue head was never sent.
-        if !self.settled && self.proof.is_none() {
+        if !self.settled && self.proof.is_none() && !self.head_refused {
             unknown.extend(
                 self.steps
                     .front()
@@ -134,6 +148,20 @@ impl Job {
             .filter(|id| !unknown.contains(id))
             .collect();
         UnknownJournal { placed, unknown }
+    }
+}
+impl UnknownJournal {
+    fn words(&self, base: &str) -> String {
+        let mut words = base.to_string();
+        for (label, ids) in [
+            (UNKNOWN_INDEXES, &self.unknown),
+            (PLACED_INDEXES, &self.placed),
+        ] {
+            if !ids.is_empty() {
+                words = format!("{words}{label}{}", serde_json::to_string(ids).unwrap());
+            }
+        }
+        words
     }
 }
 enum Step {
@@ -307,6 +335,14 @@ impl Lighter {
                 job.group_seen.insert(client_index.to_string());
             }
         }
+        if self
+            .trading
+            .active
+            .as_ref()
+            .is_some_and(|job| job.effect.is_some())
+        {
+            self.stage_group_unknown(cx);
+        }
         if let Some(job) = self.trading.active.as_ref()
             && job.settled
             && job.group_proven()
@@ -354,6 +390,21 @@ impl Lighter {
                 job.live = Some(context);
                 self.trade_group_unconfirmed(cx);
             }
+        }
+    }
+
+    /// Words for an engine-sealed Unknown (5xx, timeout) of the in-flight
+    /// submission while acknowledged group legs are unproven, which never reaches
+    /// `trade_finish`: those legs and the submission are unknown (TEAL-913).
+    fn stage_group_unknown(&mut self, cx: &mut Cx<'_, Pending>) {
+        let Some(job) = self.trading.active.as_ref() else {
+            return;
+        };
+        if job.group_accepted.is_empty() || job.protection.is_some() || job.amend.is_some() {
+            return;
+        }
+        if let Some(plan) = &job.plan {
+            let _ = cx.present_plan_failure(plan, job.unknown_journal().words(UNKNOWN_TEXT));
         }
     }
 
@@ -640,6 +691,7 @@ impl Lighter {
                     bybit_bbo: None,
                     bybit_slippage_tolerance_ticks: None,
                     implied_volatility: None,
+                    attached_stop_scope: None,
                 };
                 let mut steps = match self.prepare_orders(cx, vec![opts]) {
                     Ok(steps) => steps,
@@ -875,6 +927,7 @@ impl Lighter {
             builder_stage: 0,
             builder: None,
             retried_nonce: false,
+            nonce_refused: false,
             amend,
             modify_target,
             protection,
@@ -889,6 +942,7 @@ impl Lighter {
             handoff: None,
             submission_request: None,
             unknown_reported: false,
+            head_refused: false,
         });
         if !queued {
             self.trade_kick(cx);
@@ -907,7 +961,7 @@ impl Lighter {
     /// None for a builder-fee exempt account: no integrator attributes, and the
     /// fee gate's tier check and approval read are skipped with them.
     fn builder(&self) -> Option<sign::Builder> {
-        if self.options.builder_fee_exempt {
+        if self.options.skip_builder_fee {
             return None;
         }
         self.options
@@ -1310,7 +1364,10 @@ impl Lighter {
                     .collect(),
             );
         }
-        self.trading.active.as_mut().unwrap().effect = Some(effect.clone());
+        let job = self.trading.active.as_mut().unwrap();
+        job.effect = Some(effect.clone());
+        job.head_refused = false;
+        self.stage_group_unknown(cx);
         self.trading.inflight = true;
         match cx.request_signed_managed(
             context,
@@ -1627,7 +1684,17 @@ impl Lighter {
                 let reply = match parsed {
                     Ok(reply) => reply,
                     Err(_) => {
-                        let _ = cx.http_write_unproven(&context, UNCERTAIN_RESULT);
+                        let cause = Some(safe_cex_engine::ErrorCause::WriteDecodeUnproven);
+                        let fact = safe_cex_engine::classify::unproven_reply(UNCERTAIN_RESULT)
+                            .with_unknown_cause(cause);
+                        let _ = cx.http_write_fact(
+                            &context,
+                            WriteFact::Failed {
+                                fact,
+                                known_effects: false,
+                            },
+                            None,
+                        );
                         self.submission_uncertain(cx, &submission.effect);
                         let mut error = if matches!(response.status, 405 | 429) {
                             uncertain(format!("{UNCERTAIN_RESULT}; {RATE_MESSAGE}"))
@@ -1652,12 +1719,21 @@ impl Lighter {
                         && self.trading.active.as_ref().unwrap().protection.is_some())
                     && !self.trading.active.as_ref().unwrap().retried_nonce
                 {
-                    self.trading.active.as_mut().unwrap().retried_nonce = true;
+                    let job = self.trading.active.as_mut().unwrap();
+                    job.retried_nonce = true;
+                    job.nonce_refused = true;
                     self.trading.next_nonce.invalidate();
-                    if !self.trade_refusal(cx, &context, code.unwrap(), &reply.message) {
+                    if !self.trade_refusal(
+                        cx,
+                        &context,
+                        code.unwrap(),
+                        &reply.message,
+                        &reply.message,
+                    ) {
                         return;
                     }
                     self.trading.active.as_mut().unwrap().delay_ms = 150;
+                    self.trading.active.as_mut().unwrap().head_refused = true;
                     self.trade_kick(cx);
                     return;
                 }
@@ -1693,7 +1769,18 @@ impl Lighter {
                         self.refresh_account(cx);
                     }
                     let native_message = reply.message.clone();
+                    let rate_limited = matches!(response.status, 405 | 429);
+                    let job = self.trading.active.as_ref().unwrap();
+                    // "Try again" only when this refusal is the whole command: nothing
+                    // earlier in it was acknowledged, so nothing of it can have landed.
+                    // `effective` is the operative condition (every ACK sets it); the id
+                    // checks are belt-and-braces.
+                    let nothing_earlier =
+                        !job.effective && job.ids.is_empty() && job.group_accepted.is_empty();
+                    let nonce_refused =
+                        code == Some(21104) && !unknown && !rate_limited && nothing_earlier;
                     let mut message = match code {
+                        _ if nonce_refused => format!("Lighter didn’t accept this change: {NONCE_REASON}"),
                         Some(21520) => TIER_MESSAGE.into(),
                         Some(21149) => APPROVAL_MESSAGE.into(),
                         Some(21613) => format!("Lighter rejected invalid margin mode; refreshing account state: {}", reply.message),
@@ -1706,20 +1793,19 @@ impl Lighter {
                     };
                     self.refresh_orders(cx);
                     let explained = message != UNCERTAIN_RESULT;
-                    let rate_limited = matches!(response.status, 405 | 429);
                     if rate_limited {
                         message.push_str("; ");
                         message.push_str(RATE_MESSAGE);
                     }
                     let present_unknown = matches!(code, Some(23000 | 23100))
-                        || (unknown && self.trading.active.as_ref().unwrap().retried_nonce);
+                        || (unknown && self.trading.active.as_ref().unwrap().nonce_refused);
                     if present_unknown {
                         message.push_str(". We couldn’t confirm this change. Check your open orders before trying again.");
                     }
                     let mut error = VenueError::new(message);
-                    // Uncertainty must supersede an earlier nonce
-                    // refusal's words; the journal still owns outcome and effects.
-                    error.presents = present_unknown;
+                    // Uncertainty, or a final nonce refusal, must supersede an earlier
+                    // nonce refusal's words; the journal still owns outcome and effects.
+                    error.presents = present_unknown || nonce_refused;
                     if matches!(submission.effect, Effect::Modify) {
                         let noun = if self.trading.active.as_ref().unwrap().protection.is_some() {
                             "stop"
@@ -1731,12 +1817,17 @@ impl Lighter {
                                 "Your Lighter {noun} edit wasn’t confirmed: {}. Check your open orders before trying again.",
                                 error.message
                             )
+                        } else if nonce_refused {
+                            format!("Lighter {noun} not changed: {NONCE_REASON}")
                         } else {
                             format!("Lighter {noun} not changed: {}", error.message)
                         };
                     }
                     if let Some(code) = code {
                         error = error.venue_code(code.to_string());
+                    }
+                    if nonce_refused {
+                        error = error.cause_code(safe_cex_engine::ErrorCause::StaleNonce);
                     }
                     if !native_message.is_empty() {
                         error = error.venue_message(native_message);
@@ -1773,8 +1864,16 @@ impl Lighter {
                                 error.venue_message.as_deref().unwrap_or(&error.message),
                             );
                         });
-                    } else if !self.trade_refusal(cx, &context, code.unwrap(), &error.message) {
+                    } else if !self.trade_refusal(
+                        cx,
+                        &context,
+                        code.unwrap(),
+                        error.venue_message.as_deref().unwrap_or(&error.message),
+                        &error.message,
+                    ) {
                         return;
+                    } else {
+                        self.trading.active.as_mut().unwrap().head_refused = true;
                     }
                     if error.outcome == Some(Outcome::Unknown) {
                         self.decoded_unknown_telemetry(cx, response.status, &error);
@@ -1838,14 +1937,10 @@ impl Lighter {
                     self.trade_finish(cx, uncertain("Invalid Lighter write evidence"));
                     return;
                 }
-                let step = self
-                    .trading
-                    .active
-                    .as_mut()
-                    .unwrap()
-                    .steps
-                    .pop_front()
-                    .unwrap();
+                let job = self.trading.active.as_mut().unwrap();
+                let step = job.steps.pop_front().unwrap();
+                // The next transaction gets its own fresh-nonce retry.
+                job.retried_nonce = false;
                 if let Step::Group { orders, .. } = &step {
                     let job = self.trading.active.as_mut().unwrap();
                     job.group_accepted
@@ -2184,6 +2279,24 @@ impl Lighter {
 
     fn trade_finish(&mut self, cx: &mut Cx<'_, Pending>, error: impl Into<VenueError>) {
         let mut error = error.into();
+        if error.outcome == Some(Outcome::NotSent)
+            && let Some(job) = self.trading.active.as_mut()
+        {
+            job.head_refused = true;
+        }
+        // An acknowledged group leg the stream has not proved may rest, so any
+        // failure after it is Unknown, as `trade_group_unconfirmed` (TEAL-913).
+        if error.outcome != Some(Outcome::Unknown)
+            && let Some(job) = self.trading.active.as_ref()
+            && !job.group_proven()
+        {
+            if let Some(plan) = &job.plan {
+                let _ = cx.inherit_plan_uncertainty(plan);
+            }
+            error.outcome = Some(Outcome::Unknown);
+            self.trading.next_nonce.invalidate();
+            self.refresh_orders(cx);
+        }
         if self.protective_finish(cx, &mut error) {
             return;
         }
@@ -2200,52 +2313,32 @@ impl Lighter {
             }
             let mut error = error;
             let journal = (error.outcome == Some(Outcome::Unknown)).then(|| job.unknown_journal());
-            if error.outcome == Some(Outcome::Unknown) {
+            if let Some(journal) = &journal {
                 error
                     .venue_message
                     .get_or_insert_with(|| error.message.clone().into());
-                if job.protection.is_some() || job.amend.is_some() {
-                    error.message = protection_unknown_text(&error.message);
+                let base = if job.protection.is_some() || job.amend.is_some() {
+                    protection_unknown_text(&error.message)
                 } else {
-                    error.message = UNKNOWN_TEXT.into();
-                }
-                if let Some(journal) = &journal
-                    && !journal.unknown.is_empty()
+                    UNKNOWN_TEXT.into()
+                };
+                error.message = journal.words(&base);
+                if !journal.unknown.is_empty()
+                    && !job.unknown_reported
+                    && let Some(request) = job.submission_request
                 {
-                    error.message = format!(
-                        "{}; unknown order indexes: {}",
-                        error.message,
-                        serde_json::to_string(&journal.unknown).unwrap()
+                    let event = crate::telemetry::unknown(
+                        job.command,
+                        request,
+                        None,
+                        &error,
+                        &journal.placed,
                     );
-                    if !job.unknown_reported
-                        && let Some(request) = job.submission_request
-                    {
-                        let event = crate::telemetry::unknown(
-                            job.command,
-                            request,
-                            None,
-                            &error,
-                            &journal.placed,
-                        );
-                        cx.event(event.level, event.code, event.message, event.fields);
-                    }
-                }
-            }
-
-            if let Some(journal) = &journal {
-                if !journal.placed.is_empty() {
-                    error.message = format!(
-                        "{}; previously placed order indexes: {}",
-                        error.message,
-                        serde_json::to_string(&journal.placed).unwrap()
-                    );
+                    cx.event(event.level, event.code, event.message, event.fields);
                 }
             } else if !job.ids.is_empty() {
                 let indexes = job.ids.join_with(",");
-                error.message = format!(
-                    "{}; previously placed order indexes: {indexes}",
-                    error.message
-                );
+                error.message = format!("{}{PLACED_INDEXES}{indexes}", error.message);
             }
             if (job.effective || !job.ids.is_empty())
                 && matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent))
@@ -2904,9 +2997,10 @@ impl Lighter {
         cx: &mut Cx<'_, Pending>,
         context: &Context,
         code: u64,
+        venue: &str,
         message: &str,
     ) -> bool {
-        match Self::record_refusal(cx, context, code, message) {
+        match Self::record_refusal(cx, context, code, venue, message) {
             Ok(()) => true,
             Err(error) => {
                 self.trade_finish(cx, error.venue_error());
@@ -2915,10 +3009,13 @@ impl Lighter {
         }
     }
 
+    /// `venue` is the venue's own text, journaled as the venue message; `message` is
+    /// what the user is shown.
     pub(crate) fn record_refusal(
         cx: &mut Cx<'_, Pending>,
         context: &Context,
         code: u64,
+        venue: &str,
         message: &str,
     ) -> Result<(), safe_cex_engine::request_context::Error> {
         let table = CodeTable {
@@ -2933,7 +3030,7 @@ impl Lighter {
         };
         let native = Native {
             code: NativeCode::Int(code as i64),
-            message,
+            message: venue,
         };
         cx.classify_write(context, &table, Some(&native), message)
             .and_then(|fact| {

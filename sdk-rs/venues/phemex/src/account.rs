@@ -193,6 +193,7 @@ pub(crate) fn key_refusal(response: &Response<'_>) -> Option<safe_cex_engine::Ve
         #[serde(borrow, default)]
         msg: std::borrow::Cow<'a, str>,
     }
+
     let evidence = serde_json::from_str::<Evidence<'_>>(response.body).ok();
     let code = evidence.as_ref().and_then(|e| e.code);
     if !matches!(response.status, 401 | 403) && !matches!(code, Some(401 | 403)) {
@@ -238,7 +239,9 @@ pub struct State {
     open: bool,
     authenticated: bool,
     snapshot: bool,
-    snapshot_revision: u64,
+    /// The order revision the coming list must still match; `None` when a write was unfinished
+    /// as the list was asked for, so the list may or may not show what it did.
+    snapshot_revision: Option<u64>,
     sequence: Option<u64>,
     next_id: Cell<u64>,
     terminals: HashMap<String, u64>,
@@ -562,6 +565,26 @@ struct Message<'a> {
     #[serde(default, borrow)]
     accounts_p: Option<&'a RawValue>,
 }
+/// Phemex documents no `user.auth` failure. Live, 6012 ("invalid login token") answers a wrong key
+/// or secret AND an expired or too-distant expiry (a clock fault), and 6001 a malformed request, so
+/// the code is kept as evidence and no auth kind is claimed (TEAL-806). The reply text never leaves.
+fn auth_refusal(error: Option<&RawValue>) -> safe_cex_engine::VenueError {
+    #[derive(Deserialize)]
+    struct ReplyCode {
+        code: i64,
+    }
+
+    // Text fields do not affect admission of the code.
+    let code = error
+        .filter(|raw| raw.get().starts_with('{'))
+        .and_then(|raw| serde_json::from_str::<ReplyCode>(raw.get()).ok())
+        .map(|reply| reply.code)
+        .filter(|code| code.unsigned_abs() < 100_000_000);
+    let mut refusal =
+        safe_cex_engine::VenueError::new("Phemex private websocket authentication rejected");
+    refusal.venue_code = code.map(|code| code.to_string());
+    refusal
+}
 fn optional_integer<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     #[derive(Deserialize)]
     struct Number(#[serde(deserialize_with = "integer")] u64);
@@ -721,7 +744,6 @@ impl PhemexPerpetuals {
         self.account.authenticated = false;
         self.account.open = false;
         self.account.snapshot = false;
-        self.account.snapshot_revision = self.account.order_revision;
         self.account.sequence = None;
         Ok(())
     }
@@ -1272,9 +1294,7 @@ impl PhemexPerpetuals {
             return Control::Auth(if success {
                 AuthEvidence::Accepted
             } else {
-                AuthEvidence::Rejected(safe_cex_engine::VenueError::new(
-                    "Phemex private websocket authentication rejected",
-                ))
+                AuthEvidence::Rejected(auth_refusal(header.error))
             });
         }
         if header.method == "server.ping" || header.result.is_some_and(|r| r.get() == r#""pong""#) {
@@ -1311,6 +1331,12 @@ impl PhemexPerpetuals {
             }
             LifecycleEvent::Authenticated { epoch, first: true } => {
                 self.account.authenticated = true;
+                // The list answers this subscription, so only a change after it makes the list
+                // unsafe. One while the stream was dialling is already in it (TEAL-933).
+                self.account.snapshot_revision = self
+                    .trading
+                    .settled()
+                    .then_some(self.account.order_revision);
                 cx.set_socket_interests(
                     epoch.feed(),
                     vec![Interest::from_wire_args("aop_p.subscribe")],
@@ -1326,6 +1352,10 @@ impl PhemexPerpetuals {
                 self.account.authenticated = false;
                 self.account.snapshot = false;
             }
+            LifecycleEvent::AuthFailure {
+                evidence: AuthEvidence::Rejected(error),
+                ..
+            } => cx.notice_error(Level::Error, code::AUTH_REJECTED, &error),
             LifecycleEvent::AuthFailure { .. } => cx.notice(
                 Level::Error,
                 code::AUTH_REJECTED,
@@ -1649,7 +1679,7 @@ impl PhemexPerpetuals {
         }
         if let Some(rows) = orders {
             let safe_snapshot =
-                snapshot && self.account.snapshot_revision == self.account.order_revision;
+                snapshot && self.account.snapshot_revision == Some(self.account.order_revision);
             let mut staged = Vec::new();
             for row in &rows {
                 if cx.store.market(&row.symbol.to_ascii_uppercase()).is_none() {
@@ -1767,7 +1797,7 @@ impl PhemexPerpetuals {
             self.wake_replacements(cx);
             if snapshot {
                 if !safe_snapshot {
-                    cx.store.set_orders(cx.store.orders().to_vec());
+                    cx.store.set_orders_part(cx.store.orders().to_vec(), None);
                 }
                 self.account.snapshot = true;
                 self.orders_reconcile(cx);
@@ -2258,7 +2288,9 @@ impl PhemexPerpetuals {
         }
         let receipt = if self.has_late_subjects(&read.symbol) && cx.store.loaded().orders {
             read.snapshot.take().and_then(|token| {
-                cx.commit_repair_snapshot(context, [token], |current| {
+                // One symbol's rows: never the whole account listed again.
+                let part = Some(("", &["account"][..]));
+                cx.commit_repair_snapshot(context, [token], part, |current| {
                     let mut merged = current.to_vec();
                     for order in &published {
                         if let Some(old) = merged.iter_mut().find(|old| old.id == order.id) {

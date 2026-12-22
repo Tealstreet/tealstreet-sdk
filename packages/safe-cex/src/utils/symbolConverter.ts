@@ -250,7 +250,9 @@ export function toBinance(symbol: string, from: ExchangeName): string {
   // Exhaustive check: if a new ExchangeName is added, this line errors:
   // "Type 'newexchange' is not assignable to type 'never'"
   const _exhaustive: never = from;
-  return _exhaustive;
+  // An untyped runtime name reads generically, as Rust `to_binance` does; returning
+  // `_exhaustive` handed back the venue name as the symbol (TEAL-676).
+  return symbol;
 }
 
 // ---------------------------------------------------------------------------
@@ -417,7 +419,8 @@ export function fromBinance(symbol: string, to: ExchangeName): string {
   }
 
   const _exhaustive: never = to;
-  return _exhaustive;
+  // As in `toBinance`: an untyped runtime name reads generically, never as the venue name.
+  return symbol;
 }
 
 // ---------------------------------------------------------------------------

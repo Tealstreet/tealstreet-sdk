@@ -375,7 +375,8 @@ jobs:
           - check: delegated-order-frames
             command: |
               cargo clippy --locked -p safe-cex-exchange-server --features delegated-order-frames --all-targets -j2 -- -D warnings
-              RUSTFLAGS=-Dwarnings cargo test --locked --no-fail-fast -p safe-cex-exchange-server --features delegated-order-frames --lib --tests -j2 -- --test-threads=2
+              # Debug probe and session fixtures construct multiple native account actors on the test thread.
+              RUST_MIN_STACK=8388608 RUSTFLAGS=-Dwarnings cargo test --locked --no-fail-fast -p safe-cex-exchange-server --features delegated-order-frames --lib --tests -j2 -- --test-threads=2
           # Workspace resolution unifies family features. Exercise each
           # standalone engine closure, including both Plan configurations.
           # Sharded: one serial job over every mode took 30-38 min and set the
@@ -785,6 +786,9 @@ jobs:
         run: corepack yarn rust:build-wasm
       - name: Combined capability command conformance
         run: corepack yarn -s node scripts/node-test.mjs sdk-rs/harness/capabilities-combined.integration.mjs
+      # The changed-integration step below runs this only when the file itself changes.
+      - name: GRVT join proof on the combined engine
+        run: corepack yarn -s node scripts/node-test.mjs sdk-rs/harness/grvt-join-proof.integration.mjs
       - name: Check the shipped combined wasm size budget
         if: needs.selection.outputs.sizeRequired == 'true'
         run: corepack yarn -s rust:wasm-budget --combined
@@ -972,6 +976,9 @@ jobs:
         run: |
           corepack yarn ${{ matrix.private_script }}
           corepack yarn -s rust:gate:record --venue ${{ matrix.venue }} --tape sdk-rs/harness/tapes/${{ matrix.venue }}-private.jsonl --books ''
+      - name: Grid proof runner (scripted venue only)
+        if: matrix.venue == 'hyperliquid'
+        run: corepack yarn rust:test-grid-proof
       - name: Hyperliquid spot-enabled account and trading (correctness)
         if: matrix.venue == 'hyperliquid'
         run: |
@@ -1476,6 +1483,9 @@ jobs:
         run: |
           corepack yarn ${{ matrix.private_script }}
           corepack yarn -s rust:gate:record --venue ${{ matrix.venue }} --tape sdk-rs/harness/tapes/${{ matrix.venue }}-private.jsonl --runs "$PRIVATE_REPLAY_RUNS" --books ''
+      - name: Grid proof runner (scripted venue only)
+        if: matrix.venue == 'hyperliquid'
+        run: corepack yarn rust:test-grid-proof
       - name: Hyperliquid spot-enabled account and trading (correctness)
         if: matrix.venue == 'hyperliquid'
         run: |

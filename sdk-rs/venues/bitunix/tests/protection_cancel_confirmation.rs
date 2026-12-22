@@ -1,0 +1,198 @@
+//! TEAL-919: Bitunix answers a TP/SL cancel with a typed receipt that only acknowledges the
+//! request. The cancel is Applied only when TP/SL history shows that exact order CANCELED;
+//! anything else stays Unknown, as #11959's positive-only rule requires.
+mod support;
+use safe_cex_engine::model::*;
+use safe_cex_engine::test_support::prepared_now;
+use safe_cex_engine::write_plan::ElementResult;
+use safe_cex_engine::{Action, Command, Event, HttpRequest, Method, Notice, Outcome, VenueError};
+use support::*;
+
+const STOP: &str = "4810970689340136311";
+/// Captured live from prod `POST /api/v1/futures/tpsl/cancel_order` (TEAL-919).
+const RAW_RECEIPT: &str =
+    r#"{"code":0,"data":{"orderId":"4810970689340136311","clientId":null},"msg":"Success"}"#;
+
+fn history(id: &str, symbol: &str, status: &str) -> String {
+    format!(
+        r#"{{"code":0,"data":{{"total":"34","orderList":[{{"id":"{id}","positionId":"position-1","symbol":"{symbol}","base":"BTC","quote":"USDT","tpPrice":null,"tpStopType":null,"slPrice":"91000","slStopType":"MARK_PRICE","tpOrderType":null,"tpOrderPrice":null,"slOrderType":"MARKET","slOrderPrice":null,"tpQty":null,"slQty":"0.01","status":"{status}","ctime":"1766100000000","triggerTime":null}}]}},"msg":"Success"}}"#
+    )
+}
+
+/// A standalone stop-loss resting at Bitunix, then a cancel of every row it shows as.
+fn cancel_stop(command: u32) -> (TestEngine, Vec<String>, HttpRequest) {
+    let (mut e, socket) = startup();
+    event(
+        &mut e,
+        socket,
+        &format!(
+            r#"{{"ch":"tpsl","data":{{"event":"CREATE","symbol":"BTCUSDT","orderId":"{STOP}","positionId":"position-1","side":"Sell","type":"TPSL","status":"NEW","slPrice":"91000","slQty":"0.01","slStopType":"MARK_PRICE"}}}}"#
+        ),
+    );
+    prepared_now(&mut e);
+    let ids: Vec<String> = e
+        .store()
+        .orders()
+        .iter()
+        .filter(|row| row.id.starts_with(STOP) && row.status == OrderStatus::Open)
+        .map(|row| row.id.clone())
+        .collect();
+    assert!(!ids.is_empty(), "{:?}", e.store().orders());
+    e.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command,
+            ids: ids.clone(),
+        }),
+    );
+    let cancel = requests(&mut e)
+        .into_iter()
+        .find(|r| r.url.ends_with("/tpsl/cancel_order"))
+        .expect("TP/SL cancel");
+    assert!(cancel.body.as_deref().unwrap().contains(STOP));
+    (e, ids, cancel)
+}
+
+fn history_read(e: &mut TestEngine) -> Option<HttpRequest> {
+    requests(e)
+        .into_iter()
+        .find(|r| r.method == Method::Get && r.url.contains("/tpsl/get_history_orders?"))
+}
+
+fn outcome(e: &mut TestEngine, command: u32) -> (Result<String, VenueError>, Vec<Action>) {
+    let actions = prepared_now(e);
+    let result = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandDone { command: c, result }) if *c == command => {
+                Some(Ok(result.clone()))
+            }
+            Action::Notice(Notice::CommandFailed { command: c, error }) if *c == command => {
+                Some(Err(error.clone()))
+            }
+            _ => None,
+        })
+        .expect("command completion");
+    (result, actions)
+}
+
+fn assert_unknown(e: &mut TestEngine, command: u32, ids: &[String]) {
+    let (result, actions) = outcome(e, command);
+    let error = result.expect_err("an unproven cancel never succeeds");
+    assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+    assert!(
+        error.elements.as_ref().is_some_and(|rows| rows
+            .iter()
+            .all(|row| matches!(row.result, ElementResult::Unknown { .. }))),
+        "{error:?}"
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.method != Method::Get)),
+        "an unproven cancel is never resent"
+    );
+    for id in ids {
+        assert_ne!(e.store().order(id).unwrap().status, OrderStatus::Canceled);
+    }
+}
+
+#[test]
+fn raw_receipt_then_canceled_history_row_proves_the_cancel() {
+    // The documented receipt omits `clientId`; the live one carries it as null.
+    for receipt in [
+        RAW_RECEIPT,
+        r#"{"code":0,"data":{"orderId":"4810970689340136311"},"msg":"Success"}"#,
+    ] {
+        let (mut e, ids, cancel) = cancel_stop(1);
+        reply(&mut e, cancel.id, receipt);
+        let read = history_read(&mut e).expect("one TP/SL history read");
+        assert!(read.url.contains("symbol=BTCUSDT"), "{}", read.url);
+        reply(&mut e, read.id, &history(STOP, "BTCUSDT", "CANCELED"));
+        let (result, _) = outcome(&mut e, 1);
+        assert!(result.is_ok(), "{receipt}: {result:?}");
+        for id in &ids {
+            assert_eq!(e.store().order(id).unwrap().status, OrderStatus::Canceled);
+        }
+    }
+}
+
+#[test]
+fn history_without_a_canceled_exact_row_stays_unknown() {
+    for body in [
+        // Absence is never proof.
+        r#"{"code":0,"data":{"total":"0","orderList":[]},"msg":"Success"}"#.to_owned(),
+        history("4810970689340136312", "BTCUSDT", "CANCELED"),
+        history(STOP, "ETHUSDT", "CANCELED"),
+        history(STOP, "BTCUSDT", "NEW"),
+        history(STOP, "BTCUSDT", "TRIGGERED"),
+        history(STOP, "BTCUSDT", "canceled"),
+        // Two rows for one ID are ambiguous, even when both read CANCELED.
+        history(STOP, "BTCUSDT", "CANCELED").replace(
+            r#""orderList":[{"#,
+            &format!(r#""orderList":[{{"id":"{STOP}","symbol":"BTCUSDT","status":"CANCELED"}},{{"#),
+        ),
+        // One unreadable row proves nothing.
+        history(STOP, "BTCUSDT", "CANCELED").replace(r#""orderList":["#, r#""orderList":[7,"#),
+        r#"{"code":10001,"msg":"Network error"}"#.to_owned(),
+        r#"{"code":0,"data":[],"msg":"Success"}"#.to_owned(),
+        "not json".to_owned(),
+    ] {
+        let (mut e, ids, cancel) = cancel_stop(2);
+        reply(&mut e, cancel.id, RAW_RECEIPT);
+        let read = history_read(&mut e).expect("one TP/SL history read");
+        reply(&mut e, read.id, &body);
+        assert_unknown(&mut e, 2, &ids);
+    }
+}
+
+#[test]
+fn unknown_or_contradictory_receipts_stay_unknown_without_a_read() {
+    for receipt in [
+        // Another order's receipt.
+        r#"{"code":0,"data":{"orderId":"4810970689340136312","clientId":null},"msg":"Success"}"#,
+        // TP/SL orders take no caller ID.
+        r#"{"code":0,"data":{"orderId":"4810970689340136311","clientId":"caller"},"msg":"Success"}"#,
+        // An unknown field.
+        r#"{"code":0,"data":{"orderId":"4810970689340136311","clientId":null,"status":"NEW"},"msg":"Success"}"#,
+        // A duplicate ID.
+        r#"{"code":0,"data":{"orderId":"4810970689340136311","orderId":"4810970689340136312","clientId":null},"msg":"Success"}"#,
+        r#"{"code":0,"data":{"orderId":null,"clientId":null},"msg":"Success"}"#,
+    ] {
+        let (mut e, ids, cancel) = cancel_stop(3);
+        reply(&mut e, cancel.id, receipt);
+        let actions = prepared_now(&mut e);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(r) if r.url.contains("get_history_orders"))),
+            "{receipt}"
+        );
+        let error = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Notice(Notice::CommandFailed { command: 3, error }) => Some(error.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{receipt}: {actions:?}"));
+        assert_eq!(error.outcome, Some(Outcome::Unknown), "{receipt}");
+        for id in &ids {
+            assert_ne!(e.store().order(id).unwrap().status, OrderStatus::Canceled);
+        }
+    }
+}
+
+#[test]
+fn a_lost_history_read_stays_unknown() {
+    let (mut e, ids, cancel) = cancel_stop(4);
+    reply(&mut e, cancel.id, RAW_RECEIPT);
+    let read = history_read(&mut e).expect("one TP/SL history read");
+    e.handle(
+        5.0,
+        Event::HttpFailed {
+            request: read.id,
+            error: "timeout",
+        },
+    );
+    assert_unknown(&mut e, 4, &ids);
+}

@@ -1309,6 +1309,14 @@ const ERROR_CODES: CodeTable = CodeTable {
             verdict: Verdict::Refused(ErrorKind::Rejected),
             only: None,
         },
+        // "The venue is in cancel-only mode and accepts only cancellations until it is lifted":
+        // the shared Error schema of send, edit, cancel and batch order (TEALSTREET-NEXT-F9W).
+        // https://docs.kraken.com/api/docs/futures-api/trading/send-order/
+        Row {
+            key: Key::Text("cancelOnly"),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
+            only: None,
+        },
         Row {
             key: Key::Text("invalidAccount"),
             verdict: Verdict::Refused(ErrorKind::Rejected),
@@ -1417,6 +1425,11 @@ fn classified_failure(
     let released = Released::Response(response);
     let verdict = classify::verdict(&ERROR_CODES, intent, released, native.as_ref());
     let mut error = classify::error(verdict, intent, released, native.as_ref(), message);
+    if native.as_ref().is_some_and(|n| n.message == "cancelOnly")
+        && error.outcome == Some(Outcome::Rejected)
+    {
+        error.message = CANCEL_ONLY_TEXT.into();
+    }
     if intent != Intent::Read
         && error.outcome == Some(Outcome::Unknown)
         && (matches!(response.status, 408 | 429 | 500..)
@@ -1576,6 +1589,13 @@ const STATUS_CODES: CodeTable = CodeTable {
             verdict: Verdict::Refused(ErrorKind::Rejected),
             only: None,
         },
+        // "Refused because the venue is in cancel-only mode": sendStatus, editStatus and
+        // batchStatus, never cancelStatus. docs.kraken.com/api/docs/futures-api/trading/send-order/
+        Row {
+            key: Key::Text("marketIsCancelOnly"),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
+            only: None,
+        },
     ],
     success: &[],
     unlisted: Verdict::Unknown(None),
@@ -1588,9 +1608,17 @@ fn documented_status_refusal(status: &str) -> bool {
         .any(|row| matches!(row.key, Key::Text(code) if code == status))
 }
 
+/// Kraken's own reason for a cancel-only refusal, the same words its account reads use.
+const CANCEL_ONLY_TEXT: &str = "Kraken is in cancel-only mode; new orders are paused";
+
 /// A send/edit/cancel status that is not success. Only Kraken's documented
 /// refusal statuses prove nothing happened.
 fn status_failure(message: String, status: &str, edit: bool) -> VenueError {
+    let message = if status == "marketIsCancelOnly" {
+        CANCEL_ONLY_TEXT.to_owned()
+    } else {
+        message
+    };
     // A refused post-only send ends with the engine reason (TEAL-209); an edit's
     // postWouldExecute cancels the resting order, a loss that must not read as one.
     let mut error = VenueError::new(if status == "postWouldExecute" && !edit {

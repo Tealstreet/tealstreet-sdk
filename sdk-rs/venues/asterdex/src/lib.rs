@@ -85,7 +85,7 @@ pub struct Options {
     pub builder_fee_rate_taker: Option<String>,
     /// Builder-fee exempt: V3 orders carry no `builder`/`feeRate`.
     /// Set only by the registry from `EngineOptions::builder_fee_exempt`.
-    pub builder_fee_exempt: bool,
+    pub skip_builder_fee: bool,
 }
 safe_cex_crypto::redacted_debug!(Options);
 
@@ -252,8 +252,8 @@ fn nonempty(value: Option<&str>) -> Option<&str> {
 
 impl AsterDex {
     /// Whether the registry built this account builder-fee exempt (`builderFeeExempt`).
-    pub fn builder_fee_exempt(&self) -> bool {
-        self.options.builder_fee_exempt
+    pub fn skip_builder_fee(&self) -> bool {
+        self.options.skip_builder_fee
     }
     /// Signing slots with today's filters: an incomplete identity cannot
     /// sign, and a read key keeps signing reads for public-data-only accounts.
@@ -969,6 +969,11 @@ fn market_from_wire(row: SymbolInfo<'_>) -> (Market, MarketRule) {
 }
 
 impl Venue for AsterDex {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("AsterDEX")
     }

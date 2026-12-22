@@ -783,6 +783,20 @@ impl BybitLinear {
         self.category_for(symbol) == self.category
     }
 
+    fn spot_orders_symbol(&self, symbol: &str) -> bool {
+        self.catalogs
+            .get(&Category::Spot)
+            .is_some_and(|markets| markets.iter().any(|market| market.symbol == symbol))
+    }
+
+    fn owns_orders_symbol(&self, symbol: &str) -> bool {
+        if self.variant.is_spot() {
+            self.spot_orders_symbol(symbol)
+        } else {
+            self.owns_symbol(symbol)
+        }
+    }
+
     fn any_hedged(&self) -> bool {
         self.account.has_hedged() || self.products.iter().any(|state| state.account.has_hedged())
     }
@@ -3287,6 +3301,11 @@ impl BybitLinear {
 }
 
 impl Venue for BybitLinear {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some(if self.variant.is_hyro() {
             "HyroTrader"
@@ -3425,6 +3444,14 @@ impl Venue for BybitLinear {
 
     fn refreshes_orders(&self) -> bool {
         !self.variant.is_hyro()
+    }
+
+    fn refreshes_orders_symbol(&self, symbol: &str) -> bool {
+        if self.variant.is_spot() {
+            self.spot_orders_symbol(symbol)
+        } else {
+            self.category_enabled(Category::for_symbol(symbol))
+        }
     }
 
     // reconcile_uncertain reads every product's orders at once; the engine

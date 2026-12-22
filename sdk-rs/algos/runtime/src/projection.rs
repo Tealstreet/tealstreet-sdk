@@ -16,11 +16,15 @@ use crate::{AlgoStore, Change};
 /// One read of the engine store, taken between engine turns.
 pub struct Snapshot {
     pub orders: Vec<Order>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub filled_stop_groups:
+        Option<std::sync::Arc<std::collections::VecDeque<safe_cex_engine::model::FilledStopGroup>>>,
     pub positions: Vec<Position>,
     pub tickers: Vec<Ticker>,
     pub markets: Vec<Market>,
     pub balance: Balance,
     pub loaded: Loaded,
+    pub account_orders_read_at: Option<f64>,
     pub classifications: Option<Vec<InstrumentClassification>>,
     pub coins: Option<Vec<CoinBalance>>,
     /// The venue's minimum per market, as the engine refuses commands below it.
@@ -39,11 +43,14 @@ pub fn project(
     Snapshot {
         order_minimums: OrderMinimums::of_store(store, minimum),
         orders: store.orders().to_vec(),
+        #[cfg(not(target_arch = "wasm32"))]
+        filled_stop_groups: store.filled_stop_groups(),
         positions: store.public_positions(),
         tickers: store.tickers().to_vec(),
         markets: store.markets().to_vec(),
         balance: store.balance().clone(),
         loaded: store.loaded(),
+        account_orders_read_at: store.account_read_cover(),
         #[cfg(feature = "product-semantics")]
         classifications: store.instrument_classifications().map(<[_]>::to_vec),
         #[cfg(not(feature = "product-semantics"))]
@@ -80,6 +87,7 @@ pub fn apply(
     rejoined: bool,
 ) -> Change {
     let orders = store.orders != snapshot.orders;
+    let orders_read = store.account_orders_read_at != snapshot.account_orders_read_at;
     let positions = store.positions != snapshot.positions;
     let tickers: HashMap<String, Ticker> = snapshot
         .tickers
@@ -94,6 +102,11 @@ pub fn apply(
         store.update_ids.positions += 1;
     }
     store.orders = snapshot.orders;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        store.filled_stop_groups = snapshot.filled_stop_groups;
+    }
+    store.account_orders_read_at = snapshot.account_orders_read_at;
     store.positions = snapshot.positions;
     store.tickers = tickers;
     store.instrument_classifications = snapshot.classifications.map(|labels| {
@@ -129,6 +142,7 @@ pub fn apply(
     store.private_socket = Default::default();
     Change {
         orders: orders || rejoined,
+        orders_read,
         positions: positions || rejoined,
         tickers: tickers_changed,
         fills,
@@ -178,6 +192,8 @@ mod tests {
     fn snapshot(classified: bool, balance_loaded: bool) -> Snapshot {
         Snapshot {
             orders: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            filled_stop_groups: Default::default(),
             positions: Vec::new(),
             tickers: Vec::new(),
             markets: vec![market("BTCUSDT"), market("ETHUSDT")],
@@ -189,9 +205,11 @@ mod tests {
                 tickers: true,
                 positions: true,
                 positions_complete: true,
+                orders_stale: false,
             },
             coins: None,
             order_minimums: Vec::new(),
+            account_orders_read_at: None,
             #[cfg(feature = "product-semantics")]
             option_symbols: if classified {
                 vec!["ETHUSDT".into()]
@@ -254,6 +272,40 @@ mod tests {
         );
         assert!(!change.orders && !change.positions && !change.tickers);
         assert_eq!(store.update_ids.orders, 0);
+    }
+
+    #[test]
+    fn a_complete_order_relist_notifies_algos_even_when_empty_rows_are_unchanged() {
+        use safe_cex_engine::order_read_cover::{OrderReadMark, OrderReadScope};
+
+        let mut engine = safe_cex_engine::Store::default();
+        let mut store = AlgoStore::default();
+        let scope = OrderReadScope::Account {
+            key: "orders",
+            account: &["orders"],
+        };
+        let minimum = |market: &Market, _| OrderMinimum::of_market(market);
+        let unmapped = [String::new()];
+        for (sent, unproven, expected, advanced) in [
+            (1., unmapped.as_slice(), None, false),
+            (2., &[], Some(2.), true),
+            (3., unmapped.as_slice(), Some(2.), false),
+            (4., &[], Some(4.), true),
+        ] {
+            let mark = OrderReadMark {
+                sent,
+                seq: engine.order_read_sequence(),
+                epoch: 0,
+            };
+            assert_eq!(
+                engine.commit_orders_read(mark, scope, |_| true, Vec::new(), unproven),
+                Some(Vec::new())
+            );
+            let change = apply(&mut store, project(&engine, &minimum), Vec::new(), false);
+            assert_eq!(store.account_orders_read_at, expected);
+            assert_eq!(change.orders_read, advanced);
+            assert!(!change.orders);
+        }
     }
 }
 

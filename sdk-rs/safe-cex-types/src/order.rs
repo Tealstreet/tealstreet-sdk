@@ -76,6 +76,19 @@ pub enum OrderStopScope {
     Standalone,
 }
 
+/// Which quantity an entry's attached stop-loss/take-profit covers once the entry fills.
+/// `position` asks for one whole-position stop the fill replaces; `order` covers only
+/// the filled order. Only Bybit linear/inverse acts on it (TEAL-644); every other venue
+/// ignores it.
+/// @ts-union
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+pub enum AttachedStopScope {
+    #[serde(rename = "position")]
+    Position,
+    #[serde(rename = "order")]
+    Order,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
 pub enum OrderRejectReason {
     #[serde(rename = "PostOnly")]
@@ -286,6 +299,14 @@ pub struct PlaceOrderOpts {
         skip_serializing_if = "Option::is_none"
     )]
     pub implied_volatility: Option<f64>,
+    /// Ask for the attached stop to cover the whole position rather than this order.
+    /// Absent keeps the venue's default (TEAL-644).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub attached_stop_scope: Option<AttachedStopScope>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
@@ -504,6 +525,24 @@ mod strict_codecs {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
             let value = String::deserialize(deserializer)?;
             WireOrderRejectReason::deserialize(
+                serde::de::value::StringDeserializer::<D::Error>::new(value),
+            )
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(remote = "super::AttachedStopScope")]
+    enum WireAttachedStopScope {
+        #[serde(rename = "position")]
+        Position,
+        #[serde(rename = "order")]
+        Order,
+    }
+
+    impl<'de> serde::Deserialize<'de> for super::AttachedStopScope {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let value = String::deserialize(deserializer)?;
+            WireAttachedStopScope::deserialize(
                 serde::de::value::StringDeserializer::<D::Error>::new(value),
             )
         }
@@ -757,6 +796,12 @@ mod strict_codecs {
             skip_serializing_if = "Option::is_none"
         )]
         implied_volatility: Option<f64>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        attached_stop_scope: Option<AttachedStopScope>,
     }
 
     impl<'de> serde::Deserialize<'de> for super::PlaceOrderOpts {
@@ -1031,6 +1076,18 @@ mod strict_codecs {
                 .unwrap()
                 .0,
                 vec!["position".into(), "standalone".into()],
+            );
+            crate::strict_decode::tests::string_union::<AttachedStopScope>(
+                "AttachedStopScope",
+                WireAttachedStopScope::deserialize(serde::de::value::StringDeserializer::<
+                    crate::strict_decode::tests::Inventory,
+                >::new(
+                    "__unknown_inventory__".into()
+                ))
+                .err()
+                .unwrap()
+                .0,
+                vec!["position".into(), "order".into()],
             );
             crate::strict_decode::tests::record::<OrderExtra>("OrderExtra");
             crate::strict_decode::tests::record::<Order>("Order");

@@ -258,6 +258,9 @@ enum DemoRule {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Rules {
+    // The fee decision table is validated by the builder-fee renderer.
+    #[serde(default, rename = "builderFee")]
+    _builder_fee: Option<serde::de::IgnoredAny>,
     default: Rule,
     #[serde(deserialize_with = "unique_venues")]
     venues: BTreeMap<String, Rule>,

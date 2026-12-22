@@ -40,6 +40,7 @@ export const SECTION: {
   MANAGED_ORDERS: 33;
   PUBLIC_MESSAGE_HANDLER_STATS: 34;
   REQUEST_STATS: 35;
+  ORDERS_READ_TOKEN: 36;
 };
 export const NONE: number;
 export const TICKER_FIELDS: readonly [
@@ -52,13 +53,21 @@ export const MARKET_COLUMNS: readonly [
   'maxLeverage', 'minPrice', 'contractSize', 'takerFee', 'makerFee',
 ];
 export type MarketColumn = (typeof MARKET_COLUMNS)[number];
-export const ORDER_TRIGGER_WORD: { TP_SHIFT: 0; SL_SHIFT: 8; TRIGGER_MASK: 255; NATIVE_ALGO: 65536 };
+export const ORDER_TRIGGER_WORD: {
+  TP_SHIFT: 0;
+  SL_SHIFT: 8;
+  TRIGGER_MASK: 255;
+  NATIVE_ALGO: 65536;
+  STOP_SCOPE_SHIFT: 17;
+  STOP_SCOPE_MASK: 3;
+  STOP_LOSS_ABSENT: 524288;
+};
 export const MARKET_FLAG: { ACTIVE: 1; INVERSE: 2; SPOT: 4; PERPETUAL: 8; EXPIRING: 16; READ_ONLY: 32; ISOLATED_ONLY: 64; REDUCE_ONLY_MARKET: 128 };
 export const QUANTITY_UNITS: readonly QuantityUnits[];
 /** A market's quantity convention, from its MARKETS flags. */
 export function marketQuantityUnits(flags: number): QuantityUnits;
 
-export const LOADED_FLAG: { BALANCE: 1; ORDERS: 2; MARKETS: 4; TICKERS: 8; POSITIONS: 16; POSITIONS_COMPLETE: 32 };
+export const LOADED_FLAG: { BALANCE: 1; ORDERS: 2; MARKETS: 4; TICKERS: 8; POSITIONS: 16; POSITIONS_COMPLETE: 32; ORDERS_STALE: 64 };
 export const STATUS_FLAG: { HEDGED: 1; LATENCY_MEASURED: 2 };
 export const ORDER_COLUMNS: readonly ['price', 'amount', 'filled', 'remaining', 'lastUpdate', 'takeProfit', 'stopLoss'];
 export type OrderColumn = (typeof ORDER_COLUMNS)[number];
@@ -208,6 +217,8 @@ export type OrderTable = { count: number; market: Uint32Array; enums: Uint32Arra
   remainingNotional?: Float64Array;
   conditionalOrderPrice?: Float64Array;
   stopScope?(i: number): 'position' | 'standalone' | undefined;
+  /** The venue's own row says the order has no stop-loss, as opposed to not saying (TEAL-963). */
+  stopLossAbsent?(i: number): boolean;
   tpTriggerType?(i: number): OrderEnums['triggerType'];
   slTriggerType?(i: number): OrderEnums['triggerType'];
   symbol?(i: number): string | undefined;
@@ -277,9 +288,13 @@ export class Frame {
   readonly time: number;
   /** NONE is absent; other references require a valid STRINGS entry. */
   string(index: number): string | undefined;
+  first(kind: number): { kind: number; revision: number; offset: number; length: number } | undefined;
+  of(kind: number): IterableIterator<{ kind: number; revision: number; offset: number; length: number }>;
   accountRead(): boolean;
   /** ORDERS_READ revision 1; undefined when absent, malformed or another revision. */
   ordersRead(): OrdersRead | undefined;
+  ordersReadToken(): { token: string; account: boolean; symbols: ReadonlySet<string> } | undefined;
+  ordersReadTokens(): { token: string; account: boolean; symbols: ReadonlySet<string> }[];
   markets(): MarketTable | undefined;
   predictionMarkets(): PredictionMarketTable | undefined;
   instrumentClassifications(): InstrumentClassificationTable | undefined;
@@ -341,4 +356,25 @@ export class TickerState {
   columns: Partial<Columns<TickerField>>;
   identity?: (i: number) => TickerIdentity;
   apply(frame: Frame): void;
+}
+
+/**
+ * Decoded ORDERS rows kept across one stream's frames (TEAL-388): a row byte-identical
+ * to one of the last table keeps that row, and one whose text is identical reuses its
+ * strings. Every row equals what decoding the frame afresh gives.
+ */
+export class OrderRows<Row> {
+  clear(): void;
+  /**
+   * Undefined without an ORDERS section. `decode` builds row `i`, taking its strings from
+   * `text`, an earlier row with byte-identical text, when given. Returns the previous
+   * array when every row is unchanged and in place and the caller left it as it was.
+   * Revision-0 rows name their market by index, so they are reused only against the
+   * same `context` (the market catalogue).
+   */
+  read(
+    frame: Frame,
+    decode: (table: OrderTable, i: number, text: Row | undefined) => Row,
+    context?: unknown,
+  ): Row[] | undefined;
 }
