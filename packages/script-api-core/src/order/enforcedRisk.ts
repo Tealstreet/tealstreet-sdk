@@ -4198,25 +4198,18 @@ const guardsSide = (order: Order, side: PositionSide) =>
   (order.reduceOnly || order.close === true || order.amount === 0 || order.parentId !== undefined) &&
   order.side === (side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy);
 
-const entryChildStops = (book: EnforcedRiskBook, side: PositionSide, order: Order) =>
-  book.orders.filter(
-    (child) =>
-      child.parentId === order.id &&
-      child.symbol === book.ctx.market.symbol &&
-      guardsSide(child, side) &&
-      validPrice(child.price),
-  );
-
 /**
  * Whether the host's tighten moves a resting entry's own bracket with its stops (TEAL-736): an unfilled entry whose
- * attached stop the host shows, on its row (`stopLoss`, Bybit's leg folded in) or as a child stop row, and whose
- * bracket is read. An entry that may have filled, whose bracket an amend may have removed or nobody read, keeps its
- * own (fail closed). Which entries are auto stop loss's is the host's (`ownsEntryBracket`); a host pricing an entry
- * at the stop the tighten moved it to asks this, so it moves exactly the entries `autoStopBook` does.
+ * attached stop its row shows (`stopLoss`, Bybit's leg folded in), whose bracket is read, and which may carry only one:
+ * after a hand edit the row can be the edit's own ghost. An entry shown only by a child stop row keeps its terms, since
+ * the send reads the row. One that may have filled, or whose bracket an amend may have removed or nobody read, does
+ * too (fail closed). Which entries are auto stop loss's is the host's (`ownsEntryBracket`); a host pricing an entry at
+ * the stop the tighten moved it to asks this, so it moves exactly the entries `autoStopBook` does.
  */
-export const autoStopEntryBracketMovable = (book: EnforcedRiskBook, side: PositionSide, order: Order): boolean => {
-  const shown = validOrUndefined(order.stopLoss) !== undefined || entryChildStops(book, side, order).length > 0;
-  if (!shown || book.bracketStopOf?.(order) === null || book.bracketUnreadOf?.(order) || book.worstFillOf?.(order)) {
+export const autoStopEntryBracketMovable = (book: EnforcedRiskBook, _side: PositionSide, order: Order): boolean => {
+  if (validOrUndefined(order.stopLoss) === undefined || new Set(book.knownStopsOf?.(order) ?? []).size > 1)
+    return false;
+  if (book.bracketStopOf?.(order) === null || book.bracketUnreadOf?.(order) || book.worstFillOf?.(order)) {
     return false;
   }
   return order.filled === 0 || order.filled === undefined;
@@ -4233,12 +4226,11 @@ const movesEntryBracket = (book: EnforcedRiskBook, side: PositionSide, price: nu
     validOrUndefined(order.stopLoss),
     book.bracketStopOf?.(order),
     ...(book.knownStopsOf?.(order) ?? []),
-    ...entryChildStops(book, side, order).map((child) => child.price),
   ];
   return brackets.some((stop) => validPrice(stop) && (side === PositionSide.Long ? stop < price : stop > price));
 };
 
-/** An entry bracket the blame check moves: none shown or read, or one looser than `price`. */
+/** An entry bracket the blame check moves: none shown or read, one maybe removed, or one looser than `price`. */
 const bracketLooserOrUnshown = (book: EnforcedRiskBook, side: PositionSide, price: number, order: Order) => {
   const brackets = [
     validOrUndefined(order.stopLoss),
@@ -4247,6 +4239,7 @@ const bracketLooserOrUnshown = (book: EnforcedRiskBook, side: PositionSide, pric
   ].filter((stop): stop is number => validPrice(stop));
   return (
     brackets.length === 0 ||
+    book.bracketStopOf?.(order) === null ||
     book.bracketUnreadOf?.(order) === true ||
     brackets.some((stop) => (side === PositionSide.Long ? stop < price : stop > price))
   );
@@ -4560,7 +4553,9 @@ export const autoStopOpening = (
     const unfloored = at(smallest, false, false, false);
     if (floorPercent !== undefined && unfloored.kind === 'price') {
       // the probe cap can end a search that missed a fitting size: the floor is named only where one lot fails under it
-      return at(smallest).kind === 'price' ? whole : { kind: 'none', reason: 'noFit', minStopDistancePct: floorPercent };
+      return at(smallest).kind === 'price'
+        ? whole
+        : { kind: 'none', reason: 'noFit', minStopDistancePct: floorPercent };
     }
     const why = withNoFitReason(book, side, { ...options, candidateLegs: smallest }, unfloored);
     const blockedBy = why.kind === 'none' && why.reason === 'noFit' ? why.blockedBy : undefined;

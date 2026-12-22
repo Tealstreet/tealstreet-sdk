@@ -84,7 +84,8 @@ const hostTightened = (
     entry(o) &&
     ownsEntry(o) &&
     !(o.filled > 0) &&
-    (o.stopLoss !== undefined || book.orders.some((leg) => leg.parentId === o.id && lossStop(leg))) &&
+    o.stopLoss !== undefined &&
+    new Set(book.knownStopsOf?.(o) ?? []).size <= 1 &&
     book.bracketStopOf?.(o) !== null &&
     !book.bracketUnreadOf?.(o) &&
     !book.worstFillOf?.(o) &&
@@ -220,8 +221,9 @@ const expectGateRefusal = (result: ReturnType<typeof gateOf>, reason: string, la
 
 /**
  * Independent of the gate: a linear position plus market legs, every lot closed by a market stop at `stop`, entries
- * filled and stopped out through the buffer, a taker fee on the legs' entry and on every exit. A lower bound on what
- * the gate may commit, so it must sit within the max loss.
+ * filled and stopped out through the buffer, a taker fee on the legs' entry and on every exit. The side's resting limit
+ * entries fill at their price and close at the same stop. A lower bound on what the gate may commit, so it must sit
+ * within the max loss.
  */
 const walkedLoss = (book: EnforcedRiskBook, side: PositionSide, legs: readonly EnforcedRiskLeg[], stop: number) => {
   if (book.policy.kind !== 'enforced') throw new Error('not enforced');
@@ -232,7 +234,10 @@ const walkedLoss = (book: EnforcedRiskBook, side: PositionSide, legs: readonly E
   const held = book.positions
     .filter((p) => p.side === side)
     .map((p) => ({ size: p.extra?.contractsNative ?? 0, price: p.entryPrice }));
-  const added = legs.map((leg) => ({ size: leg.nativeSize, price: leg.price * (1 + sign * buffer) }));
+  const resting = book.orders
+    .filter((o) => o.type === OrderType.Limit && o.side === (side === Long ? OrderSide.Buy : OrderSide.Sell))
+    .map((o) => ({ size: book.nativeRemaining(o), price: o.price }));
+  const added = [...resting, ...legs.map((leg) => ({ size: leg.nativeSize, price: leg.price * (1 + sign * buffer) }))];
   return [...held, ...added].reduce(
     (loss, lot, i) =>
       loss +
@@ -326,7 +331,12 @@ describe('autoStopOpening is what the gate sends (TEAL-621)', () => {
         const { price } = result.auto as { price: number };
         expect(price).toBeGreaterThan(43_463.1);
         expect(price).toBeLessThan(43_600);
-        expect(walkedLoss(book, Long, marketAt(44_535, 0.136), price)).toBeLessThanOrEqual(1_729.2);
+        const lossAt = (stop: number) => walkedLoss(book, Long, marketAt(44_535, 0.136), stop);
+        expect(lossAt(price)).toBeLessThanOrEqual(1_729.2);
+        expect(lossAt(price)).toBeGreaterThan(1_728);
+        // the entries count: at the old stop, or two ticks short of the price, the same walk is over the max loss
+        expect(lossAt(43_463.1)).toBeGreaterThan(1_729.2);
+        expect(lossAt(price - 0.2)).toBeGreaterThan(1_729.2);
       }
     });
 

@@ -543,6 +543,93 @@ fn the_tighten_moves_an_own_entry_bracket_and_keeps_the_traders() {
     assert!(Rc::ptr_eq(&tightened.orders[0], &book.orders[0]));
 }
 
+// TS (enforcedRiskAutoStop.bracketProjection): "lists exact worlds with known stops equal to the
+// resolved bracket, but rejects alternatives". The one change here that admits more.
+#[test]
+fn known_stops_repeating_the_bracket_keep_the_exact_walk_and_an_alternative_ends_it() {
+    let loss = |known: Option<Vec<f64>>| {
+        let mut book = core_book(
+            vec![open_position(PositionSide::Long, 0.06, 60_000.0)],
+            vec![
+                stop_order("whole", PositionSide::Long, 58_542.0, 0.0),
+                Order {
+                    stop_loss: Some(58_931.75),
+                    ..limit_entry("entry", PositionSide::Long, 59_190.5, 0.023)
+                },
+            ],
+        );
+        book.farthest_brackets.long = Some(58_931.75);
+        book.known_stops_of = Some(Rc::new(move |order: &Rc<Order>| {
+            (order.id == "entry").then(|| known.clone()).flatten()
+        }));
+        crate::read_enforced_risk_budget(&book, PositionSide::Long, None, None)
+            .expect("a readable budget")
+            .committed_loss
+    };
+    let exact = loss(None);
+    assert!(exact < 100.0, "{exact}");
+    assert_eq!(loss(Some(vec![58_931.75])), exact);
+    assert_eq!(loss(Some(vec![58_931.75, 58_931.75])), exact);
+    assert!(loss(Some(vec![58_931.75, 58_000.0])) > 100.0);
+}
+
+// TS (bracketProjection): "moves an entry by its row's stop only: a child stop row does not make its
+// bracket movable"
+#[test]
+fn a_child_stop_row_does_not_make_its_entrys_bracket_movable() {
+    let entry = limit_entry("entry", PositionSide::Long, 59_500.0, 0.01);
+    let child = Order {
+        parent_id: Some("entry".into()),
+        ..stop_order("child", PositionSide::Long, 58_000.0, 0.01)
+    };
+    for leg in [
+        child.clone(),
+        Order {
+            status: OrderStatus::Canceling,
+            ..child.clone()
+        },
+        Order {
+            order_type: OrderType::TakeProfit,
+            price: 61_000.0,
+            ..child.clone()
+        },
+        Order {
+            symbol: "OTHER".into(),
+            ..child.clone()
+        },
+        Order {
+            price: f64::NAN,
+            ..child.clone()
+        },
+    ] {
+        let mut book = core_book(vec![], vec![entry.clone(), leg]);
+        book.bracket_stop_of = Some(Rc::new(|order: &Rc<Order>| {
+            (order.id == "entry").then_some(Some(58_000.0))
+        }));
+        let row = &book.orders[0];
+        assert!(!auto_stop_entry_bracket_movable(
+            &book,
+            PositionSide::Long,
+            row
+        ));
+        let moved = auto_stop_book(&book, PositionSide::Long, 59_000.0, None);
+        assert!(Rc::ptr_eq(&moved.orders[0], row));
+    }
+    let shown = core_book(
+        vec![],
+        vec![
+            Order {
+                stop_loss: Some(58_000.0),
+                ..entry
+            },
+            child,
+        ],
+    );
+    let moved = auto_stop_book(&shown, PositionSide::Long, 59_000.0, None);
+    assert_eq!(moved.orders[0].stop_loss, Some(59_000.0));
+    assert_eq!(moved.orders[1].price, 59_000.0);
+}
+
 const OLD_STOP: f64 = 43_463.1;
 const OWN_ENTRIES: [&str; 2] = ["e1", "e2"];
 

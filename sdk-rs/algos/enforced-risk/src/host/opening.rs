@@ -171,13 +171,6 @@ fn owns_entry_bracket_of(
         .owns_entry_bracket
 }
 
-/// TS: mayCarryOneBracket. False once a hand edit of an entry's attached stop leaves two brackets it
-/// may carry (TEAL-736): its row can be the edit's own ghost, so the reservation prices it.
-fn may_carry_one_bracket(book: &Book, order: &Rc<Order>) -> bool {
-    let known = book.known_stops_of.as_ref().and_then(|of| of(order));
-    known.is_none_or(|stops| stops.windows(2).all(|pair| pair[0] == pair[1]))
-}
-
 /// TS: tightenedBook. The core's tightened book with the trader's own stops and entry brackets put
 /// back where they rest. An entry is judged as an entry (TEAL-736): one recorded but untagged is
 /// auto stop loss's though no stop rule names it.
@@ -197,7 +190,6 @@ pub fn tightened_book(
             owns_entry_bracket
                 .as_ref()
                 .is_none_or(|owns| (owns.0)(BracketEntry::Order(order)))
-                && may_carry_one_bracket(book, order)
         } else {
             state.owns_auto_stop(order, &book.orders, account, now)
         }
@@ -217,7 +209,8 @@ pub fn tightened_book(
 /// TS: withOwnEntryStopsShown. The send's own book with auto stop loss's entries at the stop their
 /// row shows (TEAL-736): the tighten's amend of an own entry reserves nothing, so the reservation
 /// still holds the bracket it was sent with. Which entries move is the core's rule
-/// (`auto_stop_entry_bracket_movable`) and `may_carry_one_bracket`; any other keeps the reservation's.
+/// (`auto_stop_entry_bracket_movable`, NX's `mayCarryOneBracket` included); any other keeps the
+/// reservation's.
 pub fn with_own_entry_stops_shown(
     state: &AutoStopState,
     book: &Book,
@@ -236,7 +229,6 @@ pub fn with_own_entry_stops_shown(
                 && owns_entry_bracket
                     .as_ref()
                     .is_none_or(|owns| (owns.0)(BracketEntry::Order(order)))
-                && may_carry_one_bracket(book, order)
                 && auto_stop_entry_bracket_movable(book, side, order)
         })
         .cloned()

@@ -749,25 +749,20 @@ pub(crate) fn guards_side(order: &Order, side: PositionSide) -> bool {
             }
 }
 
-fn entry_child_stops<'a>(book: &'a Book, side: PositionSide, order: &Order) -> Vec<&'a Rc<Order>> {
-    book.orders
-        .iter()
-        .filter(|child| {
-            child.parent_id.as_deref() == Some(order.id.as_str())
-                && child.symbol == book.ctx.market.symbol
-                && guards_side(child, side)
-                && valid_price(Some(child.price))
-        })
-        .collect()
-}
-
 /// TS: autoStopEntryBracketMovable. Whether the host's tighten moves a resting entry's own bracket
-/// with its stops (TEAL-736): unfilled, its attached stop shown (on its row or as a child stop row)
-/// and read. A host pricing an entry at the stop the tighten moved it to asks this.
-pub fn auto_stop_entry_bracket_movable(book: &Book, side: PositionSide, order: &Rc<Order>) -> bool {
-    let shown = valid_or_undefined(order.stop_loss).is_some()
-        || !entry_child_stops(book, side, order).is_empty();
-    if !shown
+/// with its stops (TEAL-736): unfilled, its attached stop shown on its row and read, and carrying
+/// only one: after a hand edit the row can be the edit's own ghost. A host pricing an entry at the
+/// stop the tighten moved it to asks this.
+pub fn auto_stop_entry_bracket_movable(
+    book: &Book,
+    _side: PositionSide,
+    order: &Rc<Order>,
+) -> bool {
+    let known = book.known_stops_of.as_ref().and_then(|of| of(order));
+    let one_bracket =
+        known.is_none_or(|stops| stops.windows(2).all(|pair| same_key(pair[0], pair[1])));
+    if valid_or_undefined(order.stop_loss).is_none()
+        || !one_bracket
         || book.bracket_stop_of.as_ref().map(|of| of(order)) == Some(Some(None))
         || book.bracket_unread_of.as_ref().is_some_and(|of| of(order))
         || book
@@ -796,11 +791,6 @@ fn moves_entry_bracket(book: &Book, side: PositionSide, price: f64, order: &Rc<O
         .into_iter()
         .chain(reserved.flatten())
         .chain(known)
-        .chain(
-            entry_child_stops(book, side, order)
-                .into_iter()
-                .map(|child| child.price),
-        )
         .any(|stop| {
             valid_price(Some(stop))
                 && if side == PositionSide::Long {
@@ -811,8 +801,8 @@ fn moves_entry_bracket(book: &Book, side: PositionSide, price: f64, order: &Rc<O
         })
 }
 
-/// TS: bracketLooserOrUnshown. An entry bracket the blame check moves: none shown or read, or one
-/// looser than `price`.
+/// TS: bracketLooserOrUnshown. An entry bracket the blame check moves: none shown or read, one maybe
+/// removed, or one looser than `price`.
 fn bracket_looser_or_unshown(
     book: &Book,
     side: PositionSide,
@@ -832,6 +822,7 @@ fn bracket_looser_or_unshown(
         .filter(|stop| valid_price(Some(*stop)))
         .collect();
     brackets.is_empty()
+        || reserved == Some(None)
         || book.bracket_unread_of.as_ref().is_some_and(|of| of(order))
         || brackets.iter().any(|stop| {
             if side == PositionSide::Long {

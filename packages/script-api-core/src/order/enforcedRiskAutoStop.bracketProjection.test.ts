@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Order } from '@tealstreet/safe-cex/src/types';
-import { OrderSide, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import {
   autoStopBook,
   autoStopEntryBracketMovable,
@@ -13,24 +13,40 @@ import { enforcedRiskBook, limitEntry, openPosition, stopOrder } from './enforce
 const Long = PositionSide.Long;
 
 describe('Auto SL bracket projection (TEAL-736)', () => {
-  it('projects a child-only bracket from a valid child on the same market', () => {
+  it("moves an entry by its row's stop only: a child stop row does not make its bracket movable", () => {
     const entry = limitEntry(Long, 98, 1, { id: 'entry' });
+    const child = stopOrder(Long, 90, 1, { id: 'child', parentId: 'entry' });
+    for (const leg of [
+      child,
+      { ...child, status: OrderStatus.Canceling },
+      { ...child, type: OrderType.TakeProfit, price: 110 },
+      { ...child, symbol: 'OTHER' },
+      { ...child, price: NaN },
+    ]) {
+      const book = {
+        ...enforcedRiskBook({ referencePrice: 100, orders: [entry, leg] }),
+        bracketStopOf: (order: Order) => (order.id === 'entry' ? 90 : undefined),
+      };
+      expect(autoStopEntryBracketMovable(book, Long, book.orders[0])).toBe(false);
+      const moved = autoStopBook(book, Long, 97);
+      expect(moved.orders[0]).toBe(book.orders[0]);
+      expect(moved.bracketStopOf?.(moved.orders[0])).toBe(90);
+    }
+    const shown = enforcedRiskBook({ referencePrice: 100, orders: [{ ...entry, stopLoss: 90 }, child] });
+    expect(autoStopEntryBracketMovable(shown, Long, shown.orders[0])).toBe(true);
+    expect(autoStopBook(shown, Long, 97).orders.map((order) => order.stopLoss ?? order.price)).toEqual([97, 97]);
+  });
+
+  it('keeps an entry that may carry two brackets, and moves one whose known stops repeat', () => {
     const book = enforcedRiskBook({
       referencePrice: 100,
-      orders: [entry, stopOrder(Long, 90, 1, { id: 'child', parentId: 'entry' })],
+      orders: [limitEntry(Long, 98, 1, { id: 'entry', stopLoss: 90 })],
     });
-    expect(autoStopEntryBracketMovable(book, Long, book.orders[0])).toBe(true);
-    const moved = autoStopBook(book, Long, 97);
-    expect(moved.orders[0].stopLoss).toBe(97);
-    expect(moved.bracketStopOf?.(moved.orders[0])).toBe(97);
-    for (const child of [
-      { ...book.orders[1], symbol: 'OTHER' },
-      { ...book.orders[1], price: NaN },
-    ]) {
-      const unread = { ...book, orders: [book.orders[0], child] };
-      expect(autoStopEntryBracketMovable(unread, Long, book.orders[0])).toBe(false);
-      expect(autoStopBook(unread, Long, 97).orders[0]).toBe(book.orders[0]);
-    }
+    const known = (stops: number[]) => ({ ...book, knownStopsOf: () => stops });
+    expect(autoStopEntryBracketMovable(known([90, 90]), Long, book.orders[0])).toBe(true);
+    expect(autoStopBook(known([90, 90]), Long, 97).orders[0].stopLoss).toBe(97);
+    expect(autoStopEntryBracketMovable(known([85, 90]), Long, book.orders[0])).toBe(false);
+    expect(autoStopBook(known([85, 90]), Long, 97).orders[0]).toBe(book.orders[0]);
   });
 
   it('does not blame the entry bound when a reserved bracket keeps the smallest add out', () => {

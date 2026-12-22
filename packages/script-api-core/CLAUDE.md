@@ -1618,14 +1618,16 @@ outward. Rules worth knowing:
   rest (`AUTO_STOP_REMAINDER_ORDER_ID`): NX's pre-entry tighten places that gap
   stop before the send (TEAL-563). **It also moves the attached stop of every
   working entry `ownsEntryBracket` admits** (all, when omitted), as the host's
-  tighten amends it (TEAL-736): unfilled, its bracket read and not removed, and
-  carrying a bracket looser than the price. The first three are
+  tighten amends it (TEAL-736): its stop shown on its row, unfilled, its bracket
+  read and not removed, at most one distinct known stop, and carrying a bracket
+  looser than the price. All but the last are
   `autoStopEntryBracketMovable`, exported so a host that prices an own entry
   at the stop its row shows moves exactly the entries this does. The moved entry answers
   `bracketStopOf` and `knownStopsOf` with the price. The exact walk counts
   duplicate known stops as the same resolved bracket;
-  a distinct known price still prevents listing those worlds. A child-only bracket
-  supplies its valid same-market trigger for both eligibility and the price comparison.
+  a distinct known price still prevents listing those worlds. An entry
+  shown only by a child stop row is not moved, as the send prices the row; the
+  child itself moves like any loss stop.
   Left at the old stop, the gate priced every resting entry at it and whole-position pricing took that
   farthest bracket, so an add on a side whose entries rest was refused at
   every size although the tighten moved them (a 0.919 BTC long with 1.04 BTC
