@@ -48,7 +48,11 @@ and skips the market minimum (TEAL-956); other amounts keep it. Replacing full-p
 rebuilds only proven `POSITIONAL_TP_SL` / `CLOSE_POSITION` siblings, retaining
 the opposite leg. External trailing stops and quantity-based `TP_SL` orders
 remain independent and are neither canceled nor rewritten. Mixed or contradictory
-parents fail before any write. SDK `cancelAllOrders`
+parents fail before any write. A rebuild whose POST is refused after its old pair was
+cancelled re-posts that pair at its own prices once (`orders.replaced` warning; the
+command still fails). A refused put-back, or a refused re-post of the leg surviving a
+partial cancel, raises error-level `child_leg.failed` and the command error says the side
+has no stop. An Unknown rebuild is never put back (TEAL-956). SDK `cancelAllOrders`
 uses both native account-wide DELETE paths for every broker, including when
 the latest SDK store frame has no orders.
 

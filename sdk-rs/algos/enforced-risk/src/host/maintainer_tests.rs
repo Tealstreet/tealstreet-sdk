@@ -1361,3 +1361,83 @@ fn bitunix_counts_the_put_back_from_the_old_stop_gone_and_waits_20_s_at_most() {
     world.pass();
     assert_eq!(world.placed().len(), 1);
 }
+
+/// An Orderly positional stop as the venue lists it: untagged, under its pair's group id.
+fn orderly_slot_stop(id: &str, group: &str, price: f64) -> Order {
+    Order {
+        parent_id: Some(group.into()),
+        extra: Some(OrderExtra {
+            stop_scope: Some(crate::types::OrderStopScope::Standalone),
+            conditional_order_price: None,
+        }),
+        ..untagged(stop(id, price))
+    }
+}
+
+/// Auto SL places its whole stop on Orderly and sees it rest under group `g1`.
+fn orderly_with_own_stop() -> World {
+    let mut world = World::new();
+    world.exchange = "woofi".into();
+    world.state.mark_auto_stop_ownership_fresh();
+    world.set_orders(Vec::new());
+    world.pass();
+    assert_eq!(world.placed(), vec![(58_000.0, 0.0)]);
+    world.set_orders(vec![orderly_slot_stop("stop", "g1", 58_000.0)]);
+    world.advance(1_000.0);
+    world.pass();
+    world.sent.clear();
+    world
+}
+
+// TEAL-956 hold: the trader replacing or cancelling a take profit makes Orderly rebuild the pair,
+// so Auto SL's stop returns under a new id. Its trigger, recorded per symbol and side, keeps it own.
+#[test]
+fn orderly_keeps_its_stop_rebuilt_under_a_new_id_at_its_price() {
+    let mut world = orderly_with_own_stop();
+    let rebuilt = orderly_slot_stop("rebuilt", "g2", 58_000.0);
+    world.set_orders(vec![rebuilt.clone()]);
+    world.advance(1_000.0);
+    world.pass();
+    assert!(world.sent.is_empty(), "no second stop: {:?}", world.sent);
+    assert!(
+        world
+            .state
+            .owns_auto_stop(&rebuilt, &world.orders, ACCOUNT, world.now)
+    );
+
+    // and it keeps moving it: a tighter auto price amends the rebuilt stop
+    world.pricing.price.set(58_500.0);
+    world.advance(1_000.0);
+    world.pass();
+    assert_eq!(
+        world.amends(),
+        vec![("rebuilt".into(), Some(58_500.0), None)]
+    );
+}
+
+// The control: a stop the rebuild left at another price, or on the other side, is the trader's.
+#[test]
+fn orderly_takes_no_rebuilt_stop_at_another_price_or_side() {
+    let mut world = orderly_with_own_stop();
+    let elsewhere = orderly_slot_stop("theirs", "g2", 57_500.0);
+    world.set_orders(vec![elsewhere.clone()]);
+    world.advance(1_000.0);
+    world.pass();
+    assert!(
+        !world
+            .state
+            .owns_auto_stop(&elsewhere, &world.orders, ACCOUNT, world.now)
+    );
+    assert!(world.amends().is_empty() && world.placed().is_empty());
+
+    let short_side = Order {
+        side: OrderSide::Buy,
+        ..orderly_slot_stop("short", "g3", 58_000.0)
+    };
+    assert!(!world.state.owns_auto_stop(
+        &short_side,
+        &[Rc::new(short_side.clone())],
+        ACCOUNT,
+        world.now
+    ));
+}
