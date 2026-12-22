@@ -546,6 +546,9 @@ standalone OCO, submit a sell `conditional` with a base amount, both
 Both legs trigger on the last trade and execute at market. A generic buy
 trigger requires an execution limit because OKX documents base-currency
 market buy sizing for `conditional` and regular market orders only.
+`reduceOnly` and `close` are dropped: Spot has no position to reduce. A stop
+needs a size, so `supportsInfinityStops` is false, and a resting sell stop
+holds its coins.
 See [OKX place order](https://www.okx.com/docs-v5/en/#order-book-trading-trade-post-place-order)
 and [OKX algo orders](https://www.okx.com/docs-v5/en/#order-book-trading-algo-trading-post-place-algo-order).
 

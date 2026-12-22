@@ -1234,7 +1234,19 @@ impl Okx {
         }
     }
 
-    fn plan_place(&self, cx: &Cx<'_, Pending>, orders: Vec<PlaceOrderOpts>) -> Result<Job, String> {
+    fn plan_place(
+        &self,
+        cx: &Cx<'_, Pending>,
+        mut orders: Vec<PlaceOrderOpts>,
+    ) -> Result<Job, String> {
+        if self.is_spot() {
+            // Spot has no position to reduce, so the flags are dropped as on Binance Spot;
+            // OKX refuses a sell beyond the balance (51008).
+            for order in &mut orders {
+                order.reduce_only = None;
+                order.close = None;
+            }
+        }
         if orders.iter().any(|order| {
             order.bybit_bbo.is_some() || order.bybit_slippage_tolerance_ticks.is_some()
         }) {

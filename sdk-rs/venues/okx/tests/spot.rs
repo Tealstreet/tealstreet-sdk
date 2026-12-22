@@ -210,6 +210,41 @@ fn standalone_conditional_and_oco_use_the_same_cash_configuration() {
 }
 
 #[test]
+fn reduce_only_orders_are_plain_cash_orders() {
+    // The web TP/SL ticket always sends reduceOnly with triggerPrice equal to price.
+    let stop = place(
+        &mut account(false),
+        1,
+        json!({
+            "type":"stop_market","side":"sell","symbol":"BTCUSDT","amount":0.001,"price":35000,
+            "triggerPrice":35000,"reduceOnly":true,"clientOrderId":"spotStop"
+        }),
+    );
+    assert_eq!(
+        body(&stop),
+        json!({
+            "instId":"BTC-USDT","tdMode":"cash","tag":"testbroker","side":"sell","ordType":"conditional",
+            "algoClOrdId":"spotStop","sz":"0.001","slTriggerPx":"35000","slOrdPx":"-1","slTriggerPxType":"last"
+        })
+    );
+    let market = place(
+        &mut account(false),
+        1,
+        json!({
+            "type":"market","side":"sell","symbol":"BTCUSDT","amount":0.001,"reduceOnly":true,
+            "close":true,"clientOrderId":"spotMarket"
+        }),
+    );
+    assert_eq!(
+        body(&market),
+        json!([{
+            "instId":"BTC-USDT","tdMode":"cash","tag":"testbroker","side":"sell",
+            "ordType":"market","clOrdId":"spotMarket","sz":"0.001","tgtCcy":"base_ccy","banAmend":true
+        }])
+    );
+}
+
+#[test]
 fn spot_amend_and_cancel_use_the_selected_instrument_and_native_order_id() {
     let orders = r#"{"instId":"BTC-USDT","instType":"SPOT","tdMode":"cash","ordId":"101","side":"buy","ordType":"limit","sz":"0.001","px":"39000","accFillSz":"0","state":"live"},
         {"instId":"BTC-USDT","instType":"SPOT","tdMode":"cross","ordId":"102","side":"buy","ordType":"limit","sz":"0.001","px":"39000","accFillSz":"0","state":"live"}"#;

@@ -1347,6 +1347,8 @@ const OkxSpotMetadata: ExchangeMetadata = {
   hasEmptyPositions: true,
   doesNotSupportOpenInterest: true,
   supportsChaser: false,
+  // There is no position for closeFraction to close: every stop needs a size.
+  supportsInfinityStops: false,
   supportedTPSLTriggerTypes: [OrderStopTriggerType.LastPrice],
   defaultSLTriggerType: OrderStopTriggerType.LastPrice,
   features: { ...OkxMetadata.features, positions: false },

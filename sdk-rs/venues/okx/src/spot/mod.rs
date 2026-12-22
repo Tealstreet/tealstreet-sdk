@@ -231,9 +231,6 @@ pub(super) fn validate_order(order: &PlaceOrderOpts, market: &Market) -> Result<
     if market.is_spot != Some(true) || !market.active {
         return Err("OKX Spot requires a live spot market".into());
     }
-    if order.reduce_only == Some(true) || order.close == Some(true) {
-        return Err("OKX Spot orders use cash balances".into());
-    }
     if !order.amount.is_finite() {
         return Err("OKX Spot order amount must be finite".into());
     }
