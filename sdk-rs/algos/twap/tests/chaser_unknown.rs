@@ -472,12 +472,17 @@ async fn phemex_twap_deadline_does_not_warn_for_a_sibling_seen_cancelled() {
             advance(6_000).await;
             assert!(factory.active_twaps("a").is_empty());
             let emits = port.emits.borrow();
-            assert!(!emits.iter().any(|(_, data)| data
-                .as_str()
-                .is_some_and(|message| message.contains("third may still be open"))));
+            assert!(!emits.iter().any(|(_, data)| {
+                data.as_str()
+                    .is_some_and(|message| message.contains("third may still be open"))
+            }));
             for id in ["first", "second", "fourth"] {
-                assert!(emits.iter().any(|(op, data)| (op == "warning" || op == "error")
-                    && data.as_str().is_some_and(|message| message.contains(id))));
+                assert!(
+                    emits
+                        .iter()
+                        .any(|(op, data)| (op == "warning" || op == "error")
+                            && data.as_str().is_some_and(|message| message.contains(id)))
+                );
             }
             drop(emits);
             cx.scope.dispose();
