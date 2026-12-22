@@ -12,22 +12,9 @@ use safe_cex_engine::request_context::plan::{CallTerms, RetryWindow};
 use safe_cex_engine::request_context::{Operation, Policy, RetryPolicy};
 use safe_cex_engine::{ErrorKind, Response};
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TickerAnswer<'a> {
-    ret_code: i64,
-    #[serde(borrow)]
-    result: TickerResult<'a>,
-}
-
-#[derive(serde::Deserialize)]
-struct TickerResult<'a> {
-    #[serde(borrow)]
-    list: Vec<TickerRow<'a>>,
-}
-
 /// One symbol's prices as an order's own read answered them.
 pub(crate) struct PriceRead {
+    symbol: String,
     last: f64,
     mark: f64,
     index: f64,
@@ -141,7 +128,7 @@ impl BybitLinear {
             self.park(id, entry);
             return;
         }
-        if !self.apply_price(cx, &entry.command, &symbol, response.body)
+        if !self.apply_price(cx, &entry.command, &symbol, response)
             || cx
                 .finish_preflight_call(&entry.preflight, &context)
                 .is_err()
@@ -163,16 +150,21 @@ impl BybitLinear {
         cx: &Cx<'_, Pending>,
         command: &Command,
         symbol: &str,
-        body: &str,
+        response: &Response<'_>,
     ) -> bool {
-        let Ok(answer) = serde_json::from_str::<TickerAnswer>(body) else {
+        if crate::venue_error(response).is_some() {
+            return false;
+        }
+        let row = crate::account::raw_first_row(response.body);
+        let row = row.as_deref().map(serde_json::from_str::<TickerRow>);
+        let Some(Ok(row)) = row else {
             return false;
         };
-        let row = answer.result.list.iter().find(|row| row.symbol == symbol);
-        let Some(row) = row.filter(|_| answer.ret_code == 0) else {
+        if row.symbol != symbol {
             return false;
-        };
+        }
         let read = PriceRead {
+            symbol: symbol.to_owned(),
             last: crate::float_of(&row.last_price),
             mark: crate::float_of(&row.mark_price),
             index: crate::float_of(&row.index_price),
@@ -190,7 +182,9 @@ impl BybitLinear {
                 price.is_finite() && price > 0.0
             });
         if answered {
-            self.trading.price_reads.insert(symbol.to_owned(), read);
+            let reads = &mut self.trading.price_reads;
+            reads.retain(|known| known.symbol != symbol);
+            reads.push(read);
         }
         answered
     }
@@ -206,7 +200,8 @@ impl BybitLinear {
     ) -> Option<f64> {
         let ticker = cx.store.ticker(symbol)?;
         let seen = cx.store.reference_seen_at(symbol, reference);
-        let read = self.trading.price_reads.get(symbol);
+        let mut reads = self.trading.price_reads.iter();
+        let read = reads.find(|read| read.symbol == symbol);
         if let Some(read) = read.filter(|read| seen.is_none_or(|seen| read.at > seen)) {
             return Some(read.price(reference));
         }

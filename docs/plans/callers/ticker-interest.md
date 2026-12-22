@@ -26,7 +26,8 @@ anything read them. `setTickerInterest` lets a host say what it reads.
   out. A row the stream has already delivered keeps its streamed price.
 - **An undeclared symbol is not frozen.** Its row is read over REST every 30 s. That is a
   display price: it never counts as a fresh reference for a protective order.
-- **Bybit linear, inverse and spot** read this. Venues that honour `setTickerSymbols`
+- **Bybit linear, inverse and spot** read this: they declare `helpers.tickerInterest` in
+  `construction-rules.json`, and only their builds decode the command. Venues that honour `setTickerSymbols`
   (Kraken, MEXC, WEEX, BingX spot) get the same set there, where an empty set still means
   every ticker. Every other venue ignores it, and so does HyroTrader.
 - **Hosted and shared-feed accounts** are not narrowed: a hosted client sending the command

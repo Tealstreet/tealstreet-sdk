@@ -253,6 +253,11 @@ struct Connection {
     ticker_references: HashMap<String, [Option<f64>; 3]>,
     /// Subscribed tickers whose snapshot this socket has delivered.
     heard_tickers: HashSet<String>,
+    /// This feed's busiest market. It streams beside any other, because a feed that
+    /// hears nothing for a minute is redialled, and one quiet market alone would be.
+    ticker_anchor: Option<String>,
+    /// A `Then::TickerRefresh` read is in flight.
+    refreshing_tickers: bool,
     /// Topics Bybit refused as unknown ("handler not found", e.g. an expired
     /// dated contract): not replayed on this feed's reconnects while the
     /// catalogue keeps their market.
@@ -268,6 +273,8 @@ impl Connection {
             tickers_capped: false,
             ticker_references: HashMap::new(),
             heard_tickers: HashSet::new(),
+            ticker_anchor: None,
+            refreshing_tickers: false,
             refused_topics: HashSet::new(),
         }
     }
@@ -2692,6 +2699,7 @@ fn on_item_public(
     category: Category,
 ) {
     {
+        let refresh = matches!(then, Then::TickerRefresh(_));
         match then {
             Then::Markets {
                 markets, rejected, ..
@@ -2722,28 +2730,22 @@ fn on_item_public(
                     );
                 }
             }
-            Then::Tickers(tickers) | Then::OptionSeed { tickers, .. } => {
+            Then::Tickers(tickers)
+            | Then::TickerRefresh(tickers)
+            | Then::OptionSeed { tickers, .. } => {
                 let Ok(t) = serde_json::from_str::<TickerRow>(item) else {
-                    safe_cex_engine::startup::skipped_row(cx);
+                    // A malformed row keeps its last price until the next refresh.
+                    if !refresh {
+                        safe_cex_engine::startup::skipped_row(cx);
+                    }
                     return;
                 };
-                {
-                    tickers.push(ticker_from_rest(
-                        &t,
-                        variant == Variant::Linear && category == Category::Inverse,
-                    ));
+                let inverse = variant == Variant::Linear && category == Category::Inverse;
+                let mut ticker = ticker_from_rest(&t, inverse);
+                if refresh && !inverse {
+                    ticker.quote_volume = float_of(&t.turnover24h);
                 }
-            }
-            Then::TickerRefresh(tickers) => {
-                // A malformed row keeps its last price until the next read.
-                if let Ok(t) = serde_json::from_str::<TickerRow>(item) {
-                    let inverse = variant == Variant::Linear && category == Category::Inverse;
-                    let mut ticker = ticker_from_rest(&t, inverse);
-                    if !inverse {
-                        ticker.quote_volume = float_of(&t.turnover24h);
-                    }
-                    tickers.push(ticker);
-                }
+                tickers.push(ticker);
             }
             _ => {}
         }

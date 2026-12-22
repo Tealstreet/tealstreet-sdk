@@ -1487,7 +1487,9 @@ export class RustEngineExchange extends BaseExchange {
     if (this.declaredTickers === undefined) return;
     const symbols =
       this.declaredTickers === 'all' ? null : [...new Set([...this.declaredTickers, ...this.accountTickers])];
-    this.subscriptionCommand({ op: 'setTickerInterest', symbols });
+    // Only these engines decode it; the rest stay smaller without the command.
+    if (this.helperCapabilities.tickerInterest === true)
+      this.subscriptionCommand({ op: 'setTickerInterest', symbols });
     // A mirror's page engine has no streams to narrow; it only learns which prices are live.
     if (!this.isWorkerMirror) this.updateTickerSymbols();
   }

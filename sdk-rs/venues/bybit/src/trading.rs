@@ -303,7 +303,7 @@ pub struct TradingState {
     unlisted_timer: Option<safe_cex_engine::TimerId>,
     pub(crate) hyro: crate::hyro::State,
     /// Prices read for an order whose ticker was not live (`ordinary/price.rs`).
-    price_reads: HashMap<String, ordinary::price::PriceRead>,
+    price_reads: Vec<ordinary::price::PriceRead>,
     gone_before_cancel: std::collections::HashSet<String>,
 }
 

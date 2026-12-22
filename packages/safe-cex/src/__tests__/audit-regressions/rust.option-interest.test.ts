@@ -42,15 +42,18 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-/** A started Bybit engine whose ticker commands are recorded. */
-async function started(before: (exchange: RustEngineExchange) => void = () => {}) {
+/** A started engine, Bybit unless named, whose ticker commands are recorded. */
+async function started(
+  before: (exchange: RustEngineExchange) => void = () => {},
+  venue: ConstructorParameters<typeof RustEngineExchange>[0] = 'bybit',
+) {
   vi.useFakeTimers();
   vi.spyOn(console, 'warn').mockImplementation(() => {});
   const tickerSymbols: string[][] = [];
   const interests: Array<string[] | null> = [];
   const idle = () => '[]';
   const native: WasmEngineLike = {
-    capabilities: () => engineCapabilities('bybit'),
+    capabilities: () => engineCapabilities(venue),
     start: idle,
     wsOpen: idle,
     wsClose: idle,
@@ -91,7 +94,7 @@ async function started(before: (exchange: RustEngineExchange) => void = () => {}
     clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
   }));
   const exchange = new RustEngineExchange(
-    'bybit',
+    venue,
     { key: '', secret: '', publicDataOnly: true, enableOptionMarkets: true, tuning: { consoleLogging: false } },
     store,
   );
@@ -174,6 +177,13 @@ describe('setTickerInterest', () => {
     expect(await sent(), 'there, empty means every ticker').toEqual([]);
     exchange.setTickerInterest([]);
     expect(await named(), 'nothing on screen is not every market').toEqual([[]]);
+  });
+
+  it('sends only `setTickerSymbols` to a venue that does not declare the command', async () => {
+    const { exchange, named, sent } = await started(undefined, 'kraken');
+    exchange.setTickerInterest([BTC]);
+    expect(await sent()).toEqual([BTC]);
+    expect(await named()).toEqual([]);
   });
 
   it('keeps the symbol of a running TWAP until it ends, whatever the page names', async () => {

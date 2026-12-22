@@ -455,7 +455,12 @@ fn a_trigger_on_an_unstreamed_symbol_reads_the_price_before_choosing_its_side() 
         ONE_WAY,
     );
     assert!(!h.has_request("/v5/order/create"));
-    refresh(&mut h, v, "3100");
+    // A read naming a symbol answers one row, as the live API does.
+    h.respond(
+        "/v5/market/tickers?category=linear&symbol=SOLUSDT",
+        200,
+        r#"{"retCode":0,"retMsg":"OK","result":{"category":"linear","list":[{"symbol":"SOLUSDT","lastPrice":"3100","indexPrice":"3100","markPrice":"3100"}]}}"#,
+    );
     let create = h.take("/v5/order/create");
     let body = create.body.unwrap();
     assert!(body.contains("\"triggerDirection\":\"2\""), "{body}");

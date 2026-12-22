@@ -558,8 +558,8 @@ fn valid_hyro_position(row: &PositionRow<'_>) -> bool {
                     .all(|value| float_of(value).is_finite())))
 }
 
-/// The first account of a wallet-balance body, verbatim.
-fn raw_wallet_account(body: &str) -> Option<String> {
+/// The first row of a body's `result.list`, verbatim.
+pub(crate) fn raw_first_row(body: &str) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct Envelope<'a> {
         #[serde(borrow)]
@@ -3744,7 +3744,7 @@ impl BybitLinear {
                     Ok((wallet, coins)) => {
                         // TS keeps the venue's first account verbatim as `balance.info`.
                         self.balance_info = outcome_body
-                            .and_then(raw_wallet_account)
+                            .and_then(raw_first_row)
                             .or(self.balance_info.take());
                         if self.variant.is_hyro() {
                             if let Some(snapshot) = &mut self.account.snapshot {

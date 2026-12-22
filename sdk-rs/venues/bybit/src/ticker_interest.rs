@@ -9,25 +9,23 @@ use safe_cex_engine::log::code;
 use safe_cex_engine::model::Ticker;
 use safe_cex_engine::ticker_interest::{TickerInterest, account_symbols};
 use safe_cex_engine::{Cx, Level, TimerId};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 /// A released ticker keeps streaming this long, so a list opened and closed, or an
 /// order replaced, costs no unsubscribe and resubscribe.
 const LINGER_MS: f64 = 30_000.0;
 /// How often the tickers that do not stream are read.
 const REFRESH_MS: f64 = 30_000.0;
+const WANTED: f64 = f64::INFINITY;
 
 #[derive(Default)]
 pub(crate) struct State {
     interest: TickerInterest,
-    /// The streamed symbols under a named interest; a released one carries when it stops.
-    streamed: BTreeMap<String, Option<f64>>,
+    /// The streamed symbols under a named interest and when each one stops: `WANTED`
+    /// until it is released.
+    streamed: HashMap<String, f64>,
     release_timer: Option<TimerId>,
     refresh_timer: Option<TimerId>,
-    refreshing: HashSet<Category>,
-    /// Each feed's busiest market. It streams beside any other, because a feed that
-    /// hears nothing for a minute is redialled, and one quiet market alone would be.
-    anchors: HashMap<Category, String>,
 }
 
 impl State {
@@ -109,7 +107,7 @@ impl BybitLinear {
                 .map(|market| market.symbol.clone())
                 .collect();
             let streamed = &mut self.ticker_interest.streamed;
-            streamed.extend(released.into_iter().map(|symbol| (symbol, Some(until))));
+            streamed.extend(released.into_iter().map(|symbol| (symbol, until)));
         }
         self.select_category(selected);
     }
@@ -121,16 +119,18 @@ impl BybitLinear {
     }
 
     /// What the host named, what the account cannot go without, and each feed's anchor.
-    fn wanted_tickers(&mut self, cx: &Cx<'_, Pending>) -> BTreeSet<String> {
+    fn wanted_tickers(&mut self, cx: &Cx<'_, Pending>) -> HashSet<String> {
         let mut wanted = self.read_tickers(cx);
+        let selected = self.category;
         for category in self.ticker_categories() {
+            self.select_category(category);
             let listed = |symbol: &str| {
                 self.category_for(symbol) == category && cx.store.market(symbol).is_some()
             };
             if !wanted.iter().any(|symbol| listed(symbol)) {
                 continue;
             }
-            let known = self.ticker_interest.anchors.get(&category);
+            let known = self.public.ticker_anchor.as_ref();
             let anchor = known.filter(|symbol| listed(symbol)).cloned().or_else(|| {
                 let rows = cx.store.tickers().iter().filter(|row| listed(&row.symbol));
                 rows.max_by(|a, b| a.quote_volume.total_cmp(&b.quote_volume))
@@ -138,13 +138,14 @@ impl BybitLinear {
             });
             if let Some(anchor) = anchor {
                 wanted.insert(anchor.clone());
-                self.ticker_interest.anchors.insert(category, anchor);
+                self.public.ticker_anchor = Some(anchor);
             }
         }
+        self.select_category(selected);
         wanted
     }
 
-    fn read_tickers(&self, cx: &Cx<'_, Pending>) -> BTreeSet<String> {
+    fn read_tickers(&self, cx: &Cx<'_, Pending>) -> HashSet<String> {
         let named = self.ticker_interest.named().unwrap_or_default();
         named
             .iter()
@@ -169,26 +170,24 @@ impl BybitLinear {
         let mut changed = false;
         for (symbol, until) in streamed.iter_mut() {
             if wanted.contains(symbol) {
-                *until = None;
+                *until = WANTED;
             } else {
-                until.get_or_insert(cx.now + LINGER_MS);
+                *until = until.min(cx.now + LINGER_MS);
             }
         }
         streamed.retain(|_, until| {
-            let keep = until.is_none_or(|until| until > cx.now);
+            let keep = *until > cx.now;
             changed |= !keep;
             keep
         });
         for symbol in wanted {
             streamed.entry(symbol).or_insert_with(|| {
                 changed = true;
-                None
+                WANTED
             });
         }
-        let next = streamed.values().flatten().copied().min_by(f64::total_cmp);
-        if let Some(next) = next
-            && self.ticker_interest.release_timer.is_none()
-        {
+        let next = streamed.values().copied().fold(WANTED, f64::min);
+        if next < WANTED && self.ticker_interest.release_timer.is_none() {
             self.ticker_interest.release_timer = Some(cx.set_timer((next - cx.now).max(1.0)));
         }
         if changed {
@@ -253,7 +252,8 @@ impl BybitLinear {
                 self.owns_symbol(&market.symbol)
                     && !self.public.heard_tickers.contains(&market.symbol)
             });
-            if missing && self.ticker_interest.refreshing.insert(category) {
+            if missing && !self.public.refreshing_tickers {
+                self.public.refreshing_tickers = true;
                 let query = Query::new().str("category", self.paths.category);
                 self.send_discovery(
                     cx,
@@ -271,7 +271,7 @@ impl BybitLinear {
         tickers: Vec<Ticker>,
         failure: Option<String>,
     ) {
-        self.ticker_interest.refreshing.remove(&self.category);
+        self.public.refreshing_tickers = false;
         if let Some(error) = failure {
             cx.notice(
                 Level::Warn,
