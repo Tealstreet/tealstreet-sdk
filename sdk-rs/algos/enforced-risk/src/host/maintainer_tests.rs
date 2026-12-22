@@ -1031,16 +1031,81 @@ fn tells_the_next_position_again_after_flat() {
     assert_eq!(notices(&world).len(), 2);
 }
 
+fn view_of<'a>(
+    exchange_name: &'a str,
+    market: &'a Market,
+    remaining_native: &'a dyn Fn(&Order) -> Option<f64>,
+) -> StoreView<'a> {
+    StoreView {
+        exchange_name,
+        orders: &[],
+        positions: &[],
+        positions_loaded: true,
+        positions_complete: true,
+        orders_loaded: true,
+        market: Some(market),
+        live_book: None,
+        remaining_native,
+    }
+}
+
 // TS: placementAmountOf — the native size in the order's own unit, None where it cannot convert
 #[test]
 fn converts_a_placement_amount() {
+    let market = market();
     let order = sized("a", 2.0, 58_000.0);
-    assert_eq!(placement_amount_of(&order, None, 3.0), Some(3.0));
-    assert_eq!(placement_amount_of(&order, Some(0.0), 3.0), None);
-    let converted = placement_amount_of(&order, Some(4.0), 3.0).unwrap();
+    let none = |_: &Order| None;
+    assert_eq!(
+        placement_amount_of(&view_of("bybit", &market, &none), &order, 3.0),
+        Some(3.0)
+    );
+    let zero = |_: &Order| Some(0.0);
+    assert_eq!(
+        placement_amount_of(&view_of("bybit", &market, &zero), &order, 3.0),
+        None
+    );
+    let four = |_: &Order| Some(4.0);
+    let converted = placement_amount_of(&view_of("bybit", &market, &four), &order, 3.0).unwrap();
     assert_eq!(
         converted,
         number_from_string(&js_to_precision(3.0 * 2.0 / 4.0, 12.0).unwrap())
+    );
+    assert_eq!(
+        placement_amount_of(&view_of("bybit", &market, &four), &order, f64::NAN),
+        None
+    );
+}
+
+// TEAL-866: KuCoin Futures rows keep base amounts, but its replacement takes total contracts
+#[test]
+fn a_kucoin_resize_is_total_contracts_with_the_filled_ones() {
+    // XBTUSDTM: 0.001 BTC a contract; a stop of 12 contracts, 2 filled, 10 (0.01 BTC) left
+    let market = Market {
+        contract_size: Some(0.001),
+        ..market()
+    };
+    let order = Order {
+        amount: 0.012,
+        filled: 0.002,
+        ..sized("k", 0.01, 58_000.0)
+    };
+    let ten = |_: &Order| Some(10.0);
+    let view = view_of("kucoin", &market, &ten);
+    // two contracts left is a total of four; the ratio sent 0.002, which KuCoin reads as contracts
+    let total = placement_amount_of(&view, &order, 2.0).unwrap();
+    assert!((total - 4.0).abs() < 1e-9, "{total}");
+    let unfilled = Order {
+        filled: 0.0,
+        ..order.clone()
+    };
+    assert_eq!(placement_amount_of(&view, &unfilled, 2.0), Some(2.0));
+    let unknown = Market {
+        contract_size: None,
+        ..market.clone()
+    };
+    assert_eq!(
+        placement_amount_of(&view_of("kucoin", &unknown, &ten), &order, 2.0),
+        None
     );
 }
 

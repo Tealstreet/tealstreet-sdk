@@ -327,6 +327,9 @@ background task — list with [`chasers`](#chasers), kill with `kill <id>`.
 | `chase cancel`                       | Stop newest active chaser + cancel rest order |
 | `chase cancel keep`                  | Stop chaser but leave the order in book       |
 
+If Phemex refuses a cancel because trading is busy, the CLI shows the affected
+order IDs. Check Open Orders and cancel any that are still resting.
+
 Source: `ChaseCommand.ts`.
 
 ---
@@ -726,6 +729,9 @@ Stops monitors, listener, exchanges, then `process.exit(0)`.
 | `account enable acc1 acc2`       | Start streaming for named accounts |
 | `account enable --all`           | Start streaming for every account  |
 | `account disable acc1` / `--all` | Stop streaming                     |
+
+Disabling a Phemex account stops its scheduled TWAPs and blocks new orders
+while the CLI finishes chaser cleanup. Check any orders named in a warning.
 
 Source: `AccountCommand.ts`.
 
