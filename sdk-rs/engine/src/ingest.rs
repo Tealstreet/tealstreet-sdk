@@ -234,6 +234,7 @@ impl ReadCovers {
 pub fn unload_account(store: &mut Store) {
     store.set_loaded(|bits| {
         bits.orders = false;
+        bits.orders_stale = false;
         bits.positions = false;
         bits.positions_complete = false;
         bits.balance = false;
@@ -738,6 +739,7 @@ fn orders(
             conditional_order_price: present(column(10)),
             reject_reason: optional(&REJECT, flags >> 4)?,
             native_algo: tp_sl & word::NATIVE_ALGO != 0,
+            stop_loss_absent: tp_sl & word::STOP_LOSS_ABSENT != 0,
         };
         orders.push(Order {
             id: strings.required(id)?.to_owned(),
@@ -761,7 +763,8 @@ fn orders(
             extra: (extra != OrderExtra::default()).then_some(extra),
         });
     }
-    store.set_orders(orders);
+    // Rows alone do not end a gap: the producer says so in the STATUS it sends with it.
+    store.set_orders_part(orders, None);
     Ok(())
 }
 
@@ -1021,6 +1024,7 @@ fn status(
     store.set_loaded(|bits| {
         bits.balance = has(loaded_flag::BALANCE);
         bits.orders = has(loaded_flag::ORDERS);
+        bits.orders_stale = bits.orders && has(loaded_flag::ORDERS_STALE);
         bits.tickers = has(loaded_flag::TICKERS);
         bits.positions = has(loaded_flag::POSITIONS);
         bits.positions_complete = bits.positions && has(loaded_flag::POSITIONS_COMPLETE);
@@ -1184,6 +1188,49 @@ pub(crate) mod tests {
         source.invalidate_positions();
         ingest(&mut source, &mut state, &mut target, false);
         assert!(!target.positions_complete());
+    }
+
+    /// TEAL-933: rows that change during a gap travel without proof that the list is whole again.
+    #[test]
+    fn stale_orders_round_trip_and_rows_alone_do_not_clear_them() {
+        let (mut source, mut target) = (Store::default(), Store::default());
+        let mut state = IngestState::default();
+        source.mark_orders_stale(0.);
+        assert!(!source.loaded().orders_stale, "nothing to be stale");
+        source.set_orders(Vec::new());
+        ingest(&mut source, &mut state, &mut target, true);
+        assert!(target.loaded().orders && !target.loaded().orders_stale);
+        source.mark_orders_stale(0.);
+        ingest(&mut source, &mut state, &mut target, false);
+        assert!(target.loaded().orders && target.loaded().orders_stale);
+        source.upsert_order(crate::model::Order {
+            id: "gap".into(),
+            parent_id: None,
+            status: crate::model::OrderStatus::Open,
+            symbol: "BTCUSDT".into(),
+            kind: crate::model::OrderType::Limit,
+            side: crate::model::OrderSide::Buy,
+            price: 90.0,
+            amount: 1.0,
+            filled: 0.0,
+            remaining: 1.0,
+            reduce_only: false,
+            close: None,
+            client_order_id: None,
+            time_in_force: None,
+            last_update: 1.0,
+            trigger_type: None,
+            take_profit: None,
+            stop_loss: None,
+            extra: None,
+        });
+        ingest(&mut source, &mut state, &mut target, false);
+        assert_eq!(target.orders().len(), 1);
+        assert!(target.loaded().orders_stale);
+        assert!(round_trip(&source).0.loaded().orders_stale);
+        source.set_orders(Vec::new());
+        ingest(&mut source, &mut state, &mut target, false);
+        assert!(target.loaded().orders && !target.loaded().orders_stale);
     }
 
     /// Copy of `frame` keeping only `kinds` and its string table, as a split route sends it.
@@ -2554,6 +2601,55 @@ pub(crate) mod tests {
             assert_eq!(encoded & 0xffff, 0);
         }
         assert_eq!(word::stop_scope(3 << word::STOP_SCOPE_SHIFT), None);
+    }
+
+    /// TEAL-963: bit 19 carries a venue's "no stop-loss" both ways, and a priced stop-loss
+    /// outranks it, so no reader sees both.
+    #[test]
+    fn stop_loss_absence_round_trips_and_yields_to_a_stop_price() {
+        use crate::model::{OrderExtra, OrderStatus, OrderType, order_trigger_word as word};
+        let row = |id: &str, stop_loss| {
+            let mut order = crate::model::CancelOrderRef {
+                id: id.into(),
+                symbol: "BTCUSDT".into(),
+            }
+            .limit_stand_in();
+            order.stop_loss = stop_loss;
+            order.extra = Some(OrderExtra {
+                stop_loss_absent: true,
+                ..OrderExtra::default()
+            });
+            order
+        };
+        let mut leg = row("legged__stop_loss", None);
+        (leg.parent_id, leg.kind, leg.extra) = (Some("legged".into()), OrderType::StopLoss, None);
+        let mut gone = row("cleared__stop_loss", None);
+        (gone.parent_id, gone.kind, gone.extra) =
+            (Some("cleared".into()), OrderType::StopLoss, None);
+        gone.status = OrderStatus::Canceled;
+        let mut source = Store::default();
+        source.set_orders(vec![
+            row("bare", None),
+            row("priced", Some(90.0)),
+            row("legged", None),
+            leg,
+            row("cleared", None),
+            gone,
+        ]);
+        let (store, _) = round_trip(&source);
+        let absent = |id: &str| {
+            let extra = store.order(id).unwrap().extra.as_ref();
+            extra.is_some_and(|extra| extra.stop_loss_absent)
+        };
+        assert!(absent("bare"));
+        assert!(!absent("priced"));
+        // a working leg is a stop until a census removes it; a cancelled one is not
+        assert!(!absent("legged"));
+        assert!(absent("cleared"));
+        assert_eq!(store.order("priced").unwrap().stop_loss, Some(90.0));
+        let encoded = word::encode(source.orders()[0].extra.as_ref().unwrap());
+        assert_eq!(encoded, word::STOP_LOSS_ABSENT);
+        assert_eq!(word::stop_scope(encoded), None);
     }
 
     #[test]

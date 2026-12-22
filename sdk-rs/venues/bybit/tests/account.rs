@@ -3335,6 +3335,88 @@ fn a_rejected_row_on_another_market_releases_the_fence() {
     h.take("/v5/order/create-batch");
 }
 
+/// TEAL-934: a read that left the uncertain order's market out (its rows changed
+/// while the read was out, so the commit refused it) proves nothing there and
+/// keeps that market's fence; the markets it did cover are released.
+#[test]
+fn a_read_that_refused_the_uncertain_market_keeps_its_fence() {
+    let mut h = ready();
+    place(
+        &mut h,
+        31,
+        vec![
+            limit("BTCUSDT", OrderSide::Buy, 0.01, 90000.0),
+            limit("ETHUSDT", OrderSide::Buy, 0.1, 3000.0),
+        ],
+    );
+    let first = h.take("/v5/order/create-batch").id;
+    h.event(Event::HttpFailed {
+        request: first,
+        error: "connection reset",
+    });
+    assert!(h.has_request("/v5/order/realtime"));
+    h.advance(1.0);
+    h.message(
+        "/v5/private",
+        r#"{"topic":"order","data":[{"category":"linear","symbol":"BTCUSDT","orderId":"other","side":"Buy","orderType":"Limit","orderStatus":"New","price":"50000","qty":"0.01","leavesQty":"0.01","cumExecQty":"0","updatedTime":"1672364262457"}]}"#,
+    );
+    while h.has_request("/v5/order/realtime") {
+        let read = h.take("/v5/order/realtime");
+        h.reply(
+            read.id,
+            200,
+            r#"{"retCode":0,"retMsg":"OK","result":{"category":"linear","list":[]}}"#,
+        );
+    }
+    place(
+        &mut h,
+        32,
+        vec![limit("BTCUSDT", OrderSide::Buy, 0.01, 90000.0)],
+    );
+    place(
+        &mut h,
+        33,
+        vec![limit("ETHUSDT", OrderSide::Buy, 0.1, 3000.0)],
+    );
+    // Past the write pacing, so only the fence can hold a placement back.
+    h.advance(5_000.0);
+    let mut sent = Vec::new();
+    while h.has_request("/v5/order/create-batch") {
+        let request = h.take("/v5/order/create-batch");
+        sent.push(body(&request).to_owned());
+        h.reply(
+            request.id,
+            200,
+            r#"{"retCode":10001,"retMsg":"params error","result":{},"retExtInfo":{},"time":1}"#,
+        );
+    }
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("ETHUSDT"), "{sent:?}");
+    assert!(
+        h.result(32).is_some_and(Result::is_err),
+        "{:?}",
+        h.result(32)
+    );
+    // The left-out market is read again, and a read that covers it lifts the fence.
+    for _ in 0..20 {
+        h.advance(1_000.0);
+        while h.has_request("/v5/order/realtime") {
+            let read = h.take("/v5/order/realtime");
+            h.reply(
+                read.id,
+                200,
+                r#"{"retCode":0,"retMsg":"OK","result":{"category":"linear","list":[]}}"#,
+            );
+        }
+    }
+    place(
+        &mut h,
+        34,
+        vec![limit("BTCUSDT", OrderSide::Buy, 0.01, 90000.0)],
+    );
+    h.take("/v5/order/create-batch");
+}
+
 #[test]
 fn a_null_order_list_is_an_empty_read_and_releases_the_fence() {
     let mut h = ready();
@@ -5597,4 +5679,56 @@ fn a_wallet_reply_keeps_its_own_send_time_when_a_follow_up_read_goes_out() {
             .replace(r#""unrealisedPnl":"10""#, r#""unrealisedPnl":"20""#),
     );
     assert_balance(&h, (1000.5, 20.0, 100.0, 925.5));
+}
+
+/// TEAL-933: an order update during the list after a reconnect drops that market from the list.
+#[test]
+fn a_list_refused_for_one_market_after_a_reconnect_is_read_again() {
+    const SUBSCRIBED: &str = r#"{"success":true,"ret_msg":"","op":"subscribe"}"#;
+    let mut h = ready();
+    let answer = |h: &mut Harness| {
+        while !h.requests.is_empty() {
+            let request = h.requests.remove(0);
+            let body = if request.url.contains("wallet-balance") {
+                WALLET
+            } else {
+                EMPTY_LIST
+            };
+            h.reply(request.id, 200, body);
+        }
+    };
+    h.message("/v5/private", SUBSCRIBED);
+    answer(&mut h);
+    let old = h.socket("/v5/private").unwrap();
+    h.event(Event::WsClosed {
+        socket: old,
+        code: 1006,
+    });
+    h.advance(2_000.);
+    answer(&mut h);
+    let socket = h.socket("/v5/private").unwrap();
+    assert_ne!(socket, old);
+    h.event(Event::WsOpened { socket });
+    h.message(
+        "/v5/private",
+        r#"{"success":true,"ret_msg":"","op":"auth"}"#,
+    );
+    h.message("/v5/private", SUBSCRIBED);
+    assert!(h.has_request("/v5/order/realtime"));
+    h.message(
+        "/v5/private",
+        &order_frame("New", "0", "0.002", "EC_NoError"),
+    );
+    answer(&mut h);
+    assert!(h.engine.store().loaded().orders_stale);
+    for _ in 0..4 {
+        h.message(
+            "/v5/private",
+            r#"{"success":true,"ret_msg":"pong","op":"ping"}"#,
+        );
+        h.advance(5_000.);
+        answer(&mut h);
+    }
+    assert_eq!(h.socket("/v5/private"), Some(socket), "never reconnected");
+    assert!(!h.engine.store().loaded().orders_stale);
 }
