@@ -961,3 +961,32 @@ fn orderly_stop_fill_settling_after_newer_closes_stays_published() {
     settled_stop(&mut engine, socket, 2, 5);
     assert!(!published(&engine, "600"));
 }
+
+#[test]
+fn orderly_stop_fills_retired_together_keep_the_late_closure() {
+    let (mut engine, socket) = ready_with(ORDER, "[]", POSITIONS);
+    let stop = |group: u64, at: u64| {
+        format!(
+            r#"{{"topic":"algoexecutionreportv2","ts":{at},"data":{{"algoOrderId":{},"rootAlgoOrderId":{group},"symbol":"PERP_BTC_USDC","algoType":"STOP_LOSS","algoStatus":"FILLED","side":"SELL","triggerPrice":49000,"quantity":1,"executedQuantity":1,"executedPrice":49000,"tradeId":{}}}}}"#,
+            group + 1,
+            group + 1
+        )
+    };
+    let leg = |status: &str, at: u64| {
+        format!(
+            r#"{{"topic":"algoexecutionreportv2","ts":{at},"data":{{"algoOrderId":802,"rootAlgoOrderId":800,"symbol":"PERP_BTC_USDC","algoType":"TAKE_PROFIT","algoStatus":"{status}","side":"SELL","triggerPrice":52000,"quantity":1}}}}"#
+        )
+    };
+    ws(&mut engine, socket, &leg("NEW", 3000));
+    ws(&mut engine, socket, &stop(800, 3100));
+    stream_position(&mut engine, socket, 3200, 0, 1);
+    ws(&mut engine, socket, &stop(900, 3300));
+    stream_position(&mut engine, socket, 3500, 0, 2);
+    ws(&mut engine, socket, &stop(910, 3600));
+    ws(&mut engine, socket, &leg("CANCELLED", 3650));
+    stream_position(&mut engine, socket, 3700, 0, 3);
+    let groups = engine.store().filled_stop_groups().unwrap();
+    let mut ids: Vec<_> = groups.iter().map(|g| g.group_id.as_str()).collect();
+    ids.sort();
+    assert_eq!(ids, ["800", "900", "910"]);
+}

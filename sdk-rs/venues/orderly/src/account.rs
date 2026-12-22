@@ -2108,12 +2108,19 @@ impl Orderly {
                 }
             }
         }
+        let mut retiring = Vec::new();
         for ((fill, kept), closure) in fills.into_iter().zip(keep).zip(closures) {
             if kept {
                 self.account.stop_fills.push_back(fill);
             } else {
-                self.account.retired_stop_fills.retire(&fill, closure);
+                retiring.push((fill, closure));
             }
+        }
+        // Newest close first, so an older closure retired in the same pass joins that batch.
+        retiring
+            .sort_by_key(|(fill, closure)| std::cmp::Reverse(closure.as_ref().and(fill.closed_at)));
+        for (fill, closure) in retiring {
+            self.account.retired_stop_fills.retire(&fill, closure);
         }
     }
 
@@ -2145,7 +2152,7 @@ impl Orderly {
             else {
                 continue;
             };
-            // Keep the close that first settled it: retired closures are grouped by it.
+            // Keep the close that first settled it; retirement orders a pass by it.
             if fill.closed_at.is_some_and(|close_at| close_at >= at) {
                 continue;
             }
