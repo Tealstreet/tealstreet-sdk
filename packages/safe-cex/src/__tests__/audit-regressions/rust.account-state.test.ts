@@ -862,6 +862,25 @@ describe('Rust native current-account reads', () => {
     expect(error).not.toHaveBeenCalled();
   });
 
+  it('warns once and rejects a placement refused by the Phemex trading cap', async () => {
+    const r = fixture('phemex', loaded, false);
+    await r.start();
+    const message = 'Too many requests are in progress for Phemex trading. Your request was not sent. Try again shortly.';
+    const detail = { message, kind: 'rateLimited', outcome: 'notSent', causeCode: 'PHEMEX_TRADING_CAPACITY' };
+    const command = vi.spyOn(r.native, 'command').mockImplementation((json) =>
+      JSON.stringify([{ op: 'done', command: JSON.parse(json).command, error: message, detail }]),
+    );
+    const error = vi.fn();
+    const warning = vi.fn();
+    r.exchange.on('error', error);
+    r.exchange.on('warning', warning);
+    const opts = { symbol: 'BTCUSDT', side: OrderSide.Buy, type: OrderType.Market, amount: 1 };
+    await expect(r.exchange.placeOrders([opts])).rejects.toMatchObject(detail);
+    expect(command).toHaveBeenCalledTimes(1);
+    expect(error).not.toHaveBeenCalled();
+    expect(warning).toHaveBeenCalledExactlyOnceWith(message);
+  });
+
   it('forces an algo error past the gates that drop errors on a down stream', async () => {
     const r = fixture();
     await r.start();
