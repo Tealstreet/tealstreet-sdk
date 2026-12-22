@@ -3509,6 +3509,12 @@ impl Session {
             }
         }
         if let Some(user) = &self.identity.user {
+            let resumable = self.identity.resumable && !self.moved;
+            self.registry.owe_closing_joiner_fee_stops(
+                self.socket,
+                user,
+                resumable.then_some(self.resume_id.as_str()),
+            );
             self.registry.park(self.resume_id.clone(), user, parked);
             self.registry
                 .bind_resume_proof(&self.resume_id, &self.resume_proof);

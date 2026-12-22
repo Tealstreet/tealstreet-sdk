@@ -1604,6 +1604,102 @@ async fn a_fee_release_claims_nothing_for_the_park_its_session_resumed_from() {
         .await;
 }
 
+/// Stop frames carrying `text` each capture received.
+fn stops(frames: &[&Arc<Mutex<Vec<String>>>], text: &str) -> usize {
+    frames
+        .iter()
+        .map(|frames| {
+            frames
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|frame| frame.contains(text))
+                .count()
+        })
+        .sum()
+}
+
+/// The retired account's fee stop, reported by its algo host once it settles.
+fn report_fee_stop(
+    account: &Account,
+    inbox: &mut mpsc::UnboundedReceiver<crate::algos::AlgoInput>,
+    text: &str,
+) {
+    assert!(
+        std::iter::from_fn(|| inbox.try_recv().ok())
+            .any(|input| matches!(input, crate::algos::AlgoInput::DisposeKeepingOrders { .. })),
+        "the fee retirement keeps resting orders"
+    );
+    account.running.test_publish_fee_stop(text.into());
+}
+
+/// The holders of `account` the fee-stop tests count: socket 8 with two labels and the
+/// acting socket 9 with one, each label on its own output.
+fn hold_two_sockets(account: &Account) -> [Arc<Mutex<Vec<String>>>; 3] {
+    let held = [capture(), capture(), capture()];
+    for ((socket, label), (outbox, _)) in [(8, "acct"), (8, "acct-copy"), (9, "acct")]
+        .into_iter()
+        .zip(&held)
+    {
+        let live = Live {
+            outbox: outbox.clone(),
+            token: None,
+        };
+        assert_eq!(
+            account.hold_requested(socket, live, label, None),
+            HoldOutcome::Held
+        );
+    }
+    held.map(|(_, frames)| frames)
+}
+
+/// The Cosigned-choice site tells each holding socket once, however many labels it holds,
+/// and the releasing socket once, though it also holds the account.
+#[tokio::test]
+async fn a_fee_release_tells_each_holding_socket_its_stop_once() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let mut fixture = upgraded(&registry);
+            let account = fixture.account.clone();
+            let [first, copy, releasing] = hold_two_sockets(&account);
+            let (outbox, joining) = capture();
+            assert!(
+                registry
+                    .release_delegated(&account, 9, outbox, BuilderFeePolicy::new(true, 40))
+                    .unwrap()
+            );
+            report_fee_stop(&account, &mut fixture.inbox, "fee-stop-probe");
+            assert_eq!(stops(&[&first, &copy], "fee-stop-probe"), 1);
+            assert_eq!(stops(&[&releasing, &joining], "fee-stop-probe"), 1);
+            assert_eq!(stops(&[&fixture.phone], "fee-stop-probe"), 1);
+        })
+        .await;
+}
+
+/// The publish site tells each holding socket once, however many labels it holds, and
+/// the joining socket once, though it resumed onto the retired account first.
+#[tokio::test]
+async fn a_fee_rebuild_tells_each_holding_socket_its_stop_once() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let mut fixture = upgraded(&registry);
+            let account = fixture.account.clone();
+            let [first, copy, resumed] = hold_two_sockets(&account);
+            let _exempt =
+                BuilderFeeExemptSocket::mark(&registry, 9, BuilderFeePolicy::new(true, 40));
+            let (joined, joining) = cosigned_join(&registry, &init(false), 9).await;
+            let joined = joined.unwrap();
+            assert!(!Arc::ptr_eq(&joined, &account), "a fee change rebuilds");
+            report_fee_stop(&account, &mut fixture.inbox, "fee-stop-probe");
+            assert_eq!(stops(&[&first, &copy], "fee-stop-probe"), 1);
+            assert_eq!(stops(&[&resumed, &joining], "fee-stop-probe"), 1);
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
 fn writes_auto_stop(account: &Account) -> bool {
     account.holders.lock().unwrap().client_writes_auto_stop()
 }

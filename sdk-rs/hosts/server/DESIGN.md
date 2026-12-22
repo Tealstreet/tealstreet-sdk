@@ -1586,7 +1586,10 @@ Sessions and resume (same semantics as today):
   Claims follow the registry key, not the build fingerprint, since a device parked
   on DELEGATED may return as COSIGNED. A session whose own init retires the
   account is told through its joining output, so the park it resumed from claims
-  nothing, however many sockets retry that resume ID. A holder that parks before
+  nothing, however many sockets retry that resume ID. That joining (or Cosigned-choice
+  releasing) socket is recorded per retirement; if it closes resumably before the
+  retired host reports, its session is owed the stop under its own resume ID, since
+  the output it would be told through is closing. A holder that parks before
   the retired host reports is owed the stop then; live holders are told under the
   same lock, so a parking holder is never in neither set. Live holders are told
   once per socket, however many labels it holds.

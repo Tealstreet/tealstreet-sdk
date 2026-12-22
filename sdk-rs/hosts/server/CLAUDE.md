@@ -225,7 +225,7 @@ A confirmed fee change requires a rebuild. If the request requires an in-place
 return, the host refuses the transition. Otherwise the rebuild reports stopped
 algos and leaves resting orders at the venue.
 - Phase 1 accepts a gap in hosted control before the successor is ready because fee changes are rare. The fence stops new enqueues, notices reach holders, and resting orders stay at the venue.
-- Parked sessions' fee-stop claims are taken in `InitAttempt::publish` (or `release_delegated` for a Cosigned choice) before the successor is visible. Do not move the claim to stop time: a session back on the successor first, or a park expiring, would lose it. `DESIGN.md` -> "Builder-fee stops owe each parked session separately".
+- Parked sessions' fee-stop claims are taken in `InitAttempt::publish` (or `release_delegated` for a Cosigned choice) before the successor is visible. Do not move the claim to stop time: a session back on the successor first, or a park expiring, would lose it. The session whose init or Cosigned choice caused the retirement is owed it when its socket closes before the report (`Registry::owe_closing_joiner_fee_stops`). `DESIGN.md` -> "Builder-fee stops owe each parked session separately".
 - A proved fee rebuild that keeps delegation retains the hosted signer. Later COSIGNED return uses the normal rebuild path because that successor has no browser signer link.
 
 On an in-place return:

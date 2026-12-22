@@ -1440,6 +1440,9 @@ struct InitAttempt<'a> {
     notices: &'a Notices,
     /// The resume ID the publishing init's session resumed from; set before `publish`.
     joining_resumed_from: Option<String>,
+    /// The publishing init's socket, told a fee retirement it causes through its output.
+    joining_socket: Option<u64>,
+    fee_stop_joiners: &'a FeeStopJoiners,
     /// A DELEGATED claim: the bar its `ProbePermit` saw on arrival (`None`: no bar).
     /// It lifts only that bar; one set after it arrived is a newer choice and wins.
     claim: Option<Option<tokio::time::Instant>>,
@@ -1557,6 +1560,9 @@ impl InitAttempt<'_> {
                 current,
                 self.joining_resumed_from.as_deref(),
             );
+            if let Some(socket) = self.joining_socket {
+                note_fee_stop_joiner(self.fee_stop_joiners, socket, current);
+            }
             current.handle.begin_disposal(DisposalCause::Replaced);
             current.running.fence_algo_commands();
             current
@@ -1657,6 +1663,7 @@ pub struct Registry {
     blofin_broker_sockets: Mutex<HashMap<u64, String>>,
     /// The resume ID each open socket resumed from, while it lives.
     resumed_from_sockets: Mutex<HashMap<u64, String>>,
+    fee_stop_joiners: FeeStopJoiners,
     /// The last forced-reset repair of each (user, account, topic) in this process.
     repairs: Mutex<HashMap<(String, String, String), std::time::Instant>>,
     /// AGT-37 box -> gateway lane; `None` emits nothing and arms no timer.
@@ -1963,6 +1970,23 @@ fn release_fee_stop_claim(notices: &Notices, account: &Account) {
             &crate::algos::Kept::default(),
         );
     }
+}
+
+/// Fee retirements each socket is told only through its own joining or releasing output.
+type FeeStopJoiners = Mutex<HashMap<u64, Vec<std::sync::Weak<Account>>>>;
+
+/// Records that `socket` hears `retired`'s claimed fee stop live: if it parks before the
+/// retired host reports, that output is closing, so `park` owes the stop to its session.
+fn note_fee_stop_joiner(joiners: &FeeStopJoiners, socket: u64, retired: &Arc<Account>) {
+    let mut joiners = joiners.lock().unwrap();
+    joiners.retain(|_, retired| {
+        retired.retain(|account| account.strong_count() > 0);
+        !retired.is_empty()
+    });
+    joiners
+        .entry(socket)
+        .or_default()
+        .push(Arc::downgrade(retired));
 }
 
 /// Claims a builder-fee stop for every session parked on `account`, before its
@@ -2520,6 +2544,7 @@ impl Registry {
             builder_fee_policies: Mutex::default(),
             blofin_broker_sockets: Mutex::default(),
             resumed_from_sockets: Mutex::default(),
+            fee_stop_joiners: Mutex::default(),
             repairs: Mutex::default(),
             host_notify: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -3019,6 +3044,8 @@ impl Registry {
             parked: &self.parked,
             notices: &self.notices,
             joining_resumed_from: None,
+            joining_socket: None,
+            fee_stop_joiners: &self.fee_stop_joiners,
             claim: None,
             key,
             authority,
@@ -3545,6 +3572,7 @@ impl Registry {
             });
         }
         attempt.joining_resumed_from = self.resumed_from(holder);
+        attempt.joining_socket = Some(holder);
         let replaced = match attempt.publish(&self.accounts, &account) {
             Ok(replaced) => replaced,
             Err(error) => {
@@ -4580,6 +4608,7 @@ impl Registry {
                     account,
                     self.resumed_from(holder).as_deref(),
                 );
+                note_fee_stop_joiner(&self.fee_stop_joiners, holder, account);
                 account.handle.begin_disposal(DisposalCause::Removed);
                 account.running.fence_algo_commands();
             }
@@ -5340,6 +5369,29 @@ impl Registry {
             .unwrap()
             .keys()
             .any(|(holder, _)| holder == user)
+    }
+
+    /// A closing socket's fee retirements it was told of only live: one whose host has not
+    /// reported is owed to its session under `resume_id`, or to no one if it cannot resume.
+    pub(crate) fn owe_closing_joiner_fee_stops(
+        &self,
+        socket: u64,
+        user: &str,
+        resume_id: Option<&str>,
+    ) {
+        let retired = self.fee_stop_joiners.lock().unwrap().remove(&socket);
+        let Some(resume_id) = resume_id else {
+            return;
+        };
+        for account in retired
+            .into_iter()
+            .flatten()
+            .filter_map(|account| account.upgrade())
+        {
+            if account.user == user {
+                self.owe_parking_fee_stop(&account, resume_id);
+            }
+        }
     }
 
     /// Moves a closing socket's private accounts under `resume_id` for the grace
@@ -8026,6 +8078,52 @@ pub(crate) mod tests {
                         owed,
                         "{resume}"
                     );
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_joiner_closing_before_its_fee_report_is_owed_the_stop_once() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = registry();
+                for (resume, close_first, resumable, owed) in [
+                    ("closed-early", true, true, true),
+                    ("closed-late", false, true, false),
+                    ("not-resumable", true, false, false),
+                ] {
+                    let (account, _algos) = held_account();
+                    // The joining socket 9 is told through its own output, so no park claims.
+                    let _accounts = registry.accounts.lock().unwrap();
+                    claim_fee_stop_for_parked(&registry.parked, &registry.notices, &account, None);
+                    note_fee_stop_joiner(&registry.fee_stop_joiners, 9, &account);
+                    drop(_accounts);
+                    let report = registry.keep_fee_stop_for_parked(&account, None);
+                    let close = || {
+                        registry.owe_closing_joiner_fee_stops(9, "u", resumable.then_some(resume))
+                    };
+                    if close_first {
+                        close();
+                        report("stopped".into());
+                    } else {
+                        report("stopped".into());
+                        close();
+                    }
+                    assert_eq!(
+                        registry
+                            .take_notice("u", "acct", &account.fingerprint, Some(resume))
+                            .is_some(),
+                        owed,
+                        "{resume}"
+                    );
+                    assert!(
+                        registry
+                            .take_notice("u", "acct", &account.fingerprint, Some(resume))
+                            .is_none(),
+                        "{resume} is told once"
+                    );
+                    assert!(registry.fee_stop_joiners.lock().unwrap().is_empty());
                 }
             })
             .await;

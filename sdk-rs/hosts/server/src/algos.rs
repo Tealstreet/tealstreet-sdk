@@ -459,6 +459,12 @@ impl Running {
         }
     }
 
+    /// The retired host's final report, as the host publishes it on settling.
+    #[cfg(test)]
+    pub(crate) fn test_publish_fee_stop(&self, kept: Kept) {
+        self.publish_fee_stop(kept);
+    }
+
     fn publish_fee_stop(&self, kept: Kept) {
         let mut handover = self.release_handover.lock().unwrap();
         if handover.final_stop.is_some() {
