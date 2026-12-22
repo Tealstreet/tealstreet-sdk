@@ -5603,3 +5603,17 @@ bitunix and blofin have 5,615 B, 6,097 B and 9,264 B left.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | combined | 19942674 | 19942400 | 19953664 | 10990 | `77d1f2e1a4fffd3f4903952fe103234e924b6fbbe06353be9c04812ec930d900` |
+
+## 2026-12-22 — TEAL-930 order outcomes after the command deadline (#4477)
+
+Commit `a7c33702532`, built by CI as merge `f88ba37f4332`, measured by its own CI family artifacts
+(run 51055635684). BloFin, Derive and Orderly are 1,502 B, 1,369 B and 1,656 B larger than on master.
+The growth is attributed to the shared exec crate reporting what is known when a command runs out of
+time; it was not measured separately. The later commits change only the native host. Rule 17 adds the
+10,240 B reserve and rounds up to a KiB. Other families passed their caps and are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| blofin | 2427870 | 2426880 | 2438144 | 10274 | `864256ad307a92d877a728d441fda49f22b0d96f28db0b8f2683be893d99c3c3` |
+| derive | 2188676 | 2188288 | 2199552 | 10876 | `00af2a22b2a0ffe8bf9af1e076ed3ccb63e983271a67f0e3c972c102a8c647ea` |
+| orderly | 2036123 | 2034688 | 2046976 | 10853 | `cefd1951424cf199a03054e3a2607858fb9cf160f365ba1475fbe7a79a8bdf9c` |
