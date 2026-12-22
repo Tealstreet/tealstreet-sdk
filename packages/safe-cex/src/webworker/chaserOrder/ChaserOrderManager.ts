@@ -994,7 +994,13 @@ export class ChaserOrderManager {
 
   private async cancelChaseOrders(instance: ChaserOrderInstance, orders: Order[]) {
     const exchange = instance.exchange;
-    const pending = orders.filter((order) => !instance.capacityRefusedCancelIds.has(order.id));
+    // An order the store already shows ended needs no cancel, and is never reported possibly open.
+    const ended = new Set(
+      exchange.store.orders
+        .filter((order) => order.status === OrderStatus.Closed || order.status === OrderStatus.Canceled)
+        .map((order) => order.id),
+    );
+    const pending = orders.filter((order) => !instance.capacityRefusedCancelIds.has(order.id) && !ended.has(order.id));
     if (!pending.length || exchange.isDisposed) return;
     try {
       await exchange.cancelOrders(pending);

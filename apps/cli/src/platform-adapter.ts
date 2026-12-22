@@ -335,15 +335,20 @@ export function createStandalonePlatformAdapter(): StandalonePlatformAdapter {
 
     async stopExchange(exchange: ExchangeLike): Promise<void> {
       const phemex = exchange.name === 'phemex';
+      // Admission closes synchronously, before any TWAP timer can fire again.
+      const admissionClosed = phemex ? exchange.stopAcceptingNewOrders?.() : undefined;
       if (phemex) {
-        exchange.stopAcceptingNewOrders?.();
         for (const twap of twapManager.runningTwaps.values()) {
           if (twap.exchange === exchange) void twap.terminate();
         }
       }
       try {
         const cleanup = chaserOrderManagerInstance.cleanupExchange(exchange as Exchange);
-        if (phemex) await cleanup;
+        // Dispose only after both settle, so a failure cannot cut chaser cleanup short.
+        if (phemex) {
+          const settled = await Promise.allSettled([admissionClosed, cleanup]);
+          for (const result of settled) if (result.status === 'rejected') throw result.reason;
+        }
       } finally {
         exchange.dispose?.();
       }

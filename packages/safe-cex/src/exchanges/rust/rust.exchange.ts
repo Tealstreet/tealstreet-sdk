@@ -3667,9 +3667,11 @@ export class RustEngineExchange extends BaseExchange {
     throw new ExchangeError(message, { message, kind: 'invalidInput', outcome: 'notSent' });
   }
 
-  /** Stop placements and amendments while the connection is still available for cleanup. */
-  stopAcceptingNewOrders = (): void => {
+  /** Stop placements and amendments while the connection is still available for cleanup.
+   * A mirror closes its own admission at once and the worker's engine, which sends the writes. */
+  stopAcceptingNewOrders = async (): Promise<void> => {
     this.acceptingNewOrders = false;
+    if (this.routesToWorker) await this.callWorker('stopAcceptingNewOrders');
   };
 
   private assertAcceptingNewOrders(): void {

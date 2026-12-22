@@ -886,6 +886,14 @@ impl ChaserBook {
             } else {
                 #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
                 if chase.is_stopped() && chase.has_capacity_refused_cancel() {
+                    // The answer outruns the frame that ends the row: wait for it before warning.
+                    let mut waited = 0;
+                    while waited < ROW_CLOSE_WAIT_MS
+                        && !ids.iter().all(|id| self.known_closed(chase, id))
+                    {
+                        self.cx.sleep_ms(ROW_CLOSE_POLL_MS).await;
+                        waited += ROW_CLOSE_POLL_MS;
+                    }
                     let unconfirmed: Vec<_> = ids
                         .iter()
                         .filter(|id| !self.known_closed(chase, id))
