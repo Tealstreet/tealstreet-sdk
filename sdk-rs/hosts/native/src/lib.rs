@@ -72,6 +72,8 @@ pub enum HostEvent {
     HttpEnd(RequestId),
     HttpFailed(RequestId, String),
     HttpBudgetRefused(RequestId),
+    /// An unmanaged write lost its command's send authority before the final handoff.
+    HttpNotSent(RequestId, &'static str),
     HttpPrepared(
         safe_cex_engine::request_context::Preparation,
         Result<Box<dyn PreparedHttp>, HttpPrepareError>,
@@ -553,6 +555,12 @@ impl<V: Venue, T: Transport> Host<V, T> {
             HostEvent::HttpBudgetRefused(request) => {
                 engine.legacy_http_budget_refused(now, request, transport::REQUEST_BUDGET_MESSAGE)
             }
+            HostEvent::HttpNotSent(request, message) => engine.legacy_http_not_sent(
+                now,
+                request,
+                safe_cex_engine::request_context::Error::Revoked,
+                VenueError::new(message),
+            ),
             HostEvent::HttpFailed(request, error) => engine.handle(
                 now,
                 Event::HttpFailed {

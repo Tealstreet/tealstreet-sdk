@@ -2027,11 +2027,19 @@ EXEC reply describe the known effects and any skipped steps. Partial order IDs
 are retained as reconciliation evidence. Break-even warns
 of missing protection if the old stops may have been removed and the new stop
 was unsent or unconfirmed. The initiating guard follows queued commands to
-managed native release, including sequential batches and nuke cleanup cancels.
+the final native send, including sequential batches and nuke cleanup cancels.
 Direct HTTP and HOW recheck the guard when the send begins. Exchange replies
-can still settle released work. Legacy venue writes without command ownership
-are only fenced at command admission. The typed action receipt still reports
-admission separately.
+can still settle released work, and reads that settle it are never fenced. The
+typed action receipt still reports admission separately.
+
+Unmanaged venue writes keep the same guard: `Venue::http_write_command` names the
+command behind each one, so a write queued behind a session refresh (Paradex's
+JWT) or later in the same job is refused as `notSent` once that command expires.
+Shared prerequisites such as the refresh itself name no command. A venue that
+adds an unmanaged write must name its owner there. A managed write refused after
+the engine's release claim, between that claim and the transport's own recheck,
+never reaches the venue but is reported as unconfirmed, because the claim has
+already recorded it as released.
 
 Typed action outcomes are `applied`, `refused` with a proven `notSent`, or
 `unknown`. Multi-leg failures and errors lacking no-dispatch proof are unknown.

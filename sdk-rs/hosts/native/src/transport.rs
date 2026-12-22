@@ -184,14 +184,20 @@ pub trait Transport {
     /// Bound its lifetime and report `HttpFailed` on timeout, including the body.
     fn request(&self, request: HttpRequest, events: Events);
     /// Native command ancestry classifies legacy reads independently of HTTP method.
+    /// Check `fence` at the last controllable send; a refusal is `HttpNotSent`.
     fn request_account(
         &self,
         request: HttpRequest,
         deadline_ms: Option<f64>,
         _class: safe_cex_engine::request_budget::RequestClass,
         _startup: bool,
+        fence: Option<crate::CommandFence>,
         events: Events,
     ) {
+        if let Some(Err(message)) = fence.map(|check| check()) {
+            let _ = events.send(HostEvent::HttpNotSent(request.id, message));
+            return;
+        }
         match deadline_ms {
             Some(deadline) => self.request_bounded(request, deadline, events),
             None => self.request(request, events),
@@ -887,10 +893,10 @@ impl Transport for NetworkTransport {
     }
 
     fn request(&self, request: HttpRequest, events: Events) {
-        self.request_legacy(request, events, None, None, true);
+        self.request_legacy(request, events, None, None, true, None);
     }
     fn request_bounded(&self, request: HttpRequest, deadline_ms: f64, events: Events) {
-        self.request_legacy(request, events, Some(deadline_ms), None, true);
+        self.request_legacy(request, events, Some(deadline_ms), None, true, None);
     }
     fn request_account(
         &self,
@@ -898,9 +904,10 @@ impl Transport for NetworkTransport {
         deadline: Option<f64>,
         class: safe_cex_engine::request_budget::RequestClass,
         startup: bool,
+        fence: Option<crate::CommandFence>,
         events: Events,
     ) {
-        self.request_legacy(request, events, deadline, Some(class), startup);
+        self.request_legacy(request, events, deadline, Some(class), startup, fence);
     }
 }
 
@@ -912,6 +919,7 @@ impl NetworkTransport {
         deadline_ms: Option<f64>,
         class: Option<safe_cex_engine::request_budget::RequestClass>,
         startup: bool,
+        fence: Option<crate::CommandFence>,
     ) {
         // The transitional path uses the same prepared executor. Only its route
         // classification remains legacy until its venue declares context.
@@ -927,7 +935,15 @@ impl NetworkTransport {
             };
             match result.and_then(|prepared| prepared.bind(packet)) {
                 Ok(bound) => {
-                    bound.dispatch(events);
+                    if bound
+                        .dispatch_with_fence(events.clone(), fence.clone())
+                        .is_none()
+                    {
+                        let message = fence
+                            .and_then(|check| check().err())
+                            .unwrap_or("Command authority expired before transport handoff");
+                        let _ = events.send(HostEvent::HttpNotSent(id, message));
+                    }
                 }
                 Err(HttpPrepareError::BudgetRefused) => {
                     let _ = events.send(HostEvent::HttpBudgetRefused(id));

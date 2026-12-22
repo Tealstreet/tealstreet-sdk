@@ -1801,19 +1801,23 @@ impl<V: Venue> Engine<V> {
         })
     }
 
-    /// Command owners of a managed mutation, including observers of shared writes.
+    /// Command owners of a mutation, including observers of shared writes. The venue
+    /// names the owner of an unmanaged one.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn http_write_commands(&self, request: crate::RequestId) -> Vec<crate::CommandId> {
-        let Some(context) = self
-            .io
-            .core
-            .managed_http
-            .get(&request)
-            .map(|managed| managed.lifecycle.context())
-            .filter(|context| context.operation() == Operation::Mutation)
-        else {
-            return Vec::new();
+        let Some(managed) = self.io.core.managed_http.get(&request) else {
+            return self
+                .io
+                .pending
+                .get(&request)
+                .and_then(|pending| self.venue.http_write_command(&pending.value))
+                .into_iter()
+                .collect();
         };
+        let context = managed.lifecycle.context();
+        if context.operation() != Operation::Mutation {
+            return Vec::new();
+        }
         match context.owner() {
             Owner::Command { id, .. } => vec![id],
             #[cfg(all(feature = "http-plans", feature = "order-locks"))]

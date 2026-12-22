@@ -588,6 +588,7 @@ async fn request_budget_legacy_refusal_retains_a_typed_host_event() {
         None,
         safe_cex_engine::request_budget::RequestClass::History,
         false,
+        None,
         events,
     );
     assert!(matches!(
@@ -633,4 +634,175 @@ async fn request_budget_refusal_is_typed_not_sent_before_signing_or_release() {
     assert!(host.engine.venue().releases.is_empty());
     assert!(host.managed_http.resources.is_empty());
     host.stop();
+}
+
+enum LegacyStep {
+    Session(safe_cex_engine::CommandId),
+    Write(safe_cex_engine::CommandId),
+    Readback,
+}
+/// Queues each write behind a session refresh, as Paradex does for its JWT.
+#[derive(Default)]
+struct LegacyQueue {
+    refused: Vec<(Error, VenueError)>,
+    answered: usize,
+}
+impl LegacyQueue {
+    fn post(cx: &mut Cx<'_, LegacyStep>, path: &str, step: LegacyStep) {
+        cx.request(
+            Method::Post,
+            format!("https://venue.test/{path}"),
+            vec![],
+            None,
+            step,
+        );
+    }
+}
+impl Venue for LegacyQueue {
+    type Pending = LegacyStep;
+    fn http_write_command(&self, pending: &LegacyStep) -> Option<safe_cex_engine::CommandId> {
+        match pending {
+            LegacyStep::Write(command) => Some(*command),
+            _ => None,
+        }
+    }
+    fn start(&mut self, _: &mut Cx<'_, LegacyStep>) {}
+    fn on_command(&mut self, cx: &mut Cx<'_, LegacyStep>, command: Command) {
+        if let Command::CancelOrders { command, .. } = command {
+            Self::post(cx, "session", LegacyStep::Session(command));
+        }
+    }
+    fn on_response(&mut self, cx: &mut Cx<'_, LegacyStep>, step: LegacyStep, _: Response<'_>) {
+        match step {
+            LegacyStep::Session(command) => Self::post(cx, "cancel", LegacyStep::Write(command)),
+            LegacyStep::Write(_) => {
+                self.answered += 1;
+                Self::post(cx, "readback", LegacyStep::Readback);
+            }
+            LegacyStep::Readback => (),
+        }
+    }
+    fn on_http_preparation_failed(
+        &mut self,
+        _: &mut Cx<'_, LegacyStep>,
+        _: LegacyStep,
+        reason: Error,
+        error: VenueError,
+    ) {
+        self.refused.push((reason, error));
+    }
+    fn on_request_failed(&mut self, _: &mut Cx<'_, LegacyStep>, _: LegacyStep, error: &str) {
+        panic!("a refused write is not a transport failure: {error}");
+    }
+    fn on_open(&mut self, _: &mut Cx<'_, LegacyStep>, _: SocketId) {}
+    fn on_message(&mut self, _: &mut Cx<'_, LegacyStep>, _: SocketId, _: &str) {}
+    fn on_close(&mut self, _: &mut Cx<'_, LegacyStep>, _: SocketId, _: u16) {}
+    fn on_timer(&mut self, _: &mut Cx<'_, LegacyStep>, _: TimerId) {}
+    fn book(&self, _: &str) -> Option<&Book> {
+        None
+    }
+    fn books(&self) -> Box<dyn Iterator<Item = (&str, &Book)> + '_> {
+        Box::new(std::iter::empty())
+    }
+}
+
+#[derive(Clone, Default)]
+struct LegacySends(Arc<Mutex<Vec<(RequestId, String)>>>);
+impl LegacySends {
+    fn paths(&self) -> Vec<String> {
+        let sent = self.0.lock().unwrap();
+        sent.iter()
+            .map(|(_, url)| url.rsplit('/').next().unwrap().to_owned())
+            .collect()
+    }
+}
+impl Transport for LegacySends {
+    fn connect(&self, _: SocketId, _: String, _: Events) -> mpsc::UnboundedSender<String> {
+        panic!("no socket");
+    }
+    fn request(&self, request: HttpRequest, _: Events) {
+        self.0.lock().unwrap().push((request.id, request.url));
+    }
+}
+
+#[tokio::test]
+async fn an_unmanaged_write_queued_behind_a_session_refresh_is_never_sent_after_expiry() {
+    use std::sync::atomic::AtomicBool;
+    for expires in [false, true] {
+        let sent = LegacySends::default();
+        let mut host = Host::new(
+            safe_cex_engine::test_support::seeded_engine(LegacyQueue::default()),
+            sent.clone(),
+        );
+        host.engine.start(0.);
+        let expired = Arc::new(AtomicBool::new(false));
+        let gate = expired.clone();
+        host.command_fences.insert(
+            7,
+            Arc::new(move || {
+                if gate.load(Ordering::Acquire) {
+                    Err("The command ran out of time.")
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+        let turn = |host: &mut Host<LegacyQueue, LegacySends>| {
+            host.execute(&mut |_| {});
+            while let Ok(event) = host.inbox.try_recv() {
+                host.dispatch(event);
+                host.execute(&mut |_| {});
+            }
+        };
+        let answer = |host: &mut Host<LegacyQueue, LegacySends>| {
+            let request = sent.0.lock().unwrap().last().unwrap().0;
+            host.engine.handle(
+                now_ms(),
+                Event::HttpResponse {
+                    request,
+                    response: Response {
+                        status: 200,
+                        headers: "",
+                        body: "{}",
+                    },
+                },
+            );
+        };
+        host.engine.handle(
+            now_ms(),
+            Event::Command(Command::CancelOrders {
+                command: 7,
+                ids: vec!["order".into()],
+            }),
+        );
+        turn(&mut host);
+        assert_eq!(sent.paths(), ["session"]);
+        expired.store(expires, Ordering::Release);
+        answer(&mut host);
+        turn(&mut host);
+        if expires {
+            assert_eq!(
+                sent.paths(),
+                ["session"],
+                "the queued write must not go out"
+            );
+            let refused = &host.engine.venue().refused;
+            assert_eq!(refused.len(), 1);
+            assert_eq!(refused[0].0, Error::Revoked);
+            assert_eq!(refused[0].1.message, "The command ran out of time.");
+            assert_eq!(
+                refused[0].1.outcome,
+                Some(safe_cex_engine::error::Outcome::NotSent)
+            );
+        } else {
+            assert_eq!(sent.paths(), ["session", "cancel"]);
+            // Expiry stops new writes, never the read that settles one already sent.
+            expired.store(true, Ordering::Release);
+            answer(&mut host);
+            turn(&mut host);
+            assert_eq!(sent.paths(), ["session", "cancel", "readback"]);
+            assert_eq!(host.engine.venue().answered, 1);
+            assert!(host.engine.venue().refused.is_empty());
+        }
+    }
 }

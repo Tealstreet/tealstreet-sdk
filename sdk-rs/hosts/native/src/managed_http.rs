@@ -58,15 +58,24 @@ impl Requests {
 }
 
 impl<V: Venue, T: Transport> Host<V, T> {
-    fn write_fence(&self, request: RequestId) -> Result<(), &'static str> {
+    /// The combined send authority of every command this write belongs to.
+    fn write_fence(&self, request: RequestId) -> Option<CommandFence> {
         if self.command_fences.is_empty() {
-            return Ok(());
+            return None;
         }
-        self.engine
+        let checks: Vec<_> = self
+            .engine
             .http_write_commands(request)
             .into_iter()
-            .filter_map(|command| self.command_fences.get(&command))
-            .try_for_each(|check| check())
+            .filter_map(|command| self.command_fences.get(&command).cloned())
+            .collect();
+        (!checks.is_empty()).then(|| {
+            std::sync::Arc::new(move || checks.iter().try_for_each(|check| check())) as CommandFence
+        })
+    }
+
+    fn check_write_fence(&self, request: RequestId) -> Result<(), &'static str> {
+        self.write_fence(request).map_or(Ok(()), |check| check())
     }
 
     fn dispatch_http_packet(
@@ -74,21 +83,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
         request: RequestId,
         packet: Box<dyn BoundHttp>,
     ) -> Option<AbortHandle> {
-        let fence: Option<CommandFence> = if self.command_fences.is_empty() {
-            None
-        } else {
-            let checks: Vec<_> = self
-                .engine
-                .http_write_commands(request)
-                .into_iter()
-                .filter_map(|command| self.command_fences.get(&command).cloned())
-                .collect();
-            (!checks.is_empty()).then(|| {
-                std::sync::Arc::new(move || checks.iter().try_for_each(|check| check()))
-                    as CommandFence
-            })
-        };
-        packet.dispatch_with_fence(self.events.clone(), fence)
+        packet.dispatch_with_fence(self.events.clone(), self.write_fence(request))
     }
 
     fn refuse_expired_write(&mut self, preparation: Preparation, message: &'static str) {
@@ -110,8 +105,17 @@ impl<V: Venue, T: Transport> Host<V, T> {
             .legacy_http_budget_class(request.id, &request.url);
         let startup =
             self.engine.private_startup_pending() || !self.engine.store().loaded().markets;
-        self.transport
-            .request_account(request, deadline, class, startup, self.events.clone());
+        let fence = (request.method != safe_cex_engine::Method::Get)
+            .then(|| self.write_fence(request.id))
+            .flatten();
+        self.transport.request_account(
+            request,
+            deadline,
+            class,
+            startup,
+            fence,
+            self.events.clone(),
+        );
     }
 
     pub(super) fn execute_websocket_write(
@@ -123,7 +127,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
         };
         let preparation = binding.preparation();
         let request = preparation.attempt().request;
-        if let Err(message) = self.write_fence(request) {
+        if let Err(message) = self.check_write_fence(request) {
             self.refuse_expired_write(preparation, message);
             return;
         }
@@ -144,7 +148,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
         let mut released = false;
         let mut refused = None;
         let result = writer.try_write(request, &mut |handoff| {
-            if let Err(message) = self.write_fence(request) {
+            if let Err(message) = self.check_write_fence(request) {
                 refused = Some(message);
                 return;
             }
@@ -408,7 +412,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
             self.fail_http_preparation(token, HttpPrepareError::Expired);
             return;
         }
-        if let Err(message) = self.write_fence(request) {
+        if let Err(message) = self.check_write_fence(request) {
             self.refuse_expired_write(token, message);
             return;
         }
