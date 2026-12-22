@@ -495,6 +495,8 @@ enum Reconciled {
     /// Ended: a row of it closed or cancelled, or one of its ids filled, no row of it is live
     /// and the position it guarded is flat. A partial fill of a stop not yet shown stays held.
     Ended,
+    /// The stop's group filled even if no order row changed to wake maintenance.
+    GroupFilled,
 }
 
 impl Unresolved {
@@ -628,9 +630,18 @@ impl Unresolved {
                     .collect();
                 if !resting.is_empty() {
                     Some(Reconciled::Resting(resting))
+                } else if store.filled_stop_groups.as_ref().is_some_and(|groups| {
+                    groups.iter().any(|fill| {
+                        fill.symbol == self.symbol
+                            && fill.side == self.side
+                            && self.ids.contains(&fill.group_id)
+                    })
+                }) {
+                    self.group_stop_gone(store, guards)
+                        .then_some(Reconciled::GroupFilled)
                 } else if rows
                     .iter()
-                    .any(|order| matches!(order.status, Closed | Canceled))
+                    .any(|order| self.terminal_row_ends_place(store, order))
                     || (filled && rows.is_empty() && self.guards_nothing(store, guards))
                 {
                     Some(Reconciled::Ended)
@@ -666,6 +677,39 @@ impl Unresolved {
             }
             Pending::Cancel => (!rows.iter().any(live)).then_some(Reconciled::Ended),
         }
+    }
+
+    fn terminal_row_ends_place(&self, store: &AlgoStore, order: &engine::Order) -> bool {
+        use engine::OrderStatus::{Canceled, Closed};
+        // Orderly can inherit Closed from the root, even without a terminal child execution.
+        let orderly_group = matches!(
+            store.venue.as_str(),
+            "orderly" | "woofi" | "kodiakfi" | "mode" | "what"
+        ) && !self.ids.contains(&order.id)
+            && order
+                .parent_id
+                .as_ref()
+                .is_some_and(|group| self.ids.contains(group));
+        if orderly_group {
+            order.status == Canceled && self.group_stop_gone(store, guarded(self.side))
+        } else {
+            matches!(order.status, Canceled | Closed)
+        }
+    }
+
+    /// A terminal Orderly fill still needs an authoritative view of the group's live legs.
+    fn group_stop_gone(&self, store: &AlgoStore, guards: PositionSide) -> bool {
+        use engine::OrderStatus::{Canceled, Closed};
+        store.loaded.is_some_and(|loaded| !loaded.orders_stale)
+            && !store.orders.iter().any(|order| {
+                !matches!(order.status, Closed | Canceled)
+                    && (self.names(order)
+                        || order
+                            .parent_id
+                            .as_ref()
+                            .is_some_and(|group| self.ids.contains(group)))
+                    && is_loss_stop_for(&order_of(order), &self.symbol, guards)
+            })
     }
 
     /// A positions read proves its side flat, by the risk crate's `side_open`: an incomplete read
@@ -727,14 +771,20 @@ fn side_key(symbol: &str, side: engine::OrderSide) -> String {
 
 /// Drops the holds an authoritative read of the orders reconciles: a resting one hands its ids to
 /// `state` as the resident's own first, so a successor that inherited the hold moves that stop
-/// rather than placing a second; an ended one leaves nothing live on its side.
-fn settle_shown(holds: &Holds, store: &AlgoStore, account: &str, state: &mut AutoStopState) {
+/// rather than placing a second. Returns true when group fill evidence settled a hold.
+fn settle_shown(
+    holds: &Holds,
+    store: &AlgoStore,
+    account: &str,
+    state: &mut AutoStopState,
+) -> bool {
     let mut held = holds
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if held.is_empty() {
-        return;
+        return false;
     }
+    let mut group_filled = false;
     let now = executor::now_ms();
     held.retain(now, |placement| {
         match placement.learn_tagged_ids(store).reconciled(store) {
@@ -749,8 +799,13 @@ fn settle_shown(holds: &Holds, store: &AlgoStore, account: &str, state: &mut Aut
                 false
             }
             Some(Reconciled::Ended) => false,
+            Some(Reconciled::GroupFilled) => {
+                group_filled = true;
+                false
+            }
         }
     });
+    group_filled
 }
 
 /// The report's summary for a held placement.
@@ -1060,8 +1115,9 @@ impl Resident {
     /// Advertises the writer and, while it is the resident, maintains when `woken` or when it has
     /// just become the writer.
     async fn round(&mut self, woken: bool) {
+        let mut group_filled = false;
         if let Some(mut policy) = self.policy.take() {
-            settle_shown(
+            group_filled = settle_shown(
                 &self.unresolved,
                 &self.port.store(),
                 &self.account,
@@ -1089,7 +1145,7 @@ impl Resident {
         if writer == Writer::Resident && std::mem::take(&mut self.client_may_write) {
             self.settle_until = executor::now_ms() + TAKEOVER_SETTLE.as_millis() as f64;
         }
-        if writer != Writer::Resident || !(woken || became) {
+        if writer != Writer::Resident || !(woken || became || group_filled) {
             return;
         }
         if executor::now_ms() < self.settle_until {

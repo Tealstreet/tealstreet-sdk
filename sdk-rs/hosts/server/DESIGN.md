@@ -1766,7 +1766,13 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   creating, updating or cancelling keeps it held), or shows such a row closed or cancelled, or
   one of its ids filled with no row of it live and its position side proven flat by the crate's
   `side_open` (a partial fill, an incomplete positions read with no row, or zero contracts with
-  notional left keep it held; TEAL-898 1). Its ids are handed to the maintainer as its own before the hold goes, so a successor
+  notional left keep it held; TEAL-898 1). For Orderly, a native terminal stop-loss execution can also settle an acknowledged
+  group when its symbol, side and group ID match and authoritative orders show no live stop in
+  that group. The native adapter joins a consistent terminal stop-child execution to an
+  authoritative flat observation of the guarded side at or after the fill. Both need venue
+  timestamps. A replay can supply a missing timestamp without invalidating an in-flight position
+  read. A contradictory quantity or an inherited root status cannot prove the child terminal.
+  A resting stop’s ids are handed to the maintainer as its own before the hold goes, so a successor
   that inherited the hold moves that stop rather than placing a second. The resident's maintainer takes a sent stop as arrived only
   by an id (`MaintainerState::arriving_by_id`; the page adopts one by its trigger price), so a
   trader's untagged stop at that price is never owned or moved. **The auto stop tag (TEAL-871).**

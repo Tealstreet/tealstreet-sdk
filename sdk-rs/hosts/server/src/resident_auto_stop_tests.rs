@@ -1621,6 +1621,145 @@ async fn a_stop_shown_under_its_answered_group_is_the_residents_own() {
     set_current(previous);
 }
 
+#[tokio::test]
+async fn orderly_stop_filled_before_listing_releases_its_side() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    for (own, show_closed) in [(false, false), (false, true), (true, false), (true, true)] {
+        clock.0.set(1_000_000.0);
+        let mut world = world();
+        world.venue.store.borrow_mut().venue = "woofi".into();
+        *world.venue.answer.borrow_mut() = Some(Box::new(|_| Ok(r#"["group-1"]"#.to_owned())));
+        world.resident.deliver(&delivery(1, true));
+        world.resident.round(true).await;
+        assert_eq!(world.placed().len(), 1);
+        assert!(!world.resident.held().is_empty());
+
+        let mut leg = full_stop_at("leg-1", world.placed()[0].trigger_price.unwrap());
+        leg.parent_id = Some(if own { "group-1" } else { "trader-group" }.into());
+        leg.status = engine::OrderStatus::Closed;
+        leg.filled = 0.1;
+        if show_closed {
+            let mut inherited = leg.clone();
+            inherited.extra.get_or_insert_default().stop_scope =
+                Some(engine::StopScope::Standalone);
+            world.venue.store.borrow_mut().orders.push(inherited);
+            world.resident.round(true).await;
+            assert!(
+                !world.resident.held().is_empty(),
+                "a group row can inherit the root's status"
+            );
+            world.venue.store.borrow_mut().orders.pop();
+        }
+        let group = engine::FilledStopGroup {
+            group_id: leg.parent_id.clone().unwrap(),
+            symbol: SYMBOL.into(),
+            side: engine::OrderSide::Sell,
+        };
+        {
+            let mut store = world.venue.store.borrow_mut();
+            if show_closed {
+                store.orders.push(leg);
+            }
+        }
+        if show_closed {
+            world.resident.settle_filled(&[Fill {
+                id: None,
+                order_id: "leg-1".into(),
+                symbol: SYMBOL.into(),
+                side: engine::OrderSide::Sell,
+                price: 57_000.0,
+                amount: 0.1,
+            }]);
+        }
+        clock.0.set(1_100_000.0);
+        world.resident.round(true).await;
+        assert!(
+            !world.resident.held().is_empty(),
+            "the position still reads open"
+        );
+        assert_eq!(
+            world.placed().len(),
+            1,
+            "no write against pre-fill exposure"
+        );
+
+        let mut native = safe_cex_engine::Store::default();
+        native.set_filled_stop_groups([group].into());
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.filled_stop_groups = native.filled_stop_groups();
+            store.positions[0].contracts = 0.0;
+        }
+        if own {
+            let mut pending = full_stop_at("other-leg", 57_000.0);
+            pending.parent_id = Some("group-1".into());
+            pending.status = engine::OrderStatus::Updating;
+            world.venue.store.borrow_mut().orders.push(pending);
+            world.resident.round(true).await;
+            assert!(!world.resident.held().is_empty());
+            world.venue.store.borrow_mut().orders.pop();
+        }
+        if own && !show_closed {
+            world.venue.store.borrow_mut().positions[0].contracts = 0.2;
+            *world.venue.answer.borrow_mut() =
+                Some(Box::new(|_| Ok(r#"["next-group"]"#.to_owned())));
+            clock.0.set(1_200_000.0);
+            world.resident.round(false).await;
+            assert_eq!(
+                world.placed().len(),
+                2,
+                "the grouped fill wakes maintenance"
+            );
+            continue;
+        }
+        world.resident.round(true).await;
+        assert_eq!(
+            world.resident.held().is_empty(),
+            own,
+            "own={own} show_closed={show_closed}"
+        );
+
+        world.venue.store.borrow_mut().positions[0].contracts = 0.2;
+        *world.venue.answer.borrow_mut() = Some(Box::new(|_| Ok(r#"["next-group"]"#.to_owned())));
+        clock.0.set(1_200_000.0);
+        world.resident.round(true).await;
+        assert_eq!(world.placed().len(), if own { 2 } else { 1 });
+    }
+    set_current(previous);
+}
+
+#[test]
+fn orderly_group_row_closed_by_its_root_requires_native_terminal_evidence() {
+    let mut store = long_store();
+    store.venue = "woofi".into();
+    let held = Unresolved::new(
+        SYMBOL,
+        engine::OrderSide::Sell,
+        BTreeSet::from(["root".into()]),
+    );
+    let mut child = resting_stop("child");
+    child.parent_id = Some("root".into());
+    child.extra.get_or_insert_default().stop_scope = Some(engine::StopScope::Standalone);
+    child.status = engine::OrderStatus::Closed;
+    child.filled = child.amount / 4.0;
+    child.remaining = child.amount - child.filled;
+    store.orders.push(child);
+    assert!(held.reconciled(&store).is_none());
+
+    store.positions.clear();
+    assert!(held.reconciled(&store).is_none());
+
+    store.orders[0].filled = store.orders[0].amount;
+    store.orders[0].remaining = 0.0;
+    assert!(held.reconciled(&store).is_none());
+
+    store.orders[0].filled = 0.0;
+    store.orders[0].status = engine::OrderStatus::Canceled;
+    assert!(matches!(held.reconciled(&store), Some(Reconciled::Ended)));
+}
+
 // TEAL-959: Bitunix lists the resident's stop as `<order>__<position>__sl` once a take profit
 // joins it; the hold its placement left ends on that name too, so the side is maintained again.
 #[tokio::test]
