@@ -39,6 +39,7 @@ fn no_fit() -> AutoStopDecision {
     AutoStopDecision::of(
         &AutoStopOrRefused::None(AutoStopNone {
             reason: AutoStopNoneReason::NoFit,
+            blocked_by: None,
             min_stop_distance_percent: None,
         }),
         DecisionInput {
