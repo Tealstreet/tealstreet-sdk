@@ -1490,7 +1490,7 @@ impl PhemexPerpetuals {
                     snapshot,
                     cx.now,
                 );
-                forget_finished(cx, &rows, &self.account, &selection);
+                forget_finished(cx, &rows, &self.account, &selection, snapshot);
             }
             cx.notice(
                 Level::Warn,
@@ -1581,7 +1581,9 @@ impl PhemexPerpetuals {
                     && !row.replaced_out()
                     && (!row.unrecognized() || row.terminal());
             }
-            if !row.unrecognized() {
+            if !row.unrecognized()
+                || (!snapshot && superseded_row(row, &self.account.order_versions))
+            {
                 continue;
             }
             unproven_orders |= !row.terminal();
@@ -1798,17 +1800,18 @@ impl PhemexPerpetuals {
                 if row.unrecognized() || row.replaced_out() {
                     // Executions stand alone. A covering snapshot stages only rows it maps:
                     // an unreadable working row already left it unsafe, and a terminal one ends the order.
-                    // An older native version cannot end the order, as for a readable row.
+                    // An older native version cannot end the order, as for a readable row, nor
+                    // can an older working row make the list stale.
                     let superseded = superseded_row(row, &self.account.order_versions);
                     let version = order_row_version(row, message.timestamp);
                     if !snapshot {
                         self.account_fill(cx, row, version);
                     }
                     if row.terminal() {
-                        if !superseded {
+                        if unreadable_end_admitted(row, &self.account.order_versions, snapshot) {
                             self.end_unreadable_order(cx, row, version);
                         }
-                    } else if !snapshot && row.unrecognized() {
+                    } else if !snapshot && row.unrecognized() && !superseded {
                         // It can still rest, as in a snapshot: the list no longer covers it.
                         if was_current {
                             self.account.unreadable_hold = true;
@@ -1924,7 +1927,7 @@ impl PhemexPerpetuals {
                 self.account.uncertainty_overflow = false;
             }
             // An order the frame reports finished, a snapshot then dropping it, is not lost.
-            forget_finished(cx, &rows, &self.account, &replacement_rows);
+            forget_finished(cx, &rows, &self.account, &replacement_rows, snapshot);
             self.account.order_revision += 1;
             self.wake_replacements(cx);
             if snapshot {
@@ -3355,6 +3358,19 @@ fn superseded_row(row: &OrderRow<'_>, order_versions: &HashMap<String, u64>) -> 
             .is_some_and(|last| row.version() < *last)
 }
 
+/// Whether an unreadable finished row may end its order. A snapshot needs version evidence
+/// that covers the known order; the live stream also trusts a versionless row.
+fn unreadable_end_admitted(
+    row: &OrderRow<'_>,
+    order_versions: &HashMap<String, u64>,
+    snapshot: bool,
+) -> bool {
+    match order_versions.get(row.order_id.as_ref()) {
+        Some(&known) if snapshot => row.version() >= known,
+        _ => !superseded_row(row, order_versions),
+    }
+}
+
 /// Ends the kept lost copy of each order, and its legs, that `rows` report finished.
 /// An unreadable row older than the order's native version keeps it, as it keeps a live order.
 fn forget_finished(
@@ -3362,6 +3378,7 @@ fn forget_finished(
     rows: &[OrderRow<'_>],
     account: &State,
     replacement_rows: &ReplacementRows,
+    snapshot: bool,
 ) {
     let finished: Vec<String> = rows
         .iter()
@@ -3369,7 +3386,8 @@ fn forget_finished(
         .filter(|(index, row)| {
             !replacement_rows.skipped.contains(index)
                 && row.terminal()
-                && !(row.unrecognized() && superseded_row(row, &account.order_versions))
+                && (!row.unrecognized()
+                    || unreadable_end_admitted(row, &account.order_versions, snapshot))
                 && !account
                     .order_replacements
                     .contains_key(row.order_id.as_ref())

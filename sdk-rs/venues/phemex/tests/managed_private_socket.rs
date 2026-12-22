@@ -505,6 +505,70 @@ fn unreadable_working(version: u64) -> String {
         .replace("New", "UntriggeredV2")
 }
 
+/// CodeRabbit (#4482): an unreadable working row older than the order's native version is
+/// history, so it neither pauses a current list nor raises a notice.
+#[test]
+fn a_superseded_unreadable_working_row_cannot_pause_a_current_list() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    let newer = at_version(ORDER, 5)
+        .replace("one", "unread-stop")
+        .replace("Limit", "Stop")
+        .replace("New", "Untriggered");
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":2,"orders_p":[{newer}]}}"#
+    ));
+    assert!(
+        h.e.store().order("unread-stop").is_some(),
+        "readable stop stored"
+    );
+    let older = unreadable_working(3);
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":3,"orders_p":[{older}]}}"#
+    ));
+    assert!(
+        !h.e.store().loaded().orders_stale,
+        "an older row made the list stale"
+    );
+    assert!(h.unreadable.is_empty(), "{:?}", h.unreadable);
+}
+
+/// CodeRabbit (#4482): a reconnect snapshot's versionless unreadable cancel cannot end a known
+/// versioned order, since it cannot prove it covers that version.
+#[test]
+fn a_versionless_unreadable_cancel_in_a_snapshot_cannot_end_a_known_order() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    h.event(Event::WsClosed {
+        socket: h.socket(),
+        code: 1006,
+    });
+    h.advance(NOW + 10_000.);
+    h.open();
+    h.message(AUTHED);
+    let canceled = ORDER
+        .replace(r#","transactTimeNs":1700000000000000001"#, "")
+        .replace("Limit", "FutureKind")
+        .replace(r#""ordStatus":"New""#, r#""ordStatus":"Canceled""#);
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{canceled}]}}"#
+    ));
+    assert_eq!(h.e.store().order("one").unwrap().status, OrderStatus::Open);
+    assert!(h.e.store().loaded().orders_stale);
+    let moved = ORDER
+        .replace("1700000000000000001", "1700000000000000002")
+        .replace("69000", "69100");
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":2,"orders_p":[{moved}]}}"#
+    ));
+    let order = h.e.store().order("one").unwrap();
+    assert_eq!((order.status, order.price), (OrderStatus::Open, 69100.));
+}
+
 /// TEAL-935: one notice per unreadable working order, cleared once a row ends it or reads.
 #[test]
 fn an_unreadable_working_order_is_told_once_and_cleared_when_it_ends() {
