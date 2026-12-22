@@ -43,6 +43,7 @@ pub(crate) fn engine_unknown_telemetry(
 }
 
 pub(crate) use custody::PACING;
+pub(crate) use referrer::Referral;
 use safe_cex_engine::setting_holds::SettingKey;
 use safe_cex_engine::text::JoinWith;
 
@@ -107,6 +108,8 @@ pub struct Trading {
     /// The caller's time in force for orders a modify moved: HL rests them as ALO,
     /// which must not make a later amend through the mid post-only.
     intended_tif: std::collections::HashMap<String, Option<TimeInForce>>,
+    /// When a trade job last entered or left the queue: the referral write waits for quiet.
+    last_write: f64,
 }
 /// A read continuation is bound to one genuine preflight and its original bound.
 #[derive(Clone, Copy, PartialEq)]
@@ -167,7 +170,8 @@ struct Job {
     entry_link: Option<bool>,
     /// Queued plain placements sharing this job's one order action.
     batch: Option<custody::Batch>,
-    /// The command's success answer when it is not the placed order IDs.
+    /// The command's success answer when it is not the placed order IDs. Only the
+    /// background referral write sets it, and its failure reports no Unknown outcome.
     result: Option<&'static str>,
 }
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -417,6 +421,10 @@ impl Effect {
     }
     fn is_cancel(&self) -> bool {
         matches!(self, Self::Cancel(_))
+    }
+    /// The background referral write: silent, and nothing to reconcile.
+    fn is_referral(&self) -> bool {
+        matches!(self, Self::SetReferrer)
     }
     /// An account control with an empty `default` reply and no order rows.
     fn is_account_control(&self) -> bool {
@@ -1744,7 +1752,7 @@ impl Hyperliquid {
         if request.effect.is_account_control() {
             let status = result.as_ref().ok().map(|response| response.status);
             let outcome = schedule::reply(result, request.effect.control_name());
-            if matches!(request.effect, Effect::SetReferrer) {
+            if request.effect.is_referral() {
                 self.referrer_answered(cx, &outcome);
             }
             let reported = match &outcome {
@@ -2210,6 +2218,7 @@ impl Hyperliquid {
             cx.clear_timer(timer);
         }
         self.trading.inflight = false;
+        self.trading.last_write = cx.now;
         if let Err(error) = &result
             && let Some(job) = self.trading.active.as_mut()
         {
@@ -3095,6 +3104,36 @@ mod signing_tests {
         ]
     }
 
+    /// A referrer is set once and never changes: a device signs only Tealstreet's own
+    /// code, for the account itself, whatever a compromised server asks.
+    #[test]
+    fn a_device_signs_only_the_tealstreet_referral_code_for_its_own_account() {
+        let vault = "0x1719884eb866cb12b2287399b15f7db5e7d775ea";
+        let derive = |action: &str, vault: Option<&str>| {
+            let json = serde_json::value::RawValue::from_string(action.into()).unwrap();
+            let statement = sign::statement::encode(&json, 7, vault, true).unwrap();
+            sign::statement::derive(
+                &statement,
+                &sign::statement::Account {
+                    mainnet: true,
+                    vault,
+                },
+            )
+        };
+        assert!(derive(r#"{"type":"setReferrer","code":"TEALSTREET"}"#, None).is_ok());
+        for action in [
+            r#"{"type":"setReferrer","code":"MMCSI"}"#,
+            r#"{"type":"setReferrer","code":"tealstreet"}"#,
+            r#"{"type":"setReferrer"}"#,
+            r#"{"type":"setReferrer","code":7}"#,
+            r#"{"type":"setReferrer","code":"TEALSTREET","extra":1}"#,
+            r#"{"type":"setReferrer","code":"TEALSTREET","code":"MMCSI"}"#,
+        ] {
+            assert!(derive(action, None).is_err(), "{action}");
+        }
+        assert!(derive(r#"{"type":"setReferrer","code":"TEALSTREET"}"#, Some(vault)).is_err());
+    }
+
     /// A remote device re-derives exactly the digest local signing signs, so a
     /// deterministic signature and the body built from it are byte-identical.
     #[test]
@@ -3108,6 +3147,10 @@ mod signing_tests {
                 (Some(vault), true),
                 (Some(vault), false),
             ] {
+                // The engine never sets a vault's referrer, and a device refuses one.
+                if vault.is_some() && matches!(action, Action::SetReferrer { .. }) {
+                    continue;
+                }
                 for nonce in [0, 1_700_000_000_123, u64::MAX] {
                     let statement = sign::statement::encode(&json, nonce, vault, mainnet).unwrap();
                     let local = sign::agent_digest(

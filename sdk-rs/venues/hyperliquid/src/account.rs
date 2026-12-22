@@ -360,10 +360,12 @@ pub struct Account {
     valuation_warned: bool,
     /// `position:coin` / `order:coin` keys already warned as on an unknown market.
     unknown_warned: HashSet<String>,
-    /// The bootstrap `referral` read's answer: whether the master has a referrer.
-    pub(crate) referred: Option<bool>,
+    /// The bootstrap `referral` read's answer for the master account.
+    pub(crate) referral: crate::trading::Referral,
     /// This engine already sent `setReferrer`; another start retries, never this one.
     pub(crate) referrer_sent: bool,
+    /// The saved address is a sub-account (`userRole`), whose referral is its master's.
+    pub(crate) sub_account: bool,
 }
 #[derive(Default, PartialEq, Eq)]
 enum Mode {
@@ -422,6 +424,7 @@ impl Hyperliquid {
                 "user" => self.options.application_id = self.options.key.clone(),
                 "agent" => self.options.application_id = role.data.user.map(|v| v.into_owned()),
                 "subAccount" => {
+                    self.account.sub_account = true;
                     self.options.application_id = role.data.master.map(|v| v.into_owned())
                 }
                 "vault" => self.options.vault = self.options.key.clone(),
@@ -1085,22 +1088,10 @@ impl Hyperliquid {
     }
     /// Follows the fee read, so startup never holds more than two ancillary reads:
     /// a third would take the last background slot a fence's order read needs.
+    /// `referrer_master` excludes vaults, so the read names the master account.
     fn read_referral(&mut self, cx: &mut Cx<'_, Pending>) {
-        let Some(master) = self.referrer_master() else {
-            return;
-        };
-        let body = serde_json::json!({"type": "referral", "user": master}).to_string();
-        self.read_body(cx, body, Request::Referral);
-    }
-    fn referral_answered(&mut self, raw: &str) {
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Referral<'a> {
-            #[serde(borrow)]
-            referred_by: Option<&'a serde_json::value::RawValue>,
-        }
-        if let Ok(referral) = serde_json::from_str::<Referral<'_>>(raw) {
-            self.account.referred = Some(referral.referred_by.is_some());
+        if self.referrer_master().is_some() {
+            self.account_read(cx, "referral", None, Request::Referral, false);
         }
     }
     fn request_builder(&mut self, cx: &mut Cx<'_, Pending>, startup: bool) -> bool {
@@ -1875,7 +1866,9 @@ impl Hyperliquid {
                     .ok_or_else(|| "the mark read was unreadable".to_owned());
                 self.amend_mark_answered(cx, &id, amend, &symbol, read);
             }
-            Request::Referral => self.referral_answered(raw),
+            Request::Referral => {
+                self.account.referral = crate::trading::Referral::answered(raw, cx.now);
+            }
             Request::Fees => {
                 #[derive(serde::Deserialize)]
                 #[serde(rename_all = "camelCase")]
@@ -2315,7 +2308,17 @@ impl Hyperliquid {
                 self.amend_quote_answered(cx, &id, amend, &symbol, None);
             }
             Request::Fees => self.read_referral(cx),
-            Request::Referral => {}
+            // Never sent on an unread answer, so its failure is no account fault.
+            Request::Referral => {
+                self.account.referral = crate::trading::Referral::Unknown;
+                cx.event(
+                    Level::Debug,
+                    code::REQUEST_FAILED,
+                    error,
+                    vec![("readKind", read_kind.into())],
+                );
+                return;
+            }
         }
         if let Some(kind) = kind {
             self.private_read_failed(cx, kind, error);

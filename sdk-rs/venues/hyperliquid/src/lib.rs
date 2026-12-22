@@ -1481,7 +1481,6 @@ impl Venue for Hyperliquid {
             safe_cex_engine::Capabilities {
                 symbol_cancel_misses_unseen: true,
                 order_read_covers: true,
-                referrer: true,
                 ..safe_cex_engine::Capabilities::NO_HISTORY
             }
         } else {

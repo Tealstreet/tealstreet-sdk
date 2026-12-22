@@ -1,16 +1,19 @@
 //! Tealstreet's Hyperliquid referral code, set once on an account that has none.
-//! Hyperliquid refuses a second `setReferrer` itself ("Referrer already set"), so
-//! the bootstrap `referral` read only saves a signature; it never decides alone.
+//! It is a signed write no user asked for, so it goes out only when the bootstrap
+//! `referral` read proved there is no referrer and trading has been quiet, and no
+//! outcome of it is reported: no rejection report, Unknown-outcome event or Warn log.
 use super::custody::{WALLET_MISSING, refusal};
 use super::{ApprovalRead, Hyperliquid, Job, Pending, Step};
 use safe_cex_engine::log::code;
-use safe_cex_engine::{CommandId, Cx, ErrorKind, Level, VenueError};
+use safe_cex_engine::{CommandId, Cx, ErrorKind, Level, Outcome, VenueError};
 use std::collections::VecDeque;
 
 /// The code `teal.link/hyperliquid` joins (`app.hyperliquid.xyz/join/TEALSTREET`).
 pub(super) const CODE: &str = "TEALSTREET";
 pub(super) const ALREADY_SET: &str = "Referrer already set";
 const NOT_REGISTERED: &str = "Referral code not registered";
+/// How long the trade queue must have been idle, and the read settled, before sending.
+pub(super) const QUIET_MS: f64 = 5_000.0;
 /// Hyperliquid's proven `setReferrer` refusals (mainnet, 2026-12-22). A wallet it does
 /// not know is a refusal here, not a bad key: it has simply never deposited.
 pub(super) const REFUSALS: safe_cex_engine::classify::CodeTable =
@@ -25,12 +28,49 @@ pub(super) const REFUSALS: safe_cex_engine::classify::CodeTable =
         status: &[],
     };
 
+/// What the bootstrap `referral` read proved about the master account.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum Referral {
+    /// Not answered yet.
+    #[default]
+    Unread,
+    Referred,
+    /// `referredBy` is present and `null`, as read at this engine time.
+    Unreferred {
+        at: f64,
+    },
+    /// Failed, timed out, partial or unparsable: never a reason to send.
+    Unknown,
+}
+
+impl Referral {
+    /// Only an object whose `referredBy` key is present and `null` proves there is none.
+    pub(crate) fn answered(raw: &str, now: f64) -> Self {
+        #[derive(serde::Deserialize)]
+        struct Record<'a> {
+            #[serde(rename = "referredBy", borrow)]
+            referred_by: &'a serde_json::value::RawValue,
+        }
+        let record = raw
+            .trim_start()
+            .starts_with('{')
+            .then(|| serde_json::from_str::<Record<'_>>(raw).ok())
+            .flatten();
+        match record.as_ref().map(|record| record.referred_by.get()) {
+            Some("null") => Self::Unreferred { at: now },
+            Some(value) if value.starts_with('{') => Self::Referred,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 impl Hyperliquid {
-    /// The master address a referral belongs to, when this engine may set one:
-    /// a private mainnet account trading as itself, not a vault.
+    /// The master address a referral belongs to, when this engine may set one: a
+    /// private mainnet account trading as itself, not a vault or a sub-account.
     pub(crate) fn referrer_master(&self) -> Option<&str> {
         (!self.options.public_data_only
             && !self.options.testnet
+            && !self.account.sub_account
             && self.options.vault.as_deref().is_none_or(str::is_empty))
         .then_some(())?;
         self.options
@@ -39,22 +79,37 @@ impl Hyperliquid {
             .filter(|master| !master.is_empty())
     }
 
-    /// `ensureReferrer`: answers `"set"`, `"alreadySet"` or `"skipped"`; a venue
-    /// refusal fails the command and is logged once at Info.
+    /// `ensureReferrer`: `"set"` once Hyperliquid accepts the code; `"alreadySet"`;
+    /// `"skipped"` when it is not this engine's to set, was already sent, or the read
+    /// proved nothing; `"pending"` while the read is out or trading is not yet quiet,
+    /// which hosts answer by asking again later.
     pub(crate) fn ensure_referrer(&mut self, cx: &mut Cx<'_, Pending>, command: CommandId) {
-        if cx.frame_fed() || self.referrer_master().is_none() {
-            cx.done(command, "\"skipped\"".into());
-            return;
-        }
-        if self.account.referred == Some(true) {
-            cx.done(command, "\"alreadySet\"".into());
-            return;
-        }
-        if self.account.referrer_sent {
-            cx.done(command, "\"skipped\"".into());
-            return;
-        }
+        let answer = if cx.frame_fed() || self.referrer_master().is_none() {
+            "\"skipped\""
+        } else {
+            match self.account.referral {
+                Referral::Referred => "\"alreadySet\"",
+                _ if self.account.referrer_sent => "\"skipped\"",
+                Referral::Unknown => "\"skipped\"",
+                Referral::Unread => "\"pending\"",
+                Referral::Unreferred { at } if !self.trading_quiet(cx.now, at) => "\"pending\"",
+                Referral::Unreferred { .. } => return self.send_referrer(cx, command),
+            }
+        };
+        let _ = cx.done_local_setting(answer.into(), |_| {});
+    }
+
+    /// Nothing queued or in flight, and none for `QUIET_MS`: a user write never waits behind it.
+    fn trading_quiet(&self, now: f64, read_at: f64) -> bool {
+        self.trading.active.is_none()
+            && self.trading.queue.is_empty()
+            && !self.trading.inflight
+            && now - self.trading.last_write.max(read_at) >= QUIET_MS
+    }
+
+    fn send_referrer(&mut self, cx: &mut Cx<'_, Pending>, command: CommandId) {
         self.account.referrer_sent = true;
+        cx.background_write(command);
         self.enqueue_trade(
             cx,
             Job {
@@ -88,28 +143,45 @@ impl Hyperliquid {
         );
     }
 
-    /// Records the venue's answer. A wallet Hyperliquid does not know yet (no
-    /// deposit) is tried again on a later account start, never by this engine.
+    /// Records the venue's answer. Only a proven refusal is logged, at Info; an
+    /// unproven outcome is Debug, since the write may have landed.
     pub(super) fn referrer_answered(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         outcome: &Result<(), VenueError>,
     ) {
-        let reason = match outcome {
+        let refused = match outcome {
             Ok(()) => {
-                self.account.referred = Some(true);
+                self.account.referral = Referral::Referred;
                 return;
             }
-            Err(error) => error.venue_message.as_deref().unwrap_or(&error.message),
+            Err(error) if error.outcome == Some(Outcome::Rejected) => {
+                error.venue_message.as_deref()
+            }
+            Err(_) => None,
         };
-        if reason == ALREADY_SET {
-            self.account.referred = Some(true);
-            return;
-        }
-        let why = if reason.ends_with("does not exist.") {
-            "the wallet has no Hyperliquid account yet"
-        } else {
-            reason
+        let why = match refused {
+            Some(ALREADY_SET) => {
+                self.account.referral = Referral::Referred;
+                return;
+            }
+            Some(NOT_REGISTERED) => NOT_REGISTERED,
+            Some(reason)
+                if reason.starts_with("User or API Wallet")
+                    && reason.ends_with("does not exist.") =>
+            {
+                "the wallet has no Hyperliquid account yet"
+            }
+            _ => {
+                let message = outcome.as_ref().err().map_or("", |error| &error.message);
+                cx.event(
+                    Level::Debug,
+                    code::REFERRER_UNCONFIRMED,
+                    format!("Hyperliquid referral code not confirmed: {message}"),
+                    vec![],
+                );
+                return;
+            }
         };
         cx.event(
             Level::Info,

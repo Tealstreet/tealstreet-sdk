@@ -64,6 +64,7 @@ impl Hyperliquid {
         Some(format!("0x{}", safe_cex_crypto::hex(&address)))
     }
     pub(super) fn enqueue_trade(&mut self, cx: &mut Cx<'_, Pending>, mut job: Job) {
+        self.trading.last_write = cx.now;
         if self.trading.queue.len() >= 256 {
             cx.refuse_command(
                 Operation::Mutation,
@@ -578,7 +579,8 @@ impl Hyperliquid {
     ) {
         let result = result.map_err(|error| {
             let error = job.journal.failure(job.amend_error(error));
-            if matches!(reporter, UnknownReporter::Venue) {
+            // The background referral write (`result`) reports no Unknown outcome.
+            if matches!(reporter, UnknownReporter::Venue) && job.result.is_none() {
                 match &job.batch {
                     Some(batch) => {
                         for (member, rows) in &batch.members {
@@ -901,7 +903,10 @@ impl Hyperliquid {
         if matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected)) {
             self.release_client_ids(&request.effect, |_| true);
         }
-        if error.outcome == Some(Outcome::Unknown) {
+        if request.effect.is_referral() {
+            // An account control with no order rows: nothing to reconcile.
+            self.referrer_answered(cx, &Err(error.clone()));
+        } else if error.outcome == Some(Outcome::Unknown) {
             self.mark_settings_uncertain(cx, &request.effect);
             self.schedule_orders(cx);
         } else if let Effect::Leverage { symbol, .. } = &request.effect {
@@ -945,7 +950,7 @@ impl Hyperliquid {
             && (self.protective_replacement_active() && known_protective_refusal(&error.message))
         {
             &PROTECTIVE_REFUSAL
-        } else if matches!(request.effect, Effect::SetReferrer) {
+        } else if request.effect.is_referral() {
             &super::referrer::REFUSALS
         } else {
             &NATIVE_ERROR
@@ -966,13 +971,18 @@ impl Hyperliquid {
             let told = super::modify::unchanged(&source.symbol, &error.message);
             fact = cx.classify_write(&request.context, table, Some(&native), told)?;
         }
+        // A refused referral code is no failure the user caused or can act on.
+        let reports = request
+            .effect
+            .is_referral()
+            .then(safe_cex_engine::request_context::RejectionReports::default);
         cx.http_write_fact(
             &request.context,
             safe_cex_engine::classify::WriteFact::Failed {
                 fact: fact.clone(),
                 known_effects: false,
             },
-            None,
+            reports,
         )?;
         if let Some(job) = self.trading.active.as_mut() {
             job.journal.record_failure(fact.error().clone());
