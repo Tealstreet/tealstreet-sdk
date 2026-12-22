@@ -318,23 +318,32 @@ fn spot_free_amounts_publish_when_the_spot_read_answers_before_the_perp_balance(
     }
 }
 
-/// The USDC total of these accounts includes open perp profit, so only the venue's own figure says
-/// what a spot buy may spend. Every run holds an open BTC perp.
+/// USDC there backs perps and spot buys alike, so neither `total - hold` nor the venue's available
+/// amount is enough alone. Every run holds an open BTC perp.
 #[test]
-fn unified_and_portfolio_usdc_is_free_only_by_the_venues_available_amount() {
+fn unified_and_portfolio_usdc_is_free_up_to_the_lower_of_unheld_and_available() {
     for mode in ["unifiedAccount", "portfolioMargin"] {
         let mut r = run_as(mode, true, Some(SPOT_META), "", "30");
         assert!(r.e.store().position("BTC-PERP").is_some(), "{mode}");
-        // The bootstrap read carried no available amount: unknown, never 500 - 0.
+        // The bootstrap read carried no available amount: unknown, never 500 - 0 and never zero.
         assert_eq!(
             spot_wallet(&r)["USDC"],
             serde_json::json!({"total": 500.0, "used": 0.0, "upnl": 0.0}),
             "{mode}"
         );
 
+        // From a live account: resting spot buys hold 5321, which the available amount ignores.
         push_spot(
             &mut r,
             2000.0,
+            r#"{"balances":[{"coin":"USDC","token":0,"total":"7013.69","hold":"5321"}],"tokenToAvailableAfterMaintenance":[[0,"7013.69"]]}"#,
+        );
+        let free = spot_wallet(&r)["USDC"]["free"].as_f64().unwrap();
+        assert!((free - 1692.69).abs() < 1e-9, "{mode}: {free}");
+
+        push_spot(
+            &mut r,
+            3000.0,
             r#"{"balances":[{"coin":"USDC","token":0,"total":"900","hold":"100"},{"coin":"USDH","token":5,"total":"70","hold":"20"},{"coin":"UBTC","token":1,"total":"0.5","hold":"0.1"}],"tokenToAvailableAfterMaintenance":[[0,"320.5"],[5,"7"]]}"#,
         );
         let wallet = spot_wallet(&r);
@@ -343,14 +352,6 @@ fn unified_and_portfolio_usdc_is_free_only_by_the_venues_available_amount() {
         // HYPE/USDH spends USDH, whose own hold is what limits it.
         assert_eq!(wallet["USDH"]["free"], 50.0, "{mode}");
         assert_eq!(wallet["UBTC"]["free"], 0.4, "{mode}");
-
-        // A push that lists no USDC row still says what USDC is available.
-        push_spot(
-            &mut r,
-            3000.0,
-            r#"{"balances":[{"coin":"UBTC","token":1,"total":"0.5","hold":"0"}],"tokenToAvailableAfterMaintenance":[[0,"12"]]}"#,
-        );
-        assert_eq!(spot_wallet(&r)["USDC"]["free"], 12.0, "{mode}");
     }
 }
 

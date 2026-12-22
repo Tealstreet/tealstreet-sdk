@@ -2976,8 +2976,9 @@ impl Hyperliquid {
     }
     /// TS `balance.info.spotCollateralCurrencies`: what each coin holds and has free, by venue
     /// token name. Not `currencies`: perp sizing reads `currencies.USDC` as its margin.
-    /// Unified and portfolio USDC totals include open perp profit, so there its free is only ever
-    /// what the venue reports available, and is left out (unknown) when that is missing.
+    /// Unified and portfolio USDC also backs perps: its free is the lower of `total - hold` and what
+    /// the venue reports available, which alone ignores resting spot buys. It is left out (unknown)
+    /// when the venue reports none.
     fn publish_spot_free(&mut self, cx: &mut Cx<'_, Pending>) {
         if !self.account.spot_free_due || !cx.store.loaded().balance {
             return;
@@ -2993,40 +2994,46 @@ impl Hyperliquid {
             free: Option<f64>,
             upnl: f64,
         }
+        struct Wallet<'a>(&'a [(String, f64, f64)], bool, Option<f64>);
+        impl Serialize for Wallet<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let Self(holdings, shared, available) = *self;
+                let unlisted = (shared && holdings.iter().all(|(coin, ..)| coin != "USDC"))
+                    .then_some(("USDC", 0.0, 0.0));
+                let rows = holdings
+                    .iter()
+                    .map(|(coin, total, hold)| (coin.as_str(), *total, *hold));
+                serializer.collect_map(rows.chain(unlisted).map(|(coin, total, used)| {
+                    let mut free = Some((total - used).max(0.0));
+                    if shared && coin == "USDC" {
+                        free = available.and_then(|cap| free.map(|free| free.min(cap).max(0.0)));
+                    }
+                    (
+                        coin,
+                        Coin {
+                            total,
+                            used,
+                            free,
+                            upnl: 0.0,
+                        },
+                    )
+                }))
+            }
+        }
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Info<'a> {
-            spot_collateral_currencies: std::collections::BTreeMap<&'a str, Coin>,
+            spot_collateral_currencies: Wallet<'a>,
         }
-        let mut spot_collateral_currencies: std::collections::BTreeMap<&str, Coin> = holdings
-            .iter()
-            .map(|(coin, total, hold)| {
-                let row = Coin {
-                    total: *total,
-                    used: *hold,
-                    free: Some((total - hold).max(0.0)),
-                    upnl: 0.0,
-                };
-                (coin.as_str(), row)
-            })
-            .collect();
-        if self.account.mode != Mode::Standard {
-            spot_collateral_currencies
-                .entry("USDC")
-                .or_insert(Coin {
-                    total: 0.0,
-                    used: 0.0,
-                    free: None,
-                    upnl: 0.0,
-                })
-                .free = self.account.spot_usdc_available;
-        }
-        cx.store.set_balance_info_json(
-            serde_json::to_string(&Info {
-                spot_collateral_currencies,
-            })
-            .expect("spot balances serialize"),
-        );
+        let info = serde_json::to_string(&Info {
+            spot_collateral_currencies: Wallet(
+                holdings,
+                self.account.mode != Mode::Standard,
+                self.account.spot_usdc_available,
+            ),
+        })
+        .unwrap();
+        cx.store.set_balance_info_json(info);
         self.account.spot_free_due = false;
     }
     /// TS publishes merged spot holdings as `balance.coins`, valued on each balance
