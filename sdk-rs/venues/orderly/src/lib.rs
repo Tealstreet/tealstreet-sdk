@@ -6,6 +6,11 @@ mod history;
 pub mod sign;
 mod trading;
 mod wire;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+extern crate self as safe_cex_venue_orderly;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "../tests/unit/filled_stop_groups.rs"]
+mod filled_stop_groups;
 use safe_cex_engine::Level;
 use safe_cex_engine::book::{Book, BookSide};
 use safe_cex_engine::json::{self, ArrayAt};

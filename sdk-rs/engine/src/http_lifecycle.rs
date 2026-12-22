@@ -159,6 +159,10 @@ pub(super) struct Managed {
     /// The signing role captured at admission; see `Engine::sign_meta`.
     #[cfg(feature = "sign-meta")]
     role: Option<crate::credential_selection::CredentialRole>,
+    /// Host authority guards held from signing activation until the signature completes
+    /// (TEAL-872), so no revocation lands while the provider signs.
+    #[cfg(not(target_arch = "wasm32"))]
+    signing_authority: Option<request_context_registry::SendGuards>,
 }
 
 /// A Session-bound packet's generation and the revision its header carries.
@@ -372,6 +376,17 @@ impl Managed {
         now: f64,
         provider_floor: u64,
     ) -> Result<(), Error> {
+        self.validate_send_guarded(registry, now, provider_floor)
+            .map(|_| ())
+    }
+
+    /// `validate_send`, keeping the host authority guards for the commitment it checks.
+    fn validate_send_guarded(
+        &self,
+        registry: &request_context_registry::ContextRegistry,
+        now: f64,
+        provider_floor: u64,
+    ) -> Result<request_context_registry::SendGuards, Error> {
         if self
             .recipe
             .as_ref()
@@ -380,7 +395,7 @@ impl Managed {
             return Err(Error::Revoked);
         }
         self.validate(registry, now)?;
-        registry.validate_send(self.lifecycle.context(), now)
+        registry.validate_send_guarded(self.lifecycle.context(), now)
     }
 
     pub(super) fn delivery(&self) -> request_context_registry::Delivery {
@@ -1243,6 +1258,8 @@ impl crate::engine::CoreCx<'_> {
                 waiting_route: None,
                 #[cfg(feature = "sign-meta")]
                 role,
+                #[cfg(not(target_arch = "wasm32"))]
+                signing_authority: None,
             },
         );
         #[cfg(feature = "session-bearer")]
@@ -1679,6 +1696,24 @@ impl crate::engine::CoreIo<'_> {
 }
 
 impl<V: Venue> Engine<V> {
+    /// Hands the host the authority guards signing `attempt` holds (TEAL-872), to keep with the
+    /// signing work until that work itself ends. A host running its signer apart from the engine
+    /// (a spawned task) must: a discard here ends the request at once, while an aborted task's
+    /// poll already running still signs, so the guards held here would let a revocation return
+    /// first. Empty when the attempt holds none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn take_signing_authority(&mut self, attempt: RequestId) -> crate::engine::SigningLease {
+        crate::engine::SigningLease(
+            self.io
+                .core
+                .managed_http
+                .values_mut()
+                .find(|managed| managed.signing_attempt == Some(attempt))
+                .and_then(|managed| managed.signing_authority.take())
+                .unwrap_or_default(),
+        )
+    }
+
     /// Read priority and account evidence are available after the venue callback
     /// has attached its Pending value and AccountReadScope. Narrow before any
     /// preparation leaves the engine; retries keep the same original ceiling.
@@ -2436,19 +2471,24 @@ impl<V: Venue> Engine<V> {
             );
             return Err(Error::Revoked);
         }
-        if let Err(error) = managed.validate_send(
+        // Held across the veto, admission and release, so no revocation lands mid-claim.
+        #[cfg_attr(target_arch = "wasm32", allow(clippy::let_unit_value))]
+        let _authority = match managed.validate_send_guarded(
             &self.io.core.request_contexts,
             now,
             self.io.core.signing.provider_floor(),
         ) {
-            self.http_preparation_failed(
-                now,
-                preparation,
-                error,
-                VenueError::new("HTTP request context is no longer active"),
-            );
-            return Err(error);
-        }
+            Ok(guards) => guards,
+            Err(error) => {
+                self.http_preparation_failed(
+                    now,
+                    preparation,
+                    error,
+                    VenueError::new("HTTP request context is no longer active"),
+                );
+                return Err(error);
+            }
+        };
         if let Some(bearer) = managed.bearer {
             match bearer.current(&self.venue, &self.io.core.request_contexts) {
                 Err(reason) => {
@@ -3267,6 +3307,9 @@ impl crate::engine::IoCore {
         };
         let token = managed.lifecycle.preparation();
         completion.preparation = Some(token);
+        // The signature is done: its guards go with this check; the claim takes its own.
+        #[cfg(not(target_arch = "wasm32"))]
+        let _signed = managed.signing_authority.take();
         if let Err(reason) =
             managed.validate_send(&self.request_contexts, now, self.signing.provider_floor())
         {
@@ -3536,6 +3579,15 @@ impl crate::engine::IoCore {
         })
     }
 
+    /// Whether a managed request of `owner` is signing now. Its guards were taken from the
+    /// observers present when it began, and the host may hold them apart (`take_signing_authority`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn signing_for(&self, owner: Owner) -> bool {
+        self.managed_http.values().any(|managed| {
+            managed.lifecycle.context().owner() == owner && managed.lifecycle.is_signing()
+        })
+    }
+
     #[inline(never)]
     fn activate_http_signing(
         &mut self,
@@ -3547,6 +3599,11 @@ impl crate::engine::IoCore {
             .managed_http
             .get_mut(&request)
             .expect("signing readiness retains its managed request");
+        // Held until the signature completes: no revocation lands while the provider signs.
+        #[cfg(not(target_arch = "wasm32"))]
+        let guards = self
+            .request_contexts
+            .authorize(managed.lifecycle.context().owner())?;
         managed.lifecycle.begin_signing().and_then(|_| {
             self.signing
                 .activate_managed(attempt, managed.lifecycle.deadline())
@@ -3555,6 +3612,10 @@ impl crate::engine::IoCore {
                     _ => Error::State,
                 })
         })?;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            managed.signing_authority = Some(guards);
+        }
         if was_waiting {
             self.actions.push(Action::SetTimer {
                 timer: managed.timer,
@@ -3857,6 +3918,11 @@ mod tests {
         reasks: Vec<bool>,
         // The command intent a test mutation is issued under (default Place).
         mutation_intent: Option<crate::classify::Intent>,
+        // A host revocation tried from inside the release veto, and whether it landed.
+        #[cfg(not(target_arch = "wasm32"))]
+        revoke_in_veto: Option<crate::test_support::Revocable>,
+        #[cfg(not(target_arch = "wasm32"))]
+        revoked_in_veto: std::cell::Cell<Option<bool>>,
         // Whether a reconcile hook ever saw borrowed delivery/read authority.
         #[cfg(feature = "order-locks")]
         reconcile_custody: bool,
@@ -3877,6 +3943,9 @@ mod tests {
         minimum_gap_ms: 450.,
     };
     impl Venue for Probe {
+        fn fences_command_writes() -> bool {
+            true
+        }
         #[cfg(feature = "session-bearer")]
         fn session_bearer_revision(&self, generation: u64) -> Option<u64> {
             self.session_fixture
@@ -4025,6 +4094,10 @@ mod tests {
             _pending: &Pending,
             _: &HttpRelease,
         ) -> Result<(), VenueError> {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(host) = &self.revoke_in_veto {
+                self.revoked_in_veto.set(Some(host.revoke()));
+            }
             if self.store_veto && store.order("veto").is_some() {
                 return Err(VenueError::new("current Store refuses this write")
                     .kind(ErrorKind::InvalidInput)
@@ -5228,6 +5301,153 @@ mod tests {
         ));
     }
 
+    /// TEAL-872 (Codex r1 1, 2): a send holds the host's authority from signing activation until
+    /// the signature completes, and across the whole claim (veto, admission, release), so a
+    /// revocation then refuses instead of landing between check and use. Revoked while nothing
+    /// is held, the request is refused `notSent` before anything leaves.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_command_authority_is_held_across_each_commitment() {
+        use crate::test_support::Revocable;
+        for stage in ["sign", "claim", "release"] {
+            let host = Revocable::default();
+            let (mut engine, tokens) = start_with(
+                Probe {
+                    count: 1,
+                    signed: true,
+                    command: Some(7),
+                    revoke_in_veto: (stage == "release").then(|| host.clone()),
+                    ..Probe::default()
+                },
+                |engine| assert!(engine.set_command_authority(0., 7, host.authority())),
+            );
+            if stage == "sign" {
+                assert!(host.revoke());
+            }
+            let routed = route(&mut engine, tokens[0], 10.);
+            let signing = routed.iter().find_map(|action| match action {
+                Action::Sign { attempt, work, .. } => Some((*attempt, work.clone())),
+                _ => None,
+            });
+            if stage == "sign" {
+                assert!(signing.is_none(), "never signed: {routed:?}");
+                assert_eq!(
+                    engine.venue().failures,
+                    [(Error::Revoked, Some(crate::Outcome::NotSent))]
+                );
+                continue;
+            }
+            let (attempt, input) = signing.expect("signing work while the authority holds");
+            assert!(!host.revoke(), "the provider signs under a held guard");
+            let permit = bound(&signed(&mut engine, 11., attempt, input));
+            assert_eq!(host.held(), 0, "let go once signed");
+            if stage == "claim" {
+                assert!(host.revoke());
+                let claim = engine.claim_http(12., permit);
+                assert!(!matches!(claim, Ok(Claim::Released(_))), "{claim:?}");
+                assert_eq!(engine.venue().receipts, 0, "nothing left");
+                continue;
+            }
+            let claim = engine.claim_http(12., permit);
+            assert_eq!(
+                engine.venue().revoked_in_veto.get(),
+                Some(false),
+                "a revocation mid-claim waits for the release"
+            );
+            assert!(matches!(claim, Ok(Claim::Released(_))), "{claim:?}");
+            assert_eq!(engine.venue().receipts, 1);
+            assert_eq!(host.held(), 0);
+            assert!(host.revoke(), "revocable once released");
+        }
+    }
+
+    /// TEAL-872 (Codex r4 1): a host that took a signing attempt's guards with its work keeps them
+    /// through the request's discard at its deadline, so a revocation waits for that work, which
+    /// may still be signing; the control, guards left with the engine, lets go at the discard.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_signing_lease_outlives_its_requests_discard() {
+        use crate::test_support::Revocable;
+        for taken in [true, false] {
+            let host = Revocable::default();
+            let (mut engine, tokens) = start_with(
+                Probe {
+                    count: 1,
+                    signed: true,
+                    command: Some(7),
+                    ..Probe::default()
+                },
+                |engine| assert!(engine.set_command_authority(0., 7, host.authority())),
+            );
+            let (attempt, _) = work(&route(&mut engine, tokens[0], 10.));
+            let lease = taken.then(|| engine.take_signing_authority(attempt));
+            assert_eq!(host.held(), 1);
+            let request = tokens[0].attempt().request;
+            let deadline = engine.io.core.managed_http[&request].lifecycle.deadline();
+            let timer = engine.io.core.managed_http[&request].timer;
+            engine.handle(deadline, Event::TimerFired { timer });
+            assert!(
+                !engine.io.core.managed_http.contains_key(&request),
+                "discarded at its deadline"
+            );
+            if taken {
+                assert!(
+                    !host.revoke(),
+                    "taken={taken}: the signing work still holds it"
+                );
+                drop(lease);
+            } else {
+                assert_eq!(host.held(), 0, "control: the engine let go at the discard");
+            }
+            assert!(host.revoke(), "taken={taken}");
+        }
+    }
+
+    /// TEAL-872 (Codex r1 1): a request whose signing waits for pacing is refused at activation
+    /// when its authority was revoked during the wait; no signing work is emitted.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_command_authority_revoked_during_a_pacing_wait_signs_nothing() {
+        use crate::test_support::Revocable;
+        let host = Revocable::default();
+        let (mut engine, tokens) = start_with(
+            Probe {
+                count: 2,
+                signed: true,
+                command: Some(7),
+                ..Probe::default()
+            },
+            |engine| assert!(engine.set_command_authority(0., 7, host.authority())),
+        );
+        let (attempt, input) = work(&route(&mut engine, tokens[0], 10.));
+        let permit = bound(&signed(&mut engine, 11., attempt, input));
+        assert!(matches!(
+            engine.claim_http(12., permit),
+            Ok(Claim::Released(_))
+        ));
+        let paced = route(&mut engine, tokens[1], 13.);
+        assert!(
+            !paced
+                .iter()
+                .any(|action| matches!(action, Action::Sign { .. })),
+            "the second waits for pacing: {paced:?}"
+        );
+        assert!(host.revoke(), "nothing held while it waits");
+        let timer = engine.io.core.managed_http[&tokens[1].attempt().request].timer;
+        engine.handle(470., Event::TimerFired { timer });
+        let actions = engine.drain_actions().collect::<Vec<_>>();
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::Sign { .. })),
+            "never signed: {actions:?}"
+        );
+        assert_eq!(
+            engine.venue().failures,
+            [(Error::Revoked, Some(crate::Outcome::NotSent))]
+        );
+    }
+
     #[test]
     fn cancelled_hung_signed_read_emits_provider_cancellation_and_late_success_cannot_escape() {
         let (mut engine, tokens) = start(Probe {
@@ -5268,7 +5488,15 @@ mod tests {
     }
 
     fn start(probe: Probe) -> (Engine<Probe>, Vec<Preparation>) {
+        start_with(probe, |_| {})
+    }
+    /// `start` with the host's setup (an authority for the command it issues) done first.
+    fn start_with(
+        probe: Probe,
+        setup: impl FnOnce(&mut Engine<Probe>),
+    ) -> (Engine<Probe>, Vec<Preparation>) {
         let mut engine = crate::test_support::seeded_engine(probe);
+        setup(&mut engine);
         engine.start(0.);
         let tokens = engine
             .drain_actions()

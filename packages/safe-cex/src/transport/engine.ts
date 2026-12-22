@@ -780,7 +780,13 @@ const httpTransport = (
       if (!isGet(request.method) || requestClass(request.method, request.url, request.requestClass) === 'orderWrite')
         return undefined;
       try {
-        const route = tunnelProxyRoute(request, intent, true);
+        // Binance public reads otherwise resolve direct (Futures) or to the public CORS proxy (Spot);
+        // ask for the fleet route the account's own reads take, the tunnel's egress too (TEAL-982).
+        const fleetIntent =
+          intent === 'public' && ['binance', 'binancepm', 'binanceinverse', 'binancespot'].includes(exchange)
+            ? 'primary'
+            : intent;
+        const route = tunnelProxyRoute(request, fleetIntent, true);
         const fleet = proxyRouting?.restProxyHost;
         return route?.proxied &&
           fleet &&
