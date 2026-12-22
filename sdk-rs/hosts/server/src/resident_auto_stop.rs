@@ -171,34 +171,33 @@ struct Policy {
 }
 
 impl Policy {
-    fn of(delivery: &Delivery) -> Self {
+    fn of(delivery: &Delivery, account: &str) -> Self {
+        let mut state = AutoStopState::new(
+            with_enforced_risk_defaults(&delivery.mode),
+            &Value::Null,
+            &delivery.frozen,
+            &delivery.excluded,
+        );
+        state.merge_stored_owned(&delivery.owned, account);
         Policy {
             revision: delivery.revision,
-            state: AutoStopState::new(
-                with_enforced_risk_defaults(&delivery.mode),
-                &delivery.owned,
-                &delivery.frozen,
-                &delivery.excluded,
-            ),
+            state,
             planned: delivery.planned_stops.clone(),
         }
     }
 
-    /// A newer delivery replaces the policy, the planned stops, the trader's exclusions and the
-    /// frozen max loss, and its ownership record merges under the resident's own. Only a client
-    /// that holds the account delivers, and while one does it is the writer: its freeze is the
-    /// one for the trade now open, which the resident may not have seen start.
-    fn take(&mut self, delivery: &Delivery) -> bool {
+    /// Ownership copies merge independently of policy revisions. A newer revision also
+    /// replaces the policy, planned stops, exclusions and frozen max loss.
+    fn take(&mut self, delivery: &Delivery, account: &str) {
+        self.state.merge_stored_owned(&delivery.owned, account);
         if delivery.revision <= self.revision {
-            return false;
+            return;
         }
         self.revision = delivery.revision;
         self.state.mode = with_enforced_risk_defaults(&delivery.mode);
         self.state.set_frozen_max_loss(&delivery.frozen);
         self.state.set_auto_stop_excluded(&delivery.excluded);
-        self.state.set_stored_owned(&delivery.owned);
         self.planned = delivery.planned_stops.clone();
-        true
     }
 }
 
@@ -522,31 +521,31 @@ fn side_key(symbol: &str, side: engine::OrderSide) -> String {
     format!("{symbol}\0{side:?}")
 }
 
-/// Drops the holds an authoritative read of the orders reconciles: a resting one hands its ids to
-/// `state` as the resident's own first, so a successor that inherited the hold moves that stop
-/// rather than placing a second; an ended one leaves nothing live on its side.
-fn settle_shown(holds: &Holds, store: &AlgoStore, account: &str, state: &mut AutoStopState) {
+/// Releases reconciled holds and returns their sides so an action planned before settlement can
+/// be discarded. A resting stop's ids are handed to the ownership state before releasing.
+fn settle_shown(
+    holds: &Holds,
+    store: &AlgoStore,
+    account: &str,
+    state: &mut AutoStopState,
+) -> Vec<String> {
     let mut held = holds
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if held.is_empty() {
-        return;
+        return Vec::new();
     }
     let now = executor::now_ms();
     held.retain(now, |placement| match placement.reconciled(store) {
         None => !placement.restored_gone(store, now),
         Some(Reconciled::Resting(shown)) => {
             for id in placement.ids.iter().chain(&shown) {
-                match placement.restored {
-                    // a record can be old enough for the trader to have taken the slot since
-                    Some(at) => state.remember_restored_auto_stop(id, account, at, now),
-                    None => state.remember_own_auto_stop(id, account, now),
-                }
+                state.reconcile_held_auto_stop(id, account, now);
             }
             false
         }
         Some(Reconciled::Ended) => false,
-    });
+    })
 }
 
 /// Reports a held placement with no id to correlate (`unresolved_report`).
@@ -667,9 +666,9 @@ impl Resident {
         }
         match &mut self.policy {
             Some(policy) => {
-                policy.take(delivery);
+                policy.take(delivery, &self.account);
             }
-            None => self.policy = Some(Policy::of(delivery)),
+            None => self.policy = Some(Policy::of(delivery, &self.account)),
         }
     }
 
@@ -842,7 +841,7 @@ impl Resident {
     /// just become the writer.
     async fn round(&mut self, woken: bool) {
         if let Some(policy) = self.policy.as_mut() {
-            settle_shown(
+            let _ = settle_shown(
                 &self.unresolved,
                 &self.port.store(),
                 &self.account,
@@ -1155,7 +1154,13 @@ impl Resident {
                 .insert(TAKEOVER_RECHECK.to_owned(), self.settle_until);
             return SendResult::AccountChanged;
         }
-        settle_shown(&self.unresolved, &self.port.store(), &self.account, state);
+        let settled = settle_shown(&self.unresolved, &self.port.store(), &self.account, state);
+        if !settled.is_empty() {
+            let now = executor::now_ms();
+            self.rechecks
+                .extend(settled.iter().cloned().map(|side| (side, now)));
+            self.publish_holds();
+        }
         // a placement that may rest unseen holds its side: nothing there is moved or cancelled,
         // since a stop it cannot tell from its own may be the trader's (Codex r3 2)
         let touched: Vec<(&str, engine::OrderSide)> = match &action {
@@ -1166,15 +1171,18 @@ impl Resident {
                 .collect(),
             Action::PlaceStop { .. } => Vec::new(),
         };
-        if touched
-            .iter()
-            .any(|(symbol, side)| self.held().contains_key(&side_key(symbol, *side)))
-        {
+        if touched.iter().any(|(symbol, side)| {
+            let key = side_key(symbol, *side);
+            settled.contains(&key) || self.held().contains_key(&key)
+        }) {
             return SendResult::AccountChanged;
         }
         let placement = match &action {
             Action::PlaceStop { symbol, side, .. } => {
                 let key = side_key(symbol, engine_side(*side));
+                if settled.contains(&key) {
+                    return SendResult::AccountChanged;
+                }
                 if self.held().contains_key(&key) {
                     if self.warned.insert(key.clone()) {
                         crate::state::Log::warn(&format!(

@@ -307,7 +307,7 @@ impl World {
     /// The round's own settle of its shown holds, on the resident's policy.
     fn settle_shown(&mut self) {
         let resident = &mut self.resident;
-        settle_shown(
+        let _ = settle_shown(
             &resident.unresolved,
             &resident.port.store(),
             &resident.account,
@@ -2461,15 +2461,16 @@ fn held_and_disowned(world: &World, at: f64, disowned: f64) -> Value {
     })
 }
 
-// TEAL-875: a record saved while a stop was held can be older than the trader taking its slot
-// (Bybit may keep the slot's id). The restored hold then ends without claiming the stop, so the
-// resident never moves it. Control: a claim older than the hold leaves the stop the resident's.
+// A remembered venue id can name the trader's new stop in the same slot.
 #[tokio::test]
 async fn a_restored_hold_never_claims_a_stop_the_trader_took_since() {
-    for (disowned, moved) in [(2_000.0, false), (500.0, true)] {
+    for (disowned, moved) in [(true, false), (false, true)] {
         let mut world = world();
         world.venue.store.borrow_mut().orders = vec![full_stop_at("slot-1", 57_000.0)];
-        let record = held_and_disowned(&world, 1_000.0, disowned);
+        let mut record = held_and_disowned(&world, 1_000.0, 2_000.0);
+        if !disowned {
+            record.as_object_mut().unwrap().remove("disowned");
+        }
         world.resident.deliver(&delivery_with(&record));
         for _ in 0..3 {
             world.resident.round(true).await;
@@ -2480,17 +2481,258 @@ async fn a_restored_hold_never_claims_a_stop_the_trader_took_since() {
                 .held()
                 .values()
                 .all(|hold| !hold.ids().contains("slot-1")),
-            "it rests: the restored hold ended"
+            "the resting row settled the remembered hold"
         );
-        let sent = world.venue.sent.borrow();
-        let amended = sent
-            .iter()
-            .any(|command| matches!(command, Command::AmendOrder { id, .. } if id == "slot-1"));
-        assert_eq!(
-            amended, moved,
-            "disowned at {disowned}, held at 1000: {sent:?}"
+        assert_eq!(world.writes().contains(&"amend"), moved, "{record}");
+    }
+}
+
+#[tokio::test]
+async fn a_rebuilt_account_respects_the_traders_claim_on_a_local_hold() {
+    let holds = Holds::default();
+    let first = world_holding(holds.clone());
+    first.resident.held().hold(
+        side_key(SYMBOL, engine::OrderSide::Sell),
+        Unresolved::new(
+            SYMBOL,
+            engine::OrderSide::Sell,
+            BTreeSet::from(["slot-1".into()]),
+        ),
+        1_000.0,
+    );
+    drop(first);
+    let mut rebuilt = world_holding(holds);
+    rebuilt.venue.store.borrow_mut().orders = vec![full_stop_at("slot-1", 57_000.0)];
+    let record = json!({ "disowned": { rebuilt.resident.account.as_str(): { "slot-1": 2_000 } } });
+    rebuilt.resident.deliver(&delivery_with(&record));
+    rebuilt.resident.round(true).await;
+    assert!(
+        rebuilt
+            .resident
+            .held()
+            .values()
+            .all(|hold| !hold.ids().contains("slot-1"))
+    );
+    assert!(
+        rebuilt.writes().iter().all(|write| *write == "place"),
+        "{:?}",
+        rebuilt.writes()
+    );
+}
+
+#[tokio::test]
+async fn repeated_or_older_revisions_merge_ownership_without_replacing_policy() {
+    for revision in [1, 2] {
+        let mut world = world();
+        world.venue.store.borrow_mut().orders = vec![full_stop_at("slot-1", 57_000.0)];
+        world.resident.deliver(&Delivery {
+            owned: json!({ "ids": { "another-account": { "slot-1": 3_000 } } }),
+            ..delivery(2, true)
+        });
+        assert!(
+            world
+                .resident
+                .policy
+                .as_ref()
+                .unwrap()
+                .state
+                .owned()
+                .ids
+                .is_none()
+        );
+        let mut record = held_and_disowned(&world, 1_000.0, 2_000.0);
+        record["disowned"]["another-account"] = json!({ "slot-1": 3_000 });
+        world.resident.deliver(&Delivery {
+            owned: record,
+            ..delivery(revision, false)
+        });
+        assert_eq!(world.resident.held().len(), 1);
+        let policy = world.resident.policy.as_ref().unwrap();
+        assert_eq!(policy.revision, 2);
+        assert!(policy.state.mode.auto_stop_loss);
+        assert_eq!(policy.state.owned().disowned.as_ref().unwrap().len(), 1);
+        world.resident.deliver(&delivery(3, true)); // a copy without the claim cannot erase it
+        world.resident.round(true).await;
+        assert!(
+            world
+                .resident
+                .held()
+                .values()
+                .all(|hold| !hold.ids().contains("slot-1"))
+        );
+        assert!(
+            world.writes().iter().all(|write| *write == "place"),
+            "revision {revision}: {:?}",
+            world.writes()
         );
     }
+}
+
+#[tokio::test]
+async fn a_slow_browser_claim_beats_a_remembered_hold_and_its_acknowledgement() {
+    let mut world = world();
+    world.venue.store.borrow_mut().orders = vec![full_stop_at("slot-1", 57_000.0)];
+    let record = held_and_disowned(&world, 1_000_000.0, 700_000.0);
+    world.resident.deliver(&delivery_with(&record));
+    // The placement acknowledgement may already have recorded ownership in memory.
+    let account = world.resident.account.clone();
+    world
+        .resident
+        .policy
+        .as_mut()
+        .unwrap()
+        .state
+        .remember_own_auto_stop("slot-1", &account, 1_000_001.0);
+    world.resident.round(true).await;
+    assert!(
+        world
+            .resident
+            .held()
+            .values()
+            .all(|hold| !hold.ids().contains("slot-1"))
+    );
+    assert!(
+        world.writes().iter().all(|write| *write == "place"),
+        "{:?}",
+        world.writes()
+    );
+}
+
+#[tokio::test]
+async fn a_slow_browser_claim_survives_settlement_and_out_of_order_ownership() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    for claim_first in [false, true] {
+        clock.0.set(1_000_000.0);
+        let mut world = world();
+        world.held.set(true);
+        world.venue.store.borrow_mut().orders = vec![full_stop_at("slot-1", 57_000.0)];
+        let mut hold = held_and_disowned(&world, 999_000.0, 700_000.0);
+        let later = if claim_first {
+            // A save from before the claim can arrive after a hold settled with that claim.
+            json!({ "ids": { world.resident.account.as_str(): { "slot-1": 999_500.0 } } })
+        } else {
+            let claim = hold.as_object_mut().unwrap().remove("disowned").unwrap();
+            json!({ "disowned": claim })
+        };
+        world.resident.deliver(&delivery_with(&hold));
+        world.resident.round(true).await;
+        assert!(world.resident.held().is_empty(), "the hold already settled");
+        assert!(world.writes().is_empty(), "the client is still the writer");
+
+        world.resident.deliver(&delivery_with(&later));
+        world.held.set(false);
+        world.resident.round(true).await;
+        clock
+            .0
+            .set(1_000_000.0 + TAKEOVER_SETTLE.as_millis() as f64);
+        world.resident.round(true).await;
+        assert!(
+            world.writes().iter().all(|write| *write == "place"),
+            "claim arrived first: {claim_first}, writes: {:?}",
+            world.writes()
+        );
+    }
+    set_current(previous);
+}
+
+#[tokio::test]
+async fn settling_a_claimed_stop_during_write_preflight_discards_the_amend() {
+    let mut world = world();
+    {
+        let mut store = world.venue.store.borrow_mut();
+        store.markets.insert(
+            "ETHUSDT".into(),
+            engine::Market {
+                id: "ETHUSDT".into(),
+                symbol: "ETHUSDT".into(),
+                base: "ETH".into(),
+                ..market()
+            },
+        );
+        let mut ticker = store.tickers[SYMBOL].clone();
+        ticker.symbol = "ETHUSDT".into();
+        store.tickers.insert(ticker.symbol.clone(), ticker);
+        let mut position = store.positions[0].clone();
+        position.id = "ETHUSDT:long".into();
+        position.symbol = "ETHUSDT".into();
+        store.positions.insert(0, position);
+        let mut stop = full_stop_at("slot-1", 57_000.0);
+        stop.extra = Some(engine::OrderExtra {
+            stop_scope: Some(engine::StopScope::Position),
+            ..Default::default()
+        });
+        store.orders = vec![stop];
+        store.loaded.as_mut().unwrap().orders = false;
+    }
+    let venue = Rc::downgrade(&world.venue);
+    *world.venue.after_send.borrow_mut() = Some(Box::new(move || {
+        venue
+            .upgrade()
+            .unwrap()
+            .store
+            .borrow_mut()
+            .loaded
+            .as_mut()
+            .unwrap()
+            .orders = true;
+    }));
+    let mut record = held_and_disowned(&world, 1_000.0, 500.0);
+    record["ids"] = json!({ world.resident.account.as_str(): { "slot-1": 1_001.0 } });
+    world.resident.deliver(&delivery_with(&record));
+    world.resident.round(true).await;
+    assert_eq!(world.placed()[0].symbol, "ETHUSDT");
+    assert!(
+        !world
+            .resident
+            .held()
+            .contains_key(&side_key(SYMBOL, engine::OrderSide::Sell))
+    );
+    assert_eq!(
+        world.writes(),
+        ["place"],
+        "the other symbol can still place its stop"
+    );
+}
+
+#[tokio::test]
+async fn a_hold_rerecorded_after_another_box_releases_reaches_connected_apps() {
+    let mut first_box = world();
+    let account = first_box.resident.account.clone();
+    let side = json!([SYMBOL, "sell"]).to_string();
+    first_box.resident.held().hold(
+        side_key(SYMBOL, engine::OrderSide::Sell),
+        Unresolved::new(
+            SYMBOL,
+            engine::OrderSide::Sell,
+            BTreeSet::from(["slot-1".into()]),
+        ),
+        1_000.0,
+    );
+    let first = first_box.joined_record().await;
+    assert_eq!(first["holds"][&account][&side]["ids"], json!(["slot-1"]));
+    first_box.held.set(true);
+    let released = json!({
+        "holds": { &account: { &side: { "at": 2_000.0, "held": false, "ids": [] } } },
+    });
+    first_box.resident.deliver(&delivery_with(&released));
+    // No fresh order snapshot can settle the hold before the second broadcast.
+    first_box.venue.store.borrow_mut().loaded = None;
+    first_box.resident.round(false).await;
+    let frames = first_box.owned_frames();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(
+        frames[1]["holds"][&account][&side],
+        json!({ "at": 2_001.0, "held": true, "ids": [] }),
+    );
+
+    // The second frame alone is safe to restore even before the trader claim arrives.
+    let mut restarted = world();
+    restarted.venue.store.borrow_mut().orders = vec![full_stop_at("slot-1", 57_000.0)];
+    restarted.resident.deliver(&delivery_with(&frames[1]));
+    restarted.resident.round(true).await;
+    assert!(restarted.writes().is_empty(), "{:?}", restarted.writes());
 }
 
 // TEAL-875: an account that moved away and back. This box still holds an id-less placement, and

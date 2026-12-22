@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use super::client_order_id::is_auto_stop_client_order_id;
 use super::owned_record::{
     AutoStopOwned, MAX_RECORDED_PER_ACCOUNT, OwnedMap, OwnedTimes, merge_auto_stop_owned,
-    read_auto_stop_owned, recorded_at,
+    read_auto_stop_owned, read_auto_stop_owned_for, recorded_at,
 };
 use crate::attached_legs::is_working_opening_row;
 use crate::settings::{
@@ -151,6 +151,8 @@ pub struct AutoStopState {
     stored: AutoStopOwned,
     page: AutoStopOwned,
     owned: AutoStopOwned,
+    /// The resident reconciled these ids from a hold, so a trader claim can veto their ownership.
+    reconciled_held_ids: BTreeMap<String, BTreeSet<String>>,
     frozen: Value,
     excluded: AutoStopExcluded,
     own_leg_triggers: BTreeMap<String, OwnLeg>,
@@ -402,6 +404,7 @@ impl AutoStopState {
             owned: stored.clone(),
             stored,
             page: AutoStopOwned::default(),
+            reconciled_held_ids: BTreeMap::new(),
             frozen,
             excluded: read_auto_stop_excluded(excluded),
             own_leg_triggers: BTreeMap::new(),
@@ -434,6 +437,13 @@ impl AutoStopState {
     /// The settings' ownership record changed (a profile load): page memory still merges over it.
     pub fn set_stored_owned(&mut self, value: &Value) {
         self.stored = read_auto_stop_owned(value);
+        self.owned = merge_auto_stop_owned(&self.stored, &self.page).unwrap_or_default();
+    }
+
+    /// Merge another copy of the resident account's shared ownership record.
+    pub fn merge_stored_owned(&mut self, value: &Value, account: &str) {
+        let incoming = read_auto_stop_owned_for(value, Some(account));
+        self.stored = merge_auto_stop_owned(&self.stored, &incoming).unwrap_or_default();
         self.owned = merge_auto_stop_owned(&self.stored, &self.page).unwrap_or_default();
     }
 
@@ -537,17 +547,29 @@ impl AutoStopState {
         self.record_ids(OwnedMap::Ids, account, &recorded_ids_of(id), now);
     }
 
-    /// Rust only (TEAL-875): `remember_own_auto_stop` for a placement recorded held at `held_at`
-    /// and restored later. An id the trader took after that stays the trader's, under either of
-    /// a Bitunix stop's names (TEAL-959).
-    pub fn remember_restored_auto_stop(&mut self, id: &str, account: &str, held_at: f64, now: f64) {
-        let disowned = recorded_ids_of(id)
+    /// Reconcile an unresolved resident placement. A held venue id alone cannot distinguish
+    /// the original placement from a reused slot. Keep that fact after releasing the hold so a
+    /// later trader claim can still veto its ownership, independent of the browser clock.
+    pub fn reconcile_held_auto_stop(&mut self, id: &str, account: &str, now: f64) {
+        let names = recorded_ids_of(id);
+        if names
             .iter()
-            .filter_map(|name| recorded_at(&self.owned, OwnedMap::Disowned, account, name))
-            .reduce(math_max);
-        if disowned.is_none_or(|at| at <= held_at) {
-            self.remember_own_auto_stop(id, account, now);
+            .all(|name| recorded_at(&self.owned, OwnedMap::Disowned, account, name).is_none())
+        {
+            self.record_ids(OwnedMap::Ids, account, &names, now);
         }
+
+        let reconciled = self
+            .reconciled_held_ids
+            .entry(account.to_owned())
+            .or_default();
+        reconciled.extend(names);
+        // Keep the provenance while either record knows this id. A delayed ownership copy
+        // can arrive after a claim prevented the hold from recording ownership here.
+        reconciled.retain(|name| {
+            recorded_at(&self.owned, OwnedMap::Ids, account, name).is_some()
+                || recorded_at(&self.owned, OwnedMap::Disowned, account, name).is_some()
+        });
     }
 
     /// TS: keepOwnAutoStopsRecorded. Own stops still resting stay among the newest recorded ids.
@@ -646,14 +668,23 @@ impl AutoStopState {
 
     /// TS: recordedOwnership. True ours, false the trader's, `None` never recorded.
     fn recorded_ownership(&self, account: &str, id: &str) -> Option<bool> {
+        let names = recorded_ids_of(id);
         let newest = |map: OwnedMap| {
-            recorded_ids_of(id)
+            names
                 .iter()
                 .filter_map(|name| recorded_at(&self.owned, map, account, name))
                 .reduce(math_max)
         };
         let own = newest(OwnedMap::Ids);
         let disowned = newest(OwnedMap::Disowned);
+        if disowned.is_some()
+            && self
+                .reconciled_held_ids
+                .get(account)
+                .is_some_and(|reconciled| names.iter().any(|name| reconciled.contains(name)))
+        {
+            return Some(false);
+        }
         if own.is_none() && disowned.is_none() {
             return None;
         }

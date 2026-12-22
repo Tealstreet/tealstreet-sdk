@@ -116,7 +116,7 @@ fn join(own: &mut Unresolved, entry: &mut Entry, held_at: f64) -> bool {
             // nothing tells the two apart, so it waits from the later
             own.restored = Some(entry.at);
         } else {
-            // the same placement: the first time it was held bounds what its ids may claim
+            // the same placement: its original write determines the answer window
             own.restored.get_or_insert(held_at);
         }
         return false;
@@ -130,8 +130,8 @@ fn join(own: &mut Unresolved, entry: &mut Entry, held_at: f64) -> bool {
     } else {
         own.restored.get_or_insert(held_at);
     }
-    // Recorded past `entry`, or every saved copy would lose this hold to it, and without ids: at
-    // the new time they could claim a stop the trader took before it.
+    // Keep the hold past `entry` without passing its old IDs to a box that may not yet
+    // have the trader's claim.
     *entry = Entry {
         at: entry.at + 1.0,
         held: true,
@@ -188,16 +188,21 @@ impl HeldSides {
         Some(placement)
     }
 
-    /// Ends every hold `keep` refuses.
-    pub(super) fn retain(&mut self, now: f64, mut keep: impl FnMut(&mut Unresolved) -> bool) {
+    /// Ends every hold `keep` refuses and returns the released sides.
+    pub(super) fn retain(
+        &mut self,
+        now: f64,
+        mut keep: impl FnMut(&mut Unresolved) -> bool,
+    ) -> Vec<String> {
         let ended: Vec<String> = self
             .sides
             .iter_mut()
             .filter_map(|(side, placement)| (!keep(placement)).then(|| side.clone()))
             .collect();
-        for side in ended {
-            self.release(&side, now);
+        for side in &ended {
+            self.release(side, now);
         }
+        ended
     }
 
     pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut Unresolved> {
@@ -522,7 +527,7 @@ mod tests {
         assert_eq!(hold.restored, Some(1_000.0), "however often it comes back");
     }
 
-    // re-dated past the release, ids could claim a stop the trader took before it
+    // A restart may see the re-recorded hold before it sees the trader claim.
     #[test]
     fn a_hold_kept_past_another_boxs_release_is_recorded_without_ids() {
         let mut sides = HeldSides::default();
@@ -546,7 +551,15 @@ mod tests {
         let live = json!(["LIVE", "sell"]).to_string();
         many.insert(live, json!({ "at": 1, "held": true, "ids": ["1"] }));
         let sides = restarted(&json!({ "holds": { "main": many } }));
-        assert!(sides.contains_key(&side_key("LIVE", SELL)));
+        assert_eq!(sides.len(), 1);
+        assert_eq!(sides[&side_key("LIVE", SELL)].ids, ids(&["1"]));
+        assert_eq!(sides.record.len(), MAX_SIDES);
+        assert!(
+            sides
+                .record
+                .contains_key(&(format!("S{}", 2 * MAX_SIDES - 1), "sell"))
+        );
+        assert!(!sides.record.contains_key(&("S0".into(), "sell")));
     }
 
     // many small copies cannot add up past the cap, and the box's own placements still hold
