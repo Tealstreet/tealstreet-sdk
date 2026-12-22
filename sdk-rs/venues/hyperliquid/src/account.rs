@@ -319,7 +319,6 @@ pub struct Account {
     orders_retry: safe_cex_engine::startup::Backoff<String>,
     bootstrap_retry: safe_cex_engine::startup::Backoff<BootstrapRead>,
     pub(crate) last_failed_private_read_kind: Option<PrivateReadKind>,
-    pub(crate) builder_read_at: f64,
     state_time: HashMap<String, f64>,
     position_time: HashMap<String, f64>,
     snapshot_time: HashMap<String, f64>,
@@ -465,8 +464,8 @@ impl Hyperliquid {
         account_request: Request,
         streamed: bool,
     ) {
-        // Frame-fed: account state arrives as frames; only an unknown builder
-        // approval is read, once, before the first placement.
+        // Frame-fed: account state arrives as frames; only the builder approval
+        // a cancel-then-replace amend needs, and that amend's own reads, are read.
         if cx.frame_fed() {
             match &account_request {
                 Request::Builder { .. }
@@ -1056,7 +1055,8 @@ impl Hyperliquid {
             ));
         }
     }
-    pub(crate) fn check_builder(&mut self, cx: &mut Cx<'_, Pending>) {
+    /// Re-reads the approval; false when no read could be issued (no account address).
+    pub(crate) fn check_builder(&mut self, cx: &mut Cx<'_, Pending>) -> bool {
         if let Some(read) = self.account.reads.iter_mut().find(|read| {
             matches!(
                 &read.continuation,
@@ -1068,15 +1068,15 @@ impl Hyperliquid {
                 *startup = false;
             }
             self.pump_reads(cx);
-            return;
+            return true;
         }
-        self.request_builder(cx, false);
+        self.request_builder(cx, false)
     }
-    fn request_builder(&mut self, cx: &mut Cx<'_, Pending>, startup: bool) {
+    fn request_builder(&mut self, cx: &mut Cx<'_, Pending>, startup: bool) -> bool {
         let user = self.options.application_id.as_deref();
         let Some(user) = user.filter(|_| !self.options.skip_builder_fee) else {
             self.account.builder_approved = Some(false);
-            return;
+            return false;
         };
         #[derive(Serialize)]
         struct Read<'a> {
@@ -1084,7 +1084,6 @@ impl Hyperliquid {
             user: &'a str,
             builder: &'a str,
         }
-        self.account.builder_read_at = cx.now;
         let b = self.builder();
         self.read_body(
             cx,
@@ -1096,6 +1095,7 @@ impl Hyperliquid {
             .unwrap(),
             Request::Builder { startup },
         );
+        true
     }
     pub(crate) fn read_amend_source(
         &mut self,
@@ -1735,6 +1735,7 @@ impl Hyperliquid {
                 }
                 self.apply_role(raw);
                 if self.user().is_some() {
+                    self.builder_after_role(cx);
                     self.read_amend_source(cx, &id, amend);
                 } else {
                     self.amend_source_read(

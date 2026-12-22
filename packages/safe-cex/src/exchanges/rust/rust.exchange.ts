@@ -75,6 +75,7 @@ import {
   classifiedError,
   engineEventClassified,
   isErrorReported,
+  isPhemexTradingCapacityRefusal,
   isTransportFailure,
   markErrorReported,
 } from '../../commandOutcome';
@@ -221,12 +222,19 @@ const bitgetClientOrderIdRule = patternClientOrderIdRule('Bitget', /^[.A-Z:/a-z0
   mint: () => mintTsClientOrderId(32),
   isHonorableShape: isStandaloneStopClientOrderShape,
 });
+// Coinbase stores no reduce-only flag, so the engine reads it back from this prefix (TEAL-955).
+// The engine refuses a caller ID on a close and mints its own.
 const coinbaseClientOrderIdRule = patternClientOrderIdRule('Coinbase', /^\S{1,128}$/u, {
+  mint: (opts) => `${opts.reduceOnly ? 'tealstreet-ro-' : 'tealstreet-'}${uuid()}`,
+  isHonorableShape: (opts) => isRegularClientOrderShape(opts) && opts.close !== true,
+});
+const coinbaseSpotClientOrderIdRule = patternClientOrderIdRule('Coinbase', /^\S{1,128}$/u, {
   mint: () => `tealstreet-${uuid()}`,
+  isHonorableShape: (opts) => isRegularClientOrderShape(opts) && opts.close !== true,
 });
 const clientOrderIdRules: Partial<Record<ExchangeName, ClientOrderIdRule>> = {
   coinbase: coinbaseClientOrderIdRule,
-  coinbasespot: coinbaseClientOrderIdRule,
+  coinbasespot: coinbaseSpotClientOrderIdRule,
   phemex: patternClientOrderIdRule('Phemex', /^.{1,40}$/, { mint: () => `${PHEMEX_BROKER_ID}_${uuid()}` }),
   apexomni: patternClientOrderIdRule('ApeX Omni', /^\S+$/),
   binance: patternClientOrderIdRule('Binance', /^[.A-Z:/a-z0-9_-]{1,36}$/, { mint: () => `x-s3vFFRQp${uuid()}` }),
@@ -700,6 +708,7 @@ export class RustEngineExchange extends BaseExchange {
   private engineNow = (): number => virtualClock.getCurrentTimeMs();
   private utcNow = (): number => virtualClock.getCurrentTimeMs();
   private engineFailure?: Error;
+  private acceptingNewOrders = true;
   private publicFeedDisabled = false;
   /** Why a start that never finishes has not: a venue answer is not a slow connection. */
   lastReadFailure?: string;
@@ -3537,6 +3546,10 @@ export class RustEngineExchange extends BaseExchange {
     if (this.isDisposed || isErrorReported(error)) return;
     markErrorReported(error);
     try {
+      if (isPhemexTradingCapacityRefusal(error)) {
+        this.emitter.emit('warning', error.message);
+        return;
+      }
       const transientRead =
         op !== undefined && TRANSIENT_READ_OPS.has(op) && isTransportFailure(classifiedError(error));
       this.emitAndLogError(error instanceof Error ? error : String(error), undefined, {
@@ -3654,6 +3667,19 @@ export class RustEngineExchange extends BaseExchange {
     throw new ExchangeError(message, { message, kind: 'invalidInput', outcome: 'notSent' });
   }
 
+  /** Stop placements and amendments while the connection is still available for cleanup.
+   * A mirror closes its own admission at once and the worker's engine, which sends the writes. */
+  stopAcceptingNewOrders = async (): Promise<void> => {
+    this.acceptingNewOrders = false;
+    if (this.routesToWorker) await this.callWorker('stopAcceptingNewOrders');
+  };
+
+  private assertAcceptingNewOrders(): void {
+    if (this.acceptingNewOrders) return;
+    const message = `${this.name} account is shutting down; no order was sent.`;
+    throw new ExchangeError(message, { message, kind: 'invalidInput', outcome: 'notSent' });
+  }
+
   /** A user write: its stages are stamped, and emitted here unless a caller in another thread owns them. */
   private writeCommand = async <T>(
     claimed: ReturnType<typeof claimWriteTiming>,
@@ -3662,6 +3688,9 @@ export class RustEngineExchange extends BaseExchange {
     cancelRequestId?: string,
   ): Promise<T> => {
     try {
+      if (command.op === 'placeOrders' || command.op === 'amendOrder' || command.op === 'amendOrderWithSymbol') {
+        this.assertAcceptingNewOrders();
+      }
       const result = await this.command<T>(command, { timing: claimed.timing, assertCurrent, cancelRequestId });
       if (claimed.owned) emitWriteTiming(this, claimed.timing, 'ok');
       return result;
@@ -3679,6 +3708,7 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   placeOrders = async (orders: AsterDEXPlaceOrderOpts[]) => {
+    this.assertAcceptingNewOrders();
     const assertCurrent = this.capturePageWriteAdmission('placeOrders', [orders]);
     const timing = claimWriteTiming('placeOrders');
     const ready = this.writeCapabilitiesFor('placeOrders');

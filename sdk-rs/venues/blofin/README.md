@@ -224,8 +224,21 @@ engine classification, reconciliation fences, custody and signing remain intact.
 After-failure dispatch follows the legacy TS envelope/message rules: normal
 batches stop on a non-success row message; TP/SL children and normal/TP-SL
 cancels continue after definite row refusals under envelope `0`. Trigger row
-failures and failing envelopes stop. `WritePlan::record` only reports outcomes;
-it neither validates payloads nor grants or refuses dispatch.
+failures and failing envelopes stop. A TP/SL row refused under envelope `0` (code
+`102014`, `tpslId:"0"`) still lets the rest go, then fails the command with BloFin's
+reason instead of an empty success (TEAL-954). On `order-tpsl`, an exact
+`102114` in an HTTP success reply to a size `-1` placement proves a duplicate
+refusal only when there is no acceptance evidence or conflicting row identity
+(TEAL-969). A TP/SL placement acknowledgement requires the exact submitted
+`clientOrderId`. A partial-success batch retains each confirmed, correlated
+placement in the journal, even if another row has no usable order ID.
+A put-back definitely refused (a row under
+envelope `0`, an error envelope or HTTP refusal, or refused before release) after BloFin
+cancelled its held leg leaves that leg gone unless another accepted put-back carried it.
+Every definite terminal then keeps its account, adds the gone note once and marks the error
+unprotected; an unknown one, engine-sealed or not, adds the note only.
+`WritePlan::record` only reports outcomes; it neither validates payloads nor grants or
+refuses dispatch.
 
 PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08; Sam to verify,
 doc #3355). The shared engine halts further writes for the action after a genuine
@@ -287,6 +300,11 @@ any row. Internal, blank, unlisted and rate-limit error envelopes make every row
 Unknown, even a matching refusal, acceptance or already-gone row. They apply no
 row acknowledgement to the Store and cannot authorize put-back or replacement.
 Success code `0` and aggregate status codes `1`/`2` retain their row semantics.
+Normal placement batches attribute rows by exact `clientOrderId`. Confirmed
+rows survive shortened or reordered replies, and unmatched requests stay Unknown.
+Repeated acknowledgements for one placement keep its ID once. Conflicting rows
+for one client ID leave that placement Unknown. Unattributed rows make the batch
+Unknown and stop serial dispatch while keeping confirmed placements.
 An uncertain error envelope emits one `order.outcome_unknown` event alongside
 the existing logical child-failure report and its per-element journal.
 

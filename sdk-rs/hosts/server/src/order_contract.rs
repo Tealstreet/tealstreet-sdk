@@ -24,8 +24,15 @@ pub(crate) fn unknown_cause(error: &Value) -> Option<&str> {
     }
 }
 
-pub(crate) fn copy_unknown_cause(error: &Value, receipt_error: &mut Value) {
-    if receipt_error["outcome"] == "unknown"
+pub(crate) fn copy_error_classification(error: &Value, receipt_error: &mut Value) {
+    if receipt_error["outcome"] == "notSent"
+        && error["outcome"] == "notSent"
+        && error["kind"] == "rateLimited"
+        && error["causeCode"] == "PHEMEX_TRADING_CAPACITY"
+    {
+        receipt_error["kind"] = "rateLimited".into();
+        receipt_error["causeCode"] = "PHEMEX_TRADING_CAPACITY".into();
+    } else if receipt_error["outcome"] == "unknown"
         && let Some(code) = unknown_cause(error)
     {
         receipt_error["causeCode"] = code.into();

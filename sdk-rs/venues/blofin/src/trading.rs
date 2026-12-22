@@ -35,6 +35,7 @@ const UNKNOWN_WRITE: &str =
 /// can follow an earlier delivery that executed, so the write stays Unknown.
 const STALE_WRITE_DETAIL: &str =
     "the request reached BloFin more than 60 seconds after it was signed (152405)";
+const DUPLICATE_POSITION_TPSL: i64 = 102114;
 
 fn unknown_write_text(native: Option<&Native<'_>>) -> String {
     match native {
@@ -59,8 +60,11 @@ pub(crate) fn terminal_failure_text(error: &VenueError) -> String {
     }
 }
 
-const CODES: CodeTable = CodeTable {
+const TPSL_PLACEMENT_CODES: CodeTable = CodeTable {
     rows: &[
+        // TEAL-969: a second whole-position TP/SL was refused with no new stop.
+        // This first row is only used for a successful HTTP response to order-tpsl.
+        refused(Key::Int(DUPLICATE_POSITION_TPSL), ErrorKind::Rejected),
         Row {
             key: Key::Int(429),
             verdict: Verdict::Unknown(Some(ErrorKind::RateLimited)),
@@ -127,6 +131,11 @@ const CODES: CodeTable = CodeTable {
         (403, Verdict::Refused(ErrorKind::AuthPermission)),
         (429, Verdict::Refused(ErrorKind::RateLimited)),
     ],
+};
+
+const CODES: CodeTable = CodeTable {
+    rows: TPSL_PLACEMENT_CODES.rows.split_at(1).1,
+    ..TPSL_PLACEMENT_CODES
 };
 
 /// Whether a failed place proves no order exists. A 429 may have placed it.
@@ -257,6 +266,14 @@ struct Owed {
     sibling_put_backs: Vec<(String, String)>,
     /// A refused cancel row whose put-back was dropped: the order still rests (TEAL-892).
     put_back_skipped: Option<String>,
+    /// TP/SL rows BloFin refused under envelope 0: the rest still go, then the command
+    /// fails with them rather than ending as an empty success (TEAL-954).
+    tpsl_refused: Option<String>,
+    /// Held legs whose put-back BloFin definitely refused after cancelling them, with
+    /// gone-stop words for every terminal (TEAL-954).
+    put_back_gone: Vec<(String, String)>,
+    /// Held legs a put-back accepted, or of unknown outcome, may carry again: none is named gone.
+    put_back_placed: HashSet<String>,
 }
 /// A journal row the account can name: a placement by its symbol (from its caller identity),
 /// or a cancel by its reason. Other rows (an amend, a setting) have their own fallbacks.
@@ -567,7 +584,7 @@ struct Cancel<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     algo_id: Option<&'a str>,
 }
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct ResultRow<'a> {
     #[serde(borrow, default, deserialize_with = "nullable_text")]
@@ -584,6 +601,14 @@ struct ResultRow<'a> {
     msg: Option<Str<'a>>,
 }
 impl ResultRow<'_> {
+    fn placement_id(&self, family: u8) -> &str {
+        match family {
+            0 => &self.order_id,
+            1 => &self.tpsl_id,
+            _ => &self.algo_id,
+        }
+    }
+
     fn message(&self) -> &str {
         self.msg.as_deref().unwrap_or_default()
     }
@@ -599,6 +624,35 @@ impl ResultRow<'_> {
         })
     }
 }
+
+fn correlate_batch_rows<'r, 'a>(
+    rows: &'r [ResultRow<'a>],
+    receipts: &[OrderIdentityReceipt],
+) -> (Vec<Option<&'r ResultRow<'a>>>, bool) {
+    let mut by_client = HashMap::new();
+    for row in rows {
+        by_client
+            .entry(row.client_order_id.as_ref())
+            .and_modify(|matched: &mut Option<&ResultRow<'_>>| {
+                if let Some(prior) = *matched {
+                    if prior.code == "0" && row.code == "0" && prior.order_id == row.order_id {
+                        if row.normal_dispatch_failed() {
+                            *matched = Some(row);
+                        }
+                    } else if prior != row {
+                        *matched = None;
+                    }
+                }
+            })
+            .or_insert(Some(row));
+    }
+    let matched = receipts
+        .iter()
+        .map(|receipt| by_client.remove(receipt.identity.as_str()).flatten())
+        .collect();
+    (matched, !by_client.is_empty())
+}
+
 impl ResultRow<'_> {
     fn has_unproven_error(&self) -> bool {
         self.code.is_empty()
@@ -836,13 +890,6 @@ fn venue_reason(message: &str, code: &str) -> String {
         (text, _) => text.to_owned(),
     }
 }
-/// A code the table cannot call a refusal (busy, internal, unlisted): the write may be live.
-fn outcome_unknown(code: &str, message: &str) -> bool {
-    matches!(
-        CODES.verdict(&native(code, message), Intent::Place),
-        Verdict::Unknown(_)
-    )
-}
 fn native_side(side: OrderSide) -> &'static str {
     if side == OrderSide::Buy {
         "buy"
@@ -998,6 +1045,52 @@ impl Job {
                 && !kept.holds(store, sources)
         })
     }
+    /// The held legs a put-back step carries again.
+    fn put_back_legs(&self, step: &Step) -> Vec<String> {
+        step.receipts
+            .iter()
+            .filter_map(|receipt| self.owed.put_backs.get(&receipt.identity))
+            .flatten()
+            .cloned()
+            .collect()
+    }
+    /// A definitely refused put-back: each held leg it carried that BloFin cancelled, and
+    /// no other put-back may have carried again, is gone. A leg a cancel found already
+    /// gone was removed, not cancelled, and is not named.
+    fn put_back_refused(&mut self, store: &safe_cex_engine::Store, step: &Step) {
+        for leg in self.put_back_legs(step) {
+            let cancelled = store
+                .order(&leg)
+                .is_some_and(|order| order.status == OrderStatus::Canceled);
+            if !cancelled
+                || self.owed.put_back_placed.contains(&leg)
+                || self.owed.put_back_gone.iter().any(|(gone, _)| *gone == leg)
+            {
+                continue;
+            }
+            if let Some(kept) = self
+                .kept_protection
+                .iter()
+                .find(|kept| kept.order.id == leg)
+            {
+                let order = &kept.order;
+                let text = safe_cex_engine::error::stop_gone_text(
+                    &order.symbol,
+                    order.side,
+                    order.kind,
+                    false,
+                );
+                self.owed.put_back_gone.push((leg, text));
+            }
+        }
+    }
+    /// A put-back accepted, or of unknown outcome, may carry its held legs again.
+    fn put_back_carried(&mut self, step: &Step) {
+        for leg in self.put_back_legs(step) {
+            self.owed.put_back_gone.retain(|(gone, _)| *gone != leg);
+            self.owed.put_back_placed.insert(leg);
+        }
+    }
     /// A queued placement that needs no unsent chunk: an independent order, or a put-back
     /// every one of whose held legs BloFin acknowledged cancelling. Plain read-backs end
     /// before any TP/SL chunk, so none is still queued when a put-back is due.
@@ -1150,11 +1243,21 @@ impl Job {
             });
         Some(safe_cex_engine::error::join_note(&lead, &parts.join("; ")))
     }
-    /// An unknown terminal's words after `base`, the venue's own sentence or, for a reply
-    /// the engine seals itself (staged before each call), the engine's. None while there is
-    /// nothing to name and nothing was staged before.
-    fn unknown_words(&self, base: Option<&str>) -> Option<String> {
-        let parts = self.account();
+    /// An unknown terminal's words after `base`, the venue's own sentence or, for a reply the
+    /// engine seals itself (staged before each call, without legs `in_flight` may carry), the
+    /// engine's. None while there is nothing to name and nothing was staged before.
+    fn unknown_words(&self, base: Option<&str>, in_flight: Option<&Step>) -> Option<String> {
+        let carried = in_flight
+            .map(|step| self.put_back_legs(step))
+            .unwrap_or_default();
+        let mut parts = self.account();
+        parts.extend(
+            self.owed
+                .put_back_gone
+                .iter()
+                .filter(|(leg, _)| !carried.contains(leg))
+                .map(|(_, text)| text.clone()),
+        );
         if parts.is_empty() && !self.owed.staged {
             return None;
         }
@@ -1231,6 +1334,13 @@ impl Step {
     }
     fn is_place(&self) -> bool {
         matches!(self.effect, Effect::Place { .. })
+    }
+    fn is_tpsl_place(&self) -> bool {
+        matches!(self.effect, Effect::Place { family: 1, .. })
+    }
+    fn matches_single_client_id(&self, echoed: &str) -> bool {
+        !echoed.is_empty()
+            && matches!(self.receipts.as_slice(), [receipt] if receipt.identity == echoed)
     }
     fn intent(&self) -> Intent {
         match self.effect {
@@ -3489,7 +3599,7 @@ impl Blofin {
                 "Your replacement {what} was declined, and restoring the original wasn’t confirmed. Check your open orders before adding protection."
             );
             let _ = cx.present_plan_failure(&plan, words);
-        } else if let Some(words) = active.job.unknown_words(None) {
+        } else if let Some(words) = active.job.unknown_words(None, Some(&step)) {
             active.job.owed.staged = true;
             let _ = cx.present_plan_failure(&plan, words);
         }
@@ -3611,6 +3721,8 @@ impl Blofin {
         error: VenueError,
     ) {
         let unknown = !definite_refusal(&error);
+        // Never released, even over budget: a put-back's leg is definitely gone.
+        let unreleased = error.outcome == Some(Outcome::NotSent);
         let mut error = error;
         if active.job.restoring {
             error.protection =
@@ -3622,7 +3734,7 @@ impl Blofin {
         self.cleanup_job(cx, &active.job);
         // Every terminal of a command that owes protection gives the job's own account.
         let words = if error.outcome == Some(Outcome::Unknown) {
-            active.job.unknown_words(Some(&error.message))
+            active.job.unknown_words(Some(&error.message), None)
         } else {
             active.job.definite_words(&recorded)
         };
@@ -3659,12 +3771,15 @@ impl Blofin {
                                 .is_none_or(|order| order.status == OrderStatus::Canceled)
                     })
                     .map(|(_, symbol)| safe_cex_engine::error::order_gone_text(symbol, unknown));
+                // Legs a refused put-back left cancelled, whatever else ended the command.
+                let gone = std::mem::take(&mut active.job.owed.put_back_gone);
                 let stop_gone = active
                     .job
                     .replacing_stop
                     .as_ref()
                     .filter(|(id, ..)| {
-                        active.job.ids.is_empty()
+                        !gone.iter().any(|(leg, _)| leg == id)
+                            && active.job.ids.is_empty()
                             && cx
                                 .store
                                 .order(id)
@@ -3674,6 +3789,24 @@ impl Blofin {
                         safe_cex_engine::error::stop_gone_text(symbol, *side, *kind, unknown)
                     })
                     .or(order_gone);
+                if !gone.is_empty()
+                    && (!unknown || unreleased)
+                    && error.outcome != Some(Outcome::Unknown)
+                {
+                    error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
+                    // Protection presents the error's own words: keep the command's account.
+                    if let Some(words) = &words {
+                        error.message = words.clone();
+                    }
+                }
+                let stop_gone = gone.into_iter().map(|(_, text)| text).fold(
+                    stop_gone,
+                    |note, leg| match note {
+                        Some(note) if note.contains(&leg) => Some(note),
+                        Some(note) => Some(format!("{note}; {leg}")),
+                        None => Some(leg),
+                    },
+                );
                 match words {
                     // BloFin presents its own Unknown; a definite one replaces the journal's.
                     Some(words) if error.outcome == Some(Outcome::Unknown) => error.message = words,
@@ -3717,7 +3850,13 @@ impl Blofin {
             let error = VenueError::new(format!("{refused} Check Open Orders."));
             return self.end(cx, active, current, error);
         }
-        if let Some(words) = active.job.owed.put_back_skipped.take() {
+        let skipped = active.job.owed.put_back_skipped.take();
+        let refused = active.job.owed.tpsl_refused.take();
+        if let Some(words) = skipped
+            .into_iter()
+            .chain(refused)
+            .reduce(|a, b| format!("{a}; {b}"))
+        {
             let error = VenueError::new(words).partial_ids(&active.job.ids);
             return self.end(cx, active, current, error);
         }
@@ -3977,6 +4116,9 @@ impl Blofin {
                     error.venue_code.as_deref().unwrap_or_default(),
                 );
                 active.job.settle_unreleased(&error);
+                if request.step.is_tpsl_place() {
+                    active.job.put_back_refused(cx.store, &request.step);
+                }
                 // Refused before release (the release check): the Plan still carries the
                 // placements owed, on this call's slot (TEAL-868).
                 if active.job.salvage(&error) {
@@ -3998,6 +4140,9 @@ impl Blofin {
                 error.outcome = Some(Outcome::Unknown);
                 if request.step.is_place() {
                     cx.store.invalidate_order_snapshots();
+                }
+                if request.step.is_tpsl_place() {
+                    active.job.put_back_carried(&request.step);
                 }
             }
             let _ = cx.finish_plan_failed_call(&plan, &request.slot, &request.context);
@@ -4162,6 +4307,13 @@ impl Blofin {
             if request.step.is_place() {
                 cx.store.invalidate_order_snapshots();
             }
+            if request.step.is_tpsl_place() {
+                if definite_refusal(&error) {
+                    active.job.put_back_refused(cx.store, &request.step);
+                } else {
+                    active.job.put_back_carried(&request.step);
+                }
+            }
             // Only a definite refusal proves no replacement exists: put the original back once.
             if request.step.is_place()
                 && !active.job.restoring
@@ -4249,7 +4401,7 @@ impl Blofin {
             } else {
                 http_failure(response.status, response.body)
             };
-            self.record_failed(cx, context, native, &mut error);
+            self.record_failed(cx, context, &CODES, native, &mut error);
             return Err(error);
         }
         let reply = match parsed {
@@ -4266,14 +4418,45 @@ impl Blofin {
         let is_batch_write = matches!(effect, Effect::Place { .. } | Effect::Cancel(_));
         let envelope = native(&reply.code, &reply.msg);
         let intent = request.step.intent();
+        let duplicate = NativeCode::Int(DUPLICATE_POSITION_TPSL);
+        let codes = if request.step.is_tpsl_place()
+            && (envelope.code == duplicate
+                || rows
+                    .iter()
+                    .any(|row| native(&row.code, row.message()).code == duplicate))
+        {
+            let whole_position = request.step.placement.as_ref().is_some_and(
+                |write| matches!(write.payloads.as_slice(), [payload] if payload.size == "-1"),
+            );
+            let proven = whole_position
+                && match rows.as_slice() {
+                    [] => reply.code == "102114",
+                    [row] => {
+                        matches!(&*reply.code, "0" | "1" | "102114")
+                            && row.code == "102114"
+                            && matches!(&*row.tpsl_id, "" | "0")
+                            && (row.client_order_id.is_empty()
+                                || request.step.matches_single_client_id(&row.client_order_id))
+                    }
+                    _ => false,
+                };
+            if !proven {
+                let _ = cx.http_write_unproven(context, UNKNOWN_WRITE.to_owned());
+                return Err(unknown(UNKNOWN_WRITE));
+            }
+            &TPSL_PLACEMENT_CODES
+        } else {
+            &CODES
+        };
         if is_batch_write
             && !matches!(&*reply.code, "0" | "1" | "2")
-            && matches!(CODES.verdict(&envelope, intent), Verdict::Unknown(_))
+            && matches!(codes.verdict(&envelope, intent), Verdict::Unknown(_))
         {
             let mut error = unknown(UNKNOWN_WRITE);
             self.record_failed(
                 cx,
                 context,
+                codes,
                 Some(native(&reply.code, &reply.msg)),
                 &mut error,
             );
@@ -4286,18 +4469,30 @@ impl Blofin {
                 count,
                 inst_id,
             } => {
+                let reply_rows_empty = rows.is_empty();
+                let (rows, surplus) = if *family == 0 {
+                    correlate_batch_rows(&rows, &request.step.receipts)
+                } else {
+                    (rows.iter().map(Some).collect(), false)
+                };
                 // Legacy TS:2248-2256 checks normal row messages, :2304 only
                 // checks the TP/SL envelope, and :2045 checks trigger row codes/IDs.
                 let dispatch_failed = reply.code != "0"
                     || match family {
-                        0 => rows.iter().any(ResultRow::normal_dispatch_failed),
+                        0 => rows
+                            .iter()
+                            .flatten()
+                            .any(|row| row.normal_dispatch_failed()),
                         1 => false,
-                        _ => rows.iter().any(|row| {
+                        _ => rows.iter().flatten().any(|row| {
                             (!row.code.is_empty() && row.code != "0") || row.algo_id.is_empty()
                         }),
                     };
                 let multi_position = reply.code == MULTI_POSITION_CODE
-                    || rows.iter().any(|row| row.code == MULTI_POSITION_CODE);
+                    || rows
+                        .iter()
+                        .flatten()
+                        .any(|row| row.code == MULTI_POSITION_CODE);
                 let message = if multi_position {
                     MULTI_POSITION_MESSAGE.to_owned()
                 } else {
@@ -4307,17 +4502,12 @@ impl Blofin {
                         venue_reason(&reply.msg, &reply.code)
                     )
                 };
-                if rows.len() != *count {
-                    if reply.code != "0" && rows.is_empty() {
-                        let mut error = VenueError::new(message);
-                        self.record_failed(
-                            cx,
-                            context,
-                            Some(native(&reply.code, &reply.msg)),
-                            &mut error,
-                        );
-                        return Err(error);
-                    }
+                if reply.code != "0" && reply_rows_empty {
+                    let mut error = VenueError::new(message);
+                    self.record_failed(cx, context, codes, Some(envelope), &mut error);
+                    return Err(error);
+                }
+                if *family != 0 && rows.len() != *count {
                     let _ = cx.http_write_unproven(context, UNKNOWN_WRITE.to_owned());
                     return Err(unknown(UNKNOWN_WRITE));
                 }
@@ -4325,34 +4515,55 @@ impl Blofin {
                 let mut items = Vec::with_capacity(rows.len());
                 let mut results = Vec::with_capacity(rows.len());
                 let mut seen = HashSet::new();
+                let duplicate_ids: HashSet<_> = rows
+                    .iter()
+                    .flatten()
+                    .filter(|row| !row.failed())
+                    .map(|row| row.placement_id(*family))
+                    .filter(|id| !seen.insert(*id))
+                    .collect();
                 let mut error = None;
-                let mut unproven = false;
-                for row in &rows {
-                    let id = match family {
-                        0 => &row.order_id,
-                        1 => &row.tpsl_id,
-                        _ => &row.algo_id,
+                let mut unproven = surplus;
+                for row in rows.iter().copied() {
+                    let Some(row) = row else {
+                        unproven = true;
+                        results.push(ElementResult::Unknown {
+                            error: Box::new(unknown(
+                                "BloFin did not correlate this placement acknowledgement",
+                            )),
+                        });
+                        continue;
                     };
+                    let id = row.placement_id(*family);
                     // Only a non-zero row code refuses, and code 0 accepts whatever its
                     // text says. A cancel-only "gone" code or a code-less row with
                     // unexpected text proves nothing here.
                     let refused = !row.code.is_empty() && row.code != "0";
                     let gone = matches!(&*row.code, "1000" | "102068");
                     let odd = row.has_unproven_error();
-                    if refused && !gone {
-                        items.push(BatchItem::Native(native(&row.code, row.message())));
-                        results.push(failed_element(
-                            cx,
-                            context,
-                            native(&row.code, row.message()),
-                            &row.reason(),
-                        ));
-                        maybe_live |= outcome_unknown(&row.code, row.message());
-                        error = Some(format!("BloFin placement rejected: {}", row.reason()));
+                    // TP/SL acceptance must echo the submitted ID. A refusal may omit its echo.
+                    let uncorrelated_tpsl = *family == 1
+                        && (!refused || !row.client_order_id.is_empty())
+                        && !request.step.matches_single_client_id(&row.client_order_id);
+                    let mut row_native = native(&row.code, row.message());
+                    if refused && !gone && !uncorrelated_tpsl {
+                        if row_native.code == duplicate
+                            && envelope.code == duplicate
+                            && row_native.message.trim().is_empty()
+                        {
+                            row_native.message = envelope.message;
+                        }
+                        let reason = venue_reason(row_native.message, &row.code);
+                        results.push(failed_element(cx, context, codes, &row_native, &reason));
+                        maybe_live |=
+                            matches!(codes.verdict(&row_native, intent), Verdict::Unknown(_));
+                        items.push(BatchItem::Native(row_native));
+                        error = Some(format!("BloFin placement rejected: {reason}"));
                     } else if refused
-                        || id.is_empty()
+                        || uncorrelated_tpsl
+                        || id.trim().is_empty()
                         || id == "0"
-                        || !seen.insert(id.to_string())
+                        || duplicate_ids.contains(id)
                         || odd
                     {
                         unproven = true;
@@ -4370,60 +4581,12 @@ impl Blofin {
                         });
                     }
                 }
-                let mut accepted: Vec<String> = items
+                let refused = items
                     .iter()
-                    .filter_map(|item: &BatchItem<'_>| match item {
-                        BatchItem::Accepted(id) => Some((*id).to_owned()),
-                        BatchItem::Native(_) => None,
-                    })
-                    .collect();
-                let refused = items.len() != accepted.len();
-                if *count > 1 && rows.iter().any(|row| !row.client_order_id.is_empty()) {
-                    let mut aligned = vec![None; *count];
-                    for (row, result) in rows.iter().zip(results) {
-                        let index = request
-                            .step
-                            .receipts
-                            .iter()
-                            .position(|receipt| receipt.identity == row.client_order_id);
-                        if let Some(index) = index {
-                            if aligned[index].is_some() {
-                                aligned[index] = Some(ElementResult::Unknown {
-                                    error: Box::new(unknown(
-                                        "BloFin returned duplicate caller identities",
-                                    )),
-                                });
-                                unproven = true;
-                            } else {
-                                aligned[index] = Some(result);
-                            }
-                        } else {
-                            unproven = true;
-                        }
-                    }
-                    results = aligned
-                        .into_iter()
-                        .map(|result| {
-                            result.unwrap_or_else(|| {
-                                unproven = true;
-                                ElementResult::Unknown {
-                                    error: Box::new(unknown(
-                                        "BloFin did not correlate this placement acknowledgement",
-                                    )),
-                                }
-                            })
-                        })
-                        .collect();
-                    accepted = results
-                        .iter()
-                        .filter_map(|result| match result {
-                            ElementResult::Placed { order_ids } => order_ids.first().cloned(),
-                            _ => None,
-                        })
-                        .collect();
-                }
-                // A failed envelope over all-accepted rows is a contradiction.
-                let contradiction = reply.code != "0" && !refused;
+                    .any(|item| matches!(item, BatchItem::Native(_)));
+                // A partial-success envelope can contain a confirmed row beside an unproven one.
+                let contradiction =
+                    reply.code != "0" && !refused && (reply.code != "2" || !unproven);
                 unproven |= contradiction;
                 if contradiction {
                     for result in &mut results {
@@ -4432,6 +4595,13 @@ impl Blofin {
                         };
                     }
                 }
+                let accepted: Vec<String> = results
+                    .iter()
+                    .filter_map(|result| match result {
+                        ElementResult::Placed { order_ids } => order_ids.first().cloned(),
+                        _ => None,
+                    })
+                    .collect();
                 job.settle_write(request.write_index, results);
                 if multi_position {
                     error = Some(MULTI_POSITION_MESSAGE.to_owned());
@@ -4444,11 +4614,22 @@ impl Blofin {
                 }
                 if unproven {
                     let message = error.clone().unwrap_or_else(|| message.clone());
-                    let _ = cx.http_write_unproven(context, message);
+                    if accepted.is_empty() {
+                        let _ = cx.http_write_unproven(context, message);
+                    } else {
+                        let _ = cx.http_write_unproven_result(context, |evidence| {
+                            for id in &accepted {
+                                if !evidence.order_id(id) {
+                                    break;
+                                }
+                            }
+                        });
+                    }
                 } else {
                     let message = error.clone().unwrap_or_default();
-                    let _ = cx.http_write_batch(context, &CODES, *count, &items, message, None);
+                    let _ = cx.http_write_batch(context, codes, *count, &items, message, None);
                 }
+                let any_accepted = !accepted.is_empty();
                 for id in accepted {
                     if cx.store.order(&id).is_none() {
                         self.trading.acknowledged.insert(
@@ -4465,11 +4646,26 @@ impl Blofin {
                     }
                     job.ids.push(id);
                 }
-                if !dispatch_failed {
+                if *family == 1 && refused && !unproven && !maybe_live {
+                    job.put_back_refused(cx.store, &request.step);
+                } else if *family == 1 && (any_accepted || unproven || maybe_live) {
+                    job.put_back_carried(&request.step);
+                }
+                if !dispatch_failed && (*family != 0 || !unproven) {
+                    if *family == 1
+                        && refused
+                        && let Some(words) = error
+                    {
+                        job.owed.tpsl_refused = Some(match job.owed.tpsl_refused.take() {
+                            Some(earlier) => format!("{earlier}; {words}"),
+                            None => words,
+                        });
+                    }
                     return Ok(());
                 }
                 let error = error.unwrap_or_else(|| {
                     rows.iter()
+                        .flatten()
                         .find(|row| *family == 0 && row.normal_dispatch_failed())
                         .map_or(message, |row| {
                             format!("BloFin placement rejected: {}", row.reason())
@@ -4491,6 +4687,7 @@ impl Blofin {
                     self.record_failed(
                         cx,
                         context,
+                        codes,
                         Some(native(&reply.code, &reply.msg)),
                         &mut error,
                     );
@@ -4572,7 +4769,8 @@ impl Blofin {
                         results.push(failed_element(
                             cx,
                             context,
-                            native(&row.code, row.message()),
+                            codes,
+                            &native(&row.code, row.message()),
                             &format!("BloFin cancellation rejected: {}", row.reason()),
                         ));
                     }
@@ -4698,7 +4896,7 @@ impl Blofin {
                         Some((code, message)),
                         refused.is_none(),
                     );
-                    self.record_failed(cx, context, Some(native(code, message)), &mut error);
+                    self.record_failed(cx, context, codes, Some(native(code, message)), &mut error);
                     return Err(error);
                 }
                 job.settle_applied(request)?;
@@ -4729,13 +4927,14 @@ impl Blofin {
                         .expect("failed TP/SL answer");
                 let message = format!("BloFin TP/SL amend {code}: {msg}");
                 let mut error = VenueError::new(message);
-                self.record_failed(cx, context, Some(native(code, msg)), &mut error);
+                self.record_failed(cx, context, codes, Some(native(code, msg)), &mut error);
                 job.settle_write(
                     request.write_index,
                     vec![failed_element(
                         cx,
                         context,
-                        native(code, msg),
+                        codes,
+                        &native(code, msg),
                         &error.message,
                     )],
                 );
@@ -4782,7 +4981,7 @@ impl Blofin {
                     format!("Your {symbol} is unchanged: BloFin refused the edit ({code}: {msg})")
                 };
                 let mut error = VenueError::new(message.clone());
-                self.record_failed(cx, context, Some(native(code, msg)), &mut error);
+                self.record_failed(cx, context, codes, Some(native(code, msg)), &mut error);
                 if gone {
                     *reconcile = true;
                     error.message = format!("{}; {message}", error.message);
@@ -5139,11 +5338,12 @@ fn native<'a>(code: &'a str, message: &'a str) -> Native<'a> {
 fn failed_element(
     cx: &mut Cx<'_, Pending>,
     context: &Context,
-    native: Native<'_>,
+    codes: &CodeTable,
+    native: &Native<'_>,
     message: &str,
 ) -> ElementResult {
     let error = cx
-        .classify_write(context, &CODES, Some(&native), message.to_owned())
+        .classify_write(context, codes, Some(native), message.to_owned())
         .map(|fact| unknown_guidance(fact.error().clone()))
         .unwrap_or_else(|_| unknown(message));
     if matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected)) {
@@ -5163,6 +5363,7 @@ impl Blofin {
         &self,
         cx: &mut Cx<'_, Pending>,
         context: &Context,
+        codes: &CodeTable,
         native: Option<Native<'_>>,
         error: &mut VenueError,
     ) {
@@ -5172,9 +5373,9 @@ impl Blofin {
         // Unknown guidance must be in the journal, not only in the later terminal.
         let unknown_text = unknown_write_text(native.as_ref());
         let classified =
-            match cx.classify_write(context, &CODES, native.as_ref(), unknown_text.clone()) {
+            match cx.classify_write(context, codes, native.as_ref(), unknown_text.clone()) {
                 Ok(fact) if !matches!(fact.verdict(), Verdict::Unknown(_)) => {
-                    cx.classify_write(context, &CODES, native.as_ref(), error.message.clone())
+                    cx.classify_write(context, codes, native.as_ref(), error.message.clone())
                 }
                 other => other,
             };
@@ -5251,6 +5452,7 @@ mod tests {
     #[test]
     fn the_code_table_holds_the_shared_invariants() {
         safe_cex_engine::classify::assert_table(&CODES);
+        safe_cex_engine::classify::assert_table(&TPSL_PLACEMENT_CODES);
     }
 
     #[test]

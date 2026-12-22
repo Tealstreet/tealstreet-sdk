@@ -378,9 +378,9 @@ pub struct AccountState {
     /// Stale only because the last read rejected rows, on these markets: it is
     /// retried, but it still proves absence everywhere else.
     orders_stale_unproven: Option<Vec<String>>,
-    /// The last read left out a market that changed meanwhile. Retried like a stale read, but
-    /// what the read did admit stands, so it never withholds an answer.
-    orders_refused: bool,
+    /// Markets the last read left out because they changed meanwhile (`""`: all of them).
+    /// Retried like a stale read, and their fences stay up; what the read did admit stands.
+    orders_refused: Vec<String>,
     last_orders_retry_at: f64,
     wallet_in_flight: bool,
     wallet_follow_up: bool,
@@ -933,18 +933,27 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
     } else {
         None
     };
+    // Bybit sends "" or "0" for an order without a stop-loss; an absent field says nothing.
+    // HyroTrader's empty fields are not proven to mean the same (TEAL-963).
+    let stop_loss_absent = !hyro
+        && o.stop_loss
+            .as_deref()
+            .is_some_and(|text| text.is_empty() || float(text) == 0.0);
     let extra = (inverse
         || reject == Some(POST_ONLY_REJECT_REASON)
         || stop_limit.is_some()
-        || stop_scope.is_some())
-    .then(|| OrderExtra {
-        stop_scope,
-        remaining_native: inverse.then_some(remaining),
-        remaining_notional: inverse.then_some(remaining),
-        reject_reason: (reject == Some(POST_ONLY_REJECT_REASON)).then_some(RejectReason::PostOnly),
-        conditional_order_price: stop_limit,
-        ..OrderExtra::default()
-    });
+        || stop_scope.is_some()
+        || stop_loss_absent)
+        .then(|| OrderExtra {
+            stop_scope,
+            stop_loss_absent,
+            remaining_native: inverse.then_some(remaining),
+            remaining_notional: inverse.then_some(remaining),
+            reject_reason: (reject == Some(POST_ONLY_REJECT_REASON))
+                .then_some(RejectReason::PostOnly),
+            conditional_order_price: stop_limit,
+            ..OrderExtra::default()
+        });
     let id = o.order_id.to_string();
     let parent = Order {
         id: id.clone(),
@@ -2416,7 +2425,7 @@ impl BybitLinear {
             }
             return;
         }
-        if (self.account.orders_stale || self.account.orders_refused)
+        if (self.account.orders_stale || !self.account.orders_refused.is_empty())
             && now - self.account.last_orders_retry_at >= ORDERS_RETRY_MS
         {
             self.account.last_orders_retry_at = now;
@@ -3918,9 +3927,9 @@ impl BybitLinear {
             merged,
             &unproven,
         );
+        // Nothing else would list the dropped rows again.
+        self.account.orders_refused = committed.clone().unwrap_or_else(|| vec![String::new()]);
         if let Some(refused) = committed {
-            // Nothing else would list the dropped rows again.
-            self.account.orders_refused = !refused.is_empty();
             let refused_id = |id: &String| {
                 route_symbols
                     .get(id)
@@ -3959,8 +3968,9 @@ impl BybitLinear {
                 .iter()
                 .all(|state| state.account.orders.is_none() && state.account.orders_read_proves())
         {
-            // Only the markets of rejected rows stay fenced.
+            // Only the markets of rejected rows, and those a read left out, stay fenced.
             let mut unproven = join.rejected.unproven().to_vec();
+            unproven.extend(self.account.orders_refused.iter().cloned());
             for state in &self.products {
                 unproven.extend(
                     state
@@ -3968,6 +3978,7 @@ impl BybitLinear {
                         .orders_stale_unproven
                         .iter()
                         .flatten()
+                        .chain(&state.account.orders_refused)
                         .cloned(),
                 );
             }
@@ -4521,6 +4532,50 @@ mod row_class_tests {
                     None
                 );
             }
+        }
+    }
+
+    /// TEAL-963: Bybit's empty or `0` stopLoss says the entry has no stop; an absent
+    /// field, a priced stop or a HyroTrader row says nothing more.
+    #[test]
+    fn empty_or_zero_stop_loss_marks_the_entry_as_having_no_stop() {
+        for (stop_loss, absent) in [
+            (Some(""), true),
+            (Some("0"), true),
+            (Some("0.00"), true),
+            (None, false),
+            (Some("95"), false),
+        ] {
+            let mut value = serde_json::json!({"orderId":"entry", "symbol":"BTCUSDT",
+                "side":"Buy", "orderType":"Limit", "orderStatus":"New", "qty":"1",
+                "leavesQty":"1", "price":"100", "stopOrderType":"", "reduceOnly":false,
+                "closeOnTrigger":false});
+            if let Some(stop_loss) = stop_loss {
+                value["stopLoss"] = stop_loss.into();
+            }
+            let json = value.to_string();
+            let row: OrderRow<'_> = serde_json::from_str(&json).unwrap();
+            let flag = |mapped: &Mapped| {
+                mapped.orders[0]
+                    .extra
+                    .as_ref()
+                    .is_some_and(|extra| extra.stop_loss_absent)
+            };
+            let mapped = map_order(&row, &Store::default(), 1., false).unwrap();
+            assert_eq!(flag(&mapped), absent, "{stop_loss:?}");
+            assert_eq!(mapped.orders[0].stop_loss, None);
+            assert_eq!(
+                mapped.orders.len(),
+                if stop_loss == Some("95") { 2 } else { 1 }
+            );
+            assert!(mapped.orders[1..].iter().all(|leg| {
+                !leg.extra
+                    .as_ref()
+                    .is_some_and(|extra| extra.stop_loss_absent)
+            }));
+            assert!(!flag(
+                &map_order(&row, &Store::default(), 1., true).unwrap()
+            ));
         }
     }
 

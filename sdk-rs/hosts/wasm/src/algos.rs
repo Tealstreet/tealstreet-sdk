@@ -160,7 +160,12 @@ impl Port {
             .borrow_mut()
             .retain(|symbol| algo_store.markets.contains_key(symbol));
         drop(algo_store);
-        if change.orders || change.positions || change.tickers || !change.fills.is_empty() {
+        if change.orders
+            || change.orders_read
+            || change.positions
+            || change.tickers
+            || !change.fills.is_empty()
+        {
             self.subscribers
                 .borrow_mut()
                 .retain(|tx| tx.send(change.clone()).is_ok());
