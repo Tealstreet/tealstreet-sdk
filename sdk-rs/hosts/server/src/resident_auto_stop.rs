@@ -52,6 +52,8 @@ const WRITE_ANSWER: Duration = Duration::from_secs(60);
 const TAKEOVER_SETTLE: Duration = Duration::from_secs(2);
 /// The `rechecks` key that wakes the resident when its takeover settle ends; no venue key is empty.
 const TAKEOVER_RECHECK: &str = "";
+/// The `rechecks` key that wakes the resident when its wait on an out-of-date order list ends.
+const STALE_ORDERS_RECHECK: &str = "stale-orders";
 
 /// The account's policy as a client delivers it (§14), under the router's revision. Each member is
 /// the stored settings value.
@@ -1034,6 +1036,9 @@ impl Resident {
             &on_its_way,
             now,
         );
+        if let Some(ends) = self.maintainer.stale_orders_wait_ends(&self.account, now) {
+            self.rechecks.insert(STALE_ORDERS_RECHECK.to_owned(), ends);
+        }
         let mut passes = Vec::new();
         for symbol in symbols {
             for side in [PositionSide::Long, PositionSide::Short] {

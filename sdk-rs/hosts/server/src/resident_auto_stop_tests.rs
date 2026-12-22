@@ -1084,6 +1084,48 @@ async fn a_newer_delivery_replaces_the_frozen_max_loss() {
     );
 }
 
+// CodeRabbit (#4495): the web runs a round on every frame, the resident only on rows. A gone entry's
+// record waits 15 s on an out-of-date order list, so the resident wakes itself when that wait ends.
+#[tokio::test]
+async fn a_stale_order_list_wakes_the_resident_when_its_wait_ends() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    for stale in [true, false] {
+        clock.0.set(1_000_000.0);
+        let mut world = world();
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.positions.clear();
+            store.loaded.as_mut().unwrap().orders_stale = stale;
+        }
+        let mut resting = delivery(1, true);
+        resting.frozen = json!({ ACCOUNT: { SYMBOL: { "long": {
+            "value": 60.0,
+            "from": { "kind": "amount", "value": 100 },
+            "resting": true,
+        } } } });
+        world.resident.deliver(&resting);
+        let kept = |world: &World| {
+            let policy = world.resident.policy.as_ref().unwrap();
+            policy.state.frozen()[ACCOUNT][SYMBOL]["long"].is_object()
+        };
+        assert!(kept(&world));
+        world.resident.round(true).await;
+        assert_eq!(kept(&world), stale);
+        let due = world.resident.rechecks.values().copied().next();
+        assert_eq!(due, stale.then_some(1_015_000.0));
+        if let Some(due) = due {
+            clock.0.set(due);
+            world.resident.rechecks.clear();
+            world.resident.round(true).await;
+            assert!(!kept(&world), "the wait is over");
+            assert!(world.resident.rechecks.is_empty(), "it wakes once");
+        }
+    }
+    set_current(previous);
+}
+
 fn tickers_only() -> Change {
     Change {
         orders: false,

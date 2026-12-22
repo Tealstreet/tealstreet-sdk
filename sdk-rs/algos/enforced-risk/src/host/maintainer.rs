@@ -1062,6 +1062,13 @@ impl MaintainerState {
         now - since >= ORDERS_WAIT_MS
     }
 
+    /// When the wait on `account`'s out-of-date order list ends, while it still runs. The web runs a
+    /// round on every frame; a host that wakes only on rows runs one more round then.
+    pub fn stale_orders_wait_ends(&self, account: &str, now: f64) -> Option<f64> {
+        let ends = self.orders_stale_since.get(account)? + ORDERS_WAIT_MS;
+        (ends > now).then_some(ends)
+    }
+
     /// TS: noteSharedStops. Keeps `shared_stops` (Bitunix only) from the list as it is now, on
     /// `owner`'s keys. Passes call it; a host also calls it on every orders change, maintaining or
     /// not, as the web does on every frame: a side handed over mid-put-back must still wait.
