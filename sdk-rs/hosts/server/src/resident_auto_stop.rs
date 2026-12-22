@@ -211,6 +211,8 @@ struct Snapshot {
     positions_loaded: bool,
     positions_complete: bool,
     orders_loaded: bool,
+    orders_stale: bool,
+    account_orders_read_at: Option<f64>,
     market: Option<Market>,
     book: Option<Book>,
 }
@@ -262,6 +264,8 @@ impl Snapshot {
             positions_loaded: loaded.positions,
             positions_complete: loaded.positions_complete,
             orders_loaded: loaded.orders,
+            orders_stale: loaded.orders_stale,
+            account_orders_read_at: store.account_orders_read_at,
             market: trade.map(|trade| trade.market),
             book,
         }
@@ -817,7 +821,11 @@ impl Resident {
 
     /// Rows wake the maintainer; tickers only once they first price a held symbol.
     fn wakes(&self, change: &Change) -> bool {
-        if change.orders || change.positions || change.resync {
+        if change.orders
+            || change.positions
+            || change.resync
+            || (change.orders_read && self.maintainer.has_blofin_stop_slot_hold())
+        {
             return true;
         }
         // most accounts price every held symbol: no store read on their ticker changes
@@ -962,6 +970,8 @@ impl Resident {
             positions_loaded: loaded.positions,
             positions_complete: loaded.positions_complete,
             orders_loaded: loaded.orders,
+            orders_stale: loaded.orders_stale,
+            account_orders_read_at: store.account_orders_read_at,
             market: None,
             live_book: None,
             remaining_native: &remaining,
@@ -1050,6 +1060,8 @@ impl Resident {
             positions_loaded: snapshot.positions_loaded,
             positions_complete: snapshot.positions_complete,
             orders_loaded: snapshot.orders_loaded,
+            orders_stale: snapshot.orders_stale,
+            account_orders_read_at: snapshot.account_orders_read_at,
             market: snapshot.market.as_ref(),
             live_book: snapshot.book.as_ref(),
             remaining_native: &remaining,
@@ -1181,6 +1193,7 @@ impl Resident {
                     return SendResult::Failed {
                         message: "an earlier stop on this side may rest".into(),
                         may_have_taken_effect: true,
+                        venue_code: None,
                     };
                 }
                 Some((key, symbol.clone(), engine_side(*side)))
@@ -1291,6 +1304,7 @@ impl Resident {
             return SendResult::Failed {
                 message: "no answer; the write may still complete".into(),
                 may_have_taken_effect: true,
+                venue_code: None,
             };
         };
         let result = match answer {
@@ -1300,6 +1314,7 @@ impl Resident {
                 Err(_) => SendResult::Failed {
                     message: "the placement's answer could not be read".into(),
                     may_have_taken_effect: true,
+                    venue_code: None,
                 },
             },
             Ok(_) => SendResult::Done { ids: Vec::new() },
@@ -1311,6 +1326,7 @@ impl Resident {
                 SendResult::Failed {
                     may_have_taken_effect: may_have_taken_effect(&error),
                     message: error.message,
+                    venue_code: error.venue_code,
                 }
             }
         };
