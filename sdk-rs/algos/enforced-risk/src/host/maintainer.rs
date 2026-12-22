@@ -492,7 +492,7 @@ pub fn plan_side(
     // TEAL-633: while only entries rest their stops keep the first entry's max loss
     let entry_working = orders
         .iter()
-        .any(|o| o.symbol == symbol && is_working_opening_row(o, entry_side(side), orders));
+        .any(|o| o.symbol == symbol && is_working_opening_row(o, entry_side(side), orders, None));
     let opening = candidate_legs.is_some() && open != Some(true);
     // a sent entry holds the max loss it was placed at until its row shows
     let entering = entry_working || opening_on_its_way(live, side) || opening;

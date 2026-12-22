@@ -898,12 +898,15 @@ fn hosted_blofin_refusal(command: &Command) -> Result<String, VenueError> {
         .kind(safe_cex_engine::ErrorKind::Rejected)
         .outcome(Outcome::Rejected)
         .venue_code("102114");
-    crate::algos::resident_completion(&serde_json::json!({
-        "type": "done",
-        "command": command,
-        "error": detail.legacy_text(),
-        "detail": detail,
-    }))
+    crate::algos::completion_with_partial_effects(
+        &serde_json::json!({
+            "type": "done",
+            "command": command,
+            "error": detail.legacy_text(),
+            "detail": detail,
+        }),
+        false,
+    )
 }
 
 #[tokio::test]

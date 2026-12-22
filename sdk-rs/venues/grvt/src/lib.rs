@@ -936,6 +936,14 @@ impl Venue for Grvt {
     }
 
     type Pending = Pending;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
+        // Every GRVT request is a POST, its reads included.
+        match &pending.job {
+            Job::Trade(request) if !request.is_read() => Some(request.command()),
+            _ => None,
+        }
+    }
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
         use safe_cex_engine::startup::Sections as S;
         match &pending.job {
