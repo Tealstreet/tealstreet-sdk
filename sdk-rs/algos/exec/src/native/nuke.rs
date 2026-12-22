@@ -68,11 +68,13 @@ impl Adapter {
                     Err(error) => {
                         // A cancel refused unsent (OKX while its order list is stale) still lets
                         // the orders the store shows be cancelled by id before any close.
-                        // Counted apart from `completed`, which would drop the refusal's outcome.
+                        // Counted apart from `completed`; an accepted cancel still drops the
+                        // refusal's whole-action `notSent`, since the nuke took effect.
                         if error["outcome"] == "notSent" {
                             match self.cancel_known_orders(&target).await {
                                 Ok(count) => cancelled_by_id += count,
                                 Err(fallback) => {
+                                    cancelled_by_id += applied_elements(&fallback);
                                     failures.push(named(fallback, "cancel by id", &target))
                                 }
                             }
@@ -332,7 +334,7 @@ impl Adapter {
             error["stoppedTwaps"] = stopped["stoppedTwaps"].clone();
             if unknown {
                 error["outcome"] = json!("unknown");
-            } else if completed > 0
+            } else if (completed > 0 || cancelled_by_id > 0)
                 && let Some(object) = error.as_object_mut()
             {
                 object.remove("outcome");
@@ -557,4 +559,11 @@ fn named(mut error: Value, phase: &str, symbol: &str) -> Value {
     error["symbol"] = json!(symbol);
     error["operation"] = json!(phase);
     error
+}
+
+/// How many of a partly failed batch's orders the venue proved accepted.
+fn applied_elements(error: &Value) -> usize {
+    error["elements"].as_array().map_or(0, |elements| {
+        elements.iter().filter(|e| e["status"] == "applied").count()
+    })
 }

@@ -1169,6 +1169,116 @@ async fn nuke_cancels_known_ids_before_closing_when_a_symbol_cancel_is_refused_u
     }).await;
 }
 
+/// CodeRabbit (#4482): a partly accepted cancel by id behind a refused symbol cancel is counted,
+/// and the nuke no longer claims the whole action was unsent.
+#[tokio::test]
+async fn nuke_orders_counts_a_partly_accepted_cancel_by_id_and_drops_not_sent() {
+    use safe_cex_engine::write_plan::{
+        AppliedEffect, Element, ElementOutcome, ElementOutcomes, ElementResult,
+    };
+    LocalSet::new().run_until(async {
+        let port = Rc::new(Port::default());
+        wait_market(&port);
+        let mut second = native_order("BTCUSDT");
+        second.id = "BTCUSDT-second".into();
+        port.store.borrow_mut().orders = vec![native_order("BTCUSDT"), second];
+        let cx = AlgoCx::new(port.clone(), Scope::new());
+        ExecFactory::default()
+            .handle("exec", r#"{"symbol":"BTCUSDT","command":"nuke orders","reqId":"r"}"#, &cx)
+            .unwrap();
+        settle_exec().await;
+        port.replies.borrow_mut().remove(0)
+            .send(Err(VenueError::new("The order list is refreshing.").outcome(Outcome::NotSent)))
+            .unwrap();
+        settle_exec().await;
+        assert!(matches!(&port.commands.borrow()[1], Command::CancelOrders { ids, .. } if ids.len() == 2));
+        let element = |index| Element { index, client_order_id: None, role: None };
+        let mut partial = VenueError::new("1 of 2 cancels refused");
+        partial.elements = Some(Box::new(ElementOutcomes(vec![
+            ElementOutcome {
+                element: element(0),
+                result: ElementResult::Applied {
+                    effect: AppliedEffect::Cancel,
+                    target_order_id: Some("BTCUSDT-order".into()),
+                    position_key: None,
+                },
+            },
+            ElementOutcome { element: element(1), result: ElementResult::NotSent { error: None } },
+        ])));
+        port.replies.borrow_mut().remove(0).send(Err(partial)).unwrap();
+        settle_exec().await;
+        while port.events.borrow().iter().all(|(op, e)| !(op == "exec-result" && e["reqId"] == "r")) {
+            let reply = { let mut replies = port.replies.borrow_mut(); if replies.is_empty() { break } replies.remove(0) };
+            reply.send(Ok("null".into())).unwrap();
+            settle_exec().await;
+        }
+        let events = port.events.borrow();
+        let result = &events.iter().find(|(op, e)| op == "exec-result" && e["reqId"] == "r").unwrap().1;
+        assert_eq!(result["errorDetails"]["cancelledByIdCount"], 1, "{result}");
+        assert_ne!(result["errorDetails"]["outcome"], "notSent", "a cancel was accepted: {result}");
+        assert!(result["error"].as_str().unwrap().contains("BTCUSDT cancel"), "{result}");
+        cx.scope.dispose();
+    }).await;
+}
+
+/// CodeRabbit (#4482): an orders-only nuke whose cancel by id was accepted took effect, so its
+/// refused symbol cancel no longer makes the whole action read as unsent.
+#[tokio::test]
+async fn nuke_orders_with_an_accepted_cancel_by_id_is_not_reported_unsent() {
+    LocalSet::new()
+        .run_until(async {
+            let port = Rc::new(Port::default());
+            wait_market(&port);
+            port.store.borrow_mut().orders = vec![native_order("BTCUSDT")];
+            let cx = AlgoCx::new(port.clone(), Scope::new());
+            ExecFactory::default()
+                .handle(
+                    "exec",
+                    r#"{"symbol":"BTCUSDT","command":"nuke orders","reqId":"r"}"#,
+                    &cx,
+                )
+                .unwrap();
+            settle_exec().await;
+            port.replies
+                .borrow_mut()
+                .remove(0)
+                .send(Err(
+                    VenueError::new("The order list is refreshing.").outcome(Outcome::NotSent)
+                ))
+                .unwrap();
+            settle_exec().await;
+            while port
+                .events
+                .borrow()
+                .iter()
+                .all(|(op, e)| !(op == "exec-result" && e["reqId"] == "r"))
+            {
+                let reply = {
+                    let mut replies = port.replies.borrow_mut();
+                    if replies.is_empty() {
+                        break;
+                    }
+                    replies.remove(0)
+                };
+                reply.send(Ok("null".into())).unwrap();
+                settle_exec().await;
+            }
+            let events = port.events.borrow();
+            let result = &events
+                .iter()
+                .find(|(op, e)| op == "exec-result" && e["reqId"] == "r")
+                .unwrap()
+                .1;
+            assert_eq!(result["errorDetails"]["cancelledByIdCount"], 1, "{result}");
+            assert_ne!(
+                result["errorDetails"]["outcome"], "notSent",
+                "a cancel was accepted: {result}"
+            );
+            cx.scope.dispose();
+        })
+        .await;
+}
+
 fn is_fresh_read(command: &Command) -> bool {
     matches!(
         command,
