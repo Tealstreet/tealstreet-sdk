@@ -68,6 +68,12 @@ export const AMEND_FAMILIES: Record<string, Family> = {
     run: ({ book, side, edit, mode }: { book: BookSpec; side: PositionSide; edit: never; mode: never }) =>
       decideStopEdit(buildBook(book), side, edit, mode),
   },
+  decideStopLimitCross: {
+    cases: 800,
+    input: (rng) => stopLimitCrossInput(rng),
+    run: ({ book, side, edit, mode }: { book: BookSpec; side: PositionSide; edit: never; mode: never }) =>
+      decideStopEdit(buildBook(book), side, edit, mode),
+  },
   decideOpeningAmend: {
     cases: 2000,
     input: openingInput,
@@ -127,6 +133,62 @@ const stopCloserInput = (rng: Rng) => {
       ],
       extraEntries: immediate ? [pending, ...(rng.chance(0.3) ? [{ ...pending, stop: at(70) }] : [])] : [resting],
       hooks: { nativeRemaining: {} },
+    },
+  };
+};
+
+/**
+ * TEAL-493: a stop-limit whose limit is on the wrong side of its trigger, so it protects nothing, moved closer: across
+ * its limit (a new stop, judged on the venue's listed worlds beside an entry it already left beyond) or still short of
+ * it (no change), larger or at its size, beside a farther whole stop, a stopless entry past it and a bracketed one.
+ */
+const stopLimitCrossInput = (rng: Rng) => {
+  const drawn = amendBook(rng);
+  const side = drawn.positions[0].side;
+  const at = (price: number) => (side === PositionSide.Long ? price : 200 - price);
+  const stop = drawn.orders.find((row) => row.id === 'edit-stop')!;
+  const entry = drawn.orders.find((row) => row.id === 'edit-entry')!;
+  const trigger = rng.pick([90, 92, 94, 96]);
+  const limit = trigger + rng.pick([0.5, 1, 2, 3]);
+  const size = rng.pick([0, 0.25, 0.5]);
+  const toPrice = rng.chance(0.25) ? limit - 0.5 : Math.min(99.5, limit + rng.pick([0.5, 1, 2, 4]));
+  const toSize = size > 0 && rng.chance(0.25) ? rng.pick(['whole', 0.75]) : undefined;
+  return {
+    side,
+    mode: rng.pick(['snap', 'refuse']),
+    edit: {
+      orderId: 'edit-stop',
+      fromPrice: at(trigger),
+      toPrice: at(toPrice === trigger ? limit + 0.5 : toPrice),
+      ...(toSize === undefined ? {} : { fromNativeSize: size, toNativeSize: toSize }),
+      reduceOnly: true,
+    },
+    book: {
+      ...drawn,
+      orders: [
+        {
+          ...stop,
+          price: at(trigger),
+          amount: size,
+          remaining: size,
+          extra: { conditionalOrderPrice: at(limit) },
+        },
+        { ...stop, id: 'far-stop', price: at(rng.pick([80, 85])), amount: 0, remaining: 0, extra: undefined },
+        { ...entry, id: 'deep', price: at(75), amount: 0.5, remaining: 0.5, stopLoss: undefined },
+        ...(rng.chance(0.7)
+          ? [
+              {
+                ...entry,
+                price: at(rng.pick([82, 88, 93])),
+                amount: 0.25,
+                remaining: 0.25,
+                stopLoss: at(rng.pick([70, 78])),
+              },
+            ]
+          : []),
+      ],
+      extraEntries: undefined,
+      hooks: { nativeRemaining: {}, bracketStopOf: { deep: null } },
     },
   };
 };

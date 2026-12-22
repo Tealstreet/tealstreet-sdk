@@ -5264,6 +5264,17 @@ const decideLoweringStopEdit = (
     );
   }
   if (after.fits) return { kind: 'allow' };
+  // A stop-limit that protected nothing before, moved across its limit, is a new stop: no rule-B proof covers it, and the
+  // strict count after may over-read the venue's floor before (TEAL-493). Its checks already set the entries the old stop
+  // left beyond aside, so the venue's listed worlds of the book without them judge it, every world of that book within
+  // the larger of the max loss and that world before.
+  if (
+    before.overrideStopProtectsNothing === true &&
+    already.length > 0 &&
+    unread.size === 0 &&
+    exactlyAdmits(withoutEntries(book, already), side, edit)
+  )
+    return { kind: 'allow' };
   const searchBudget: ExactBudget = { steps: MAX_EXACT_STEPS };
   const nearest = coveringStopPrice(
     edit,
@@ -6345,6 +6356,12 @@ const decideStopEditModelled = (
   const farther = isLong ? toPrice < fromPrice : toPrice > fromPrice;
   const closer = isLong ? toPrice > fromPrice : toPrice < fromPrice;
   const lowers = sizeChange === 'larger' ? !farther : sizeChange === 'same' && closer;
+  // The edit keeps the limit (TEAL-493). A stop-limit on the wrong side of it at both triggers protects nothing before
+  // or after, in every venue world as in the walk, so the edit changes no risk. Moved closer, it stays wrong-side only
+  // where it already was; a stop past the market fires at the market, where a limit beyond it is wrong-side.
+  const wrongSideAt = (trigger: number) =>
+    restsPastMarket || (validPrice(limit) && (isLong ? limit > trigger : limit < trigger));
+  if (lowers && wrongSideAt(fromPrice) && wrongSideAt(toPrice)) return { kind: 'allow' };
   const entriesOnSide = hasWorkingEntries(book, side);
   // A stop-limit exits at its limit, which the edit leaves where it was: moved closer, it can close more there (review A
   // N2). With nothing resting only that is checked, and a gap in the data lets it pass as before.

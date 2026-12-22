@@ -1245,6 +1245,21 @@ fn lowering_stop_edit(
     if after.fits {
         return allow();
     }
+    // A stop-limit that protected nothing before, moved across its limit, is a new stop: no rule-B proof covers it, and the
+    // strict count after may over-read the venue's floor before (TEAL-493). Its checks already set the entries the old stop
+    // left beyond aside, so the venue's listed worlds of the book without them judge it.
+    if before.override_stop_protects_nothing
+        && !already.is_empty()
+        && unread.is_empty()
+        && exactly_admits(
+            &without_entries(book, &already),
+            side,
+            edit,
+            &ExactBudget::fresh(),
+        )
+    {
+        return allow();
+    }
     let search_budget = ExactBudget::fresh();
     let nearest = covering_stop_price(
         edit,
@@ -1465,6 +1480,22 @@ fn modelled(book: &Book, side: PositionSide, edit: &StopEdit, mode: AmendMode) -
     } else {
         change == SizeChange::Same && closer
     };
+    // The edit keeps the limit (TEAL-493). A stop-limit on the wrong side of it at both triggers protects nothing before
+    // or after, in every venue world as in the walk, so the edit changes no risk. A stop past the market fires there,
+    // where a limit beyond it is wrong-side.
+    let wrong_side_at = |trigger: f64| {
+        rests_past_market
+            || limit.is_some_and(|limit| {
+                if is_long {
+                    limit > trigger
+                } else {
+                    limit < trigger
+                }
+            })
+    };
+    if lowers && wrong_side_at(from) && wrong_side_at(to) {
+        return allow();
+    }
     let entries_on_side = has_working_entries(book, side);
     if lowers && !entries_on_side && limit.is_none() {
         return allow();

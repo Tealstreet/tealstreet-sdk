@@ -70,6 +70,116 @@ fn farther_snaps_but_a_closer_stranding_an_entry_does_not_pass() {
 }
 
 #[test]
+fn teal_493_a_closer_stop_limit_left_on_the_wrong_side_of_its_limit_changes_nothing() {
+    for side in [PositionSide::Long, PositionSide::Short] {
+        let long = side == PositionSide::Long;
+        let mut resting = book(side, true);
+        // a sell stop at 90 limited at 99 rests above the market once fired: it protects nothing at 90, 93 or 96
+        let mut row = (*resting.orders[0]).clone();
+        row.extra = Some(OrderExtra {
+            stop_scope: None,
+            conditional_order_price: Some(if long { 99.0 } else { 101.0 }),
+        });
+        resting.orders[0] = Rc::new(row);
+        for to in [93.0, 96.0] {
+            for mode in [AmendMode::Refuse, AmendMode::Snap] {
+                assert!(
+                    matches!(
+                        decide_stop_edit(&resting, side, &edit(side, to), mode),
+                        StopEditDecision::Allow(_)
+                    ),
+                    "{side:?} to {to}"
+                );
+            }
+        }
+    }
+}
+
+/// The stop-edit property's run 70 (seed 2,100,001), long 0.016 @ 60,000 and its mirror around 60,000.
+fn run_70_book(side: PositionSide) -> Book {
+    let long = side == PositionSide::Long;
+    let at = |x: f64| if long { x } else { 120_000.0 - x };
+    let (entry_side, exit_side) = if long {
+        ("buy", "sell")
+    } else {
+        ("sell", "buy")
+    };
+    let stop = |id: &str, price: f64, amount: f64, limit: Option<f64>| {
+        let mut row = json!({ "id":id, "status":"open", "symbol":"SYM", "type":"stop_market", "side":exit_side, "price":at(price), "amount":amount,"filled":0,"remaining":amount,"reduceOnly":true,"lastUpdate":0 });
+        if let Some(limit) = limit {
+            row["extra"] = json!({ "conditionalOrderPrice": at(limit) });
+        }
+        row
+    };
+    let entry = |id: &str, price: f64, amount: f64, stop: Option<f64>| {
+        let mut row = json!({ "id":id, "status":"open", "symbol":"SYM", "type":"limit", "side":entry_side, "price":at(price), "amount":amount,"filled":0,"remaining":amount,"reduceOnly":false,"lastUpdate":0 });
+        if let Some(stop) = stop {
+            row["stopLoss"] = json!(at(stop));
+        }
+        row
+    };
+    let rows = vec![
+        stop("full", 59_777.0, 0.0, Some(59_794.0)),
+        stop("far", 57_715.0, 0.0, None),
+        stop("wrong", 59_863.0, 0.006, Some(59_864.0)),
+        entry("e2", 59_777.0, 0.002, Some(58_464.75)),
+        entry("e1", 56_757.5, 0.028, None),
+    ];
+    let ctx: RiskCurrencyContext = serde_json::from_value(json!({ "market": {"symbol":"SYM","base":"BTC","quote":"USDT","precision":{"price":0.01,"amount":0.001},"takerFee":0.0005},"balanceInQuote":true })).unwrap();
+    let policy: AccountPolicy = serde_json::from_value(
+        json!({"kind":"enforced","maxLoss":{"kind":"amount","value":20},"bufferBps":5}),
+    )
+    .unwrap();
+    Book {
+        ctx,policy,adjusted_balance:10_000.0,
+        positions:vec![serde_json::from_value(json!({"symbol":"SYM","side":side,"entryPrice":60_000,"contracts":0.016,"notional":960,"extra":{"contractsNative":0.016}})).unwrap()],
+        positions_loaded:true,
+        orders:rows.into_iter().map(|row| Rc::new(serde_json::from_value(row).unwrap())).collect(),
+        native_remaining:Rc::new(|row: &Rc<Order>| row.remaining), reference_price:Some(60_000.0),lot_step:Some(0.001),planned_stops:None,
+        farthest_brackets:if long { PerSide { long: Some(58_464.75), short: None } } else { PerSide { long: None, short: Some(at(58_464.75)) } },
+        reduce_only_market:true,attached_stop_on_resting:false,entry_stop_replacement_of:None,
+        bracket_stop_of:Some(Rc::new(|row: &Rc<Order>| if row.id == "e1" { Some(None) } else { None })),
+        known_stops_of:None,bracket_unread_of:None,leg_of:None,worst_fill_of:None,extra_entries:None,reservation_of:None,frozen_max_loss:None,auto_stop_max_adverse_move_bps:None,
+    }
+}
+
+#[test]
+fn teal_493_a_stop_limit_moved_across_its_limit_beside_an_entry_left_beyond_is_judged_on_listed_worlds(
+) {
+    // Both stop-limits protect nothing. Moved across its limit either closes part of the trade sooner and no world is
+    // worse; the strict count over-reads the venue floor before, so only the listing of the book without the stopless
+    // buy past every stop (already left beyond) admits it.
+    for side in [PositionSide::Long, PositionSide::Short] {
+        let long = side == PositionSide::Long;
+        let at = |x: f64| if long { x } else { 120_000.0 - x };
+        let book = run_70_book(side);
+        let edits = [
+            ("wrong", 59_863.0, 59_874.0, StopSize::Native(0.006)),
+            ("full", 59_777.0, 59_990.0, StopSize::Whole),
+        ];
+        for (id, from, to, size) in edits {
+            let edit = StopEdit {
+                order_id: id.into(),
+                from_price: at(from),
+                to_price: at(to),
+                from_native_size: Some(size),
+                to_native_size: Some(size),
+                reduce_only: Some(true),
+            };
+            for mode in [AmendMode::Refuse, AmendMode::Snap] {
+                assert!(
+                    matches!(
+                        decide_stop_edit(&book, side, &edit, mode),
+                        StopEditDecision::Allow(_)
+                    ),
+                    "{side:?} {id}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn larger_entry_is_capped_and_smaller_same_terms_pass_without_positions() {
     for side in [PositionSide::Long, PositionSide::Short] {
         let mut book = book(side, true);
