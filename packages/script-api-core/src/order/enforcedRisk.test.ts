@@ -15017,6 +15017,14 @@ describe("Luke's review (TEAL-485)", () => {
     // proposal the comparison core allowed or snapped is keyed in `comparison.newRefusals` and held to the allowlist above.
     expect(stats.overRefused).toBeLessThanOrEqual(RUNS / 8);
     expect(stats.overRefusedSized).toBeLessThanOrEqual((RUNS * 19) / 200);
+    // TEAL-493: lowering edits of a stop-limit wrong-side before or after. Measured over 8 shards of 5,000 runs (seeds
+    // 2,100,001, 2,105,001, 22,100,001, 22,105,001, 3,100,001, 3,105,001, 77,000,001, 77,005,001) against master on the
+    // same proposals: 160-197 over-refusals per shard, master 261-290. In a 600-run sample every one left was a
+    // stop-limit moved across its limit, refused `exceedsMaxLoss` where the strict count after over-reads the floor
+    // before and the listing cannot read the book (reservations at more than one set of terms, unheard fills, riders,
+    // fills in part): the strict walk's over-read, TEAL-491's
+    expect(stats.stopLimitLoweringJudged).toBeGreaterThan(RUNS / 20);
+    expect(stats.overRefusedStopLimit).toBeLessThanOrEqual(RUNS / 20);
   });
 
   it.skipIf(!process.env.R3_OPEN_RUNS)('property: openings beside full, sized and bracketed stops never admit past the max loss in any venue world', { timeout: 1_800_000, meta: { testBudget: { runsEnv: 'R3_OPEN_RUNS', reason: 'Opt-in exhaustive opening venue-world enumeration.' } } }, () => {
