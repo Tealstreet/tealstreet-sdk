@@ -117,8 +117,10 @@ pub struct Gate {
     /// choice moves it off the resident, §15.2) and not yet retired by the registry.
     pub may_write: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Admits one write of the round on the given policy revision: rechecks that the account is
-    /// still the registry's published one, `may_write`, that no live client writes and that no
-    /// newer revision was delivered, holds the resident signer and runs `enqueue`, in one step
+    /// still the registry's published one, `may_write`, that no live client writes, that no
+    /// newer revision was delivered and that no maintaining client was held since the settle check
+    /// read the given `Presence::maintaining_holds` (#4464 review J2), holds the resident signer
+    /// and runs `enqueue`, in one step
     /// under the account's holders lock, so a client attaching, a delivery or retirement lands
     /// wholly before the write is queued or after it. The hold lasts until the write settles, so a
     /// return to COSIGNED waits for it rather than the browser signing it. None: not admitted,
@@ -130,8 +132,9 @@ pub struct Gate {
     /// The send authority a write admitted on the given policy revision goes out under
     /// (TEAL-872..874). The engine reads it before each signature and IO handoff of the command,
     /// so a write already queued is refused `notSent` once the account is no longer its, once a
-    /// client holds it live, once a newer revision was delivered or once the resident key cannot
-    /// sign. None: nothing may be sent.
+    /// client holds it live, once a maintaining client was held since the settle check's count
+    /// (the second argument, the one admission is given), once a newer revision was delivered or
+    /// once the resident key cannot sign. None: nothing may be sent.
     pub authority: Arc<Authority>,
     /// The account's held placements, kept by the registry so a rebuilt account's resident
     /// (new settings, a replacement) inherits them on the same box; a restart or a move restores
@@ -148,18 +151,18 @@ mod held_record;
 pub use held_record::HeldSides;
 
 /// Admits one write, running its `enqueue` (see `Gate::admit`).
-pub type Admit = dyn Fn(u64, &mut dyn FnMut()) -> Option<WriteHold> + Send + Sync;
+pub type Admit = dyn Fn(u64, u64, &mut dyn FnMut()) -> Option<WriteHold> + Send + Sync;
 
 /// Keeps a command marked as the resident's on the algo port while it lives (`Resident::mark`).
 pub type Mark = Box<dyn std::any::Any>;
 
 /// A write's send authority (see `Gate::authority`).
-pub type Authority = dyn Fn(u64) -> Option<safe_cex_algos::CommandAuthority> + Send + Sync;
+pub type Authority = dyn Fn(u64, u64) -> Option<safe_cex_algos::CommandAuthority> + Send + Sync;
 
 /// An authority that admits every send, for tests that do not fence one.
 #[cfg(test)]
 pub(crate) fn authorizing() -> Arc<Authority> {
-    Arc::new(|_| {
+    Arc::new(|_, _| {
         Some(Arc::new(|| {
             Some(Box::new(()) as safe_cex_algos::AuthorityGuard)
         }))
@@ -1410,6 +1413,9 @@ impl Resident {
         // told `client` during this round (a joiner taken just now, a settled write): the next
         // round takes over, and settles
         self.note_maintainers();
+        // #4464 review J2: admission and the engine's claim compare against this count, the one
+        // the settle below passed on, so a maintaining page held after it refuses the write
+        let maintaining = self.maintaining_seen.unwrap_or_default();
         if self.acting != Writer::Resident || self.writer != Writer::Resident {
             return SendResult::AccountChanged;
         }
@@ -1592,7 +1598,8 @@ impl Resident {
             .map(|(key, placement)| (key.clone(), placement.token))
             .collect();
         // TEAL-872..874: what may still send it once it is queued, read again by the engine
-        let Some(authority) = (self.gate.authority)(self.round_revision) else {
+        let Some(authority) = (self.gate.authority)(self.round_revision, maintaining) else {
+            self.settle_again_if_maintained();
             return SendResult::AccountChanged;
         };
         let mut marked = None;
@@ -1604,7 +1611,7 @@ impl Resident {
         );
         let (mut command, mut queued) = (Some(command), None);
         let (holds, mut provisional) = (self.unresolved.clone(), Some(changes));
-        let Some(_hold) = admit(self.round_revision, &mut || {
+        let Some(_hold) = admit(self.round_revision, maintaining, &mut || {
             let mut held = holds
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1627,6 +1634,7 @@ impl Resident {
                 .take()
                 .map(|command| port.command_with_authority(command, authority.clone()));
         }) else {
+            self.settle_again_if_maintained();
             return SendResult::AccountChanged;
         };
         let Some(queued) = queued else {
@@ -1760,6 +1768,18 @@ impl Resident {
             self.client_may_write = true;
         }
         self.maintaining_seen = Some(holds);
+    }
+
+    /// #4464 review J2: a write refused because a maintaining client was held after the settle
+    /// check read the count (it joined, queued its own stop and left in between) settles again
+    /// before the resident writes, and a recheck wakes it then.
+    fn settle_again_if_maintained(&mut self) {
+        self.note_maintainers();
+        if std::mem::take(&mut self.client_may_write) {
+            self.settle_until = executor::now_ms() + TAKEOVER_SETTLE.as_millis() as f64;
+            self.rechecks
+                .insert(TAKEOVER_RECHECK.to_owned(), self.settle_until);
+        }
     }
 
     /// A joiner or stop taken while the write waited is told now, after the write's hold is

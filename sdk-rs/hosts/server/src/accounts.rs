@@ -1240,8 +1240,8 @@ fn resident_auto_stop_gate_when(
                 .upgrade()
                 .is_some_and(|signing| signing.resident_available())
         }),
-        admit: Arc::new(move |revision, enqueue| {
-            resident_may_send(&account, &registry, revision, None, || {
+        admit: Arc::new(move |revision, maintaining, enqueue| {
+            resident_may_send(&account, &registry, revision, maintaining, || {
                 let hold = admitting.upgrade()?.hold_resident()?;
                 enqueue();
                 Some(hold)
@@ -1250,14 +1250,14 @@ fn resident_auto_stop_gate_when(
         delivered: Arc::new(move || {
             delivered().map_or(0, |account| account.running.risk_revision())
         }),
-        authority: Arc::new(move |revision| {
+        authority: Arc::new(move |revision, maintaining| {
             let lease = authorizing.upgrade()?.resident_authority()?;
             let (account, registry) = (sending.clone(), fencing.clone());
-            // #4464 review J2: a maintaining client that holds the account after this, even one
-            // gone before the engine claims the write, may have written its side
-            let maintaining = account()?.holders.lock().ok()?.maintaining_holds;
+            // #4464 review J2: the count the resident's settle check read, never a fresh one: a
+            // maintaining client held since, even one gone before the engine claims the write,
+            // may have written its side
             Some(Arc::new(move || {
-                resident_may_send(&account, &registry, revision, Some(maintaining), || lease())
+                resident_may_send(&account, &registry, revision, maintaining, || lease())
             }))
         }),
         holds,
@@ -1266,7 +1266,8 @@ fn resident_auto_stop_gate_when(
 
 /// Runs `take` while the resident may send on `revision`: the account is still the registry's
 /// current entry, its holders not disposed, no live client writes Auto SL (TEAL-838: one standing
-/// down does not), none held it since `maintaining` (a send authority's count) and no newer
+/// down does not), no maintaining client held it since `maintaining` (the count the resident's
+/// settle check read, #4464 review J2) and no newer
 /// revision was delivered. It runs under the registry's `accounts` lock, then the account's holders lock, the
 /// order `stop` and a return to the browser take them, so none of those lands between the checks
 /// and what `take` holds (the resident signer or a signing lease, under the signer lock last).
@@ -1274,7 +1275,7 @@ fn resident_may_send<T>(
     account: &impl Fn() -> Option<Arc<Account>>,
     registry: &std::sync::Weak<LabelState<AccountEntries>>,
     revision: u64,
-    maintaining: Option<u64>,
+    maintaining: u64,
     take: impl FnOnce() -> Option<T>,
 ) -> Option<T> {
     let account = account()?;
@@ -1284,7 +1285,7 @@ fn resident_may_send<T>(
     if !is_current(&accounts, &account)
         || holders.disposed
         || holders.client_writes_auto_stop()
-        || maintaining.is_some_and(|seen| holders.maintaining_holds > seen)
+        || holders.maintaining_holds > maintaining
         || account.running.risk_revision() > revision
     {
         return None;

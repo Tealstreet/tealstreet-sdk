@@ -2625,7 +2625,7 @@ mod tests {
                     let holds = Holds::default();
                     let gate = Gate {
                         may_write: Arc::new(|| true),
-                        admit: Arc::new(|_, enqueue| {
+                        admit: Arc::new(|_, _, enqueue| {
                             enqueue();
                             Some(Box::new(()) as WriteHold)
                         }),

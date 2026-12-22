@@ -207,7 +207,7 @@ struct World {
     /// The holding client said it stands its maintainer down (TEAL-838).
     stands_down: Rc<Cell<bool>>,
     /// Holds ever recorded for a client that maintains (`Presence::maintaining_holds`).
-    maintaining_holds: Rc<Cell<u64>>,
+    maintaining_holds: Arc<std::sync::atomic::AtomicU64>,
     stopped: Rc<Cell<bool>>,
     frames: Rc<RefCell<Vec<Value>>>,
     /// Command ids the resident marked as its own on the port.
@@ -222,29 +222,38 @@ fn world() -> World {
 fn world_holding(holds: Holds) -> World {
     let delegated = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let delivered = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let mut world = world_gated(Gate {
-        may_write: {
-            let delegated = delegated.clone();
-            Arc::new(move || delegated.load(std::sync::atomic::Ordering::SeqCst))
+    let maintaining_holds = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut world = world_gated_counting(
+        Gate {
+            may_write: {
+                let delegated = delegated.clone();
+                Arc::new(move || delegated.load(std::sync::atomic::Ordering::SeqCst))
+            },
+            admit: {
+                let (delegated, delivered, holds) = (
+                    delegated.clone(),
+                    delivered.clone(),
+                    maintaining_holds.clone(),
+                );
+                Arc::new(move |revision, maintaining, enqueue| {
+                    (delegated.load(std::sync::atomic::Ordering::SeqCst)
+                        && delivered.load(std::sync::atomic::Ordering::SeqCst) <= revision
+                        && holds.load(std::sync::atomic::Ordering::SeqCst) <= maintaining)
+                        .then(|| {
+                            enqueue();
+                            Box::new(()) as WriteHold
+                        })
+                })
+            },
+            delivered: {
+                let delivered = delivered.clone();
+                Arc::new(move || delivered.load(std::sync::atomic::Ordering::SeqCst))
+            },
+            authority: crate::resident_auto_stop::authorizing(),
+            holds,
         },
-        admit: {
-            let (delegated, delivered) = (delegated.clone(), delivered.clone());
-            Arc::new(move |revision, enqueue| {
-                (delegated.load(std::sync::atomic::Ordering::SeqCst)
-                    && delivered.load(std::sync::atomic::Ordering::SeqCst) <= revision)
-                    .then(|| {
-                        enqueue();
-                        Box::new(()) as WriteHold
-                    })
-            })
-        },
-        delivered: {
-            let delivered = delivered.clone();
-            Arc::new(move || delivered.load(std::sync::atomic::Ordering::SeqCst))
-        },
-        authority: crate::resident_auto_stop::authorizing(),
-        holds,
-    });
+        maintaining_holds,
+    );
     world.delegated = delegated;
     world.delivered = delivered;
     world
@@ -252,10 +261,26 @@ fn world_holding(holds: Holds) -> World {
 
 /// The fixture under a caller's gate, so registry tests can drive a real account's gate.
 fn world_gated(gate: Gate) -> World {
+    world_gated_counting(gate, Arc::default())
+}
+
+/// `world_gated` whose clients' maintaining holds are counted in `maintaining_holds`.
+fn world_gated_counting(gate: Gate, maintaining_holds: Arc<std::sync::atomic::AtomicU64>) -> World {
+    let counted = maintaining_holds.clone();
+    let mut world = world_reading(
+        gate,
+        Box::new(move || counted.load(std::sync::atomic::Ordering::SeqCst)),
+    );
+    world.maintaining_holds = maintaining_holds;
+    world
+}
+
+/// `world_gated` reading its clients' maintaining holds from `maintaining`: a real account's
+/// count, where its gate compares against it.
+fn world_reading(gate: Gate, maintaining: Box<dyn Fn() -> u64>) -> World {
     let venue = venue();
     let held = Rc::new(Cell::new(false));
     let stands_down = Rc::new(Cell::new(false));
-    let maintaining_holds = Rc::new(Cell::new(0));
     let frames = Rc::new(RefCell::new(Vec::new()));
     let stopped = Rc::new(Cell::new(false));
     let marked = Rc::new(RefCell::new(Vec::new()));
@@ -265,12 +290,11 @@ fn world_gated(gate: Gate) -> World {
         "user-1",
         gate,
         {
-            let (held, stands_down, maintaining) =
-                (held.clone(), stands_down.clone(), maintaining_holds.clone());
+            let (held, stands_down) = (held.clone(), stands_down.clone());
             Box::new(move || Presence {
                 live: held.get(),
                 writing: held.get() && !stands_down.get(),
-                maintaining_holds: maintaining.get(),
+                maintaining_holds: maintaining(),
             })
         },
         {
@@ -297,7 +321,7 @@ fn world_gated(gate: Gate) -> World {
         delivered: Arc::default(),
         held,
         stands_down,
-        maintaining_holds,
+        maintaining_holds: Arc::default(),
         stopped,
         frames,
         marked,
@@ -305,10 +329,14 @@ fn world_gated(gate: Gate) -> World {
 }
 
 /// How many stops a resident under `gate` places for the fixture's long once a policy arrives
-/// and no client holds the account.
-pub(crate) async fn placements_under(gate: Gate) -> usize {
-    let mut world = world_gated(gate);
+/// and no client holds the account, reading its clients' maintaining holds from `maintaining`:
+/// a real account counts its parked holder's, so it rounds again once that settle has passed.
+pub(crate) async fn placements_under(gate: Gate, maintaining: impl Fn() -> u64 + 'static) -> usize {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world_reading(gate, Box::new(maintaining));
     world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    clock.set(1_000_000.0 + TAKEOVER_SETTLE.as_millis() as f64 + 200.0);
     world.resident.round(true).await;
     world.venue.sent.borrow().len()
 }
@@ -1779,7 +1807,7 @@ async fn an_unanswered_write_releases_its_signer_and_keeps_its_side_held() {
     let counted = holds.clone();
     let mut world = world_gated(Gate {
         may_write: Arc::new(|| true),
-        admit: Arc::new(move |_, enqueue| {
+        admit: Arc::new(move |_, _, enqueue| {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             enqueue();
             Some(Box::new(Held(counted.clone())) as WriteHold)
@@ -2036,7 +2064,7 @@ async fn idle_cost(n: usize, seconds: u64, ticker_ms: u64) -> String {
                     may.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     true
                 }),
-                admit: Arc::new(move |_, _| {
+                admit: Arc::new(move |_, _, _| {
                     admit.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     None
                 }),
@@ -2671,7 +2699,7 @@ async fn admission_refuses_a_side_held_since_the_outside_check() {
         let taken = holds.clone();
         let mut world = world_gated(Gate {
             may_write: Arc::new(|| true),
-            admit: Arc::new(move |_, enqueue| {
+            admit: Arc::new(move |_, _, enqueue| {
                 if raced {
                     taken.lock().unwrap().hold(
                         side_key(SYMBOL, engine::OrderSide::Sell),
@@ -3197,7 +3225,7 @@ async fn a_write_goes_out_only_under_its_gates_authority() {
         let mut world = world();
         world.resident.gate.authority = {
             let revisions = revisions.clone();
-            Arc::new(move |revision| {
+            Arc::new(move |revision, _| {
                 revisions.lock().unwrap().push(revision);
                 Some(Arc::new(move || {
                     authorizes.then(|| Box::new(()) as safe_cex_algos::AuthorityGuard)
@@ -3901,7 +3929,9 @@ async fn a_maintaining_client_never_seen_live_still_costs_the_settle() {
     let mut world = world();
     world.resident.deliver(&delivery(1, false));
     world.resident.round(true).await;
-    world.maintaining_holds.set(1);
+    world
+        .maintaining_holds
+        .store(1, std::sync::atomic::Ordering::SeqCst);
     clock.0.set(1_000_100.0);
     world.resident.deliver(&delivery(2, true));
     world.resident.round(true).await;
@@ -3912,6 +3942,41 @@ async fn a_maintaining_client_never_seen_live_still_costs_the_settle() {
     set_current(previous);
 }
 
+// #4464 review J2 (b6fa480d): a maintaining client that joins, queues its own stop and leaves
+// after the settle check read the count, before the write's authority and admission, refuses the
+// write, which then settles again: nothing is placed until the settle has passed. The control is
+// the same round with no client slipping in, which places at once.
+#[tokio::test]
+async fn a_maintaining_client_slipping_in_after_the_settle_check_settles_again() {
+    let placed = async |slips: bool| {
+        let clock = ClockGuard::at(1_000_000.0);
+        let mut world = world();
+        let (authority, holds) = (
+            world.resident.gate.authority.clone(),
+            world.maintaining_holds.clone(),
+        );
+        let slipped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        world.resident.gate.authority = Arc::new(move |revision, maintaining| {
+            if slips && !slipped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                holds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            authority(revision, maintaining)
+        });
+        world.resident.deliver(&delivery(1, true));
+        world.resident.round(true).await;
+        let first = world.placed().len();
+        let recheck = world.resident.rechecks.get(TAKEOVER_RECHECK).copied();
+        clock.set(1_001_000.0);
+        world.resident.round(true).await;
+        let within = world.placed().len();
+        clock.set(1_002_200.0);
+        world.resident.round(true).await;
+        (first, recheck, within, world.placed().len())
+    };
+    assert_eq!(placed(false).await, (1, None, 1, 1), "control");
+    assert_eq!(placed(true).await, (0, Some(1_002_000.0), 0, 1));
+}
+
 // TEAL-838: a maintaining client that held and left before the resident's first read still
 // costs the settle: the count starts from zero, not from the first read.
 #[tokio::test]
@@ -3920,7 +3985,9 @@ async fn a_maintaining_client_gone_before_the_first_read_still_costs_the_settle(
     let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
     let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
     let mut world = world();
-    world.maintaining_holds.set(1);
+    world
+        .maintaining_holds
+        .store(1, std::sync::atomic::Ordering::SeqCst);
     world.resident.deliver(&delivery(1, true));
     world.resident.round(true).await;
     assert!(world.placed().is_empty(), "within the settle");
