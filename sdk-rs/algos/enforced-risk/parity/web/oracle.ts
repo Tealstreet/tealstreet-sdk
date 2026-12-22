@@ -437,6 +437,11 @@ const MAINTAINER_VENUES = [
   'paper',
 ];
 const STEPS = [300, 1_000, 2_500, 5_000, 9_000, 12_500, 14_000, 15_500, 16_000, 31_000];
+/** Venue refusals of a stop's distance: one naming no bound, one naming its band. */
+const DISTANCE_REFUSALS = [
+  'Order price is not within the price limit',
+  'Order price cannot be more than 50% away from the reference price',
+];
 
 const maintainerCase = async (rng: Rng) => {
   const scene = genScene(rng);
@@ -539,7 +544,10 @@ const maintainerCase = async (rng: Rng) => {
         ? { error: `${kind} refused`, outcome: 'notSent' }
         : roll < 0.12
           ? { error: `${kind} timed out`, outcome: 'unknown' }
-          : { ids: kind === 'place' ? (rng.chance(0.7) ? [`p${++seq}`] : []) : [] };
+          : roll < 0.18
+            ? // a refusal of the stop's distance, generic or naming its band: both hosts re-price (TEAL-643, TEAL-971)
+              { error: rng.pick(DISTANCE_REFUSALS), outcome: 'notSent' }
+            : { ids: kind === 'place' ? (rng.chance(0.7) ? [`p${++seq}`] : []) : [] };
     answers.push(answer);
     if (echo && !('error' in answer)) echoed(kind, answer);
     return answer;
