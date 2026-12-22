@@ -2979,18 +2979,35 @@ impl Hyperliquid {
         let Some(holdings) = &self.account.spot_holdings else {
             return;
         };
-        let currencies: serde_json::Map<String, serde_json::Value> = holdings
+        #[derive(Serialize)]
+        struct Coin {
+            total: f64,
+            used: f64,
+            free: f64,
+            upnl: f64,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Info<'a> {
+            spot_collateral_currencies: std::collections::BTreeMap<&'a str, Coin>,
+        }
+        let spot_collateral_currencies = holdings
             .iter()
             .map(|(coin, total, hold)| {
-                let free = (total - hold).max(0.0);
-                (
-                    coin.clone(),
-                    serde_json::json!({"total": total, "used": hold, "free": free, "upnl": 0.0}),
-                )
+                let row = Coin {
+                    total: *total,
+                    used: *hold,
+                    free: (total - hold).max(0.0),
+                    upnl: 0.0,
+                };
+                (coin.as_str(), row)
             })
             .collect();
         cx.store.set_balance_info_json(
-            serde_json::json!({ "spotCollateralCurrencies": currencies }).to_string(),
+            serde_json::to_string(&Info {
+                spot_collateral_currencies,
+            })
+            .expect("spot balances serialize"),
         );
         self.account.spot_free_due = false;
     }
