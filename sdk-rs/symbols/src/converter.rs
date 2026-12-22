@@ -92,7 +92,7 @@ pub fn to_binance(symbol: &str, venue: &str) -> String {
                 symbol.into()
             }
         }
-        "okx" | "okxdemo" | "okxeu" | "okxeudemo" => symbol
+        "okx" | "okxdemo" | "okxspot" | "okxdemospot" | "okxeu" | "okxeudemo" => symbol
             .find('_')
             .filter(|i| *i > 0)
             .map(|i| &symbol[..i])

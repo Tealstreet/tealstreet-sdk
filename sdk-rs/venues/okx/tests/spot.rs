@@ -10,6 +10,11 @@ const MARKET: &str = r#"{"instId":"BTC-USDT","instType":"SPOT","baseCcy":"BTC","
 const TICKER: &str = r#"{"instId":"BTC-USDT","last":"40000","open24h":"38000","bidPx":"39999.9","askPx":"40000.1","vol24h":"1.25","volCcy24h":"50000"}"#;
 const BALANCE: &str = r#"{"totalEq":"9999","details":[{"ccy":"USDT","cashBal":"100","availBal":"90","eq":"100","eqUsd":"100"},{"ccy":"BTC","cashBal":"0.002","availBal":"0.002","eq":"0.002","eqUsd":"80"}]}"#;
 
+/// A second cash market; no fixture prices it unless a test does.
+fn eth_market() -> String {
+    MARKET.replace("BTC", "ETH")
+}
+
 fn request(action: &Action) -> &HttpRequest {
     let Action::Http(request) = action else {
         panic!("expected HTTP action");
@@ -71,7 +76,7 @@ fn account_with_orders(demo: bool, orders: &str) -> Engine<Okx> {
     reply(
         &mut engine,
         &catalogue,
-        &envelope(&format!("{MARKET},{preopen}")),
+        &envelope(&format!("{MARKET},{},{preopen}", eth_market())),
         1.0,
     );
     assert!(engine.store().market_by_id("XTEST-USDT").is_none());
@@ -330,14 +335,23 @@ fn account_wide_fills_reach_the_venue_and_keep_every_cash_market() {
         order_id: None,
         from_ms: None,
         to_ms: None,
-        limit: Some(1),
+        limit: Some(2),
     };
     engine.handle(3.0, Event::Command(Command::Query { command: 1, query }));
     let read = take_http(&mut prepared(&mut engine, 3.0));
     let url = &request(&read).url;
     assert!(url.contains("/trade/fills?instType=SPOT&limit="), "{url}");
     let row = r#"{"instId":"BTC-USDT","instType":"SPOT","tradeId":"7","billId":"8","ordId":"9","side":"buy","fillPx":"40000","fillSz":"0.001","fee":"-0.000001","feeCcy":"BTC","ts":"1700000000000","fillTime":"1700000000000"}"#;
-    reply(&mut engine, &read, &envelope(row), 4.0);
+    // OKX trade IDs are unique per instrument only, so another market may reuse "7".
+    let other = row
+        .replace("BTC-USDT", "ETH-USDT")
+        .replace("\"billId\":\"8\"", "\"billId\":\"6\"");
+    reply(
+        &mut engine,
+        &read,
+        &envelope(&format!("{row},{other},{row}")),
+        4.0,
+    );
     let body = actions(&mut engine)
         .into_iter()
         .find_map(|action| match action {
@@ -346,6 +360,173 @@ fn account_wide_fills_reach_the_venue_and_keep_every_cash_market() {
         })
         .expect("the read completes");
     let fills: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(fills[0]["symbol"], "BTCUSDT");
-    assert_eq!(fills[0]["qty"], 0.001);
+    let mut symbols: Vec<_> = fills
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|fill| (fill["symbol"].as_str().unwrap(), fill["qty"].as_f64()))
+        .collect();
+    symbols.sort_by_key(|(symbol, _)| *symbol);
+    assert_eq!(
+        symbols,
+        [("BTCUSDT", Some(0.001)), ("ETHUSDT", Some(0.001))]
+    );
+}
+
+fn is_balance_read(action: &Action) -> bool {
+    is_get(action, "/api/v5/account/balance")
+}
+
+/// A Spot account whose private stream logged in while its first balance read was out.
+/// Returns the private and public sockets and that read.
+fn stream_ready_during_the_balance_read() -> (Engine<Okx>, [safe_cex_engine::SocketId; 2], Action) {
+    let mut engine = engine_with_constructor(
+        FixtureOptions {
+            key: Some("test-key".into()),
+            secret: Some("test-secret".into()),
+            passphrase: Some("test-passphrase".into()),
+            ..FixtureOptions::default()
+        },
+        Okx::new_spot,
+    )
+    .unwrap();
+    engine.start(0.0);
+    let catalogue = take_http(&mut prepared(&mut engine, 0.0));
+    reply(
+        &mut engine,
+        &catalogue,
+        &envelope(&format!("{MARKET},{}", eth_market())),
+        1.0,
+    );
+    let (mut balance, mut sockets) = (None, Vec::new());
+    let mut pending = prepared(&mut engine, 1.0);
+    // ETH is listed but has not traded yet.
+    let unpriced = format!(
+        "{TICKER},{}",
+        r#"{"instId":"ETH-USDT","last":"","open24h":"","bidPx":"","askPx":"","vol24h":"0","volCcy24h":"0"}"#
+    );
+    while let Some(action) = pending.pop() {
+        match &action {
+            Action::WsConnect { socket, url, .. } => {
+                sockets.push((url.rsplit('/').next().unwrap().to_owned(), *socket));
+            }
+            Action::Http(_) if is_balance_read(&action) => {
+                assert!(
+                    balance.replace(action).is_none(),
+                    "one startup balance read"
+                );
+            }
+            Action::Http(http) => {
+                let row = if http.url.contains("market/tickers") {
+                    unpriced.as_str()
+                } else if http.url.contains("account/config") {
+                    r#"{"posMode":"net_mode","acctLv":"1"}"#
+                } else {
+                    ""
+                };
+                reply(&mut engine, &action, &envelope(row), 2.0);
+                pending.extend(prepared(&mut engine, 2.0));
+            }
+            _ => (),
+        }
+    }
+    let socket = |name: &str| sockets.iter().find(|(path, _)| path == name).unwrap().1;
+    engine.handle(
+        3.0,
+        Event::WsOpened {
+            socket: socket("public"),
+        },
+    );
+    prepared(&mut engine, 3.0);
+    for name in ["private", "business"] {
+        engine.handle(
+            3.0,
+            Event::WsOpened {
+                socket: socket(name),
+            },
+        );
+        prepared(&mut engine, 3.0);
+        ws(
+            &mut engine,
+            socket(name),
+            r#"{"event":"login","code":"0","msg":""}"#,
+        );
+        let sent = prepared(&mut engine, 4.0);
+        assert!(!sent.iter().any(is_balance_read), "one read at a time");
+        // The account refresh follows the login through a timer due at once.
+        for action in sent {
+            if let Action::SetTimer { timer, at_ms } = action
+                && at_ms == 4.0
+            {
+                engine.handle(4.0, Event::TimerFired { timer });
+                assert!(
+                    !prepared(&mut engine, 4.0).iter().any(is_balance_read),
+                    "one read at a time"
+                );
+            }
+        }
+    }
+    let ends = [socket("private"), socket("public")];
+    (engine, ends, balance.expect("a startup balance read"))
+}
+
+#[test]
+fn a_stream_that_opens_during_a_balance_read_is_followed_by_a_new_read() {
+    let (mut engine, _, early) = stream_ready_during_the_balance_read();
+    reply(&mut engine, &early, &envelope(BALANCE), 4.0);
+    let mut next = prepared(&mut engine, 4.0);
+    let at = next
+        .iter()
+        .position(is_balance_read)
+        .expect("a read issued after the stream opened");
+    let moved = BALANCE.replace(
+        "\"cashBal\":\"100\",\"availBal\":\"90\"",
+        "\"cashBal\":\"60\",\"availBal\":\"60\"",
+    );
+    reply(&mut engine, &next.remove(at), &envelope(&moved), 5.0);
+    assert_eq!(engine.store().balance().total, 140.0);
+    assert!(
+        !prepared(&mut engine, 5.0).iter().any(is_balance_read),
+        "the owed read settles"
+    );
+}
+
+fn push_account(engine: &mut Engine<Okx>, socket: safe_cex_engine::SocketId, details: &str) {
+    ws(
+        engine,
+        socket,
+        &format!(r#"{{"arg":{{"channel":"account"}},"data":[{{"details":[{details}]}}]}}"#),
+    );
+}
+
+#[test]
+fn a_coin_without_a_price_yet_joins_the_total_when_its_price_arrives() {
+    let (mut engine, [private, public], early) = stream_ready_during_the_balance_read();
+    reply(&mut engine, &early, &envelope(BALANCE), 4.0);
+    assert_eq!(engine.store().balance().total, 180.0);
+    push_account(
+        &mut engine,
+        private,
+        r#"{"ccy":"ETH","cashBal":"2","availBal":"2","eq":"","eqUsd":""}"#,
+    );
+    let coins = engine.store().currency_balances().unwrap();
+    assert!(coins.iter().any(|coin| coin.currency == "ETH"));
+    ws(
+        &mut engine,
+        public,
+        r#"{"arg":{"channel":"tickers","instId":"ETH-USDT"},"data":[{"instId":"ETH-USDT","last":"3000","open24h":"3000","bidPx":"2999","askPx":"3001"}]}"#,
+    );
+    assert_eq!(engine.store().balance().total, 6180.0);
+}
+
+#[test]
+fn a_coin_okx_values_at_zero_does_not_hold_back_the_total() {
+    let (mut engine, _, early) = stream_ready_during_the_balance_read();
+    let row = BALANCE.replace(
+        "\"details\":[",
+        r#""details":[{"ccy":"DELISTED","cashBal":"5","availBal":"5","eq":"5","eqUsd":"0"},"#,
+    );
+    reply(&mut engine, &early, &envelope(&row), 4.0);
+    assert!(engine.store().loaded().balance);
+    assert_eq!(engine.store().balance().total, 180.0);
 }

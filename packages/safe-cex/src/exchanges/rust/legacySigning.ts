@@ -317,7 +317,7 @@ export const signHostedHttp = async (
     },
     headers: okx ? {
       'Content-Type': 'application/json',
-      ...(options.testnet || name.endsWith('demo') ? { 'x-simulated-trading': 1 } : {}),
+      ...(options.testnet || name.includes('demo') ? { 'x-simulated-trading': 1 } : {}),
     } : bitget ? {
       'X-CHANNEL-API-CODE': BITGET_BROKER_ID,
       'Content-Type': 'application/json',

@@ -519,7 +519,9 @@ impl Okx {
 
     fn reconcile(&mut self, cx: &mut Cx<'_, Pending>, include_orders: bool) {
         if let Some(spot) = &mut self.spot {
-            if !spot.in_flight {
+            if spot.in_flight {
+                spot.reread = true;
+            } else {
                 spot.begin_read();
                 self.account_read(
                     cx,
@@ -1182,6 +1184,9 @@ impl Okx {
                         cx.store.reconcile_positions(true);
                     }
                     self.account.ready = cx.store.loaded().orders && cx.store.loaded().balance;
+                    if std::mem::take(&mut spot.reread) {
+                        self.reconcile(cx, false);
+                    }
                 }
             }
             Request::Balance {
@@ -1595,8 +1600,10 @@ impl Okx {
         }
         match request {
             Request::SpotBalance { .. } => {
+                // The retry below reads again for any refresh this one held.
                 if let Some(spot) = &mut self.spot {
                     spot.in_flight = false;
+                    spot.reread = false;
                 }
             }
             Request::Balance { generation, .. } | Request::Positions { generation, .. } => {
@@ -2031,9 +2038,9 @@ impl Okx {
     }
 
     pub(crate) fn account_prices(&mut self, cx: &mut Cx<'_, Pending>) {
-        if let Some(spot) = &self.spot {
+        if let Some(spot) = &mut self.spot {
             let loaded = cx.store.loaded();
-            if !loaded.balance && loaded.positions && cx.store.currency_balances().is_some() {
+            if spot.unvalued && loaded.positions {
                 spot.publish_aggregate(cx.store);
                 self.account.ready = loaded.orders && cx.store.loaded().balance;
             }

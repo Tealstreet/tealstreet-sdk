@@ -1032,14 +1032,18 @@ impl Okx {
                 }
                 let id = text(row.trade_id).or_else(|| text(row.bill_id));
                 let timestamp = fill_seconds(time);
-                let key = id.as_ref().map(|id| format!("id:{id}")).unwrap_or_else(|| {
-                    // Keep the existing fallback identity at whole-second precision.
-                    let identity_timestamp = timestamp.floor();
-                    format!(
-                        "{}:{identity_timestamp}:{price}:{qty}:{}",
-                        order_id, row.side
-                    )
-                });
+                // OKX trade IDs are unique per instrument, and a Spot read spans instruments.
+                let key = id
+                    .as_ref()
+                    .map(|id| format!("id:{}:{id}", row.inst_id))
+                    .unwrap_or_else(|| {
+                        // Keep the existing fallback identity at whole-second precision.
+                        let identity_timestamp = timestamp.floor();
+                        format!(
+                            "{}:{}:{identity_timestamp}:{price}:{qty}:{}",
+                            row.inst_id, order_id, row.side
+                        )
+                    });
                 let execution = Execution {
                     id,
                     timestamp,

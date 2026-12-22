@@ -74,6 +74,10 @@ pub(super) fn market(row: &wire::Instrument<'_>) -> Option<(Market, Product)> {
 #[derive(Default)]
 pub(super) struct SpotBalances {
     pub in_flight: bool,
+    /// A refresh asked for while a read was out, which may predate its cause: read again after it.
+    pub reread: bool,
+    /// Some nonzero currency has no known USD rate, so the stored total predates these rows.
+    pub unvalued: bool,
     rows: BalanceRows,
     updated: HashSet<String>,
 }
@@ -132,7 +136,7 @@ pub(super) fn balance_rows(item: &str) -> Option<BalanceRows> {
         let rate = finite(currency.eq_usd)
             .zip(finite(currency.eq))
             .map(|(usd, eq)| usd / eq)
-            .filter(|rate| rate.is_finite() && *rate > 0.0);
+            .filter(|rate| rate.is_finite() && *rate >= 0.0);
         rows.push((
             CurrencyBalance {
                 currency: currency.ccy.into(),
@@ -179,19 +183,24 @@ impl SpotBalances {
         }
     }
 
-    pub(super) fn publish(&self, store: &mut safe_cex_engine::Store) {
+    pub(super) fn publish(&mut self, store: &mut safe_cex_engine::Store) {
         store.set_currency_balances(self.rows.iter().map(|(row, _)| row.clone()).collect());
         self.publish_aggregate(store);
     }
 
-    pub(super) fn publish_aggregate(&self, store: &mut safe_cex_engine::Store) {
+    pub(super) fn publish_aggregate(&mut self, store: &mut safe_cex_engine::Store) {
+        self.unvalued = true;
         let mut aggregate = Balance::default();
         for (row, rate) in &self.rows {
             let balance = &row.balance;
             if balance.total == 0.0 && balance.free == 0.0 {
                 continue;
             }
-            let rate = rate.or_else(|| Okx::public_currency_rate(store, &row.currency));
+            // OKX values a coin with no market at zero; that answer stands only without a public price.
+            let rate = rate
+                .filter(|rate| *rate > 0.0)
+                .or_else(|| Okx::public_currency_rate(store, &row.currency))
+                .or(*rate);
             let Some(rate) = rate else { return };
             aggregate.total += balance.total * rate;
             aggregate.free += balance.free * rate;
@@ -202,6 +211,7 @@ impl SpotBalances {
             .all(|n| n.is_finite())
         {
             store.set_balance(aggregate);
+            self.unvalued = false;
         }
     }
 }
