@@ -822,6 +822,20 @@ fn batch_rows_are_attributed_only_by_exact_client_echo() {
 
     for (shape, envelope, rows, expected, uncertain) in [
         (
+            "reordered",
+            "0",
+            vec![b, a],
+            vec![Placed(a.1), Placed(b.1)],
+            false,
+        ),
+        (
+            "mismatched echo",
+            "0",
+            vec![a, (Some(99), "50712", "0")],
+            vec![Placed(a.1), Unknown],
+            true,
+        ),
+        (
             "short",
             "0",
             vec![a],
