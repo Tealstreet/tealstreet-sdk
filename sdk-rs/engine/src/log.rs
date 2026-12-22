@@ -230,6 +230,8 @@ pub mod code {
     pub const STARTUP_PROGRESS: &str = "startup.progress";
     /// A routine account summary, logged at Debug.
     pub const BALANCE_SUMMARY: &str = "balance.summary";
+    /// An account's referral code was not set at this start, logged at Info.
+    pub const REFERRER_UNSET: &str = "referrer.unset";
 
     /// The code for a startup refusal, from the error's kind: only a
     /// credential rejection is `auth.rejected`.

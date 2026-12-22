@@ -481,7 +481,7 @@ impl Hyperliquid {
                     Effect::Place(_) if order_reply == OrderReply::FullPosition => {
                         safe_cex_engine::classify::Intent::Setting
                     }
-                    Effect::ScheduleCancel | Effect::Leverage { .. } => {
+                    Effect::ScheduleCancel | Effect::SetReferrer | Effect::Leverage { .. } => {
                         safe_cex_engine::classify::Intent::Setting
                     }
                     Effect::Cancel(_) if job.amend_source.is_none() => {
@@ -737,11 +737,14 @@ const NATIVE_ERROR: safe_cex_engine::classify::CodeTable = safe_cex_engine::clas
     unlisted: safe_cex_engine::classify::Verdict::Unknown(None),
     status: &[],
 };
-const WALLET_MISSING: &str = "User or API Wallet does not exist.";
+pub(super) const WALLET_MISSING: &str = "User or API Wallet does not exist.";
 const SCHEDULE_VOLUME: &str = "Cannot set scheduled cancel time until enough volume traded";
 pub(super) const POST_ONLY: &str = "Post only order would have immediately matched";
 const REDUCE_ONLY: &str = "Reduce only order would increase position.";
-const fn refusal(message: &'static str, kind: ErrorKind) -> safe_cex_engine::classify::Row {
+pub(super) const fn refusal(
+    message: &'static str,
+    kind: ErrorKind,
+) -> safe_cex_engine::classify::Row {
     safe_cex_engine::classify::Row {
         key: safe_cex_engine::classify::Key::Message(message),
         verdict: safe_cex_engine::classify::Verdict::Refused(kind),
@@ -864,7 +867,7 @@ impl Request {
                 (source.symbol.clone(), record.order.client_order_id.clone()),
             ],
             Effect::Leverage { symbol, .. } => vec![(symbol.clone(), None)],
-            Effect::ScheduleCancel => vec![],
+            Effect::ScheduleCancel | Effect::SetReferrer => vec![],
         };
         safe_cex_engine::request_context::ReconciliationData::new(
             serde_json::to_string(&entries)
@@ -942,6 +945,8 @@ impl Hyperliquid {
             && (self.protective_replacement_active() && known_protective_refusal(&error.message))
         {
             &PROTECTIVE_REFUSAL
+        } else if matches!(request.effect, Effect::SetReferrer) {
+            &super::referrer::REFUSALS
         } else {
             &NATIVE_ERROR
         };
@@ -994,12 +999,17 @@ impl Hyperliquid {
             Effect::Place(_) => Intent::Place,
             Effect::Cancel(_) if idempotent_cancel || job.protection.is_some() => Intent::Cancel,
             Effect::Cancel(_) | Effect::Modify { .. } => Intent::Amend,
-            Effect::ScheduleCancel | Effect::Leverage { .. } => Intent::Setting,
+            Effect::ScheduleCancel | Effect::SetReferrer | Effect::Leverage { .. } => {
+                Intent::Setting
+            }
         };
         let count = match &request.effect {
             Effect::Place(records) => records.len(),
             Effect::Cancel(orders) => orders.len(),
-            Effect::ScheduleCancel | Effect::Leverage { .. } | Effect::Modify { .. } => 1,
+            Effect::ScheduleCancel
+            | Effect::SetReferrer
+            | Effect::Leverage { .. }
+            | Effect::Modify { .. } => 1,
         };
         let Some(status) = status else {
             if let Some(job) = self.trading.active.as_mut() {
@@ -1032,7 +1042,9 @@ impl Hyperliquid {
                 statuses.get(row)
             };
             let result = match (&request.effect, status) {
-                (Effect::ScheduleCancel, _) => applied(AppliedEffect::Settings, None, None),
+                (Effect::ScheduleCancel | Effect::SetReferrer, _) => {
+                    applied(AppliedEffect::Settings, None, None)
+                }
                 (Effect::Leverage { symbol, .. }, _) => {
                     applied(AppliedEffect::Settings, None, Some(symbol.clone()))
                 }
@@ -1138,7 +1150,9 @@ impl Hyperliquid {
         idempotent_cancel: bool,
     ) -> Result<(), safe_cex_engine::request_context::Error> {
         use safe_cex_engine::classify::{BatchItem, Native, NativeCode, WriteFact};
-        if let Effect::Leverage { .. } | Effect::ScheduleCancel = &request.effect {
+        if let Effect::Leverage { .. } | Effect::ScheduleCancel | Effect::SetReferrer =
+            &request.effect
+        {
             return cx
                 .http_write_fact(
                     &request.context,

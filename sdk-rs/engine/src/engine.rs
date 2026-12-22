@@ -706,6 +706,9 @@ pub enum VenueAction {
     /// The venue's raw account balance payload as JSON, or `null` before one
     /// is read, for hosts that expose it as `balance.info`.
     FetchBalanceInfo,
+    /// Hyperliquid: set Tealstreet's referral code on an account that has none.
+    /// Hosts send it once per account start where `Capabilities::referrer` says so.
+    EnsureReferrer,
 }
 
 /// The shared rejection for a venue action the venue does not implement.
@@ -7467,6 +7470,7 @@ impl<V: Venue> Engine<V> {
                         VenueAction::ScheduleCancel { .. }
                             | VenueAction::CancelAccountOrders
                             | VenueAction::SetAccountTier { .. }
+                            | VenueAction::EnsureReferrer
                     );
                 }
                 self.venue.on_venue_action(&mut cx, command, action);

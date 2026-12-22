@@ -151,6 +151,9 @@ mod legacy {
         FetchBalanceInfo {
             command: u32,
         },
+        EnsureReferrer {
+            command: u32,
+        },
         RefreshSettings {
             command: u32,
             #[serde(default)]
@@ -388,6 +391,10 @@ mod legacy {
                 CommandIn::FetchBalanceInfo { command } => Self::Venue {
                     command,
                     action: crate::VenueAction::FetchBalanceInfo,
+                },
+                CommandIn::EnsureReferrer { command } => Self::Venue {
+                    command,
+                    action: crate::VenueAction::EnsureReferrer,
                 },
                 CommandIn::RefreshSettings { command, symbol } => Self::Venue {
                     command,
@@ -632,6 +639,7 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
             ("tier", r#""plus""#),
         ],
         vec![("op", r#""fetchBalanceInfo""#), ("command", "12")],
+        vec![("op", r#""ensureReferrer""#), ("command", "12")],
         vec![
             ("op", r#""refreshSettings""#),
             ("command", "12"),

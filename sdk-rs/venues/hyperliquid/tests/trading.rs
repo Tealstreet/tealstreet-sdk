@@ -892,6 +892,7 @@ fn missing_installed_signer_refuses_cancel_without_changing_order_status() {
                 "frontendOpenOrders" => {
                     r#"[{"coin":"BTC","oid":9,"side":"B","limitPx":"90","origSz":"1","sz":"1","orderType":"Limit","tif":"Gtc"}]"#
                 }
+                "referral" => r#"{"referredBy":null}"#,
                 other => panic!("unexpected read {other}"),
             };
             reply(&mut e, &request, 200, fixture);

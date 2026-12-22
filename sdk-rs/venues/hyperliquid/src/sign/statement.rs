@@ -16,6 +16,8 @@ pub const ALLOWED_ACTIONS: &[&str] = &[
     "updateLeverage",
     "updateIsolatedMargin",
     "scheduleCancel",
+    // Sets the account's referral code; moves no funds (HL python SDK `set_referrer`, an L1 action).
+    "setReferrer",
 ];
 const MAX_STATEMENT: usize = 256 * 1024;
 

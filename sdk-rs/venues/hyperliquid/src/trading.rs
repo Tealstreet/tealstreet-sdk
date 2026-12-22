@@ -2,6 +2,7 @@
 mod custody;
 mod modify;
 mod protective;
+mod referrer;
 mod schedule;
 mod unknown_telemetry;
 mod write_plan;
@@ -166,6 +167,8 @@ struct Job {
     entry_link: Option<bool>,
     /// Queued plain placements sharing this job's one order action.
     batch: Option<custody::Batch>,
+    /// The command's success answer when it is not the placed order IDs.
+    result: Option<&'static str>,
 }
 #[derive(Clone, Copy, Default, PartialEq)]
 enum ApprovalRead {
@@ -180,6 +183,7 @@ enum Step {
     ScheduleCancel {
         time_ms: Option<u64>,
     },
+    SetReferrer,
     Place(PlaceOrderOpts),
     /// Plain orders sharing one `na` order action; each keeps its own status row.
     Places(Vec<PlaceOrderOpts>),
@@ -257,6 +261,7 @@ impl Job {
     fn touches(&self, symbol: &str) -> bool {
         self.steps.iter().any(|step| match step {
             Step::ScheduleCancel { .. } | Step::Restore => true,
+            Step::SetReferrer => false,
             Step::Place(order) => order.symbol == symbol,
             Step::Places(orders) => orders.iter().any(|order| order.symbol == symbol),
             Step::Cancel(orders) => orders.iter().any(|order| order.symbol == symbol),
@@ -300,7 +305,10 @@ impl Job {
                     .is_none_or(|id| !older.references(id))
         };
         self.steps.iter().all(|step| match step {
-            Step::ScheduleCancel { .. } | Step::Restore | Step::Modify { .. } => false,
+            Step::ScheduleCancel { .. }
+            | Step::SetReferrer
+            | Step::Restore
+            | Step::Modify { .. } => false,
             Step::Place(order) => place(order),
             Step::Places(orders) => orders.iter().all(place),
             Step::Cancel(orders) => orders.iter().all(|order| {
@@ -384,6 +392,7 @@ impl OrderReply {
 #[derive(Clone)]
 enum Effect {
     ScheduleCancel,
+    SetReferrer,
     Place(Vec<Placement>),
     Cancel(Vec<Order>),
     /// `record` is the order the modify asks for, under the client ID it carries.
@@ -400,11 +409,18 @@ enum Effect {
     },
 }
 impl Effect {
+    fn control_name(&self) -> &'static str {
+        match self {
+            Self::SetReferrer => "setReferrer",
+            _ => "scheduleCancel",
+        }
+    }
     fn is_cancel(&self) -> bool {
         matches!(self, Self::Cancel(_))
     }
-    fn is_schedule_control(&self) -> bool {
-        matches!(self, Self::ScheduleCancel)
+    /// An account control with an empty `default` reply and no order rows.
+    fn is_account_control(&self) -> bool {
+        matches!(self, Self::ScheduleCancel | Self::SetReferrer)
     }
 }
 #[derive(Clone, Serialize)]
@@ -466,6 +482,8 @@ enum Action {
     /// refuses an action hashed with `a: false`.
     #[serde(rename = "batchModify")]
     BatchModify { modifies: Vec<ModifyWire> },
+    #[serde(rename = "setReferrer")]
+    SetReferrer { code: &'static str },
     #[serde(rename = "updateLeverage")]
     Leverage {
         asset: u32,
@@ -864,6 +882,7 @@ impl Hyperliquid {
                 linked_entry: false,
                 entry_link: None,
                 batch: None,
+                result: None,
             },
         );
     }
@@ -1443,6 +1462,12 @@ impl Hyperliquid {
                 let time = schedule::deadline(time_ms.map(|time| time as f64), cx.protocol_now())?;
                 Ok((Action::ScheduleCancel { time }, Effect::ScheduleCancel))
             }
+            Step::SetReferrer => Ok((
+                Action::SetReferrer {
+                    code: referrer::CODE,
+                },
+                Effect::SetReferrer,
+            )),
 
             Step::Place(opts) => {
                 // An order sent or seen while this one waited may hold its cloid by now.
@@ -1716,9 +1741,12 @@ impl Hyperliquid {
             return;
         }
         self.trading.inflight = false;
-        if request.effect.is_schedule_control() {
+        if request.effect.is_account_control() {
             let status = result.as_ref().ok().map(|response| response.status);
-            let outcome = schedule::reply(result);
+            let outcome = schedule::reply(result, request.effect.control_name());
+            if matches!(request.effect, Effect::SetReferrer) {
+                self.referrer_answered(cx, &outcome);
+            }
             let reported = match &outcome {
                 Ok(()) => self.report_trade_batch(cx, &request, &[], "", false),
                 Err(error) => self.report_trade_failure(
@@ -1805,7 +1833,7 @@ impl Hyperliquid {
             }
         };
         let valid_shape = match &request.effect {
-            Effect::ScheduleCancel => unreachable!(),
+            Effect::ScheduleCancel | Effect::SetReferrer => unreachable!(),
             Effect::Cancel(orders) => {
                 kind == "cancel"
                     && statuses.len() == orders.len()
@@ -1897,7 +1925,7 @@ impl Hyperliquid {
         // Independent rows have no parent, so a deferred row proves nothing.
         let independent = request.order_reply == OrderReply::Independent;
         match request.effect {
-            Effect::ScheduleCancel | Effect::Modify { .. } => unreachable!(),
+            Effect::ScheduleCancel | Effect::SetReferrer | Effect::Modify { .. } => unreachable!(),
             Effect::Place(records) => {
                 if statuses.is_empty() {
                     self.schedule_orders(cx);
@@ -2303,7 +2331,9 @@ impl Hyperliquid {
                 self.pump_trades(cx);
                 return;
             }
-            let data = if let Some(client_order_id) = job.replacement.as_ref() {
+            let data = if let Some(result) = job.result {
+                serde_json::to_string(result).unwrap()
+            } else if let Some(client_order_id) = job.replacement.as_ref() {
                 #[derive(Serialize)]
                 #[serde(rename_all = "camelCase")]
                 struct Replacement {
@@ -3059,6 +3089,9 @@ mod signing_tests {
                 time: Some(1_700_000_000_000),
             },
             Action::ScheduleCancel { time: None },
+            Action::SetReferrer {
+                code: referrer::CODE,
+            },
         ]
     }
 

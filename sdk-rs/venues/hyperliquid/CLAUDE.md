@@ -117,3 +117,14 @@ which still decide placements from it.
 settles `builder_approved` as refused at construction: no action carries `builder`, no
 `maxBuilderFee` read is issued (startup, recheck or amend), nothing waits on the
 approval, and a frame source's VENUE_STATE approval is ignored.
+
+**Referral code (`ensureReferrer`, capability `referrer`).** Hosts send it once per account
+start from the engine that owns the account (safe-cex `completeStartup`, the server's
+`algos::ensure_referrer`), never from a mirror. The venue sends one agent-signed
+`setReferrer {code: "TEALSTREET"}` per engine (`trading/referrer.rs`), skipped for vaults,
+testnet and public accounts, and skipped when the bootstrap `referral` read (chained after
+`userFees`, so startup never holds a third ancillary read) already shows a referrer. HL itself
+refuses a second set ("Referrer already set"), so a missing read only costs a signature. Its
+three proven refusals are `REFUSALS`, all Rejected: a wallet HL does not know yet is not an
+auth failure, and is retried by the next account start, logged once as `referrer.unset`.
+Agent signing was proven on mainnet 2026-12-22: HL applied it to the master account.

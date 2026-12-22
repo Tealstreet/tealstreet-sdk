@@ -82,6 +82,9 @@ pub struct Capabilities {
     pub enforces_reduce_only: bool,
     /// Conservative default for reduce-only MARKET support; individual Market records take precedence.
     pub reduce_only_market: bool,
+    /// The `EnsureReferrer` venue action (Hyperliquid). Not in frames: only the
+    /// account's own engine sends it, never a mirror.
+    pub referrer: bool,
 }
 
 /// What a venue accepts on an option market. The engine refuses any other shape
@@ -340,6 +343,7 @@ impl Capabilities {
         order_read_covers: false,
         enforces_reduce_only: false,
         reduce_only_market: false,
+        referrer: false,
     };
 
     /// No history axis: fills, orders and income are all unavailable.

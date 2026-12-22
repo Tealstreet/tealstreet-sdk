@@ -1551,6 +1551,16 @@ pub fn balance_info(payload: Option<&Value>, tier: Option<&Value>) -> Option<Val
     info
 }
 
+/// Once the account has loaded, as the browser engine does at startup. The venue
+/// sends at most one `setReferrer` per engine and logs any refusal itself.
+async fn ensure_referrer(port: Rc<Port>) {
+    let mut every = tokio::time::interval(BALANCE_INFO_EVERY);
+    while !port.store().loaded.is_some_and(|loaded| loaded.balance) {
+        every.tick().await;
+    }
+    let _ = venue_read(&port, VenueAction::EnsureReferrer).await;
+}
+
 /// Engine cache reads (Bybit's last wallet poll, Lighter's last limits read): no
 /// venue request, so no egress weight. Still skipped while no live socket holds
 /// the account, since nobody would receive the result.
@@ -1876,6 +1886,9 @@ pub(crate) async fn run_with_identity(
             capabilities.balance_info,
             capabilities.account_tier,
         ));
+    }
+    if capabilities.referrer {
+        cx.spawn(ensure_referrer(port.clone()));
     }
     // True only when the account itself is going away; a failed algo feed ends
     // the algos and leaves the account running.

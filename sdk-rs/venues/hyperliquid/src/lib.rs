@@ -1481,6 +1481,7 @@ impl Venue for Hyperliquid {
             safe_cex_engine::Capabilities {
                 symbol_cancel_misses_unseen: true,
                 order_read_covers: true,
+                referrer: true,
                 ..safe_cex_engine::Capabilities::NO_HISTORY
             }
         } else {
@@ -1498,6 +1499,7 @@ impl Venue for Hyperliquid {
                 // reduceOnlyCanceled (gitbook api/info-endpoint, TEAL-486). Spot has no positions.
                 enforces_reduce_only: true,
                 reduce_only_market: true,
+                referrer: true,
                 ..safe_cex_engine::Capabilities::BASE
             }
         }
@@ -2321,6 +2323,7 @@ impl Venue for Hyperliquid {
             safe_cex_engine::VenueAction::ScheduleCancel { time_ms } => {
                 self.schedule_cancel(cx, command, time_ms)
             }
+            safe_cex_engine::VenueAction::EnsureReferrer => self.ensure_referrer(cx, command),
             _ => safe_cex_engine::unsupported_venue_action(cx, command),
         }
     }

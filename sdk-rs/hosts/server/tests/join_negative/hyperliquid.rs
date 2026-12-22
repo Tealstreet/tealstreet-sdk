@@ -98,6 +98,9 @@ impl<const SPOT: bool, const TESTNET: bool> Venue for Hyperliquid<SPOT, TESTNET>
             | "userNonFundingLedgerUpdates"
             | "candleSnapshot" => json!([]),
             "userFees" => json!({"userCrossRate":"0.00045","userAddRate":"0.00015"}),
+            "referral" => {
+                json!({"referredBy":{"referrer":"0x0000000000000000000000000000000000000009","code":"TEALSTREET"}})
+            }
             other => panic!("unhandled native Hyperliquid read: {other}"),
         }
     }

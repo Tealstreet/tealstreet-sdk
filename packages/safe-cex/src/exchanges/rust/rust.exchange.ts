@@ -2991,6 +2991,11 @@ export class RustEngineExchange extends BaseExchange {
       void this.syncLighterTier();
       this.flushTimers.push(setInterval(() => void this.syncLighterTier(), LIGHTER_TIER_SYNC_MS));
     }
+    // Once per start, from the engine that owns the account; it sends at most one
+    // setReferrer and logs any refusal itself, so a failure here is silent.
+    if (this.capabilityRecord?.referrer && !this.isPublicDataOnly && !this.frameFed && !this.isWorkerMirror) {
+      void this.command({ op: 'ensureReferrer' }, { report: false }).catch(() => undefined);
+    }
     // Interval only: a background read never interleaves with the caller's first commands.
     if (this.capabilityRecord?.balanceInfo && !this.isPublicDataOnly) {
       this.flushTimers.push(setInterval(() => void this.syncBalanceInfo(), BALANCE_INFO_SYNC_MS));

@@ -89,6 +89,8 @@ pub enum Request {
         startup: bool,
     },
     Fees,
+    /// The master account's `referral` record: whether a referrer is already set.
+    Referral,
     AmendSource {
         id: String,
         amend: crate::trading::AmendRead,
@@ -133,7 +135,9 @@ impl Request {
                 (ReadPriority::Core, true)
             }
             Self::State { .. } | Self::Orders { .. } => (ReadPriority::Financial, true),
-            Self::Fees | Self::Builder { startup: true } => (ReadPriority::Background, true),
+            Self::Fees | Self::Referral | Self::Builder { startup: true } => {
+                (ReadPriority::Background, true)
+            }
             // A placement waits on this approval read; it must not queue behind staging.
             Self::Builder { startup: false } => (ReadPriority::Background, false),
             Self::Asset { .. }
@@ -156,6 +160,7 @@ impl Request {
             Self::Asset { .. } => "asset",
             Self::Builder { .. } => "builder",
             Self::Fees => "fees",
+            Self::Referral => "referral",
             Self::AmendSource { .. } => "amendSource",
             Self::AmendQuote { .. } => "amendQuote",
             Self::AmendRole { .. } => "amendRole",
@@ -355,6 +360,10 @@ pub struct Account {
     valuation_warned: bool,
     /// `position:coin` / `order:coin` keys already warned as on an unknown market.
     unknown_warned: HashSet<String>,
+    /// The bootstrap `referral` read's answer: whether the master has a referrer.
+    pub(crate) referred: Option<bool>,
+    /// This engine already sent `setReferrer`; another start retries, never this one.
+    pub(crate) referrer_sent: bool,
 }
 #[derive(Default, PartialEq, Eq)]
 enum Mode {
@@ -608,7 +617,9 @@ impl Hyperliquid {
             .filter(|(_, read)| {
                 let ancillary = matches!(
                     &read.continuation,
-                    ReadContinuation::Account(Request::Fees | Request::Builder { startup: true })
+                    ReadContinuation::Account(
+                        Request::Fees | Request::Referral | Request::Builder { startup: true }
+                    )
                 );
                 // Startup-only work follows the financial census before its 20 s
                 // deadline starts. A live placement may promote its queued builder read.
@@ -1071,6 +1082,26 @@ impl Hyperliquid {
             return true;
         }
         self.request_builder(cx, false)
+    }
+    /// Follows the fee read, so startup never holds more than two ancillary reads:
+    /// a third would take the last background slot a fence's order read needs.
+    fn read_referral(&mut self, cx: &mut Cx<'_, Pending>) {
+        let Some(master) = self.referrer_master() else {
+            return;
+        };
+        let body = serde_json::json!({"type": "referral", "user": master}).to_string();
+        self.read_body(cx, body, Request::Referral);
+    }
+    fn referral_answered(&mut self, raw: &str) {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Referral<'a> {
+            #[serde(borrow)]
+            referred_by: Option<&'a serde_json::value::RawValue>,
+        }
+        if let Ok(referral) = serde_json::from_str::<Referral<'_>>(raw) {
+            self.account.referred = Some(referral.referred_by.is_some());
+        }
     }
     fn request_builder(&mut self, cx: &mut Cx<'_, Pending>, startup: bool) -> bool {
         let user = self.options.application_id.as_deref();
@@ -1844,6 +1875,7 @@ impl Hyperliquid {
                     .ok_or_else(|| "the mark read was unreadable".to_owned());
                 self.amend_mark_answered(cx, &id, amend, &symbol, read);
             }
+            Request::Referral => self.referral_answered(raw),
             Request::Fees => {
                 #[derive(serde::Deserialize)]
                 #[serde(rename_all = "camelCase")]
@@ -1859,6 +1891,7 @@ impl Hyperliquid {
                         m.maker_fee = Some(f.user_add_rate);
                     });
                 }
+                self.read_referral(cx);
             }
             Request::State {
                 dex,
@@ -2281,7 +2314,8 @@ impl Hyperliquid {
             Request::AmendQuote { id, amend, symbol } => {
                 self.amend_quote_answered(cx, &id, amend, &symbol, None);
             }
-            Request::Fees => {}
+            Request::Fees => self.read_referral(cx),
+            Request::Referral => {}
         }
         if let Some(kind) = kind {
             self.private_read_failed(cx, kind, error);
@@ -4068,6 +4102,7 @@ mod read_class_tests {
             (state("xyz"), Financial, true),
             (orders("xyz"), Financial, true),
             (Request::Fees, Background, true),
+            (Request::Referral, Background, true),
             (Request::Builder { startup: true }, Background, true),
             (Request::Builder { startup: false }, Background, false),
             (

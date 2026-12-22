@@ -360,6 +360,9 @@ impl Transport for MockVenue {
                     }
                     "spotClearinghouseState" => json!({"balances":[]}),
                     "frontendOpenOrders" => json!([]),
+                    "referral" => {
+                        json!({"referredBy":{"referrer":"0x0000000000000000000000000000000000000009","code":"TEALSTREET"}})
+                    }
                     other => panic!("unexpected Hyperliquid fixture read {other}"),
                 }
             };

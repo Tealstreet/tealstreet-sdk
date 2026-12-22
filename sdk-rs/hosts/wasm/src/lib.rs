@@ -2980,6 +2980,7 @@ mod tests {
                     ],
                     venue,
                 ),
+                referrer: any(&["hyperliquid", "hyperliquidspot"], venue),
             };
             let Ok(engine) = super::WasmEngine::new(venue, &engine_options(venue, ""), None) else {
                 panic!("{venue} engine constructs");

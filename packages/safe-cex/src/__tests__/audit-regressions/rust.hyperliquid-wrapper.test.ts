@@ -52,6 +52,8 @@ const placement = (overrides: Partial<PlaceOrderOpts> = {}): PlaceOrderOpts => (
 const fixture = (options: Partial<ExchangeOptions> = {}) => {
   const result = vi.fn((_command: Record<string, unknown>): unknown => []);
   const commands: Array<Record<string, unknown>> = [];
+  // Startup's own referral command, kept apart from the per-call commands each test pins.
+  const referrals: Array<Record<string, unknown>> = [];
   const noActions = () => '[]';
   const engine: WasmEngineLike = {
     capabilities: () => engineCapabilities('hyperliquid'),
@@ -61,7 +63,7 @@ const fixture = (options: Partial<ExchangeOptions> = {}) => {
       // not part of the native command these regressions compare.
       const { timeoutMs: _wait, ...command } = JSON.parse(json);
       if (command.op === 'setTickerSymbols' || command.op === 'setPollScale') return noActions();
-      commands.push(command);
+      (command.op === 'ensureReferrer' ? referrals : commands).push(command);
       return JSON.stringify([{ op: 'done', command: command.command, result: JSON.stringify(result(command)) }]);
     },
     takeFrame: () =>
@@ -102,7 +104,7 @@ const fixture = (options: Partial<ExchangeOptions> = {}) => {
     { key: 'api-wallet', secret: 'private-key', ...options },
     store,
   );
-  return { exchange, construct, commands, result, load };
+  return { exchange, construct, commands, referrals, result, load };
 };
 
 describe('Rust Hyperliquid wrapper', () => {
@@ -114,6 +116,20 @@ describe('Rust Hyperliquid wrapper', () => {
   };
   afterEach(() => {
     exchanges.splice(0).forEach((exchange) => exchange.dispose());
+  });
+
+  it('asks the engine once per start to set the referral code', async () => {
+    const { exchange, referrals } = setup();
+    await exchange.start();
+    await vi.waitFor(() => expect(referrals).toHaveLength(1));
+    expect(referrals[0]).toMatchObject({ op: 'ensureReferrer' });
+  });
+
+  it('sends no referral command from a public-only account', async () => {
+    const { exchange, referrals } = setup({ key: '', secret: '', publicDataOnly: true });
+    await exchange.start();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(referrals).toEqual([]);
   });
 
   it.each([
@@ -217,7 +233,7 @@ describe('Rust Hyperliquid wrapper', () => {
     await expect(
       exchange.placeOrderWithClientOrderId(opts as PlaceOrderOpts & { clientOrderId: string }),
     ).resolves.toEqual({ orderIds: ['42'], clientOrderId: CLOID });
-    expect(commands).toEqual([{ op: 'placeOrders', orders: [opts], command: 1 }]);
+    expect(commands).toEqual([{ op: 'placeOrders', orders: [opts], command: expect.any(Number) }]);
   });
 
   it('rejects a whole batch before issuing any command when a cloid is invalid or repeated', async () => {
@@ -269,7 +285,7 @@ describe('Rust Hyperliquid wrapper', () => {
     expect(Array.isArray(ids)).toBe(true);
     expect(ids).toHaveLength(0);
     expect(replacementClientOrderIdOf(ids)).toBe(CLOID);
-    expect(commands).toEqual([{ op: 'amendOrder', id: '42', price: 105, command: 1 }]);
+    expect(commands).toEqual([{ op: 'amendOrder', id: '42', price: 105, command: expect.any(Number) }]);
   });
 
   it('forwards lookup symbol and cloid and preserves the engine verdict', async () => {

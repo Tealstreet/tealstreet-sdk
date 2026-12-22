@@ -77,4 +77,9 @@ export interface EngineCapabilities {
   enforcesReduceOnly: boolean;
   /** Conservative default for reduce-only MARKET support; individual Market records take precedence. */
   reduceOnlyMarket: boolean;
+  /**
+   * The `ensureReferrer` op (Hyperliquid): sets Tealstreet's referral code on an account
+   * with none. Hosts send it once per account start from the engine that owns the account.
+   */
+  referrer: boolean;
 }

@@ -131,6 +131,8 @@ impl Admission {
     }
 }
 
+const UNREFERRED: &str = r#"{"referredBy":null}"#;
+
 #[test]
 fn background_reads_are_bounded_and_core_bootstrap_is_the_first_batch() {
     let mut h = Admission::start();
@@ -151,6 +153,10 @@ fn background_reads_are_bounded_and_core_bootstrap_is_the_first_batch() {
         r#"{"userCrossRate":"0.0002","userAddRate":"0.00005"}"#,
     );
     h.reply(&builder, "30");
+    // The referral read follows the fee read, so two ancillary reads at most.
+    let referral = h.take("referral");
+    assert!(h.requests.is_empty());
+    h.reply(&referral, UNREFERRED);
     h.pump();
     assert!(h.requests.is_empty());
 }
@@ -183,6 +189,8 @@ fn failure_releases_one_slot_and_a_late_answer_cannot_release_its_successor() {
         &fees,
         r#"{"userCrossRate":"0.0002","userAddRate":"0.00005"}"#,
     );
+    let referral = h.take("referral");
+    h.reply(&referral, UNREFERRED);
     h.pump();
     assert!(h.requests.is_empty());
 }
@@ -302,6 +310,7 @@ fn financial_scopes_keep_the_reserve_but_ancillary_reads_are_normal() {
                     "userAbstraction" => r#""disabled""#,
                     "userFees" => r#"{"userCrossRate":"0.0002","userAddRate":"0.00005"}"#,
                     "maxBuilderFee" => "30",
+                    "referral" => UNREFERRED,
                     _ => panic!("unexpected {kind}"),
                 },
             );
