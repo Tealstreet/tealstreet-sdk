@@ -105,7 +105,7 @@ fn family(venue: &str) -> &str {
     match venue {
         "bybitinverse" | "bybitspot" | "bybitdemo" | "hyrotrader" => "bybit",
         "binancepm" | "binanceinverse" | "binancespot" | "binanceoptions" => "binance",
-        "okxeu" | "okxdemo" | "okxeudemo" => "okx",
+        "okxeu" | "okxdemo" | "okxeudemo" | "okxspot" | "okxdemospot" => "okx",
         "bitgetinverse" | "bitgetusdc" => "bitget",
         "kucoinspot" => "kucoin",
         "krakenspot" => "kraken",

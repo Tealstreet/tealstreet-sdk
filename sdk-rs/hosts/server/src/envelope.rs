@@ -785,7 +785,7 @@ impl InitRefusalReasonClass {
                         "bybit" | "bybitinverse" | "bybitspot" | "bybitdemo",
                         Some(10003 | 10010)
                     ) | (
-                        "okx" | "okxeu" | "okxdemo" | "okxeudemo",
+                        "okx" | "okxeu" | "okxdemo" | "okxeudemo" | "okxspot" | "okxdemospot",
                         Some(50110 | 50111)
                     )
                 );

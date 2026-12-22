@@ -38,7 +38,7 @@ impl ClientIdMinter {
             "hyperliquid" | "hyperliquidspot" => format!("0x{hex}"),
             "binance" | "binancespot" => format!("x-s3vFFRQp{hex}")[..36].to_string(),
             "binancepm" => format!("x-s3vFFRQp{hex}")[..32].to_string(),
-            "okx" | "okxdemo" | "okxeu" | "okxeudemo" => {
+            "okx" | "okxdemo" | "okxeu" | "okxeudemo" | "okxspot" | "okxdemospot" => {
                 format!("4415b2ef965e42BC{hex}")[..32].to_string()
             }
             // The engine refuses a caller id over 40 characters.
@@ -72,6 +72,8 @@ mod tests {
             ("okxdemo", 32),
             ("okxeu", 32),
             ("okxeudemo", 32),
+            ("okxspot", 32),
+            ("okxdemospot", 32),
             ("phemex", 40),
             ("paradex", 64),
             ("bitrue", 31),
@@ -86,7 +88,7 @@ mod tests {
     #[test]
     fn okx_minted_ids_carry_the_broker_code() {
         let minter = ClientIdMinter::default();
-        for venue in ["okx", "okxdemo", "okxeu", "okxeudemo"] {
+        for venue in ["okx", "okxdemo", "okxeu", "okxeudemo", "okxspot", "okxdemospot"] {
             let id = minter.mint(venue).unwrap();
             assert!(id.starts_with("4415b2ef965e42BC"), "{venue}: {id}");
         }

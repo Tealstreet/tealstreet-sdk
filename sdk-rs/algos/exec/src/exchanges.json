@@ -229,6 +229,24 @@
     ]
   },
   {
+    "name": "okxspot",
+    "displayName": "OKX Spot",
+    "requiredFields": [
+      "apiKey",
+      "apiSecret",
+      "passphrase"
+    ]
+  },
+  {
+    "name": "okxdemospot",
+    "displayName": "OKX Demo Spot",
+    "requiredFields": [
+      "apiKey",
+      "apiSecret",
+      "passphrase"
+    ]
+  },
+  {
     "name": "woo",
     "displayName": "WOO X",
     "requiredFields": [

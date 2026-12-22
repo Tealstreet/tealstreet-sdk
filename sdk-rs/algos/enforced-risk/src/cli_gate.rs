@@ -142,7 +142,8 @@ pub fn fill_event_units(exchange_name: &str) -> Option<FillEventUnits> {
         | "hyperliquidspot" | "grvt" | "asterdex" | "weex" | "backpack" => {
             Some(FillEventUnits::Native)
         }
-        "okx" | "okxeu" | "okxdemo" | "okxeudemo" | "kucoin" | "blofin" | "mexc" => {
+        "okx" | "okxeu" | "okxdemo" | "okxeudemo" | "okxspot" | "okxdemospot" | "kucoin"
+        | "blofin" | "mexc" => {
             Some(FillEventUnits::Base)
         }
         _ => None,

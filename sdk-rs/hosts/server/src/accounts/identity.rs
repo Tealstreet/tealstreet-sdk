@@ -243,7 +243,7 @@ fn family(venue: &str) -> &str {
     match venue {
         "bybitinverse" | "bybitspot" | "bybitdemo" | "hyrotrader" => "bybit",
         "binancepm" | "binanceinverse" | "binancespot" | "binanceoptions" => "binance",
-        "okxeu" | "okxdemo" | "okxeudemo" => "okx",
+        "okxeu" | "okxdemo" | "okxeudemo" | "okxspot" | "okxdemospot" => "okx",
         "bitgetinverse" | "bitgetusdc" => "bitget",
         "kucoinspot" => "kucoin",
         "hyperliquidspot" => "hyperliquid",
@@ -258,7 +258,11 @@ fn scope(init: &InitPayload) -> String {
     let family = family(venue);
     let testnet = init.testnet == Some(true);
     let network = match venue {
-        "okx" | "okxeu" | "okxdemo" | "okxeudemo" if testnet || venue.ends_with("demo") => "demo",
+        "okx" | "okxeu" | "okxdemo" | "okxeudemo" | "okxspot" | "okxdemospot"
+            if testnet || venue.contains("demo") =>
+        {
+            "demo"
+        }
         "bybitdemo" if !testnet => "demo",
         "binancespot" if testnet => "spot-testnet",
         _ if testnet => "testnet",
@@ -299,6 +303,7 @@ pub(super) fn actor_digest(user: &str, init: &InitPayload) -> Result<Option<Stri
     let product = match (init.exchange_name.as_str(), init.testnet == Some(true)) {
         ("okxdemo", _) => "okx",
         ("okxeudemo", _) => "okxeu",
+        ("okxdemospot", _) => "okxspot",
         // Bybit demo with `testnet` routes to ordinary Bybit testnet.
         ("bybitdemo", true) => "bybit",
         (venue, _) => venue,
