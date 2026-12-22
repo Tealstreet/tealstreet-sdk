@@ -13,12 +13,23 @@ import { hyperliquidInfoBudgetKey, hyperliquidInfoWeight } from './hyperliquidIn
 // These tests run on simulated time, so the limit only has to catch a hang. A busy CI machine took
 // the longest past the default 5 s, and a timed-out test then kept moving the next one's clock (TEAL-932).
 vi.setConfig({ testTimeout: 30_000 });
+// A timed-out test keeps running and would move later tests' shared fake clock and spies (TEAL-916),
+// so its next clock step throws and the rest of the file is skipped: only the slow test fails.
+let abandoned = false;
+const live = () => {
+  if (abandoned) throw new Error('an earlier test timed out and was abandoned');
+};
 
 const ORIGIN = 'https://api.hyperliquid.xyz';
 const ORDERS = JSON.stringify({ type: 'frontendOpenOrders', user: 'local-only' });
 const signal = () => new AbortController().signal;
 const flushDatabase = async () => {
+  live();
   for (let i = 0; i < 32; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+};
+const advance = async (ms: number) => {
+  live();
+  await vi.advanceTimersByTimeAsync(ms);
 };
 let factory: IDBFactory;
 let budgetModule: typeof import('./hyperliquidInfoBudget');
@@ -48,14 +59,16 @@ const spend = async (budget: HyperliquidInfoBudget, weight = 1000) => {
   }
 };
 
-beforeEach(async () => {
+beforeEach(async ({ skip }) => {
+  if (abandoned) skip('an earlier test timed out and may still be running');
   vi.resetModules();
   factory = new IDBFactory();
-  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'performance'] });
   vi.setSystemTime(1_000_000);
   budgetModule = await import('./hyperliquidInfoBudget');
 });
-afterEach(() => {
+afterEach(({ signal: run }) => {
+  if (run.aborted) abandoned = true;
   vi.restoreAllMocks();
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -111,12 +124,12 @@ describe('background issuance before HTTP context creation', () => {
     try {
       for (let i = 0; i < 30 && slots.length < 12; i++) await flushDatabase();
       expect(slots).toHaveLength(12);
-      await vi.advanceTimersByTimeAsync(1000);
+      await advance(1000);
       await flushDatabase();
       expect(slots).toHaveLength(12);
       await slots[0].release();
       for (let i = 0; i < 5 && slots.length < 13; i++) {
-        await vi.advanceTimersByTimeAsync(1000);
+        await advance(1000);
         await flushDatabase();
       }
       expect(slots).toHaveLength(13);
@@ -144,10 +157,10 @@ describe('background issuance before HTTP context creation', () => {
     });
     try {
       await flushDatabase();
-      await vi.advanceTimersByTimeAsync(500);
+      await advance(500);
       await flushDatabase();
       expect(acquired).toBe(false);
-      await vi.advanceTimersByTimeAsync(4000);
+      await advance(4000);
       await flushDatabase();
       const slot = await pending;
       expect(acquired).toBe(true);
@@ -183,12 +196,12 @@ describe('background issuance before HTTP context creation', () => {
       expect(acquired).toBe(12);
       await clients[0].response(ORIGIN, 200, '');
       vi.setSystemTime(Date.now() + 86_400_000);
-      await vi.advanceTimersByTimeAsync(100);
+      await advance(100);
       await flushDatabase();
       expect(acquired).toBe(12);
       await expect(admit(clients[12], ORIGIN, ORDERS, Date.now() + 1000, signal())).resolves.toBe(0);
       await slots.shift()!.release();
-      await vi.advanceTimersByTimeAsync(100);
+      await advance(100);
       await flushDatabase();
       await Promise.all(waiting);
       expect(acquired).toBe(13);
@@ -215,7 +228,7 @@ describe('background issuance before HTTP context creation', () => {
     expect(acquired).toBe(false);
     const other = await client().backgroundIssuance('https://other.example', 2, false, signal());
     await other.release();
-    await vi.advanceTimersByTimeAsync(1000);
+    await advance(1000);
     await flushDatabase();
     const slot = await pending;
     expect(acquired).toBe(true);
@@ -239,7 +252,7 @@ describe('unavailable shared storage', () => {
       const grant = await a.wait(ORIGIN, ORDERS, Date.now() + 20_000, signal(), 'critical');
       const send = vi.fn();
       const result = Promise.allSettled([a.admitDispatch(ORIGIN, grant, Date.now() + 20_000, signal(), send)]);
-      await vi.advanceTimersByTimeAsync(0);
+      await advance(0);
       expect(send).toHaveBeenCalledOnce();
       expect(await result).toMatchObject([{ status: 'fulfilled' }]);
     } else {
@@ -248,9 +261,9 @@ describe('unavailable shared storage', () => {
       const next = admit(a, ORIGIN, ORDERS, Date.now() + 20_000, signal()).then(() => {
         sent = true;
       });
-      await vi.advanceTimersByTimeAsync(1199);
+      await advance(1199);
       expect(sent).toBe(false);
-      await vi.advanceTimersByTimeAsync(1);
+      await advance(1);
       await next;
     }
   });
@@ -268,7 +281,7 @@ describe('unavailable shared storage', () => {
         admit(a, ORIGIN, JSON.stringify({ type: 'metaAndAssetCtxs' }), Date.now() + 20_000, signal()),
       ),
     );
-    await vi.advanceTimersByTimeAsync(20_000);
+    await advance(20_000);
     expect((await reads).every((result) => result.status === 'fulfilled')).toBe(true);
   });
 
@@ -288,7 +301,7 @@ describe('unavailable shared storage', () => {
     await admit(a, ORIGIN, ORDERS, Date.now() + 20_000, signal());
     expect(opened).not.toHaveBeenCalled();
     allowed = true;
-    await vi.advanceTimersByTimeAsync(30_000);
+    await advance(30_000);
     await a.response(ORIGIN, 200, '');
     expect(opened.mock.calls.filter(([name]) => name === 'safe-cex-hyperliquid-info-budget')).toHaveLength(1);
   });
@@ -303,7 +316,7 @@ describe('unavailable shared storage', () => {
     vi.spyOn(IDBDatabase.prototype, 'transaction').mockImplementationOnce(stalledTransaction);
     const waiting = admit(a, ORIGIN, ORDERS, Date.now() + 20_000, signal());
     await flushDatabase();
-    await vi.advanceTimersByTimeAsync(1500);
+    await advance(1500);
     await flushDatabase();
     await waiting;
     expect(warn).not.toHaveBeenCalled();
@@ -318,7 +331,7 @@ describe('unavailable shared storage', () => {
       throw new DOMException('disabled', 'InvalidStateError');
     });
     await a.response(ORIGIN, 429, 'Retry-After: 60');
-    await vi.advanceTimersByTimeAsync(30_000);
+    await advance(30_000);
     await a.response(ORIGIN, 200, '');
     await expect(admit(b, ORIGIN, ORDERS, Date.now() + 20_000, signal())).rejects.toMatchObject({
       code: 'HTTP_PREPARATION_TIMED_OUT',
@@ -338,7 +351,7 @@ describe('unavailable shared storage', () => {
       throw new DOMException('disabled', 'InvalidStateError');
     });
     await admit(a, ORIGIN, ORDERS, deadline, signal());
-    await vi.advanceTimersByTimeAsync(30_000);
+    await advance(30_000);
     await a.response(ORIGIN, 200, '');
     await expect(b.admitDispatch(ORIGIN, grant, deadline, signal(), () => 'sent')).resolves.toBe('sent');
   });
@@ -355,7 +368,7 @@ describe('unavailable shared storage', () => {
     const a = new budgetModule.HyperliquidInfoBudget(new budgetModule.IndexedInfoBudgetStorage(unavailable));
     await spend(a);
     available = true;
-    await vi.advanceTimersByTimeAsync(30_000);
+    await advance(30_000);
     await a.response(ORIGIN, 200, '');
     const b = client();
     await spend(b, 500);
@@ -365,7 +378,7 @@ describe('unavailable shared storage', () => {
     });
     await flushDatabase();
     expect(sent).toBe(false);
-    await vi.advanceTimersByTimeAsync(1200);
+    await advance(1200);
     await next;
   });
 
@@ -395,13 +408,13 @@ describe('unavailable shared storage', () => {
     const first = admit(a, ORIGIN, ORDERS, Date.now() + 20_000, signal());
     const firstOutcome = Promise.allSettled([first]);
     await flushDatabase();
-    await vi.advanceTimersByTimeAsync(1500);
+    await advance(1500);
     await flushDatabase();
-    await vi.advanceTimersByTimeAsync(1500);
+    await advance(1500);
     await flushDatabase();
     for (let step = 0; step < 160; step++) {
       await flushDatabase();
-      await vi.advanceTimersByTimeAsync(200);
+      await advance(200);
     }
     // c0705fca9 supersedes d732927cb30's blackout; recovery still restores the shared cap.
     expect(await firstOutcome).toMatchObject([{ status: 'fulfilled' }]);
@@ -422,7 +435,7 @@ describe('unavailable shared storage', () => {
     const bursting = Promise.all([burst(a), burst(b)]);
     for (let step = 0; step < 300; step++) {
       await flushDatabase();
-      await vi.advanceTimersByTimeAsync(200);
+      await advance(200);
     }
     await flushDatabase();
     await bursting;
@@ -442,7 +455,7 @@ describe('unavailable shared storage', () => {
     await expect(admit(a, ORIGIN, ORDERS, Date.now() + 20_000, signal())).rejects.toMatchObject({
       code: 'HTTP_PREPARATION_TIMED_OUT',
     });
-    await vi.advanceTimersByTimeAsync(30_000);
+    await advance(30_000);
     await a.response(ORIGIN, 200, '');
     await expect(admit(client(), ORIGIN, ORDERS, Date.now() + 20_000, signal())).rejects.toMatchObject({
       code: 'HTTP_PREPARATION_TIMED_OUT',
@@ -497,13 +510,13 @@ describe('unavailable shared storage', () => {
       if (failure === 'transactionError') transaction.onerror();
       if (failure === 'quota') readRequest.onsuccess();
     }
-    await vi.advanceTimersByTimeAsync(3000);
+    await advance(3000);
     await flushDatabase();
     const established = failure.startsWith('transaction') || failure === 'quota';
-    if (established) await vi.advanceTimersByTimeAsync(17_000);
+    if (established) await advance(17_000);
     expect((await first)[0].status).toBe('fulfilled');
     const next = Promise.allSettled([admit(new Budget(), ORIGIN, ORDERS, Date.now() + 20_000, signal())]);
-    await vi.advanceTimersByTimeAsync(20_000);
+    await advance(20_000);
     expect((await next)[0].status).toBe('fulfilled');
     expect(open).toHaveBeenCalled();
     expect(warn).toHaveBeenCalledTimes(1);
@@ -522,10 +535,10 @@ describe('unavailable shared storage', () => {
     await expect(admit(client(), ORIGIN, ORDERS, Date.now() + 300_000, signal())).rejects.toMatchObject({
       code: 'HTTP_PREPARATION_TIMED_OUT',
     });
-    await vi.advanceTimersByTimeAsync(300_000);
+    await advance(300_000);
     const waiting = admit(client(), ORIGIN, ORDERS, Date.now() + 20_000, signal());
     await flushDatabase();
-    await vi.advanceTimersByTimeAsync(1200);
+    await advance(1200);
     await waiting;
   });
 });
@@ -534,16 +547,16 @@ describe('cross-worker Hyperliquid info admission', () => {
   it('refills to one full bucket after idle without accumulating extra capacity', async () => {
     const a = client();
     await spend(a);
-    await vi.advanceTimersByTimeAsync(120_000);
+    await advance(120_000);
     await spend(a);
     let admitted = false;
     const next = admit(client(), ORIGIN, ORDERS, Date.now() + 20_000, signal()).then(() => {
       admitted = true;
     });
     await flushDatabase();
-    await vi.advanceTimersByTimeAsync(1199);
+    await advance(1199);
     expect(admitted).toBe(false);
-    await vi.advanceTimersByTimeAsync(1);
+    await advance(1);
     await next;
     expect(admitted).toBe(true);
   });
@@ -556,9 +569,9 @@ describe('cross-worker Hyperliquid info admission', () => {
     const next = admit(new Budget(), ORIGIN, ORDERS, Date.now() + 20_000, signal()).then(() => {
       admitted = true;
     });
-    await vi.advanceTimersByTimeAsync(1199);
+    await advance(1199);
     expect(admitted).toBe(false);
-    await vi.advanceTimersByTimeAsync(1);
+    await advance(1);
     await next;
     expect(admitted).toBe(true);
   });
@@ -572,9 +585,9 @@ describe('cross-worker Hyperliquid info admission', () => {
       admitted = true;
     });
     await flushDatabase();
-    await vi.advanceTimersByTimeAsync(1199);
+    await advance(1199);
     expect(admitted).toBe(false);
-    await vi.advanceTimersByTimeAsync(1);
+    await advance(1);
     await next;
     expect(admitted).toBe(true);
   });
@@ -595,7 +608,7 @@ describe('cross-worker Hyperliquid info admission', () => {
     });
     const next = admit(b, ORIGIN, ORDERS, Date.now() + 2000, signal());
     await flushDatabase();
-    await vi.advanceTimersByTimeAsync(1200);
+    await advance(1200);
     await next;
     expect(warn).not.toHaveBeenCalled();
   });
@@ -609,7 +622,7 @@ describe('cross-worker Hyperliquid info admission', () => {
     await flushDatabase();
     controller.abort(new Error('disposed'));
     await rejection;
-    await vi.advanceTimersByTimeAsync(20_000);
+    await advance(20_000);
   });
 
   it('shares Retry-After and re-spaces existing reservations after the pause', async () => {
@@ -617,9 +630,9 @@ describe('cross-worker Hyperliquid info admission', () => {
     const b = client();
     const sends: number[] = [];
     // Renewing leases performs real IDB I/O; settle it between simulated polling turns.
-    const advance = async (ms: number) => {
+    const settle = async (ms: number) => {
       for (let left = ms; left > 0; left -= 100) {
-        await vi.advanceTimersByTimeAsync(Math.min(left, 100));
+        await advance(Math.min(left, 100));
         await flushDatabase();
       }
     };
@@ -629,16 +642,16 @@ describe('cross-worker Hyperliquid info admission', () => {
     await a.response(ORIGIN, 429, 'Retry-After: 10\r\n');
     const fresh = admit(client(), ORIGIN, ORDERS, Date.now() + 20_000, signal()).then(() => sends.push(Date.now()));
     await flushDatabase();
-    await advance(1200);
+    await settle(1200);
     await flushDatabase();
     expect(sends).toEqual([]);
-    await advance(8800);
+    await settle(8800);
     await flushDatabase();
     expect(sends).toEqual([]);
-    await advance(1200);
+    await settle(1200);
     await flushDatabase();
     expect(sends).toEqual([1_011_200]);
-    await advance(1200);
+    await settle(1200);
     await Promise.all([old, fresh]);
     expect(sends).toEqual([1_011_200, 1_012_400]);
   });
@@ -667,7 +680,7 @@ describe('cross-worker Hyperliquid info admission', () => {
     await expect(admit(client(), ORIGIN, ORDERS, Date.now() + 4999, signal())).rejects.toMatchObject({
       code: 'HTTP_PREPARATION_TIMED_OUT',
     });
-    await vi.advanceTimersByTimeAsync(5000);
+    await advance(5000);
     await client().response(ORIGIN, 429, '');
     await expect(admit(client(), ORIGIN, ORDERS, Date.now() + 9999, signal())).rejects.toMatchObject({
       code: 'HTTP_PREPARATION_TIMED_OUT',
@@ -726,7 +739,7 @@ describe('cross-worker Hyperliquid info admission', () => {
       return budget.admitDispatch(ORIGIN, grant, deadline, signal(), () => sent.push(Date.now() - start));
     });
     const settled = Promise.allSettled(reads);
-    await vi.advanceTimersByTimeAsync(20_000);
+    await advance(20_000);
     expect((await settled).map((read) => read.status)).toEqual(Array(4).fill('fulfilled'));
     expect(sent).toHaveLength(4);
     expect(Math.max(...sent)).toBeLessThan(20_000);
@@ -796,7 +809,7 @@ describe('managed transport admission', () => {
       expect(warn).not.toHaveBeenCalled();
       const next = transport.request({ ...packet, request: 2 });
       await flushDatabase();
-      await vi.advanceTimersByTimeAsync(1200);
+      await advance(1200);
       expect((await next).status).toBe(429);
       expect(warn).toHaveBeenCalledOnce();
     } finally {
@@ -830,7 +843,7 @@ describe('managed transport admission', () => {
             body: ORDERS,
           });
           await flushDatabase();
-          await vi.advanceTimersByTimeAsync(1200);
+          await advance(1200);
           expect(await response).toMatchObject({ status: 200, body: new Uint8Array([42]) });
         }
         expect(warn).toHaveBeenCalledTimes(failure === 'stalled' ? 0 : 1);
@@ -892,7 +905,7 @@ describe('managed transport admission', () => {
         const next = execute(b, { ...packet, request: initial + 1 });
         await flushDatabase();
         expect(sends).toEqual(Array(initial).fill(1_000_000));
-        await vi.advanceTimersByTimeAsync(delay);
+        await advance(delay);
         await next;
         expect(sends).toEqual([...Array(initial).fill(1_000_000), 1_000_000 + delay]);
       } finally {
@@ -942,9 +955,9 @@ describe('independent review boundaries', () => {
     const waiting = admit(b, ORIGIN, ORDERS, Date.now() + 20_000, signal()).then(() => (admitted = true));
     await flushDatabase();
     expect(admitted).toBe(false);
-    await vi.advanceTimersByTimeAsync(1199);
+    await advance(1199);
     expect(admitted).toBe(false);
-    await vi.advanceTimersByTimeAsync(1);
+    await advance(1);
     await waiting;
     expect(admitted).toBe(true);
   });
@@ -1052,7 +1065,7 @@ it('does not repeat a physical send when its final admission transaction fails a
   });
   await flushDatabase();
   expect(peerSent).toBe(false);
-  await vi.advanceTimersByTimeAsync(1200);
+  await advance(1200);
   await peer;
 });
 
@@ -1096,7 +1109,7 @@ it('never refunds a request handed to fetch when the caller aborts', async () =>
   });
   await flushDatabase();
   expect(sent).toBe(false);
-  await vi.advanceTimersByTimeAsync(1200);
+  await advance(1200);
   await peer;
   expect(send).toHaveBeenCalledOnce();
 });
@@ -1126,7 +1139,7 @@ it('does not charge a managed claim that waits without dispatching', async () =>
     });
     await flushDatabase();
     expect(done).toBe(false);
-    await vi.advanceTimersByTimeAsync(1200);
+    await advance(1200);
     await next;
   } finally {
     transport.dispose?.();
@@ -1152,7 +1165,7 @@ it('atomically charges concurrent dispatches across workers while granting prepa
   expect(sends).toEqual(Array(50).fill(1_000_000));
   for (let step = 0; step < 120; step++) {
     await flushDatabase();
-    await vi.advanceTimersByTimeAsync(100);
+    await advance(100);
   }
   await flushDatabase();
   await requests;
@@ -1185,9 +1198,9 @@ it.each([false, true])(
     await flushDatabase();
     expect(physical).toHaveBeenCalledTimes(failure ? 0 : 1);
     expect(peerSent).toBe(failure);
-    await vi.advanceTimersByTimeAsync(1200);
+    await advance(1200);
     await peer;
-    await vi.advanceTimersByTimeAsync(20_000);
+    await advance(20_000);
     await pending;
   },
 );
@@ -1211,16 +1224,16 @@ it.each(['cancel', 'pause'] as const)(
     await expect(a.admitDispatch(ORIGIN, grant, Date.now() + 20_000, controller.signal, send)).rejects.toThrow();
     expect(send).not.toHaveBeenCalled();
     if (cause === 'cancel') await spend(b);
-    else await vi.advanceTimersByTimeAsync(10_000);
+    else await advance(10_000);
     let peerSent = false;
     const peer = admit(b, ORIGIN, ORDERS, Date.now() + 20_000, signal()).then(() => {
       peerSent = true;
     });
     await flushDatabase();
     expect(peerSent).toBe(false);
-    await vi.advanceTimersByTimeAsync(1199);
+    await advance(1199);
     expect(peerSent).toBe(false);
-    await vi.advanceTimersByTimeAsync(1);
+    await advance(1);
     await peer;
   },
 );
@@ -1387,14 +1400,14 @@ it('does not let newer cheap reads overtake an older cross-realm dispatch waiter
   vi.resetModules();
   const realm = await import('./hyperliquidInfoBudget');
   const b = new realm.HyperliquidInfoBudget(new realm.IndexedInfoBudgetStorage(factory));
-  await vi.advanceTimersByTimeAsync(120);
+  await advance(120);
   const newer = b.admitDispatch(ORIGIN, { generation: 0, weight: 2, readClass: 'critical' }, deadline, signal(), () =>
     sent.push('state'),
   );
   await flushDatabase();
   expect(sent).toEqual([]);
   for (let step = 0; step < 15; step++) {
-    await vi.advanceTimersByTimeAsync(100);
+    await advance(100);
     await flushDatabase();
   }
   await Promise.all([older, newer]);
@@ -1432,7 +1445,7 @@ it.each(['expired', 'cancelled'] as const)('a %s dispatch waiter cannot block a 
   );
   await flushDatabase();
   for (let step = 0; step < 21; step++) {
-    await vi.advanceTimersByTimeAsync(100);
+    await advance(100);
     await flushDatabase();
   }
   await peer;
@@ -1466,7 +1479,7 @@ describe('critical order reads', () => {
     const sent = vi.fn();
     await critical.admitDispatch(ORIGIN, urgent, Date.now() + 20_000, signal(), sent);
     expect(sent).toHaveBeenCalledOnce();
-    await vi.advanceTimersByTimeAsync(2400);
+    await advance(2400);
     await waiting;
   });
 
@@ -1526,14 +1539,14 @@ it('preserves critical FIFO when the older high-weight read starts waiting befor
   const settled = Promise.allSettled([older]);
   try {
     await flushDatabase();
-    await vi.advanceTimersByTimeAsync(120);
+    await advance(120);
     const grant = await b.wait(ORIGIN, '{"type":"clearinghouseState"}', Date.now() + 20_000, abort.signal, 'critical');
     const newer = b.admitDispatch(ORIGIN, grant, Date.now() + 20_000, abort.signal, () => sent.push('state'));
     const joined = Promise.allSettled([newer]);
     await flushDatabase();
     expect(sent).toEqual([]);
     for (let i = 0; i < 40; i++) {
-      await vi.advanceTimersByTimeAsync(100);
+      await advance(100);
       await flushDatabase();
     }
     await joined;
@@ -1592,7 +1605,7 @@ it('the real managed transport admits a critical sizing read while its bulk look
     await flushDatabase();
     expect(sends).toEqual(['critical']);
     for (let i = 0; i < 3; i++) {
-      await vi.advanceTimersByTimeAsync(100);
+      await advance(100);
       await flushDatabase();
     }
     await bulk;
@@ -1622,7 +1635,7 @@ it('cancelling a quota-waiting critical preparation cannot retire its peer or sp
   abort.abort();
   await stopped;
   for (let i = 0; i < 40; i++) {
-    await vi.advanceTimersByTimeAsync(100);
+    await advance(100);
     await flushDatabase();
   }
   await peer;
@@ -1670,7 +1683,7 @@ describe('closed info admission timeout diagnosis', () => {
       cause: 'info_admission',
       message: 'HTTP admission deadline expired',
     });
-    await vi.advanceTimersByTimeAsync(30_000);
+    await advance(30_000);
     // The pause still owns the same empty-bucket refill; no earlier send is granted.
     await expect(admit(client(), ORIGIN, ORDERS, Date.now() + 1, signal())).rejects.toMatchObject({
       code: 'HTTP_PREPARATION_TIMED_OUT',
@@ -1768,9 +1781,9 @@ describe('mid-session storage degradation', () => {
       }),
     );
     await flushDatabase();
-    await vi.advanceTimersByTimeAsync(1500);
+    await advance(1500);
     await flushDatabase();
-    await vi.advanceTimersByTimeAsync(1500);
+    await advance(1500);
     await flushDatabase();
     expect(send).toHaveBeenCalledTimes(2);
     expect(await pending).toMatchObject([{ status: 'fulfilled' }, { status: 'fulfilled' }]);
@@ -1801,16 +1814,16 @@ describe('mid-session storage degradation', () => {
           burstCompleted = true;
         })(),
       ]);
-      await vi.advanceTimersByTimeAsync(0);
+      await advance(0);
       expect(burstCompleted).toBe(true);
       expect(await sends).toMatchObject([{ status: 'fulfilled' }]);
       let completed = false;
       const waiting = run().then(() => {
         completed = true;
       });
-      await vi.advanceTimersByTimeAsync(2399);
+      await advance(2399);
       expect(completed).toBe(false);
-      await vi.advanceTimersByTimeAsync(1);
+      await advance(1);
       await waiting;
       expect(completed).toBe(true);
     },
@@ -1836,7 +1849,7 @@ describe('mid-session storage degradation', () => {
       }),
     ]);
     await flushDatabase();
-    await vi.advanceTimersByTimeAsync(0);
+    await advance(0);
     expect(initialSent).toBe(true);
     await first;
     await budget.response(ORIGIN, 429, 'Retry-After: 45');
@@ -1844,11 +1857,11 @@ describe('mid-session storage degradation', () => {
       code: 'HTTP_PREPARATION_TIMED_OUT',
     });
     unavailable.mockImplementation(original);
-    await vi.advanceTimersByTimeAsync(30_000);
+    await advance(30_000);
     await expect(admit(budget, ORIGIN, ORDERS, Date.now() + 1000, signal())).rejects.toMatchObject({
       code: 'HTTP_PREPARATION_TIMED_OUT',
     });
-    await vi.advanceTimersByTimeAsync(16_200);
+    await advance(16_200);
     await admit(budget, ORIGIN, ORDERS, Date.now() + 20_000, signal());
     expect(unavailable).toHaveBeenCalled();
   });
@@ -1872,9 +1885,9 @@ it('tops up a shared reservation if storage degrades immediately before handoff'
     signal(),
     send,
   );
-  await vi.advanceTimersByTimeAsync(1199);
+  await advance(1199);
   expect(send).not.toHaveBeenCalled();
-  await vi.advanceTimersByTimeAsync(1);
+  await advance(1);
   await result;
   expect(send).toHaveBeenCalledOnce();
 });
@@ -1953,9 +1966,9 @@ it('keeps two actual candle transports available when an established IndexedDB s
     });
     const pending = Promise.allSettled([run(2), run(3)]);
     await flushDatabase();
-    await vi.advanceTimersByTimeAsync(1500);
+    await advance(1500);
     await flushDatabase();
-    await vi.advanceTimersByTimeAsync(1500);
+    await advance(1500);
     await flushDatabase();
     expect(send).toHaveBeenCalledTimes(3);
     expect(await pending).toMatchObject([{ status: 'fulfilled' }, { status: 'fulfilled' }]);
@@ -2058,7 +2071,7 @@ describe('resolved Hyperliquid egress admission', () => {
         completed = rows.every((row) => row.status === 'fulfilled');
       });
       await flushDatabase();
-      await vi.advanceTimersByTimeAsync(0);
+      await advance(0);
       await flushDatabase();
       expect(completed).toBe(true);
       expect(directSend).toHaveBeenCalledTimes(2);
@@ -2108,7 +2121,7 @@ describe('resolved Hyperliquid egress admission', () => {
     await dispatch(recovering, fleet);
     expect(send).toHaveBeenCalledOnce();
     available = true;
-    await vi.advanceTimersByTimeAsync(30_001);
+    await advance(30_001);
     const freshFleet = hyperliquidInfoBudgetKey(ORIGIN, 'wss://other.example.test/tunnel', true);
     await expect(dispatch(shared, freshFleet)).rejects.toMatchObject({ code: 'HTTP_PREPARATION_TIMED_OUT' });
     await expect(dispatch(recovering, fleet)).rejects.toMatchObject({ code: 'HTTP_PREPARATION_TIMED_OUT' });
@@ -2132,7 +2145,7 @@ describe('resolved Hyperliquid egress admission', () => {
     const recovering = client();
     await admit(recovering, fleet, ORDERS, Date.now() + 1000, signal());
     await shared.response(ORIGIN, 429, 'Retry-After: 300');
-    await vi.advanceTimersByTimeAsync(30_001);
+    await advance(30_001);
     await expect(admit(recovering, fleet, ORDERS, Date.now() + 1000, signal())).rejects.toMatchObject({
       code: 'HTTP_PREPARATION_TIMED_OUT',
     });
@@ -2250,7 +2263,7 @@ describe('resolved Hyperliquid egress admission', () => {
     try {
       await expect(run(account, false, 1000)).rejects.toMatchObject({ code: 'HTTP_PREPARATION_TIMED_OUT' });
       expect(fleetSend).not.toHaveBeenCalled();
-      await vi.advanceTimersByTimeAsync(1200);
+      await advance(1200);
       await run(account, false, 1000);
       expect(fleetSend).toHaveBeenCalledOnce();
     } finally {
@@ -2284,7 +2297,7 @@ describe('resolved Hyperliquid egress admission', () => {
       await flushDatabase();
       controller.abort(new Error('cancelled'));
       await pending;
-      await vi.advanceTimersByTimeAsync(60_000);
+      await advance(60_000);
       await flushDatabase();
       expect(fleetSend).toHaveBeenCalledTimes(50);
       await expect(run(account, false, 1, controller.signal)).rejects.toThrow('cancelled');
@@ -2364,7 +2377,7 @@ describe('repeated public discovery on the direct row', () => {
       (grant) => ({ grant }),
       (error: unknown) => ({ error }),
     );
-    for (let i = 0; i < 400; i++) await vi.advanceTimersByTimeAsync(100);
+    for (let i = 0; i < 400; i++) await advance(100);
     return settled;
   };
   const startEngines = async (budget: HyperliquidInfoBudget, engines: number) => {
@@ -2411,7 +2424,7 @@ describe('chart read aging', () => {
     };
   const drain = async (ms: number) => {
     for (let i = 0; i < ms / 100; i++) {
-      await vi.advanceTimersByTimeAsync(100);
+      await advance(100);
       await flushDatabase();
     }
   };
@@ -2486,7 +2499,7 @@ describe('storage recovery and refusal diagnostics', () => {
     expect(shared.generation).toBe(1);
     const deadline = Date.now() + 60_000;
     const pending = a.wait(ORIGIN, ORDERS, deadline, signal(), 'critical');
-    await vi.advanceTimersByTimeAsync(4000);
+    await advance(4000);
     const grant = await pending;
     expect(grant.generation).toBe(1);
     // The claim fails after the cooldown, so its refund is the first write to reach shared storage.
@@ -2516,7 +2529,7 @@ describe('storage recovery and refusal diagnostics', () => {
     for (let round = 0; round < 2; round++) {
       failNextTransaction();
       await admit(a, ORIGIN, ORDERS, Date.now() + 20_000, signal());
-      await vi.advanceTimersByTimeAsync(30_000);
+      await advance(30_000);
       await a.response(ORIGIN, 200, '');
     }
     expect(info.mock.calls).toEqual([
@@ -2612,7 +2625,7 @@ describe('storage recovery and refusal diagnostics', () => {
       expect(send).not.toHaveBeenCalled();
       expect(JSON.stringify(info.mock.calls)).not.toContain('local-only');
       expect(Object.keys((refusal as { admission: object }).admission)).not.toContain('info_spend_4_owner');
-      await vi.advanceTimersByTimeAsync(60_000);
+      await advance(60_000);
       await account.response(ORIGIN, 429, 'Retry-After: 30');
       const expired = await reader.wait(ORIGIN, '{}', Date.now() + 1000, signal()).catch((error: unknown) => error);
       expect((expired as { admission: object }).admission).not.toHaveProperty('info_spend_1_owner');
@@ -2861,7 +2874,7 @@ describe('storage recovery and refusal diagnostics', () => {
     const send = vi.fn(() => 42);
     expect(await budget.admitDispatch(ORIGIN, grant, Date.now() + 20_000, signal(), send)).toBe(42);
     await flushDatabase();
-    await vi.advanceTimersByTimeAsync(1800);
+    await advance(1800);
     await flushDatabase();
     await budget.response(ORIGIN, 429, 'Retry-After: 30');
     const refusal = await budget.wait(ORIGIN, '{}', Date.now() + 1000, signal()).catch((error: unknown) => error);
@@ -2927,7 +2940,7 @@ describe('storage recovery and refusal diagnostics', () => {
       debt: 48_000,
     });
     hook.mockRestore();
-    await vi.advanceTimersByTimeAsync(1500);
+    await advance(1500);
     await flushDatabase();
   });
   it('scopes cumulative counters to each resolved egress key', async () => {
@@ -3028,7 +3041,7 @@ describe('storage recovery and refusal diagnostics', () => {
     await flushDatabase();
     expect(refused).toBe(true);
     expect(await outcome).toMatchObject({ cause: 'info_admission' });
-    await vi.advanceTimersByTimeAsync(150);
+    await advance(150);
   });
   it('retains already cached peer spend when enforcement alone falls back', async () => {
     vi.spyOn(console, 'info').mockImplementation(() => undefined);
@@ -3098,7 +3111,7 @@ describe('storage recovery and refusal diagnostics', () => {
     }
     await flushDatabase();
     expect(writes).toBe(1);
-    await vi.advanceTimersByTimeAsync(1500);
+    await advance(1500);
     await flushDatabase();
     expect(writes).toBe(2);
     expect((await backend.readSpend(ORIGIN)).spend?.reduce((sum, row) => sum + row.count, 0)).toBe(12);
@@ -3176,7 +3189,7 @@ describe('storage recovery and refusal diagnostics', () => {
         const grant = await budget.wait(ORIGIN, '{"type":"allMids"}', Date.now() + 20_000, signal());
         await budget.admitDispatch(ORIGIN, grant, Date.now() + 20_000, signal(), () => 0);
         await flushDatabase();
-        await vi.advanceTimersByTimeAsync(1500);
+        await advance(1500);
         await flushDatabase();
       }
       expect(opened.mock.calls.filter(([name]) => name === 'safe-cex-hyperliquid-info-spend')).toHaveLength(1);
@@ -3278,7 +3291,7 @@ describe('storage recovery and refusal diagnostics', () => {
       for (let i = 0; i < 4; i++) {
         const waiting = diag.open().catch(() => undefined);
         await flushDatabase();
-        await vi.advanceTimersByTimeAsync(1500);
+        await advance(1500);
         await waiting;
         expect(diag.openWaiters.size).toBe(0);
       }
@@ -3388,7 +3401,7 @@ describe('storage recovery and refusal diagnostics', () => {
       expect(refusal).toMatchObject({ cause: 'info_admission', admission: { info_storage: 'shared', info_pause_ms: 30_000 } });
       expect(send).not.toHaveBeenCalled();
       await work;
-      await vi.advanceTimersByTimeAsync(150);
+      await advance(150);
       await flushDatabase();
     } finally { hook.mockRestore(); }
   });
@@ -3479,7 +3492,7 @@ describe('storage recovery and refusal diagnostics', () => {
     await flushDatabase();
     expect(refusal).toMatchObject({ cause: 'info_admission', admission: { info_storage: 'shared' } });
     await outcome;
-    if (mode === 'timeout') await vi.advanceTimersByTimeAsync(1500);
+    if (mode === 'timeout') await advance(1500);
     await flushDatabase();
     expect(info).toHaveBeenCalledWith('Hyperliquid /info budget storage fell back to local admission', expect.objectContaining({ storage_failure: mode === 'timeout' ? 'timeout' : 'error' }));
     expect(await backend.update(ORIGIN, (_state, shared) => shared)).toBe(false);
