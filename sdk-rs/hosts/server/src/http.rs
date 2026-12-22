@@ -827,6 +827,7 @@ async fn admin_users(
     match app.registry.user_drains.list() {
         Ok(mut users) => {
             users["rebalanceStartV1"] = true.into();
+            users["rebalanceRefusalSpendsToken"] = true.into();
             users["bootId"] = app.registry.router_leases.boot_id().into();
             axum::Json(users).into_response()
         }
@@ -2201,6 +2202,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(inventory["rebalanceStartV1"], true);
+        assert_eq!(inventory["rebalanceRefusalSpendsToken"], true);
         let boot = registry.router_leases.boot_id();
         assert_eq!(inventory["bootId"], boot);
         let token = inventory["users"][0]["rebalanceStartToken"]

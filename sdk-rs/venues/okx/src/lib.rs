@@ -956,6 +956,10 @@ impl Venue for Okx {
     ) -> Result<(), safe_cex_engine::VenueError> {
         self.trailing_release_veto(store, pending, release)
     }
+    /// `orders-algo` and `algo-advance`, its stop orders, are Business channels.
+    fn business_carries_orders() -> bool {
+        true
+    }
     fn managed_sockets() -> bool {
         true
     }

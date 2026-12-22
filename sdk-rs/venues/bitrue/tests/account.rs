@@ -1619,3 +1619,28 @@ fn a_refused_key_ends_the_start_with_the_reason() {
         Action::Notice(safe_cex_engine::Notice::StartupFailed { .. })
     )));
 }
+
+/// TEAL-933: a whole pass reads one market at a time, so the held ones are listed first.
+#[test]
+fn a_reopened_stream_lists_orders_of_held_markets_first() {
+    let other = MARKET.replace("E-BTC-USDT", "E-AAA-USDT");
+    let both = format!(
+        "{},{}",
+        other.trim_end_matches(']'),
+        MARKET.trim_start_matches('[')
+    );
+    let mut h = Harness::with_market(&both);
+    h.reply("/account", POSITION);
+    assert_eq!(h.e.store().positions().len(), 1);
+    let first = h.take("/openOrders");
+    assert!(first.url.contains("AAA"), "catalogue order: {}", first.url);
+    h.respond(first, r#"{"code":"0","data":[]}"#);
+    h.fire_at(h.now + 200.0);
+    h.reply("/openOrders", ORDER);
+    assert!(h.e.store().loaded().orders);
+
+    h.e.handle(h.now, Event::WsOpened { socket: h.private });
+    h.collect();
+    let first = h.take("/openOrders");
+    assert!(first.url.contains("BTC"), "{}", first.url);
+}

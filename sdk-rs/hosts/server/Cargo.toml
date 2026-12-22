@@ -24,6 +24,8 @@ safe-cex-algos = { path = "../../algos/runtime", features = ["product-semantics"
 safe-cex-chaser = { path = "../../algos/chaser", features = ["options"] }
 safe-cex-algo-twap = { path = "../../algos/twap", features = ["options"] }
 safe-cex-exec = { path = "../../algos/exec", features = ["options"] }
+# TEAL-835: the enforced-risk policy and Auto SL maintainer the resident runs natively.
+safe-cex-enforced-risk = { path = "../../algos/enforced-risk" }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "ws", "query", "json"] }
 tokio = { version = "1.53.3", features = ["rt", "rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }

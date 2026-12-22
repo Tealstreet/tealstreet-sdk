@@ -30,6 +30,7 @@ pub mod out;
 pub mod pacing;
 pub mod public_topics;
 mod publication;
+pub mod resident_auto_stop;
 pub mod router_lease;
 pub mod session;
 mod signing_diagnostics;

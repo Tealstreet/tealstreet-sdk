@@ -49,7 +49,7 @@ fn cancel_tp_leg() -> (TestEngine, Vec<HttpRequest>, Vec<Action>) {
     reply(
         &mut e,
         sent[0].id,
-        r#"{"code":0,"data":{"orderId":"protect"}}"#,
+        r#"{"code":0,"data":{"successList":[{"orderId":"protect"}],"failureList":[]}}"#,
     );
     let after = prepared_now(&mut e);
     (e, writes(&after), after)

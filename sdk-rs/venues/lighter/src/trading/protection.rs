@@ -560,6 +560,8 @@ impl Lighter {
                 job.effect = None;
                 job.delay_ms = 0;
                 job.retried_nonce = true;
+                // The refusal was the replacement's; the put-back is a new head.
+                job.head_refused = false;
                 self.trade_kick(cx);
                 return true;
             }
