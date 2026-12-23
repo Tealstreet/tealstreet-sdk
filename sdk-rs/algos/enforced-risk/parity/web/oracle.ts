@@ -600,7 +600,7 @@ const FAMILIES: Record<string, Family> = {
   'web.restingEntryStop': { cases: 160, run: (rng) => maintainerCase(rng, ENTRY_STOP_VENUES, ENTRY_KINDS) },
   // Coinbase's first stop beside one resting entry's: how the web moves or resizes a stop there is not ported (TEAL-1074)
   'web.coinbaseEntryStop': { cases: 60, run: (rng) => maintainerCase(rng, ['coinbase'], COINBASE_KINDS) },
-  'web.closedTrade': { cases: 300, run: (rng) => closedTradeCase(rng) },
+  'web.closedTrade': { cases: 400, run: (rng) => closedTradeCase(rng) },
 };
 
 // --- the maintainer: seeded events on a clock ----------------------------------------------------------------
@@ -1089,6 +1089,7 @@ const CLOSED_TRADE_KINDS = [
   'zeroRow',
   'unreadableRow',
   'entry',
+  'besideEntry',
   'dropOrders',
   'balance',
   'balance',
@@ -1107,13 +1108,17 @@ const FOLLOWER_ONLY_KINDS = ['balanceLoaded', 'balanceLoaded', 'ordersStale', 'o
  * The rules scripted, from a record of twice the max loss set now. The next trade is placed before anything proved the
  * last one closed: its stop stays, through an unread list and a new engine too. And the first complete list this page
  * asked for ends the record at once, where one it did not ask for says nothing until another lands 2 s on. And a next
- * trade with no stop gets its first one at the smaller max loss, also when a stop of its own is cancelled.
+ * trade with no stop gets its first one at the smaller max loss, also when a stop of its own is cancelled. An add's own
+ * stop beside it is neither its first stop nor one it is held to, where the venue names no entry for it either (TEAL-1076).
  */
 const SCRIPTS = {
   nextTrade: ['frame', 'openNear', 'frame', 'positionsLoaded', 'positionsLoaded', 'rebuild', 'positionsLoaded', 'table', 'frame'],
   firstList: ['frame', 'positionsLoaded', 'frame', 'frame', 'table', 'openNear', 'frame'],
   firstStop: ['frame', 'openBare', 'frame', 'table', 'openNear', 'openBare', 'frame'],
+  entryStop: ['frame', 'besideEntry', 'frame', 'table', 'besideEntry', 'frame', 'frame'],
 };
+/** These list a resting entry's stop with no `parentId`. */
+const UNNAMED_STOP_VENUES = ['kucoin', 'hyperliquid'];
 const CLOSED_TRADE_STEPS = [300, 1_000, 1_900, 2_100, 5_000, 15_500, 31_000, 61_000, 310_000];
 
 /**
@@ -1125,7 +1130,10 @@ const closedTradeCase = async (rng: Rng) => {
   const scene = genScene(rng);
   const market = { ...scene.market, isSpot: undefined, takerFee: 0.0005 } as Market;
   const side = rng.pick([PositionSide.Long, PositionSide.Short]);
-  const venue = rng.pick(['bybit', 'mexc', 'kraken', 'hyperliquid']);
+  const script = rng.chance(0.5)
+    ? rng.pick(['nextTrade', 'firstList', 'firstStop', 'entryStop', 'entryStop'] as const)
+    : undefined;
+  const venue = rng.pick(script === 'entryStop' ? UNNAMED_STOP_VENUES : ['bybit', 'mexc', 'kraken', 'kucoin', 'hyperliquid']);
   const mode = { ...genMode(rng), enabled: true, autoStopLoss: true, accountOverrides: undefined };
   const tick = market.precision.price;
   const at = (pct: number) =>
@@ -1177,13 +1185,12 @@ const closedTradeCase = async (rng: Rng) => {
       remaining: 0,
       reduceOnly: true,
       lastUpdate: 0,
-      clientOrderId: tag(id),
+      clientOrderId: ownTag(venue, id),
       ...fields,
     } as Order;
   };
   const maxLoss = mode.maxLoss as { kind: string; value: number };
   const now = maxLoss.kind === 'amount' ? maxLoss.value : (base * maxLoss.value) / 100;
-  const script = rng.chance(0.4) ? rng.pick(['nextTrade', 'firstList', 'firstStop'] as const) : undefined;
   const synced = script !== undefined || rng.chance(0.75);
   const passes = script !== undefined || rng.chance(0.6);
   const kinds = passes ? CLOSED_TRADE_KINDS : [...CLOSED_TRADE_KINDS, ...FOLLOWER_ONLY_KINDS];
@@ -1265,6 +1272,17 @@ const closedTradeCase = async (rng: Rng) => {
     engine.store.positions = positions;
     table += 1;
   };
+  /** An own entry and its stop, as the venue lists it: Hyperliquid's id names nothing. */
+  const restingEntry = (): Order[] => {
+    const amount = size();
+    const fields = { type: OrderType.Limit, side: entrySide(side), price: at(0.5), reduceOnly: false };
+    const entry = order({ ...fields, amount, remaining: amount });
+    const stop = { price: at(rng.pick([0.3, 1, 3, 6])), amount, remaining: amount };
+    const id = `${entry.id}__stop_loss`;
+    if (!UNNAMED_STOP_VENUES.includes(venue))
+      return [entry, order({ id, parentId: entry.id, clientOrderId: undefined, reduceOnly: false, ...stop })];
+    return [entry, order({ ...(venue === 'kucoin' ? { id } : {}), clientOrderId: entry.clientOrderId, ...stop })];
+  };
   const mutate = (kind: string) => {
     switch (kind) {
       case 'table':
@@ -1292,20 +1310,13 @@ const closedTradeCase = async (rng: Rng) => {
       case 'unreadableRow':
         setRows([row(0, { contracts: 0, notional: 5 })]);
         break;
-      case 'entry': {
-        const amount = size();
-        const entry = order({
-          type: OrderType.Limit,
-          side: entrySide(side),
-          price: at(0.5),
-          amount,
-          remaining: amount,
-          reduceOnly: false,
-        });
-        const leg = { id: `${entry.id}__stop_loss`, parentId: entry.id, clientOrderId: undefined, reduceOnly: false };
-        engine.store.orders = [entry, order({ ...leg, price: at(rng.pick([1, 3, 6])), amount, remaining: amount })];
+      case 'entry':
+        engine.store.orders = restingEntry();
         break;
-      }
+      case 'besideEntry':
+        setRows([row(size())]);
+        engine.store.orders = [...restingEntry(), ...(rng.chance(0.5) ? [order({ price: at(rng.pick([0.5, 2])) })] : [])];
+        break;
       case 'dropOrders':
         engine.store.orders = [];
         break;
