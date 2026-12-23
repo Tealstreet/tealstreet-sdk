@@ -1486,6 +1486,11 @@ pub(super) fn completion_with_partial_effects(
                 failed_index: None,
             }));
             error.outcome = Some(Outcome::Unknown);
+        } else if detail["partial"].is_object()
+            && let Some(reason) = detail["message"].as_str()
+        {
+            // With counts attached, the `error` text is their JSON wrapper, not the reason.
+            error.message = reason.to_owned();
         }
         if !typed_exec {
             return error;
@@ -2954,6 +2959,32 @@ mod tests {
                 let settled = exec.try_recv().unwrap().unwrap_err();
                 assert_eq!(settled.outcome, Some(Outcome::Unknown));
                 assert_eq!(settled.partial.unwrap().order_ids, ["kept-1"]);
+                // TEAL-1015: counts that name no order do not undo a proven `notSent`.
+                for (id, detail, expected) in [
+                    (9, json!({"outcome": "notSent"}), Outcome::NotSent),
+                    (10, json!({"outcome": "rejected"}), Outcome::Unknown),
+                    (11, json!({"outcome": "unknown"}), Outcome::Unknown),
+                ] {
+                    let mut unsent = waiting(id, false);
+                    port.pending
+                        .borrow_mut()
+                        .get_mut(&id)
+                        .unwrap()
+                        .keep_partial_effects = true;
+                    let mut detail = detail;
+                    detail["message"] = "refused before send".into();
+                    detail["partial"] = json!({"orderIds": [], "total": 1, "failedIndex": 0});
+                    detail["elements"] = json!([{"index": 0, "status": "notSent",
+                        "error": {"message": "refused before send"}}]);
+                    port.settle(&json!({"type": "done", "command": id, "detail": detail,
+                        "error": r#"{"message":"refused before send","partialOrderIds":[]}"#}));
+                    let settled = unsent.try_recv().unwrap().unwrap_err();
+                    assert_eq!(settled.outcome, Some(expected), "{id}");
+                    if expected == Outcome::NotSent {
+                        assert_eq!(settled.message, "refused before send");
+                        assert!(settled.partial.is_none());
+                    }
+                }
                 let mut other = waiting(6, false);
                 port.settle(&kept(6));
                 let settled = other.try_recv().unwrap().unwrap_err();
