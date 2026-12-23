@@ -33,5 +33,11 @@ Usage is in [`README.md`](README.md).
 - A removed account's `dispose` is owed until the server is known to have read it (a later pong, or
   the re-added account's own snapshot). It goes again on each resume, before any `init`. Never close
   the socket instead: that parks the account, and its algos, for 60 seconds.
+- **An account removed while an algo runs keeps its signer for up to 10 s** (`signingStops.ts`,
+  TEAL-1102). The removal says `signStop`, and the page signs only requests the server marks
+  `stopCancel`, looked up by `instanceId`, so the same account added again is never affected. The
+  server's `account:stopped`, a lost connection or the time limit wipes it. A removal repeated on
+  a later socket never says `signStop`. Never stop the algos from the page instead: another tab or
+  device may hold the account, and only the server knows.
 - On a resumed socket the `resume` proof is the first frame. A `4100` close released the session,
   so the next connection starts a new one.

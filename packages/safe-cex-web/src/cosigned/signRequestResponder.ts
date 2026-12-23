@@ -41,6 +41,8 @@ export interface SignResponderAccount {
 
 export interface SignRequestHost<Account extends SignResponderAccount> {
   accounts: ReadonlyMap<string, Account>;
+  /** Removed accounts whose algos are stopping, by `instanceId`: only `stopCancel` requests reach them. */
+  stopping?: ReadonlyMap<string, Account>;
   /**
    * This host is the page itself and signs for every account it holds. There is nobody to forward
    * a signing request to, so one it cannot sign is refused at once.
@@ -99,6 +101,9 @@ export function createSignRequestResponder<Account extends SignResponderAccount>
   const joinProofReplies = new Map<number, JoinProofReply>();
   let lastForwardSeq = 0;
   let nextJoinProofToken = 0;
+
+  const holds = (accountName: string, entry: Account) =>
+    accounts.get(accountName) === entry || host.stopping?.get(entry.initPayload?.instanceId as string) === entry;
 
   const isConnection = (generation: number) => generation === host.generation() && host.isOpen();
 
@@ -160,7 +165,7 @@ export function createSignRequestResponder<Account extends SignResponderAccount>
     const current = forward.recipients.some(
       ({ accountName, entry, admission }) =>
         entry.portId === portId &&
-        accounts.get(accountName) === entry &&
+        holds(accountName, entry) &&
         entry.admissionRevision === admission &&
         !entry.stopNoticesRetired &&
         (instanceId === entry.initPayload?.instanceId || (instanceId === undefined && refusal)),
@@ -239,19 +244,19 @@ export function createSignRequestResponder<Account extends SignResponderAccount>
     }
   }
 
-  function signHere(accountName: string, entry: Account, request: Record<string, unknown>): void {
+  function signHere(accountName: string, signer: string, entry: Account, request: Record<string, unknown>): void {
     const generation = host.generation();
     const receivedAt = Date.now();
     const receivedMonotonicAt = performance.now();
     const admission = entry.admissionRevision;
     const current = () =>
       isConnection(generation) &&
-      accounts.get(accountName) === entry &&
+      holds(accountName, entry) &&
       entry.admissionRevision === admission &&
       !entry.stopNoticesRetired &&
       signWindowOpen(receivedAt, receivedMonotonicAt);
     const pending = trackSign(request);
-    void signRequest(accountName, request)
+    void signRequest(signer, request)
       .then(({ response, timing }) => {
         if (settleSign(pending) && current()) respond(response, timing);
       })
@@ -264,9 +269,14 @@ export function createSignRequestResponder<Account extends SignResponderAccount>
   }
 
   /** Answer one `sign-req` frame: `raw` as received, `request` its parsed `d`. */
-  function receive(raw: string, request: Record<string, unknown> | undefined): void {
+  function receive(raw: string, received: Record<string, unknown> | undefined): void {
+    // The mark is for this host alone; the signer sees the request without it.
+    const { stopCancel, ...unmarked } = received ?? {};
+    const request = received && 'stopCancel' in received ? unmarked : received;
     const accountName = request?.accountName as string | undefined;
-    const entry = accountName ? accounts.get(accountName) : undefined;
+    const stopping = stopCancel === true ? host.stopping?.get(request?.instanceId as string) : undefined;
+    const entry = stopping ?? (accountName ? accounts.get(accountName) : undefined);
+    const signer = stopping ? (request?.instanceId as string) : accountName;
     // Admission proofs have a separate raw, single-session route; never broadcast or downgrade them.
     if (isRecord(request) && (request.type === 'join-proof' || 'joinProof' in request)) {
       if (entry && accountName) receiveJoinProof(raw, entry, accountName);
@@ -300,11 +310,11 @@ export function createSignRequestResponder<Account extends SignResponderAccount>
     // Before the type check, deliberately: a WS-auth request arriving first warms the
     // exchange the next HTTP request needs.
     // Signing state alone is not enough: only a registered account may sign.
-    const canSignHere = accountName && entry ? warmSigningExchange(accountName) : false;
+    const canSignHere = signer && entry ? warmSigningExchange(signer) : false;
     // An explicit type only: a missing type is not guessed.
     const knownType = request?.type === 'http' || request?.type === 'ws-auth';
-    if (canSignHere && accountName && entry && request && knownType) {
-      signHere(accountName, entry, request);
+    if (canSignHere && accountName && signer && entry && request && knownType) {
+      signHere(accountName, signer, entry, request);
       return;
     }
 

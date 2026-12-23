@@ -37,6 +37,10 @@ await exchange.placeOrder(order);
 - An account removed while disconnected is stopped on the server as soon as the session resumes. An
   account another device or tab still runs keeps running. `close()` while disconnected cannot reach
   the server, which stops the accounts itself 60 seconds after the drop.
+- An account removed while the server runs a chaser or TWAP for it keeps its signer in the page for
+  up to 10 seconds, only to sign the cancels of those algos' own orders. Pass `onRemovedAlgos` to
+  hear the result, and tell the user about every order in `open`: it may still rest on the exchange.
+  Algos keep running while another tab or device holds the account.
 - The newest client to register an account signs for it. An unanswered signing request fails on
   the server after 15 seconds.
 - A command for the server made while disconnected is reported as not sent, never queued.
