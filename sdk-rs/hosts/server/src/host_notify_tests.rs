@@ -704,3 +704,125 @@ fn an_auto_stop_failure_outlives_a_full_queue() {
     assert_eq!(queue.items.len(), MAX_USER_OUTBOX);
     assert_eq!(queue.items.back().unwrap().meta.observed_at, 9_999);
 }
+
+/// Every body either lane sent, with its arrival time.
+type LaneReceived = Arc<Mutex<Vec<(Lane, tokio::time::Instant, Value)>>>;
+
+/// The events route answers `events` (after `delay`) on every attempt; notifications are
+/// accepted at once. Records each lane's bodies with their arrival time.
+fn events_route(events: Delivery, delay: Duration) -> (Transport, LaneReceived) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    let transport: Transport = Arc::new(move |lane: Lane, body: Vec<u8>| {
+        recorded.lock().unwrap().push((
+            lane,
+            tokio::time::Instant::now(),
+            serde_json::from_slice(&body).unwrap(),
+        ));
+        Box::pin(async move {
+            match lane {
+                Lane::Notifications => Delivery::Accepted,
+                Lane::Events => {
+                    tokio::time::sleep(delay).await;
+                    events
+                }
+            }
+        })
+    });
+    (transport, seen)
+}
+
+// TEAL-984 review A 2 / B 1: the events route failing (503 when the hub has no router mapping for
+// this box, a request that times out) never holds the notifications lane back: fills sent after
+// the failure and the shutdown notice at a drain's flush still go at once, and the events keep
+// their own backoff and stay queued.
+#[tokio::test(start_paused = true)]
+async fn a_failing_events_route_never_holds_notifications_back() {
+    for (events, delay) in [
+        (Delivery::Retry(Some(503)), Duration::ZERO),
+        (Delivery::Retry(None), REQUEST_TIMEOUT),
+    ] {
+        let (transport, seen) = events_route(events, delay);
+        let notifier = HostNotifier::with_transport(transport);
+        notifier.push_event(auto_stop_failed(1));
+        settle().await;
+        let started = tokio::time::Instant::now();
+        notifier.push(notification("after"));
+        settle().await;
+        tokio::time::advance(Duration::from_secs(30)).await;
+        settle().await;
+        notifier.push(of_kind(Kind::Shutdown, "drain"));
+        settle().await;
+        let delivered: Vec<_> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(lane, ..)| *lane == Lane::Notifications)
+            .map(|(_, at, body)| (*at - started, ids(body)))
+            .collect();
+        assert_eq!(
+            delivered,
+            [
+                (Duration::ZERO, vec![notification("after").id]),
+                (
+                    Duration::from_secs(30),
+                    vec![of_kind(Kind::Shutdown, "drain").id]
+                ),
+            ],
+            "{events:?}: each notification goes when queued"
+        );
+        assert!(
+            !notifier.flush(RESTART_FLUSH).await,
+            "{events:?}: the event is still owed"
+        );
+        assert!(notifier.queued().is_empty());
+        {
+            let queue = notifier.shared.queue.lock().unwrap();
+            assert_eq!(
+                queue.events.items.len() + queue.events.in_flight,
+                1,
+                "{events:?}: kept for retry, queued or in flight"
+            );
+        }
+        let attempts = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(lane, ..)| *lane == Lane::Events)
+            .count();
+        assert!(
+            (2..=6).contains(&attempts),
+            "{events:?}: the events lane backs off on its own ({attempts} attempts)"
+        );
+    }
+}
+
+// TEAL-984 review B 1: a hub build without the v1 ingest answers 404; resending cannot land, so
+// the batch is dropped (logged with that cause) and the queue never grows; notifications go on.
+#[tokio::test(start_paused = true)]
+async fn a_hub_without_the_v1_ingest_drops_events_and_keeps_notifications() {
+    let (transport, seen) = events_route(Delivery::Retry(Some(404)), Duration::ZERO);
+    let notifier = HostNotifier::with_transport(transport);
+    for index in 0..3 {
+        notifier.push_event(auto_stop_failed(index));
+    }
+    notifier.push(notification("a"));
+    assert!(
+        notifier.flush(Duration::from_secs(1)).await,
+        "nothing is left owed"
+    );
+    assert!(notifier.queued_events().is_empty());
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen.iter()
+            .filter(|(lane, ..)| *lane == Lane::Events)
+            .count(),
+        1,
+        "one attempt, never retried"
+    );
+    assert!(
+        seen.iter()
+            .any(|(lane, _, body)| *lane == Lane::Notifications
+                && ids(body) == [notification("a").id])
+    );
+}

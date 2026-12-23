@@ -124,10 +124,15 @@ the queue.
 `risk.autoStop.failed`, go as `tealstreet_events` `AccountEventV1` envelopes
 (`host_notify::account_event`) to the hub's v1 ingest, `POST /internal/events` on the
 same host, bearer and `X-Tealstreet-Box` (REALTIME_EVENTS_v1 §7), as
-`{"v":1,"events":[...]}`. They share the delivery task, backoff and status rules
-above in their own queue with the same caps; `risk.autoStop.failed` ranks with the
-priority kinds. Each is checked by the events crate's `validate` before it is
-queued. Until Phase 3 an envelope carries no `stream`, and its id's natural key is
+`{"v":1,"events":[...]}`. They sit in their own queue with the same caps, and
+`risk.autoStop.failed` ranks with the priority kinds. Each lane has its own delivery
+task and backoff, so a v1 route that keeps failing (503 when the hub has no router
+mapping for this box, a timeout) never delays a fill or a shutdown notice; a drain's
+flush cuts each lane's backoff once and waits for both within its bound. A 404 on the
+v1 route (a hub build without that ingest) drops the batch, logged with that cause,
+since resending cannot land until the hub is redeployed; 503s and network failures
+retry and are bounded by the caps, whose drops are logged per lane. Each event is
+checked by the events crate's `validate` before it is queued. Until Phase 3 an envelope carries no `stream`, and its id's natural key is
 the box's boot id and a per-boot counter. The hub answers 200 with per-envelope
 refusals (`invalid`, `unsupportedKind`, `notOwner`), which are logged by reason and
 never retried.

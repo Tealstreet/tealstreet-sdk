@@ -770,7 +770,7 @@ impl<T: Queued> Queue<T> {
     }
 }
 
-/// Both lanes' queues, under one lock and one delivery task.
+/// Both lanes' queues, under one lock. Each lane has its own delivery task (`deliver`).
 #[derive(Default)]
 struct Queues {
     notifications: Queue<HostNotification>,
@@ -781,6 +781,46 @@ impl Queues {
     fn idle(&self) -> bool {
         self.notifications.idle() && self.events.idle()
     }
+
+    fn take_dropped(&mut self, lane: Lane) -> u64 {
+        match lane {
+            Lane::Notifications => std::mem::take(&mut self.notifications.dropped),
+            Lane::Events => std::mem::take(&mut self.events.dropped),
+        }
+    }
+
+    fn take_batch(&mut self, lane: Lane) -> Option<Batch> {
+        match lane {
+            Lane::Notifications if !self.notifications.items.is_empty() => {
+                Some(Batch::Notifications(self.notifications.take_batch()))
+            }
+            Lane::Events if !self.events.items.is_empty() => {
+                Some(Batch::Events(self.events.take_batch()))
+            }
+            _ => None,
+        }
+    }
+
+    fn settled(&mut self, lane: Lane) {
+        match lane {
+            Lane::Notifications => self.notifications.in_flight = 0,
+            Lane::Events => self.events.in_flight = 0,
+        }
+    }
+
+    fn requeue(&mut self, batch: Batch) {
+        match batch {
+            Batch::Notifications(batch) => self.notifications.requeue(batch),
+            Batch::Events(batch) => self.events.requeue(batch),
+        }
+    }
+
+    fn queued(&self, lane: Lane) -> usize {
+        match lane {
+            Lane::Notifications => self.notifications.items.len(),
+            Lane::Events => self.events.items.len(),
+        }
+    }
 }
 
 enum Batch {
@@ -788,12 +828,53 @@ enum Batch {
     Events(Vec<AccountEventV1>),
 }
 
+impl Batch {
+    fn len(&self) -> usize {
+        match self {
+            Self::Notifications(batch) => batch.len(),
+            Self::Events(batch) => batch.len(),
+        }
+    }
+
+    fn body(&self) -> Vec<u8> {
+        match self {
+            Self::Notifications(batch) => serde_json::to_vec(&Body {
+                v: 1,
+                notifications: batch,
+            }),
+            Self::Events(batch) => serde_json::to_vec(&EventsBody {
+                v: 1,
+                events: batch,
+            }),
+        }
+        .expect("host notifications serialize")
+    }
+}
+
+/// One lane's wake-ups. A lane's task, backoff and failures are its own, so a route that keeps
+/// failing (a hub with no router mapping for this box answers v1 ingest 503) never holds back
+/// the other lane's fills and shutdown notices.
+#[derive(Default)]
+struct Signals {
+    wake: tokio::sync::Notify,
+    /// A flush cuts the lane's current retry backoff short.
+    urgent: tokio::sync::Notify,
+}
+
 struct Shared {
     queue: Mutex<Queues>,
-    wake: tokio::sync::Notify,
-    /// A flush cuts the current retry backoff short.
-    urgent: tokio::sync::Notify,
+    notifications: Signals,
+    events: Signals,
     attempts: tokio::sync::watch::Sender<u64>,
+}
+
+impl Shared {
+    fn signals(&self, lane: Lane) -> &Signals {
+        match lane {
+            Lane::Notifications => &self.notifications,
+            Lane::Events => &self.events,
+        }
+    }
 }
 
 /// Bounded at-least-once outbox; the gateway dedupes on `id`.
@@ -803,14 +884,16 @@ pub struct HostNotifier {
 }
 
 impl HostNotifier {
-    /// Starts the delivery task on the current Tokio runtime.
+    /// Starts the delivery tasks on the current Tokio runtime.
     pub fn start(config: &Config) -> Result<Self, String> {
         Ok(Self::with_transport(http_transport(config)?))
     }
 
     pub(crate) fn with_transport(transport: Transport) -> Self {
         let notifier = Self::unstarted();
-        tokio::spawn(deliver(notifier.shared.clone(), transport));
+        for lane in [Lane::Notifications, Lane::Events] {
+            tokio::spawn(deliver(notifier.shared.clone(), transport.clone(), lane));
+        }
         notifier
     }
 
@@ -818,8 +901,8 @@ impl HostNotifier {
         Self {
             shared: Arc::new(Shared {
                 queue: Mutex::default(),
-                wake: tokio::sync::Notify::new(),
-                urgent: tokio::sync::Notify::new(),
+                notifications: Signals::default(),
+                events: Signals::default(),
                 attempts: tokio::sync::watch::channel(0).0,
             }),
         }
@@ -832,7 +915,7 @@ impl HostNotifier {
             .unwrap()
             .notifications
             .push(notification);
-        self.shared.wake.notify_one();
+        self.shared.notifications.wake.notify_one();
     }
 
     /// A v1 envelope (`account_event`), checked by the events crate's one `validate` before it
@@ -843,14 +926,15 @@ impl HostNotifier {
             return;
         }
         self.shared.queue.lock().unwrap().events.push(event);
-        self.shared.wake.notify_one();
+        self.shared.events.wake.notify_one();
     }
 
-    /// True once nothing is queued or in flight; false at the bound. It cuts
-    /// one pending backoff short, so a failing gateway is not retried in a loop.
+    /// True once nothing is queued or in flight on either lane; false at the bound. It cuts
+    /// one pending backoff of each lane short, so a failing gateway is not retried in a loop.
     pub async fn flush(&self, within: Duration) -> bool {
         let mut attempts = self.shared.attempts.subscribe();
-        self.shared.urgent.notify_one();
+        self.shared.notifications.urgent.notify_one();
+        self.shared.events.urgent.notify_one();
         tokio::time::timeout(within, async {
             loop {
                 if self.shared.queue.lock().unwrap().idle() {
@@ -892,73 +976,65 @@ impl HostNotifier {
     }
 }
 
-async fn deliver(shared: Arc<Shared>, transport: Transport) {
+fn lane_name(lane: Lane) -> &'static str {
+    match lane {
+        Lane::Notifications => "host notification",
+        Lane::Events => "account event",
+    }
+}
+
+/// One lane's delivery loop.
+async fn deliver(shared: Arc<Shared>, transport: Transport, lane: Lane) {
+    let name = lane_name(lane);
+    let signals = shared.signals(lane);
     let mut backoff = FIRST_BACKOFF;
     loop {
         let batch = loop {
-            let woken = shared.wake.notified();
+            let woken = signals.wake.notified();
             {
                 let mut queue = shared.queue.lock().unwrap();
-                let dropped = std::mem::take(&mut queue.notifications.dropped)
-                    + std::mem::take(&mut queue.events.dropped);
+                let dropped = queue.take_dropped(lane);
                 if dropped > 0 {
-                    crate::state::Log::warn(&format!(
-                        "host notification outbox full; dropped {dropped}"
-                    ));
+                    crate::state::Log::warn(&format!("{name} outbox full; dropped {dropped}"));
                 }
-                // the rare v1 events first: a fill burst never holds a risk event back
-                if !queue.events.items.is_empty() {
-                    break Batch::Events(queue.events.take_batch());
-                }
-                if !queue.notifications.items.is_empty() {
-                    break Batch::Notifications(queue.notifications.take_batch());
+                if let Some(batch) = queue.take_batch(lane) {
+                    break batch;
                 }
             }
             woken.await;
         };
-        let (lane, count, body) = match &batch {
-            Batch::Notifications(batch) => (
-                Lane::Notifications,
-                batch.len(),
-                serde_json::to_vec(&Body {
-                    v: 1,
-                    notifications: batch,
-                }),
-            ),
-            Batch::Events(batch) => (
-                Lane::Events,
-                batch.len(),
-                serde_json::to_vec(&EventsBody {
-                    v: 1,
-                    events: batch,
-                }),
-            ),
+        let count = batch.len();
+        let delivery = match (lane, transport(lane, batch.body()).await) {
+            // a hub build without the v1 ingest route: resending cannot land until it is
+            // redeployed, so the batch is dropped (logged) rather than held to the queue's cap
+            (Lane::Events, Delivery::Retry(Some(404))) => Delivery::Refused(404),
+            (_, delivery) => delivery,
         };
-        let delivery = transport(lane, body.expect("host notifications serialize")).await;
         let retry = {
             let mut queue = shared.queue.lock().unwrap();
             match delivery {
-                Delivery::Accepted | Delivery::Refused(_) => {
-                    queue.notifications.in_flight = 0;
-                    queue.events.in_flight = 0;
-                    if let Delivery::Refused(status) = delivery {
-                        crate::state::Log::warn(&format!(
-                            "host notifications refused by the gateway: status={status} dropped={count}"
-                        ));
-                    } else {
-                        backoff = FIRST_BACKOFF;
-                    }
+                Delivery::Accepted => {
+                    queue.settled(lane);
+                    backoff = FIRST_BACKOFF;
+                    false
+                }
+                Delivery::Refused(status) => {
+                    queue.settled(lane);
+                    let cause = match (lane, status) {
+                        (Lane::Events, 404) => " (the hub has no v1 events ingest)",
+                        _ => "",
+                    };
+                    crate::state::Log::warn(&format!(
+                        "{name}s refused by the gateway: status={status}{cause} dropped={count}"
+                    ));
                     false
                 }
                 Delivery::Retry(status) => {
-                    match batch {
-                        Batch::Notifications(batch) => queue.notifications.requeue(batch),
-                        Batch::Events(batch) => queue.events.requeue(batch),
-                    }
+                    queue.requeue(batch);
                     crate::state::Log::warn(&format!(
-                        "host notification delivery failed: status={} queued={}; retrying in {}s",
+                        "{name} delivery failed: status={} queued={}; retrying in {}s",
                         status.map_or_else(|| "network".to_owned(), |status| status.to_string()),
-                        queue.notifications.items.len() + queue.events.items.len(),
+                        queue.queued(lane),
                         backoff.as_secs()
                     ));
                     true
@@ -969,7 +1045,7 @@ async fn deliver(shared: Arc<Shared>, transport: Transport) {
         if retry {
             tokio::select! {
                 () = tokio::time::sleep(backoff) => {}
-                () = shared.urgent.notified() => {}
+                () = signals.urgent.notified() => {}
             }
             backoff = (backoff * 2).min(MAX_BACKOFF);
         }
