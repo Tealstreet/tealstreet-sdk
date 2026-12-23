@@ -41,6 +41,11 @@ export interface SignResponderAccount {
 
 export interface SignRequestHost<Account extends SignResponderAccount> {
   accounts: ReadonlyMap<string, Account>;
+  /**
+   * This host is the page itself and signs for every account it holds. There is nobody to forward
+   * a signing request to, so one it cannot sign is refused at once.
+   */
+  isPage?: boolean;
   /** Names the current connection; it changes on every open and every close. */
   generation(): number;
   isOpen(): boolean;
@@ -172,7 +177,8 @@ export function createSignRequestResponder<Account extends SignResponderAccount>
     const pending: PendingSign = {
       id,
       slowTimer: setTimeout(() => {
-        if (pendingSigns.get(id) === pending) host.report(reportFor(request, 'worker_sign_slow'));
+        if (pendingSigns.get(id) === pending)
+          host.report(reportFor(request, host.isPage ? 'page_sign_slow' : 'worker_sign_slow'));
       }, SIGN_SLOW_AFTER_MS),
     };
     pendingSigns.set(id, pending);
@@ -233,16 +239,16 @@ export function createSignRequestResponder<Account extends SignResponderAccount>
     }
   }
 
-  function signHere(accountName: string, entry: Account | undefined, request: Record<string, unknown>): void {
+  function signHere(accountName: string, entry: Account, request: Record<string, unknown>): void {
     const generation = host.generation();
     const receivedAt = Date.now();
     const receivedMonotonicAt = performance.now();
-    const admission = entry?.admissionRevision;
+    const admission = entry.admissionRevision;
     const current = () =>
       isConnection(generation) &&
       accounts.get(accountName) === entry &&
-      entry?.admissionRevision === admission &&
-      !entry?.stopNoticesRetired &&
+      entry.admissionRevision === admission &&
+      !entry.stopNoticesRetired &&
       signWindowOpen(receivedAt, receivedMonotonicAt);
     const pending = trackSign(request);
     void signRequest(accountName, request)
@@ -270,7 +276,9 @@ export function createSignRequestResponder<Account extends SignResponderAccount>
     // A stamped request may already be in the socket queue when its registration ends.
     // Leave newer copies of its id untouched and preserve the legacy unstamped route.
     const requestInstance = request?.instanceId;
+    const unnamedOnPage = host.isPage && !accountName;
     if (
+      !unnamedOnPage &&
       requestInstance !== undefined &&
       (typeof requestInstance !== 'string' || !requestInstance || requestInstance !== entry?.initPayload?.instanceId)
     )
@@ -287,9 +295,10 @@ export function createSignRequestResponder<Account extends SignResponderAccount>
 
     // Before the type check, deliberately: a WS-auth request arriving first warms the
     // exchange the next HTTP request needs.
-    const canSignHere = accountName ? warmSigningExchange(accountName) : false;
+    // Signing state alone is not enough: only a registered account may sign.
+    const canSignHere = accountName && entry ? warmSigningExchange(accountName) : false;
     // An explicit type only: a missing type is not guessed.
-    if (canSignHere && accountName && request && (request.type === 'http' || request.type === 'ws-auth')) {
+    if (canSignHere && accountName && entry && request && (request.type === 'http' || request.type === 'ws-auth')) {
       signHere(accountName, entry, request);
       return;
     }
@@ -300,9 +309,18 @@ export function createSignRequestResponder<Account extends SignResponderAccount>
         refuse(host.generation(), request, 'no_account', `No signer for ${accountName} on this page`);
         return;
       }
+      if (host.isPage) {
+        refuse(host.generation(), request, 'unsupported_type', 'This page cannot sign this kind of request');
+        return;
+      }
       if (request) host.onForwarded?.(entry, request, receivedMonotonicAt);
       const signRoute = routeFor(id, false, [{ accountName, entry, admission: entry.admissionRevision }]);
       host.forward(entry.portId, { op: 'signing_request', data: request, dispatchedAt, signRoute });
+      return;
+    }
+    if (unnamedOnPage) {
+      // Never guess whose key was meant.
+      refuse(host.generation(), request, 'no_account', 'The signing request names no account');
       return;
     }
     // No accountName on the request: broadcast to every account that could sign it.
