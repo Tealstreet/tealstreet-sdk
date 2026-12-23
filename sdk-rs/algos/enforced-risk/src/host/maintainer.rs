@@ -936,7 +936,6 @@ impl MaintainerState {
     fn record_protection(
         &mut self,
         state: &AutoStopState,
-        account: &str,
         k: &str,
         m: &str,
         view: &StoreView<'_>,
@@ -953,7 +952,7 @@ impl MaintainerState {
                 .protected(k, WindowEnd::Flat, now, &mut self.events),
             Some(true) => {
                 let live = view.orders.iter().any(|o| {
-                    !state.is_resting_entry_stop(o, view.orders, account)
+                    !state.is_resting_entry_stop(o, view.orders, &side.account)
                         && is_working(o)
                         && is_loss_stop_for(o, &side.symbol, side.side)
                 });
@@ -2084,7 +2083,6 @@ impl SidePass {
         {
             ctx.maintainer.record_protection(
                 ctx.state,
-                &account,
                 &k,
                 &m,
                 &view,
@@ -2168,7 +2166,6 @@ impl SidePass {
                 let reason = self.warn_none(ctx, &plan, none.reason);
                 ctx.maintainer.record_protection(
                     ctx.state,
-                    &account,
                     &k,
                     &m,
                     &view,
@@ -3688,25 +3685,12 @@ impl SidePass {
                 } else {
                     UnprotectedReason::MoveFailed
                 };
-                ctx.maintainer.record_protection(
-                    ctx.state,
-                    &self.account,
-                    &self.k,
-                    &m,
-                    &view,
-                    Some(reason),
-                    now,
-                );
+                ctx.maintainer
+                    .record_protection(ctx.state, &self.k, &m, &view, Some(reason), now);
             }
-            Ok(_) => ctx.maintainer.record_protection(
-                ctx.state,
-                &self.account,
-                &self.k,
-                &m,
-                &view,
-                None,
-                now,
-            ),
+            Ok(_) => ctx
+                .maintainer
+                .record_protection(ctx.state, &self.k, &m, &view, None, now),
         }
         match outcome {
             Err(PassError::Retired) => {}
