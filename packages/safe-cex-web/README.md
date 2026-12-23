@@ -32,11 +32,12 @@ await exchange.placeOrder(order);
   the agent's address, which the server requires, and sends that. The agent key stays in the page.
 - `ready` rejects if the server refuses the account. The same message arrives as an `error` event.
 - One client per page. Add every account to it; `close()` ends their sessions on the server.
-- A dropped connection resumes the same session if it returns within 60 seconds. After that the
-  server disposes of the account and stops its algos; the client registers it again on reconnect.
+- A dropped connection resumes the same session if it returns within 60 seconds of the server
+  noticing the drop, which can itself take about 30 seconds. After that the server disposes of the
+  account and stops its algos; the client registers it again on reconnect.
 - An account removed while disconnected is stopped on the server as soon as the session resumes. An
   account another device or tab still runs keeps running. `close()` while disconnected cannot reach
-  the server, which stops the accounts itself 60 seconds after the drop.
+  the server, which then stops the accounts itself when those 60 seconds run out.
 - An account removed while the server runs a chaser or TWAP for it keeps its signer in the page for
   up to 10 seconds, only to sign the cancels of those algos' own orders. Pass `onRemovedAlgos` to
   hear the result, and tell the user about every order in `open`: it may still rest on the exchange.

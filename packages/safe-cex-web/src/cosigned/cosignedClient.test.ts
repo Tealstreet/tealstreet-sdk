@@ -518,6 +518,24 @@ describe('reconnecting', () => {
     });
   });
 
+  it('answers only stamped sign requests while a removal is owed', async () => {
+    const account = await connected();
+    session(1);
+    latest().close(1006);
+    account.dispose();
+    await add();
+    await redial();
+    const ask = (id: string, over: object = {}) =>
+      latest().receive('sign-req', { id, type: 'http', accountName: 'Main', ...over });
+    ask('old');
+    await flush();
+    expect(engine.signHttpRequest).not.toHaveBeenCalled();
+    expect(latest().of('sign-res')).toMatchObject([{ id: 'old', reason: 'no_account' }]);
+    ask('new', { instanceId: instanceId() });
+    await flush();
+    expect(latest().of('sign-res')).toMatchObject([{ id: 'old' }, { id: 'new', headers: { sign: 'ok' } }]);
+  });
+
   it('starts a new session after a draining close', async () => {
     await connected();
     session(1);
