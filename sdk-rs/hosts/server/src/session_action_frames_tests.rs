@@ -290,6 +290,7 @@ async fn nuke_checks_the_captured_owner_after_the_private_load_deferral() {
                     resume_from: None,
                     resumable: false,
                     builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 },
                 out.clone(),
             );
@@ -600,7 +601,7 @@ async fn action_fix_deferred_nuke_expires_without_any_physical_write() {
             let account = delegated_account_with_algos(&registry,"A","bybit",tape.clone(),true);
             let (out,mut sent,_) = Out::channel(256);
             let mut session = Session::new(registry.clone(),Arc::new(Metrics::default()),Identity {
-                user:Some("A".into()),chat_handle:None,token:None,resume_from:None,resumable:false,builder_fee_exempt:false,
+                user:Some("A".into()),chat_handle:None,token:None,resume_from:None,resumable:false,builder_fee_exempt:false,blofin_broker_id:None,
             },out.clone());
             session.order_frames_enabled = crate::order_contract::enabled();
             crate::accounts::tests::hold_live(&account,session.socket,out.outbox());
@@ -763,6 +764,7 @@ async fn action_fix_each_deferred_cancel_leg_keeps_deadline_and_owner() {
                         resume_from: None,
                         resumable: false,
                         builder_fee_exempt: false,
+                        blofin_broker_id: None,
                     },
                     out.clone(),
                 );
@@ -809,10 +811,7 @@ async fn action_fix_each_deferred_cancel_leg_keeps_deadline_and_owner() {
                         Some(("synthetic-expiring".into(), crate::accounts::now_ms() + 500));
                 }
                 let capture = crate::state::log_capture::capture();
-                let group = Some(Arc::new(Mutex::new(Group {
-                    remaining: 2,
-                    failures: Vec::new(),
-                })));
+                let group = Some(Arc::new(Mutex::new(Group::new(2))));
                 // Exercise the actual per-command startup continuation with two
                 // legs from one original receipt, not just call_inner's read fence.
                 for symbol in ["BTCUSDT", "ETHUSDT"] {
@@ -969,10 +968,7 @@ async fn action_fix_cancel_all_partial_handoff_settles_failed_legs_without_refus
                 kind: "cancelAll",
                 deadline,
             });
-            let group = Some(Arc::new(Mutex::new(Group {
-                remaining: 2,
-                failures: Vec::new(),
-            })));
+            let group = Some(Arc::new(Mutex::new(Group::new(2))));
             session.send_command(
                 "synthetic-main",
                 &id,
@@ -1301,12 +1297,64 @@ async fn full_position_stop_amend_lost_after_handoff_stays_unknown() {
 }
 
 #[tokio::test]
+async fn grouped_cancel_all_receipt_keeps_only_an_unambiguous_unknown_cause() {
+    fn unknown(code: &str) -> Result<Value, Value> {
+        Err(json!({"message":"symbol unresolved","outcome":"unknown","causeCode":code}))
+    }
+    for (legs, expected) in [
+        (
+            vec![Ok(Value::Null), unknown("WRITE_TIMEOUT")],
+            Some("WRITE_TIMEOUT"),
+        ),
+        (
+            vec![unknown("WRITE_TIMEOUT"), unknown("WRITE_TIMEOUT")],
+            Some("WRITE_TIMEOUT"),
+        ),
+        (
+            vec![
+                unknown("WRITE_TIMEOUT"),
+                unknown("WRITE_INTERRUPTED"),
+                unknown("WRITE_TIMEOUT"),
+            ],
+            None,
+        ),
+        (vec![Ok(Value::Null), unknown("UNKNOWN_CODE")], None),
+    ] {
+        let (out, mut sent, _) = Out::channel(4);
+        let count = legs.len();
+        let group = Arc::new(Mutex::new(Group::new(count)));
+        for (index, outcome) in legs.into_iter().enumerate() {
+            let pending = Pending {
+                request_id: json!("intent"),
+                method: "cancelAllOrders".into(),
+                reply: methods::Reply::Action {
+                    kind: "cancelAll",
+                    seq: 1,
+                    unit: true,
+                    idless_protection: false,
+                },
+                group: Some(group.clone()),
+                incomplete: None,
+                audit: None,
+            };
+            settle(&out, "main", pending, outcome);
+            if index + 1 < count {
+                assert!(sent.try_recv().is_err());
+            }
+        }
+        let frame: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(frame["t"], "order.actionOutcome");
+        assert_eq!(frame["d"]["outcome"], "unknown");
+        assert_eq!(frame["d"]["error"]["causeCode"].as_str(), expected);
+        assert!(frame["d"]["result"].is_null());
+        assert!(sent.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
 async fn full_write_leverage_fanout_cannot_refuse_after_another_leg_completed() {
     let (out, mut sent, _) = Out::channel(8);
-    let group = Arc::new(Mutex::new(Group {
-        remaining: 2,
-        failures: Vec::new(),
-    }));
+    let group = Arc::new(Mutex::new(Group::new(2)));
     let pending = || Pending {
         request_id: json!("same-action"),
         method: "setAllLeverage".into(),
@@ -1613,6 +1661,204 @@ async fn exec_review_result(sent: &mut crate::out::Receiver, id: &str) -> Value 
     })
     .await
     .expect("bounded EXEC factory seed result")
+}
+
+#[tokio::test]
+async fn typed_exec_break_even_expiry_during_cancel_reports_missing_stop() {
+    break_even_expiry(false, true).await;
+    break_even_expiry(false, false).await;
+}
+
+#[tokio::test]
+async fn typed_exec_break_even_expiry_after_placement_reports_venue_outcome() {
+    break_even_expiry(true, true).await;
+    break_even_expiry(true, false).await;
+}
+
+async fn break_even_expiry(during_placement: bool, confirmed: bool) {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let tape = Tape {
+                hold: true,
+                full_stop: true,
+                ..Default::default()
+            };
+            let account = delegated_account_with_algos(&registry, "A", "bybit", tape.clone(), true);
+            let (mut session, mut sent) = joined(registry.clone(), "A", account.clone()).await;
+            let start = tokio::time::Instant::now();
+            j6b_raw_action(
+                &mut session,
+                json!({"kind":"algo","op":"exec","data":{
+                    "command":"be; buy $100", "symbol":"BTCUSDT"
+                }}),
+                8_000,
+            )
+            .await;
+            let receipt = action_frame(&mut sent, "order.actionOutcome").await;
+            assert_eq!(receipt["d"]["outcome"], "unknown", "{receipt}");
+            let intent = receipt["d"]["intentId"].as_str().unwrap();
+
+            let wait_for_write = || async {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        if let Some(write) = tape.waiting.lock().unwrap().pop() {
+                            return write;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("break-even must send its venue request")
+            };
+            let cancel = || {
+                json!({"retCode":0,"result":{"orderId":"full-stop","list":[
+            {"orderId":"full-stop","symbol":"BTCUSDT"}
+        ]},"retExtInfo":{"list":[{"code":0,"msg":"OK"}]}})
+                .to_string()
+            };
+            let (mut id, mut events) = wait_for_write().await;
+            assert_eq!(
+                native_request_rows(&tape, "cancel")
+                    .first()
+                    .and_then(|row| row["orderId"].as_str()),
+                Some("full-stop"),
+                "{:?}",
+                tape.writes.lock().unwrap()
+            );
+            if during_placement {
+                answer(&events, id, cancel());
+                (id, events) = wait_for_write().await;
+                assert_eq!(native_request_rows(&tape, "trading-stop").len(), 1);
+            }
+            assert!(start.elapsed() < Duration::from_secs(2));
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            match (during_placement, confirmed) {
+                (false, true) => answer(&events, id, cancel()),
+                (true, true) => answer(&events, id, json!({"retCode":0,"result":{}}).to_string()),
+                (_, false) => events
+                    .send(HostEvent::HttpFailed(
+                        id,
+                        "synthetic disconnected after handoff".into(),
+                    ))
+                    .unwrap(),
+            }
+            let notice = msg_error_frame(&mut sent).await;
+            let result = exec_review_result(&mut sent, intent).await;
+            let message = result["error"].as_str().unwrap();
+            assert_eq!(notice["d"]["data"][0], message);
+            assert_eq!(result["success"], false, "{result}");
+            match (during_placement, confirmed) {
+                (false, confirmed) => {
+                    let cancel_status = if confirmed {
+                        "acknowledged cancelling the old stops"
+                    } else {
+                        "Cancelling the old stops was not confirmed"
+                    };
+                    assert!(message.contains(cancel_status), "{result}");
+                    assert!(
+                        message.contains("replacement stop was not sent"),
+                        "{result}"
+                    );
+                    assert!(message.contains("position may be unprotected"), "{result}");
+                    assert_eq!(tape.writes.lock().unwrap().as_slice(), ["cancel"]);
+                }
+                (true, true) => {
+                    assert!(message.contains("Stop moved to"), "{result}");
+                    assert!(!message.contains("unprotected"), "{result}");
+                    assert_eq!(
+                        tape.writes.lock().unwrap().as_slice(),
+                        ["cancel", "trading"]
+                    );
+                }
+                (true, false) => {
+                    assert!(message.contains("replacement not confirmed"), "{result}");
+                    assert!(message.contains("position may be unprotected"), "{result}");
+                    assert_eq!(
+                        tape.writes.lock().unwrap().as_slice(),
+                        ["cancel", "trading"]
+                    );
+                }
+            }
+            session.close();
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn typed_exec_expiry_fences_the_next_native_cancel_batch() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let tape = Tape {
+                hold: true,
+                paced_cancel_orders: 11,
+                ..Default::default()
+            };
+            let account = delegated_account_with_algos(&registry, "A", "bybit", tape.clone(), true);
+            let (mut session, mut sent) = joined(registry.clone(), "A", account.clone()).await;
+            let ids = (0..11)
+                .map(|index| format!("paced-order-{index}"))
+                .collect::<Vec<_>>();
+            j6b_raw_action(
+                &mut session,
+                json!({"kind":"algo","op":"exec","data":{
+                    "command":format!("cancel {}", ids.join(",")), "symbol":"BTCUSDT"
+                }}),
+                8_000,
+            )
+            .await;
+            let receipt = action_frame(&mut sent, "order.actionOutcome").await;
+            assert_eq!(receipt["d"]["outcome"], "unknown", "{receipt}");
+            let intent = receipt["d"]["intentId"].as_str().unwrap();
+            let (id, events) = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Some(write) = tape.waiting.lock().unwrap().pop() {
+                        break write;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("first batch must go to the exchange before expiry");
+            let first = native_request_rows(&tape, "cancel");
+            assert_eq!(first.len(), 10, "{first:?}");
+            let confirmed: Vec<_> = first
+                .iter()
+                .map(|row| {
+                    json!({
+                        "orderId":row["orderId"], "symbol":row["symbol"]
+                    })
+                })
+                .collect();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            answer(
+                &events,
+                id,
+                json!({"retCode":0,"result":{"list":confirmed},"retExtInfo":{
+                    "list":vec![json!({"code":0,"msg":"OK"}); 10]
+                }})
+                .to_string(),
+            );
+            let result = exec_review_result(&mut sent, intent).await;
+            let message = result["error"].as_str().unwrap();
+            assert_eq!(result["success"], false, "{result}");
+            assert!(
+                message.contains("Cancellation acknowledged for orders"),
+                "{result}"
+            );
+            for row in &first {
+                assert!(
+                    message.contains(row["orderId"].as_str().unwrap()),
+                    "{result}"
+                );
+            }
+            assert_eq!(tape.writes.lock().unwrap().as_slice(), ["cancel"]);
+            session.close();
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
 }
 
 #[tokio::test]

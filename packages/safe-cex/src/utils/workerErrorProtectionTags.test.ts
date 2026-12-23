@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 
 import { workerErrorProtectionTags } from './workerErrorProtectionTags';
@@ -47,10 +48,27 @@ describe('workerErrorProtectionTags', () => {
     },
   );
 
+  // TEAL-807: a lone lost amend is Unknown, not partly landed; its outcome already says so.
+  it.each([
+    [[{ index: 0, status: 'unknown', error: { message: 'HTTP transport request failed (cause: disconnect)', kind: 'network', outcome: 'unknown' } }]],
+    [[{ index: 0, status: 'notSent' }, { index: 1, status: 'unknown', error: { outcome: 'unknown' } }]],
+  ])('does not call an element journal with nothing landed partial: %j', (elements) => {
+    const error = Object.assign(new Error('HTTP transport request failed (cause: disconnect)'), { outcome: 'unknown', elements });
+    expect(workerErrorProtectionTags(error)).toEqual({});
+  });
+
+  it.each([
+    [[{ index: 0, status: 'applied', effect: 'cancel' }, { index: 1, status: 'unknown', error: { outcome: 'unknown' } }]],
+    [[{ index: 0, status: 'unknown', error: { outcome: 'unknown' } }, { index: 1, status: 'placed', orderIds: [] }]],
+  ])('keeps a landed element beside an Unknown one partial: %j', (elements) => {
+    expect(workerErrorProtectionTags({ outcome: 'unknown', elements })).toEqual({ worker_error_partial: true });
+  });
+
   it.each([
     { partialOrderIds: [] },
     { partialOrderCount: 0 },
     { elements: [] },
+    { elements: [null, 'placed', { status: 'Placed' }] },
     { partialOrderIds: 'private' },
     { partialOrderCount: '2' },
   ])('does not infer a partial effect from %j', (fields) => {
@@ -66,5 +84,55 @@ describe('workerErrorProtectionTags', () => {
       },
     });
     expect(workerErrorProtectionTags(error)).toEqual({ worker_error_unprotected: true });
+  });
+
+  describe('Bybit leverage risk-limit refusal', () => {
+    const rejection = { kind: 'rejected', outcome: 'rejected', venueCode: '110013' } as const;
+    const message = 'cannot set leverage [6600] gt maxLeverage [5000] by risk limit';
+    const row = { index: 0, status: 'notSent', error: { ...rejection, message } } as const;
+    const nativeError = (changes: Record<string, unknown> = {}) =>
+      Object.assign(new Error(message), { ...rejection, command: 'setLeverage', elements: [row], ...changes });
+
+    it('preserves explicit no-effect proof through a worker clone; the lone refused row is not partial', async () => {
+      const { ExchangeError } = await import('@tealstreet/safe-cex-wasm/host');
+      const error = Object.assign(new ExchangeError(message, { ...rejection, message, elements: [row] }), {
+        command: 'setLeverage',
+      });
+      const packet = structuredClone({ error, tags: workerErrorProtectionTags(error) });
+      expect(packet.error.message).toBe(message);
+      expect(packet.error).not.toHaveProperty('elements');
+      expect(error.elements).toEqual([row]);
+      expect(packet.tags).toEqual({ worker_error_leverage_no_effect: true });
+    });
+
+    it.each([
+      { command: 'placeOrders' },
+      { kind: 'internal' },
+      { venueCode: '110043' },
+      { outcome: 'unknown' },
+      { protection: 'restored' },
+      { partialOrderIds: ['synthetic-id'] },
+      { partialOrderCount: 1 },
+      { elements: [] },
+      { elements: [{ ...row, error: undefined }] },
+      { elements: [{ ...row, error: { ...row.error, outcome: 'unknown' } }] },
+      { elements: [{ ...row, error: { ...row.error, partial: { orderIds: ['synthetic-id'] } } }] },
+      { elements: [{ ...row, error: { ...row.error, elements: [{ status: 'unknown' }] } }] },
+      { elements: [{ ...row, error: { ...row.error, protection: 'restored' } }] },
+      { elements: [{ ...row, status: 'unknown' }] },
+      { elements: [{ ...row, status: 'applied' }] },
+      { elements: [row, { index: 1, status: 'applied', effect: 'settings' }] },
+    ])('retains conservative reporting without no-effect proof for %j', (changes) => {
+      const tags = workerErrorProtectionTags(nativeError(changes));
+      expect(tags).not.toHaveProperty('worker_error_leverage_no_effect');
+      // TEAL-807: partial only where some write landed (IDs, a count, or a placed/applied row).
+      const elements = 'elements' in changes ? changes.elements : [row];
+      const landed =
+        ('partialOrderIds' in changes && Array.isArray(changes.partialOrderIds) && changes.partialOrderIds.length > 0) ||
+        ('partialOrderCount' in changes && typeof changes.partialOrderCount === 'number' && changes.partialOrderCount > 0) ||
+        (Array.isArray(elements) && elements.some((element) => element.status === 'placed' || element.status === 'applied'));
+      if (landed) expect(tags).toHaveProperty('worker_error_partial', true);
+      else expect(tags).not.toHaveProperty('worker_error_partial');
+    });
   });
 });

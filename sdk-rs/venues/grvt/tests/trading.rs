@@ -64,7 +64,7 @@ fn boot_capturing_public_route(
     open_orders: &str,
     hosted: bool,
     session_proxy: bool,
-    builder_fee_exempt: bool,
+    skip_builder_fee: bool,
 ) -> (Engine<Grvt>, SocketId, Option<HttpRequest>, SocketId) {
     let mut private_socket = None;
     let mut public_socket = None;
@@ -74,7 +74,7 @@ fn boot_capturing_public_route(
         secret: Some(format!("0x{}", "01".repeat(32))),
         trading_account_id: Some("9007199254740993".into()),
         session_proxy,
-        builder_fee_exempt,
+        skip_builder_fee,
         ..Options::default()
     };
     let mut e = if hosted {
@@ -4453,11 +4453,13 @@ fn budget_refused_snapshot_cancel_restores_row_and_not_sent() {
         ),
         "open_orders",
     );
+    assert!(e.http_write_commands(read.id).is_empty(), "a POST read");
     let cancel = http(reply(&mut e, &read, 200, OPEN_ORDERS), "cancel_order");
     assert_eq!(
         e.store().order("42").unwrap().status,
         OrderStatus::Canceling
     );
+    assert_eq!(e.http_write_commands(cancel.id), [81]);
     e.legacy_http_budget_refused(NOW + 5., cancel.id, "Allowance reached. Try again shortly.");
     let actions: Vec<_> = e.drain_actions().collect();
     let error = actions

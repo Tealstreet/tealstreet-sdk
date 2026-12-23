@@ -5,7 +5,7 @@ use std::rc::{Rc, Weak};
 use safe_cex_algos::{AccountPort, AlgoCx, AlgoFactory};
 use safe_cex_engine::command::decode_command;
 use safe_cex_engine::engine::{Command, CommandId};
-use safe_cex_engine::error::{Outcome, VenueError};
+use safe_cex_engine::error::{ErrorCause, Outcome, VenueError};
 use safe_cex_engine::model::OrderStatus;
 use serde_json::{Value, json};
 
@@ -105,7 +105,26 @@ impl ExecFactory {
 
 /// A native host's per-intent fence, independent of shared account identity.
 #[cfg(not(target_arch = "wasm32"))]
-pub type ActionFence = Rc<dyn Fn() -> Result<(), String>>;
+pub type ActionFence = Rc<dyn Fn() -> Result<(), ActionFenceError>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub enum ActionFenceError {
+    Deadline,
+    Closed(&'static str),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ActionFenceError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Deadline => {
+                "This action expired before it could finish. Check your open orders and positions before trying again."
+            }
+            Self::Closed(message) => message,
+        }
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ExecFactory {
@@ -118,7 +137,7 @@ impl ExecFactory {
         command_port: Rc<dyn AccountPort>,
         action_fence: ActionFence,
     ) -> Result<(), String> {
-        action_fence()?;
+        action_fence().map_err(|error| error.message().to_owned())?;
         if account_cx.scope.is_disposed() {
             return Err("EXEC scope is disposed".into());
         }
@@ -216,11 +235,13 @@ impl Drop for ParallelReservation {
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl Adapter {
+    fn action_status(&self) -> Result<(), ActionFenceError> {
+        self.action_fence.as_ref().map_or(Ok(()), |fence| fence())
+    }
+
     fn check_action(&self) -> Result<(), Value> {
-        if let Some(fence) = &self.action_fence {
-            fence().map_err(|message| json!({"message":message,"outcome":"unknown"}))?;
-        }
-        Ok(())
+        self.action_status()
+            .map_err(|error| json!({"message":error.message(),"outcome":"notSent"}))
     }
 }
 
@@ -235,6 +256,11 @@ fn activity_prefix(cx: &AlgoCx) -> String {
 }
 
 impl Host for Adapter {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn deadline_expired(&self) -> bool {
+        matches!(self.action_status(), Err(ActionFenceError::Deadline))
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn activity(&mut self, state: Value) {
         let side = state["currentStepSide"]
@@ -357,6 +383,7 @@ impl Host for Adapter {
         } else {
             None
         };
+        let replacement = (method == crate::PLACE_REPLACEMENT).then_some(args);
         let mut adapter = self.clone();
         let reservation = {
             if self.parallel.get() >= crate::MAX_PARALLEL {
@@ -376,8 +403,17 @@ impl Host for Adapter {
                 return;
             }
             #[cfg(not(target_arch = "wasm32"))]
-            if adapter.check_action().is_err() {
-                exec.borrow_mut().abandon_activity(&mut adapter);
+            if let Err(error) = adapter.action_status() {
+                let mut exec = exec.borrow_mut();
+                if matches!(error, ActionFenceError::Deadline) {
+                    exec.complete(
+                        token,
+                        Err(json!({"message":"The deadline passed before dispatch.","outcome":"notSent"})),
+                        &mut adapter,
+                    );
+                } else {
+                    exec.abandon_activity(&mut adapter);
+                }
                 return;
             }
             let result = if let Some(mode) = nuke_mode {
@@ -385,11 +421,12 @@ impl Host for Adapter {
             } else if let Some(wait) = wait {
                 crate::waits::run(wait, &adapter.cx, || adapter.snapshot()).await
             } else {
-                adapter
-                    .cx
-                    .port
-                    .command(command.expect("engine call"))
-                    .await
+                let command = command.expect("engine call");
+                let reply = match replacement {
+                    Some(args) => adapter.place_replacement(command, &args).await,
+                    None => adapter.cx.port.command(command).await,
+                };
+                reply
                     .map(|s| serde_json::from_str(&s).unwrap_or(Value::String(s)))
                     .map_err(serialize_error)
                     .and_then(|value| {
@@ -409,10 +446,10 @@ impl Host for Adapter {
             };
             drop(reservation);
             drop(nuke_guard);
-            // Completion can synchronously enter a sibling algo factory, so
-            // the action is checked again after the awaited native/wait result.
+            // A retired registration cannot publish its result. Deadline
+            // expiry still permits completion, which must stop the chain.
             #[cfg(not(target_arch = "wasm32"))]
-            if adapter.check_action().is_err() {
+            if matches!(adapter.action_status(), Err(ActionFenceError::Closed(_))) {
                 exec.borrow_mut().abandon_activity(&mut adapter);
                 return;
             }
@@ -427,7 +464,7 @@ impl Host for Adapter {
     }
     fn emit(&mut self, op: &str, data: Value) {
         #[cfg(not(target_arch = "wasm32"))]
-        if self.check_action().is_err() {
+        if matches!(self.action_status(), Err(ActionFenceError::Closed(_))) {
             return;
         }
         if !self.cx.scope.is_disposed() {
@@ -480,7 +517,7 @@ pub fn translate(
         "placeOrders" => {
             json!({"op":"placeOrders","command":id,"orders":args.first().filter(|v|v.is_array()).ok_or("Missing orders")?})
         }
-        "placeOrder" => {
+        "placeOrder" | crate::PLACE_REPLACEMENT => {
             json!({"op":"placeOrders","command":id,"orders":[args.first().ok_or("Missing order")?]})
         }
         "updateOrder" => {
@@ -545,7 +582,51 @@ pub fn serialize_error(error: VenueError) -> Value {
     data
 }
 
+/// How long a replacement stop waits for the orders read that lifts the symbol's block.
+/// OKX and BloFin page that read and repeat it after 2 s when a push overtakes it.
+const FENCED_REPLACEMENT_WAIT_MS: u64 = 6_000;
+const FENCED_REPLACEMENT_RETRY_MS: u64 = 250;
+
 impl Adapter {
+    /// Sends again only after `OrderFenced`, which proves nothing went out.
+    async fn place_replacement(
+        &self,
+        mut command: Command,
+        args: &Value,
+    ) -> Result<String, VenueError> {
+        // Both clocks: one can stop while a device sleeps, the other can be set back, and
+        // neither may let an old price go out late.
+        let wait = FENCED_REPLACEMENT_WAIT_MS as f64;
+        let start = safe_cex_algos::executor::Instant::now();
+        let deadline = self.cx.now_ms() + wait;
+        loop {
+            let error = match self.cx.port.command(command).await {
+                Err(error) if error.cause_code == Some(ErrorCause::OrderFenced) => error,
+                reply => return reply,
+            };
+            self.cx.sleep_ms(FENCED_REPLACEMENT_RETRY_MS).await;
+            if start.elapsed().as_secs_f64() * 1000. > wait || self.cx.now_ms() > deadline {
+                return Err(error);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.check_action().is_err() {
+                return Err(error);
+            }
+            if self.cx.scope.is_disposed() {
+                return Err(error);
+            }
+            command = match translate(
+                crate::PLACE_REPLACEMENT,
+                args,
+                self.cx.port.next_command_id(),
+                &self.cx.port.capabilities(),
+            ) {
+                Ok(command) => command,
+                Err(_) => return Err(error),
+            };
+        }
+    }
+
     fn run_algo(&self, request: AlgoRequest) -> Result<AlgoReply, VenueError> {
         let mut reply = AlgoReply::default();
         match request {

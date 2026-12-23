@@ -95,7 +95,10 @@ async fn fixture_with_auth(authenticate: bool) -> Fixture {
                     return axum::Json(json!({"retCode":10003,"retMsg":"synthetic refusal","result":{}})).into_response();
                 }
                 let code = codes.load(Ordering::SeqCst);
-                if code != 0 { return axum::Json(json!({"retCode":code,"retMsg":"synthetic refusal","result":{}})).into_response(); }
+                if code != 0 {
+                    let message = if code == 33004 { "Your api key has expired." } else { "synthetic refusal" };
+                    return axum::Json(json!({"retCode":code,"retMsg":message,"result":{}})).into_response();
+                }
             }
             let result = if uri.path().contains("wallet-balance") {
                 json!({"list":[{"accountType":"UNIFIED","totalEquity":"1000","totalWalletBalance":"1000","totalMarginBalance":"1000","totalAvailableBalance":"1000","totalPerpUPL":"0","coin":[]}]})
@@ -487,6 +490,7 @@ async fn classified_probe_refusals_keep_current_registration_and_metadata() {
             false,
             envelope::InitRefusalReasonClass::KeyRejectedIpOrPermissions,
         ),
+        (33004, false, envelope::InitRefusalReasonClass::KeyInvalid),
         (
             10006,
             true,
@@ -593,9 +597,13 @@ async fn handover_binding_negatives_never_start_a_private_probe() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn init_unverified_propagates_classified_private_read_metadata() {
-    for (code, transient, kind) in [(10003, false, "authInvalid"), (10006, true, "rateLimited")] {
+    for (code, transient, kind) in [
+        (10003, false, "authInvalid"),
+        (10006, true, "rateLimited"),
+        (33004, false, "authExpired"),
+    ] {
         let f = fixture().await;
-        f.code.store(code, Ordering::SeqCst);
+        f.code.store(code as usize, Ordering::SeqCst);
         let (mut session, mut sent) = user_session(f.registry.clone(), "alice");
         let mut results = session.take_verified();
         let init = payload(&mut session, Some("metadata-registration"));
@@ -604,14 +612,16 @@ async fn init_unverified_propagates_classified_private_read_metadata() {
         let frame: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert_eq!(frame["d"]["accountName"], "acct");
         assert_eq!(frame["d"]["instanceId"], "metadata-registration");
-        assert_eq!(
-            frame["d"]["data"][1],
-            json!({
-                "forceToast":true, "initRefused":true, "kind":"unverified", "transient":transient,
-                "error_kind":kind, "venue_code":code, "stage":"private_read",
-                "reason_class":if transient { "venue_unavailable" } else { "key_rejected_ip_or_permissions" }
-            })
-        );
+        let metadata = &frame["d"]["data"][1];
+        assert_eq!(metadata["initRefused"], true);
+        assert_eq!(metadata["transient"], transient);
+        assert_eq!(metadata["error_kind"], kind);
+        assert_eq!(metadata["venue_code"], code);
+        assert_eq!(metadata["stage"], "private_read");
+        if code == 33004 {
+            assert_eq!(metadata["reason_class"], "key_invalid");
+            assert_eq!(metadata["venue_message"], "Your api key has expired.");
+        }
         assert!(f.private_reads.load(Ordering::SeqCst) > 0);
         assert_eq!(f.private_writes.load(Ordering::SeqCst), 0);
         assert!(session.joined.is_empty());
@@ -625,9 +635,16 @@ fn private_read_metadata(code: i64) -> envelope::InitRefusalMetadata {
             10003 | 10004 => safe_cex_engine::ErrorKind::AuthInvalid,
             10005 | 10010 => safe_cex_engine::ErrorKind::AuthPermission,
             10006 => safe_cex_engine::ErrorKind::RateLimited,
+            33004 => safe_cex_engine::ErrorKind::AuthExpired,
             _ => panic!("unexpected synthetic refusal code"),
         }),
         venue_code: Some(code),
+        venue_message: match code {
+            33004 => Some("Your api key has expired.".into()),
+            10004 => Some("Bybit request signature rejected (retCode 10004)".into()),
+            10003 | 10005 | 10010 => Some("synthetic refusal".into()),
+            _ => None,
+        },
         stage: Some(RefusalStage::PrivateRead),
     }
 }

@@ -486,6 +486,11 @@ fn candle(k: &Kline, rest: bool) -> Candle {
     }
 }
 impl Venue for BitunixFutures {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("Bitunix")
     }
@@ -1038,8 +1043,9 @@ impl Venue for BitunixFutures {
         response: Response<'_>,
         evidence: &mut safe_cex_engine::request_context::UnprovenEvidence,
     ) {
-        if matches!(pending, Pending::Trade(_)) {
+        if let Pending::Trade(request) = pending {
             error::unproven_evidence(response, evidence);
+            self.capture_cancel_prefix(request, evidence);
         }
     }
     /// A provider refusal never released the request: a write is NotSent,

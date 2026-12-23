@@ -796,6 +796,13 @@ impl Venue for Polymarket {
         false
     }
     type Pending = Pending;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
+        match pending {
+            Pending::Trade(request) => Some(request.command()),
+            _ => None,
+        }
+    }
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
         use safe_cex_engine::startup::Sections as S;
         match pending {
@@ -1299,8 +1306,11 @@ impl Venue for Polymarket {
         _reason: safe_cex_engine::request_context::Error,
         error: VenueError,
     ) {
-        cx.with_startup_request_failure(pending, error, |cx, pending, error| {
-            self.on_http_failed(cx, pending, error);
+        cx.with_startup_request_failure(pending, error, |cx, pending, error| match pending {
+            Pending::Trade(request) if request.is_write() => {
+                self.trading_unsent(cx, request, error)
+            }
+            pending => self.on_http_failed(cx, pending, error),
         });
     }
     fn on_http_failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: VenueError) {

@@ -13,7 +13,7 @@ import { mapDeriveOrder } from './derive.account';
 import { deriveNumber } from './derive.public';
 
 // Matches the Rust venue's trading module. Spec: docs/plans/DERIVE_RUST_PORT.md "Trading".
-export const DERIVE_REFERRAL_CODE = '0x79a52a6658c23cF7e7Fe4fE43Ff91c5195Eb86Ca';
+export const DERIVE_REFERRAL_CODE = 'tealstreet';
 const MATCHING = '0xeB8d770ec18DB98Db922E9D83260A585b9F0DeAD';
 const TRADE_MODULE = '0xB8D20c2B7a1Ad2EE33Bc50eF10876eD3035b5e7b';
 const RESTING_LIFETIME_SEC = 100 * 86_400;

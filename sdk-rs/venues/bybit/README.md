@@ -287,6 +287,26 @@ keep anything written after the census went out. Frames keep master's rule: they
 update rows and never remove a leg, since a delayed frame could otherwise remove a
 newer one. A cleared leg goes when the census lands.
 
+Those times are when the ask goes out. An engine that owns its rows, which HyroTrader's
+always does (it has no frame-fed page), reads then. A HyroTrader source asked from
+outside (`RefreshOrders`) also reads at once, but starts such a snapshot no sooner than
+1 s after its previous one: HyroTrader publishes no rate limit, and a snapshot is three
+reads. Asks waiting together share one snapshot, always one started after them
+(TEAL-1061; it used to answer without reading, leaving the change to the 5 s poll).
+
+The census belongs to the engine that owns the rows. A frame-fed page engine makes no
+census itself: it emits `orders.refresh`, and its data source (the LOCAL worker or the
+hosted server) makes the read. A page-side read removed a cleared stop only until the
+source's next frame, such as the parent's own amend, put it back (TEAL-1054).
+
+Clearing a leg its parent no longer has answers `10001` "order not modified". A clean
+2xx answer of exactly that is not yet a cancel: the command waits for one read of the
+parent by id (`/v5/order/realtime`). It is done only if that shows the open parent
+without the leg. A leg still shown, a parent not open or not returned, or a failed read
+ends it `unknown`, never done (TEAL-1061). That read moves no row, on a page or a source: the same
+censuses then remove the leg, or keep it if Bybit still lists it. A clear refused because the parent is
+gone stays an error and asks for the censuses too.
+
 On Linear the amended price usually shows from its private frame. Demo,
 HyroTrader and Brazil have no reliable private order stream, so they show it one
 REST round trip after the ack, when the census lands, instead of at the ack.
@@ -527,3 +547,15 @@ larger than the position flattened it, and in the same millisecond Bybit deactiv
 became, a Partial stop set through trading-stop and the Full `StopLoss`. A standalone
 reduce-only `Stop` survived, as did both resting limit buys, one of them still carrying its
 attached Partial stop: an unfilled entry's stop is an order attribute until it fills.
+
+## No stop-loss on an order (TEAL-963)
+
+Bybit sends an order's `stopLoss` as `""` or `"0"` when it has none. The mapper marks
+that row `OrderExtra::stop_loss_absent` (ORDERS trigger-word bit 19), and the frame
+reader publishes it as an own `stopLoss: undefined`, which Max loss per trade's venue
+read takes as "this entry has no stop" rather than "not reported". An absent field, a
+priced stop (which becomes the `__stop_loss` leg) and every HyroTrader row stay unmarked.
+The writer never sends the bit beside a stop price or a working `__stop_loss` leg: a
+clearing frame may be an older one, and only a census removes the leg. It covers Bybit linear, inverse, spot, Demo and
+the `paper` venue, which share this mapper. Web's `orderWithStopEvidence` read the same
+fact from `info.stopLoss`, which Rust rows do not carry.

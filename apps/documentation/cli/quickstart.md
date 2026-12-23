@@ -8,9 +8,8 @@ sidebar_position: 2
 > **New to the CLI?** Start with [Get started](./getting-started.md): install,
 > sign in, sync your keys from the web app, and a first order.
 
-Seven runnable recipes plus the current webhook status. Pick the one
-closest to what you're doing and paste it. Every trading recipe assumes
-you already have a focused symbol and an account selected — run
+Pick the recipe closest to what you're doing and paste it. Every trading recipe
+assumes you already have a focused symbol and an account selected. Run
 [`status`](./reference/commands.md#status) to confirm.
 
 > **First-timer?** Flip simulation on for the first hour:
@@ -165,33 +164,6 @@ that every command you type in the web CLI runs in the standalone process
 — picking up that machine's accounts, hooks, simulation state, and chasers.
 
 → [Deep dive: Listener from web](./recipes/listener-from-web.md)
-
----
-
-## 8. TradingView webhooks
-
-Paste your webhook URL (Settings → Webhooks) into a TradingView alert and
-put CLI commands in the alert message. The logged-in REPL receives them and
-runs them here:
-
-```text
-buy $250 SOLUSDT at 150
-```
-
-`webhook` shows which listener receives your webhooks; `webhook claim` moves
-them to this CLI.
-
-→ [Recipe: Webhook from TradingView](./recipes/webhook-from-tradingview.md)
-
-Webhooks are separate from exchange geo-restrictions. If the CLI can execute a
-command but Bybit returns a 403 geo-block, use a VPN or add the account
-with Tealstreet proxy routing:
-
-```text
-> accounts add -n mybybit -e bybit -k <KEY> -s <SECRET> --tealstreet-proxy --proxy-region SG
-```
-
-→ [Hooks & webhooks](./operations/hooks-and-webhooks.md)
 
 ---
 
