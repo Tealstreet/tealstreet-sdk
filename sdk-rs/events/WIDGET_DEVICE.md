@@ -124,11 +124,18 @@ widgets`, topic `io.tealstreet.mobile.push-type.widgets`, body
   gets it.
 - Budget: each registered `widgetId` has one bucket of reload tokens. It earns
   one every 36 minutes (40 a day), holds at most 3 and starts full. Every push
-  spends one, and nothing bypasses the bucket.
-  - A position opening or closing spends a held token at once, and so does
-    privacy mode turning on while the widget may still show amounts. With none
-    held, it goes when the next token is earned.
-  - Any other change, uPnL included, waits until the bucket is full, so it never
+  spends one, and nothing bypasses the bucket. Re-registering or a new push token
+  keeps the bucket; an unregister, an owner change or a hub restart starts a full
+  one.
+  - These spend a held token at once, or go when the next token is earned if none
+    is held:
+    - a position opening or closing;
+    - privacy mode turning on while the widget may still show amounts;
+    - a known account view losing its amounts for any other reason, such as the
+      box sending none;
+    - an account's view going from unknown to known with positions in it, such as
+      the first one after registering.
+  - Any other change, uPnL included while privacy mode is off, waits until the bucket is full, so it never
     spends the reserve kept for opens and closes. With changes always waiting,
     that is one push every 36 minutes; after opens and closes have spent the
     reserve, it is longer.
