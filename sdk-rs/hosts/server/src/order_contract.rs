@@ -196,7 +196,7 @@ pub(crate) fn client_order_id(venue: &str, intent: &str) -> Option<String> {
     match venue {
         "hyperliquid" | "hyperliquidspot" => Some(format!("0x{}", hex())),
         "bitget" | "bitgetusdc" | "bitgetinverse" | "okx" | "okxdemo" | "okxeu" | "okxeudemo"
-        | "blofin" | "binancepm" => Some(hex()),
+        | "okxspot" | "okxdemospot" | "blofin" | "binancepm" => Some(hex()),
         "lighter" | "lighter-robinhood" | "binanceinverse" | "asterdex" | "kraken" | "mexc" => None,
         // WOO refuses the UUID, and router/outbox accept only lossless forms, so it
         // omits the ID exactly as the action path's WOO limits already do.
@@ -273,9 +273,11 @@ pub(crate) fn trigger_refuses_caller_id(
 ) -> bool {
     let close = order.get("close").and_then(Value::as_bool) == Some(true);
     match venue {
-        "blofin" | "phemex" | "okx" | "okxdemo" | "okxeu" | "okxeudemo" | "bitget"
-        | "bitgetusdc" | "bitgetinverse" | "kucoin" | "bitunix" | "apexomni" | "cryptocom"
-        | "binance" | "binancespot" | "binancepm" => trigger_shape(order),
+        "blofin" | "phemex" | "okx" | "okxdemo" | "okxeu" | "okxeudemo" | "okxspot"
+        | "okxdemospot" | "bitget" | "bitgetusdc" | "bitgetinverse" | "kucoin" | "bitunix"
+        | "apexomni" | "cryptocom" | "binance" | "binancespot" | "binancepm" => {
+            trigger_shape(order)
+        }
         "bingx" | "paradex" => trigger_shape(order) || close,
         // Coinbase's adapter (futures and spot) refuses only a stop-market or close-only caller ID.
         "coinbase" | "coinbasespot" => {
@@ -517,6 +519,8 @@ mod activation_tests {
             "okxdemo",
             "okxeu",
             "okxeudemo",
+            "okxspot",
+            "okxdemospot",
             "bitget",
             "bitgetusdc",
             "bitgetinverse",

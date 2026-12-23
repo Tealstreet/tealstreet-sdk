@@ -38,6 +38,8 @@ export const LIVE_SMOKE_UNKNOWN_RULES = Object.freeze({
   hyrotrader: 'No reviewed endpoint profile.',
   grvt: 'No reviewed endpoint profile or sizing contract.',
   kucoinspot: 'No reviewed Spot endpoint profile or sizing contract.',
+  okxspot: 'No reviewed Spot endpoint profile or sizing contract.',
+  okxdemospot: 'No reviewed Spot endpoint profile or sizing contract.',
 });
 
 const unknown = () => ({ notionalKnown: false, minNotional: 0 });

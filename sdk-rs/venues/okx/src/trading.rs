@@ -826,6 +826,10 @@ struct OrderPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     sz: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    tgt_ccy: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ban_amend: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     px: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reduce_only: Option<bool>,
@@ -1005,6 +1009,21 @@ fn empty_ack_message<'a>() -> std::borrow::Cow<'a, str> {
 
 impl Okx {
     pub(crate) fn trade_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
+        if self.is_spot()
+            && matches!(
+                command,
+                Command::FetchLeverage { .. }
+                    | Command::SetLeverage { .. }
+                    | Command::SetMarginType { .. }
+                    | Command::SetPositionMode { .. }
+            )
+        {
+            self.refuse_entry(
+                cx,
+                not_sent("OKX Spot uses cash trading").kind(ErrorKind::Unsupported),
+            );
+            return;
+        }
         let (id, result) = match command {
             Command::PlaceOrders { command, orders } => (command, self.plan_place(cx, orders)),
             Command::CancelOrders { command, ids } => (command, self.plan_cancel(cx, ids)),
@@ -1215,7 +1234,19 @@ impl Okx {
         }
     }
 
-    fn plan_place(&self, cx: &Cx<'_, Pending>, orders: Vec<PlaceOrderOpts>) -> Result<Job, String> {
+    fn plan_place(
+        &self,
+        cx: &Cx<'_, Pending>,
+        mut orders: Vec<PlaceOrderOpts>,
+    ) -> Result<Job, String> {
+        if self.is_spot() {
+            // Spot has no position to reduce, so the flags are dropped as on Binance Spot;
+            // OKX refuses a sell beyond the balance (51008).
+            for order in &mut orders {
+                order.reduce_only = None;
+                order.close = None;
+            }
+        }
         if orders.iter().any(|order| {
             order.bybit_bbo.is_some() || order.bybit_slippage_tolerance_ticks.is_some()
         }) {
@@ -1229,10 +1260,9 @@ impl Okx {
         }
         // AGT-115: legs are derived only after a limit/market entry; an algo entry
         // would be placed without them, so refuse the whole command before any write.
-        if orders
-            .iter()
-            .any(PlaceOrderOpts::stop_entry_with_attached_legs)
-        {
+        if orders.iter().any(|o| {
+            o.stop_entry_with_attached_legs() && !(self.is_spot() && crate::spot::is_oco(o))
+        }) {
             return Err(stop_entry_legs_refusal("OKX"));
         }
         let mut seen = HashSet::new();
@@ -1241,6 +1271,9 @@ impl Okx {
                 .store
                 .market(&o.symbol)
                 .ok_or_else(|| format!("Market {} not found on OKX", o.symbol))?;
+            if self.is_spot() {
+                crate::spot::validate_order(o, m)?;
+            }
             if let Some(id) = &o.client_order_id {
                 // A caller ID shaped as a bracket link would cascade to foreign legs.
                 if id.is_empty()
@@ -1256,9 +1289,9 @@ impl Okx {
                     && (o.trigger_price.is_none() || o.redundant_protective_trigger());
                 let plain = matches!(o.kind, OrderType::Limit | OrderType::Market)
                     && o.trigger_price.is_none();
-                if !(plain || standalone_stop)
-                    || o.stop_loss.is_some()
-                    || o.take_profit.is_some()
+                let spot_algo = self.is_spot() && (o.kind == OrderType::Conditional);
+                if !(plain || standalone_stop || spot_algo)
+                    || (!spot_algo && (o.stop_loss.is_some() || o.take_profit.is_some()))
                     || o.amount > m.limits.amount.max
                 {
                     return Err(
@@ -1591,7 +1624,7 @@ impl Okx {
         let size = adjusted(
             amount,
             m.precision.amount,
-            algo && o.kind != OrderType::Conditional,
+            !self.is_spot() && algo && o.kind != OrderType::Conditional,
         )?;
         if o.kind == OrderType::Conditional && !size.is_finite() {
             return Err("Conditional amount must be finite after adjustment".into());
@@ -1602,7 +1635,7 @@ impl Okx {
         );
         let closing =
             protective || (o.kind != OrderType::Conditional && o.reduce_only.unwrap_or(false));
-        let pos_side = if cx.store.hedged() {
+        let pos_side = if !self.is_spot() && cx.store.hedged() {
             Some(if (o.side == OrderSide::Buy) != closing {
                 "long"
             } else {
@@ -1614,7 +1647,7 @@ impl Okx {
         let mut p = OrderPayload {
             symbol: o.symbol.clone(),
             inst_id: m.id.clone(),
-            td_mode: "cross",
+            td_mode: if self.is_spot() { "cash" } else { "cross" },
             tag: self.broker_tag().into(),
             side: o.side,
             ord_type: match o.kind {
@@ -1641,7 +1674,28 @@ impl Okx {
                 None => generated()?,
             });
         }
+        if self.is_spot() && crate::spot::is_oco(o) {
+            p.ord_type = "oco";
+            p.sz = Some(num::format(size));
+            p.sl_trigger_px = o
+                .stop_loss
+                .map(|px| crate::spot::price(px, m))
+                .transpose()?;
+            p.tp_trigger_px = o
+                .take_profit
+                .map(|px| crate::spot::price(px, m))
+                .transpose()?;
+            p.sl_ord_px = Some("-1");
+            p.tp_ord_px = Some("-1");
+            p.sl_trigger_px_type = Some("last");
+            p.tp_trigger_px_type = Some("last");
+            return Ok(p);
+        }
         if !algo {
+            if self.is_spot() && o.kind == OrderType::Market {
+                p.tgt_ccy = Some("base_ccy");
+                p.ban_amend = Some(true);
+            }
             p.sz = Some(num::format(size));
             p.reduce_only = o.reduce_only.filter(|b| *b);
             if o.kind == OrderType::Limit {
@@ -1674,14 +1728,21 @@ impl Okx {
                 } else {
                     p.close_fraction = Some("1");
                 }
-                p.reduce_only = Some(true);
+                if self.is_spot() {
+                    if o.side == OrderSide::Buy {
+                        p.tgt_ccy = Some("base_ccy");
+                    }
+                } else {
+                    p.reduce_only = Some(true);
+                }
                 let price =
                     num::format(adjusted(o.price.unwrap_or(0.0), m.precision.price, false)?);
                 if o.kind == OrderType::StopLoss {
                     p.sl_trigger_px = Some(price);
                     p.sl_ord_px = Some("-1");
                     p.sl_trigger_px_type = Some(trigger_name(
-                        o.sl_trigger_type.or(Some(StopTriggerType::MarkPrice)),
+                        o.sl_trigger_type
+                            .or((!self.is_spot()).then_some(StopTriggerType::MarkPrice)),
                     ));
                 } else {
                     p.tp_trigger_px = Some(price);
@@ -2025,7 +2086,11 @@ impl Okx {
             new_tp_trigger_px_type: None,
         };
         if let Some(amount) = amount.filter(|_| o.amount != 0.0) {
-            a.new_sz = Some(num::format(adjusted(amount, m.precision.amount, false)?));
+            let size = adjusted(amount, m.precision.amount, false)?;
+            if self.is_spot() && (size < m.limits.amount.min || size > m.limits.amount.max) {
+                return Err("OKX Spot amend amount is outside the market limits".into());
+            }
+            a.new_sz = Some(num::format(size));
         }
         let mut result = if o.kind == OrderType::Limit {
             a.ord_id = Some(id);
@@ -2033,7 +2098,11 @@ impl Okx {
                 if !price.is_finite() || price <= 0.0 {
                     return Err("invalid order price".into());
                 }
-                a.new_px = Some(num::format(price));
+                a.new_px = Some(if self.is_spot() {
+                    crate::spot::price(price, m)?
+                } else {
+                    num::format(price)
+                });
             }
             job(
                 vec![step("/api/v5/trade/amend-order", &a, 1, false)?],
@@ -4197,6 +4266,8 @@ fn empty_payload(broker: &str) -> OrderPayload {
         cl_ord_id: None,
         algo_cl_ord_id: None,
         sz: None,
+        tgt_ccy: None,
+        ban_amend: None,
         px: None,
         reduce_only: None,
         close_fraction: None,

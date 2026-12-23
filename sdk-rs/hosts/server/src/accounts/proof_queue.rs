@@ -104,7 +104,7 @@ fn identity(user: &str, init: &InitPayload) -> [u8; 32] {
     let family = match venue {
         "bybit" | "bybitspot" | "bybitinverse" | "bybitdemo" => "bybit",
         "binance" | "binancespot" | "binanceinverse" | "binancepm" | "binanceoptions" => "binance",
-        "okx" | "okxeu" | "okxdemo" | "okxeudemo" => "okx",
+        "okx" | "okxeu" | "okxdemo" | "okxeudemo" | "okxspot" | "okxdemospot" => "okx",
         "bitget" | "bitgetinverse" | "bitgetusdc" => "bitget",
         "kucoin" | "kucoinspot" => "kucoin",
         "hyperliquid" | "hyperliquidspot" => "hyperliquid",

@@ -7,6 +7,7 @@ pub mod dispatch_signing;
 mod history;
 mod sign;
 mod socket_codec;
+mod spot;
 mod trading;
 mod unknown_telemetry;
 mod wire;
@@ -52,12 +53,14 @@ pub struct Options {
 pub enum InstrumentType {
     Swap,
     Futures,
+    Spot,
 }
 impl InstrumentType {
     fn as_str(self) -> &'static str {
         match self {
             Self::Swap => "SWAP",
             Self::Futures => "FUTURES",
+            Self::Spot => "SPOT",
         }
     }
 }
@@ -138,6 +141,7 @@ pub struct CandleRead {
 
 pub struct Okx {
     options: Options,
+    spot: Option<spot::SpotBalances>,
     credentials: Option<Identity>,
     account: account::AccountState,
     trading: trading::TradingState,
@@ -262,6 +266,7 @@ impl Okx {
         let login = credentials.is_some();
         Self {
             options,
+            spot: None,
             credentials,
             account: account::AccountState::default(),
             trading: trading::TradingState::default(),
@@ -293,7 +298,9 @@ impl Okx {
     }
 
     pub(crate) fn instrument_types(&self) -> &'static [InstrumentType] {
-        if self.options.eea {
+        if self.is_spot() {
+            &[InstrumentType::Spot]
+        } else if self.options.eea {
             &[InstrumentType::Swap, InstrumentType::Futures]
         } else {
             &[InstrumentType::Swap]
@@ -301,7 +308,9 @@ impl Okx {
     }
 
     pub(crate) fn instrument_type(&self, id: &str) -> &'static str {
-        self.products.get(id).map_or("SWAP", |p| p.kind.as_str())
+        self.products
+            .get(id)
+            .map_or(self.instrument_types()[0].as_str(), |p| p.kind.as_str())
     }
 
     fn ticker_seed(&mut self, cx: &mut Cx<'_, Pending>, catalogue_changed: bool) {
@@ -311,7 +320,7 @@ impl Okx {
         }
         self.ticker_reading = true;
         self.live_tickers.begin();
-        self.load_tickers(cx, InstrumentType::Swap, Vec::new(), false, 0);
+        self.load_tickers(cx, self.instrument_types()[0], Vec::new(), false, 0);
     }
 
     fn next_instrument_type(&self, kind: InstrumentType) -> Option<InstrumentType> {
@@ -534,7 +543,7 @@ impl Okx {
         let generation = self.catalogue_generation;
         self.load_markets(
             cx,
-            InstrumentType::Swap,
+            self.instrument_types()[0],
             Vec::new(),
             HashMap::new(),
             false,
@@ -727,6 +736,10 @@ impl Okx {
                 }
             }
         }
+        let spot = self.is_spot();
+        if spot {
+            parsed.swap(4, 5);
+        }
         let [last, open24h, bid, ask, volume, quote_volume] = parsed;
         let mut update = |id: &str| {
             let Some(index) = self.price_tickers.get(id).copied() else {
@@ -748,6 +761,10 @@ impl Okx {
                     t.ask = ask;
                     if !p.last.is_empty() {
                         t.last = last;
+                        if spot {
+                            t.mark = last;
+                            t.index = last;
+                        }
                     }
                     if !p.last.is_empty() && !p.open24h.is_empty() {
                         t.percentage = change(last, open24h);
@@ -775,7 +792,13 @@ impl Okx {
                 PriceChannel::Tickers => {
                     3 | (1 << 9)
                         | (1 << 10)
-                        | if !p.last.is_empty() { 1 << 2 } else { 0 }
+                        | if p.last.is_empty() {
+                            0
+                        } else if spot {
+                            7 << 2
+                        } else {
+                            1 << 2
+                        }
                         | if !p.last.is_empty() && !p.open24h.is_empty() {
                             1 << 5
                         } else {
@@ -813,8 +836,12 @@ impl Okx {
                 return;
             };
             let symbol = m.symbol.clone();
-            // The TS book contract scales by lotSz, unlike orders/fills (ctVal).
-            let step = m.precision.amount;
+            // The TS book contract scales by lotSz, unlike orders/fills (ctVal). Spot sizes are base units already.
+            let step = if self.is_spot() {
+                1.0
+            } else {
+                m.precision.amount
+            };
             let Some(state) = self.books.get_mut(&symbol) else {
                 return;
             };
@@ -1081,11 +1108,18 @@ impl Venue for Okx {
     // Frame-fed: the data source reads the config before its orders and
     // positions, so once both have arrived the hedged flag is the account's.
     fn refresh_settings(&mut self, cx: &mut Cx<'_, Pending>, symbol: Option<&str>) {
-        self.account_refresh_settings(cx, symbol);
+        if !self.is_spot() {
+            self.account_refresh_settings(cx, symbol);
+        }
     }
     fn on_frame_ingested(&mut self, cx: &mut Cx<'_, Pending>) {
         let loaded = cx.store.loaded();
-        self.account.ready = loaded.orders && loaded.positions;
+        self.account.ready = loaded.orders
+            && if self.is_spot() {
+                loaded.balance
+            } else {
+                loaded.positions
+            };
         // An acknowledged placement the store now holds cancels through the store.
         let stored: std::collections::HashSet<&str> = cx
             .store
@@ -1117,6 +1151,16 @@ impl Venue for Okx {
     }
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
+        if self.is_spot() {
+            return safe_cex_engine::Capabilities {
+                income_history: false,
+                cancel_all: safe_cex_engine::CancelAll::EachPlacedSymbol,
+                client_order_lookup: true,
+                symbol_cancel_misses_unseen: true,
+                order_read_covers: true,
+                ..safe_cex_engine::Capabilities::BASE
+            };
+        }
         safe_cex_engine::Capabilities {
             reduce_only_market: true,
             position_history: safe_cex_engine::PositionHistory::Okx,
@@ -1303,6 +1347,37 @@ impl Venue for Okx {
                     if m.inst_id.is_empty() {
                         *invalid = true;
                         safe_cex_engine::startup::skipped_row(cx);
+                        return;
+                    }
+                    if *kind == InstrumentType::Spot {
+                        if m.state == "preopen"
+                            && [
+                                m.base_ccy,
+                                m.quote_ccy,
+                                m.lot_sz,
+                                m.tick_sz,
+                                m.min_sz,
+                                m.max_lmt_sz,
+                            ]
+                            .iter()
+                            .all(|field| field.is_empty())
+                        {
+                            return;
+                        }
+                        if !m.inst_type.is_empty() && m.inst_type != kind.as_str() {
+                            return;
+                        }
+                        if m.inst_type == kind.as_str()
+                            && !products.contains_key(m.inst_id)
+                            && let Some((market, product)) = spot::market(&m)
+                        {
+                            products.insert(market.id.clone(), product);
+                            rows.push(market);
+                        } else {
+                            *invalid = true;
+                            self.skipping_instruments.insert(m.inst_id.into());
+                            safe_cex_engine::startup::skipped_row(cx);
+                        }
                         return;
                     }
                     if (!m.ct_type.is_empty() && !matches!(m.ct_type, "linear" | "inverse"))
@@ -1517,8 +1592,16 @@ impl Venue for Okx {
                             mark: last,
                             index: last,
                             percentage: percentage(p.last, p.open24h),
-                            volume: num::parse(p.vol_ccy24h),
-                            quote_volume: num::parse(p.vol24h),
+                            volume: num::parse(if self.is_spot() {
+                                p.vol24h
+                            } else {
+                                p.vol_ccy24h
+                            }),
+                            quote_volume: num::parse(if self.is_spot() {
+                                p.vol_ccy24h
+                            } else {
+                                p.vol24h
+                            }),
                             ..Ticker::default()
                         });
                     } else {
@@ -2161,6 +2244,10 @@ impl Venue for Okx {
         command: CommandId,
         action: safe_cex_engine::VenueAction,
     ) {
+        if self.is_spot() {
+            safe_cex_engine::unsupported_venue_action(cx, command);
+            return;
+        }
         match action {
             safe_cex_engine::VenueAction::ReadPositions => self.read_positions(cx),
             safe_cex_engine::VenueAction::FetchClosedPnl {

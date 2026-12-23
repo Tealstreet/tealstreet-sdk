@@ -181,3 +181,32 @@ test('OKX independent raw HTTP proof checks HMAC, credentials, freshness, native
     }
   }
 });
+
+test('OKX Spot request parity scopes the native history and account reads in both environments', () => {
+  for (const name of ['okxspot', 'okxdemospot']) {
+    const demo = name === 'okxdemospot';
+    const venue = venueOf(name);
+    const timestamp = new Date().toISOString();
+    const host = demo ? 'openapi.okx.com' : 'www.okx.com';
+    const get = (path) => ({
+      method: 'GET', url: `https://${host}${path}`,
+      headers: {
+        'OK-ACCESS-KEY': 'replay-key',
+        'OK-ACCESS-PASSPHRASE': 'replay-passphrase',
+        'OK-ACCESS-TIMESTAMP': timestamp,
+        'OK-ACCESS-SIGN': createHmac('sha256', 'replay-secret').update(timestamp + 'GET' + path).digest('base64'),
+        ...(demo ? { 'x-simulated-trading': '1' } : {}),
+      },
+    });
+    assert.doesNotThrow(() => venue.validateRequest(get('/api/v5/account/balance')));
+    for (const endpoint of ['fills', 'orders-history', 'orders-history-archive']) {
+      const path = `/api/v5/trade/${endpoint}?instType=SPOT&instId=BTC-USDT`;
+      assert.doesNotThrow(() => venue.validateRequest(get(path)));
+      assert.throws(() => venue.validateRequest(get(path.replace('SPOT', 'SWAP'))), /instrument type/);
+    }
+    assert.throws(() => venue.validateRequest(get('/api/v5/account/positions')), /Position read/);
+    const request = get('/api/v5/account/balance');
+    request.headers['x-simulated-trading'] = demo ? '0' : '1';
+    assert.throws(() => venue.validateRequest(request), /simulated-trading/);
+  }
+});

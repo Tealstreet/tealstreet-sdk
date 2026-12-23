@@ -155,6 +155,8 @@ const secondaryReadHeaders: Partial<Record<ExchangeName, string>> = {
   paper: 'X-BAPI-API-KEY',
   okx: 'OK-ACCESS-KEY',
   okxeu: 'OK-ACCESS-KEY',
+  okxspot: 'OK-ACCESS-KEY',
+  okxdemospot: 'OK-ACCESS-KEY',
   okxdemo: 'OK-ACCESS-KEY',
   okxeudemo: 'OK-ACCESS-KEY',
   phemex: 'X-PHEMEX-ACCESS-TOKEN',
@@ -220,6 +222,8 @@ export const assertEngineAccountRouting = (options: ExchangeOptions, exchange?: 
     [
       'okx',
       'okxeu',
+      'okxspot',
+      'okxdemospot',
       'okxdemo',
       'okxeudemo',
       'bitget',

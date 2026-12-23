@@ -836,7 +836,7 @@ impl InitRefusalReasonClass {
                         "bybit" | "bybitinverse" | "bybitspot" | "bybitdemo",
                         Some(10003 | 10010)
                     ) | (
-                        "okx" | "okxeu" | "okxdemo" | "okxeudemo",
+                        "okx" | "okxeu" | "okxdemo" | "okxeudemo" | "okxspot" | "okxdemospot",
                         Some(50110 | 50111)
                     )
                 );
@@ -1136,7 +1136,14 @@ mod tests {
                 &[10003, 10010][..],
             ),
             (
-                &["okx", "okxeu", "okxdemo", "okxeudemo"][..],
+                &[
+                    "okx",
+                    "okxeu",
+                    "okxdemo",
+                    "okxeudemo",
+                    "okxspot",
+                    "okxdemospot",
+                ][..],
                 &[50110, 50111][..],
             ),
         ] {

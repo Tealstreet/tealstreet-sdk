@@ -750,7 +750,7 @@ pub fn supported(venue: &str) -> bool {
         "hyperliquid" | "hyperliquidspot" => true,
 
         #[cfg(feature = "okx")]
-        "okx" | "okxeu" | "okxdemo" | "okxeudemo" => true,
+        "okx" | "okxeu" | "okxdemo" | "okxeudemo" | "okxspot" | "okxdemospot" => true,
         _ => false,
     }
 }
@@ -2848,7 +2848,7 @@ pub fn build_with_signer_in_context<T: Visit>(
             finish(visitor, policy, startup, engine)
         }
         #[cfg(feature = "okx")]
-        "okx" | "okxeu" | "okxdemo" | "okxeudemo" => {
+        "okx" | "okxeu" | "okxdemo" | "okxeudemo" | "okxspot" | "okxdemospot" => {
             if options.key.as_ref().is_some_and(|s| !s.is_empty())
                 || options.secret.as_ref().is_some_and(|s| !s.is_empty())
                 || options.passphrase.is_some()
@@ -2866,17 +2866,25 @@ pub fn build_with_signer_in_context<T: Visit>(
             {
                 return Err(invalid("Engine signing provider is required"));
             }
-            let mut engine = Engine::boxed(
-                Okx::new(OkxOptions {
-                    read_credentials: identities.secondary,
-                    testnet: options.testnet || venue.ends_with("demo"),
-                    eea: venue.starts_with("okxeu"),
-                    public_data_only: options.public_data_only,
-                    credentials: identities.primary,
-                    broker_id: options.extra.take().and_then(|extra| extra.okx_broker_id),
-                }),
-                entropy,
-            )?;
+            let spot = matches!(venue, "okxspot" | "okxdemospot");
+            if venue == "okxspot" && options.testnet {
+                return Err(invalid("Use okxdemospot for OKX Spot demo trading"));
+            }
+            let config = OkxOptions {
+                read_credentials: identities.secondary,
+                testnet: venue == "okxdemospot"
+                    || (!spot && (options.testnet || venue.ends_with("demo"))),
+                eea: venue.starts_with("okxeu"),
+                public_data_only: options.public_data_only,
+                credentials: identities.primary,
+                broker_id: options.extra.take().and_then(|extra| extra.okx_broker_id),
+            };
+            let venue = if spot {
+                Okx::new_spot(config)
+            } else {
+                Okx::new(config)
+            };
+            let mut engine = Engine::boxed(venue, entropy)?;
             engine.set_signer(signer)?;
             finish(visitor, policy, startup, engine)
         }

@@ -35,6 +35,8 @@ pub(super) const ORDER_METADATA: &[(&str, bool, bool)] = &[
     ("okxdemo", true, false),
     ("okxeu", true, false),
     ("okxeudemo", true, false),
+    ("okxspot", false, false),
+    ("okxdemospot", false, false),
     ("woo", true, true),
     ("woofi", true, false),
     ("coinbasespot", false, true),

@@ -197,6 +197,7 @@ struct Trade {
 #[serde(rename_all = "camelCase", default)]
 struct FillRow<'a> {
     inst_id: &'a str,
+    inst_type: &'a str,
     trade_id: &'a str,
     bill_id: &'a str,
     ord_id: &'a str,
@@ -225,6 +226,8 @@ struct FillRow<'a> {
 #[serde(rename_all = "camelCase", default)]
 struct OrderRow<'a> {
     inst_id: &'a str,
+    td_mode: &'a str,
+    tgt_ccy: &'a str,
     ord_id: &'a str,
     side: &'a str,
     ord_type: &'a str,
@@ -463,7 +466,9 @@ impl Okx {
         }
         let public = matches!(query, Query::PublicTrades { .. });
         let keyless = self.credentials.is_none() && !public;
-        let empty_fills = matches!(&query, Query::Fills { symbol: None, .. });
+        // Swaps keep the TypeScript reader's symbol-scoped fills. Spot has no income ledger
+        // to name the traded symbols, so its account-wide read must reach the venue.
+        let empty_fills = !self.is_spot() && matches!(&query, Query::Fills { symbol: None, .. });
         let open_window = matches!(
             &query,
             Query::Fills {
@@ -606,7 +611,9 @@ impl Okx {
         }
         let inst_type = instrument
             .as_deref()
-            .map_or("SWAP", |id| self.instrument_type(id));
+            .map_or(self.instrument_types()[0].as_str(), |id| {
+                self.instrument_type(id)
+            });
         let next_type = self.options.eea && instrument.is_none();
         let completion = match ReadCompletion::from_context(cx, command, root.clone()) {
             Ok(completion) => completion,
@@ -754,7 +761,7 @@ impl Okx {
             endpoint: "/api/v5/trade/order",
             symbol: Some(symbol),
             instrument: Some(instrument),
-            inst_type: "SWAP",
+            inst_type: self.instrument_types()[0].as_str(),
             next_type: false,
             archive_orders: false,
             order_id: None,
@@ -814,7 +821,8 @@ impl Okx {
             }
             let row: crate::wire::OrderRow<'_> = serde_json::from_str(rows[0].get())
                 .map_err(|e| format!("Malformed OKX lookup row: {e}"))?;
-            if Some(row.inst_id) != r.instrument.as_deref()
+            if !self.cash_order(row.td_mode)
+                || Some(row.inst_id) != r.instrument.as_deref()
                 || Some(row.cl_ord_id) != r.lookup.as_deref()
             {
                 return Err("OKX lookup identity mismatch".into());
@@ -836,7 +844,7 @@ impl Okx {
             if row.ord_id.is_empty()
                 || !matches!(row.side, "buy" | "sell")
                 || amount <= 0.0
-                || filled_native > amount
+                || (filled_native > amount && !(self.is_spot() && row.tgt_ccy == "quote_ccy"))
             {
                 return Err("Invalid OKX lookup order".into());
             }
@@ -867,6 +875,11 @@ impl Okx {
                 0.0
             } else {
                 parse(reference_text)?
+            };
+            let amount = if self.is_spot() {
+                crate::spot::order_size(amount, filled_native, row.tgt_ccy, reference)
+            } else {
+                amount
             };
             let filled = self.contracts_to_base(cx, market, filled_native, reference);
             let remaining_native = (amount - filled_native).max(0.0);
@@ -981,6 +994,9 @@ impl Okx {
                     return;
                 };
                 r.cursor(row.bill_id);
+                if self.is_spot() && !matches!(row.inst_type, "" | "SPOT") {
+                    return;
+                }
                 let Some(m) = cx
                     .store
                     .market_by_id(row.inst_id)
@@ -1001,7 +1017,7 @@ impl Okx {
                 } else {
                     time * 1000.0
                 };
-                if r.symbol.as_deref() != Some(m.symbol.as_str())
+                if r.symbol.as_deref().is_some_and(|symbol| symbol != m.symbol)
                     || !matches!(row.side, "buy" | "sell")
                     || !r.within(time_ms)
                     || r.order_id
@@ -1016,14 +1032,18 @@ impl Okx {
                 }
                 let id = text(row.trade_id).or_else(|| text(row.bill_id));
                 let timestamp = fill_seconds(time);
-                let key = id.as_ref().map(|id| format!("id:{id}")).unwrap_or_else(|| {
-                    // Keep the existing fallback identity at whole-second precision.
-                    let identity_timestamp = timestamp.floor();
-                    format!(
-                        "{}:{identity_timestamp}:{price}:{qty}:{}",
-                        order_id, row.side
-                    )
-                });
+                // OKX trade IDs are unique per instrument, and a Spot read spans instruments.
+                let key = id
+                    .as_ref()
+                    .map(|id| format!("id:{}:{id}", row.inst_id))
+                    .unwrap_or_else(|| {
+                        // Keep the existing fallback identity at whole-second precision.
+                        let identity_timestamp = timestamp.floor();
+                        format!(
+                            "{}:{}:{identity_timestamp}:{price}:{qty}:{}",
+                            row.inst_id, order_id, row.side
+                        )
+                    });
                 let execution = Execution {
                     id,
                     timestamp,
@@ -1052,6 +1072,9 @@ impl Okx {
                     return;
                 };
                 r.cursor(row.ord_id);
+                if !self.cash_order(row.td_mode) {
+                    return;
+                }
                 let Some(time) = positive(row.c_time) else {
                     return;
                 };
@@ -1074,6 +1097,16 @@ impl Okx {
                 // Preserve the reported total in its direction; do not infer gross fee/rebate splits.
                 let fee = row.fee.and_then(parse_decimal);
                 let rebate = fee.filter(|value| *value > 0.0);
+                let reference = positive(row.avg_px)
+                    .or_else(|| positive(row.px))
+                    .unwrap_or(0.0);
+                let amount = num::parse(row.sz);
+                let filled = num::parse(row.acc_fill_sz);
+                let amount = if self.is_spot() {
+                    crate::spot::order_size(amount, filled, row.tgt_ccy, reference)
+                } else {
+                    amount
+                };
                 let order = HistoricalOrder {
                     id: row.ord_id.into(),
                     symbol: m.symbol.clone(),
@@ -1090,22 +1123,8 @@ impl Okx {
                     },
                     price: positive(row.px),
                     average_price: positive(row.avg_px),
-                    amount: self.contracts_to_base(
-                        cx,
-                        m,
-                        num::parse(row.sz),
-                        positive(row.avg_px)
-                            .or_else(|| positive(row.px))
-                            .unwrap_or(0.0),
-                    ),
-                    filled: self.contracts_to_base(
-                        cx,
-                        m,
-                        num::parse(row.acc_fill_sz),
-                        positive(row.avg_px)
-                            .or_else(|| positive(row.px))
-                            .unwrap_or(0.0),
-                    ),
+                    amount: self.contracts_to_base(cx, m, amount, reference),
+                    filled: self.contracts_to_base(cx, m, filled, reference),
                     reduce_only: matches!(
                         row.reduce_only,
                         Some(Bool::Flag(true) | Bool::Text("true"))
@@ -1302,7 +1321,9 @@ impl Okx {
                 r.inst_type = r
                     .instrument
                     .as_deref()
-                    .map_or("SWAP", |id| self.instrument_type(id));
+                    .map_or(self.instrument_types()[0].as_str(), |id| {
+                        self.instrument_type(id)
+                    });
                 r.next_type = self.options.eea && r.instrument.is_none();
                 r.after = None;
                 r.oldest = None;

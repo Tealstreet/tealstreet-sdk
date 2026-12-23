@@ -28,7 +28,7 @@ import { finishOkxRequest, isOkxPublicSigningRequest, isOkxUnsignedSigningReques
 
 const BINANCE = new Set<ExchangeName>(['binance', 'binancepm', 'binanceinverse', 'binancespot', 'binanceoptions']);
 const BYBIT = new Set<ExchangeName>(['bybit', 'bybitinverse', 'bybitspot', 'bybitdemo', 'hyrotrader', 'paper']);
-const OKX = new Set<ExchangeName>(['okx', 'okxeu', 'okxdemo', 'okxeudemo']);
+const OKX = new Set<ExchangeName>(['okx', 'okxeu', 'okxdemo', 'okxeudemo', 'okxspot', 'okxdemospot']);
 const BITGET = new Set<ExchangeName>(['bitget', 'bitgetusdc', 'bitgetinverse']);
 
 const isMexcUnsignedRequest = (url = '') => {
@@ -317,7 +317,7 @@ export const signHostedHttp = async (
     },
     headers: okx ? {
       'Content-Type': 'application/json',
-      ...(options.testnet || name.endsWith('demo') ? { 'x-simulated-trading': 1 } : {}),
+      ...(options.testnet || name.includes('demo') ? { 'x-simulated-trading': 1 } : {}),
     } : bitget ? {
       'X-CHANNEL-API-CODE': BITGET_BROKER_ID,
       'Content-Type': 'application/json',
