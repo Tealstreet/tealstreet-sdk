@@ -24,6 +24,7 @@ use safe_cex_enforced_risk::host::owned_record::{merge_auto_stop_owned, read_aut
 use safe_cex_enforced_risk::host::state::{
     AutoStopState, HostPosition, is_full_slot_stop, is_full_stop, is_loss_stop_for, stop_trigger_of,
 };
+use safe_cex_enforced_risk::host::telemetry::FailureFields;
 use safe_cex_enforced_risk::settings::with_enforced_risk_defaults;
 use safe_cex_enforced_risk::types::{
     AutoStopOpening, BracketEntry, Candidate, GateMode, Market, Order, Position, PositionSide,
@@ -571,7 +572,7 @@ impl Replay {
                     self.timers
                         .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone()));
                 }
-                Event::ClearWarning { .. } | Event::NearLiquidation { .. } => {}
+                Event::ClearWarning { .. } | Event::NearLiquidation { .. } | Event::Record(_) => {}
             }
         }
     }
@@ -617,7 +618,10 @@ impl Replay {
             return SendResult::Failed {
                 message: error.str().to_string(),
                 may_have_taken_effect: answer.get("outcome").str() == "unknown",
-                venue_code: answer.opt("venueCode").map(|code| code.str().to_owned()),
+                fields: FailureFields {
+                    venue_code: answer.opt("venueCode").map(|code| code.str().to_owned()),
+                    ..Default::default()
+                },
             };
         }
         let placed: Vec<String> = answer

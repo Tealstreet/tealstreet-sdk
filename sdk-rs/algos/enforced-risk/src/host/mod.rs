@@ -10,3 +10,4 @@ pub mod messages;
 pub mod opening;
 pub mod owned_record;
 pub mod state;
+pub mod telemetry;
