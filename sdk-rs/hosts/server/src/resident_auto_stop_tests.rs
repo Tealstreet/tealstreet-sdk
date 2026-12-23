@@ -768,15 +768,16 @@ async fn a_rejected_stop_backs_off_instead_of_retrying_every_round() {
 
 #[tokio::test]
 async fn blofin_duplicate_whole_stop_waits_for_the_slot_to_be_seen_free() {
+    use safe_cex_enforced_risk::host::maintainer::PUT_BACK_MS;
     let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
     let previous = executor::set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
-    for visible_at_refusal in [true, false] {
+    for visible_before_refusal in [true, false] {
         let mut world = world();
         let trader_stop = full_stop_at("91", 57_000.0);
         {
             let mut store = world.venue.store.borrow_mut();
             store.venue = "blofin".into();
-            if visible_at_refusal {
+            if visible_before_refusal {
                 store.orders = vec![trader_stop.clone()];
             }
         }
@@ -785,12 +786,18 @@ async fn blofin_duplicate_whole_stop_waits_for_the_slot_to_be_seen_free() {
         }));
         world.resident.deliver(&delivery(1, true));
         world.resident.round(true).await;
-        if visible_at_refusal {
-            assert!(world.venue.sent.borrow().is_empty());
+        if visible_before_refusal {
+            // nothing is sent beside the trader's own whole stop (TEAL-939)
             clock.0.set(
                 clock.0.get() + safe_cex_enforced_risk::host::state::OWNERSHIP_GIVE_UP_MS + 1.0,
             );
-            world.resident.rechecks.retain(|_, at| *at > clock.0.get());
+            world.resident.round(true).await;
+            assert!(world.venue.sent.borrow().is_empty());
+            // it leaves the list while it still rests at the venue
+            world.venue.store.borrow_mut().orders.clear();
+            world.resident.round(true).await;
+            clock.0.set(clock.0.get() + PUT_BACK_MS + 200.0);
+            world.resident.rechecks.clear();
             world.resident.round(true).await;
         }
         assert_eq!(world.placed().len(), 1);
@@ -822,6 +829,8 @@ async fn blofin_duplicate_whole_stop_waits_for_the_slot_to_be_seen_free() {
             .unwrap()
             .orders_stale = false;
         *world.venue.answer.borrow_mut() = None;
+        world.resident.round(true).await;
+        clock.0.set(clock.0.get() + PUT_BACK_MS + 200.0);
         world.resident.round(true).await;
         assert_eq!(world.placed().len(), 2, "resume once the slot is free");
     }
@@ -922,7 +931,7 @@ async fn replay_blofin_reconnect_relist(clock: &Clock, refused_at: f64, canceled
 }
 
 #[tokio::test]
-async fn blofin_whole_take_profit_holds_the_duplicate_stop_across_relists() {
+async fn blofin_places_a_sized_stop_beside_a_whole_take_profit() {
     let start = 1_000_000.0;
     let clock = Rc::new(Clock(Cell::new(start)));
     let previous = executor::set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
@@ -935,10 +944,19 @@ async fn blofin_whole_take_profit_holds_the_duplicate_stop_across_relists() {
         store.account_orders_read_at = Some(start - 20.0);
         store.orders = vec![take_profit];
     }
-    *world.venue.answer.borrow_mut() = Some(Box::new(hosted_blofin_refusal));
     world.resident.deliver(&delivery(1, true));
     world.resident.round(true).await;
-    assert_eq!(world.placed().len(), 1);
+    let amounts = |world: &World| -> Vec<f64> { world.placed().iter().map(|o| o.amount).collect() };
+    assert_eq!(amounts(&world), vec![0.1], "BloFin refuses a whole one");
+    {
+        // the stop shows under its pair's row id
+        let placed = world.placed().remove(0);
+        let mut store = world.venue.store.borrow_mut();
+        let mut own = full_stop_at("auto-1__stop_loss", 0.0);
+        (own.price, own.amount, own.remaining) =
+            (placed.trigger_price.unwrap(), placed.amount, placed.amount);
+        store.orders.push(own);
+    }
 
     // BloFin relists pending orders every 10 s; the take profit still fills the slot.
     let change = Change {
@@ -951,20 +969,23 @@ async fn blofin_whole_take_profit_holds_the_duplicate_stop_across_relists() {
         world.resident.round(world.resident.wakes(&change)).await;
     }
     assert_eq!(
-        world.placed().len(),
+        world.venue.sent.borrow().len(),
         1,
-        "a whole take profit fills the slot"
+        "its own sized stop is kept"
     );
 
     clock.0.set(clock.0.get() + 10_000.0);
     {
         let mut store = world.venue.store.borrow_mut();
-        store.orders.clear();
+        store.orders.remove(0);
         store.account_orders_read_at = Some(clock.0.get());
     }
-    *world.venue.answer.borrow_mut() = None;
-    world.resident.round(world.resident.wakes(&change)).await;
-    assert_eq!(world.placed().len(), 2, "resume once the slot is free");
+    world.resident.round(true).await;
+    assert_eq!(
+        amounts(&world),
+        vec![0.1, 0.0],
+        "a whole stop once the slot is free"
+    );
     executor::set_current(previous);
 }
 

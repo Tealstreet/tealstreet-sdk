@@ -621,6 +621,10 @@ returns unknown with an expired message, without inventing a notSent proof.
 Retirement fences new legs and drops stale outcomes; already handed-off work
 remains uncertain. An aborted/abandoned nuke settles unknown on
 its captured output, never another owner's registration.
+One exception to that limit (TEAL-1034): cancels of the stopped algos' own orders that only
+remove risk get 15 more seconds and at most three tries. Every new send in a nuke must use
+`AccountPort::command`; never route one through `cancel_own_orders`. Contract: `DESIGN.md`
+"Cleanup after a nuke's limit".
 
 Pre-dispatch order refusals emit journal-only INFO `order.pre_dispatch_refused`.
 Its closed reason class, catalog-validated venue (or null) and closed operation
