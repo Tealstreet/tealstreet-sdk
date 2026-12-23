@@ -141,6 +141,18 @@ that cannot prove a read answers `Failed` and keeps both. With `arriving_by_id` 
 current order list shows the side as covered without it, at the auto price or nearer; the web cancels on the acknowledgement.
 Untested on a live account.
 
+**Where a stop is moved by placing a new one (Hyperliquid, Bitrue), an accepted answer never proves the new one rests**
+(TEAL-1087): Hyperliquid answers the same for a stop that fires at once and is never listed. The old stop is cancelled only once
+the order list shows the new one, by its id, its client id, or its price and size. Not shown 10 s after the send on a current
+list, the old stop stays, one warning is shown, and nothing more is sent for that price and size; a changed target may send again,
+at most `MAX_UNSEEN_REPLACEMENTS` per old stop. A late one still settles it. A new stop farther than both the old one and the auto
+price, or covering less than the smaller of the old stop and the position, never takes its place, and a cancel still owed is
+dropped if the new stop is gone. A host with `arriving_by_id` follows the same path on Coinbase too, takes a row by its price only
+when it already knows it as its own, and cancels only on a current order list (`replacement_covers`).
+
+A move the venue accepted and that never shows is told as well (TEAL-1080): 15 s after the side's stop is first seen past the auto
+price with nothing left to send (`Event::CheckPastLossAfter`), it warns `auto_stop_past` and retries like a failed move.
+
 A resting entry's stop never holds up the position's own (TEAL-1076). `AutoStopState::is_resting_entry_stop` is the one test
 for such a row, not `parent_id`: KuCoin lists it as `<entry>__stop_loss` with the entry's client id, Hyperliquid as a sized stop
 with our tag that names no entry, so every own sized stop there counts while an own entry rests. The entry counts while it is

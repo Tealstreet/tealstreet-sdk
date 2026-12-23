@@ -131,7 +131,7 @@ pub const AUTO_STOP_LIMIT_CANCEL_DEFAULT: &str = "Cancel your stop-limit on {{sy
 /// Every message the crate can emit, as `(key, English default)`. The English is the web's
 /// `riskText` default; `en/trade.json` holds it only for keys the SDK wrote (the Auto SL distance
 /// copy, TEAL-737 and TEAL-844, and the TEAL-736 bounds). Other locales translate these keys.
-pub const RUNTIME_MESSAGES: [(&str, &str); 43] = [
+pub const RUNTIME_MESSAGES: [(&str, &str); 44] = [
     AUTO_STOP_DISTANCE_CAP,
     (NOT_SENT.0, NOT_SENT.1),
     (AUTO_MARKET.0, AUTO_MARKET.1),
@@ -169,6 +169,7 @@ pub const RUNTIME_MESSAGES: [(&str, &str); 43] = [
     (AUTO_CANCEL_FAILED.0, AUTO_CANCEL_FAILED.1),
     (AUTO_MOVE_FAILED.0, AUTO_MOVE_FAILED.1),
     (AUTO_MOVE_UNANSWERED.0, AUTO_MOVE_UNANSWERED.1),
+    (AUTO_STOP_PAST.0, AUTO_STOP_PAST.1),
     (AUTO_PART_UNCOVERED.0, AUTO_PART_UNCOVERED.1),
     (AUTO_STOP_TOO_LARGE.0, AUTO_STOP_TOO_LARGE.1),
     (AUTO_LEFTOVER_STOP.0, AUTO_LEFTOVER_STOP.1),
@@ -316,6 +317,10 @@ const AUTO_LEFTOVER_STOP_MANUAL: Entry = (
 const AUTO_MOVE_UNANSWERED: Entry = (
     "trade.enforced-risk-runtime-auto-move-unanswered",
     "the exchange did not answer in time",
+);
+const AUTO_STOP_PAST: Entry = (
+    "trade.enforced-risk-runtime-auto-stop-past",
+    "{{symbol}} {{side}}: the stop is past your max loss and has not moved to {{price}}.",
 );
 const AUTO_TRADER_FULL_STOP_PAST: Entry = (
     "trade.enforced-risk-runtime-auto-trader-full-stop-past",
@@ -638,6 +643,19 @@ pub fn auto_move_unanswered() -> RuntimeMessage {
     entry(AUTO_MOVE_UNANSWERED)
 }
 
+/// TS: riskMessages.autoStopPast.
+pub fn auto_stop_past(symbol: &str, side: PositionSide, price: f64) -> RuntimeMessage {
+    runtime(
+        AUTO_STOP_PAST.0,
+        AUTO_STOP_PAST.1,
+        [
+            ("symbol", text(symbol)),
+            ("side", risk_side(side).into()),
+            ("price", Param::Number(price)),
+        ],
+    )
+}
+
 /// TS: riskMessages.autoTraderFullStopPast.
 pub fn auto_trader_full_stop_past(price: f64) -> RuntimeMessage {
     runtime(
@@ -775,6 +793,7 @@ mod tests {
             auto_cancel_failed("S", side, 1.0, reason()),
             auto_move_failed("S", side, 1.0, reason()),
             auto_move_unanswered(),
+            auto_stop_past("S", side, 1.0),
             auto_part_uncovered("S", side, 0.1, 0.3, reason()),
             auto_stop_too_large("S", side, reason()),
             auto_leftover_stop("S", side, 1.0, reason()),
