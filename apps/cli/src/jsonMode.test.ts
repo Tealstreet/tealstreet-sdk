@@ -36,4 +36,20 @@ describe('jsonExitCode', () => {
       write.mockRestore();
     }
   });
+
+  it('is 129 for a hangup that ended the run before its document, as the default action was', async () => {
+    const write = writes();
+    try {
+      const unfinished = await fresh();
+      expect(unfinished.jsonHangupExitCode()).toBe(129);
+      const failed = await fresh();
+      await failed.emitJson({ ok: false, code: 'INTERNAL_ERROR' });
+      expect(failed.jsonHangupExitCode()).toBe(1);
+      const passed = await fresh();
+      await passed.emitJson({ ok: true });
+      expect(passed.jsonHangupExitCode()).toBe(0);
+    } finally {
+      write.mockRestore();
+    }
+  });
 });

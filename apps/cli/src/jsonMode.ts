@@ -14,6 +14,8 @@ let emittedFailed = false;
 export const isJsonDocumentEmitted = () => documentEmitted;
 /** The exit a run owes once its stdout is gone: a failure document already out still fails it. */
 export const jsonExitCode = () => (documentEmitted && emittedFailed ? 1 : 0);
+// A hangup that ends a run before its document reports the signal, as the default action did.
+export const jsonHangupExitCode = () => (documentEmitted ? jsonExitCode() : 129);
 
 /**
  * The one document a `--json` run writes to stdout. Never routed through

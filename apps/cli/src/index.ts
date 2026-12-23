@@ -30,7 +30,7 @@ import { formatAccountKeyLine } from './account-key-display';
 import { cleanupStaleUpdate } from './windows-update';
 import { fireCheckin } from './checkin';
 import { getAuthState, login, logout, showAuthStatus } from './auth';
-import { emitJsonAndExit, enterJsonMode, isJsonMode, jsonExitCode } from './jsonMode';
+import { emitJsonAndExit, enterJsonMode, isJsonMode, jsonExitCode, jsonHangupExitCode } from './jsonMode';
 import {
   endOnDeadTerminal,
   endQuietlyOnClosedOutput,
@@ -103,7 +103,7 @@ process.on('uncaughtException', (error: Error) => {
   void flushCliSentry().finally(() => process.exit(1));
 });
 
-endQuietlyOnClosedOutput(() => (JSON_MODE ? jsonExitCode() : 0));
+endQuietlyOnClosedOutput((hangup) => (JSON_MODE ? (hangup ? jsonHangupExitCode() : jsonExitCode()) : 0));
 
 process.on('unhandledRejection', (reason: unknown) => {
   if (isDeadTerminalError(reason)) return endOnDeadTerminal();

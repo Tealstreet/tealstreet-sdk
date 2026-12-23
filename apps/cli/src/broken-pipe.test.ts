@@ -95,11 +95,13 @@ describe('a terminal that went away', () => {
   it('takes a hangup, and every later one, through the same stop instead of the default kill', async () => {
     const signals = new EventEmitter();
     const exits: number[] = [];
+    const hangups: boolean[] = [];
     endQuietlyOnClosedOutput(
-      () => 0,
+      (hangup) => (hangups.push(hangup), 0),
       [],
       (code) => void exits.push(code),
       signals,
+      true,
     );
     const stop = vi.fn(() => new Promise((resolve) => setTimeout(resolve, 5)));
     onTerminalGone(stop);
@@ -107,7 +109,21 @@ describe('a terminal that went away', () => {
     signals.emit('SIGHUP');
     expect(signals.listenerCount('SIGHUP')).toBe(1);
     await vi.waitFor(() => expect(exits).toEqual([0]));
+    // The run's code is told a hangup ended it, so an unfinished --json run can exit 129.
+    expect(hangups).toEqual([true]);
     expect(stop).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves a run without a terminal to the inherited SIGHUP action, as nohup sets it', () => {
+    const signals = new EventEmitter();
+    endQuietlyOnClosedOutput(
+      () => 0,
+      [],
+      () => {},
+      signals,
+      false,
+    );
+    expect(signals.listenerCount('SIGHUP')).toBe(0);
   });
 
   it('exits even when a stop throws or never settles', async () => {

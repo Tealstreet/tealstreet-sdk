@@ -7,13 +7,24 @@ import { afterEach, expect, it } from 'vitest';
 // TEALSTREET-CLI-A/B end to end, in a real pty: Python's `pty` drives it because Node has none.
 const hasPython = spawnSync('python3', ['-c', 'import pty'], { encoding: 'utf8' }).status === 0;
 
-// Starts the fixture on a pty; `hangup` closes the terminal and sends SIGHUP twice while the
-// chase is stopping, `crash` keeps the terminal open. Prints the fixture's exit code.
+// Starts the fixture on a pty; `crash` keeps the terminal open, every other mode closes it and
+// sends SIGHUP twice. `gnu-nohup` runs it under the system nohup, which also moves stdin off the
+// terminal; `bsd-nohup` does what macOS nohup does instead: ignore SIGHUP and redirect only
+// stdout and stderr, leaving stdin on the terminal. Prints the fixture's exit code.
 const DRIVER = String.raw`
 import os, pty, select, signal, sys, time
 fixture, log, mode = sys.argv[1:4]
 pid, fd = pty.fork()
 if pid == 0:
+    os.chdir(os.path.dirname(log))
+    if mode == 'gnu-nohup':
+        os.execvp('nohup', ['nohup', 'bun', fixture, log, 'detached'])
+    if mode == 'bsd-nohup':
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        out = os.open('nohup.out', os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        os.dup2(out, 1)
+        os.dup2(out, 2)
+        os.execvp('bun', ['bun', fixture, log, 'detached'])
     os.execvp('bun', ['bun', fixture, log, mode])
 def drain(seconds):
     end = time.time() + seconds
@@ -29,7 +40,7 @@ deadline = time.time() + 15
 while not ready() and time.time() < deadline:
     drain(0.05)
 drain(0.2)
-if mode == 'hangup':
+if mode != 'crash':
     os.close(fd)
     os.kill(pid, signal.SIGHUP)
     time.sleep(0.1)
@@ -53,7 +64,7 @@ afterEach(() => {
   dir = undefined;
 });
 
-const run = (mode: 'hangup' | 'crash') => {
+const run = (mode: 'hangup' | 'crash' | 'gnu-nohup' | 'bsd-nohup') => {
   dir = mkdtempSync(join(tmpdir(), 'terminal-gone-'));
   const log = join(dir, 'log');
   const result = spawnSync(
@@ -74,6 +85,8 @@ it.skipIf(!hasPython)(
     const { status, lines } = run('hangup');
     expect(status).toBe(0);
     expect(lines.filter((line) => line.startsWith('sentry-event'))).toEqual([]);
+    // The raw-mode failure reached the crash handlers, so Sentry's filter was exercised.
+    expect(lines).toContain('terminal-error');
     expect(lines.filter((line) => line !== 'terminal-error')).toEqual([
       'ready',
       'chase-stopping',
@@ -91,6 +104,18 @@ it.skipIf(!hasPython)(
     expect(status).toBe(1);
     expect(lines.filter((line) => line.startsWith('sentry-event')).length).toBeGreaterThan(0);
     expect(lines).not.toContain('chase-stopping');
+  },
+  40_000,
+);
+
+// nohup ignores SIGHUP so a recorder or `cross-trade run` outlives the SSH session; a
+// listener would replace that ignore (review on #4560).
+it.skipIf(!hasPython).each(['gnu-nohup', 'bsd-nohup'] as const)(
+  'keeps running under %s when the terminal hangs up',
+  (mode) => {
+    const { status, lines } = run(mode);
+    expect(status).toBe(0);
+    expect(lines).toEqual(['ready', 'finished', 'exit 0']);
   },
   40_000,
 );

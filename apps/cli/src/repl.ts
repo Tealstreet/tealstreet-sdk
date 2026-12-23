@@ -2608,61 +2608,6 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
     },
   });
 
-  rl.on('line', (line) => {
-    const command = line.trim();
-
-    if (!command) {
-      rl.prompt();
-      return;
-    }
-
-    // Save command to history file (append immediately for persistence)
-    appendToHistory(command);
-
-    // Chain commands to ensure sequential processing
-    commandQueue = enqueueSessionWork(
-      commandQueue,
-      async () => {
-        if (command === 'exit' || command === 'quit') {
-          adapter.printInfo('Goodbye!');
-          if (connectionMonitor) {
-            connectionMonitor.stop();
-            connectionMonitor = null;
-          }
-          if (networkMonitor) {
-            networkMonitor.stop();
-            networkMonitor = null;
-          }
-          stopListener();
-          stopWebhookRelay();
-          stopAliasSync();
-          stopEnforcedRiskRefresh();
-          // Stop all exchanges (primary and enabled)
-          await exchangeManager.stopAll();
-          process.exit(0);
-        }
-
-        // Process command
-        await processCommand(command);
-
-        // Update prompt with latest status (symbol, price, position, connection)
-        // But NOT if we're in monitor/serve mode - those handle their own display
-        if (!isMonitorMode) {
-          rl.setPrompt(getPrompt());
-          rl.prompt();
-        }
-      },
-      (message) => adapter.printInfo(message),
-    );
-    // A command that throws must not leave the queue rejected: every later
-    // typed command and webhook would then fail without running.
-    commandQueue = commandQueue.catch((err) => {
-      if (!(err instanceof StorageSessionCancelledError)) {
-        adapter.printError(`Error: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    });
-  });
-
   // What the session stops when it ends, also when its terminal goes away under it (TEALSTREET-CLI-A/B).
   // A hung-up pty ends readline and the terminal together: both callers await this one run.
   const stopSession = stopOnce(async () => {
@@ -2687,6 +2632,48 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
     await exchangeManager.stopAll();
   });
   onTerminalGone(stopSession);
+
+  rl.on('line', (line) => {
+    const command = line.trim();
+
+    if (!command) {
+      rl.prompt();
+      return;
+    }
+
+    // Save command to history file (append immediately for persistence)
+    appendToHistory(command);
+
+    // Chain commands to ensure sequential processing
+    commandQueue = enqueueSessionWork(
+      commandQueue,
+      async () => {
+        if (command === 'exit' || command === 'quit') {
+          adapter.printInfo('Goodbye!');
+          await stopSession();
+          process.exit(0);
+        }
+
+        // Process command
+        await processCommand(command);
+
+        // Update prompt with latest status (symbol, price, position, connection)
+        // But NOT if we're in monitor/serve mode - those handle their own display
+        if (!isMonitorMode) {
+          rl.setPrompt(getPrompt());
+          rl.prompt();
+        }
+      },
+      (message) => adapter.printInfo(message),
+    );
+    // A command that throws must not leave the queue rejected: every later
+    // typed command and webhook would then fail without running.
+    commandQueue = commandQueue.catch((err) => {
+      if (!(err instanceof StorageSessionCancelledError)) {
+        adapter.printError(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
+  });
 
   rl.on('close', async () => {
     // Skip if we're recreating readline (not a real close)

@@ -236,14 +236,22 @@ Load-bearing details:
   stdout's `'error'` event, and `setRawMode failed with errno: 5` on stdin's, which has no
   listener and so reaches the crash handlers. All three call `endOnDeadTerminal`: every
   long-running mode's `onTerminalGone` stop runs (the REPL's `stopSession`, each recorder, the
-  cross-trade daemon), then the run exits with that same code, after at most 10 s. **The
-  SIGHUP listener is what lets the stops run at all**: Bun's default kills the process. Each
+  cross-trade daemon), then the run exits with that same code, after at most 10 s; a hangup
+  before a `--json` run's document exits 129, as the default action did. **The SIGHUP
+  listener is what lets the stops run at all**: Bun's default kills the process. **It is
+  installed only when stdout is a terminal**, because a listener replaces an inherited ignore:
+  `nohup` ignores SIGHUP and moves stdout off the terminal (GNU's moves stdin too; BSD's on
+  macOS leaves it), so a recorder or `cross-trade run` under `nohup` must outlive the SSH
+  session. A run whose stdout is redirected without `nohup` keeps the default and dies
+  unstopped on a hangup, as before this change. The REPL's `exit`/`quit` uses the same
+  `stopSession`. Each
   stop is shared by every caller (`stopOnce`, or the daemon's `stopping ??=`), because a
   hung-up pty also ends readline at once, and a second instant run would let its caller exit
   mid-cleanup. Sentry's own uncaught-exception integration sees the raw-mode error before the
   CLI's handler, so `beforeSend` drops it by `isDeadTerminalError`. A new long-running mode
   registers its stop there, or a dead terminal ends it unstopped. `terminal-gone.test.ts`
-  drives a pty and fails if any of the three parts is removed.
+  drives a pty and fails if any of the three parts is removed, and runs the fixture under GNU
+  `nohup` and an emulated BSD one to pin the gate.
 - **This binary runs on user machines against their own accounts**, so the
   shared restrictive Sentry `dataCollection` baseline is used, `server_name` is
   deleted, and the HTTP/fetch integrations are filtered out (`Http` plus
