@@ -31,3 +31,28 @@ Usage is in [`README.md`](README.md).
   `refusesCosignedInit` is asked before anything is sent because an init carries the API key.
 - On a resumed socket the `resume` proof is the first frame. A `4100` close released the session,
   so the next connection starts a new one.
+- A Hyperliquid account needs `applicationId`, the wallet holding the funds. With only the API wallet
+  the join succeeds and orders go out, but the balance, orders and positions never arrive.
+
+## The npm package (`npm/`)
+
+`npm/` packs the COSIGNED client for apps outside this repo. It holds packaging only: client changes
+go in `src/cosigned/`. It sits inside this package because Copybara carries listed package
+directories, and a new `packages/*` one would be outside the slice.
+
+```bash
+GH_TOKEN=$(gh auth token) node npm/build.mjs [--newest-wasm]  # dist/*.tgz, with its file list
+node --import tsx npm/test-consumer.mts [--chrome <path>]     # installs it outside the repo
+```
+
+- **Released wasm, never a local build.** The build takes the `rust-beta-wasm-*` release whose inputs
+  match this checkout and verifies each file against its pin. `--newest-wasm` is for tests only.
+- **Adding a venue:** add its wasm family to `VENUES` in `npm/build.mjs`, a row to the README's venue
+  table, and a live test. Each is its own import, so an app's build holds only the venues it uses;
+  every packaged venue is still downloaded by `npm install`.
+- **Node built-ins are empty stubs**, which Hyperliquid never reaches. Check a new venue's signing in
+  a real browser: neither the type check nor the build notices a stub that is called.
+- `check-pack.mjs` refuses unexpected files, source maps, credentials, private hosts and any
+  dependency.
+- **There is no publish job.** Publishing, the name and the licence are Sam's call. When it is
+  approved, follow the tag release in `packages/exchange-mcp/CLAUDE.md`.
