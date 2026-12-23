@@ -512,13 +512,14 @@ const maintainerCase = async (rng: Rng) => {
       loaded: { positions: true, positionsComplete: true, orders: true },
     },
   };
-  const book = () => {
-    const read = buildBook({ ...spec, positions: engine.store.positions, orders: engine.store.orders } as never);
-    // the maintainer plans on `bookAsRead` (TEAL-843); a loaded account's two books are one
-    return { market, book: read, bookAsRead: read } as const;
-  };
+  // `readEnforcedRiskBookForEngine`'s field: NX #12045 renamed `book` to `bookAsRead`
+  const book = () =>
+    ({
+      market,
+      bookAsRead: buildBook({ ...spec, positions: engine.store.positions, orders: engine.store.orders } as never),
+    }) as const;
   const priced = () => {
-    const result = autoStopPrice(book().book, side);
+    const result = autoStopPrice(book().bookAsRead, side);
     return result.kind === 'price' ? result.price : scene.center * (1 + lossSign(side) * 0.02);
   };
   const owned = rng.chance(0.4) ? { fresh: true } : rng.chance(0.5) ? undefined : { ids: {}, fresh: true };

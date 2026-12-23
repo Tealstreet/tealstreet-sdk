@@ -2900,10 +2900,13 @@ mod tests {
                 ) || any(&OKX, venue),
                 order_read_covers: any(
                     &[
+                        "apexomni",
+                        "asterdex",
                         "binance",
                         "binancepm",
                         "binanceinverse",
                         "binancespot",
+                        "binanceoptions",
                         "bingx",
                         "bitget",
                         "bitgetinverse",
