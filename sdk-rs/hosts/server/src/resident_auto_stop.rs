@@ -42,6 +42,9 @@ use safe_cex_engine::error::{Outcome, VenueError};
 use safe_cex_engine::model::{self as engine, CancelOrderRef, PlaceOrderOpts};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tealstreet_events::v1::{
+    AccountBody, PositionSide as EventPositionSide, RiskAutoStopFailedT0, RiskAutoStopFailedT1, T1,
+};
 use tokio::sync::mpsc;
 
 /// Memory-key lifetime (`m` = `lifetime\0k`): one per resident maintainer.
@@ -337,6 +340,32 @@ fn may_have_taken_effect(error: &VenueError) -> bool {
     !matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected))
 }
 
+// `risk.autoStop.failed` reasons (TEAL-984), closed in the events crate: the engine proved the
+// stop unsent, the venue refused it, or its answer leaves it unknown (its side held, the stop
+// perhaps resting).
+use tealstreet_events::v1::{
+    AUTO_STOP_NOT_SENT as NOT_SENT, AUTO_STOP_UNCONFIRMED as UNCONFIRMED,
+    AUTO_STOP_VENUE_REJECTED as VENUE_REJECTED,
+};
+
+fn failure_reason(error: &VenueError) -> &'static str {
+    if may_have_taken_effect(error) {
+        UNCONFIRMED
+    } else if error.outcome == Some(Outcome::NotSent) {
+        NOT_SENT
+    } else {
+        VENUE_REJECTED
+    }
+}
+
+/// The position a stop of this side protects.
+fn position_side(stop: engine::OrderSide) -> EventPositionSide {
+    match stop {
+        engine::OrderSide::Sell => EventPositionSide::Long,
+        engine::OrderSide::Buy => EventPositionSide::Short,
+    }
+}
+
 /// The policy copy the resident keeps: the highest revision delivered.
 struct Policy {
     revision: u64,
@@ -629,12 +658,22 @@ pub(crate) struct Resident {
     taken_on: BTreeSet<(String, String, &'static str)>,
     /// The holds record change last sent to live holders (`auto-stop-owned`); None resends.
     published: Option<u64>,
+    /// Sends a `risk.*` event body to the user's hub (TEAL-984, `AlgoNotify::push_event`).
+    risk: Box<dyn Fn(AccountBody)>,
+    /// Sides whose `risk.autoStop.failed` went out: once per side until a stop of it rests or it
+    /// goes flat (`REALTIME_EVENTS_v1` §6.4), so a retrying side never pushes every attempt.
+    failed: Alerted,
     /// The account's private connection.
     connection: Box<dyn Fn() -> Connection>,
     /// Clients' whole orders heard of and not noted yet, and those noted and not answered yet.
     whole_order_notes: Vec<WholeOrdersNote>,
     whole_orders: BTreeMap<u64, WholeOrdersInFlight>,
 }
+
+/// Alerted sides, by symbol and whether the side is long, each with the ids of the owned stops
+/// already working on it when it failed: only a stop not among them re-arms it, so a refused move
+/// or top-up placed beside a resting stop never repeats the alert.
+type Alerted = BTreeMap<(String, bool), BTreeSet<String>>;
 
 /// A write that is or may be in effect but the store has not shown (TEAL-898: amends and cancels
 /// as well as placements). A placement is held by the ids its answer returned, an unknown one (or
@@ -902,32 +941,7 @@ impl Unresolved {
     /// A positions read proves its side flat, by the risk crate's `side_open`: an incomplete read
     /// with no row of it, or a row of zero contracts with notional left, proves nothing.
     fn guards_nothing(&self, store: &AlgoStore, guards: PositionSide) -> bool {
-        let loaded = store.loaded.unwrap_or_default();
-        let positions: Vec<HostPosition> = store
-            .positions
-            .iter()
-            .map(|position| HostPosition {
-                position: position_of(position, None),
-                liquidation_price: None,
-            })
-            .collect();
-        let remaining_native = |_: &Order| None;
-        let view = StoreView {
-            exchange_name: &store.venue,
-            orders: &[],
-            positions: &positions,
-            positions_loaded: loaded.positions,
-            balance_loaded: BalanceRead::of(store) == BalanceRead::Read,
-            positions_complete: loaded.positions_complete,
-            orders_loaded: loaded.orders,
-            orders_stale: loaded.orders_stale,
-            account_orders_read_at: store.account_orders_read_at,
-            market: None,
-            amount_limits: AmountLimits::default(),
-            live_book: None,
-            remaining_native: &remaining_native,
-        };
-        side_open(&view, &self.symbol, guards) == Some(false)
+        proven_flat(store, &self.symbol, guards)
     }
 
     #[cfg(test)]
@@ -943,6 +957,38 @@ impl Unresolved {
     fn uncorrelated(&self) -> bool {
         self.ids.is_empty() && self.tag.is_none()
     }
+}
+
+/// A positions read proves `side` of `symbol` flat, by the risk crate's `side_open`: an unloaded
+/// read, an incomplete one with no row of it, or a row of zero contracts with notional left,
+/// proves nothing.
+fn proven_flat(store: &AlgoStore, symbol: &str, side: PositionSide) -> bool {
+    let loaded = store.loaded.unwrap_or_default();
+    let positions: Vec<HostPosition> = store
+        .positions
+        .iter()
+        .map(|position| HostPosition {
+            position: position_of(position, None),
+            liquidation_price: None,
+        })
+        .collect();
+    let remaining_native = |_: &Order| None;
+    let view = StoreView {
+        exchange_name: &store.venue,
+        orders: &[],
+        positions: &positions,
+        positions_loaded: loaded.positions,
+        balance_loaded: loaded.balance,
+        positions_complete: loaded.positions_complete,
+        orders_loaded: loaded.orders,
+        orders_stale: loaded.orders_stale,
+        account_orders_read_at: store.account_orders_read_at,
+        market: None,
+        amount_limits: AmountLimits::default(),
+        live_book: None,
+        remaining_native: &remaining_native,
+    };
+    side_open(&view, symbol, side) == Some(false)
 }
 
 /// The side a stop of `side` guards.
@@ -966,6 +1012,7 @@ fn settle_shown(
     store: &AlgoStore,
     account: &str,
     state: &mut AutoStopState,
+    alerted: &mut Alerted,
 ) -> bool {
     let mut held = holds
         .lock()
@@ -985,6 +1032,8 @@ fn settle_shown(
                 for id in placement.ids.iter().chain(&shown) {
                     state.remember_restored_auto_stop(id, account, scope, held_at, now);
                 }
+                // TEAL-984: the side holds its stop again, so a later failure is news
+                alerted.remove(&(placement.symbol.clone(), scope.1 == PositionSide::Long));
                 false
             }
             Some(Reconciled::Ended) => false,
@@ -1068,6 +1117,7 @@ impl Resident {
         broadcast: Box<dyn Fn(String)>,
         stopped: Rc<Cell<bool>>,
         mark: Box<dyn Fn(CommandId) -> Mark>,
+        risk: Box<dyn Fn(AccountBody)>,
         connection: Box<dyn Fn() -> Connection>,
     ) -> Self {
         let unresolved = gate.holds.clone();
@@ -1102,6 +1152,8 @@ impl Resident {
             warned: BTreeSet::new(),
             taken_on: BTreeSet::new(),
             published: None,
+            risk,
+            failed: Alerted::new(),
             connection,
             whole_orders: BTreeMap::new(),
             whole_order_notes: Vec::new(),
@@ -1441,15 +1493,18 @@ impl Resident {
                 &self.port.store(),
                 &self.account,
                 &mut policy.state,
+                &mut self.failed,
             );
             // also when not the writer: a predecessor not yet disposed may end a shared hold
             self.take_on_confirmed(&mut policy.state);
             self.note_whole_orders(&mut policy.state);
             self.keep_confirmed(&policy.state);
+            self.rearm_protected_sides(&policy.state);
             self.policy = Some(policy);
         }
         let held = self.held().keys().cloned().collect::<BTreeSet<_>>();
         self.warned.retain(|key| held.contains(key));
+        self.rearm_flat_sides();
         self.publish_holds();
         if woken {
             self.note_shared_stops();
@@ -1941,7 +1996,13 @@ impl Resident {
                 .collect(),
             Action::PlaceStop { symbol, side, .. } => vec![side_key(symbol, engine_side(*side))],
         };
-        settle_shown(&self.unresolved, &self.port.store(), &self.account, state);
+        settle_shown(
+            &self.unresolved,
+            &self.port.store(),
+            &self.account,
+            state,
+            &mut self.failed,
+        );
         // #4464 review H, I: a hold that ended since the round planned, here or in another resident
         // sharing the holds, may have shown a stop this write was planned without
         let ended = {
@@ -2036,6 +2097,10 @@ impl Resident {
                 Some((key, symbol.clone(), engine_side(*side), tag))
             }
             _ => None,
+        };
+        let placed_price = match &action {
+            Action::PlaceStop { price, .. } => *price,
+            _ => f64::NAN,
         };
         // an amend the venue performs as cancel and re-place answers with the replacement's id
         let amended = match &action {
@@ -2171,6 +2236,7 @@ impl Resident {
             ));
             match placement {
                 Some((key, symbol, side, tag)) => {
+                    self.auto_stop_failed(state, &symbol, side, placed_price, UNCONFIRMED);
                     let token = ours[&key];
                     self.hold(
                         key,
@@ -2188,6 +2254,7 @@ impl Resident {
                 fields: FailureFields::default(),
             };
         };
+        let mut failure = None;
         let result = match answer {
             Ok(reply) if placement.is_some() => match serde_json::from_str::<Vec<String>>(&reply) {
                 // held under the id its row will have (BloFin, TEAL-959)
@@ -2195,11 +2262,14 @@ impl Resident {
                     ids: ids.iter().map(|id| stop_row_id(&venue, id)).collect(),
                 },
                 // a placement whose ids cannot be read may rest
-                Err(_) => SendResult::Failed {
-                    message: "the placement's answer could not be read".into(),
-                    may_have_taken_effect: true,
-                    fields: FailureFields::default(),
-                },
+                Err(_) => {
+                    failure = Some(UNCONFIRMED);
+                    SendResult::Failed {
+                        message: "the placement's answer could not be read".into(),
+                        may_have_taken_effect: true,
+                        fields: FailureFields::default(),
+                    }
+                }
             },
             Ok(reply) => {
                 replaced = serde_json::from_str::<Vec<String>>(&reply).unwrap_or_default();
@@ -2213,6 +2283,7 @@ impl Resident {
                         .map(|id| stop_row_id(&venue, id))
                         .collect()
                 });
+                failure = Some(failure_reason(&error));
                 SendResult::Failed {
                     may_have_taken_effect: may_have_taken_effect(&error),
                     fields: failure_fields(&error),
@@ -2239,6 +2310,19 @@ impl Resident {
         ) && authority().is_none();
         // a placement that is or may be resting holds its side until the store shows it
         if let Some((key, symbol, side, tag)) = placement {
+            match failure {
+                // fenced after admission (a maintaining page joined, the key went back to a client,
+                // or a newer revision arrived and the resident replans): not the stop failing
+                _ if fenced => {}
+                Some(reason) => self.auto_stop_failed(state, &symbol, side, placed_price, reason),
+                // its side holds its maintained stop again: a later failure is news
+                None => {
+                    self.failed.remove(&(
+                        symbol.clone(),
+                        position_side(side) == EventPositionSide::Long,
+                    ));
+                }
+            }
             let ids = match &result {
                 SendResult::Done { ids } => Some(ids.iter().cloned().collect()),
                 _ if uncertain => Some(placed_ids.unwrap_or_default()),
@@ -2293,6 +2377,112 @@ impl Resident {
             return SendResult::AccountChanged;
         }
         result
+    }
+
+    /// `risk.autoStop.failed` for the side a stop of `stop_side` protects, once until that side
+    /// holds a stop again or goes flat (`rearm_flat_sides`).
+    fn auto_stop_failed(
+        &mut self,
+        state: &AutoStopState,
+        symbol: &str,
+        stop_side: engine::OrderSide,
+        price: f64,
+        reason: &str,
+    ) {
+        let side = position_side(stop_side);
+        let key = (symbol.to_owned(), side == EventPositionSide::Long);
+        if self.failed.contains_key(&key) {
+            return;
+        }
+        let resting = self.owned_working_stops(state, symbol, guarded(stop_side));
+        self.failed.insert(key, resting);
+        crate::state::Log::warn(&format!(
+            "{}: resident auto stop: {symbol} {} stop failed: {reason}",
+            self.account,
+            match side {
+                EventPositionSide::Long => "long",
+                EventPositionSide::Short => "short",
+            }
+        ));
+        (self.risk)(AccountBody::RiskAutoStopFailed {
+            t0: RiskAutoStopFailedT0 {
+                symbol: symbol.to_owned(),
+                side,
+                reason: reason.to_owned(),
+            },
+            t1: T1::Present(RiskAutoStopFailedT1 {
+                stop_price: positive(price),
+            }),
+        });
+    }
+
+    /// A failed side holding its maintained stop again is armed again, whoever placed it (a page
+    /// that took the account over, a successor's confirmed stop): an authoritative orders read (not
+    /// stale) shows a working loss stop of that side the policy owns. An unproven read arms nothing,
+    /// and a handover that fixed nothing leaves the side alerted.
+    fn rearm_protected_sides(&mut self, state: &AutoStopState) {
+        if self.failed.is_empty() {
+            return;
+        }
+        {
+            let store = self.port.store();
+            let loaded = store.loaded.unwrap_or_default();
+            if !loaded.orders || loaded.orders_stale {
+                return;
+            }
+        }
+        let alerted: Vec<_> = self.failed.keys().cloned().collect();
+        for key in alerted {
+            let side = if key.1 {
+                PositionSide::Long
+            } else {
+                PositionSide::Short
+            };
+            let working = self.owned_working_stops(state, &key.0, side);
+            if working.iter().any(|id| !self.failed[&key].contains(id)) {
+                self.failed.remove(&key);
+            }
+        }
+    }
+
+    /// The ids of the working loss stops of `symbol`'s `side` the policy owns, in the store now.
+    fn owned_working_stops(
+        &self,
+        state: &AutoStopState,
+        symbol: &str,
+        side: PositionSide,
+    ) -> BTreeSet<String> {
+        let store = self.port.store();
+        let orders: Vec<Rc<Order>> = store.orders.iter().map(|o| Rc::new(order_of(o))).collect();
+        let now = executor::now_ms();
+        store
+            .orders
+            .iter()
+            .zip(&orders)
+            .filter(|(row, order)| {
+                row.status == engine::OrderStatus::Open
+                    && is_loss_stop_for(order, symbol, side)
+                    && state.owns_auto_stop(order, &orders, &self.account, now)
+            })
+            .map(|(row, _)| row.id.clone())
+            .collect()
+    }
+
+    /// A failed side an authoritative read shows flat is armed again: its next position is a new
+    /// one. A read still loading, or incomplete without its row, proves nothing (`proven_flat`).
+    fn rearm_flat_sides(&mut self) {
+        if self.failed.is_empty() {
+            return;
+        }
+        let store = self.port.store();
+        self.failed.retain(|(symbol, long), _| {
+            let side = if *long {
+                PositionSide::Long
+            } else {
+                PositionSide::Short
+            };
+            !proven_flat(&store, symbol, side)
+        });
     }
 
     /// A client that maintains Auto SL was held since the last read: it may have written, even
