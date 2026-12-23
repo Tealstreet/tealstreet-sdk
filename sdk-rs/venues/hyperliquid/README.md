@@ -441,13 +441,46 @@ documented charge. The cap is 6,000 rows (120): a full 1m reply was seen at 5,18
 A flat 104 queued chart-sized reads ~15 s each (AGT-113); the shared host budget
 derives the same weight from the request body.
 
+## Shared background issuance
+
+The browser host stages ordinary account reads before the venue creates their
+HTTP Context (TEAL-798). Separate account workers share twelve issuance slots
+per resolved `/info` admission key. The coordinator reads that key's debt and
+updates a separate anonymous lease row in one IndexedDB transaction. It issues
+work only when debt plus outstanding reserved work leaves two seconds below
+the existing 48-second normal/bulk ceiling. This staging neither charges nor
+replaces physical admission; its classes, 429 floor and budgets remain unchanged.
+
+Core account reads retain precedence over other queued account work. A read
+waiting for issuance holds back only other staged reads; the same engine's
+candle, history and exempt reads still dispatch into the reserved headroom. Critical,
+fence and live builder-approval reads bypass this staging, and every DEX still participates in the
+reconciliation cover. Once issued, each background read keeps its existing
+20-second deadline. Slots release on completion or host retirement, with bounded
+leases recovering abandoned workers. When the staging row cannot be written, each
+realm issues through its own memory pool with the same twelve slots and headroom,
+bounded by the last shared clock it saw; fallback admission already costs double.
+While an intent waits, `startup.incomplete` carries `backgroundIssuanceWaiting`,
+its weight and the staged reads queued behind it. `Request::class` names every
+account read's priority and whether it is staged, with no wildcard default.
+Lease lifetimes use absolute performance time across realms, so wall-clock jumps
+cannot prematurely release a live slot. A staging-row failure does not switch
+otherwise healthy physical admission to fallback storage.
+The SDK has no active-account signal. Active-account-first scheduling would need
+a caller-supplied hint; no such hint is introduced here.
+
+The cold-start WASM fixture covers four, eight and twelve account engines sharing
+one egress, including a public candle read with a two-second deadline during
+bootstrap and a concurrent critical amend read. A critical read can still consume
+the reserved headroom; staging grants no candle priority over reconciliation.
+
 ## Stop-entry brackets (AGT-115)
 
 `wires` groups legs (`normalTpsl`) only with a limit or market entry. A stop or take-profit
 entry with a non-zero attached leg used to be placed without it; `preflight` now refuses the
 whole batch before any write with the engine's shared `stop_entry_legs_refusal` copy.
 
-A market entry dropped its legs too until AGT-117. It is a marketable Gtc limit at the
+A market entry dropped its legs too until AGT-117. It is a marketable Ioc limit at the
 slippage-capped price, so its legs now group with it exactly as a limit entry's do: market
 triggers at the entry's size (reduce-only on perps), each with the entry's `p` (the venue
 applies its own 10% slippage when a trigger fires). Verified live 2026-11-21 on a perp: a 220

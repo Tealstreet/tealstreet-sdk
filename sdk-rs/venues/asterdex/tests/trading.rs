@@ -628,7 +628,7 @@ fn builder_zero_rate_omits_attribution_and_testnet_placeholder_disables_it() {
 #[test]
 fn builder_fee_exempt_omits_builder_and_fee_rate_on_entry_and_bracket() {
     let mut options = v3_options();
-    options.builder_fee_exempt = true;
+    options.skip_builder_fee = true;
     // An exempt account never validates the fee config it does not send.
     options.builder_fee_rate_taker = Some("1e-4".into());
     let mut h = Harness::options(options);
@@ -1914,3 +1914,14 @@ fn v3_place_404_keeps_its_existing_classification() {
 
 #[path = "trading/entry_cancel_cascade.rs"]
 mod entry_cancel_cascade;
+
+#[test]
+fn the_minimum_order_value_reaches_the_order_minimum() {
+    let mut h = Harness::new();
+    h.load(BTC_INFO);
+    let market = h.engine.store().market("BTCUSDT").unwrap();
+    let minimum = h
+        .engine
+        .order_minimum(market, safe_cex_engine::model::OrderType::Market);
+    assert_eq!(minimum.value, 5.0);
+}

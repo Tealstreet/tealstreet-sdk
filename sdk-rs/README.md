@@ -45,6 +45,27 @@ Position population proof and the venue rejection audit are documented in
 [`POSITION_COMPLETENESS.md`](POSITION_COMPLETENESS.md). Consumers must require
 `loaded.positionsComplete` before interpreting an empty table as flat.
 
+`loaded.ordersStale` (STATUS loaded bit 6) means a socket that carries account
+orders closed or reopened, and the account has not been listed whole since.
+`loaded.orders` stays true and the last rows stay visible, so reads and cancels
+keep working. A writer that acts on a missing order, as automatic stop loss does,
+must wait for it to clear, with a limit: some venues list orders again slowly, or
+not at all after a failed read. An older source never sends the bit.
+
+- `set_orders` and `commit_orders_snapshot` end a gap, so call them only with the
+  whole account's orders. For one part, or rows kept after a failed or discarded
+  read, use `set_orders_part` / `commit_orders_snapshot_part`.
+- `commit_orders_read` ends a gap once every key of its account scope was read by
+  requests sent after it, with no market refused and no row unreadable.
+  `set_orders_loaded` never does.
+- A Business socket counts only where `Venue::business_carries_orders` says so
+  (OKX stop orders).
+- On venues without `commit_orders_read`, a list asked for before the reopen and
+  answered after it still ends the gap. So does a list with an unreadable row, on
+  most of them: a clear flag does not prove that an order nobody could read is absent.
+- A list read while the socket is still down clears the flag until the socket
+  reopens.
+
 ## Crates
 
 ### Hosted account stop diagnostics
@@ -107,6 +128,47 @@ Bound restores refuse pre-release-8 untagged rows with a visible error; see the
 EIP-712 venues encode their fixed domain and message words locally. Shared crypto
 combines their hashes with the EIP-191 `0x1901` prefix and signs the digest; the
 dynamic ABI parser is used only by independent tests.
+
+## Position unrealized PnL (TEAL-146)
+
+Public `Position.unrealizedPnl` is USD-valued on inverse markets. The engine's
+output boundary converts settle-coin PnL at a finite positive ticker mark and
+preserves the coin amount in `extra.unrealizedPnlNative`. Before that mark is
+available it retains the snapshot's `abs(notional) / abs(contracts)` valuation;
+if neither valuation is usable, the existing numeric display default is zero.
+Zero native PnL needs no price. A last trade or entry price never overrides a
+valid mark. Changes to that market's mark republish position output even if
+the private position row has not changed.
+
+| SDK product                                                                                           | Venue PnL field and unit                                  | Conversion owner                                                                                  |
+| ----------------------------------------------------------------------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Bybit inverse perpetuals and dated futures (`bybitinverse`, plus `bybit` with `enableInverseMarkets`) | `unrealisedPnl`, settle coin                              | Engine output; internal positions and balance calculations retain native inputs                   |
+| Binance COIN-M perpetuals and delivery futures (`binanceinverse`, `Variant::CoinM`)                   | REST `unRealizedProfit`, private stream `up`, margin coin | Engine output                                                                                     |
+| Bitget Classic COIN-FUTURES (`bitgetinverse`)                                                         | `unrealizedPL`, margin coin                               | Engine output; inverse UTA remains unsupported                                                    |
+| OKX inverse swaps and supported EEA X-Perps (`okx`, `okxdemo`, `okxeu`, `okxeudemo`)                            | `upl`, settlement currency                                | OKX's mapper already converts base-coin `upl` at mark; engine output passes its USD value through |
+
+The other current discovery paths do not expose inverse positions: Kraken lists
+only `PF_` products (excluding `PI_`/`FI_` inverse contracts); KuCoin selects
+USDT-settled, non-expiring futures; Phemex selects USDT/USDC `PerpetualV2`.
+Binance PM uses the USD-M catalogue. Other venue mappers do not set inverse
+market metadata. These exclusions do not claim those exchanges lack inverse
+products.
+
+`Store::public_positions`, binary position frames, host display projections and
+algo snapshots share this output policy. Frame-fed consumers already receive
+USD PnL and republish it unchanged, even with a local catalogue and a different
+mark. Do not multiply the public field by a price again. OKX's converted PnL
+must not be labeled as a native coin amount.
+
+NX's `UnrealizedPnlColumn` already reads the public USD field directly and uses
+the native extra only for its coin tooltip. No NX consumer conversion is needed.
+The mobile inverse-placeholder removal remains a consumer follow-up after its
+SDK/host version includes this contract.
+
+The historical `parity/MANIFEST-SPEC.md` was removed with the old JS-emulating
+port in `e3c58fb1eb`. Its representation and deliberate-divergence decisions
+do not require a second currency field here: AGT-391 already established this
+USD/native pair. The retained TS references mirror the mark-first policy.
 
 ## Commands
 
@@ -290,17 +352,17 @@ its separate source. Test fixtures deliberately inject both sources through the
 
 ## Builder-fee exemption (TEAL-571)
 
-`EngineOptions::builder_fee_exempt` (`builderFeeExempt`, default false) is the only public
-switch. `build_with_signer_in_context` reads it once and sets the internal
-`Options::builder_fee_exempt` of every venue that attaches a builder or integrator fee:
-Hyperliquid (`builder`, `maxBuilderFee` approval), Lighter (integrator `L2TxAttributes`,
-tier and approval reads), AsterDEX V3 (`builder`/`feeRate`) and GRVT (`OrderWithBuilderFee`,
-`b`/`bf`, authorization gate, hosted statement). An exempt order carries no fee field and
-never waits on or reads an approval. Broker attribution (OKX tag, Binance/Bybit/Bitget/KuCoin/
-Backpack/BloFin codes, Orderly `broker_id`, Paradex partner) is not a fee and is unchanged;
-Derive's `REFERRAL_CODE` is referral attribution only. Hosted servers take the value from
-the verified proxy token, never from init fields (`hosts/server/DESIGN.md` Authentication).
-`registry/tests/builder_fee_exempt.rs` pins that the switch reaches each fee venue.
+The registry resolves `EngineOptions::builder_fee_exempt` (`builderFeeExempt`, default false)
+with the venue and effective account mode using the `builderFee` table in
+`construction-rules.json`. Web approval callers use the same table. LOCAL, COSIGNED and
+DELEGATED engines share the trading policy. Public-only engines have no builder fees.
+
+The decision covers Hyperliquid (including spot), Lighter (including Robinhood),
+AsterDEX V3 and GRVT. Venue adapters consume it before assembling orders or requesting
+approval. Orderly broker identity, Paradex partner data and Derive referral attribution
+are separate venue fields. Hosted servers take the exemption from the verified proxy
+token (`hosts/server/DESIGN.md`, Authentication). `registry/tests/builder_fee_policy.rs`
+covers the decision matrix.
 
 ## Account transport routing
 

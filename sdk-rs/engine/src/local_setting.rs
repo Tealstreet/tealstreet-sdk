@@ -52,6 +52,8 @@ impl ContextRegistry {
             },
         );
         assert!(previous.is_none());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.bind_authority(command, generation);
         PreparedLocalSetting {
             issuer: self.issuer.clone(),
             owner: Owner::Command {
