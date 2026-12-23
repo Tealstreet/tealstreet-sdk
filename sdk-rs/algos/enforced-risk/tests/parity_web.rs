@@ -494,7 +494,7 @@ impl Replay {
             true,
             true,
             false,
-            &|_, side| opening_on_its_way(&live, side),
+            &|symbol, side| opening_on_its_way(&live, symbol, side),
             T0 + self.now,
         );
         self.drain_events();

@@ -39,6 +39,8 @@ struct Scene {
     unread: bool,
     /// An opening order sent that no row shows yet.
     sending: Vec<Rc<WorkingEntry>>,
+    /// Rows the live book holds before the venue's list does (a page's optimistic rows).
+    optimistic: Vec<Rc<Order>>,
     now: f64,
 }
 
@@ -58,6 +60,7 @@ impl Scene {
             max_loss: percent(1.0),
             unread: false,
             sending: Vec::new(),
+            optimistic: Vec::new(),
             now: T0,
         };
         scene.state.mode.max_loss = percent(1.0);
@@ -87,7 +90,13 @@ impl Scene {
     }
 
     fn book(&self) -> Book {
-        let mut book = book(&fold_attached_legs(&self.orders), self.max_loss.clone());
+        let rows: Vec<Rc<Order>> = self
+            .orders
+            .iter()
+            .chain(&self.optimistic)
+            .cloned()
+            .collect();
+        let mut book = book(&fold_attached_legs(&rows), self.max_loss.clone());
         book.adjusted_balance = self.balance;
         book.positions = self.positions.iter().map(|p| p.position.clone()).collect();
         book.positions_loaded = self.positions_loaded;
@@ -132,7 +141,7 @@ impl Scene {
             self.positions_complete,
             self.orders_loaded,
             self.orders_stale,
-            &|symbol, side| symbol == SYMBOL && opening_on_its_way(&book, side),
+            &|symbol, side| symbol == SYMBOL && opening_on_its_way(&book, symbol, side),
             self.now,
         )
     }
@@ -364,6 +373,29 @@ fn a_pass_over_a_sent_entry_keeps_its_max_loss() {
     let mut pass = SidePass::new(ACCOUNT, SYMBOL, PositionSide::Long, K, M);
     scene.step(|ctx| pass.begin(ctx));
     assert_eq!(scene.frozen(true), Some(100.0));
+}
+
+// TS: "through the pass behind its send and a balance move after its answer, until its row shows"
+#[test]
+fn an_answered_entry_keeps_its_max_loss_until_the_venue_lists_it() {
+    for positions_complete in [true, false] {
+        let mut scene = Scene::new();
+        scene.positions_complete = positions_complete;
+        let rows = std::mem::take(&mut scene.orders);
+        scene.price_opening(&opening_leg());
+        // answered: its optimistic row stands in for the send, and the venue's own list lacks it
+        scene.optimistic = rows;
+        scene.balance = 9_500.0;
+        scene.round();
+        assert_eq!(scene.frozen(true), Some(100.0));
+        // a pass on the side reads the same book
+        let mut pass = SidePass::new(ACCOUNT, SYMBOL, PositionSide::Long, K, M);
+        scene.step(|ctx| pass.begin(ctx));
+        assert_eq!(scene.frozen(true), Some(100.0));
+        scene.orders = std::mem::take(&mut scene.optimistic);
+        scene.round();
+        assert_eq!(scene.frozen(true), Some(100.0));
+    }
 }
 
 // TS: "prices a new trade from the balance at its first entry, not a stale one", and "… on a side never

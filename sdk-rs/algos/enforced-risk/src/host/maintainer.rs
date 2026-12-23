@@ -512,15 +512,19 @@ fn price_of_opening(opening: AutoStopOpening) -> AutoStopOrRefused {
     }
 }
 
-/// TS: openingOnItsWay. An opening on the side no row shows yet (a send on its way, an algo's rest), as
-/// the live book holds it.
-pub fn opening_on_its_way(book: &Book, side: PositionSide) -> bool {
-    book.extra_entries.iter().flatten().any(|entry| {
-        entry.side == entry_side(side)
-            && !entry.close_only
-            && !entry.filled
-            && entry.native_size != 0.0
-    })
+/// TS: openingOnItsWay. An opening on the side the venue's list may not show yet, as the live book holds
+/// it: a send with no row (an algo's rest too), or a page's optimistic row, which stands in for its send
+/// once answered.
+pub fn opening_on_its_way(book: &Book, symbol: &str, side: PositionSide) -> bool {
+    let rows = &book.orders;
+    rows.iter()
+        .any(|o| o.symbol == symbol && is_working_opening_row(o, entry_side(side), rows, None))
+        || book.extra_entries.iter().flatten().any(|entry| {
+            entry.side == entry_side(side)
+                && !entry.close_only
+                && !entry.filled
+                && entry.native_size != 0.0
+        })
 }
 
 /// TS: currentMaxLossOf. The side's max loss at the balance now, never the frozen one. A percentage needs
@@ -576,7 +580,7 @@ pub fn plan_side(
         .any(|o| o.symbol == symbol && is_working_opening_row(o, entry_side(side), orders, None));
     let opening = candidate_legs.is_some() && open != Some(true);
     // a sent entry holds the max loss it was placed at until its row shows
-    let entering = entry_working || opening_on_its_way(live, side) || opening;
+    let entering = entry_working || opening_on_its_way(live, symbol, side) || opening;
     // some accounts never prove a side flat (a Bybit position in an unlisted market), so their entries
     // freeze too; an unread order list proves no entry gone
     let trade = match open {
