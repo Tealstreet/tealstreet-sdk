@@ -1537,8 +1537,16 @@ outward. Rules worth knowing:
   loss sent; a trader's entry keeps its own bracket. **Omitted, every loss-side
   stop and entry is owned** (the pre-TEAL-645 rule): a closer stop walked at its
   own trigger let the search land past the max loss once the host moved it too.
-  **An owned stop-limit makes the price `unknown`**: the walk prices one
-  market stop, while a host move changes only the trigger and keeps the limit.
+  **An owned stop-limit is its own reason, `stopLimit`** (TEAL-614): the walk
+  prices one market stop, while a host move changes only the trigger and keeps
+  the limit. It is not `unknown`, so hosts name the stop-limit and the one
+  action (cancel it) rather than "can't price until data loads", and
+  `autoStopOpening` does not size down for it. `autoStopPrice` and
+  `autoStopOpening` answer on the book with the stop-limit as that market stop
+  (`ownedStopLimitsAsMarket`), and only a price becomes `stopLimit`: a trade no
+  stop fits keeps its own answer (`pastMaxLoss`/`noFit`, with the add floor or
+  `blockedBy` it names), because telling it to cancel the stop-limit would
+  leave it with no stop at all.
   A trader's stop-limit is walked as one. Ownership is read in
   `autoStopOwns`/`autoStopHeld` and the walk's `modelTrade`: a merge that
   drops it there still typechecks and silently owns every stop again (CHANGES
