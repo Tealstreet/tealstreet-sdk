@@ -5647,3 +5647,15 @@ their caps, and so does the combined module: 19,891,716 B at `1987610124` (run 5
 | orderly | 2034861 | 2034688 | 2045952 | 11091 | `547877b2c012fa5806664134ef29cf3277da4a5493a54c77f1f48e818088d418` |
 
 Merged with #4477, whose Orderly cap of 2,046,976 B is higher and is the one kept.
+
+## 2026-12-23 — TEAL-756 Bybit after merging master (#4361)
+
+Commit `1d3ffedc04`, built by CI as merge `5b69d85` with master `95ec9b3005`, measured by its own CI family
+artifact (run 51273296171; bybit job 158384012587). Bybit is 201 B over its cap. Master alone measured
+2,967,359 B, 193 B under it; this PR adds 394 B. It changes no Bybit code, only the shared venue lists every
+family links (registry, metadata, symbols, chaser and enforced risk); the growth was not split between them.
+Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other families passed their caps and are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bybit | 2967753 | 2967552 | 2978816 | 11063 | `7c53e28f129337d3f4e72a06fdd7ab020ec116714071edb0846916ef12ba7c19` |
