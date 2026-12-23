@@ -82,6 +82,8 @@ Images do not contain credentials and the workflows do not deploy hosts.
 | `FLOWSTACK_JWKS` | unset | The second token issuer's keys (see Authentication), `{"keys":[{"kty":"RSA","kid","n","e"}]}` on one line; unset refuses its tokens, an invalid list or Tealstreet's own key in it refuses startup |
 | `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_BOX` | `20` | Positive integer cap on the accounts all `fs:` users hold on the box together |
 | `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_APP` | `5` | Positive integer cap on the accounts one Flowstack app's users hold on the box |
+| `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_USER` | `2` | Positive integer cap on the accounts one `fs:` user holds on the box, kept below the app cap |
+| `TEALSTREET_FLOWSTACK_EXCHANGES` | `hyperliquid,hyperliquidspot` | Comma-separated venue ids `fs:` users may open accounts on; an id this server does not host refuses startup |
 | `TEALSTREET_DIAGNOSTIC_BUILD`                                                   | `0`            | `1` enables `diagnostic:server-health` frames for verbose clients                                                                                                                                      |
 | `TEALSTREET_HOST_NOTIFY_URL`, `TEALSTREET_HOST_NOTIFY_TOKEN`                    | unset          | AGT-37 host notification lane to the gateway; unset URL is off. The token is required with the URL, and `TEALSTREET_BOX` (else `TEALSTREET_ROUTER_BOX_ID`) names the box. See `DELEGATED_RETENTION.md` |
 | `TEALSTREET_DELEGATED_ORDER_FRAMES`                                             | `0`            | Startup opt-in for hosted venues' `order.*` frames: `0` disables, `1` enables only with compiled protocol support and hosted signing/origin support; other nonempty values refuse startup              |
@@ -663,9 +665,10 @@ explicit user action; no speculative restore or automatic cross-box replay runs.
   - The key that verified the token decides the namespace, never a claim: Flowstack's users are always `fs:<app-slug>:<32 hex>`, and a Tealstreet token naming an `fs:` id is refused.
   - A Flowstack token needs `iss` `https://api.flowstack.build`, an unexpired `exp` and a `userId` of exactly `<app-slug>:<32 hex>`; no other claim is read. `chatHandle`, `builderFeeExempt` and `blofinBrokerId` are ignored, and so are an init's `hyperliquidBuilder` and `okxBrokerId`, so its orders carry the server's own broker codes.
   - `fs:` users are COSIGNED only. A `delegated-key-req`, a DELEGATED init and a DELEGATED resume are each refused with `reason:"delegated_not_offered"` and `transient:false`, before a handover key is offered, and `obtain_with_setup` refuses to install such a key for any caller. The router refuses the init on its own as well.
+  - `fs:` users open accounts only on `TEALSTREET_FLOWSTACK_EXCHANGES`, private and public-only alike. Any other exchange is refused with `reason:"exchange_not_offered"`, `transient:false` and a message naming the supported ones, before a possession proof starts or a slot is taken; `apply-settings` answers with the same message, and `obtain_with_setup` refuses it for any caller. A testnet is the same venue id with `testnet`, so it follows its id.
   - Neither issuer's token may carry `aud`: the verifier expects none and refuses one.
   - Renewal is the ordinary one: the client reconnects with the renewed token and its resume id, and a resume binds to the user, so a token for another user takes nothing over.
-  - `fs:` users together hold at most `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_BOX` accounts on a box, and one app's users at most `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_APP` (`src/accounts/flowstack_cap.rs`): live, parked, retained, public-only and in construction. A new one past that gets the resident-limit refusal with `reason:"flowstack-box-limit"` or `"flowstack-app-limit"` and `transient:true`; existing accounts rejoin and rebuild. Tealstreet's users are never counted or refused by either. A join holds its slot from the start of its possession proof.
+  - `fs:` users together hold at most `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_BOX` accounts on a box, one app's users at most `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_APP`, and one user at most `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_USER` or one fewer than the app cap, whichever is less, so one visitor never fills an app's share (`src/accounts/flowstack_cap.rs`): live, parked, retained, public-only and in construction. A new one past that gets the resident-limit refusal with `reason:"flowstack-box-limit"`, `"flowstack-app-limit"` or `"flowstack-user-limit"` and `transient:true`; existing accounts rejoin and rebuild. Public-only accounts count because an authenticated one is never shared: it is an engine of its own that loads the venue's markets and opens its public sockets, saving only the private stream and signer. Tealstreet's users are never counted or refused by any of these. A join holds its slot from the start of its possession proof.
   - `fs:` users' sockets take at most an eighth of `TEALSTREET_MAX_CONNECTIONS` (512 by default); past that an upgrade answers 503.
 - **Claims:** it needs a nonempty string `userId` claim and an unexpired `exp`.
   - Once verified, the `userId` binds both the socket and any resume.
@@ -1779,7 +1782,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   retains the refusal kind and venue code. After a definite BloFin whole-stop refusal with
   `102114`, a current order view showing the observed stop gone, a complete post-refusal relist,
   or a same-side whole-stop cancellation dated after the refusal can release the hold once the slot
-  is empty. A whole-position take profit on that side fills the slot too. A new read cover wakes a held side even if the order rows are unchanged (TEAL-969).
+  is empty, or the side then takes a sized stop: beside the trader's whole take profit on BloFin or
+  WOO the resident's stop is sized to the position, and beside the trader's whole stop it places
+  none (TEAL-939, TEAL-1041). A new read cover wakes a held side even if the order rows are unchanged (TEAL-969).
   A placement that is or may be resting holds its side (`Unresolved`), reserved inside the admission step before
   the command is queued, so a task cut short mid-write leaves it held; only a proven no-effect
   answer frees it. Nothing on a held side is maintained (no placement, amend or cancel), past the
@@ -1995,12 +2000,15 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     a second time; confirmed ownership is not recorded at all, so after a restart an untagged
     resident stop reads as the trader's;
   - the rest of the web's one-whole-stop rules (TEAL-959). The crate keeps NX master's: the
-    single slot on Bybit, HyroTrader, Orderly venues, Bitunix and paper, and Bitunix's 5 s wait
-    for a stop it puts back. Like the web on every frame, the resident notes Bitunix's shared
+    single slot on Bybit, HyroTrader, Orderly venues, Bitunix, WOO and paper, a whole stop of the
+    trader's left alone on OKX and BloFin too, a sized stop split over WOO's max lot counted as
+    one, and the 5 s wait on Bitunix, WOO and BloFin for a stop the engine puts back. BloFin
+    answers a placement with its pair's id, so the resident records and holds it as
+    `<id>__stop_loss`, the id its row has. Like the web on every frame, the resident notes those
     stops on every round woken by rows, writer or not, so taking over mid-put-back still waits; a
     stop shared and unshared within one round's sends is missed. The opening tighten's pieces
-    (`takesWholeStopAlone`, its put-back wait) are not ported: no host runs the tighten yet. WOO, BloFin and OKX follow NX #12009 once it
-    merges; until then the resident could place its own whole stop over the trader's there.
+    (`takesWholeStopAlone`, its put-back wait) are not ported: no host runs the tighten yet, and nor is the web's 20-30 s look for an answered stop no
+    list shows (`stopMayStillShow`), which the resident's own hold on that side covers.
     Orderly, WOO, BloFin and Bitunix never adopt a whole stop as an older build's
     (`NO_LEGACY_ADOPTION_VENUES`). Orderly and Bitunix add a price-based path: a slot stop owned by
     the trigger Auto SL last kept there (`keep_own_slot_trigger_recorded`,
@@ -2143,13 +2151,30 @@ unknown. Actor-queued nuke work carries the original registration and rechecks
 its liveness, account holder and IO authority after load waits and after the
 actor's store read. A server-owned account-port adapter also rechecks that
 registration and both captured expiry bounds before every native command,
-including close legs after an awaited cancel. Nuke receipts carry the original
+including close legs after an awaited cancel (the one exception is below). Nuke receipts carry the original
 monotonic age deadline and UUID expiry through startup and actor store waits;
 neither wait resets the budget. Expiry blocks every remaining native leg and
 returns unknown with an expired message, without inventing a notSent proof.
 Retirement fences new legs and drops stale outcomes; already handed-off work
 remains uncertain. An aborted/abandoned nuke settles unknown on
 its captured output, never another owner's registration.
+
+**Cleanup after a nuke's limit (TEAL-1034).** A nuke stops the account's chases and TWAPs
+first, and one of their orders can land, or need its cancel, after the 10 seconds. Those
+cancels go through `AccountPort::cancel_own_orders`, whose fence (`ActionGuard::check_cleanup`)
+gives 15 more seconds, but only for a cancel by order ID that only removes risk
+(`cancel_removes_risk`). Cancelling a reduce-only order, stop, take-profit or trailing stop
+does not, unless the account's complete position list shows that symbol closed; that order
+is left in place and named. Token expiry and a replaced registration still refuse
+everything, and placements, closes, amends and symbol-wide cancels keep the 10-second limit.
+Each cancel is sent at most three times, and again only when the last try provably did
+nothing (never sent, or rate limited): an unanswered or unknown one is never resent. All
+chases are settled at once, so a slow cancel does not use up another's time.
+When it ends, the nuke names each algo order it could not prove ended ("These automated
+orders may still be open: …") first in its unknown receipt, up to five, and each algo's own
+notice names its orders too. An accepted symbol cancel afterwards counts as proof, except
+where it misses unseen orders. `stopAlgos` settles unknown with the same words; the legacy
+reply, whose browser goes on to cancel, carries them as `warning`.
 
 Hosted typed EXEC uses the same 10-second dispatch deadline. It can still
 report the venue's reply to a request handed off before expiry while the
