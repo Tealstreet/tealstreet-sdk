@@ -835,9 +835,10 @@ fn decide_on(book: &Book, venue: &'static str) -> OpeningDecision {
     )
 }
 
-const HELD: [(&str, AutoStopRefusalReason); 7] = [
+const HELD: [(&str, AutoStopRefusalReason); 8] = [
     ("hyperliquid", AutoStopRefusalReason::AttachedStop),
     ("bitrue", AutoStopRefusalReason::AttachedStop),
+    ("coinbase", AutoStopRefusalReason::AttachedStop),
     ("lighter", AutoStopRefusalReason::AttachedStop),
     ("mexc", AutoStopRefusalReason::AttachedStopUnread),
     ("bitunix", AutoStopRefusalReason::AttachedStopUnread),
