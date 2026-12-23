@@ -1780,7 +1780,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   backs off like any first-stop refusal (10 s doubling to 3 min) and also holds the side until a
   loaded, non-stale order view shows the slot empty. A whole-position take profit on that side fills
   the slot too. The observed stop gone, or a same-side whole-stop cancellation dated after the
-  refusal, releases it at once and ends the backoff. A complete post-refusal relist that lists no
+  refusal, releases it at once. The observed stop gone does so only until it is refuted: once a stop sent
+  before its backoff ended is refused again, later ones wait the backoff out, or a view that keeps dropping
+  the order would draw a refused stop each time. The backoff lasts until a stop is placed, an own whole stop
+  is kept or the trade ends. A complete post-refusal relist that lists no
   blocker explains nothing, so it releases only once the backoff has run out, and repeat refusals keep
   growing it (TEAL-995; it used to resend at every relist). Keeping an own whole stop ends the hold.
   Each refusal keeps its warning, with BloFin's reason, up while the side is held. A new read cover

@@ -776,6 +776,76 @@ fn blofin_duplicate_stop_backs_off_across_relists_that_show_no_blocker() {
     assert!(!world.maintainer.has_blofin_stop_slot_hold());
 }
 
+// TEAL-995: a list that keeps dropping and showing the trader's order releases at once only the first time.
+// TS: "believes a list that drops the order once, then waits out the growing backoff"
+#[test]
+fn blofin_duplicate_stop_waits_out_the_backoff_once_a_seen_free_slot_is_refuted() {
+    let mut world = blofin_refusing_duplicate_stops();
+    let start = world.now;
+    let mut sent_at = vec![0.0];
+    for second in 1..=900 {
+        world.advance(1_000.0);
+        // shown for two seconds in every ten
+        let orders = if second % 10 < 2 {
+            vec![full("trader", 57_000.0)]
+        } else {
+            Vec::new()
+        };
+        world.set_orders(orders);
+        world.orders_read_at = Some(world.now);
+        let before = world.placed().len();
+        world.pass();
+        if world.placed().len() > before {
+            sent_at.push((world.now - start) / 1_000.0);
+        }
+    }
+    let gaps: Vec<f64> = sent_at.windows(2).map(|w| w[1] - w[0]).collect();
+    // the helper's refusal has served its 10 s by now, so the first send refutes nothing; the second goes out inside the
+    // 20 s backoff, is refused, and ends the trust
+    assert_eq!(&gaps[..2], &[2.0, 10.0], "believed at once: {gaps:?}");
+    for (gap, backoff) in gaps[2..].iter().zip([40.0, 80.0, 160.0, 180.0, 180.0]) {
+        // the order showing again can add to the backoff, never shorten it
+        assert!(
+            *gap >= backoff && *gap <= backoff + 20.0,
+            "{backoff}: {gaps:?}"
+        );
+    }
+    assert!(gaps.len() >= 7 && gaps.len() <= 9, "{gaps:?}");
+    assert!(
+        !world
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::ClearWarning { .. }))
+    );
+}
+
+// TEAL-995: a cancellation dated after the refusal still releases at once, refuted or not.
+#[test]
+fn blofin_duplicate_stop_cancellation_skips_a_refuted_backoff() {
+    let mut world = blofin_refusing_duplicate_stops();
+    for _ in 0..3 {
+        world.set_orders(vec![full("trader", 57_000.0)]);
+        world.advance(1_000.0);
+        world.pass();
+        world.set_orders(Vec::new());
+        for _ in 0..6 {
+            world.advance(1_000.0);
+            world.pass();
+        }
+    }
+    assert_eq!(world.placed().len(), 3, "the third drop is not believed");
+    let mut canceled = full("trader", 57_000.0);
+    canceled.status = OrderStatus::Canceled;
+    canceled.last_update = world.now;
+    world.set_orders(vec![canceled]);
+    world.venue = Box::new(ok_venue);
+    for _ in 0..6 {
+        world.pass();
+        world.advance(1_000.0);
+    }
+    assert_eq!(world.placed().len(), 4);
+}
+
 // TEAL-995: a side that keeps its own whole stop is protected, so the refusal's warning goes.
 #[test]
 fn blofin_duplicate_stop_warning_clears_once_an_own_whole_stop_is_kept() {
