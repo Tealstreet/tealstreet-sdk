@@ -181,6 +181,10 @@ yarn test           # Vitest
 - A `Bad` authentication state is connection-scoped. Concurrent Axios requests
   share one refresh/token-send attempt per `HOWWebSocket` through the adapter's
   weak single-flight map, so one bad-token episode emits one `rpc.auth` frame.
+  Each waits 500 ms before refreshing and then re-checks that the state is still
+  `Bad`: a renewal that finished during that wait must not be sent again.
+  When a session's token expires the tunnel may push `rpc.auth` with `ExpiredSignature`
+  to start exactly this renewal on the open socket.
   The single-flight is cleared on both success and failure. Each caller still
   waits under its own complete-request deadline; if it joined an attempt owned
   by a shorter-deadline request, it may elect a new attempt rather than inherit

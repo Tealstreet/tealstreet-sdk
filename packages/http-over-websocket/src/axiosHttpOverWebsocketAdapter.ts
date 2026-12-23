@@ -834,6 +834,8 @@ const createAxiosHttpOverWebsocketAdapter = (
           if (isBad || isUnanswered) {
             if (isBad) {
               await sleepWithinDeadline(500);
+              // Another request may have renewed during that sleep: wait for its answer.
+              if (howWebSocket.authState !== HOWWebSocketAuthState.Bad) continue;
 
               // If token is NOT expired but auth still fails, it means user auth is broken
               // (not just an expired token issue), so increment retries to eventually fail out
