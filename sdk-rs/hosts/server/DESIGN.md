@@ -2143,13 +2143,30 @@ unknown. Actor-queued nuke work carries the original registration and rechecks
 its liveness, account holder and IO authority after load waits and after the
 actor's store read. A server-owned account-port adapter also rechecks that
 registration and both captured expiry bounds before every native command,
-including close legs after an awaited cancel. Nuke receipts carry the original
+including close legs after an awaited cancel (the one exception is below). Nuke receipts carry the original
 monotonic age deadline and UUID expiry through startup and actor store waits;
 neither wait resets the budget. Expiry blocks every remaining native leg and
 returns unknown with an expired message, without inventing a notSent proof.
 Retirement fences new legs and drops stale outcomes; already handed-off work
 remains uncertain. An aborted/abandoned nuke settles unknown on
 its captured output, never another owner's registration.
+
+**Cleanup after a nuke's limit (TEAL-1034).** A nuke stops the account's chases and TWAPs
+first, and one of their orders can land, or need its cancel, after the 10 seconds. Those
+cancels go through `AccountPort::cancel_own_orders`, whose fence (`ActionGuard::check_cleanup`)
+gives 15 more seconds, but only for a cancel by order ID that only removes risk
+(`cancel_removes_risk`). Cancelling a reduce-only order, stop, take-profit or trailing stop
+does not, unless the account's complete position list shows that symbol closed; that order
+is left in place and named. Token expiry and a replaced registration still refuse
+everything, and placements, closes, amends and symbol-wide cancels keep the 10-second limit.
+Each cancel is sent at most three times, and again only when the last try provably did
+nothing (never sent, or rate limited): an unanswered or unknown one is never resent. All
+chases are settled at once, so a slow cancel does not use up another's time.
+When it ends, the nuke names each algo order it could not prove ended ("These automated
+orders may still be open: …") first in its unknown receipt, up to five, and each algo's own
+notice names its orders too. An accepted symbol cancel afterwards counts as proof, except
+where it misses unseen orders. `stopAlgos` settles unknown with the same words; the legacy
+reply, whose browser goes on to cancel, carries them as `warning`.
 
 Hosted typed EXEC uses the same 10-second dispatch deadline. It can still
 report the venue's reply to a request handed off before expiry while the
