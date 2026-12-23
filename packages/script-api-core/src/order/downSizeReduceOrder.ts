@@ -15,12 +15,9 @@ import { assertNativeReduceAmount, nativeAmountRules, sameNativeAmount } from '.
 import { venueUsesBaseAmountRails } from './orderPricing';
 import { ScriptValidationError } from './ScriptValidationError';
 
-// MEXC's named policy converts every contract size, including DOGE's 100 base units.
-// Other venues retain their existing fractional-lot conversion policy.
-const needsFractionalLotBaseConversion = (market: Market): boolean => {
-  const contractSize = market.contractSize || 1;
-  return !market.isInverse && contractSize > 0 && contractSize < 1;
-};
+/** Base units in one native order unit. Inverse amounts and positions already share the quote unit. */
+const baseUnitsPerContract = (market: Market): number =>
+  !market.isInverse && market.contractSize && market.contractSize > 0 ? market.contractSize : 1;
 
 /** A reduce-only order cut by the position size its venue holds for resting close orders, in base units. */
 export type ReduceOrderLock = {
@@ -112,14 +109,12 @@ export const downSizeReduceOrder = (
 
   const rules = nativeAmountRules(market, exchangeName);
   if (order.amount !== 0) assertNativeReduceAmount(order.amount, market, exchangeName);
-  const fractionalLots = rules.basePerContract !== undefined || needsFractionalLotBaseConversion(market);
-  const contractSize = rules.basePerContract ?? (market.contractSize || 1);
-  const nativeToBase = (nativeAmount: number): number => (fractionalLots ? nativeAmount * contractSize : nativeAmount);
-  const baseToNative = (baseAmount: number): number =>
-    fractionalLots && contractSize > 0 ? baseAmount / contractSize : baseAmount;
+  const contractSize = rules.basePerContract ?? baseUnitsPerContract(market);
+  // The venue's lot is a native step, so a base quantity is rounded in native units (TEAL-1114).
+  const toNativeLots = (baseAmount: number): number => roundToNearestMultiple(baseAmount / contractSize, rules.step);
 
-  const orderAmountBase = nativeToBase(order.amount);
-  const precision = market?.precision?.amount || DEFAULT_AMOUNT_PRECISION;
+  const orderAmountBase = order.amount * contractSize;
+  const basePrecision = rules.step * contractSize;
   const resting = (o: Order) =>
     o.symbol === order.symbol &&
     o.side === order.side &&
@@ -133,10 +128,10 @@ export const downSizeReduceOrder = (
   const holding = locksPositionSize ? orders.filter((o) => resting(o) && holds(o)) : [];
   const locked = heldSize(holding);
   const free = position.contracts - locked;
-  if (holding.length > 0 && roundToNearestMultiple(Math.max(0, free), precision) <= 0) {
+  if (holding.length > 0 && toNativeLots(Math.max(0, free)) <= 0) {
     throw new ReduceOrderLockedError(
       { symbol: order.symbol, requested: orderAmountBase, total: position.contracts, locked, orders: holding.length },
-      precision,
+      basePrecision,
     );
   }
 
@@ -157,21 +152,21 @@ export const downSizeReduceOrder = (
     return order;
   }
 
-  const rounded = roundToNearestMultiple(reducedSize, precision);
+  const nativeAmount = toNativeLots(reducedSize);
   // Orders ahead that cover the position leave float residue (0.05 - 0.02 - 0.03 = 3.5e-18), which
   // rounds to 0. A zero amount is never an order: keep the order as placed, as when nothing is left.
-  if (!(rounded > 0)) return order;
-  const nativeAmount = baseToNative(rounded);
+  if (!(nativeAmount > 0)) return order;
+  const sentBase = nativeAmount * contractSize;
   if (venueUsesBaseAmountRails(exchangeName) && !sameNativeAmount(nativeAmount, order.amount)) {
     throw new ScriptValidationError(
       `MEXC reduce requested ${order.amount} native contracts but downsizing would send ${nativeAmount}; cancel conflicting orders or request the available quantity explicitly`,
     );
   }
-  if (locked > 0 && free < orderAmountBase && rounded < orderAmountBase) {
+  if (locked > 0 && free < orderAmountBase && sentBase < orderAmountBase) {
     onLocked?.({
       symbol: order.symbol,
       requested: orderAmountBase,
-      sent: rounded,
+      sent: sentBase,
       total: position.contracts,
       locked,
       orders: holding.length,
