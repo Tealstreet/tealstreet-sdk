@@ -43,6 +43,10 @@ pub struct InitPayload {
     /// every join rather than once per user. Connection-local, like `resume`.
     #[serde(default, skip_serializing)]
     pub server_notices_per_device: Option<bool>,
+    /// TEAL-838: this client stands its Auto SL maintainer down while the resident advertises
+    /// `autoStopWriter: "resident"`, so it does not count as a writer (§15.1). Connection-local.
+    #[serde(default, skip_serializing)]
+    pub auto_stop_stands_down: Option<bool>,
     /// The previous socket's in-band `resumeProof`; the URL's resume id alone is not enough.
     #[serde(default, skip_serializing)]
     pub resume_proof: Option<String>,
@@ -113,6 +117,14 @@ pub struct InitPayload {
     /// Diagnostics only; excluded from the init fingerprint.
     #[serde(skip_serializing)]
     pub verbose: Option<bool>,
+}
+
+impl InitPayload {
+    /// Drops the client's own choice of broker or builder, leaving the server's defaults.
+    pub(crate) fn drop_client_broker(&mut self) {
+        self.hyperliquid_builder = None;
+        self.okx_broker_id = None;
+    }
 }
 
 impl std::fmt::Debug for InitPayload {
@@ -701,6 +713,49 @@ pub fn delegated_released(account_name: &str) -> String {
     )
 }
 
+/// Flowstack's users are offered COSIGNED only: their keys never reach this box.
+pub(crate) const DELEGATED_NOT_OFFERED: &str =
+    "Delegated is not available for this account. Connect it in Cosigned mode.";
+
+pub(crate) fn delegated_not_offered(account_name: &str) -> String {
+    msg(
+        account_name,
+        "error",
+        json!([
+            DELEGATED_NOT_OFFERED,
+            {
+                "forceToast": true,
+                "initRefused": true,
+                "kind": "admission",
+                "reason": "delegated_not_offered",
+                "transient": false,
+                "requestedMode": AccountSigningMode::Delegated,
+                "attached": false,
+            }
+        ]),
+    )
+}
+
+/// This user's app may not open accounts on the exchange the init names.
+pub(crate) fn exchange_not_offered(account_name: &str, message: &str) -> String {
+    msg(
+        account_name,
+        "error",
+        json!([
+            message,
+            {
+                "forceToast": true,
+                "initRefused": true,
+                "kind": "admission",
+                "reason": "exchange_not_offered",
+                "transient": false,
+                "outcome": "notSent",
+                "attached": false,
+            }
+        ]),
+    )
+}
+
 /// Resident mode describes the account, not authority granted to this candidate.
 pub fn init_mode_transition_refused(
     account_name: &str,
@@ -855,6 +910,15 @@ pub(crate) enum ResidentRefusal {
     Box,
     #[serde(rename = "retained-replacement-unavailable")]
     Replacement,
+    /// Flowstack's users share one cap on this box, in either signing mode.
+    #[serde(rename = "flowstack-box-limit")]
+    FlowstackBox,
+    /// One Flowstack app's share of that cap.
+    #[serde(rename = "flowstack-app-limit")]
+    FlowstackApp,
+    /// One Flowstack user's share of their app's.
+    #[serde(rename = "flowstack-user-limit")]
+    FlowstackUser,
 }
 
 impl ResidentRefusal {
@@ -867,13 +931,38 @@ impl ResidentRefusal {
             Self::Replacement => {
                 "The retained account is unavailable for replacement. Check that it is disconnected"
             }
+            Self::FlowstackBox => {
+                "Flowstack's hosted account limit has been reached. Please try again shortly"
+            }
+            Self::FlowstackApp => {
+                "This app's hosted account limit has been reached. Please try again shortly"
+            }
+            Self::FlowstackUser => {
+                "Your hosted account limit for this app has been reached. Close an account to open another"
+            }
         }
     }
 
+    /// Capacity that frees up without a new choice by the user, so retrying later can succeed.
+    /// A Flowstack user's own closed accounts leave their share when their resume window ends.
+    pub(crate) fn transient(self) -> bool {
+        matches!(
+            self,
+            Self::Box | Self::FlowstackBox | Self::FlowstackApp | Self::FlowstackUser
+        )
+    }
+
     pub(crate) fn from_message(message: &str) -> Option<Self> {
-        [Self::User, Self::Box, Self::Replacement]
-            .into_iter()
-            .find(|reason| reason.message() == message)
+        [
+            Self::User,
+            Self::Box,
+            Self::Replacement,
+            Self::FlowstackBox,
+            Self::FlowstackApp,
+            Self::FlowstackUser,
+        ]
+        .into_iter()
+        .find(|reason| reason.message() == message)
     }
 }
 
@@ -882,7 +971,7 @@ pub(crate) fn init_resident_refused(name: &str, reason: ResidentRefusal) -> Stri
         "msg",
         json!({"op":"error", "accountName":name,
         "data":[reason.message(), {"forceToast":true, "initRefused":true, "kind":"admission",
-        "reason":reason, "transient": reason == ResidentRefusal::Box, "outcome":"notSent", "attached":false}]}),
+        "reason":reason, "transient": reason.transient(), "outcome":"notSent", "attached":false}]}),
     )
 }
 
@@ -1437,6 +1526,9 @@ mod resident_refusal_tests {
             ResidentRefusal::User,
             ResidentRefusal::Box,
             ResidentRefusal::Replacement,
+            ResidentRefusal::FlowstackBox,
+            ResidentRefusal::FlowstackApp,
+            ResidentRefusal::FlowstackUser,
         ] {
             let frame: Value =
                 serde_json::from_str(&init_resident_refused("account", reason)).unwrap();

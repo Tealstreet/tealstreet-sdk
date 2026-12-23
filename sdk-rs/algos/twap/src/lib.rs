@@ -72,7 +72,15 @@ pub trait TwapMarketView {
     /// floored to the step (a slice the venue would round up overfills), and a start
     /// is refused when a slice is below the larger of the two (AGT-286). One lookup
     /// for both: a second market read costs every venue's wasm budget.
-    fn amount_rules(&self, _symbol: &str, _kind: OrderKind) -> Option<(f64, f64)> {
+    /// The minimum includes the venue's minimum order value at the current price,
+    /// which most venues do not hold a `reduce_only` slice to (TEAL-121).
+    fn amount_rules(
+        &self,
+        _symbol: &str,
+        _kind: OrderKind,
+        _reduce_only: bool,
+        _slices: u32,
+    ) -> Option<(f64, f64)> {
         None
     }
     /// The symbol is an option market (`AlgoStore::is_option`): a TWAP neither
@@ -575,6 +583,16 @@ impl TwapBook {
     pub fn entry_ids(&self) -> Vec<String> {
         self.entries
             .iter()
+            .map(|entry| entry.instance.id.clone())
+            .collect()
+    }
+
+    /// The TWAPs, ended ones included, whose slices can only reduce a position.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reduce_only_ids(&self) -> std::collections::HashSet<String> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.instance.options.reduce_only)
             .map(|entry| entry.instance.id.clone())
             .collect()
     }

@@ -141,10 +141,13 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
       'lighter-robinhood', ...OKX, 'blofin', 'hyrotrader', 'paradex', 'phemex',
     ),
     orderReadCovers: is(
+      'apexomni',
+      'asterdex',
       'binance',
       'binancepm',
       'binanceinverse',
       'binancespot',
+      'binanceoptions',
       'bingx',
       'bitget',
       'bitgetinverse',

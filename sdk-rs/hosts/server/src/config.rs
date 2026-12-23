@@ -24,22 +24,133 @@ impl ResidentLimits {
 
     fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let defaults = Self::default();
-        let limit = |name, default| {
-            var(name)
-                .filter(|value| !value.is_empty())
-                .map_or(Ok(default), |value| {
-                    value
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|value| *value > 0)
-                        .ok_or_else(|| format!("{name} must be a positive integer"))
-                })
-        };
         Ok(Self {
-            per_user: limit("TEALSTREET_DELEGATED_RESIDENTS_PER_USER", defaults.per_user)?,
-            per_box: limit("TEALSTREET_DELEGATED_RESIDENTS_PER_BOX", defaults.per_box)?,
+            per_user: positive(
+                &var,
+                "TEALSTREET_DELEGATED_RESIDENTS_PER_USER",
+                defaults.per_user,
+            )?,
+            per_box: positive(
+                &var,
+                "TEALSTREET_DELEGATED_RESIDENTS_PER_BOX",
+                defaults.per_box,
+            )?,
         })
     }
+}
+
+/// Accounts Flowstack's users may hold on this box at once, together, per app and per user,
+/// and the exchanges they may hold them on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowstackLimits {
+    pub(crate) per_box: usize,
+    pub(crate) per_app: usize,
+    pub(crate) per_user: usize,
+    /// Venue ids as an init names them; a testnet is the same id with a flag.
+    pub(crate) exchanges: Vec<String>,
+}
+
+impl Default for FlowstackLimits {
+    fn default() -> Self {
+        Self {
+            per_box: 20,
+            per_app: 5,
+            per_user: 2,
+            exchanges: vec!["hyperliquid".into(), "hyperliquidspot".into()],
+        }
+    }
+}
+
+impl FlowstackLimits {
+    /// Why these users may not open an account on this venue, if they may not.
+    pub(crate) fn exchange_refusal(&self, venue: &str) -> Option<String> {
+        if self.exchanges.iter().any(|allowed| allowed == venue) {
+            return None;
+        }
+        let mut names: Vec<&str> = vec![];
+        for id in &self.exchanges {
+            let name = match id.as_str() {
+                "hyperliquid" | "hyperliquidspot" => "Hyperliquid",
+                id => id,
+            };
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        Some(format!("This app supports {} only", names.join(", ")))
+    }
+
+    /// Always leaves a slot of an app's share for its other users, however these are set.
+    pub(crate) fn user_share(&self) -> usize {
+        self.per_user.min(self.per_app.saturating_sub(1)).max(1)
+    }
+
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_vars(|name| std::env::var(name).ok())
+    }
+
+    fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let defaults = Self::default();
+        Ok(Self {
+            per_box: positive(
+                &var,
+                "TEALSTREET_FLOWSTACK_ACCOUNTS_PER_BOX",
+                defaults.per_box,
+            )?,
+            per_app: positive(
+                &var,
+                "TEALSTREET_FLOWSTACK_ACCOUNTS_PER_APP",
+                defaults.per_app,
+            )?,
+            per_user: positive(
+                &var,
+                "TEALSTREET_FLOWSTACK_ACCOUNTS_PER_USER",
+                defaults.per_user,
+            )?,
+            exchanges: hosted_exchanges(
+                &var,
+                "TEALSTREET_FLOWSTACK_EXCHANGES",
+                defaults.exchanges,
+            )?,
+        })
+    }
+}
+
+/// Comma-separated venue ids, each one this server hosts.
+fn hosted_exchanges(
+    var: impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let Some(value) = var(name).filter(|value| !value.is_empty()) else {
+        return Ok(default);
+    };
+    value
+        .split(',')
+        .map(|id| {
+            let id = id.trim();
+            safe_cex_venues::ConstructionContext::Hosted
+                .validate_venue(id)
+                .map(|_| id.to_owned())
+                .map_err(|_| format!("{name}: {id:?} is not a hosted exchange"))
+        })
+        .collect()
+}
+
+fn positive(
+    var: impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: usize,
+) -> Result<usize, String> {
+    var(name)
+        .filter(|value| !value.is_empty())
+        .map_or(Ok(default), |value| {
+            value
+                .parse::<usize>()
+                .ok()
+                .filter(|value| *value > 0)
+                .ok_or_else(|| format!("{name} must be a positive integer"))
+        })
 }
 
 #[derive(Clone, Debug)]
@@ -171,7 +282,8 @@ fn release_label(value: Option<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ResidentLimits, parse_delegated_order_frames, parse_resident_auto_stop, release_label,
+        FlowstackLimits, ResidentLimits, parse_delegated_order_frames, parse_resident_auto_stop,
+        release_label,
     };
 
     #[test]
@@ -201,6 +313,77 @@ mod tests {
                     .unwrap_err();
                 assert_eq!(error, format!("{name} must be a positive integer"));
             }
+        }
+    }
+
+    #[test]
+    fn flowstack_limits_use_defaults_or_strict_positive_overrides() {
+        let limits = |per_box, per_app, per_user| {
+            Ok(FlowstackLimits {
+                per_box,
+                per_app,
+                per_user,
+                ..Default::default()
+            })
+        };
+        assert_eq!(FlowstackLimits::from_vars(|_| None), limits(20, 5, 2));
+        assert_eq!(
+            FlowstackLimits::from_vars(|_| Some(String::new())),
+            limits(20, 5, 2)
+        );
+        let configured = |name: &str| {
+            let value = match name.rsplit('_').next() {
+                Some("BOX") => "50",
+                Some("APP") => "7",
+                Some("USER") => "3",
+                _ => return None,
+            };
+            Some(value.into())
+        };
+        assert_eq!(FlowstackLimits::from_vars(configured), limits(50, 7, 3));
+        for (per_app, per_user, share) in [(5, 2, 2), (5, 5, 4), (5, 9, 4), (2, 2, 1), (1, 2, 1)] {
+            let limits = FlowstackLimits {
+                per_box: 20,
+                per_app,
+                per_user,
+                ..Default::default()
+            };
+            assert_eq!(limits.user_share(), share);
+        }
+        for value in ["0", "-1", "1.5", " 2", "off"] {
+            assert!(FlowstackLimits::from_vars(|_| Some(value.into())).is_err());
+        }
+    }
+
+    #[test]
+    fn flowstack_exchanges_default_to_hyperliquid_and_extend_by_config() {
+        let parsed = |value: Option<&str>| {
+            FlowstackLimits::from_vars(|name| {
+                (name == "TEALSTREET_FLOWSTACK_EXCHANGES")
+                    .then(|| value.map(str::to_owned))
+                    .flatten()
+            })
+        };
+        for unset in [None, Some("")] {
+            let limits = parsed(unset).unwrap();
+            for allowed in ["hyperliquid", "hyperliquidspot"] {
+                assert_eq!(limits.exchange_refusal(allowed), None);
+            }
+            for refused in ["bybit", "okx", "Hyperliquid", ""] {
+                assert_eq!(
+                    limits.exchange_refusal(refused).as_deref(),
+                    Some("This app supports Hyperliquid only")
+                );
+            }
+        }
+        let limits = parsed(Some("hyperliquid, bybit")).unwrap();
+        assert_eq!(limits.exchange_refusal("bybit"), None);
+        assert_eq!(
+            limits.exchange_refusal("okx").as_deref(),
+            Some("This app supports Hyperliquid, bybit only")
+        );
+        for invalid in ["hyperliquid,", "nowhere", ","] {
+            assert!(parsed(Some(invalid)).is_err(), "{invalid}");
         }
     }
 

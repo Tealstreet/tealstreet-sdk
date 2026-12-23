@@ -75,6 +75,7 @@ import {
   classifiedError,
   engineEventClassified,
   isErrorReported,
+  isPhemexTradingCapacityRefusal,
   isTransportFailure,
   markErrorReported,
 } from '../../commandOutcome';
@@ -707,6 +708,7 @@ export class RustEngineExchange extends BaseExchange {
   private engineNow = (): number => virtualClock.getCurrentTimeMs();
   private utcNow = (): number => virtualClock.getCurrentTimeMs();
   private engineFailure?: Error;
+  private acceptingNewOrders = true;
   private publicFeedDisabled = false;
   /** Why a start that never finishes has not: a venue answer is not a slow connection. */
   lastReadFailure?: string;
@@ -1901,6 +1903,11 @@ export class RustEngineExchange extends BaseExchange {
   get runsRustAlgos(): boolean {
     return this.host?.algosRunning === true;
   }
+
+  /** The amount step and smallest order the venue takes for `symbol` now, in order units, as a
+   * Rust TWAP start is gated on them; undefined before the engine loads or on an older build. */
+  sliceMinimum = (symbol: string, order?: { market?: boolean; reduceOnly?: boolean; slices?: number }) =>
+    this.host?.sliceMinimum(symbol, order);
 
   /** Start the engine's algos under the worker's account name; false on a build
    * without them, or before the engine host exists (nothing is decided then). */
@@ -3351,6 +3358,11 @@ export class RustEngineExchange extends BaseExchange {
       this.emitter.emit('clock-advice', event);
       return;
     }
+    // The venue cancelled the rest, so the user is told; a warning log alone is never shown.
+    if (event.code === 'order.partially_filled' && this.emitter.hasListeners('warning')) {
+      this.emitter.emit('warning', event.message);
+      return;
+    }
     if (event.level === 'error')
       this.emitAndLogError(
         event.code === 'ws.public_unavailable'
@@ -3544,6 +3556,10 @@ export class RustEngineExchange extends BaseExchange {
     if (this.isDisposed || isErrorReported(error)) return;
     markErrorReported(error);
     try {
+      if (isPhemexTradingCapacityRefusal(error)) {
+        this.emitter.emit('warning', error.message);
+        return;
+      }
       const transientRead =
         op !== undefined && TRANSIENT_READ_OPS.has(op) && isTransportFailure(classifiedError(error));
       this.emitAndLogError(error instanceof Error ? error : String(error), undefined, {
@@ -3661,6 +3677,19 @@ export class RustEngineExchange extends BaseExchange {
     throw new ExchangeError(message, { message, kind: 'invalidInput', outcome: 'notSent' });
   }
 
+  /** Stop placements and amendments while the connection is still available for cleanup.
+   * A mirror closes its own admission at once and the worker's engine, which sends the writes. */
+  stopAcceptingNewOrders = async (): Promise<void> => {
+    this.acceptingNewOrders = false;
+    if (this.routesToWorker) await this.callWorker('stopAcceptingNewOrders');
+  };
+
+  private assertAcceptingNewOrders(): void {
+    if (this.acceptingNewOrders) return;
+    const message = `${this.name} account is shutting down; no order was sent.`;
+    throw new ExchangeError(message, { message, kind: 'invalidInput', outcome: 'notSent' });
+  }
+
   /** A user write: its stages are stamped, and emitted here unless a caller in another thread owns them. */
   private writeCommand = async <T>(
     claimed: ReturnType<typeof claimWriteTiming>,
@@ -3669,6 +3698,9 @@ export class RustEngineExchange extends BaseExchange {
     cancelRequestId?: string,
   ): Promise<T> => {
     try {
+      if (command.op === 'placeOrders' || command.op === 'amendOrder' || command.op === 'amendOrderWithSymbol') {
+        this.assertAcceptingNewOrders();
+      }
       const result = await this.command<T>(command, { timing: claimed.timing, assertCurrent, cancelRequestId });
       if (claimed.owned) emitWriteTiming(this, claimed.timing, 'ok');
       return result;
@@ -3686,6 +3718,7 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   placeOrders = async (orders: AsterDEXPlaceOrderOpts[]) => {
+    this.assertAcceptingNewOrders();
     const assertCurrent = this.capturePageWriteAdmission('placeOrders', [orders]);
     const timing = claimWriteTiming('placeOrders');
     const ready = this.writeCapabilitiesFor('placeOrders');

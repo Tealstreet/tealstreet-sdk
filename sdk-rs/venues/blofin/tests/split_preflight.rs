@@ -90,10 +90,7 @@ fn positional_zero_protection_remains_explicit() {
     let request = h.take("order-tpsl");
     let payload: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
     assert_eq!(payload["size"], "-1");
-    h.respond(
-        request,
-        r#"{"code":"0","data":[{"tpslId":"100","code":"0"}]}"#,
-    );
+    h.accept_tpsl(request, "100");
     assert!(h.failures.is_empty());
     assert_eq!(h.pending.len(), 0);
 }
@@ -256,8 +253,7 @@ fn assert_outcomes(h: &Harness, ambiguous: bool) {
 #[test]
 fn runtime_rejection_reports_placed_failed_and_unsent_elements() {
     let mut h = three_write_plan();
-    h.reply(
-        "batch-orders",
+    h.reply_batch(
         r#"{"code":"1","data":[{"orderId":"0","code":"103003","msg":"Insufficient balance"}]}"#,
     );
     assert_outcomes(&h, false);
@@ -302,8 +298,7 @@ fn mixed_batch_preserves_each_classified_row_and_stops_the_next_write() {
                 "symbol":"BTCUSDT", "type":"stop_market", "side":"sell", "amount":4, "price":55000
             }]),
         );
-        h.reply(
-            "batch-orders",
+        h.reply_batch(
             &json!({"code":"2", "data":[
                 {"orderId":"100", "code":"0"},
                 {"orderId":"0", "code":code, "msg":"row refused"},
@@ -544,10 +539,7 @@ fn legacy_grouped_late_native_refusal_keeps_the_accepted_prefix() {
     place(&mut h, json!(rows));
     accept_batch(&mut h, 100);
     next_batch(&mut h);
-    h.reply(
-        "batch-orders",
-        r#"{"code":"1","data":[{"orderId":"0","code":"102014","msg":"below minSize"}]}"#,
-    );
+    h.reply_batch(r#"{"code":"1","data":[{"orderId":"0","code":"102014","msg":"below minSize"}]}"#);
     let error = h.failures.last().expect("venue refusal");
     let elements = error.elements.as_ref().expect("reporting only");
     assert_eq!(elements.len(), 21);

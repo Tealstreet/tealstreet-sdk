@@ -64,6 +64,30 @@ impl Default for PollTimerBounds {
 /// Correlates a [`Command`] with its [`Notice::CommandDone`].
 pub type CommandId = u32;
 
+/// A host's send authority for one command (TEAL-872). Each call is one commitment: `Some` is a
+/// guard that keeps the authority in force until it drops (the host's revocation refuses `Busy`
+/// meanwhile, never waits), `None` refuses the send `notSent`. The engine holds a guard from signing
+/// activation until the signature completes, and across each transport claim.
+#[cfg(not(target_arch = "wasm32"))]
+pub type CommandAuthority = std::sync::Arc<dyn Fn() -> Option<AuthorityGuard> + Send + Sync>;
+
+/// Keeps a `CommandAuthority` in force while it lives.
+#[cfg(not(target_arch = "wasm32"))]
+pub type AuthorityGuard = Box<dyn std::any::Any + Send>;
+
+/// The guards a signing attempt holds, handed to the host with its work
+/// (`Engine::take_signing_authority`): held until the work itself ends.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub struct SigningLease(#[allow(dead_code)] Vec<AuthorityGuard>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Debug for SigningLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SigningLease({})", self.0.len())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Get,
@@ -2200,6 +2224,9 @@ struct IoCore {
     websocket_write_host: bool,
     independent_write_plans: bool,
     native_independent_write_plans: bool,
+    /// `Venue::fences_command_writes`: no command write of this venue may escape the
+    /// command's host authority, so the unguarded write paths refuse (TEAL-872).
+    fences_command_writes: bool,
     websocket_write_issuer: u64,
     write_failure_text: Option<fn(&VenueError) -> String>,
     unknown_outcome_telemetry: Option<crate::UnknownOutcomeTelemetry>,
@@ -2416,6 +2443,20 @@ struct IoCore {
 }
 
 impl IoCore {
+    /// The host answers with `refreshAccountOrders`; `None` is the account. Pushed past the
+    /// host's diagnostic log filter, which a control ask must survive.
+    fn ask_source_orders(&mut self, symbols: Option<Vec<String>>, message: &str) {
+        let named = symbols.map(|s| s.join(",")).unwrap_or_default();
+        self.actions.push(Action::Notice(Notice::Event(LogEvent {
+            level: Level::Info,
+            code: crate::log::code::ORDERS_REFRESH,
+            message: message.into(),
+            fields: vec![("symbols", Value::Str(named))],
+        })));
+    }
+}
+
+impl IoCore {
     // Keep common completion bookkeeping out of every Engine<V> instance.
     // Managed delivery and legacy failures still return to the venue caller.
     #[inline(never)]
@@ -2524,6 +2565,7 @@ impl Default for IoCore {
             websocket_write_host: false,
             independent_write_plans: false,
             native_independent_write_plans: false,
+            fences_command_writes: false,
             websocket_write_issuer: 0,
             write_failure_text: None,
             unknown_outcome_telemetry: None,
@@ -3861,6 +3903,14 @@ impl<P> Cx<'_, P> {
         false
     }
 
+    /// Frame-fed: ask the data source, which owns the rows, for a fresh orders read of the
+    /// account. A no-op on an engine that is not frame-fed; it grants no authority.
+    pub fn ask_source_orders(&mut self, message: &str) {
+        if self.frame_fed() {
+            self.io.core.ask_source_orders(None, message);
+        }
+    }
+
     /// Forward bounded cancel targets before the ordinary source refresh ask.
     /// This grants no read-cover, write or reconciliation authority.
     #[cfg(feature = "command-bitget")]
@@ -5030,6 +5080,19 @@ pub trait Venue {
         false
     }
 
+    /// Whether every write a command makes is a managed request owned by that command's entry
+    /// (or an execution it joins), so a host send authority reaches it (TEAL-872). A venue with
+    /// any unmanaged command write (`Cx::request` plus a legacy signing selection) keeps false,
+    /// and `Engine::set_command_authority` refuses it: a host cannot fence that venue's writes.
+    /// A venue declaring it cannot mint command repairs or admit native independent writes.
+    #[inline]
+    fn fences_command_writes() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
     /// Whether this venue may open HTTP Preflights (and so Plans). Engine<V> reads
     /// it statically: a venue declaring false compiles the per-event Plan sweeps
     /// out and cannot open a Preflight. Plan adopters keep the default.
@@ -5151,6 +5214,11 @@ pub trait Venue {
     fn refreshes_orders(&self) -> bool {
         false
     }
+
+    /// A `RefreshOrders` ask at a source whose reads prove no cover
+    /// (`refreshes_orders` false): read soon if it can, bounding its own rate.
+    /// It opens no epoch, grants no authority, and the ask is answered at once.
+    fn refresh_uncovered_orders(&mut self, _cx: &mut Cx<'_, Self::Pending>) {}
 
     /// Whether an explicit symbol belongs to this source's orders census.
     fn refreshes_orders_symbol(&self, _symbol: &str) -> bool {
@@ -5336,6 +5404,12 @@ pub trait Venue {
     /// write prerequisites. This grants no execution or signing authority.
     #[cfg(not(target_arch = "wasm32"))]
     fn http_budget_write_owned(&self, _pending: &Self::Pending) -> Option<bool> {
+        None
+    }
+    /// The command whose venue change an unmanaged request carries, so a host can keep
+    /// that command's send authority. `None` for reads and shared prerequisites.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_write_command(&self, _pending: &Self::Pending) -> Option<CommandId> {
         None
     }
     /// Observe typed final authentication evidence without changing retry or state.
@@ -5838,6 +5912,7 @@ impl<V: Venue> Engine<V> {
         core.sockets.business_orders = V::business_carries_orders();
         core.independent_write_plans = V::independent_write_plans();
         core.native_independent_write_plans = V::native_independent_write_plans();
+        core.fences_command_writes = V::fences_command_writes();
         core.write_failure_text = V::write_failure_text();
         core.unknown_outcome_telemetry = V::unknown_outcome_telemetry();
         core.command_failure_summary = V::command_failure_summary;
@@ -7074,9 +7149,11 @@ impl<V: Venue> Engine<V> {
         self.store.set_clock(now);
         // A new event cannot borrow an in-flight managed command's generation.
         // Sibling legs originate under Cx authority, not a repeated wire command.
+        // TEAL-872: nor a pruned command's authority, which its host has not cleared yet
         if let Event::Command(command) = &event
             && let Some(id) = command.completion_id()
-            && self.io.core.request_contexts.command_live(id, now)
+            && (self.io.core.request_contexts.command_live(id, now)
+                || self.io.core.request_contexts.holds_bound_authority(id))
         {
             self.duplicate_command();
             return;
@@ -7437,6 +7514,9 @@ impl<V: Venue> Engine<V> {
                     if let Some(scope) = refresh.start(now) {
                         cx.io.queue_reconcile(scope, now);
                     }
+                }
+                if !cx.io.core.frame_fed && !self.venue.refreshes_orders() {
+                    self.venue.refresh_uncovered_orders(&mut cx);
                 }
                 cx.done(command, "null".into());
             }
@@ -8056,17 +8136,10 @@ impl<V: Venue> Engine<V> {
                         };
                         cx.source_cancel_checks(&targets);
                     }
-                    let named = symbols.map(|s| s.join(",")).unwrap_or_default();
-                    // A control ask must survive the host's diagnostic log filter.
-                    self.io
-                        .core
-                        .actions
-                        .push(Action::Notice(Notice::Event(LogEvent {
-                            level: Level::Info,
-                            code: crate::log::code::ORDERS_REFRESH,
-                            message: "An unknown cancel requests a fresh source orders read".into(),
-                            fields: vec![("symbols", Value::Str(named))],
-                        })));
+                    self.io.core.ask_source_orders(
+                        symbols,
+                        "An unknown cancel requests a fresh source orders read",
+                    );
                     None
                 } else {
                     due
@@ -9031,6 +9104,64 @@ impl<V: Venue> Engine<V> {
     #[cfg(not(feature = "managed-sockets"))]
     fn has_socket_work(&self) -> bool {
         false
+    }
+
+    /// Gives `command` a send authority before it is handled (TEAL-872). It binds to the command
+    /// entry the command's handling creates, and every managed request that entry owns, or every
+    /// physical execution the command joins, sends only under one of its guards. False when
+    /// `command` already has an authority or is still live at `now`: a duplicate never replaces
+    /// another's, and the engine refuses that command as a duplicate too.
+    /// Legacy unmanaged requests carry no owner, so it cannot reach them: false on a venue that
+    /// does not declare `Venue::fences_command_writes`, and the host refuses that command.
+    /// `now` is the time the command will be handled at.
+    ///
+    /// The contract a revocation gets: once it returns, nothing of the command is claimed and no
+    /// signing of it starts. Signing already running ends first only while its guards are held:
+    /// a host signing apart from the engine keeps each attempt's `SigningLease`
+    /// (`take_signing_authority`) with that work until it completes or is dropped; guards left
+    /// here go when the engine discards the attempt (its deadline, a group sibling's failure).
+    /// The claim is the commitment: a request claimed before it may still reach the wire, since
+    /// its transport runs after the claim and holds no guard. A held guard makes the revocation
+    /// refuse (`Busy`), never wait.
+    ///
+    /// A pruned entry's command keeps its authority for its own later contexts. A fresh command
+    /// with that id is refused at receipt as a duplicate, before the venue sees it, until the
+    /// binding is cleared: a direct engine consumer clears (`clear_command_authority`) a
+    /// command's binding itself once that command is over, or its id stays refused. Nor may it
+    /// reuse an id before that command's `CommandDone`/`CommandFailed`: a command the engine
+    /// still holds unbound (a cancel held for a placement's acknowledgement) would take the
+    /// authority set for the reuse.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_command_authority(
+        &mut self,
+        now: f64,
+        command: CommandId,
+        authority: CommandAuthority,
+    ) -> bool {
+        V::fences_command_writes()
+            && self
+                .io
+                .core
+                .request_contexts
+                .set_authority(command, authority, now)
+    }
+
+    /// Drops `command`'s authority. Its entry's retirement drops it too, but a pruned entry
+    /// keeps it: the host clears that once its command is over.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn clear_command_authority(&mut self, command: CommandId) {
+        self.io.core.request_contexts.clear_authority(command);
+    }
+
+    /// Drops every command's authority, for a host draining all its commands.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn clear_command_authorities(&mut self) {
+        self.io.core.request_contexts.clear_authorities();
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
+    pub fn has_command_authority(&self, command: CommandId) -> bool {
+        self.io.core.request_contexts.has_authority(command)
     }
 
     /// Actions produced since the previous drain, in order.

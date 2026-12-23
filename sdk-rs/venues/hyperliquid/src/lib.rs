@@ -1406,6 +1406,24 @@ pub(crate) const BUILDER_HOLD: safe_cex_engine::setting_holds::SettingKey =
     safe_cex_engine::setting_holds::SettingKey::Venue("builder", String::new());
 
 impl Venue for Hyperliquid {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
+    /// Hyperliquid's flat minimum order value; metadata does not publish it.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum {
+            value: trading::MIN_ORDER_VALUE,
+            value_binds_reduces: true,
+            ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        }
+    }
+
     fn on_background_read_admission(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -1712,6 +1730,10 @@ impl Venue for Hyperliquid {
             cx.release_setting(&BUILDER_HOLD);
         }
         self.account.builder_approved = source;
+        // A source confirming the approval answers an amend waiting on its own read.
+        if source == Some(true) && self.trading.builder_wait.is_some() {
+            self.builder_result(cx);
+        }
     }
     /// Source side: the venue's existing setting re-reads, never a write.
     fn refresh_settings(&mut self, cx: &mut Cx<'_, Pending>, symbol: Option<&str>) {

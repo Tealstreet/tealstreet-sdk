@@ -100,6 +100,11 @@ struct Upgraded {
 
 /// A COSIGNED account with a running TWAP, upgraded in place to DELEGATED by socket 7.
 fn upgraded(registry: &Registry) -> Upgraded {
+    upgraded_with(registry, false)
+}
+
+/// `upgraded`, with a resident Auto SL maintainer listening for departures when asked.
+fn upgraded_with(registry: &Registry, resident_auto_stop: bool) -> Upgraded {
     let request = init(false);
     let link = SignerLink::new(7, Arc::new(|_| true));
     let running = Arc::new(crate::algos::Running::new(registry.algos_ended.clone()));
@@ -134,6 +139,7 @@ fn upgraded(registry: &Registry) -> Upgraded {
         .clone();
     let inner = Arc::get_mut(&mut account).unwrap();
     inner.public_only = false;
+    inner.resident_auto_stop = resident_auto_stop;
     inner.signing = AccountSigner::new(Some(remote.provider), identities, Some(link.clone()), None);
     testing::bind_identity(&mut account, &request);
     testing::register(registry, &account);
@@ -1362,6 +1368,80 @@ async fn an_in_place_only_release_still_returns_an_upgraded_account_in_place() {
         .await;
 }
 
+// TEAL-872: a resident's command signs and sends only under the authority it was admitted
+// with, which the engine reads before each signature and IO handoff.
+#[tokio::test]
+async fn a_resident_authority_ends_when_the_account_returns_to_the_browser() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let authority = f.account.signing.resident_authority().unwrap();
+            assert!(
+                authority().is_some(),
+                "the resident key signs for the account"
+            );
+
+            let (joined, _browser) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+
+            assert!(
+                authority().is_none(),
+                "a command admitted before the switch signs nothing"
+            );
+            assert!(
+                joined.signing.resident_authority().is_none(),
+                "no resident authority is issued once the browser signs"
+            );
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_resident_authority_ends_when_the_resident_key_is_erased() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let authority = f.account.signing.resident_authority().unwrap();
+            f.account.delegated().unwrap().revoke();
+            assert!(authority().is_none(), "an erased key authorizes nothing");
+            registry.dispose(&f.account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+// TEAL-872 (Codex r1 2): a guard of the resident's authority is a signing lease, so a return to
+// the browser refuses Busy while one is held and the key cannot be revoked between the engine's
+// check and its use; once it drops the return revokes the key and the authority ends.
+#[tokio::test]
+async fn a_held_resident_guard_holds_a_return_to_the_browser_off() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let authority = f.account.signing.resident_authority().unwrap();
+            let guard = authority().expect("the resident signs");
+            assert!(
+                matches!(
+                    f.account.signing.return_to_browser(9, Arc::new(|_| true)),
+                    Err(crate::envelope::ModeTransitionRefusal::Busy)
+                ),
+                "a held guard holds the return off"
+            );
+            assert!(authority().is_some(), "still the resident's");
+            drop(guard);
+
+            let (joined, _browser) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+            assert!(Arc::ptr_eq(&joined, &f.account), "returned in place");
+            assert!(authority().is_none());
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
 // Claude r2 N11: a return to COSIGNED in place erases the resident key, so nothing can hold it
 // for a resident write afterwards, though the account stays published.
 #[tokio::test]
@@ -1379,6 +1459,220 @@ async fn nothing_holds_the_resident_key_after_a_cosigned_return() {
             assert!(Arc::ptr_eq(&joined, &f.account), "returned in place");
             assert!(f.account.signing.hold_resident().is_none());
             registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+fn writes_auto_stop(account: &Account) -> bool {
+    account.holders.lock().unwrap().client_writes_auto_stop()
+}
+
+// TEAL-838: a DELEGATED client that stands down keeps standing down when it resumes its parked
+// session on a new socket, and only a DELEGATED request can stand down.
+#[tokio::test]
+async fn a_resumed_delegated_client_still_stands_down() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let (phone_out, _phone) = capture();
+            let name = f.account.name.clone();
+            assert!(
+                writes_auto_stop(&f.account),
+                "a holder that never said it stands down writes"
+            );
+            f.account
+                .note_auto_stop_stand_down(7, &name, Some(true), Cosigned);
+            assert!(
+                writes_auto_stop(&f.account),
+                "only a DELEGATED request stands down"
+            );
+            f.account
+                .note_auto_stop_stand_down(7, &name, Some(true), Delegated);
+            assert_eq!(
+                f.account
+                    .hold_registration(7, phone_out.clone(), None, &name, Delegated),
+                HoldOutcome::Held
+            );
+            assert!(!writes_auto_stop(&f.account));
+
+            registry.park("phone-resume".into(), "A", vec![(f.account.clone(), 7)]);
+            registry.bind_resume_proof("phone-resume", "proof");
+            assert!(
+                registry
+                    .resume(
+                        "phone-resume",
+                        "A",
+                        13,
+                        ("synthetic-valid-token".into(), u64::MAX),
+                        &|_| phone_out.clone()
+                    )
+                    .is_empty()
+            );
+            let resume = InitPayload {
+                auto_stop_stands_down: Some(true),
+                resume_proof: Some("proof".into()),
+                ..delegated_reinit("phone")
+            };
+            let resumed = registry.resume_delegated(
+                "phone-resume",
+                "A",
+                13,
+                ("synthetic-valid-token".into(), u64::MAX),
+                &resume,
+                phone_out,
+            );
+            assert!(resumed.is_some_and(|account| Arc::ptr_eq(&account, &f.account)));
+            assert!(
+                !writes_auto_stop(&f.account),
+                "the resumed socket stands down, so the resident keeps writing"
+            );
+            registry.dispose(&f.account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+// review of 3ecdc784ad: two standing-down sockets whose notes interleave before their holds both
+// stand down; a note never drops another joining socket's entry.
+#[tokio::test]
+async fn interleaved_standing_down_joins_both_stand_down() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let name = f.account.name.clone();
+            let (out, _seen) = capture();
+            f.account
+                .note_auto_stop_stand_down(7, &name, Some(true), Delegated);
+            assert_eq!(
+                f.account
+                    .hold_registration(7, out.clone(), None, &name, Delegated),
+                HoldOutcome::Held
+            );
+            assert!(!writes_auto_stop(&f.account));
+            f.account
+                .note_auto_stop_stand_down(40, &name, Some(true), Delegated);
+            f.account
+                .note_auto_stop_stand_down(41, &name, Some(true), Delegated);
+            for socket in [40, 41] {
+                assert_eq!(
+                    f.account
+                        .hold_registration(socket, out.clone(), None, &name, Delegated),
+                    HoldOutcome::Held
+                );
+            }
+            assert!(
+                !writes_auto_stop(&f.account),
+                "both joiners said they stand down"
+            );
+            registry.dispose(&f.account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+fn maintaining_holds(account: &Account) -> u64 {
+    account.holders.lock().unwrap().maintaining_holds
+}
+
+fn stands_down(account: &Account, socket: u64) -> bool {
+    account
+        .holders
+        .lock()
+        .unwrap()
+        .auto_stop_stands_down
+        .contains(&(socket, account.name.clone()))
+}
+
+// TEAL-838: the resident's count of maintaining holds rises for a hold that maintains and for
+// a held socket that stops standing down, and never for a hold that stands down.
+#[tokio::test]
+async fn the_maintaining_count_follows_holds_and_flips() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let name = f.account.name.clone();
+            let (out, _seen) = capture();
+            let start = maintaining_holds(&f.account);
+            f.account
+                .note_auto_stop_stand_down(40, &name, Some(true), Delegated);
+            assert_eq!(
+                f.account
+                    .hold_registration(40, out.clone(), None, &name, Delegated),
+                HoldOutcome::Held
+            );
+            assert_eq!(maintaining_holds(&f.account), start, "it stands down");
+            f.account
+                .note_auto_stop_stand_down(41, &name, None, Delegated);
+            assert_eq!(
+                f.account
+                    .hold_registration(41, out.clone(), None, &name, Delegated),
+                HoldOutcome::Held
+            );
+            assert_eq!(maintaining_holds(&f.account), start + 1, "it maintains");
+            // socket 40 re-inits without the flag, with no new hold (a link-less re-init)
+            f.account
+                .note_auto_stop_stand_down(40, &name, Some(false), Delegated);
+            assert_eq!(
+                maintaining_holds(&f.account),
+                start + 2,
+                "the flip counts before the socket can leave unseen"
+            );
+            assert!(writes_auto_stop(&f.account));
+            registry.dispose(&f.account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+// TEAL-838: a hold refused after its note leaves the socket counted as it was: a refused
+// stand-down re-init does not stop a maintaining hold from counting as a writer, and a refused
+// join leaves no entry behind.
+#[tokio::test]
+async fn a_refused_hold_restores_the_stand_down_note() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let name = f.account.name.clone();
+            let (out, _seen) = capture();
+            f.account
+                .note_auto_stop_stand_down(7, &name, None, Delegated);
+            assert!(writes_auto_stop(&f.account), "socket 7 maintains");
+            registry.dispose(&f.account, Disposal::PageDisposed);
+            for socket in [7, 50] {
+                let stood_down =
+                    f.account
+                        .note_auto_stop_stand_down(socket, &name, Some(true), Delegated);
+                assert_ne!(
+                    f.account
+                        .hold_registration(socket, out.clone(), None, &name, Delegated),
+                    HoldOutcome::Held,
+                    "a disposed account refuses"
+                );
+                f.account
+                    .restore_auto_stop_stand_down(socket, &name, stood_down);
+                assert!(!stands_down(&f.account, socket));
+            }
+        })
+        .await;
+}
+
+// TEAL-838: a socket leaving an account with a resident maintainer wakes it, so its takeover
+// settle starts at once.
+#[tokio::test]
+async fn a_release_tells_the_resident_the_holder_left() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let mut f = upgraded_with(&registry, true);
+            while f.inbox.try_recv().is_ok() {}
+            registry.release(&f.account, 7, Disposal::SocketClosed);
+            let mut told = false;
+            while let Ok(input) = f.inbox.try_recv() {
+                told |= matches!(input, crate::algos::AlgoInput::AutoStopHolderLeft);
+            }
+            assert!(told, "the resident hears the holder left");
+            registry.dispose(&f.account, Disposal::PageDisposed);
         })
         .await;
 }

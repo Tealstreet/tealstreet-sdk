@@ -50,6 +50,7 @@ use crate::{
     account::{Placement, valid_cloid},
     sign,
 };
+use safe_cex_engine::log::{Level, code};
 use safe_cex_engine::model::*;
 use safe_cex_engine::request_context::Operation;
 use safe_cex_engine::{
@@ -93,7 +94,8 @@ pub struct Trading {
     queue: VecDeque<Job>,
     active: Option<Job>,
     inflight: bool,
-    builder_wait: Option<TimerId>,
+    /// A cancel-then-replace amend's fresh approval read (`BUILDER_UNCONFIRMED`).
+    pub(crate) builder_wait: Option<TimerId>,
     retry: Option<TimerId>,
     retry_step: usize,
     expected: HashSet<String>,
@@ -146,9 +148,8 @@ struct Job {
     amend_quote: Option<modify::Quote>,
     /// Exclusive bound from the first sizing read through the first write release.
     amend_deadline: Option<f64>,
-    builder_checked: bool,
-    /// Optional fee decision captured before the amendment cancels anything.
-    amend_builder: Option<Builder>,
+    /// A cancel-then-replace amend's own approval read (`BUILDER_UNCONFIRMED`).
+    builder_read: ApprovalRead,
     /// A write took effect, so a later failure cannot mean nothing happened.
     effective: bool,
     /// An amend cancelling this stop before placing its replacement.
@@ -166,6 +167,15 @@ struct Job {
     entry_link: Option<bool>,
     /// Queued plain placements sharing this job's one order action.
     batch: Option<custody::Batch>,
+}
+#[derive(Clone, Copy, Default, PartialEq)]
+enum ApprovalRead {
+    #[default]
+    NotAsked,
+    Pending,
+    Answered,
+    /// No approval read can be issued (no account address): the amend is not gated.
+    Unreadable,
 }
 enum Step {
     ScheduleCancel {
@@ -306,8 +316,6 @@ impl Job {
         })
     }
 }
-/// How long an unapproved builder fee stays believed before a placement re-reads it.
-const BUILDER_RECHECK_MS: f64 = 60_000.0;
 const AMEND_READ_MS: f64 = 5_000.0;
 const AMEND_RETRY_MS: f64 = 1_000.0;
 /// The amend source status for Hyperliquid's `unknownOid`: the venue has no such order.
@@ -316,8 +324,16 @@ pub(crate) const UNKNOWN_OID: &str = "unknownOid";
 /// slightly older read can still call it open. Nothing was sent (DZG).
 pub(crate) const SOURCE_ENDED: &str =
     "the order is no longer open (it may have filled or been cancelled)";
+/// A cancel-then-replace amend's replacement carries the builder, which Hyperliquid
+/// would refuse without an approval only after the source is gone.
+const BUILDER_WAIT_MARGIN_MS: f64 = 250.0;
+/// Hyperliquid's spot asset ids: 10000 plus the spot pair's index.
+const SPOT_ASSETS: std::ops::Range<u32> = 10_000..100_000;
+const BUILDER_UNAPPROVED: &str = "Builder fee has not been approved.";
+const BUILDER_UNCONFIRMED: &str =
+    "the builder fee approval is not confirmed; approve the builder fee, then retry";
 /// Hyperliquid refuses an order worth less than this.
-const MIN_ORDER_VALUE: f64 = 10.0;
+pub(crate) const MIN_ORDER_VALUE: f64 = 10.0;
 /// Batched order actions weigh `1 + floor(n / 40)`, so 40 orders still cost one request.
 /// https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits
 const MAX_BATCH: usize = 40;
@@ -487,6 +503,9 @@ enum Status {
 #[derive(Deserialize)]
 struct Oid {
     oid: u64,
+    /// The filled size, on a `filled` row only.
+    #[serde(default, rename = "totalSz")]
+    total_size: Option<String>,
 }
 impl Hyperliquid {
     pub(crate) fn trade_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
@@ -840,8 +859,7 @@ impl Hyperliquid {
                 amend_mark_read: false,
                 amend_filled: false,
                 cancel_missed: false,
-                builder_checked: false,
-                amend_builder: None,
+                builder_read: ApprovalRead::NotAsked,
                 effective: false,
                 replacing_stop,
                 replacing_order,
@@ -971,7 +989,9 @@ impl Hyperliquid {
         flush(&mut steps, &mut batch);
         steps
     }
-    /// The DEX a plain order trades on: core perps, spot, or one HIP-3 DEX.
+    /// The DEX a plain order trades on: core perps, spot, or one HIP-3 DEX. Without a confirmed
+    /// approval a reducing order carries no builder where an opening one must, so the two
+    /// never share an action then (the builder is per action).
     fn batch_class(&self, order: &PlaceOrderOpts) -> Option<u32> {
         let plain = matches!(order.kind, OrderType::Limit | OrderType::Market)
             && [order.stop_loss, order.take_profit]
@@ -979,11 +999,28 @@ impl Hyperliquid {
                 .flatten()
                 .all(|price| price == 0.0);
         let asset = *self.assets.get(&order.symbol)?;
-        plain.then_some(match asset {
+        let dex = match asset {
             0..10_000 => 0,
             10_000..100_000 => 1,
             _ => asset / 10_000,
-        })
+        };
+        let split = self.opening_builder().is_some()
+            && self.reducing_builder().is_none()
+            && self.needs_no_approval(order);
+        plain.then_some(dex << 1 | u32::from(split))
+    }
+    /// An order that never needs the builder approval: a perp order that only reduces or
+    /// protects (reduce-only, or a position TP/SL), or any spot order, since Hyperliquid
+    /// takes the builder fee only on spot sells and selling a holding is closing (TEAL-950).
+    fn needs_no_approval(&self, opts: &PlaceOrderOpts) -> bool {
+        self.spot
+            || self
+                .assets
+                .get(&opts.symbol)
+                .is_some_and(|asset| SPOT_ASSETS.contains(asset))
+            || opts.reduce_only == Some(true)
+            || (matches!(opts.kind, OrderType::TakeProfit | OrderType::StopLoss)
+                && opts.amount == 0.0)
     }
     /// A spot pair, in the standalone spot venue or merged into the perp account.
     pub(crate) fn spot_market(&self, cx: &Cx<'_, Pending>, symbol: &str) -> bool {
@@ -1067,9 +1104,10 @@ impl Hyperliquid {
         } else {
             WireType::Limit {
                 limit: LimitWire {
-                    tif: if opts.time_in_force == Some(TimeInForce::PostOnly)
-                        && opts.kind == OrderType::Limit
-                    {
+                    // A market order takes what its price cap allows and never rests (TEAL-1057).
+                    tif: if opts.kind == OrderType::Market {
+                        "Ioc"
+                    } else if opts.time_in_force == Some(TimeInForce::PostOnly) {
                         "Alo"
                     } else {
                         "Gtc"
@@ -1186,7 +1224,21 @@ impl Hyperliquid {
                 self.finish_trade(cx, Err(error));
                 return;
             }
+            // Asked beside the sizing read: a read issued from its reply would be revoked.
+            // A page with no account address reads the approval once the amend's role read
+            // resolves one (`builder_after_role`). With neither (a vault saved with no
+            // application id) no answer can come: the amend is not gated on one, and the
+            // venue decides, since losing an entry never adds risk.
+            let gated = self.unconfirmed_builder(self.trading.active.as_ref().unwrap());
+            let read = gated
+                && (self.check_builder(cx)
+                    || (self.user().is_none() && self.options.key.is_some()));
             let job = self.trading.active.as_mut().unwrap();
+            if read {
+                job.builder_read = ApprovalRead::Pending;
+            } else if gated {
+                job.builder_read = ApprovalRead::Unreadable;
+            }
             job.amend_read = true;
             // FIFO time uses the caller's bound; only eligible sizing spends this budget.
             job.amend_deadline = Some(job.custody.as_ref().unwrap().amend_deadline(cx.now));
@@ -1197,41 +1249,29 @@ impl Hyperliquid {
             self.trading.amend_issuing = false;
             return;
         }
-        if job.releases_source() && job.amend_source.is_some() && !job.builder_checked {
-            let builder = self
-                .account
-                .builder_approved
-                .filter(|approved| *approved)
-                .map(|_| self.builder());
-            let job = self.trading.active.as_mut().unwrap();
-            job.amend_builder = builder;
-            job.builder_checked = true;
-        }
         let job = self.trading.active.as_ref().unwrap();
-        let placing = matches!(job.steps.front(), Some(Step::Place(_) | Step::Places(_)));
-        let standalone_place = placing && job.amend_source.is_none();
-        let needs_builder =
-            standalone_place && self.account.builder_approved.is_none() && !job.builder_checked;
-        // The fee may have been approved since: re-read without holding this order.
-        if standalone_place
-            && !self.spot
-            && self.account.builder_approved == Some(false)
-            && self.options.application_id.is_some()
-            && cx.now - self.account.builder_read_at >= BUILDER_RECHECK_MS
-        {
-            self.check_builder(cx);
-        }
-        if needs_builder {
-            if let Err(error) = self.park_trade_builder(cx) {
-                self.finish_trade(cx, Err(error));
+        if self.unconfirmed_builder(job) {
+            if job.builder_read == ApprovalRead::Pending {
+                // Its approval read is still out: wait within the amend's own bound, ending
+                // first so an unanswered read refuses with its own reason, not as expired.
+                let deadline = job.amend_deadline.unwrap_or(cx.now + AMEND_READ_MS);
+                if let Err(error) = self.park_trade_builder(cx) {
+                    self.finish_trade(cx, Err(error));
+                    return;
+                }
+                let wait = (deadline - cx.now - BUILDER_WAIT_MARGIN_MS).max(0.);
+                self.trading.builder_wait = Some(cx.set_timer(wait));
                 return;
             }
-            self.trading.active.as_mut().unwrap().builder_checked = true;
-            self.check_builder(cx);
-            self.trading.builder_wait = Some(cx.set_timer(8000.0));
+            self.finish_trade(
+                cx,
+                Err(not_sent(format!(
+                    "Hyperliquid amendment not sent: {BUILDER_UNCONFIRMED}"
+                ))
+                .kind(ErrorKind::Rejected)),
+            );
             return;
         }
-
         self.batch_queued_placements(cx);
         let step = self
             .trading
@@ -1430,9 +1470,10 @@ impl Hyperliquid {
                 let records = placement_records(cx, &opts.symbol, &wires);
                 Ok((
                     Action::Order {
+                        // Decided before `wires` moves into the action.
+                        builder: self.placement_builder(&wires),
                         orders: wires,
                         grouping,
-                        builder: self.placement_builder(),
                     },
                     Effect::Place(records),
                 ))
@@ -1457,9 +1498,10 @@ impl Hyperliquid {
                 }
                 Ok((
                     Action::Order {
+                        // Decided before `wires` moves into the action.
+                        builder: self.placement_builder(&wires),
                         orders: wires,
                         grouping: "na",
-                        builder: self.placement_builder(),
                     },
                     Effect::Place(records),
                 ))
@@ -1592,25 +1634,78 @@ impl Hyperliquid {
             }
         }
     }
-    /// An amendment keeps the fee decision it captured before cancelling anything.
-    fn placement_builder(&self) -> Option<Builder> {
-        if let Some(job) = self
+    /// An action that opens or increases a position carries the builder whatever the approval
+    /// read says: Hyperliquid refuses an unapproved one, so none fills fee-free. One that only
+    /// reduces or protects carries it only with a confirmed approval, so a trader is never
+    /// refused for reducing risk; so does every spot action, since the fee is taken only on
+    /// spot sells (TEAL-950, lead decisions 2026-12-21).
+    fn placement_builder(&self, wires: &[OrderWire]) -> Option<Builder> {
+        let opens = wires
+            .iter()
+            .any(|wire| !SPOT_ASSETS.contains(&wire.a) && !wire.r);
+        if opens {
+            self.opening_builder()
+        } else {
+            self.reducing_builder()
+        }
+    }
+    fn opening_builder(&self) -> Option<Builder> {
+        (!self.options.skip_builder_fee).then(|| self.builder())
+    }
+    fn reducing_builder(&self) -> Option<Builder> {
+        (self.account.builder_approved == Some(true))
+            .then(|| self.opening_builder())
+            .flatten()
+    }
+    /// A cancel-then-replace amend whose opening perp replacement would carry an unconfirmed
+    /// builder. A reducing or spot replacement carries none then, so it is never gated.
+    fn unconfirmed_builder(&self, job: &Job) -> bool {
+        job.amend_source.is_some()
+            && matches!(job.steps.front(), Some(Step::Cancel(_)))
+            && job.builder_read != ApprovalRead::Unreadable
+            && matches!(job.steps.get(1), Some(Step::Place(opts)) if !self.needs_no_approval(opts))
+            && !self.options.skip_builder_fee
+            && self.account.builder_approved != Some(true)
+    }
+    /// Hyperliquid refusing an order for its builder proves the approval is gone: the
+    /// next cancel-then-replace amend must not trust an older read.
+    fn note_builder_refusal(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        parsed: &Result<(String, Vec<Status>), ReplyError>,
+    ) {
+        let refused = |text: &str| custody::table_message(text) == BUILDER_UNAPPROVED;
+        let unapproved = match parsed {
+            Ok((_, statuses)) => statuses
+                .iter()
+                .any(|status| matches!(status, Status::Error { error } if refused(error))),
+            Err(error) => !error.uncertain && refused(&error.message),
+        };
+        if unapproved && !self.options.skip_builder_fee {
+            self.account.builder_approved = Some(false);
+            cx.hold_setting(crate::BUILDER_HOLD.clone());
+        }
+    }
+    /// The amend's role read resolved the account: ask for the approval it is waiting on.
+    pub(crate) fn builder_after_role(&mut self, cx: &mut Cx<'_, Pending>) {
+        let waiting = self
             .trading
             .active
             .as_ref()
-            .filter(|job| job.amend_source.is_some())
-        {
-            job.amend_builder
-                .clone()
-                .filter(|_| self.account.builder_approved == Some(true))
-        } else {
-            self.account
-                .builder_approved
-                .filter(|approved| *approved)
-                .map(|_| self.builder())
+            .is_some_and(|job| job.builder_read == ApprovalRead::Pending);
+        if waiting && self.account.builder_approved != Some(true) && !self.check_builder(cx) {
+            if let Some(job) = self.trading.active.as_mut() {
+                job.builder_read = ApprovalRead::Unreadable;
+            }
+            self.builder_result(cx);
         }
     }
     pub(crate) fn builder_result(&mut self, cx: &mut Cx<'_, Pending>) {
+        if let Some(job) = self.trading.active.as_mut()
+            && job.builder_read == ApprovalRead::Pending
+        {
+            job.builder_read = ApprovalRead::Answered;
+        }
         if let Some(timer) = self.trading.builder_wait.take() {
             cx.clear_timer(timer);
             self.release_trade_builder(cx);
@@ -1664,6 +1759,7 @@ impl Hyperliquid {
                 )))
             }
         });
+        self.note_builder_refusal(cx, &parsed);
         let (kind, statuses) = match parsed {
             Ok(s) => s,
             Err(e) => {
@@ -1808,7 +1904,6 @@ impl Hyperliquid {
         match request.effect {
             Effect::ScheduleCancel | Effect::Modify { .. } => unreachable!(),
             Effect::Place(records) => {
-                self.trading.active.as_mut().unwrap().builder_checked = false;
                 if statuses.is_empty() {
                     self.schedule_orders(cx);
                     self.finish_trade(cx, Err(unproven("Invalid response from Hyperliquid API")));
@@ -1821,6 +1916,9 @@ impl Hyperliquid {
                         Status::Error { .. } => continue,
                         Status::Resting { resting } => (Some(resting.oid.to_string()), true),
                         Status::Filled { filled } => {
+                            if let Some(record) = records.get(index) {
+                                notice_partial_fill(cx, &record.order, &filled);
+                            }
                             if !self.spot
                                 && let Some(record) = records.get(index)
                                 && cx
@@ -2466,7 +2564,9 @@ impl Hyperliquid {
         }
         if self.trading.builder_wait == Some(timer) {
             self.trading.builder_wait = None;
-            self.account.builder_approved = Some(false);
+            if let Some(job) = self.trading.active.as_mut() {
+                job.builder_read = ApprovalRead::Answered;
+            }
             self.release_trade_builder(cx);
         }
         if self.trading.retry == Some(timer) {
@@ -2640,6 +2740,33 @@ pub(crate) fn tp_projection_reference(t: &safe_cex_engine::model::Ticker) -> Opt
         .iter()
         .all(|p| (p - reference).abs() / reference <= 0.25)
         .then_some(reference)
+}
+
+/// Hyperliquid answers a partly filled IOC as plainly `filled`; only `totalSz` tells.
+fn notice_partial_fill(cx: &mut Cx<'_, Pending>, order: &Order, row: &Oid) {
+    let Some(filled) = row.total_size.as_deref().map(num::parse) else {
+        return;
+    };
+    if order.time_in_force != Some(TimeInForce::ImmediateOrCancel)
+        || !filled.is_finite()
+        || filled >= order.amount * (1.0 - 1e-9)
+    {
+        return;
+    }
+    cx.notice(
+        Level::Warn,
+        code::ORDER_PARTIALLY_FILLED,
+        format!(
+            "Only {filled} of {} {} was filled by your market {}. The rest was cancelled.",
+            order.amount,
+            order.symbol,
+            if order.side == OrderSide::Buy {
+                "buy"
+            } else {
+                "sell"
+            },
+        ),
+    );
 }
 
 /// The pending store rows for one order's wires, in wire order.

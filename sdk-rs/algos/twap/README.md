@@ -66,8 +66,8 @@ the workspace dependencies with Yarn.
 
 # Shared TWAP outcomes and legacy parity
 
-TWAP releases one scheduled child at a time. Price and notional rules remain
-delegated to native writes. A definite refusal leaves later distinct children
+TWAP releases one scheduled child at a time. Price rules, and notional rules once
+a plan runs, remain delegated to native writes. A definite refusal leaves later distinct children
 scheduled, as in legacy TS, until `REFUSALS_BEFORE_PAUSE` (five) definite
 refusals in a row pause the TWAP with a `Log` naming the last reason
 (`TWAP <symbol> paused after 5 refused slices: <reason>`, AGT-286); a
@@ -99,8 +99,16 @@ preflight that compares slices with raw `limits.amount.min` disagrees on these m
 The text is static and the step and minimum share one `amount_rules` market read
 because every venue's wasm carries this code; the web preflight names the numbers.
 A 1000-slice plan of sub-step slices used to start and refuse, and toast, every
-slice. The market metadata carries no minimum notional, so notional is still left
-to the venue. Restores and amendments are not gated; their sub-step slices take
+slice. The minimum also covers the venue's minimum order value (TEAL-121):
+`OrderMinimum::required` turns `OrderMinimum::value` into order units at the last
+price when the plan starts, because Bybit refuses a $4 slice that clears its 0.001
+BTC amount minimum. Reduce-only plans are exempt unless the venue states
+`value_binds_reduces`: Hyperliquid refused each $8 slice of a reduce-only plan but closed a
+whole $8 position (live, 2026-12-22), so only its single-slice reduces are exempt. With no
+price nothing is refused on value. Binance (Spot too), Bybit, Bitget
+(except coin-margined), BingX futures, GRVT, AsterDEX, Hyperliquid and Lighter's resting
+orders state a value; on other venues it is still left to the venue and to the pause
+above. The browser and CLI read the same number through the wasm `sliceMinimum`. Restores and amendments are not gated; their sub-step slices take
 the run-time path below.
 
 A slice is floored to the market's amount step, and the fraction it loses rides
@@ -220,6 +228,11 @@ later, expire by that start plus 8 s, or at once if that has passed. Both hosts 
 shutdown deadline, so an unanswered cancel names its slices before the scope is
 disposed, provided its slice's placement answered inside that deadline; a later
 answer finds the scope gone. A TWAP started afterwards, by any path, is in no window.
+
+A hosted nuke (`stop_for_hosted_nuke`, TEAL-1034) differs: its cancels go through
+`NukeCleanup`, each try bounded by `CANCEL_BOUND_MS` on its own, with at most three tries and
+another only when the last provably did nothing. A slice landing late therefore still gets
+its cancel and answer. A later disposal closes that window with its own.
 
 No refusal proves an order gone. A venue's own not-found or already-filled answer
 makes its cancel succeed: Bybit 110001/170213 and OKX 51400 are `Satisfied(Cancel)`

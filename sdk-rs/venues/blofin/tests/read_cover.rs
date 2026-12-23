@@ -237,3 +237,35 @@ fn asks_while_a_read_is_out_get_one_follow_up() {
     assert_eq!(account_cover(&mut h).1, Some(6_000.));
     assert_eq!(reads(&h), 0, "none after it");
 }
+
+/// TEAL-969: a relist that only clears `orders_stale`, rows unchanged, still moves the account
+/// cover, so hosts see an order read (`Change.orders_read`) and a held Auto SL side wakes.
+#[test]
+fn clearing_a_stream_gap_with_unchanged_rows_advances_the_cover() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    let before = account_cover(&mut h).1;
+    h.now = 20_000.;
+    h.reconnect_private();
+    h.ws(r#"{"event":"login","code":"0","msg":""}"#);
+    assert!(
+        h.e.store().loaded().orders_stale,
+        "the gap marks orders stale"
+    );
+    assert_eq!(account_cover(&mut h).1, before, "no relist yet");
+    for path in [
+        "orders-pending",
+        "orders-tpsl-pending",
+        "orders-algo-pending",
+    ] {
+        h.reply(path, EMPTY);
+    }
+    assert!(h.e.store().orders().is_empty(), "the rows are unchanged");
+    assert!(
+        !h.e.store().loaded().orders_stale,
+        "the relist cleared the gap"
+    );
+    let after = account_cover(&mut h).1;
+    assert!(after > before, "{before:?} -> {after:?}");
+}

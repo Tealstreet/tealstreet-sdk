@@ -7,6 +7,7 @@ import {
   WORKER_MIRROR_UNSUPPORTED_METHODS,
 } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
+import { CallMethodHandler } from '../../webworker/handlers/CallMethodHandler';
 import { nativeFixture } from '../cutover/nativeFixture';
 import { engineCapabilities } from '../fixtures/engineCapabilities';
 
@@ -148,12 +149,14 @@ const ROUTE: Record<PublicMethod, 'worker' | 'mirror' | 'unsupported' | 'writer'
   stopAccountAlgos: 'mirror',
   // The worker's own handlers call these on the engine they own; a mirror has none.
   startAlgos: 'mirror',
+  sliceMinimum: 'mirror', // the page's own engine or nothing; the worker's TWAP gate reads its own
   setTwapOwnerProvider: 'mirror',
   algoOp: 'mirror',
   routeAlgoOp: 'mirror',
   refreshAccountSettings: 'worker',
   refreshAccountOrders: 'worker',
   requestOrdersRead: 'worker',
+  stopAcceptingNewOrders: 'worker', // the worker's engine sends the writes, so its admission closes
   ingestSourceFrame: 'mirror',
   setWorkerOwner: 'mirror',
   rememberSeenEndsFor: 'mirror',
@@ -174,6 +177,7 @@ const FORWARDED_WHOLE = new Set<string>([
   // Answer from rails when they can; this record makes them read the venue, through the worker.
   'fetchLeverageForSymbol',
   'fetchSymbolMaxLeverage',
+  'stopAcceptingNewOrders',
 ]);
 
 let mirror: RustEngineExchange | undefined;
@@ -266,6 +270,37 @@ it('refuses each unsupported method by name instead of "engine is not started"',
     );
   }
   expect(mirror.fetchFillsForOrderIds).toBeUndefined();
+});
+
+// Account shutdown on a page mirror must close the engine that sends its writes, not only the page.
+it('closes order admission on the worker engine when a mirror stops accepting orders', async () => {
+  mirror = mirrorFor('bybit');
+  const worker = new RustEngineExchange('bybit', { key: '', secret: '' }, new FrameStore());
+  const handler = new CallMethodHandler(
+    'account',
+    'bybit',
+    worker as never,
+    { postMessage: (message: { op: string; data: unknown }) => mirror!.emitter.emit(message.op, message.data) } as never,
+    {} as never,
+    {} as never,
+  );
+  const calls: string[] = [];
+  mirror.on('callMethod', (data: { method: string }) => {
+    calls.push(data.method);
+    void handler.handle({ op: 'callMethod', data } as never);
+  });
+  const shuttingDown = { outcome: 'notSent', message: 'bybit account is shutting down; no order was sent.' };
+  const order = { symbol: 'BTCUSDT', side: 'buy', type: 'market', amount: 1 } as never;
+  try {
+    await mirror.stopAcceptingNewOrders();
+    expect(calls).toEqual(['stopAcceptingNewOrders']);
+    await expect(worker.placeOrders([order])).rejects.toMatchObject(shuttingDown);
+    // The page refuses it too (here before its own engine loads) and never forwards it.
+    await expect(mirror.placeOrders([order])).rejects.toMatchObject({ outcome: 'notSent' });
+    expect(calls).toEqual(['stopAcceptingNewOrders']);
+  } finally {
+    worker.dispose();
+  }
 });
 
 it('keeps unsupported methods working on an exchange that owns its engine', () => {
