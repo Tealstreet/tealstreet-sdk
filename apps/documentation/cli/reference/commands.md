@@ -39,7 +39,7 @@ the account you are trading, in the account's own spelling:
 - **A multiplier is its own instrument.** `pepe` never selects `1000PEPEUSDT`,
   whose price is 1000× PEPE's; type `1000pepe`.
 - **A coin-margined (inverse) account reads a USDT or USDC symbol as its USD
-  contract**: `BTCUSDT` or a webhook's `BINANCE:BTCUSDT.P` trades `BTCUSD`
+  contract**: `BTCUSDT` or TradingView's `BINANCE:BTCUSDT.P` trades `BTCUSD`
   there, whose size is in USD contracts.
 - **A venue's own market id works too**: on Lighter `symbol 69` focuses `VVV`.
   Order commands never read a bare number as a symbol; it is a size.
@@ -515,8 +515,9 @@ Source: `PositionsCommand.ts`.
 
 Card-style display for a single position (size, entry → mark, uPnL, liq,
 leverage). `pos btc` reads the symbol as described in [Symbols](#symbols); a
-bare base prefers a market you hold a position on, while a written quote
-(`pos BTCUSDT`) means that market only. `show` modifier is a no-op.
+bare base prefers a market you hold a position on. A written quote
+(`pos BTCUSDT`) means that market when the account lists it, and otherwise its
+USD stand-in (`BTC-PERP` on Hyperliquid), held or not. `show` modifier is a no-op.
 Source: `PositionCommand.ts`.
 
 ---
@@ -587,7 +588,8 @@ A bare ticker is resolved for you — `sym btc` focuses `BTCUSDT`; see
 [Symbols](#symbols) for every form it reads. A written quote picks that
 market when the account lists it, so `sym btcusdc` focuses the USDC one. A
 symbol that names no market is rejected here rather than accepted and failing
-on your next order.
+on your next order. Until the account's markets have loaded there is nothing to
+check against, so the text is focused as typed, in capitals.
 
 Source: `SymbolCommand.ts`.
 

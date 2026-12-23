@@ -96,6 +96,18 @@ describe('resolveMarketSymbol', () => {
     expect(resolveSharedListSymbol(bybit([]), 'btc')).toEqual({ symbol: 'BTC' });
   });
 
+  it('reads a listed base that ends in a quote name whole', () => {
+    const spot = venue('binancespot')([
+      market('TUSDUSDT', 'TUSD', 'USDT'),
+      market('TUSDUSDC', 'TUSD', 'USDC'),
+      market('PYUSDUSDT', 'PYUSD', 'USDT'),
+    ]);
+    expect(resolveSharedListSymbol(spot, 'tusd')).toEqual({ symbol: 'TUSDUSDT' });
+    expect(resolveSharedListSymbol(spot, 'pyusd')).toEqual({ symbol: 'PYUSDUSDT' });
+    expect(resolveMarketSymbol(spot, 'tusd', (m) => m.symbol === 'TUSDUSDC')).toBe('TUSDUSDC');
+    expect(resolveMarketSymbol(spot, 'TUSDUSDT', (m) => m.symbol === 'TUSDUSDC')).toBe('TUSDUSDT');
+  });
+
   it('is undefined when nothing matches', () => {
     expect(resolveMarketSymbol(bybit(MARKETS), 'nosuchthing')).toBeUndefined();
     expect(resolveMarketSymbol(bybit([]), 'btc')).toBeUndefined();

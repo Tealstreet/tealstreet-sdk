@@ -11,9 +11,13 @@ import type { ExchangeLike } from '../types';
 /** A bare base means its USDT pair, as the CLI has always read `btc`. */
 const DEFAULT_QUOTE = 'USDT';
 
-/** `btc`, `kpepe`: letters and digits naming no quote and no perp tag (`BTCPERP`, `BTC-SWAP` name one). */
-const isBareBase = (input: string) => {
+/**
+ * `btc`, `kpepe`: letters and digits naming no quote and no perp tag (`BTCPERP`, `BTC-SWAP` name one),
+ * or the resolved market's whole base even where it ends in a quote (`TUSD`, `PYUSD`).
+ */
+const isBareBase = (input: string, base: string) => {
   const typed = input.trim();
+  if (typed.toUpperCase() === base.toUpperCase()) return true;
   return /^[A-Za-z0-9]+$/.test(typed) && !/(PERP|SWAP)$/i.test(typed) && baseQuote(typed).quote === null;
 };
 
@@ -29,7 +33,7 @@ const resolve = (exchange: Pick<ExchangeLike, 'name' | 'store'>, input: string) 
 
 /**
  * The market a typed symbol names on this exchange, through safe-cex `resolveMarket` (TEAL-582):
- * its symbol or venue id, a TradingView `EXCHANGE:TICKER.P` (a webhook's `{{ticker}}`), another
+ * its symbol or venue id, a TradingView `EXCHANGE:TICKER.P`, another
  * venue's spelling, base + quote, or a bare base on USDT. Never a typed prefix: the old local
  * matcher took `SFPUSDT` for `SUSDT`. `undefined` when nothing matches.
  *
@@ -45,7 +49,7 @@ export function resolveMarketSymbol(
   preferred?: (market: Market) => boolean,
 ): string | undefined {
   const { markets, facts, name, hit } = resolve(exchange, input);
-  if (hit && preferred && hit.step === 'baseQuote' && isBareBase(input)) {
+  if (hit && preferred && hit.step === 'baseQuote' && isBareBase(input, markets[hit.index].base)) {
     const held = facts.filter((_, i) => preferred(markets[i]));
     const heldHit = resolveMarket(input, name, held, DEFAULT_QUOTE);
     // Only another listing of the same asset: the `k` (1000) fallback can reach a different one.
@@ -97,7 +101,7 @@ export function resolveSharedListSymbol(
   const market = markets[hit.index].symbol.toUpperCase();
   const named =
     hit.step === 'exact' ||
-    (hit.step === 'baseQuote' && isBareBase(input)) ||
+    (hit.step === 'baseQuote' && isBareBase(input, markets[hit.index].base)) ||
     (hit.step === 'tradingView' && namesThisVenue(input, exchange.name));
   if (named) return { symbol: market };
   return market === typed ? { symbol: typed } : { symbol: typed, readsAs: market };

@@ -270,6 +270,32 @@ describe('WaitCommand — position / long / short', () => {
     expect((await promise).success).toBe(true);
   });
 
+  it('follows the volume pick between duplicate listings, as an order would', async () => {
+    const ex = makeExchange({ positions: [pos({ symbol: 'XYZ|BTC-PERP', contracts: 1 })] });
+    ex.name = 'hyperliquid';
+    const store = positionStore(ex);
+    store.markets = [
+      { id: 'abc:BTC', symbol: 'ABC|BTC-PERP', base: 'BTC', quote: 'USDC', active: true },
+      { id: 'xyz:BTC', symbol: 'XYZ|BTC-PERP', base: 'BTC', quote: 'USDC', active: true },
+    ] as never;
+    const volumes = (abc: number, xyz: number) =>
+      [
+        { symbol: 'ABC|BTC-PERP', quoteVolume: abc },
+        { symbol: 'XYZ|BTC-PERP', quoteVolume: xyz },
+      ] as never;
+    store.tickers = volumes(2, 1);
+    let done = false;
+    const promise = cmd.execute(ctx(['wait', 'position', 'btc'], ex)).finally(() => {
+      done = true;
+    });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(done).toBe(false);
+    store.tickers = volumes(1, 2);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(done).toBe(true);
+    expect((await promise).success).toBe(true);
+  });
+
   it('zero-contract positions don\'t satisfy', async () => {
     const ex = makeExchange({
       positions: [pos({ contracts: 0 })],

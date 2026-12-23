@@ -77,7 +77,13 @@ refused and nothing is stored: stored as typed it would cap nothing on this
 account, and stored as the market it might be meant for another account. The
 refusal prints the command that guards the market it reads as here; to guard
 another account's market, focus that account first. Text no market here
-matches is stored as typed, for the account that lists it. Persisted to `~/.tealstreet/fatfingers.json`.
+matches is stored as typed, for the account that lists it.
+
+**Connect and let markets load before adding a limit.** Before that,
+`fatfinger 0.5 btc` stores `BTC` as typed. It is not converted later, so it does
+not cap `BTCUSDT`. Run `fatfinger` to check the stored name.
+
+Persisted to `~/.tealstreet/fatfingers.json`.
 Source: `FatfingerCommand.ts`, `TradingBaseCommand.ts:enforceFatfinger`.
 
 ---
@@ -150,8 +156,9 @@ The whitelist is shared by every account and reads symbols as fatfinger does:
 `whitelist btc` keeps the focused account's `BTCUSDT` out of `close all`, and
 another venue's spelling (`whitelist BTC-PERP` on a Bybit focus) is refused the
 same way. `unwhitelist` and `unfatfinger` remove an entry named exactly before the
-market the text names on the focused account. Persisted to
-`~/.tealstreet/whitelist.json`. Source: `WhitelistCommand.ts`.
+market the text names on the focused account. As with fatfinger, add entries
+only once markets have loaded, then run `whitelist` to check the stored name.
+Persisted to `~/.tealstreet/whitelist.json`. Source: `WhitelistCommand.ts`.
 
 ---
 
