@@ -21,7 +21,7 @@ use safe_cex_enforced_risk::cli_gate::read_store_book;
 use safe_cex_enforced_risk::host::client_order_id::tag_auto_stop_client_order_id;
 use safe_cex_enforced_risk::host::maintainer::{
     Action, AmountLimits, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult,
-    SidePass, StoreView, opening_on_its_way, side_open,
+    SidePass, StoreView, side_open,
 };
 use safe_cex_enforced_risk::host::state::{
     AutoStopState, HostPosition, ScopedStop, is_loss_stop_for, puts_stops_back, shared_order_id_of,
@@ -32,7 +32,7 @@ use safe_cex_enforced_risk::host::telemetry::{
 };
 use safe_cex_enforced_risk::port::{StoreExtras, order_of, position_of, read_trade, ticker_last};
 use safe_cex_enforced_risk::settings::{
-    AccountPolicy, PlannedStops, resolve_enforced_risk_account, with_enforced_risk_defaults,
+    PlannedStops, resolve_enforced_risk_account, with_enforced_risk_defaults,
 };
 use safe_cex_enforced_risk::types::{Book, Market, Order, OrderSide, PositionSide};
 use safe_cex_engine::engine::{Command, CommandId, Fill};
@@ -281,25 +281,6 @@ fn positive(value: f64) -> Option<f64> {
     (value.is_finite() && value > 0.0).then_some(value)
 }
 
-/// One symbol's market and book from the store alone: an opening sent through the box is in no book
-/// until its row shows (DESIGN "Resident Auto SL").
-fn live_book(
-    store: &AlgoStore,
-    account: &str,
-    governed: AccountPolicy,
-    planned: &PlannedStops,
-    symbol: &str,
-    at: f64,
-) -> Option<(Market, Book)> {
-    let extras = StoreExtras {
-        option_symbols: store.option_symbols.iter().cloned().collect(),
-        ..StoreExtras::default()
-    };
-    let trade = read_trade(store, &extras, symbol)?;
-    let book = read_store_book(&trade, account, governed, Some(planned), Vec::new(), at);
-    Some((trade.market, book))
-}
-
 impl Snapshot {
     fn read(
         store: &AlgoStore,
@@ -308,11 +289,21 @@ impl Snapshot {
         symbol: Option<&str>,
         at: f64,
     ) -> Self {
-        let read = symbol.and_then(|symbol| {
-            let governed = resolve_enforced_risk_account(&policy.state.mode, account);
-            live_book(store, account, governed, &policy.planned, symbol, at)
+        let extras = StoreExtras {
+            option_symbols: store.option_symbols.iter().cloned().collect(),
+            ..StoreExtras::default()
+        };
+        let trade = symbol.and_then(|symbol| read_trade(store, &extras, symbol));
+        let book = trade.as_ref().map(|trade| {
+            read_store_book(
+                trade,
+                account,
+                resolve_enforced_risk_account(&policy.state.mode, account),
+                Some(&policy.planned),
+                Vec::new(),
+                at,
+            )
         });
-        let (market, book) = read.unzip();
         let loaded = store.loaded.unwrap_or_default();
         Snapshot {
             venue: store.venue.clone(),
@@ -342,7 +333,7 @@ impl Snapshot {
                     min: market.limits.amount.min,
                     max: market.limits.amount.max,
                 }),
-            market,
+            market: trade.map(|trade| trade.market),
             book,
         }
     }
@@ -1417,19 +1408,6 @@ impl Resident {
             ));
         }
         self.awaits_balance = !all.balance_loaded;
-        let governed = resolve_enforced_risk_account(&policy.state.mode, &self.account);
-        let on_its_way = |symbol: &str, side: PositionSide| {
-            let store = self.port.store();
-            live_book(
-                &store,
-                &self.account,
-                governed.clone(),
-                &policy.planned,
-                symbol,
-                now,
-            )
-            .is_some_and(|(_, book)| opening_on_its_way(&book, side))
-        };
         let symbols = self.maintainer.begin_account_round(
             &mut policy.state,
             &self.account,
@@ -1440,7 +1418,8 @@ impl Resident {
             all.positions_complete,
             all.orders_loaded,
             all.orders_stale,
-            &on_its_way,
+            // the resident's book is the store alone, so it holds no send on its way (DESIGN)
+            &|_, _| false,
             now,
         );
         if let Some(ends) = self.maintainer.stale_orders_wait_ends(&self.account, now) {

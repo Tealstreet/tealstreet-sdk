@@ -29,6 +29,7 @@ struct Scene {
     orders: Vec<Rc<Order>>,
     positions: Vec<HostPosition>,
     positions_loaded: bool,
+    balance_loaded: bool,
     positions_complete: bool,
     orders_loaded: bool,
     orders_stale: bool,
@@ -49,6 +50,7 @@ impl Scene {
             orders: Vec::new(),
             positions: Vec::new(),
             positions_loaded: true,
+            balance_loaded: true,
             positions_complete: true,
             orders_loaded: true,
             orders_stale: false,
@@ -105,7 +107,7 @@ impl Scene {
             orders: &orders,
             positions: &positions,
             positions_loaded: self.positions_loaded,
-            balance_loaded: true,
+            balance_loaded: self.balance_loaded,
             positions_complete: self.positions_complete,
             orders_loaded: self.orders_loaded,
             orders_stale: self.orders_stale,
@@ -451,6 +453,36 @@ fn an_unread_add_takes_its_own_max_loss_not_the_closed_trades() {
     assert_eq!(scene.frozen(true), Some(50.0));
     assert_eq!(moves.len(), 1);
     assert!((moves[0] - 54_000.0).abs() < 200.0, "{}", moves[0]);
+}
+
+// TS: "moves it with the entry price, keeping the loss frozen at the first entry"
+#[test]
+fn a_moved_entry_moves_its_stop_and_keeps_its_max_loss() {
+    let mut scene = Scene::new();
+    scene.round();
+    let before = scene.stop();
+    // the balance moves too: only the entry may move the stop
+    scene.balance = 5_000.0;
+    scene.land("e1", 58_000.0);
+    let moves = scene.round();
+    assert_eq!(moves.len(), 1);
+    // the same 100 of loss from an entry 1,000 lower; 50 would land about 5,000 nearer
+    assert!((moves[0] - (before - 1_000.0)).abs() < 100.0);
+    assert_eq!(scene.frozen(true), Some(100.0));
+}
+
+// Rust only: TEAL-1039's wait for a balance leaves a resting entry's stop and record as they are.
+#[test]
+fn an_unread_balance_leaves_the_entry_stop_and_its_max_loss_alone() {
+    let mut scene = Scene::new();
+    scene.round();
+    scene.balance_loaded = false;
+    scene.balance = f64::NAN;
+    assert_eq!(scene.round(), Vec::<f64>::new());
+    assert_eq!(scene.frozen(true), Some(100.0));
+    scene.balance_loaded = true;
+    scene.balance = 5_000.0;
+    assert_eq!(scene.round(), Vec::<f64>::new());
 }
 
 // TS: "prices the position at its fill from the current max loss, not the one frozen for the resting entry"
