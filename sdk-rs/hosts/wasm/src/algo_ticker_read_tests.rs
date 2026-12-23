@@ -343,6 +343,34 @@ fn a_price_that_arrives_after_an_exec_wait_timed_out_sends_nothing() {
     }
 }
 
+/// A read nobody answers does not hold the wait open past its timeout.
+#[test]
+fn an_exec_wait_times_out_on_time_while_its_price_read_stalls() {
+    let wait = exec("wait price > 150 timeout=1s; buy $500");
+    let (mut engine, commands, _) = unstreamed(PriceRead::Held(None), "exec", &wait);
+    engine.algo_advance(1_000.0, WALL + 1_000.0);
+    let said = Value::from(emits(&mut engine)).to_string();
+    assert!(said.contains("timed out"), "{said}");
+    engine.ws_message(1.0, "price 200", 1_100.0).unwrap();
+    engine.algo_advance(1_200.0, WALL + 1_200.0);
+    assert_eq!(placed(&commands), []);
+}
+
+/// A streamed price seen on a late wake (a computer that slept) is too late as well.
+#[test]
+fn an_exec_wait_that_wakes_after_its_timeout_sends_nothing() {
+    for (woke, sent) in [(900.0, 1), (60_000.0, 0)] {
+        let wait = exec("wait price > 150 timeout=1s; buy $500");
+        let (mut engine, commands, _) = unstreamed(PriceRead::At(100.0), "exec", &wait);
+        engine.ws_message(1.0, "ticker 200", woke).unwrap();
+        engine.algo_advance(woke, WALL + woke);
+        engine.algo_advance(woke + 200.0, WALL + woke + 200.0);
+        assert_eq!(placed(&commands).len(), sent, "woke at {woke}");
+        let said = Value::from(emits(&mut engine)).to_string();
+        assert_eq!(said.contains("timed out"), sent == 0, "{said}");
+    }
+}
+
 /// The last known price still ends a chase whose fresh read failed: its order is cancelled.
 #[test]
 fn a_chase_past_its_limit_still_ends_when_its_price_cannot_be_read() {

@@ -358,23 +358,25 @@ pub(crate) async fn run(
             if crate::READS {
                 condition.priced_symbols(&symbol, &mut priced);
             }
+            let elapsed_ms = || start.elapsed().as_secs_f64() * 1000.;
             let mut read_at = f64::NEG_INFINITY;
+            let mut expired = false;
             loop {
-                let mut late = false;
-                if crate::READS && start.elapsed().as_secs_f64() * 1000. - read_at >= READ_RETRY_MS
-                {
+                if crate::READS && !expired && elapsed_ms() - read_at >= READ_RETRY_MS {
                     for symbol in &priced {
-                        if !late && cx.port.store().is_stale(symbol) {
+                        if !expired && cx.port.store().is_stale(symbol) {
                             // Unread, the condition stays unmet and the wait times out.
-                            let _ = cx.fresh_price(symbol).await;
-                            read_at = start.elapsed().as_secs_f64() * 1000.;
-                            late = read_at >= timeout;
+                            let left = (timeout - elapsed_ms()).max(0.).ceil() as u64;
+                            let read = cx.fresh_price(symbol);
+                            let _ = safe_cex_algos::executor::timeout(left, read).await;
+                            read_at = elapsed_ms();
+                            expired = read_at >= timeout;
                         }
                     }
                 }
-                let elapsed = start.elapsed().as_secs_f64() * 1000.;
-                // A price that arrives after the timeout is too late to meet it.
-                if !late && condition.check(&snapshot(), &symbol) {
+                let elapsed = elapsed_ms();
+                // A late wake or a late price never meets a wait that has run out.
+                if !expired && condition.check(&snapshot(), &symbol) {
                     let since = *held.get_or_insert(elapsed);
                     if elapsed - since >= sustain {
                         break;
@@ -388,6 +390,7 @@ pub(crate) async fn run(
                     );
                 }
                 cx.sleep_ms(100).await;
+                expired = elapsed_ms() >= timeout;
             }
         }
     }
