@@ -18,7 +18,7 @@ import {
   withEnforcedRiskDefaults,
 } from '../../../../../packages/script-api-core/src/order/enforcedRiskSettings';
 import { bookOut, buildBook, buildLegacyAutoStopBook } from '../book';
-import { genBook, genCandidate, genScene, rngOf } from '../generate';
+import { genBook, genCandidate, genEntry, genScene, rngOf } from '../generate';
 import { world } from './stubs/world';
 
 /**
@@ -422,6 +422,8 @@ const FAMILIES: Record<string, Family> = {
     },
   },
   'web.maintainer': { cases: 400, run: (rng) => maintainerCase(rng) },
+  'web.maintainerBooks': { cases: 200, run: (rng) => maintainerCase(rng, 'books') },
+  'web.blofinSlot': { cases: 200, run: (rng) => maintainerCase(rng, 'slot') },
 };
 
 // --- the maintainer: seeded events on a clock ----------------------------------------------------------------
@@ -439,11 +441,16 @@ const MAINTAINER_VENUES = [
 ];
 const STEPS = [300, 1_000, 2_500, 5_000, 9_000, 12_500, 14_000, 15_500, 16_000, 31_000];
 
-const maintainerCase = async (rng: Rng) => {
+/**
+ * `books`: the account moves under the side: its balance, an opening sent and not yet listed, a position list that is not
+ * whole. `slot`: BloFin's one whole-position slot, which the trader's order fills whether or not the list shows it.
+ */
+const maintainerCase = async (rng: Rng, moving?: 'books' | 'slot') => {
   const scene = genScene(rng);
   const market = { ...scene.market, isSpot: undefined, takerFee: 0.0005 } as Market;
   const side = rng.pick([PositionSide.Long, PositionSide.Short]);
-  const venue = rng.pick(MAINTAINER_VENUES);
+  const slot = moving === 'slot';
+  const venue = slot ? 'blofin' : rng.pick(MAINTAINER_VENUES);
   /** Bybit's API, the demo account's included: its slot rows carry `stopScope: 'position'`. */
   const bybitRows = venue.startsWith('bybit') || venue === 'paper';
   const mode = { ...genMode(rng), enabled: true, autoStopLoss: true, accountOverrides: undefined };
@@ -503,10 +510,18 @@ const maintainerCase = async (rng: Rng) => {
       ...fields,
     } as Order;
   };
-  const size = () => rng.int(1, 40) * lot;
+  // a slot case reopens as it was: telling two trades apart by entry and size is TEAL-1063, whose web half is not in yet
+  const slotSize = slot ? rng.int(1, 40) * lot : 0;
+  const size = () => slotSize || rng.int(1, 40) * lot;
+  /** When the account list now shown was asked for, and the trader's order that fills BloFin's slot at the venue. */
+  let ordersReadAt: number | undefined;
+  let filler: Order | undefined;
+  let adjustedBalance = spec.adjustedBalance;
+  let extraEntries: ReturnType<typeof genEntry>[] = [];
   const engine = {
     name: venue,
     store: {
+      ...(slot ? { ordersReadCover: (symbol: string) => (symbol === '' ? ordersReadAt : undefined) } : {}),
       orders: [] as Order[],
       positions: [position(size())],
       marketsBySymbol: { [SYMBOL]: market },
@@ -517,7 +532,13 @@ const maintainerCase = async (rng: Rng) => {
   const book = () =>
     ({
       market,
-      bookAsRead: buildBook({ ...spec, positions: engine.store.positions, orders: engine.store.orders } as never),
+      bookAsRead: buildBook({
+        ...spec,
+        adjustedBalance,
+        ...(extraEntries.length > 0 ? { extraEntries } : {}),
+        positions: engine.store.positions,
+        orders: engine.store.orders,
+      } as never),
     }) as const;
   const priced = () => {
     const result = autoStopPrice(book().bookAsRead, side);
@@ -535,6 +556,12 @@ const maintainerCase = async (rng: Rng) => {
   world.warnings = [];
   world.infos = [];
   world.answer = (kind: Send['kind']) => {
+    const whole = kind === 'place' && world.sends[world.sends.length - 1].amount === 0;
+    if (slot && whole && filler) {
+      const refused = { error: 'the slot is taken', outcome: 'rejected', venueCode: '102114' };
+      answers.push(refused);
+      return refused;
+    }
     const roll = rng.next();
     const answer: Answer =
       roll < 0.08
@@ -563,13 +590,18 @@ const maintainerCase = async (rng: Rng) => {
     if (kind === 'place' && 'ids' in answer && answer.ids?.length)
       engine.store.orders = [
         ...orders,
-        { ...stopOrder(sent.price ?? 0, true, sent.amount ?? 0), id: answer.ids[0], clientOrderId: tag(answer.ids[0]) },
+        {
+          ...stopOrder(sent.price ?? 0, true, sent.amount ?? 0),
+          // BloFin answers with the pair's id and lists the stop as its leg
+          id: slot ? `${answer.ids[0]}__stop_loss` : answer.ids[0],
+          clientOrderId: tag(answer.ids[0]),
+        },
       ];
   };
 
   // the side's first stops, around the price the core gives it now
   const price0 = priced();
-  const first = rng.int(0, 3);
+  const first = slot ? 0 : rng.int(0, 3);
   for (let i = 0; i < first; i += 1) {
     const own = rng.chance(0.7);
     engine.store.orders.push(
@@ -583,6 +615,10 @@ const maintainerCase = async (rng: Rng) => {
     kind: string;
     leg?: { trigger: number; restless: boolean };
     entries?: string[];
+    ordersReadAt?: number;
+    balance?: number;
+    pending?: typeof extraEntries;
+    incomplete?: boolean;
   }[] = [];
   let leg: { trigger: number; restless: boolean } | undefined;
   let entries: string[] | undefined;
@@ -690,6 +726,42 @@ const maintainerCase = async (rng: Rng) => {
         ];
         break;
       }
+      case 'fill': {
+        // the trader's whole stop or take profit rests at the venue; the list may show it later, or never
+        if (filler || store.orders.some((o) => o.amount === 0 && o.status === OrderStatus.Open)) break;
+        const takeProfit = rng.chance(0.5);
+        const id = `t${++seq}__${takeProfit ? 'take_profit' : 'stop_loss'}`;
+        const price = takeProfit ? at(scene.center, -5) : at(priced(), rng.pick([-0.3, 0.3, 1]));
+        filler = stopOrder(price, false, 0, { id, ...(takeProfit ? { type: OrderType.TakeProfit } : {}) });
+        break;
+      }
+      case 'show':
+        if (filler && !store.orders.includes(filler)) store.orders = [...store.orders, filler];
+        break;
+      case 'hide':
+        store.orders = store.orders.filter((o) => o !== filler);
+        break;
+      case 'free': {
+        if (!filler) break;
+        const gone = filler;
+        filler = undefined;
+        store.orders = store.orders.filter((o) => o !== gone);
+        if (gone.type === OrderType.StopLoss && rng.chance(0.4))
+          store.orders = [...store.orders, { ...gone, status: OrderStatus.Canceled, lastUpdate: Date.now() }];
+        break;
+      }
+      case 'relist':
+        ordersReadAt = Date.now();
+        break;
+      case 'balance':
+        adjustedBalance = spec.adjustedBalance * rng.pick([0.2, 0.5, 0.9, 1, 1.1, 2]);
+        break;
+      case 'send':
+        extraEntries = extraEntries.length > 0 && rng.chance(0.6) ? [] : [genEntry(rng, scene)];
+        break;
+      case 'incomplete':
+        store.loaded = { ...store.loaded, positionsComplete: !store.loaded.positionsComplete };
+        break;
       case 'dropEntries':
         store.orders = store.orders.filter((o) => o.type !== OrderType.Limit && o.parentId === undefined);
         break;
@@ -698,7 +770,8 @@ const maintainerCase = async (rng: Rng) => {
         break;
       case 'flat':
         store.positions = rng.chance(0.5) ? [] : [{ ...position(0), contracts: 0, notional: 0 } as Position];
-        if (rng.chance(0.6)) store.orders = [];
+        if (slot || rng.chance(0.6)) store.orders = [];
+        if (slot) filler = undefined;
         break;
       case 'reopen':
         store.positions = [position(size())];
@@ -707,7 +780,23 @@ const maintainerCase = async (rng: Rng) => {
         break;
     }
   };
-  const KINDS = [
+  const SLOT_KINDS = [
+    'frame',
+    'fill',
+    'fill',
+    'show',
+    'show',
+    'show',
+    'hide',
+    'hide',
+    'relist',
+    'relist',
+    'free',
+    'flat',
+    'reopen',
+  ];
+  const BOOK_KINDS = ['balance', 'balance', 'balance', 'send', 'send', 'incomplete', 'incomplete'];
+  const VENUE_KINDS = [
     'frame',
     'frame',
     'move',
@@ -722,9 +811,21 @@ const maintainerCase = async (rng: Rng) => {
     'reopen',
     'putBack',
   ];
-  const steps = rng.int(4, 10);
+  const KINDS = slot ? SLOT_KINDS : moving === 'books' ? [...VENUE_KINDS, ...BOOK_KINDS] : VENUE_KINDS;
+  // a list that keeps dropping and showing the trader's order, which rests all along
+  const flickers = slot && rng.chance(0.5);
+  const steps = slot ? rng.int(10, 24) : rng.int(4, 10);
   for (let i = 0; i < steps; i += 1) {
-    const kind = i === 0 ? 'frame' : rng.pick(KINDS);
+    const kind =
+      i === 0
+        ? slot
+          ? 'fill'
+          : 'frame'
+        : flickers && rng.chance(0.9)
+          ? filler && engine.store.orders.includes(filler)
+            ? 'hide'
+            : 'show'
+          : rng.pick(KINDS);
     leg = undefined;
     entries = undefined;
     mutate(kind);
@@ -735,6 +836,14 @@ const maintainerCase = async (rng: Rng) => {
       kind,
       ...(leg ? { leg } : {}),
       ...(entries ? { entries } : {}),
+      ...(ordersReadAt === undefined ? {} : { ordersReadAt }),
+      ...(moving === 'books'
+        ? {
+            balance: adjustedBalance,
+            pending: extraEntries,
+            incomplete: !engine.store.loaded.positionsComplete,
+          }
+        : {}),
     });
     (maintainer.scheduleAutoStopMaintenance as (account: string) => void)(ACCOUNT);
     await clock.tickAsync(rng.pick(STEPS));
