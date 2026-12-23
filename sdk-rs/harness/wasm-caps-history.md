@@ -5661,3 +5661,14 @@ family in the same run fits its cap; the master bot restores their reserves.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | bitrue | 2189164 | 2188288 | 2199552 | 10388 | `2a828ee4626f58d0af6d76681505b434282c478e2505ac477dee592c7e3850a3` |
+
+## 2026-12-23 — TEAL-935 bitget after the TEAL-1034 master merge (#4482)
+
+Head `79a11dc264`, measured by its own CI family artifacts (run 51254380229, merge ref `301a6679d8`). Bitget
+measures 3,170,317 B (web and Node), 13 B over its 3,170,304 B cap; master at `424b233866` measures 3,167,144 B,
+so the growth is this PR's shared engine and resident changes on top of master's. Rule 17 adds the 10,240 B
+reserve and rounds up to a KiB. Every other family keeps its cap.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3170317 | 3170304 | 3181568 | 11251 | `494c0b23423c6e5c04706675bdeb2b1488b7f17782520d653e60993829eddb63` |
