@@ -121,7 +121,11 @@ A move that fails is the maintainer's to finish: it warns and emits `Event::Retr
 failure and doubling to 60 s, which a host keeps on a timer of its own: the side's other recheck can be 180 s away, and must neither hold a
 retry back nor be lost to it. A refused first stop asks for one too, as
 on the web: that pass sends nothing, since the refusal has its own backoff. The wait ends with the trade: a side seen to open or close, or a symbol with
-nothing left on it, starts over from 2 s and emits `Event::CancelRetry`. A replacement with
+nothing left on it, starts over from 2 s and emits `Event::CancelRetry`; so does turning Auto SL off, which a
+host reports as it lands (`follow_move_retry_settings`). A trade
+closed and reopened too fast to be seen flat still keeps the old wait (TEAL-1063 is that gap for a refused first
+stop). Once a move lands its warning goes, and a stop still refused is warned about in its own words,
+kept on its backoff. A replacement with
 no answer warns `auto_move_unanswered` and keeps the warning until the stop rests or the side is flat.
 
 An add that needs a resting entry's attached stop moved is refused where no pass can move it (TEAL-1004), since the

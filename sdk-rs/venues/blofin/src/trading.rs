@@ -1181,6 +1181,20 @@ impl Job {
         if !self.owes() {
             return Vec::new();
         }
+        // A cancel command's only placements put back the other leg of an order it cancels.
+        let what = if self.intent == Intent::Cancel {
+            ("other TP/SL orders", "placed again")
+        } else {
+            ("orders", "sent")
+        };
+        let unplaced = |symbols: &[String]| {
+            format!(
+                "The {} for {} were not {}",
+                what.0,
+                symbols.join(", "),
+                what.1
+            )
+        };
         let mut parts: Vec<String> = self.refused.iter().cloned().collect();
         for failed in self.failures() {
             let reason = failed.reason.trim_end_matches('.');
@@ -1190,10 +1204,7 @@ impl Job {
                     "BloFin refused the orders for {}: {reason}",
                     failed.symbols.join(", ")
                 ),
-                (false, false) => format!(
-                    "The orders for {} were not sent: {reason}",
-                    failed.symbols.join(", ")
-                ),
+                (false, false) => format!("{}: {reason}", unplaced(&failed.symbols)),
             });
         }
         let mut unsent = self.owed.skipped.clone();
@@ -1203,10 +1214,7 @@ impl Job {
             }
         }
         if !unsent.is_empty() {
-            parts.push(format!(
-                "The orders for {} were not sent.",
-                unsent.join(", ")
-            ));
+            parts.push(format!("{}.", unplaced(&unsent)));
         }
         parts
     }
@@ -4836,6 +4844,16 @@ impl Blofin {
                     .any(|result| matches!(result, ElementResult::Unknown { .. }))
                 {
                     error = Some(unknown(error.clone().unwrap_or_default()).message);
+                }
+                // A reply that misses, repeats or misnames a row proves no refusal in it either (TEAL-994).
+                if unproven {
+                    for result in &mut results {
+                        if matches!(result, ElementResult::NotSent { .. }) {
+                            *result = ElementResult::Unknown {
+                                error: Box::new(unknown("BloFin's cancel reply was incomplete")),
+                            };
+                        }
+                    }
                 }
                 job.settle_write(request.write_index, results);
                 for (target, message) in refused {
