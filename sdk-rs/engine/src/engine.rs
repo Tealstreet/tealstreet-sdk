@@ -5215,6 +5215,11 @@ pub trait Venue {
         false
     }
 
+    /// A `RefreshOrders` ask at a source whose reads prove no cover
+    /// (`refreshes_orders` false): read soon if it can, bounding its own rate.
+    /// It opens no epoch, grants no authority, and the ask is answered at once.
+    fn refresh_uncovered_orders(&mut self, _cx: &mut Cx<'_, Self::Pending>) {}
+
     /// Whether an explicit symbol belongs to this source's orders census.
     fn refreshes_orders_symbol(&self, _symbol: &str) -> bool {
         true
@@ -7509,6 +7514,9 @@ impl<V: Venue> Engine<V> {
                     if let Some(scope) = refresh.start(now) {
                         cx.io.queue_reconcile(scope, now);
                     }
+                }
+                if !cx.io.core.frame_fed && !self.venue.refreshes_orders() {
+                    self.venue.refresh_uncovered_orders(&mut cx);
                 }
                 cx.done(command, "null".into());
             }
