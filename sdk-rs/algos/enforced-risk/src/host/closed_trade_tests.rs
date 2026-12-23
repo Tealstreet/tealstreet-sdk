@@ -428,10 +428,18 @@ fn a_complete_list_asked_for_before_the_record_was_held_ends_nothing() {
     let mut trade = Trade::open(percent(1.0));
     trade.restart(false, vec![]);
     trade.read_list();
+    let held_at = trade.scene.now;
     trade.tick(0.0);
+    trade.scene.positions_requested_at = Some(held_at - 200.0);
     trade.scene.positions_loaded = true;
+    trade.tick(STEP);
+    trade.scene.now += 100.0;
+    trade.read_list();
+    trade.tick(0.0);
+    assert_eq!(trade.frozen(), Some(100.0), "the next, too soon after it");
+    trade.scene.positions_requested_at = Some(held_at - 100.0);
     trade.wait(600_000.0);
-    assert_eq!(trade.frozen(), Some(100.0));
+    assert_eq!(trade.frozen(), Some(100.0), "another as old");
     trade.read_list();
     trade.tick(0.0);
     assert_eq!(trade.frozen(), None);
@@ -488,10 +496,11 @@ fn an_undated_list_counts_only_when_it_lands_later() {
 #[test]
 fn a_list_no_longer_complete_ends_nothing() {
     let mut trade = Trade::open(percent(1.0));
-    trade.restart(true, vec![]);
+    trade.restart(false, vec![]);
+    trade.tick(0.0);
+    trade.scene.positions_loaded = true;
     trade.scene.private_live = false;
     trade.tick(STEP);
-    trade.scene.now += 1.0;
     trade.read_list();
     trade.scene.positions_complete = false;
     trade.scene.private_live = true;
@@ -926,6 +935,10 @@ fn a_list_that_shows_the_row_uses_up_what_was_asked_before_it() {
     trade.tick(0.0);
     trade.scene.positions = vec![];
     trade.scene.positions_loaded = true;
+    trade.scene.now += 1.0;
+    trade.read_list();
+    trade.tick(0.0);
+    assert_eq!(trade.frozen(), Some(100.0), "no longer its first list");
     trade.wait(60_000.0);
     assert_eq!(trade.frozen(), Some(100.0));
     trade.read_list();
