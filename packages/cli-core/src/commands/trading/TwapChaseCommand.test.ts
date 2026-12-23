@@ -444,7 +444,9 @@ describe('TwapCommand — slices the venue would refuse (TEAL-121)', () => {
 
   it('refuses the plan before it starts and says what to change', async () => {
     const { exchange, sliceMinimum } = limited(0.001);
-    const result = await new TwapCommand().execute(ctx(['twap', 'buy', '$1000', 'into', '100', 'over', '10'], exchange));
+    const result = await new TwapCommand().execute(
+      ctx(['twap', 'buy', '$1000', 'into', '100', 'over', '10'], exchange),
+    );
     expect(result.success).toBe(false);
     expect(result.error).toBe(
       'TWAP BTCUSDT rejected: each slice would be 0.0002, below the minimum 0.001; use at most 20 slices or a larger size',
