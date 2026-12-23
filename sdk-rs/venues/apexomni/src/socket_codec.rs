@@ -24,8 +24,8 @@ struct ControlHeader<'a> {
     #[serde(default, borrow)]
     contents: Option<&'a serde_json::value::RawValue>,
     /// ApeX answers a request by echoing it here, with no top-level `op`.
-    #[serde(default, borrow)]
-    request: Option<RequestHeader<'a>>,
+    #[serde(default, borrow, rename = "request")]
+    echoed: Option<RequestHeader<'a>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -165,9 +165,9 @@ impl ApexOmni {
         self.refusal.take();
         let echoed_login = message.success == Some(false)
             && message
-                .request
+                .echoed
                 .as_ref()
-                .is_some_and(|request| request.op.as_deref() == Some("login"));
+                .is_some_and(|echoed| echoed.op.as_deref() == Some("login"));
         let refusal = if message.op.as_deref() == Some("login") || echoed_login {
             LoginRefusal::LoginRefused
         } else {
