@@ -350,6 +350,12 @@ fn trigger(kind: OrderType, text: Option<&str>) -> Option<StopTriggerType> {
         _ => None,
     }
 }
+/// `openOrders` without a symbol lists the whole account in one answer, stops included.
+const ORDERS_READ: safe_cex_engine::order_read_cover::OrderReadScope<'static> =
+    safe_cex_engine::order_read_cover::OrderReadScope::Account {
+        key: "openOrders",
+        account: &["openOrders"],
+    };
 pub(crate) fn order_from_wire(row: &OrderRow<'_>) -> Option<Order> {
     let o = &row.row;
     let kind = order_type(&o.kind)?;
@@ -1227,9 +1233,31 @@ impl AsterDex {
                         if self.account.orders_timer.is_none() {
                             self.account.orders_timer = Some(cx.set_timer(1_000.0));
                         }
+                    } else if !cx
+                        .orders_read_refusals(ORDERS_READ, |_| true, rows.rows())
+                        .is_some_and(|refused| refused.is_empty())
+                    {
+                        // A row changed after this read went out: read again rather than
+                        // apply native order state for half a list.
+                        if self.account.orders_timer.is_none() {
+                            self.account.orders_timer = Some(cx.set_timer(1_000.0));
+                        }
                     } else {
                         // Only a clean snapshot can prove an uncertain placement absent.
                         let unproven = rows.unproven().to_vec();
+                        // Aster still lists an order this client holds as ended, so the list and
+                        // the store disagree about that market and neither proves its absences.
+                        let mut cover_unproven = unproven.clone();
+                        cover_unproven.extend(
+                            rows.rows()
+                                .iter()
+                                .filter(|order| {
+                                    order.status == OrderStatus::Open
+                                        && (self.account.canceled_ids.contains_key(&order.id)
+                                            || self.account.terminal.contains_key(&order.id))
+                                })
+                                .map(|order| order.symbol.clone()),
+                        );
                         let mut rows =
                             rows.commit(cx.store.orders().iter().cloned(), |o| o.id.clone());
                         self.account
@@ -1272,7 +1300,8 @@ impl AsterDex {
                             rows.iter()
                                 .any(|o| &o.id == id && o.status == OrderStatus::Open)
                         });
-                        cx.store.set_orders(rows);
+                        let _ = cx.commit_orders_read(ORDERS_READ, |_| true, rows, &cover_unproven);
+                        cx.store.set_orders_loaded();
                         cx.orders_reconciled_except(&unproven, u64::MAX);
                     }
                 }
