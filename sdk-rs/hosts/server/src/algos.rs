@@ -2416,10 +2416,7 @@ pub(crate) async fn run_with_identity(
                                 Err(serde_json::json!({"message": done["warning"], "outcome": "unknown"})),
                             outcome => outcome,
                         };
-                        let audit = match &outcome {
-                            Ok(_) => Value::from("ok"),
-                            Err(error) => error["message"].clone(),
-                        };
+                        let audit = nuke_audit(mode, &outcome);
                         crate::audit::log(&who, "callMethod", &crate::audit::algo_op("nuke", &Value::from(mode).to_string()), audit);
                         if let Some(receipt) = action { receipt.finish(outcome); return; }
                         let data = match outcome {
@@ -2723,6 +2720,21 @@ impl Drop for Unmark {
         if let Some(port) = self.0.upgrade() {
             port.resident_commands.borrow_mut().remove(&self.1);
         }
+    }
+}
+
+/// What a nuke's audit line records: `ok`, or the scrubbed text of what went wrong.
+fn nuke_audit(mode: &str, outcome: &Result<Value, Value>) -> Value {
+    let text = match outcome {
+        // The browser's own reply carries this as a warning.
+        Ok(done) if mode == "algos" => &done["warning"],
+        Ok(_) => &Value::Null,
+        Err(error) => &error["message"],
+    };
+    match (text.as_str(), outcome) {
+        (Some(text), _) => safe_cex_engine::diagnostic::scrub(text).into(),
+        (None, Ok(_)) => "ok".into(),
+        (None, Err(_)) => text.clone(),
     }
 }
 

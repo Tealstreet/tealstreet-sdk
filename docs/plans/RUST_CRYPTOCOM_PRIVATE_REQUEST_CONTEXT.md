@@ -154,10 +154,11 @@ raw/decoded text compatibility exactly, with dedicated mixed-error controls.
 Validate exact delivery before stream codecs,
 coverage/skips, snapshot tokens, stage/publication and next-read transitions.
 Typed failure cleanup consumes the exact Pending, keeps native retry/reset,
-and never implies DATA authority. Preserve positions -> balance -> regular
-orders -> advanced orders on initial/every fourth successful cycle; intervening
-10s polls fetch only positions -> balance. Pin regular-order rows/token retention
-across an advanced-order retry, partial publication and revision fencing.
+and never implies DATA authority. Preserve positions -> balance -> advanced
+orders -> regular orders on initial/every fourth successful cycle (this order since
+TEAL-1006: a trigger that fires moves to the regular list); intervening
+10s polls fetch only positions -> balance. Pin advanced-order rows/token retention
+across a regular-order retry, partial publication and revision fencing.
 Provider refusal must schedule native recovery once rather than leave busy set.
 
 Identity: genuine caller root before POST, immutable caller wait; fresh20s
@@ -245,7 +246,7 @@ identity/startup/WS, missing provider fallback, root deadline/duplicate/capacity
 all-failed and partial write terminals, 500+40101 write resend, and unprepared
 recipe application. Positives pin exact vectors/stamps, selection/validation,
 secret erasure, empty-batch precedence, mixed retry counters, fourth-cycle orders
-and regular-order snapshot retention across advanced-order retry. The first WS
+and advanced-order snapshot retention across regular-order retry. The first WS
 fixture attempted to install the provider after startup; that setup error was
 corrected before counting its assertion RED. No runtime/map/Cargo edits.
 

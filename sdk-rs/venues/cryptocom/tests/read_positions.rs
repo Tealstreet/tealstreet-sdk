@@ -13,8 +13,8 @@ fn started() -> Harness {
     let mut h = Harness::new();
     h.reply(POSITIONS, ROW);
     h.reply("user-balance", BALANCE);
-    h.reply("private/get-open-orders", EMPTY);
     h.reply("advanced/get-open-orders", EMPTY);
+    h.reply("private/get-open-orders", EMPTY);
     h
 }
 

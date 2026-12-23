@@ -80,8 +80,9 @@ fn owns_only_tagged_stops() {
         ..untagged(sl.clone())
     };
     let whole = |orders: Vec<Order>| {
+        let orders = rcs(orders);
         state
-            .whole_stop_of(ACCOUNT, &rcs(orders), SYMBOL, PositionSide::Long, T0)
+            .whole_stop_of(ACCOUNT, &orders, &orders, SYMBOL, PositionSide::Long, T0)
             .map(|o| o.id.clone())
     };
     assert_eq!(whole(vec![manual]), None);
@@ -125,8 +126,9 @@ fn keeps_the_same_whole_stop_on_every_device() {
     let state = state();
     let numbered = |id: &str| stop(id, 58_000.0);
     let whole = |orders: Vec<Order>| {
+        let orders = rcs(orders);
         state
-            .whole_stop_of(ACCOUNT, &rcs(orders), SYMBOL, PositionSide::Long, T0)
+            .whole_stop_of(ACCOUNT, &orders, &orders, SYMBOL, PositionSide::Long, T0)
             .map(|o| o.id.clone())
     };
     // numeric ids by value, else by text
@@ -419,14 +421,9 @@ fn hands_the_slot_to_the_trader_by_id_on_their_account_only() {
         ..untagged(stop("full", 59_000.0))
     };
     let whole = |state: &AutoStopState| {
+        let orders = rcs(vec![full_stop.clone()]);
         state
-            .whole_stop_of(
-                ACCOUNT,
-                &rcs(vec![full_stop.clone()]),
-                SYMBOL,
-                PositionSide::Long,
-                T0,
-            )
+            .whole_stop_of(ACCOUNT, &orders, &orders, SYMBOL, PositionSide::Long, T0)
             .map(|o| o.id.clone())
     };
     assert_eq!(whole(&state), Some("full".into()));

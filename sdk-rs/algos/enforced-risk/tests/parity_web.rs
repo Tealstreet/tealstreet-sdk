@@ -16,7 +16,7 @@ use safe_cex_enforced_risk::host::maintainer::{
     Action, AmountLimits, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult,
     SidePass, StoreView, opening_on_its_way,
 };
-use safe_cex_enforced_risk::host::messages::RuntimeMessage;
+use safe_cex_enforced_risk::host::messages::{self, RuntimeMessage};
 use safe_cex_enforced_risk::host::opening::{
     AutoStopRefusalReason, OpeningDecision, OpeningOptions, auto_stop_worded, auto_stop_wording,
     decide_enforced_risk_opening, past_max_loss_alone,
@@ -43,7 +43,7 @@ const ACCOUNT: &str = "main";
 const SYMBOL: &str = "SYM";
 const T0: f64 = 1_765_800_000_000.0;
 /// Every family the oracle prints; one printed by only one side fails.
-const FAMILIES: [&str; 11] = [
+const FAMILIES: [&str; 13] = [
     "web.ownedRecord",
     "web.ownership",
     "web.autoStopOptionsOf",
@@ -55,6 +55,8 @@ const FAMILIES: [&str; 11] = [
     "web.pastMaxLossAlone",
     "web.maintainer",
     "web.closedTrade",
+    "web.restingEntryStop",
+    "web.coinbaseEntryStop",
 ];
 const MAX_REPORTED_PER_FAMILY: usize = 5;
 
@@ -188,7 +190,14 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
                 object(vec![
                     (
                         "whole",
-                        id_or_null(state.whole_stop_of(ACCOUNT, &orders, SYMBOL, side, now())),
+                        id_or_null(state.whole_stop_of(
+                            ACCOUNT,
+                            &orders,
+                            &orders,
+                            SYMBOL,
+                            side,
+                            now(),
+                        )),
                     ),
                     (
                         "traderSlot",
@@ -361,7 +370,9 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
             &book::build(input.get("book")),
             side_of(input.get("side")),
         )),
-        "web.maintainer" => Replay::new(input).run(),
+        "web.maintainer" | "web.restingEntryStop" | "web.coinbaseEntryStop" => {
+            Replay::new(input).run()
+        }
         "web.closedTrade" => Replay::new(input).run_closed_trade(input.get("notes")),
         _ => return None,
     })
@@ -397,6 +408,16 @@ struct Loads {
     /// The positions tables that landed, none of which the web can date.
     tables: u64,
     live: bool,
+}
+
+/// The oracle's `ownTag`: Hyperliquid's tag is hex, and marks a stop that may be a resting entry's.
+fn own_tag(venue: &str, id: &str) -> String {
+    if venue == "hyperliquid" {
+        let hex: String = id.bytes().map(|b| format!("{b:x}")).collect();
+        format!("0x74736173{hex:0<24}")
+    } else {
+        format!("tsasl{id:x<16}")
+    }
 }
 
 /// The web host's scheduling around `host/` as the oracle's fake clock runs it: a frame schedules the
@@ -892,7 +913,7 @@ impl Replay {
                         "reduceOnly": true, "lastUpdate": 0,
                     }))
                     .read();
-                    stop.client_order_id = Some(format!("tsasl{id:x<16}"));
+                    stop.client_order_id = Some(own_tag(&self.exchange, id));
                     self.orders.push(Rc::new(stop));
                 }
             }
@@ -905,8 +926,27 @@ struct Checked {
     cases: BTreeMap<String, usize>,
     failures: BTreeMap<String, Vec<(f64, String)>>,
     unknown: Vec<String>,
-    /// What `web.attachedStop` answered, by venue.
+    /// What `web.attachedStop` answered and the resting-entry families warned, by venue.
     reached: BTreeSet<String>,
+}
+
+/// The two sides' warnings of one instant in a fixed order: on Coinbase the web's flat side waits once more
+/// before it warns (`clearLeftoverStops`), so its long and short can swap.
+fn warnings_by_time(output: &Wire) -> Wire {
+    let Wire::Obj(fields) = output else {
+        return output.clone();
+    };
+    let mut fields = fields.clone();
+    if let Some(Wire::Arr(warnings)) = fields.get_mut("warnings") {
+        warnings.sort_by(|a, b| {
+            let (at, text) = (
+                |w: &Wire| w.get("at").num(),
+                |w: &Wire| w.to_json().to_string(),
+            );
+            at(a).total_cmp(&at(b)).then_with(|| text(a).cmp(&text(b)))
+        });
+    }
+    Wire::Obj(fields)
 }
 
 /// Runs the web oracle with `env` and every printed case through `run`. Its stderr goes to a file beside the
@@ -953,6 +993,25 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
             let venue = input.get("exchangeName").str();
             checked.reached.insert(format!("{venue} {answer}"));
         }
+        if matches!(
+            family.as_str(),
+            "web.restingEntryStop" | "web.coinbaseEntryStop"
+        ) && expected.opt("$error").is_none()
+        {
+            let venue = input.get("venue").str();
+            let warnings = expected.get("warnings").to_json().to_string();
+            for (said, text) in [
+                (
+                    "left alone",
+                    messages::auto_attached_move_unsupported().text,
+                ),
+                ("refused", "amend refused".into()),
+            ] {
+                if warnings.contains(&text) {
+                    checked.reached.insert(format!("{venue} {said}"));
+                }
+            }
+        }
         let found = if expected.opt("$error").is_some() {
             Some(format!(
                 "the web oracle threw: {}",
@@ -965,6 +1024,11 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
                         checked.unknown.push(family.clone());
                     }
                     continue;
+                }
+                Ok(Some(actual)) if family == "web.coinbaseEntryStop" => {
+                    let actual = warnings_by_time(&actual);
+                    diff(&warnings_by_time(expected), &actual, "output")
+                        .map(|found| format!("{found}\n  rust: {}", actual.to_json()))
                 }
                 Ok(Some(actual)) => diff(expected, &actual, "output")
                     .map(|found| format!("{found}\n  rust: {}", actual.to_json())),
@@ -1088,6 +1152,24 @@ fn check_family(family: &str, shard: Option<(usize, usize)>) {
             }
         }
     }
+    if family == "web.restingEntryStop" {
+        for wanted in [
+            "hyperliquid left alone",
+            "kucoin left alone",
+            "bitrue left alone",
+            "bybit refused",
+            "blofin refused",
+        ] {
+            assert!(
+                checked.reached.contains(wanted),
+                "the draws no longer reach {wanted}: {:?}",
+                checked.reached
+            );
+        }
+    }
+    if family == "web.coinbaseEntryStop" {
+        assert!(checked.reached.contains("coinbase left alone"));
+    }
     assert_agrees(&label, &checked);
 }
 
@@ -1123,6 +1205,8 @@ web_family! {
     web_maintainer_3 => "web.maintainer", shard 3 of 4;
     web_closed_trade_0 => "web.closedTrade", shard 0 of 2;
     web_closed_trade_1 => "web.closedTrade", shard 1 of 2;
+    web_resting_entry_stop => "web.restingEntryStop";
+    web_coinbase_entry_stop => "web.coinbaseEntryStop";
 }
 
 #[test]

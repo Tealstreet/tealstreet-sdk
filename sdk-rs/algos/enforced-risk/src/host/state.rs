@@ -9,7 +9,7 @@ use std::rc::Rc;
 use safe_cex_num::{js_number_string, math_max, math_min, number_from_string};
 use serde_json::{Map, Value};
 
-use super::client_order_id::is_auto_stop_client_order_id;
+use super::client_order_id::{AUTO_STOP_CLOID_PREFIX, is_auto_stop_client_order_id};
 use super::closed_trade::{Watch, WatchKey};
 use super::owned_record::{
     AutoStopOwned, MAX_RECORDED_PER_ACCOUNT, OwnedMap, OwnedTimes, merge_auto_stop_owned,
@@ -1119,7 +1119,7 @@ impl AutoStopState {
         let beside_own = orders.iter().any(|o| {
             o.id != order.id
                 && is_working_leg(o)
-                && !o.is_attached()
+                && !self.is_resting_entry_stop(o, orders, account)
                 && is_loss_stop_for(o, &order.symbol, side)
                 && self.owns_auto_stop(o, orders, account, now)
         });
@@ -1870,12 +1870,51 @@ impl AutoStopState {
         self.forget_ownership_reads();
     }
 
-    /// TS: wholeStopOf. The side's one auto stop: Full position slot first, then any whole stop,
-    /// then the lowest venue id.
+    /// TS: isRestingEntryStop. A resting entry's own stop, `parent_id` or not (TEAL-1076): KuCoin's
+    /// `<entry>__stop_loss` carries the entry's client id, Hyperliquid's sized stop the entry's tag.
+    /// Hyperliquid names no entry, so any own sized stop counts while an own entry rests there.
+    pub fn is_resting_entry_stop(
+        &self,
+        order: &Order,
+        orders: &[Rc<Order>],
+        account: &str,
+    ) -> bool {
+        if order.is_attached() {
+            return true;
+        }
+        if !is_protective_stop(order) || !order.reduce_only || is_full_stop(order) {
+            return false;
+        }
+        let opens = |o: &Order| {
+            o.symbol == order.symbol
+                && o.side != order.side
+                && !o.reduce_only
+                && o.close != Some(true)
+                // one whose cancel is unanswered may still fill, and then needs its stop
+                && (is_working_leg(o) || o.status == OrderStatus::Canceling)
+        };
+        if let Some((entry_id, _)) = order.id.split_once("__")
+            && orders.iter().any(|o| o.id == entry_id && opens(o))
+        {
+            return true;
+        }
+        order
+            .client_order_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with(AUTO_STOP_CLOID_PREFIX))
+            && orders
+                .iter()
+                .any(|o| opens(o) && self.is_own_entry(o, account))
+    }
+
+    /// TS: wholeStopOf. The side's one auto stop among `orders`: Full position slot first, then any
+    /// whole stop, then the lowest venue id. `listed` is every order the store shows, where an entry
+    /// is looked up whatever its status.
     pub fn whole_stop_of(
         &self,
         account: &str,
         orders: &[Rc<Order>],
+        listed: &[Rc<Order>],
         symbol: &str,
         side: PositionSide,
         now: f64,
@@ -1884,7 +1923,7 @@ impl AutoStopState {
             .iter()
             .filter(|o| {
                 is_loss_stop_for(o, symbol, side)
-                    && !o.is_attached()
+                    && !self.is_resting_entry_stop(o, listed, account)
                     && (is_full_stop(o) || o.reduce_only)
                     && self.owns_auto_stop(o, orders, account, now)
             })
@@ -1977,7 +2016,7 @@ impl AutoStopState {
             .collect();
         AutoStopOptions {
             stop_order_id: self
-                .whole_stop_of(account, orders, symbol, side, now)
+                .whole_stop_of(account, orders, orders, symbol, side, now)
                 .map(|o| o.id.clone()),
             liquidation_price: liquidation_price_of(positions, side),
             owns_stop: Some(HostFn(Rc::new(move |order: &Order| {
