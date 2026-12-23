@@ -1149,6 +1149,48 @@ async fn a_long_recheck_never_holds_back_a_moves_retry() {
     assert_eq!(due, vec![2_100.0, 2_100.0]);
 }
 
+// The same through the resident: a first stop refused until its backoff is 180 s, then a move that fails
+#[tokio::test]
+async fn a_refused_first_stop_never_holds_back_a_failed_move() {
+    for (venue, code) in [("bybit", None), ("blofin", Some("102114"))] {
+        let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+        let previous = executor::set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+        let mut world = world();
+        world.venue.store.borrow_mut().venue = venue.into();
+        *world.venue.answer.borrow_mut() = Some(Box::new(move |_| {
+            let error = refusal(Some(Outcome::Rejected), &[]);
+            Err(match code {
+                Some(code) => error.venue_code(code),
+                None => error,
+            })
+        }));
+        world.resident.deliver(&delivery(1, true));
+        // six refusals, each round run when it is due as `run` does: the last leaves a recheck minutes away
+        while world.placed().len() < 6 {
+            world.venue.store.borrow_mut().account_orders_read_at = Some(clock.0.get());
+            world.resident.round(true).await;
+            clock.0.set(clock.0.get() + 2_200.0);
+            let now = clock.0.get();
+            world.resident.rechecks.retain(|_, at| *at > now);
+            assert!(now < 2_000_000.0, "{venue}: {}", world.placed().len());
+        }
+        world.resident.round(true).await;
+        let now = clock.0.get();
+        with_two_own_stops(&world);
+        let sent = world.venue.sent.borrow().len();
+        world.resident.round(true).await;
+        assert_eq!(world.venue.sent.borrow().len(), sent + 1, "{venue}: a move");
+        let due = world
+            .resident
+            .rechecks
+            .values()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        assert_eq!(due - now, 2_100.0, "{venue}");
+        executor::set_current(previous);
+    }
+}
+
 #[tokio::test]
 async fn a_client_attaching_mid_round_stops_the_rest_of_it() {
     let mut control = world();
