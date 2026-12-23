@@ -466,6 +466,10 @@ fn apply(book: &mut Book, d: Depth) {
     }
 }
 impl Venue for PhemexPerpetuals {
+    /// Every working order a snapshot or frame row cannot read is told (TEAL-935).
+    fn reports_unreadable_orders() -> bool {
+        true
+    }
     fn display_name(&self) -> Option<&str> {
         Some("Phemex")
     }

@@ -5153,6 +5153,18 @@ pub trait Venue {
         false
     }
 
+    /// Whether every working order this venue reports but cannot read reaches the user as
+    /// `orders.unreadable` while it keeps the order list stale (`Cx::order_unreadable`, TEAL-935).
+    /// Only such a venue's stale list holds the hosted resident Auto SL: elsewhere it would wait
+    /// silently, so it keeps reading a loaded list until per-symbol coverage lands (TEAL-992).
+    #[inline]
+    fn reports_unreadable_orders() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
     /// Whether this venue may open HTTP Preflights (and so Plans). Engine<V> reads
     /// it statically: a venue declaring false compiles the per-event Plan sweeps
     /// out and cannot open a Preflight. Plan adopters keep the default.
@@ -6660,6 +6672,11 @@ impl<V: Venue> Engine<V> {
     #[cfg(feature = "command-tracking")]
     pub fn has_received_commands(&self) -> bool {
         self.commands_received
+    }
+
+    /// `Venue::reports_unreadable_orders` (TEAL-935).
+    pub fn reports_unreadable_orders(&self) -> bool {
+        V::reports_unreadable_orders()
     }
 
     pub fn capabilities(&self) -> Capabilities {

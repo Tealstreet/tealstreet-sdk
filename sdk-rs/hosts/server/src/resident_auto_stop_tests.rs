@@ -313,7 +313,7 @@ fn world_reading(gate: Gate, maintaining: Box<dyn Fn() -> u64>) -> World {
                 Box::new(()) as Mark
             })
         },
-        Box::new(|| Box::pin(async { true })),
+        Some(Box::new(|| Box::pin(async { true }))),
     );
     World {
         venue,
@@ -365,6 +365,7 @@ impl World {
             &resident.account,
             &mut resident.policy.as_mut().unwrap().state,
             executor::now_ms(),
+            resident.coverage,
         );
     }
 
@@ -502,7 +503,7 @@ async fn a_gap_during_a_resident_send_waits_for_a_freshness_only_frame() {
     world.resident.deliver(&delivery(1, true));
     world.resident.round(true).await;
     assert_eq!(world.placed().len(), 1);
-    assert!(world.resident.waiting_for_orders);
+    assert!(world.resident.waiting_for_orders.is_some());
     assert!(!world.resident.wakes(&Change::default()));
 
     world
@@ -1823,18 +1824,21 @@ fn orderly_group_row_closed_by_its_root_requires_native_terminal_evidence() {
     child.filled = child.amount / 4.0;
     child.remaining = child.amount - child.filled;
     store.orders.push(child);
-    assert!(held.reconciled(&store).is_none());
+    assert!(held.reconciled(&store, OrderCoverage::Current).is_none());
 
     store.positions.clear();
-    assert!(held.reconciled(&store).is_none());
+    assert!(held.reconciled(&store, OrderCoverage::Current).is_none());
 
     store.orders[0].filled = store.orders[0].amount;
     store.orders[0].remaining = 0.0;
-    assert!(held.reconciled(&store).is_none());
+    assert!(held.reconciled(&store, OrderCoverage::Current).is_none());
 
     store.orders[0].filled = 0.0;
     store.orders[0].status = engine::OrderStatus::Canceled;
-    assert!(matches!(held.reconciled(&store), Some(Reconciled::Ended)));
+    assert!(matches!(
+        held.reconciled(&store, OrderCoverage::Current),
+        Some(Reconciled::Ended)
+    ));
 }
 
 // TEAL-959: Bitunix lists the resident's stop as `<order>__<position>__sl` once a take profit
@@ -2842,13 +2846,13 @@ async fn an_aged_restored_hold_waits_for_native_coverage_before_publishing_relea
     assert_eq!(restarted.owned_frames().len(), 1);
     assert!(!restarted.resident.held().is_empty());
     clock.0.set(1_000_000.0 + WRITE_ANSWER.as_millis() as f64);
-    assert!(current_orders(&restarted.venue.store()));
+    assert!(OrderCoverage::Current.covers(&restarted.venue.store()));
     let native_current = Rc::new(Cell::new(false));
     let check_state = native_current.clone();
-    restarted.resident.check_order_view = Box::new(move || {
+    restarted.resident.check_order_view = Some(Box::new(move || {
         let is_current = check_state.get();
         Box::pin(async move { is_current })
-    });
+    }));
 
     restarted.resident.round(false).await;
     assert!(
@@ -2887,20 +2891,20 @@ async fn a_hold_aging_during_confirmation_waits_for_the_next_order_view() {
         Unresolved::restored("ETHUSDT", side, BTreeSet::new(), deadline + 1.0),
     );
     let resume_clock = clock.clone();
-    world.resident.check_order_view = Box::new(move || {
+    world.resident.check_order_view = Some(Box::new(move || {
         let resume_clock = resume_clock.clone();
         Box::pin(async move {
             resume_clock.0.set(now + 1.0);
             true
         })
-    });
+    }));
     world.resident.round(false).await;
     assert!(!world.resident.held().contains_key(&ready));
     assert!(
         world.resident.held().contains_key(&younger),
         "the native read predates this hold's answer deadline"
     );
-    world.resident.check_order_view = Box::new(|| Box::pin(async { true }));
+    world.resident.check_order_view = Some(Box::new(|| Box::pin(async { true })));
     world.resident.round(false).await;
     assert!(world.resident.held().is_empty());
     set_current(previous);
@@ -4643,4 +4647,42 @@ async fn a_write_fenced_by_a_newer_revision_replans_rather_than_backing_off() {
         "maintained on revision 2 at once"
     );
     assert_eq!(placed(false).await, (0, 0), "control: a refusal backs off");
+}
+
+/// TEAL-935 review B: on a venue that tells no one of its unreadable orders (`Loaded`, Bybit), a
+/// list that stays stale still lets the resident place its stop and move it, as before TEAL-935.
+/// The control is a venue that tells (`Current`, OKX), whose resident waits instead.
+#[tokio::test]
+async fn a_list_stale_for_good_still_places_and_moves_the_stop_where_nothing_is_told() {
+    for coverage in [OrderCoverage::Loaded, OrderCoverage::Current] {
+        let clock = ClockGuard::at(1_200_000.0);
+        let mut world = world();
+        world.resident.coverage = coverage;
+        if coverage == OrderCoverage::Loaded {
+            world.resident.check_order_view = None;
+        }
+        world.venue.store.borrow_mut().venue = "bybit".into();
+        set_loaded(&world, |loaded| loaded.orders_stale = true);
+        world.resident.deliver(&delivery(1, true));
+        world.resident.round(true).await;
+        if coverage == OrderCoverage::Current {
+            assert!(world.writes().is_empty(), "control: the told venue waits");
+            assert!(world.resident.waiting_for_orders.is_some());
+            continue;
+        }
+        assert!(world.resident.waiting_for_orders.is_none());
+        let trigger = world.placed()[0].trigger_price.unwrap();
+        world.venue.store.borrow_mut().orders = vec![full_stop_at("auto-1", trigger)];
+        world.settle_shown();
+        assert!(world.resident.held().is_empty(), "the stale list shows it");
+        world.venue.store.borrow_mut().positions[0].entry_price = 59_500.0;
+        clock.set(1_400_000.0);
+        world.resident.round(true).await;
+        assert_eq!(
+            world.writes(),
+            ["place", "amend"],
+            "{:?}",
+            world.venue.sent.borrow()
+        );
+    }
 }

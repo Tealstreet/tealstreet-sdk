@@ -1,7 +1,11 @@
 # Hosted exchange server
 
 Resident Auto SL waits for a loaded, current order list before planning, writing or
-releasing an unresolved stop hold based on order evidence. A frame that restores order
+releasing an unresolved stop hold based on order evidence, but only on a venue that declares
+`Venue::reports_unreadable_orders` (OKX, Phemex): every order keeping its list stale is told
+there. Elsewhere the resident keeps its pre-TEAL-935 gate (a loaded list), since a stale list
+could hold it silently, until per-symbol coverage (TEAL-992). A wait's start and end (with
+its duration) are journal lines, at most one wait a minute. A frame that restores order
 freshness wakes a waiting resident even when the orders table has identical rows (TEAL-935).
 Native admission checks the resident's projected order view (`OrderView`: order revision plus
 the store's freshness generation, which every gap advances) and live freshness in the same actor

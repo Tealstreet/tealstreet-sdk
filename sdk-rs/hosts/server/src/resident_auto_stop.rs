@@ -264,6 +264,7 @@ impl Snapshot {
         policy: &Policy,
         symbol: Option<&str>,
         at: f64,
+        coverage: OrderCoverage,
     ) -> Self {
         let extras = StoreExtras {
             option_symbols: store.option_symbols.iter().cloned().collect(),
@@ -299,7 +300,7 @@ impl Snapshot {
                 .collect(),
             positions_loaded: loaded.positions,
             positions_complete: loaded.positions_complete,
-            orders_loaded: current_orders(store),
+            orders_loaded: coverage.covers(store),
             orders_stale: loaded.orders_stale,
             account_orders_read_at: store.account_orders_read_at,
             market: trade.map(|trade| trade.market),
@@ -446,10 +447,14 @@ pub(crate) struct Resident {
     /// Marks a command as the resident's on the algo port, which then settles the account's own
     /// pre-dispatch refusal of it and keeps its partial-effect evidence (other algos keep theirs).
     mark: Box<dyn Fn(CommandId) -> Mark>,
-    /// Whether the native account still shows the order view a hold release relies on.
-    check_order_view: OrderViewCheck,
+    /// Whether the native account still shows the order view a hold release relies on; given
+    /// only on a venue that tells its unreadable orders, so `coverage` is `Current` (TEAL-935).
+    check_order_view: Option<OrderViewCheck>,
+    coverage: OrderCoverage,
     /// A round stopped on an order list that is not current; the next covering frame wakes it.
-    waiting_for_orders: bool,
+    waiting_for_orders: Option<OrderWait>,
+    /// When a wait was last logged (epoch ms).
+    order_wait_logged_at: f64,
     /// Held sides already warned about, so a planner retrying one each round warns once.
     warned: BTreeSet<String>,
     /// The confirmed stops on this box already taken on (`take_on_confirmed`).
@@ -553,7 +558,7 @@ impl Unresolved {
     /// A restored hold whose write is past its answer bound ends once an authoritative read of
     /// the orders shows no live protective stop of its symbol and side under any id: nothing of
     /// it can rest. Without this an id-less restored hold would never end.
-    fn restored_gone(&self, store: &AlgoStore, now: f64) -> bool {
+    fn restored_gone(&self, store: &AlgoStore, now: f64, coverage: OrderCoverage) -> bool {
         use engine::OrderStatus::{Canceled, Closed};
         let guards = match self.side {
             engine::OrderSide::Sell => PositionSide::Long,
@@ -561,7 +566,7 @@ impl Unresolved {
         };
         self.restored
             .is_some_and(|at| now - at >= WRITE_ANSWER.as_millis() as f64)
-            && current_orders(store)
+            && coverage.covers(store)
             && !store.orders.iter().any(|order| {
                 order.side == self.side
                     && !matches!(order.status, Closed | Canceled)
@@ -613,8 +618,8 @@ impl Unresolved {
     /// is not yet authoritative, or a row of it is in a transitional state (creating, updating,
     /// cancelling), which the maintainer would not count as protection. An id alone could be
     /// another symbol's order on a venue whose ids are not unique across them.
-    fn reconciled(&self, store: &AlgoStore) -> Option<Reconciled> {
-        if !current_orders(store) {
+    fn reconciled(&self, store: &AlgoStore, coverage: OrderCoverage) -> Option<Reconciled> {
+        if !coverage.covers(store) {
             return None;
         }
         let guards = guarded(self.side);
@@ -629,7 +634,7 @@ impl Unresolved {
             .collect();
         use engine::OrderStatus::{Canceled, Closed, Open};
         let live = |order: &&engine::Order| !matches!(order.status, Closed | Canceled);
-        let ended = || !rows.iter().any(live) && self.guards_nothing(store, guards);
+        let ended = || !rows.iter().any(live) && self.guards_nothing(store, guards, coverage);
         match self.write {
             Pending::Place { filled } => {
                 let resting: Vec<String> = rows
@@ -651,7 +656,7 @@ impl Unresolved {
                 } else if rows
                     .iter()
                     .any(|order| self.terminal_row_ends_place(store, order))
-                    || (filled && rows.is_empty() && self.guards_nothing(store, guards))
+                    || (filled && rows.is_empty() && self.guards_nothing(store, guards, coverage))
                 {
                     Some(Reconciled::Ended)
                 } else {
@@ -723,7 +728,12 @@ impl Unresolved {
 
     /// A positions read proves its side flat, by the risk crate's `side_open`: an incomplete read
     /// with no row of it, or a row of zero contracts with notional left, proves nothing.
-    fn guards_nothing(&self, store: &AlgoStore, guards: PositionSide) -> bool {
+    fn guards_nothing(
+        &self,
+        store: &AlgoStore,
+        guards: PositionSide,
+        coverage: OrderCoverage,
+    ) -> bool {
         let loaded = store.loaded.unwrap_or_default();
         let positions: Vec<HostPosition> = store
             .positions
@@ -740,7 +750,7 @@ impl Unresolved {
             positions: &positions,
             positions_loaded: loaded.positions,
             positions_complete: loaded.positions_complete,
-            orders_loaded: current_orders(store),
+            orders_loaded: coverage.covers(store),
             orders_stale: loaded.orders_stale,
             account_orders_read_at: store.account_orders_read_at,
             market: None,
@@ -778,11 +788,32 @@ fn side_key(symbol: &str, side: engine::OrderSide) -> String {
     format!("{symbol}\0{side:?}")
 }
 
-/// An order list an engine read covers and no gap has since made stale (TEAL-935).
-fn current_orders(store: &AlgoStore) -> bool {
-    store
-        .loaded
-        .is_some_and(|loaded| loaded.orders && !loaded.orders_stale)
+/// Which order list the resident acts on (TEAL-935).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OrderCoverage {
+    /// The venue tells every order that keeps its list stale (`orders.unreadable`): act only on
+    /// a list an engine read covers and no gap has since made stale.
+    Current,
+    /// It may keep its list stale without telling anyone: act on a loaded list, as before
+    /// TEAL-935, so the resident never waits silently, until per-symbol coverage (TEAL-992).
+    Loaded,
+}
+
+impl OrderCoverage {
+    fn covers(self, store: &AlgoStore) -> bool {
+        store.loaded.is_some_and(|loaded| {
+            loaded.orders && (self == OrderCoverage::Loaded || !loaded.orders_stale)
+        })
+    }
+}
+
+/// Throttles the journal's wait lines: a flapping list logs one wait a minute.
+const ORDER_WAIT_LOG_EVERY_MS: f64 = 60_000.0;
+
+/// A resident waiting for a current order list, since `since` (epoch ms).
+struct OrderWait {
+    since: f64,
+    logged: bool,
 }
 
 /// Drops the holds an authoritative read of the orders reconciles: a resting one hands its ids to
@@ -795,6 +826,7 @@ fn settle_shown(
     account: &str,
     state: &mut AutoStopState,
     now: f64,
+    coverage: OrderCoverage,
 ) -> bool {
     let mut held = holds
         .lock()
@@ -804,8 +836,11 @@ fn settle_shown(
     }
     let mut group_filled = false;
     held.retain(now, |placement| {
-        match placement.learn_tagged_ids(store).reconciled(store) {
-            None => !placement.restored_gone(store, now),
+        match placement
+            .learn_tagged_ids(store)
+            .reconciled(store, coverage)
+        {
+            None => !placement.restored_gone(store, now, coverage),
             Some(Reconciled::Resting(shown)) => {
                 let scope = (placement.symbol.as_str(), guarded(placement.side));
                 // the trader may have taken the slot while it was held
@@ -896,7 +931,7 @@ impl Resident {
         broadcast: Box<dyn Fn(String)>,
         stopped: Rc<Cell<bool>>,
         mark: Box<dyn Fn(CommandId) -> Mark>,
-        check_order_view: OrderViewCheck,
+        check_order_view: Option<OrderViewCheck>,
     ) -> Self {
         let unresolved = gate.holds.clone();
         Resident {
@@ -926,8 +961,14 @@ impl Resident {
             unresolved,
             round_revision: 0,
             mark,
+            coverage: if check_order_view.is_some() {
+                OrderCoverage::Current
+            } else {
+                OrderCoverage::Loaded
+            },
             check_order_view,
-            waiting_for_orders: false,
+            waiting_for_orders: None,
+            order_wait_logged_at: f64::NEG_INFINITY,
             warned: BTreeSet::new(),
             taken_on: BTreeSet::new(),
             published: None,
@@ -1123,7 +1164,7 @@ impl Resident {
         {
             return true;
         }
-        if self.waiting_for_orders && current_orders(&self.port.store()) {
+        if self.waiting_for_orders.is_some() && self.coverage.covers(&self.port.store()) {
             return true;
         }
         // most accounts price every held symbol: no store read on their ticker changes
@@ -1138,6 +1179,9 @@ impl Resident {
     /// Advertises the writer and, while it is the resident, maintains when `woken` or when it has
     /// just become the writer.
     async fn round(&mut self, woken: bool) {
+        if self.waiting_for_orders.is_some() && self.coverage.covers(&self.port.store()) {
+            self.orders_current();
+        }
         let mut group_filled = false;
         let mut order_view_confirmed = true;
         if let Some(mut policy) = self.policy.take() {
@@ -1233,7 +1277,7 @@ impl Resident {
     fn keep_confirmed(&self, state: &AutoStopState) {
         use engine::OrderStatus::{Canceled, Closed};
         let store = self.port.store();
-        let listed: Option<BTreeSet<&str>> = current_orders(&store).then(|| {
+        let listed: Option<BTreeSet<&str>> = self.coverage.covers(&store).then(|| {
             store
                 .orders
                 .iter()
@@ -1278,7 +1322,7 @@ impl Resident {
     fn placement_unsettled(&self, symbol: &str, side: engine::OrderSide) -> bool {
         use engine::OrderStatus::{Canceling, Creating, Updating};
         let store = self.port.store();
-        !current_orders(&store)
+        !self.coverage.covers(&store)
             || store.orders.iter().any(|order| {
                 order.side == side
                     && matches!(order.status, Creating | Updating | Canceling)
@@ -1332,7 +1376,7 @@ impl Resident {
             positions: &positions,
             positions_loaded: loaded.positions,
             positions_complete: loaded.positions_complete,
-            orders_loaded: current_orders(&store),
+            orders_loaded: self.coverage.covers(&store),
             orders_stale: loaded.orders_stale,
             account_orders_read_at: store.account_orders_read_at,
             market: None,
@@ -1344,7 +1388,14 @@ impl Resident {
     }
 
     fn snapshot(&self, policy: &Policy, symbol: Option<&str>, at: f64) -> Snapshot {
-        Snapshot::read(&self.port.store(), &self.account, policy, symbol, at)
+        Snapshot::read(
+            &self.port.store(),
+            &self.account,
+            policy,
+            symbol,
+            at,
+            self.coverage,
+        )
     }
 
     /// TS scheduleAutoStopMaintenance's round: every side of every live symbol plans, then
@@ -1361,10 +1412,11 @@ impl Resident {
                 .collect()
         };
         let all = self.snapshot(policy, None, now);
-        self.waiting_for_orders = !all.orders_loaded;
-        if self.waiting_for_orders {
+        if self.coverage == OrderCoverage::Current && !all.orders_loaded {
+            self.wait_for_orders();
             return;
         }
+        self.orders_current();
         let symbols = self.maintainer.begin_account_round(
             &mut policy.state,
             &self.account,
@@ -1407,7 +1459,7 @@ impl Resident {
                 step = self.step(policy, &symbol, &mut pass, |pass, ctx| {
                     pass.resolve(ctx, result)
                 });
-                if self.waiting_for_orders {
+                if self.waiting_for_orders.is_some() {
                     return;
                 }
             }
@@ -1424,7 +1476,9 @@ impl Resident {
     ) -> T {
         let now = executor::now_ms();
         let snapshot = self.snapshot(policy, Some(symbol), now);
-        self.waiting_for_orders |= !snapshot.orders_loaded;
+        if self.coverage == OrderCoverage::Current && !snapshot.orders_loaded {
+            self.wait_for_orders();
+        }
         let remaining = |order: &Order| snapshot.native.get(&order.id).copied();
         let view = StoreView {
             exchange_name: &snapshot.venue,
@@ -1509,10 +1563,12 @@ impl Resident {
     /// for the next covering frame. `None` when unconfirmed; otherwise whether a group fill settled one.
     async fn settle_confirmed(&mut self, state: &mut AutoStopState) -> Option<bool> {
         let now = executor::now_ms();
-        let needs = !self.held().is_empty() && current_orders(&self.port.store());
-        if needs && !(self.check_order_view)().await {
-            self.waiting_for_orders = true;
-            return None;
+        if let Some(check) = &self.check_order_view {
+            let needs = !self.held().is_empty() && self.coverage.covers(&self.port.store());
+            if needs && !check().await {
+                self.wait_for_orders();
+                return None;
+            }
         }
         Some(settle_shown(
             &self.unresolved,
@@ -1520,7 +1576,36 @@ impl Resident {
             &self.account,
             state,
             now,
+            self.coverage,
         ))
+    }
+
+    /// Starts a wait for a current order list, logging it at most once a minute.
+    fn wait_for_orders(&mut self) {
+        if self.waiting_for_orders.is_some() {
+            return;
+        }
+        let since = executor::now_ms();
+        let logged = since - self.order_wait_logged_at >= ORDER_WAIT_LOG_EVERY_MS;
+        if logged {
+            self.order_wait_logged_at = since;
+            crate::state::Log::info(&format!(
+                "{}: resident auto stop waiting for a current order list",
+                self.account
+            ));
+        }
+        self.waiting_for_orders = Some(OrderWait { since, logged });
+    }
+
+    /// Ends a wait for a current order list; a logged wait logs how long it lasted.
+    fn orders_current(&mut self) {
+        if let Some(wait) = self.waiting_for_orders.take().filter(|wait| wait.logged) {
+            crate::state::Log::info(&format!(
+                "{}: resident auto stop order list current again after {} ms",
+                self.account,
+                (executor::now_ms() - wait.since).max(0.0).round()
+            ));
+        }
     }
 
     async fn send(&mut self, state: &mut AutoStopState, action: Action) -> SendResult {
@@ -1531,8 +1616,8 @@ impl Resident {
         {
             return SendResult::AccountChanged;
         }
-        if !current_orders(&self.port.store()) {
-            self.waiting_for_orders = true;
+        if self.coverage == OrderCoverage::Current && !self.coverage.covers(&self.port.store()) {
+            self.wait_for_orders();
             return SendResult::AccountChanged;
         }
         // told `client` during this round (a joiner taken just now, a settled write): the next
@@ -1828,7 +1913,7 @@ impl Resident {
                 if error.outcome == Some(Outcome::NotSent)
                     && error.message == safe_cex_native::RESIDENT_ORDER_VIEW_CHANGED =>
             {
-                self.waiting_for_orders = true;
+                self.wait_for_orders();
                 SendResult::AccountChanged
             }
             Err(error) => {

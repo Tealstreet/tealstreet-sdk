@@ -75,6 +75,8 @@ struct RowIdentity {
     algo_id: String,
     #[serde(deserialize_with = "lenient")]
     state: String,
+    #[serde(deserialize_with = "lenient")]
+    ord_type: String,
 }
 
 /// A string field, or empty when it holds anything else; one bad field keeps the rest.
@@ -2382,6 +2384,9 @@ impl Okx {
                     let Ok(row) = serde_json::from_str::<OrderRow<'_>>(item.get()) else {
                         let row =
                             serde_json::from_str::<RowIdentity>(item.get()).unwrap_or_default();
+                        if unmodelled_algo(&row.ord_type) {
+                            return;
+                        }
                         // No readable instrument is unreadable, as the census rejects it.
                         if row.inst_id.is_empty() || cx.store.market_by_id(&row.inst_id).is_some() {
                             self.unreadable_stream_order(
@@ -2396,6 +2401,9 @@ impl Okx {
                         }
                         return;
                     };
+                    if unmodelled_algo(row.ord_type) {
+                        return;
+                    }
                     if row.inst_id.is_empty() {
                         self.unreadable_stream_order(cx, "", row.ord_id, row.algo_id, row.state);
                         return;
@@ -3035,6 +3043,14 @@ fn keep_client_order_id(store: &safe_cex_engine::Store, order: &mut Order) {
             .and_then(|known| known.client_order_id.clone())
             .filter(|id| !id.is_empty());
     }
+}
+
+/// OKX algo types the SDK deliberately does not model (iceberg, TWAP and chase algos, pushed
+/// on `algo-advance` and `orders-algo`): their rows are skipped, never unreadable, and no census
+/// lists them (`ORDER_KINDS`), so they leave the list current (TEAL-935 review B). An algo
+/// type not named here or in `valid_order` is still unreadable.
+fn unmodelled_algo(ord_type: &str) -> bool {
+    matches!(ord_type, "iceberg" | "twap" | "chase")
 }
 
 fn valid_order(o: &OrderRow<'_>) -> bool {

@@ -939,6 +939,11 @@ impl Okx {
 }
 
 impl Venue for Okx {
+    /// Every working order a census or stream row cannot read is told (TEAL-935).
+    fn reports_unreadable_orders() -> bool {
+        true
+    }
+
     /// Every command write is a managed request its command owns (TEAL-872).
     fn fences_command_writes() -> bool {
         true

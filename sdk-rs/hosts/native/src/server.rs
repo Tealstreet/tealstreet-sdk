@@ -436,6 +436,7 @@ pub struct AccountHandle {
     disposal: Arc<OnceLock<DisposalCause>>,
     config: ServerConfig,
     capabilities: safe_cex_engine::Capabilities,
+    reports_unreadable_orders: bool,
     events: crate::Events,
     sockets: Arc<std::sync::Mutex<crate::SocketHealth>>,
     store_inputs: Arc<std::sync::Mutex<safe_cex_store_frames::Inputs>>,
@@ -491,6 +492,7 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
         }
     }
     let capabilities = host.engine.capabilities();
+    let reports_unreadable_orders = host.engine.reports_unreadable_orders();
     let events = host.event_sender();
     let sockets = host.socket_health.cell();
     let (commands, inbox) = mpsc::channel(256);
@@ -515,6 +517,7 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
         disposal,
         config,
         capabilities,
+        reports_unreadable_orders,
         events,
         sockets,
         store_inputs,
@@ -793,6 +796,12 @@ impl AccountHandle {
                 authority,
             })
             .is_ok()
+    }
+
+    /// Whether the venue tells every order that keeps its list stale (TEAL-935): only then does
+    /// a resident wait for a current order view.
+    pub fn reports_unreadable_orders(&self) -> bool {
+        self.reports_unreadable_orders
     }
 
     /// Confirms what the resident's order view could establish at the time of this read.

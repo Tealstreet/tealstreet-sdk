@@ -980,19 +980,22 @@ impl Port {
             write: |line| println!("{line}"),
         });
         let id = command.completion_id();
-        // TEAL-935: a resident write is sent only on the order view it was planned from
+        // TEAL-935: on a venue that tells its unreadable orders, a resident write is sent only on
+        // the order view it was planned from
         let resident = id.is_some_and(|id| self.resident_commands.borrow().contains(&id));
         let (tx, rx) = oneshot::channel();
         if let Some(id) = id {
             self.pending.borrow_mut().insert(id, tx);
         }
         let sent = match authority {
-            _ if resident => self.handle.command_from_order_view(
-                self.client.get(),
-                command,
-                self.order_view.get(),
-                authority,
-            ),
+            _ if resident && self.handle.reports_unreadable_orders() => {
+                self.handle.command_from_order_view(
+                    self.client.get(),
+                    command,
+                    self.order_view.get(),
+                    authority,
+                )
+            }
             Some(authority) => {
                 self.handle
                     .command_with_authority(self.client.get(), command, authority)
@@ -1847,7 +1850,9 @@ pub(crate) async fn run_with_identity(
             }),
             resident_stopped.clone(),
             resident_marker(&port),
-            resident_order_check(&port),
+            port.handle
+                .reports_unreadable_orders()
+                .then(|| resident_order_check(&port)),
         );
         let account = name.clone();
         cx.spawn(async move {
@@ -2681,7 +2686,7 @@ mod tests {
                         Box::new(|_| {}),
                         Rc::new(Cell::new(false)),
                         resident_marker(&port),
-                        resident_order_check(&port),
+                        Some(resident_order_check(&port)),
                     );
                     let (tx, rx) = mpsc::unbounded_channel();
                     tokio::task::spawn_local(resident.run(rx));

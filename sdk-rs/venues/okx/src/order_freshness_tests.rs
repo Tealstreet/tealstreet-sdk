@@ -837,6 +837,43 @@ fn review_a4482_a_working_stream_row_with_no_inst_id_holds_coverage() {
     assert!(e.store().loaded().orders_stale);
 }
 
+/// Reviewer B (#4482): an OKX iceberg pushed on `algo-advance` is an algo the SDK does not model,
+/// skipped as before, so it neither holds coverage nor is told unreadable. The row is OKX's own
+/// documented push example (docs-v5 "Advance algo orders channel", read 2026-12-22, made SWAP),
+/// not a live capture: no `ordId`, no `accFillSz`, `actualSz` instead. TWAP and chase algos
+/// skip alike; a type named nowhere still holds coverage.
+#[test]
+fn review_b4482_an_unmodelled_algo_advance_row_holds_nothing() {
+    const ICEBERG: &str = r#"{"actualPx":"","actualSide":"","actualSz":"0","algoId":"355056228680335360","cTime":"1630924001545","ccy":"","clOrdId":"","count":"1","instId":"BTC-USDT-SWAP","instType":"SWAP","lever":"0","notionalUsd":"","ordPx":"","ordType":"iceberg","pTime":"1630924295204","posSide":"net","pxLimit":"10","pxSpread":"1","pxVar":"","side":"buy","slOrdPx":"","slTriggerPx":"","state":"pause","sz":"0.1","szLimit":"0.1","tdMode":"cross","timeInterval":"","tpOrdPx":"","tpTriggerPx":"","tag":"adadadadad","triggerPx":"","triggerTime":"","tradeQuoteCcy":"USDT","callbackRatio":"","callbackSpread":"","activePx":"","moveTriggerPx":"","failCode":"","algoClOrdId":"","reduceOnly":"","isTradeBorrowMode":true}"#;
+    for (ord_type, held) in [
+        ("iceberg", false),
+        ("twap", false),
+        ("chase", false),
+        ("smart_iceberg", true),
+    ] {
+        let (mut e, business) = engine_with_business();
+        assert!(!e.store().loaded().orders_stale);
+        let row = ICEBERG.replace(
+            r#""ordType":"iceberg""#,
+            &format!(r#""ordType":"{ord_type}""#),
+        );
+        let frame = format!(
+            r#"{{"arg":{{"channel":"algo-advance","instType":"SWAP","uid":"77982378738415879"}},"data":[{row}]}}"#
+        );
+        e.handle(
+            6.,
+            Event::WsMessage {
+                socket: business,
+                text: &frame,
+            },
+        );
+        let actions = prepared(&mut e, 6.);
+        assert_eq!(e.store().loaded().orders_stale, held, "{ord_type}");
+        let told = unreadable_notices(&actions);
+        assert_eq!(told.is_empty(), !held, "{ord_type}: {told:?}");
+    }
+}
+
 /// TEAL-935: an unreadable working row in a census is told once across retries.
 #[test]
 fn an_unreadable_census_row_is_told_once_across_retries() {
