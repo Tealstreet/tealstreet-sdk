@@ -1,6 +1,7 @@
 //! Concurrent one-shot market slices; account credits are checked before release.
 use crate::placement::{Placement, n, prepare_order};
-use crate::{Host, resolve, rows};
+use crate::{Host, call_outcome, message_of, resolve, rows};
+use safe_cex_engine::bracket_link::UNCONFIRMED_ORDER;
 use serde_json::{Value, json};
 pub(crate) fn prepare(
     symbol: &str,
@@ -104,4 +105,192 @@ pub(crate) fn prepare(
     }
     let orders=slices.into_iter().map(|amount|prepare_order(json!({"symbol":target,"side":side,"type":"market","amount":amount,"reduceOnly":reduce,"timeInForce":"GoodTillCancel"}),store)).collect::<Result<Vec<_>,_>>()?;
     Ok((orders, target, side.into()))
+}
+
+/// Every slice's answer as one result, in the engine's own batch error format.
+pub(crate) struct Settled {
+    pub ids: Vec<Value>,
+    pub placed: usize,
+    pub refused: usize,
+    pub unconfirmed: usize,
+    /// Order IDs a failed slice still named.
+    named: Vec<Value>,
+    pub error: Option<Value>,
+}
+
+pub(crate) fn settle(results: Vec<Result<Value, Value>>) -> Settled {
+    let total = results.len();
+    let mut settled = Settled {
+        ids: Vec::new(),
+        placed: 0,
+        refused: 0,
+        unconfirmed: 0,
+        named: Vec::new(),
+        error: None,
+    };
+    let mut failures = Vec::new();
+    let mut elements = Vec::with_capacity(total);
+    let mut without_id = 0;
+    for (index, result) in results.into_iter().enumerate() {
+        match result {
+            Ok(value) => {
+                settled.placed += 1;
+                let ids = value.as_array().cloned().unwrap_or_default();
+                without_id += usize::from(ids.is_empty());
+                elements.push(json!({"index":index,"status":"placed","orderIds":ids}));
+                settled.ids.extend(ids);
+            }
+            Err(error) => {
+                let unknown = call_outcome(&error) == "unknown";
+                if unknown {
+                    settled.unconfirmed += 1;
+                } else {
+                    settled.refused += 1;
+                }
+                for id in error["partialOrderIds"].as_array().into_iter().flatten() {
+                    if !settled.named.contains(id) {
+                        settled.named.push(id.clone());
+                    }
+                }
+                elements.push(json!({
+                    "index": index,
+                    "status": if unknown { "unknown" } else { "notSent" },
+                    "error": element_error(&error),
+                }));
+                failures.push((index, error));
+            }
+        }
+    }
+    if failures.is_empty() {
+        return settled;
+    }
+    // Reads as the least certain failure, never as whichever slice came first.
+    let (worst, (index, mut error)) = ["unknown", "rejected", "notSent"]
+        .into_iter()
+        .find_map(|outcome| {
+            let failure = failures.iter().find(|(_, e)| call_outcome(e) == outcome)?;
+            Some((outcome, failure.clone()))
+        })
+        .expect("a failed slice");
+    // An accepted slice was sent, so the swarm as a whole never reads `notSent`.
+    let outcome = if settled.placed > 0 && worst == "notSent" {
+        "rejected"
+    } else {
+        worst
+    };
+    if !error.is_object() {
+        error = json!({"message": message_of(&error)});
+    }
+    error["outcome"] = json!(outcome);
+    error["totalOrderCount"] = json!(total);
+    error["failedOrderIndex"] = json!(index);
+    let mut known = settled.ids.clone();
+    known.extend(
+        settled
+            .named
+            .iter()
+            .filter(|id| !settled.ids.contains(id))
+            .cloned(),
+    );
+    error["partialOrderCount"] = json!(known.len() + without_id);
+    error["partialOrderIds"] = json!(known);
+    if without_id == 0 {
+        error["elements"] = json!(elements);
+    } else if let Some(fields) = error.as_object_mut() {
+        // A `placed` row must name its order, so this journal could not be complete.
+        fields.remove("elements");
+    }
+    settled.error = Some(error);
+    settled
+}
+
+/// Undoes `native::serialize_error`'s renames: an element holds the engine's own error.
+fn element_error(error: &Value) -> Value {
+    let mut error = if error.is_object() {
+        error.clone()
+    } else {
+        json!({"message": message_of(error)})
+    };
+    let fields = error.as_object_mut().expect("an error object");
+    fields.remove("name");
+    let total = fields.remove("totalOrderCount");
+    let failed_index = fields.remove("failedOrderIndex");
+    if let Some(ids) = fields.remove("partialOrderIds") {
+        let mut partial = json!({"orderIds": ids});
+        if let Some(total) = total {
+            partial["total"] = total;
+        }
+        if let Some(index) = failed_index {
+            partial["failedIndex"] = index;
+        }
+        fields.insert("partial".into(), partial);
+    }
+    error
+}
+
+impl Settled {
+    /// Nothing about any slice can have reached the exchange.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn nothing_sent(&self) -> bool {
+        self.error
+            .as_ref()
+            .is_some_and(|error| error["outcome"] == "notSent")
+    }
+
+    pub fn summary(&self, symbol: &str, side: &str) -> String {
+        let Self {
+            placed,
+            refused,
+            unconfirmed,
+            ..
+        } = self;
+        if *unconfirmed == 0 {
+            return match (placed, refused) {
+                (_, 0) => format!("Swarm placed: {placed} {symbol} {side} order(s)"),
+                (0, _) => "Swarm: all orders failed to place".into(),
+                _ => format!("Swarm partial: {placed} placed, {refused} failed"),
+            };
+        }
+        let head = if *placed > 0 {
+            format!("Swarm partial: {placed} placed, ")
+        } else {
+            "Swarm: ".into()
+        };
+        let refused = if *refused > 0 {
+            format!("{refused} failed, ")
+        } else {
+            String::new()
+        };
+        let named: Vec<_> = self.named.iter().filter_map(Value::as_str).collect();
+        let named = if named.is_empty() {
+            String::new()
+        } else {
+            format!(" (order IDs {})", named.join(", "))
+        };
+        format!(
+            "{head}{refused}{unconfirmed} {symbol} {side} order(s) not confirmed{named}. {UNCONFIRMED_ORDER}"
+        )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn expired_message(&self) -> String {
+        let reason = self.error.as_ref().map(message_of).unwrap_or_default();
+        if self.nothing_sent() {
+            return format!("The swarm orders were not sent. {reason}");
+        }
+        let mut message = format!("The exchange confirmed {} swarm order(s).", self.placed);
+        if self.refused > 0 {
+            message.push_str(&format!(" {} order(s) failed.", self.refused));
+        }
+        if self.unconfirmed > 0 {
+            message.push_str(&format!(
+                " {} order(s) were not confirmed. {UNCONFIRMED_ORDER}",
+                self.unconfirmed
+            ));
+        } else if self.refused > 0 {
+            message.push(' ');
+            message.push_str(reason);
+        }
+        message
+    }
 }

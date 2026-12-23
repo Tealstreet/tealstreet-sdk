@@ -111,7 +111,11 @@ symbols/modifiers also refuse before any batch is sent.
 Swarm uses concurrent independent native market calls with TS equal/irregular
 weight distribution and last-slice lot remainder. It waits for every slice,
 collects fulfilled native IDs in declaration order, and reports partial versus
-all-failed results without retrying a failed/Unknown slice. Every slice shares
+all-failed results without retrying a failed/Unknown slice. `errorDetails`
+speaks for every slice (TEAL-1082): `notSent` only when each one is proven not
+sent, `unknown` when any is, otherwise `rejected`; `elements` lists each slice
+and `partialOrderIds` the accepted ones. A partial swarm stays `success: true`
+with `data.orderIds` and carries the same `errorDetails`. Every slice shares
 the account credit pool. Native bounds (8x approved): 1–32 slices and enough
 free account credits for the entire swarm before any slice is dispatched;
 otherwise the whole swarm refuses. Irregular weights use the host random

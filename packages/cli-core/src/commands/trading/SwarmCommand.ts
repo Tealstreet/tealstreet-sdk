@@ -5,6 +5,7 @@ import { OrderSide, OrderType, OrderTimeInForce, type PlaceOrderOpts } from '@te
 import { adjust } from '@tealstreet/safe-cex/src/utils/safe-math';
 import { nativeAmountRules } from '@tealstreet/script-api-core/src/order/nativeAmountRules';
 import { assertCloseLikeOrderAmount } from '@tealstreet/script-api-core/src/order/orderPricing';
+import { settleSwarm } from '../../order/swarmOutcome';
 import { isOptionMarket, optionRefusal } from '../../order/optionMarket';
 
 /**
@@ -193,18 +194,23 @@ export class SwarmCommand extends TradingBaseCommand {
     // above asks for — a single bad slice does not stop the rest.
     const results = await Promise.allSettled(
       orders.map(async (o) => {
-        // prepare before reading `placeOrder`: enforced risk mode wraps it on its first reservation
-        const prepared = prepareCliOrder(exchange, o);
-        return exchange.placeOrder!(prepared);
+        let sending = false;
+        try {
+          // prepare before reading `placeOrder`: enforced risk mode wraps it on its first reservation
+          const prepared = prepareCliOrder(exchange, o);
+          sending = true;
+          return await exchange.placeOrder!(prepared);
+        } catch (error) {
+          throw sending ? error : Object.assign(error as Error, { outcome: 'notSent' });
+        }
       }),
     );
-    const ok = results.filter((r) => r.status === 'fulfilled').length;
-    const fail = results.length - ok;
+    const { orderIds, placed, summary, errorDetails } = settleSwarm(results, symbol, sideStr);
     // Charge the budget for exactly the slices that placed — sum their
     // own amounts (results is index-aligned with orders), so irregular
     // swarms with unequal slices are charged accurately, not prorated by
     // count. Failed slices consume nothing.
-    if (budgetNotional > 0 && ok > 0) {
+    if (budgetNotional > 0 && placed > 0) {
       let placedAmount = 0;
       results.forEach((r, i) => {
         if (r.status === 'fulfilled') placedAmount += Math.abs(orders[i].amount);
@@ -212,25 +218,11 @@ export class SwarmCommand extends TradingBaseCommand {
       const charged = this.sizeToNotional(exchange, symbol, placedAmount);
       if (charged > 0) ctx.preprocessStore?.addBudgetSpent(charged);
     }
-    // Accumulate IDs from successful slices for the capture path. A
-    // failed slice contributes nothing — partial captures are honest
-    // about what actually landed. Each placeOrder returns string[]
-    // (multi-ID per call rare for swarm, but defensive).
-    const orderIds: string[] = [];
-    for (const r of results) {
-      if (r.status === 'fulfilled' && Array.isArray(r.value)) {
-        orderIds.push(...r.value);
-      }
-    }
-
-    if (fail === 0) {
-      this.printSuccess(ctx, `Swarm placed: ${ok} ${symbol} ${sideStr} order(s)`);
-    } else if (ok > 0) {
-      this.printWarning(ctx, `Swarm partial: ${ok} placed, ${fail} failed`);
-    } else {
-      return this.error('Swarm: all orders failed to place');
-    }
-    return this.successWithData({ orderIds });
+    if (placed === 0) return { success: false, error: summary, errorDetails };
+    if (errorDetails) this.printWarning(ctx, summary);
+    else this.printSuccess(ctx, summary);
+    // `data` carries only the accepted IDs, so a partial capture is honest about what landed.
+    return { ...this.successWithData({ orderIds }), ...(errorDetails && { errorDetails }) };
   }
 
   /** Split `total` into `count` slices, snapped to `precision`. */
