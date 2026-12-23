@@ -12,8 +12,8 @@ mod parity {
 use parity::book;
 use parity::wire::{Wire, diff};
 use safe_cex_enforced_risk::host::maintainer::{
-    Action, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult, SidePass,
-    StoreView,
+    Action, AmountLimits, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult,
+    SidePass, StoreView,
 };
 use safe_cex_enforced_risk::host::messages::RuntimeMessage;
 use safe_cex_enforced_risk::host::opening::{
@@ -24,6 +24,7 @@ use safe_cex_enforced_risk::host::owned_record::{merge_auto_stop_owned, read_aut
 use safe_cex_enforced_risk::host::state::{
     AutoStopState, HostPosition, is_full_slot_stop, is_full_stop, is_loss_stop_for, stop_trigger_of,
 };
+use safe_cex_enforced_risk::host::telemetry::FailureFields;
 use safe_cex_enforced_risk::settings::with_enforced_risk_defaults;
 use safe_cex_enforced_risk::types::{
     AutoStopOpening, BracketEntry, Candidate, GateMode, Market, Order, Position, PositionSide,
@@ -534,7 +535,10 @@ impl Replay {
                 positions_loaded: true,
                 positions_complete: true,
                 orders_loaded: true,
+                orders_stale: false,
+                account_orders_read_at: None,
                 market: Some(&self.market),
+                amount_limits: AmountLimits::default(),
                 live_book: Some(&book),
                 remaining_native: &remaining_native,
             },
@@ -566,7 +570,7 @@ impl Replay {
                     self.timers
                         .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone()));
                 }
-                Event::ClearWarning { .. } | Event::NearLiquidation { .. } => {}
+                Event::ClearWarning { .. } | Event::NearLiquidation { .. } | Event::Record(_) => {}
             }
         }
     }
@@ -612,6 +616,10 @@ impl Replay {
             return SendResult::Failed {
                 message: error.str().to_string(),
                 may_have_taken_effect: answer.get("outcome").str() == "unknown",
+                fields: FailureFields {
+                    venue_code: answer.opt("venueCode").map(|code| code.str().to_owned()),
+                    ..Default::default()
+                },
             };
         }
         let placed: Vec<String> = answer

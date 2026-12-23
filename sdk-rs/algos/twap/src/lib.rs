@@ -579,6 +579,16 @@ impl TwapBook {
             .collect()
     }
 
+    /// The TWAPs, ended ones included, whose slices can only reduce a position.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reduce_only_ids(&self) -> std::collections::HashSet<String> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.instance.options.reduce_only)
+            .map(|entry| entry.instance.id.clone())
+            .collect()
+    }
+
     pub fn ids(&self) -> impl Iterator<Item = &str> {
         self.entries
             .iter()

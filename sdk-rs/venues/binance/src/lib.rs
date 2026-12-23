@@ -1444,6 +1444,11 @@ fn buffered(event: &DepthEvent<'_>) -> BufferedDepth {
 }
 
 impl Venue for BinanceFutures {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("Binance")
     }
@@ -1535,10 +1540,9 @@ impl Venue for BinanceFutures {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
-    // Every open-orders census commits its cover (`settle_orders`); options
-    // reads commit none yet.
+    // Every open-orders census commits its cover (`settle_orders`; options in `publish_options`).
     fn refreshes_orders(&self) -> bool {
-        !self.is_options()
+        true
     }
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
         if self.is_options() {
