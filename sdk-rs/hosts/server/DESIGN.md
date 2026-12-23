@@ -810,7 +810,7 @@ with `signStop: true` (TEAL-1102). It gets exactly one answer,
 - `held`: another holder keeps the account, and its algos keep running.
 - `stopped`: the last holder left and the algos have stopped. `open` lists their orders
   with no confirmed cancel as `{symbol, side, orderId?}`; without `orderId` the
-  placement itself was never confirmed (its answer was lost within the last 60 s). A
+  placement itself was never confirmed (its answer was lost, and the search for it still runs or ended within the last 60 s). A
   cancel is confirmed when the venue accepts it; the server does not wait for the
   order's own end, so a fill that beats an accepted cancel is not listed.
 - `unknown`: the stop ended without a result, or the algo host was already gone.

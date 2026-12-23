@@ -129,7 +129,7 @@ const CANCELS_KEPT_BEFORE_STOP: usize = 256;
 struct Placement {
     order: LeftOrder,
     client_id: Option<String>,
-    /// When its answer was lost; None while it is awaited.
+    /// When its answer, or the last search for it, came back empty; None while one is awaited.
     lost: Option<tokio::time::Instant>,
 }
 
@@ -195,7 +195,13 @@ impl OwnOrders {
                         client_order_id, ..
                     },
                 ..
-            } => Watched::Lookup(client_order_id.clone()),
+            } => {
+                let mut book = self.0.borrow_mut();
+                if let Some(placement) = book.placement_as(client_order_id) {
+                    placement.lost = None;
+                }
+                Watched::Lookup(client_order_id.clone())
+            }
             Command::CancelOrders { ids, .. } => {
                 Watched::Cancel(ids.iter().map(|id| (None, id.clone())).collect())
             }
@@ -319,10 +325,16 @@ impl Book {
         }
     }
 
+    /// A cancel by id alone proves nothing while another symbol's owed order has that id.
     fn cancelled(&self, symbol: &str, id: &str) -> bool {
-        self.cancelled
-            .iter()
-            .any(|(on, cancelled)| cancelled == id && on.as_deref().is_none_or(|on| on == symbol))
+        let shared = || {
+            self.owed
+                .iter()
+                .any(|order| order.symbol != symbol && order.order_id.as_deref() == Some(id))
+        };
+        self.cancelled.iter().any(|(on, cancelled)| {
+            cancelled == id && on.as_deref().map_or_else(|| !shared(), |on| on == symbol)
+        })
     }
 
     fn may_rest(&self, store: &AlgoStore, symbol: &str, id: &str) -> bool {
@@ -348,6 +360,19 @@ impl Book {
                     ..order.clone()
                 });
             }
+        }
+    }
+
+    fn placement_as(&mut self, client_id: &str) -> Option<&mut Placement> {
+        self.placing
+            .values_mut()
+            .find(|placement| placement.client_id.as_deref() == Some(client_id))
+    }
+
+    /// A search that did not find the order.
+    fn not_found(&mut self, client_id: &str) {
+        if let Some(placement) = self.placement_as(client_id) {
+            placement.lost = Some(tokio::time::Instant::now());
         }
     }
 
@@ -402,6 +427,7 @@ impl Settle {
                 if let Ok(answer) = result {
                     book.found(&client_id, answer);
                 }
+                book.not_found(&client_id);
             }
             Watched::Placement(id) => {
                 let ids = match result {
@@ -434,10 +460,11 @@ impl Drop for Settle {
         let Ok(mut book) = self.book.try_borrow_mut() else {
             return;
         };
-        match self.watched {
-            Watched::Placement(id) => book.lost(id),
+        match &self.watched {
+            Watched::Placement(id) => book.lost(*id),
             Watched::Cancel(_) => book.cancel_answered(),
-            Watched::Lookup(_) | Watched::Other => {}
+            Watched::Lookup(client_id) => book.not_found(client_id),
+            Watched::Other => {}
         }
     }
 }
@@ -608,6 +635,51 @@ mod tests {
             .settled(&Ok(r#"["n"]"#.into()));
         orders.begin_stop(&[], &[], &AlgoStore::default());
         assert_eq!(left(&orders), [None, None], "the old one is not reported");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_placement_is_kept_while_the_search_for_it_runs() {
+        for (searching, expected) in [(true, vec![None]), (false, vec![])] {
+            let orders = OwnOrders::default();
+            orders
+                .watch(&place_as("c"))
+                .settled(&failed(Outcome::Unknown));
+            let search = orders.watch(&look_up("c"));
+            tokio::time::advance(LOST_PLACEMENT_KEPT * 2).await;
+            let search = if searching {
+                Some(search)
+            } else {
+                search.settled(&Ok(r#"{"found":false}"#.into()));
+                tokio::time::advance(LOST_PLACEMENT_KEPT).await;
+                None
+            };
+            orders.begin_stop(&[], &[], &AlgoStore::default());
+            assert_eq!(left(&orders), expected, "searching: {searching}");
+            drop(search);
+        }
+    }
+
+    #[test]
+    fn a_cancel_by_id_alone_settles_no_order_whose_id_another_symbol_shares() {
+        let orders = OwnOrders::default();
+        let other = json!({"id":"u","symbol":"ETHUSDT","side":"sell","currentOrderIds":["1"]});
+        orders.begin_stop(
+            &[],
+            &[twap(&["1", "2"]).remove(0), other],
+            &AlgoStore::default(),
+        );
+        for id in ["1", "2"] {
+            orders.watch(&cancel(id)).settled(&Ok("null".into()));
+        }
+        let left = orders.left(&AlgoStore::default()).into_iter();
+        let left: Vec<_> = left.map(|order| (order.symbol, order.order_id)).collect();
+        assert_eq!(
+            left,
+            [
+                ("BTCUSDT".into(), Some("1".into())),
+                ("ETHUSDT".into(), Some("1".to_owned()))
+            ]
+        );
     }
 
     #[test]
