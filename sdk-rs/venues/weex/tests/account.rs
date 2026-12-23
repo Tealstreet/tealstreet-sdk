@@ -1755,3 +1755,123 @@ fn fresh_rest_omission_cannot_prove_absent_protection() {
         );
     }
 }
+
+/// 120 resting BTCUSDT orders fill a page of 100 and part of a second. WEEX states no order,
+/// total or cursor for its pages, so the source advertises no read covers (TEAL-1006): the ask
+/// is refused, every row stays, and cancel-all still leaves after a lost cancel-and-replace.
+#[test]
+fn an_account_with_120_orders_keeps_them_all_and_can_still_cancel_all() {
+    let row = &NORMAL[1..NORMAL.len() - 1];
+    let page_of = |ids: std::ops::Range<u32>| {
+        let rows: Vec<_> = ids
+            .map(|i| row.replace("702345678901234600", &format!("702345678901{i:06}")))
+            .collect();
+        format!("[{}]", rows.join(","))
+    };
+    let (mut source, actions) = started(false);
+    response(&mut source, request(&actions, "/openAlgoOrders"), 200, "[]");
+    response(
+        &mut source,
+        request(&actions, "/openOrders"),
+        200,
+        &page_of(0..100),
+    );
+    let next: Vec<_> = source.prepared_actions(NOW).collect();
+    response(
+        &mut source,
+        request(&next, "/openOrders"),
+        200,
+        &page_of(100..120),
+    );
+    assert_eq!(source.store().orders().len(), 120);
+    source.handle(
+        NOW,
+        Event::Command(safe_cex_engine::Command::Venue {
+            command: 900,
+            action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+                symbols: Some(vec!["BTCUSDT".into()]),
+                token: "01234567-89ab-4def-8123-456789abcdef-000000000001".into(),
+            },
+        }),
+    );
+    assert!(source.prepared_actions(NOW).any(|a| matches!(a,
+        Action::Notice(Notice::CommandFailed { command: 900, error })
+            if error.kind == Some(safe_cex_engine::ErrorKind::Unsupported))));
+    assert_eq!(source.store().orders().len(), 120);
+
+    let mut page = support::setup::engine(Options {
+        key: Some("key".into()),
+        secret: Some("secret".into()),
+        passphrase: Some("passphrase".into()),
+        ..Options::default()
+    });
+    page.set_frame_fed().unwrap();
+    page.set_source_clock_offset(Some(0.0));
+    page.start(NOW);
+    page.store_mut()
+        .set_markets(source.store().markets().to_vec());
+    let frame = source.snapshot_frame(NOW).to_vec();
+    page.apply_frame(NOW, &frame, true).unwrap();
+    page.prepared_actions(NOW).for_each(drop);
+    /// Sends the first write of `command`, or the text it was refused with.
+    fn drive(
+        page: &mut Engine<WeexFutures>,
+        now: f64,
+        command: safe_cex_engine::Command,
+    ) -> Result<safe_cex_engine::RequestId, String> {
+        page.handle(now, Event::Command(command));
+        let actions: Vec<_> = page.prepared_actions(now).collect();
+        for action in actions {
+            match action {
+                Action::Http(r) if r.method != safe_cex_engine::Method::Get => return Ok(r.id),
+                Action::Http(r) => panic!("unexpected read {}", r.url),
+                Action::Notice(Notice::CommandFailed { error, .. }) => return Err(error.message),
+                _ => {}
+            }
+        }
+        panic!("neither sent nor refused")
+    }
+    let cancel_all = |command| safe_cex_engine::Command::CancelSymbolOrders {
+        command,
+        symbol: "BTCUSDT".into(),
+    };
+    let resting = page.store().orders()[0].id.clone();
+    let amend = safe_cex_engine::Command::AmendOrder {
+        command: 1,
+        id: resting.clone(),
+        price: Some(69000.0),
+        amount: None,
+    };
+    let cancel = drive(&mut page, NOW, amend).expect("the replace cancels first");
+    page.handle(
+        NOW,
+        Event::HttpResponse {
+            request: cancel,
+            response: safe_cex_engine::Response {
+                status: 200,
+                headers: "",
+                body: &format!(r#"[{{"orderId":"{resting}","success":true}}]"#),
+            },
+        },
+    );
+    let lost = page
+        .prepared_actions(NOW)
+        .into_iter()
+        .find_map(|action| match action {
+            Action::Http(r) if r.method == safe_cex_engine::Method::Post => Some(r.id),
+            _ => None,
+        })
+        .expect("then places");
+    page.handle(
+        NOW,
+        Event::HttpFailed {
+            request: lost,
+            error: "response lost",
+        },
+    );
+    page.prepared_actions(NOW).for_each(drop);
+    drive(&mut page, NOW + 100.0, cancel_all(2)).expect("cancel-all still leaves");
+    let frame = source.snapshot_frame(NOW + 60_000.0).to_vec();
+    page.apply_frame(NOW + 60_000.0, &frame, false).unwrap();
+    assert_eq!(page.store().orders().len(), 120);
+}

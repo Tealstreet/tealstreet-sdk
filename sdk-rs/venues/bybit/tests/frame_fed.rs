@@ -719,3 +719,470 @@ fn an_already_set_margin_mode_outlasts_an_older_source_frame() {
         Some(Isolated)
     );
 }
+
+const NOT_MODIFIED: &str =
+    r#"{"retCode":10001,"retMsg":"order not modified","result":{},"retExtInfo":{}}"#;
+const AMENDED: &str =
+    r#"{"retCode":0,"retMsg":"OK","result":{"orderId":"parent","orderLinkId":""},"retExtInfo":{}}"#;
+const LIVE_STOP: &str = r#""stopLoss":"90","slTriggerBy":"MarkPrice","tpslMode":"Partial""#;
+const NO_STOP: &str = r#""stopLoss":"","slTriggerBy":"","tpslMode":"""#;
+
+/// The resting parent as Bybit lists it, `stop` spliced in.
+fn parent_row(price: &str, stop: &str) -> String {
+    format!(
+        r#"{{"category":"linear","symbol":"BTCUSDT","orderId":"parent","orderStatus":"New","orderType":"Limit","side":"Buy","price":"{price}","qty":"1","cumExecQty":"0","leavesQty":"1",{stop}}}"#
+    )
+}
+
+fn list_orders(h: &mut Harness, row: &str) {
+    while h.has_request("/v5/order/realtime") {
+        let request = h.take("/v5/order/realtime");
+        let list = if request.url.contains("settleCoin=USDT") {
+            row
+        } else {
+            ""
+        };
+        h.reply(
+            request.id,
+            200,
+            &format!(r#"{{"retCode":0,"result":{{"list":[{list}],"nextPageCursor":""}}}}"#),
+        );
+    }
+}
+
+fn feed(source: &mut Harness, page: &mut Harness) {
+    let frame = source.engine.snapshot_frame(source.now).to_vec();
+    page.engine.apply_frame(page.now, &frame, true).unwrap();
+    page.collect();
+}
+
+/// The frame a running source sends between snapshots: only what changed since the last.
+fn feed_changes(source: &mut Harness, page: &mut Harness) {
+    let frame = source.engine.take_frame(source.now).map(<[u8]>::to_vec);
+    if let Some(frame) = frame {
+        page.engine.apply_frame(page.now, &frame, false).unwrap();
+        page.collect();
+    }
+}
+
+type Feed = fn(&mut Harness, &mut Harness);
+const FEEDS: [Feed; 2] = [feed, feed_changes];
+
+/// Answers the one read a "not modified" clear makes: its parent, by id.
+fn answer_parent_read(page: &mut Harness, row: &str) {
+    let request = page.take("/v5/order/realtime");
+    assert!(request.url.contains("orderId=parent"), "{}", request.url);
+    page.reply(
+        request.id,
+        200,
+        &format!(
+            r#"{{"retCode":0,"result":{{"category":"linear","list":[{row}],"nextPageCursor":""}}}}"#
+        ),
+    );
+    page.advance(0.0);
+}
+
+/// The command ended Unknown, never done, in words the UI keeps on screen.
+fn unknown(page: &Harness, command: u32) -> String {
+    assert!(
+        page.unknown.contains(&command),
+        "{:?}",
+        page.result(command)
+    );
+    let Some(Err(message)) = page.result(command) else {
+        panic!("{:?}", page.result(command));
+    };
+    assert!(message.contains("may still be open"), "{message}");
+    message.clone()
+}
+
+/// Every orders read the page asked for, answered by the source as its host does.
+fn relay_asks(source: &mut Harness, page: &mut Harness, row: &str) -> usize {
+    let asks = source_refreshes(page).len();
+    page.notices.clear();
+    for ask in 0..asks {
+        source.command(Command::Venue {
+            command: 900 + ask as u32,
+            action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+        });
+        source.advance(1.0);
+        list_orders(source, row);
+    }
+    asks
+}
+
+/// A LOCAL account: the source lists `parent` with a live attached stop, the page shows it.
+fn page_with_attached_stop() -> (Harness, Harness) {
+    let mut source = source();
+    list_orders(&mut source, &parent_row("100", LIVE_STOP));
+    let mut page = frame_fed();
+    load(&mut page);
+    feed(&mut source, &mut page);
+    assert!(shows_stop(&page));
+    page.notices.clear();
+    (source, page)
+}
+
+fn shows_stop(h: &Harness) -> bool {
+    h.engine.store().order("parent__stop_loss").is_some()
+}
+
+fn cancel_stop(page: &mut Harness, command: u32, answer: &str) {
+    page.command(Command::CancelOrders {
+        command,
+        ids: vec!["parent__stop_loss".into()],
+    });
+    let request = page.take("/v5/order/amend");
+    assert!(
+        request
+            .body
+            .as_deref()
+            .unwrap()
+            .contains(r#""stopLoss":"0""#)
+    );
+    page.reply(request.id, 200, answer);
+}
+
+/// TEAL-1054: the source owns the rows and no frame of its own removes a cleared leg, so
+/// a page that reads for itself sees the stop return with the source's next frame.
+#[test]
+fn a_cancelled_attached_stop_leaves_the_source_and_a_parent_amend_cannot_restore_it() {
+    for feed in FEEDS {
+        let (mut source, mut page) = page_with_attached_stop();
+        cancel_stop(&mut page, 1, AMENDED);
+        assert!(matches!(page.result(1), Some(Ok(_))));
+        page.advance(250.0);
+        assert!(page.requests.is_empty(), "{:?}", page.paths());
+        assert_eq!(
+            relay_asks(&mut source, &mut page, &parent_row("100", NO_STOP)),
+            1
+        );
+        feed(&mut source, &mut page);
+        assert!(!shows_stop(&source) && !shows_stop(&page));
+
+        // The amended parent's own frame re-sends the source's rows: the stop is not among them.
+        let socket = source.socket("/v5/private").unwrap();
+        source.event(safe_cex_engine::Event::WsOpened { socket });
+        source.message("/v5/private", r#"{"success":true,"op":"auth"}"#);
+        source.message(
+            "/v5/private",
+            &format!(
+                r#"{{"topic":"order","data":[{}]}}"#,
+                parent_row("101", NO_STOP)
+            ),
+        );
+        feed(&mut source, &mut page);
+        assert_eq!(page.engine.store().order("parent").unwrap().price, 101.0);
+        assert!(!shows_stop(&page));
+    }
+}
+
+/// Bybit answers a clear of a stop it no longer holds "order not modified": the cancel is
+/// done once a read of the parent shows no stop, and the source's own read removes the row.
+#[test]
+fn a_stop_bybit_no_longer_has_cancels_once_its_parent_shows_none() {
+    for feed in FEEDS {
+        let (mut source, mut page) = page_with_attached_stop();
+        cancel_stop(&mut page, 1, NOT_MODIFIED);
+        assert!(page.result(1).is_none(), "{:?}", page.result(1));
+        answer_parent_read(&mut page, &parent_row("100", NO_STOP));
+        assert!(
+            matches!(page.result(1), Some(Ok(_))),
+            "{:?}",
+            page.result(1)
+        );
+        assert!(shows_stop(&page), "the page removes no source row itself");
+        page.advance(250.0);
+        assert!(page.requests.is_empty(), "{:?}", page.paths());
+        assert_eq!(
+            relay_asks(&mut source, &mut page, &parent_row("100", NO_STOP)),
+            1
+        );
+        feed(&mut source, &mut page);
+        assert!(!shows_stop(&source) && !shows_stop(&page));
+    }
+}
+
+#[test]
+fn a_stop_its_parent_still_shows_is_unknown_and_stays_after_an_order_not_modified() {
+    for feed in FEEDS {
+        let (mut source, mut page) = page_with_attached_stop();
+        cancel_stop(&mut page, 1, NOT_MODIFIED);
+        answer_parent_read(&mut page, &parent_row("100", LIVE_STOP));
+        let error = unknown(&page, 1);
+        assert!(error.contains("still shows the stop loss"));
+        for wait in [250.0, 1_750.0] {
+            page.advance(wait);
+            assert!(relay_asks(&mut source, &mut page, &parent_row("100", LIVE_STOP)) >= 1);
+            feed(&mut source, &mut page);
+            assert!(shows_stop(&source) && shows_stop(&page));
+        }
+    }
+}
+
+/// Nothing short of the open parent's own row without the stop proves the cancel.
+#[test]
+fn an_order_not_modified_no_read_confirms_is_unknown() {
+    let row =
+        |row: String| format!(r#"{{"retCode":0,"result":{{"category":"linear","list":[{row}]}}}}"#);
+    let parent = parent_row("100", NO_STOP);
+    for (status, body) in [
+        (200, row(String::new())),
+        (200, row(parent.replace("\"New\"", "\"Filled\""))),
+        (200, row(parent.replace("\"New\"", "\"Cancelled\""))),
+        (200, row(parent.replace("\"parent\"", "\"other\""))),
+        (200, row(parent.replace("BTCUSDT", "ETHUSDT"))),
+        (200, row(parent.replace("\"stopLoss\":\"\",", ""))),
+        (200, row(format!("{parent},{parent}"))),
+        (
+            200,
+            r#"{"retCode":10006,"retMsg":"Too many visits!","result":{}}"#.into(),
+        ),
+        (500, row(parent.clone())),
+        (200, "not json".into()),
+    ] {
+        let (_, mut page) = page_with_attached_stop();
+        cancel_stop(&mut page, 1, NOT_MODIFIED);
+        page.respond("/v5/order/realtime", status, &body);
+        page.advance(0.0);
+        let error = unknown(&page, 1);
+        assert!(error.contains("didn’t confirm"), "{body}: {error:?}");
+        assert!(shows_stop(&page));
+    }
+    let (_, mut page) = page_with_attached_stop();
+    cancel_stop(&mut page, 1, NOT_MODIFIED);
+    let request = page.take("/v5/order/realtime").id;
+    page.event(safe_cex_engine::Event::HttpFailed {
+        request,
+        error: "connection lost",
+    });
+    page.advance(0.0);
+    unknown(&page, 1);
+}
+
+/// Each leg is read for itself: one proved gone never vouches for the other.
+#[test]
+fn two_unmodified_clears_settle_on_both_reads() {
+    const BOTH: &str = r#""stopLoss":"90","takeProfit":"120","tpslMode":"Partial""#;
+    for (left, done) in [
+        (r#""stopLoss":"","takeProfit":"""#, true),
+        (r#""stopLoss":"","takeProfit":"120""#, false),
+    ] {
+        let mut source = source();
+        list_orders(&mut source, &parent_row("100", BOTH));
+        let mut page = frame_fed();
+        load(&mut page);
+        feed(&mut source, &mut page);
+        page.command(Command::CancelOrders {
+            command: 1,
+            ids: vec!["parent__stop_loss".into(), "parent__take_profit".into()],
+        });
+        page.respond("/v5/order/amend", 200, NOT_MODIFIED);
+        page.respond("/v5/order/amend", 200, NOT_MODIFIED);
+        answer_parent_read(&mut page, &parent_row("100", left));
+        assert!(page.result(1).is_none(), "one read is still out");
+        answer_parent_read(&mut page, &parent_row("100", left));
+        if done {
+            assert!(matches!(page.result(1), Some(Ok(_))));
+        } else {
+            assert!(unknown(&page, 1).contains("take profit"));
+        }
+    }
+}
+
+/// Only Bybit's exact, clean answer settles a clear; anything else stays an error.
+#[test]
+fn an_unproven_clear_refusal_is_still_reported() {
+    for (status, answer) in [
+        (
+            200,
+            r#"{"retCode":10001,"retMsg":"params error","result":{},"retExtInfo":{}}"#,
+        ),
+        (
+            200,
+            r#"{"retCode":10001,"retMsg":"order not modified","result":{"orderId":"foreign"},"retExtInfo":{}}"#,
+        ),
+        (500, NOT_MODIFIED),
+    ] {
+        let (_, mut page) = page_with_attached_stop();
+        page.command(Command::CancelOrders {
+            command: 1,
+            ids: vec!["parent__stop_loss".into()],
+        });
+        page.respond("/v5/order/amend", status, answer);
+        assert!(
+            matches!(page.result(1), Some(Err(_))),
+            "{status} {answer}: {:?}",
+            page.result(1)
+        );
+        assert!(shows_stop(&page));
+    }
+}
+
+/// The parent is gone, so the leg's fate is unknown: the refusal stands, and a read decides.
+#[test]
+fn clearing_a_leg_whose_parent_is_gone_asks_for_a_read_without_hiding_it() {
+    let (_, mut page) = page_with_attached_stop();
+    cancel_stop(
+        &mut page,
+        1,
+        r#"{"retCode":110001,"retMsg":"order not exists or too late to replace","result":{},"retExtInfo":{}}"#,
+    );
+    assert!(shows_stop(&page));
+    page.advance(250.0);
+    assert_eq!(source_refreshes(&page).len(), 1);
+}
+
+const HYRO_POSITIONS: &str =
+    r#"{"retCode":0,"result":{"category":"linear","list":[],"nextPageCursor":""}}"#;
+const HYRO_WALLET: &str = r#"{"retCode":0,"result":{"list":[{"accountType":"UNIFIED","totalEquity":"1000","totalAvailableBalance":"900","coin":[{"coin":"USDT","equity":"1000","walletBalance":"1000"}]}]}}"#;
+
+fn hyro_options() -> Options {
+    Options {
+        key: Some("fixture-public".into()),
+        secret: Some("fixture-provider".into()),
+        variant: safe_cex_venue_bybit::Variant::Hyrotrader,
+        endpoints: Some(safe_cex_venue_bybit::Endpoints {
+            rest: "https://hyro.example".into(),
+            public_ws: "wss://hyro.example/v5/public/linear".into(),
+            private_ws: "wss://hyro.example/v5/private".into(),
+        }),
+        ..Default::default()
+    }
+}
+
+fn answer_hyro_snapshot(h: &mut Harness, row: &str) {
+    list_orders(h, row);
+    h.respond("/v5/position/list", 200, HYRO_POSITIONS);
+    h.respond("/v5/account/wallet-balance", 200, HYRO_WALLET);
+}
+
+/// A HyroTrader source past its handshake, `parent` listed with a live attached stop.
+fn hyro_source() -> Harness {
+    let mut h = Harness::started(hyro_options());
+    if h.has_request("/v5/account/fee-rate") {
+        h.respond("/v5/account/fee-rate", 200, support::FEE_RATES);
+    }
+    if h.has_request("status=PreLaunch") {
+        h.respond("status=PreLaunch", 200, support::PRELAUNCH);
+    }
+    h.respond("/v5/market/instruments-info", 200, support::INSTRUMENTS);
+    if h.has_request("/v5/market/tickers") {
+        h.respond("/v5/market/tickers", 200, support::TICKERS);
+    }
+    let socket = h.socket("/v5/private").unwrap();
+    h.event(safe_cex_engine::Event::WsOpened { socket });
+    for op in ["auth", "subscribe"] {
+        let sent = h.sent_on("/v5/private");
+        let text = sent.iter().rev().find(|t| t.contains(op)).unwrap();
+        let sent: serde_json::Value = serde_json::from_str(text).unwrap();
+        let ack = serde_json::json!({"op": op, "req_id": sent["req_id"], "success": true});
+        h.message("/v5/private", &ack.to_string());
+    }
+    answer_hyro_snapshot(&mut h, &parent_row("100", LIVE_STOP));
+    assert!(shows_stop(&h));
+    h
+}
+
+fn ask(source: &mut Harness, command: u32, symbols: Option<Vec<String>>) {
+    source.command(Command::Venue {
+        command,
+        action: safe_cex_engine::VenueAction::RefreshOrders { symbols },
+    });
+    assert!(matches!(source.result(command), Some(Ok(_))));
+}
+
+/// TEAL-1061: a HyroTrader source used to answer a refresh ask without reading, so a stop
+/// changed elsewhere stayed shown until the 5 s poll. `page` stands for any mirror of it.
+#[test]
+fn a_hyro_source_answers_a_refresh_ask_before_its_poll() {
+    for feed in FEEDS {
+        for symbols in [None, Some(vec!["BTCUSDT".to_owned()])] {
+            let mut source = hyro_source();
+            let mut page = frame_fed();
+            load(&mut page);
+            self::feed(&mut source, &mut page);
+            assert!(shows_stop(&page));
+            source.advance(1_000.0);
+            ask(&mut source, 900, symbols);
+            answer_hyro_snapshot(&mut source, &parent_row("100", NO_STOP));
+            feed(&mut source, &mut page);
+            assert!(!shows_stop(&source) && !shows_stop(&page));
+            // A stop set elsewhere shows the same way.
+            source.advance(1_000.0);
+            ask(&mut source, 901, None);
+            answer_hyro_snapshot(&mut source, &parent_row("100", LIVE_STOP));
+            feed(&mut source, &mut page);
+            assert!(shows_stop(&source) && shows_stop(&page));
+        }
+    }
+}
+
+/// Asks cost at most one snapshot a second, and the last one is always answered.
+#[test]
+fn hyro_refresh_asks_share_one_spaced_snapshot() {
+    let mut source = hyro_source();
+    for command in 900..920 {
+        ask(&mut source, command, None);
+    }
+    source.advance(999.0);
+    assert!(source.requests.is_empty(), "{:?}", source.paths());
+    source.advance(1.0);
+    assert_eq!(source.requests.len(), 3, "{:?}", source.paths());
+    // These asks arrive while a read that predates them is out: one successor follows.
+    for command in 920..940 {
+        ask(&mut source, command, None);
+    }
+    assert_eq!(source.requests.len(), 3);
+    answer_hyro_snapshot(&mut source, &parent_row("100", LIVE_STOP));
+    assert!(source.requests.is_empty());
+    source.advance(1_000.0);
+    answer_hyro_snapshot(&mut source, &parent_row("100", NO_STOP));
+    assert!(!shows_stop(&source));
+    source.advance(1_000.0);
+    assert!(source.requests.is_empty(), "nothing is owed any more");
+}
+
+/// A failed snapshot keeps its rows and still owes the ask that waited behind it.
+#[test]
+fn a_hyro_ask_behind_a_failed_snapshot_is_read_again() {
+    let mut source = hyro_source();
+    source.advance(1_000.0);
+    ask(&mut source, 900, None);
+    ask(&mut source, 901, None);
+    source.respond("/v5/order/realtime", 500, "");
+    assert!(shows_stop(&source));
+    source.requests.clear();
+    source.advance(1_000.0);
+    answer_hyro_snapshot(&mut source, &parent_row("100", NO_STOP));
+    assert!(!shows_stop(&source));
+}
+
+/// An engine that owns its rows confirms the same way, and its own census removes the leg.
+#[test]
+fn an_engine_that_owns_its_rows_confirms_an_unmodified_clear() {
+    for hyro in [false, true] {
+        for (left, done) in [(NO_STOP, true), (LIVE_STOP, false)] {
+            let mut h = if hyro { hyro_source() } else { source() };
+            if !hyro {
+                list_orders(&mut h, &parent_row("100", LIVE_STOP));
+            }
+            h.requests.clear();
+            cancel_stop(&mut h, 1, NOT_MODIFIED);
+            answer_parent_read(&mut h, &parent_row("100", left));
+            if done {
+                assert!(matches!(h.result(1), Some(Ok(_))), "{:?}", h.result(1));
+            } else {
+                unknown(&h, 1);
+            }
+            assert!(shows_stop(&h), "the point read moves no row");
+            h.advance(250.0);
+            if hyro {
+                answer_hyro_snapshot(&mut h, &parent_row("100", left));
+            } else {
+                list_orders(&mut h, &parent_row("100", left));
+            }
+            assert_eq!(shows_stop(&h), !done, "hyro={hyro}");
+        }
+    }
+}

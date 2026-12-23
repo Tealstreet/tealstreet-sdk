@@ -765,8 +765,11 @@ impl BinanceFutures {
             Kind::Orders => {
                 let rows: Vec<OrderRow> =
                     serde_json::from_str(body).map_err(|_| error("Malformed option orders"))?;
+                // The cover never speaks for a contract this client does not carry; a row
+                // naming none might be on a carried one, so it still fails the read.
                 let orders = rows
                     .into_iter()
+                    .filter(|r| r.symbol.is_empty() || cx.store.market(&r.symbol).is_some())
                     .map(|r| r.order(cx.now))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut seen = HashSet::new();
