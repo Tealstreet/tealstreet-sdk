@@ -103,6 +103,7 @@ Bump issues price-only amendments, catches each independent order failure and
 continues without replay, matching TS. Bump, `close` and multi-symbol `buy`/`sell`
 answer for every request under swarm's `errorDetails` rule (TEAL-1108): any failure
 fails the command, and its error names what was accepted, refused and unconfirmed.
+A command left `unknown` is also an `error` event, as for swarm below.
 `buy`/`sell` stop at the first failure and return accepted IDs in `data.orderIds`.
 A command refused before any request carries `errorDetails.outcome: "notSent"`.
 Break-even whose old stop was cancelled, and a `;` chain with an earlier step that

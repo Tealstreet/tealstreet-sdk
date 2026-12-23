@@ -530,7 +530,10 @@ impl Exec {
                     &pending.req_id,
                     &format!("Error: Command failed: {message}"),
                 );
-                if pending.failure_context.is_some() {
+                // A macro button reads no reply, so an order that may be live is also an `error` event.
+                let unconfirmed = error["outcome"] == "unknown"
+                    || pending.current_place && error["outcome"].is_null();
+                if unconfirmed || pending.failure_context.is_some() {
                     host.emit("error", json!(message));
                 }
                 let mut result = json!({"handled":true,"success":false,"error":message,"errorReported":true,"errorDetails":error});

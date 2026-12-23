@@ -451,3 +451,37 @@ fn a_chain_never_reads_as_not_sent_once_an_earlier_step_went_out() {
         assert_eq!(outcome(&p), expected, "{chain}: {}", result(&p));
     }
 }
+/// A macro button reads no reply, so only an `error` event reaches its trader.
+#[test]
+fn an_unconfirmed_order_is_also_an_error_event() {
+    let shown = |command: &str, replies: Vec<Reply>| {
+        let p = run(command, replies);
+        let errors: Vec<_> = p.events.iter().filter(|(op, _)| op == "error").collect();
+        assert!(errors.len() <= 1, "{command}: {errors:?}");
+        if let Some((_, text)) = errors.first() {
+            assert_eq!(text, error(&p), "{command}");
+        }
+        !errors.is_empty()
+    };
+    let commands = ENTRIES.iter().chain(&CLOSES).chain(&["bump +10"]);
+    for command in commands {
+        let lost = || failed("lost", "unknown");
+        assert!(shown(command, vec![placed("a"), lost()]), "{command}");
+        assert!(
+            shown(command, vec![placed("a"), Err(json!({"message":"lost"}))]),
+            "{command}: a missing outcome is unknown"
+        );
+        assert!(
+            !shown(command, vec![placed("a"), failed("no", "rejected")]),
+            "{command}: a refusal leaves nothing to check"
+        );
+    }
+    for command in ["buy $100", "scale buy $300 into 3 from 49000 to 51000"] {
+        assert!(shown(command, vec![failed("lost", "unknown")]), "{command}");
+        assert!(
+            shown(command, vec![Err(json!({"message":"lost"}))]),
+            "{command}"
+        );
+        assert!(!shown(command, vec![failed("no", "notSent")]), "{command}");
+    }
+}
