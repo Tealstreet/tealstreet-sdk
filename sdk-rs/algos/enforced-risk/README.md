@@ -118,15 +118,25 @@ to come, except where the venue's engine places none by itself (Orderly), where 
 holds the slot, or while a stop's owner is unknown.
 
 A move that fails is the maintainer's to finish: it warns and emits `Event::RetryAfter`, 2 s after the first
-failure and doubling to 60 s, which a host honours only where the side has no recheck set. A BloFin slot hold gets none: it ends on
-evidence that the slot is free. A replacement with
+failure and doubling to 60 s, which a host keeps on a timer of its own: the side's other recheck can be 180 s away, and must neither hold a
+retry back nor be lost to it. A refused first stop asks for one too, as
+on the web: that pass sends nothing, since the refusal has its own backoff. The wait ends with the trade: a side seen to open or close, or a symbol with
+nothing left on it, starts over from 2 s and emits `Event::CancelRetry`. A replacement with
 no answer warns `auto_move_unanswered` and keeps the warning until the stop rests or the side is flat.
 
-Not ported, because they rest on the web page's own memory or I/O and no host of this crate sends openings:
+An add that needs a resting entry's attached stop moved is refused where no pass can move it (TEAL-1004), since the
+order would be out before its stop could follow. `venues::attached_stop_held_by` is script-api-core's `attachedStopHeldBy`, which
+carries each venue's reason; the `venues` and `web.attachedStopVenues` parity families fail if a copy differs.
+The reason is the venue's only where the same order goes through once those stops could move. The web applies it to a
+send no row shows yet as well, and to an order with the trader's own stop; both rest on the unported parts below.
+
+**Nothing calls `decide_enforced_risk_opening` yet.** Not ported, because they rest on the web page's own memory or I/O and no host of this crate sends openings:
 deciding on the stop where it rests after a failed move (`isStopMoveFailed`, `autoMoveStuck`), a first stop held
 back (`isFirstStopHeldBack`), the page's sends that no row shows yet (`isAutoStopSend`), an order with the
 trader's own stop (`autoStopFollows`), the 15 s answer deadline, the orders read after an unknown answer, and
-the hand-over to another session. A host that sends openings on this decision needs the first four.
+the hand-over to another session. A host that sends openings on this decision needs the first four. The first matters most:
+without it, every add after a failed or timed-out move is judged as if the stop had moved, so several adds
+together can risk many times the max loss.
 
 Host messages are `host::messages::RuntimeMessage`: the web's `trade.enforced-risk-runtime-*` key, its
 params, and the English default, so a host translates them as the web does today.

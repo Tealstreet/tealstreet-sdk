@@ -126,8 +126,11 @@ pub enum Event {
     /// TS recheckAfter: run the account's maintenance `delay_ms + 100` later; replaces any earlier
     /// recheck of `k`.
     RecheckAfter { k: String, delay_ms: f64 },
-    /// The same for a failed move, only where no recheck of `k` is set (TEAL-1049).
+    /// The same for a failed move (TEAL-1049), on a timer of its own: a recheck of `k` may be 180 s
+    /// away, and neither replaces nor holds back the other. A retry of `k` already set stays.
     RetryAfter { k: String, delay_ms: f64 },
+    /// The retry of `k` is no longer wanted.
+    CancelRetry { k: String },
     /// The recheck of `k` is no longer wanted (TS clearFirstStopRefusal).
     CancelRecheck { k: String },
     /// TEAL-631: a telemetry record for the host's diagnostic path (`super::telemetry`).
@@ -332,7 +335,8 @@ pub struct MaintainerState {
     near_liquidation_noticed: BTreeSet<String>,
     /// TS: failedStopMoves. Sides whose last move failed or got no answer, none confirmed since.
     failed_moves: BTreeSet<String>,
-    move_retry_ms: BTreeMap<String, f64>,
+    /// TS: moveRetries. The wait after a side's failed moves, and whether the side was open then.
+    move_retries: BTreeMap<String, (f64, Option<bool>)>,
     warned: BTreeMap<String, String>,
     /// Sides whose stop the venue's engine may place again (Bitunix, WOO, BloFin, TEAL-939).
     shared_stops: BTreeMap<String, SharedStop>,
@@ -796,14 +800,22 @@ impl MaintainerState {
     }
 
     /// No order waits for a move and no frame need follow it (TEAL-1049): try again until it lands.
-    fn retry_move(&mut self, k: &str) {
-        let last = self.move_retry_ms.get(k).copied();
+    fn retry_move(&mut self, k: &str, open: Option<bool>) {
+        let last = self.move_retries.get(k).map(|(delay, _)| *delay);
         let delay_ms = math_min(last.unwrap_or(MOVE_RETRY_MS / 2.0) * 2.0, MOVE_RETRY_MAX_MS);
-        self.move_retry_ms.insert(k.to_owned(), delay_ms);
+        self.move_retries.insert(k.to_owned(), (delay_ms, open));
         self.events.push(Event::RetryAfter {
             k: k.to_owned(),
             delay_ms,
         });
+    }
+
+    /// TS forgetMoveRetry. The next failure starts from the shortest wait, and no retry still set
+    /// holds it back.
+    fn forget_move_retry(&mut self, k: &str) {
+        if self.move_retries.remove(k).is_some() {
+            self.events.push(Event::CancelRetry { k: k.to_owned() });
+        }
     }
 
     /// TS recordAutoStopPlan: the plan's decision, and with `observe` the side's working loss
@@ -1394,6 +1406,15 @@ impl MaintainerState {
             self.forget_consolidation(&m);
         }
         self.near_liquidation_noticed.retain(|m| !gone(m, 2));
+        let retried: Vec<String> = self
+            .move_retries
+            .keys()
+            .filter(|k| gone(k, 1))
+            .cloned()
+            .collect();
+        for k in retried {
+            self.forget_move_retry(&k);
+        }
         let triggers: Vec<String> = self
             .seen_trigger
             .keys()
@@ -1552,7 +1573,7 @@ impl MaintainerState {
         self.near_liquidation_noticed.remove(m);
         if let Some((_, k)) = m.split_once('\u{0}') {
             self.failed_moves.remove(k);
-            self.move_retry_ms.remove(k);
+            self.forget_move_retry(k);
         }
         self.clear_warning(m);
     }
@@ -2014,6 +2035,18 @@ impl SidePass {
         }
         if plan.as_ref().is_some_and(|plan| plan.open == Some(true)) {
             ctx.maintainer.sides_seen_open.insert(k.clone());
+        }
+        // the trade the moves failed in is over, or its entry just filled: the next stop never waits
+        // out that backoff
+        if let Some(plan) = &plan
+            && plan.open.is_some()
+            && ctx
+                .maintainer
+                .move_retries
+                .get(&k)
+                .is_some_and(|(_, open)| *open != plan.open)
+        {
+            ctx.maintainer.forget_move_retry(&k);
         }
         let Some(plan) = plan else {
             ctx.maintainer.clear_first_stop_refusal(&k, &m);
@@ -3492,7 +3525,7 @@ impl SidePass {
                 return;
             }
             Ok(()) => {
-                ctx.maintainer.move_retry_ms.remove(&self.k);
+                ctx.maintainer.forget_move_retry(&self.k);
             }
             Err(_) => {}
         }
@@ -3532,10 +3565,7 @@ impl SidePass {
                     messages::auto_move_failed(&self.symbol, side, price, Param::reason(message)),
                     now,
                 );
-                // a BloFin slot hold ends on evidence the slot is free, never on time
-                if !ctx.maintainer.blofin_stop_slot_holds.contains_key(&m) {
-                    ctx.maintainer.retry_move(&self.k);
-                }
+                ctx.maintainer.retry_move(&self.k, initial.open);
             }
             Ok(()) => {
                 if let Some(warning) = warning {

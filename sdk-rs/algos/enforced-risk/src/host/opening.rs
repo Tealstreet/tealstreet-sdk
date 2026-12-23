@@ -5,10 +5,11 @@ use std::rc::Rc;
 
 use safe_cex_num::{js_number_string, math_min, round_down_to_multiple};
 
-use super::messages::{self, RuntimeMessage};
+use super::maintainer::same_price;
+use super::messages::{self, Param, RuntimeMessage};
 use super::state::{
     AutoStopState, HostPosition, holds_one_whole_stop, is_full_stop, is_loss_stop_for,
-    takes_whole_stop_alone,
+    stop_trigger_of, takes_whole_stop_alone,
 };
 use crate::attached_legs::is_working_opening_row;
 use crate::core::auto_stop::{auto_stop_add_floor, auto_stop_entry_bound, auto_stop_entry_prices};
@@ -17,9 +18,10 @@ use crate::currency::native_position_size;
 use crate::types::{
     AutoStopBlock, AutoStopBlockKind, AutoStopNoneReason, AutoStopOpening, AutoStopOpeningAt,
     AutoStopOpeningOptions, AutoStopOptions, AutoStopOrRefused, Book, BracketEntry, Candidate,
-    CandidateHead, Decision, GateMode, HostFn, Leg, Literal, NotSentOutcome, Order, OrderSide,
-    OrderStatus, OrderType, Outcome, OwnsEntryBracket, OwnsStop, PositionSide, Refusal,
+    CandidateHead, Decision, GateMode, HostFn, Leg, Literal, NotSentOutcome, Order, OrderHook,
+    OrderSide, OrderStatus, OrderType, Outcome, OwnsEntryBracket, OwnsStop, PositionSide, Refusal,
 };
+use crate::venues::{AttachedStopHeld, attached_stop_held_by};
 use crate::{auto_stop_book, auto_stop_opening, auto_stop_price, enforce_opening_risk};
 
 /// TS: AutoStopRefusalReason. The core's `none` reasons, and `stopLimit` (SDK TEAL-614).
@@ -32,6 +34,9 @@ pub enum AutoStopRefusalReason {
     NoFit,
     Liquidation,
     StopLimit,
+    /// The host's own: an entry's attached stop would have to move and cannot (TEAL-1004).
+    AttachedStop,
+    AttachedStopUnread,
 }
 
 impl From<AutoStopNoneReason> for AutoStopRefusalReason {
@@ -43,6 +48,15 @@ impl From<AutoStopNoneReason> for AutoStopRefusalReason {
             AutoStopNoneReason::PastMaxLoss => AutoStopRefusalReason::PastMaxLoss,
             AutoStopNoneReason::NoFit => AutoStopRefusalReason::NoFit,
             AutoStopNoneReason::Liquidation => AutoStopRefusalReason::Liquidation,
+        }
+    }
+}
+
+impl From<AttachedStopHeld> for AutoStopRefusalReason {
+    fn from(held: AttachedStopHeld) -> Self {
+        match held {
+            AttachedStopHeld::AttachedStop => AutoStopRefusalReason::AttachedStop,
+            AttachedStopHeld::AttachedStopUnread => AutoStopRefusalReason::AttachedStopUnread,
         }
     }
 }
@@ -80,6 +94,10 @@ pub fn auto_stop_refusal(
         AutoStopRefusalReason::StopLimit => {
             messages::not_sent(messages::auto_stop_limit_cancel(symbol, side))
         }
+        AutoStopRefusalReason::AttachedStop => messages::auto_tighten_failed(Param::reason(
+            messages::auto_attached_move_unsupported().into(),
+        )),
+        AutoStopRefusalReason::AttachedStopUnread => messages::auto_move_stuck(),
     }
 }
 
@@ -142,6 +160,13 @@ pub fn auto_stop_wording(outcome: &Outcome) -> Option<RuntimeMessage> {
                     .collect();
                 messages::auto_unstopped_entries(&entries.join(", "))
             }),
+    }
+}
+
+fn position_side_of(side: OrderSide) -> PositionSide {
+    match side {
+        OrderSide::Buy => PositionSide::Long,
+        OrderSide::Sell => PositionSide::Short,
     }
 }
 
@@ -337,11 +362,131 @@ pub enum OpeningDecision {
     },
 }
 
+/// TS: ownAttachedStops. Every stop attached to auto stop loss's own resting entries on the side, where
+/// it may rest: on its own row, on the entry's, or in the entry's reservation. A market entry's stop is
+/// the position's once it fills, so it never counts, though some venues list the order before the fill.
+/// The web also reads its own sends no row shows yet, which no host of this crate keeps.
+fn own_attached_stops(
+    state: &AutoStopState,
+    book: &Book,
+    account: &str,
+    side: PositionSide,
+    now: f64,
+) -> Vec<f64> {
+    let symbol = book.ctx.market.symbol.as_str();
+    let mut at: Vec<Option<f64>> = Vec::new();
+    let is_market = |id: &str| {
+        book.orders
+            .iter()
+            .any(|o| o.order_type == OrderType::Market && o.id == id)
+    };
+    for order in book.orders.iter().filter(|o| o.symbol == symbol) {
+        if is_market(&order.id) || order.parent_id.as_deref().is_some_and(is_market) {
+            continue;
+        }
+        if is_working_opening_row(
+            order,
+            entry_side_of(side),
+            &book.orders,
+            book.leg_of.as_ref(),
+        ) {
+            if state.is_own_entry(order, account) {
+                at.extend([order.stop_loss, reserved_bracket(book, order)]);
+                let known = book.known_stops_of.as_ref().and_then(|of| of(order));
+                at.extend(known.unwrap_or_default().into_iter().map(Some));
+            }
+        } else if order.status == OrderStatus::Open
+            && order.is_attached()
+            && is_loss_stop_for(order, symbol, side)
+            && state.owns_auto_stop(order, &book.orders, account, now)
+        {
+            at.push(stop_trigger_of(order));
+        }
+    }
+    at.into_iter()
+        .flatten()
+        .filter(|at| valid_price(Some(*at)))
+        .collect()
+}
+
+/// The bracket `order`'s reservation holds.
+fn reserved_bracket(book: &Book, order: &Rc<Order>) -> Option<f64> {
+    book.bracket_stop_of
+        .as_ref()
+        .and_then(|of| of(order))
+        .flatten()
+        .filter(|stop| valid_price(Some(*stop)))
+}
+
+/// TS: withReservedStopsShown, `None` where it changes nothing. The book with each own entry's stop on its row where only its
+/// reservation knows it, as most engines report one: the core moves only a stop the row
+/// shows.
+fn with_reserved_stops_shown(state: &AutoStopState, book: &Book, account: &str) -> Option<Book> {
+    let mut originals: Vec<(Rc<Order>, Rc<Order>)> = Vec::new();
+    let orders = book
+        .orders
+        .iter()
+        .map(|order| {
+            let own = state.is_own_entry(order, account);
+            match reserved_bracket(book, order) {
+                Some(reserved) if own && !valid_price(order.stop_loss) => {
+                    let shown = Rc::new(Order {
+                        stop_loss: Some(reserved),
+                        ..(**order).clone()
+                    });
+                    originals.push((Rc::clone(&shown), Rc::clone(order)));
+                    shown
+                }
+                _ => Rc::clone(order),
+            }
+        })
+        .collect();
+    if originals.is_empty() {
+        return None;
+    }
+    /// The hooks are keyed by row: a shown row answers as the one it stands for.
+    fn by_row<T: 'static>(
+        hook: &OrderHook<T>,
+        originals: &Rc<Vec<(Rc<Order>, Rc<Order>)>>,
+    ) -> OrderHook<T> {
+        let (hook, originals) = (Rc::clone(hook), Rc::clone(originals));
+        Rc::new(move |order| {
+            let original = originals
+                .iter()
+                .find(|(shown, _)| Rc::ptr_eq(shown, order))
+                .map_or(order, |(_, original)| original);
+            hook(original)
+        })
+    }
+    let originals = Rc::new(originals);
+    Some(Book {
+        orders,
+        native_remaining: by_row(&book.native_remaining, &originals),
+        bracket_stop_of: book.bracket_stop_of.as_ref().map(|h| by_row(h, &originals)),
+        known_stops_of: book.known_stops_of.as_ref().map(|h| by_row(h, &originals)),
+        bracket_unread_of: book
+            .bracket_unread_of
+            .as_ref()
+            .map(|h| by_row(h, &originals)),
+        worst_fill_of: book.worst_fill_of.as_ref().map(|h| by_row(h, &originals)),
+        entry_stop_replacement_of: book
+            .entry_stop_replacement_of
+            .as_ref()
+            .map(|h| by_row(h, &originals)),
+        leg_of: book.leg_of.as_ref().map(|h| by_row(h, &originals)),
+        ..book.clone()
+    })
+}
+
 /// TS: decideEnforcedRiskOpening, for a send and a preview alike: with auto stop loss's stops where
 /// they go once the order is sent (TEAL-1049). The README names what a host that sends on it must
 /// add. TS default: `autoStopLoss` false. `positions` are the book's
 /// rows with their liquidation price, which the crate's `Position` does not carry; `now` is the
 /// clock `ownsAutoStop` reads.
+///
+/// Refuses an order that counts on a move no pass can make (TEAL-1004): it goes out before the stop
+/// follows it, so a resting entry's stop would stay behind for good. That is the reason given only
+/// where the same order goes through once those stops could move; otherwise what refuses it there is.
 #[allow(clippy::too_many_arguments)]
 pub fn decide_enforced_risk_opening(
     state: &mut AutoStopState,
@@ -353,14 +498,89 @@ pub fn decide_enforced_risk_opening(
     positions: &[HostPosition],
     now: f64,
 ) -> OpeningDecision {
+    let (decided, moved_to) = decide_opening(
+        state,
+        as_read,
+        candidate,
+        mode,
+        auto_stop_loss,
+        options,
+        positions,
+        now,
+    );
+    let Some(held_by) = options.exchange_name.and_then(attached_stop_held_by) else {
+        return decided;
+    };
+    if !auto_stop_loss
+        || candidate.reduce_only == Some(true)
+        || candidate.closes_position == Some(true)
+    {
+        return decided;
+    }
+    let side = position_side_of(candidate.side);
+    let attached = own_attached_stops(state, as_read, options.account, side, now);
+    if attached.is_empty() {
+        return decided;
+    }
+    let (if_movable, moved_to) = match with_reserved_stops_shown(state, as_read, options.account) {
+        Some(shown) => decide_opening(
+            state,
+            &shown,
+            candidate,
+            mode,
+            auto_stop_loss,
+            options,
+            positions,
+            now,
+        ),
+        None => (decided.clone(), moved_to),
+    };
+    if !matches!(
+        if_movable,
+        OpeningDecision::Decision {
+            outcome: Outcome::Sent(_),
+            ..
+        }
+    ) {
+        return if_movable;
+    }
+    let market = &as_read.ctx.market;
+    let stays_behind = |at: f64| {
+        moved_to.is_some_and(|to| {
+            let looser = match side {
+                PositionSide::Long => at < to,
+                PositionSide::Short => at > to,
+            };
+            looser && !same_price(Some(at), to, market)
+        })
+    };
+    if !attached.into_iter().any(stays_behind) {
+        return decided;
+    }
+    let reason = AutoStopRefusalReason::from(held_by);
+    OpeningDecision::Refuse {
+        reason,
+        message: auto_stop_refusal(reason, &market.symbol, side, None),
+    }
+}
+
+/// TS: decideOpening. The decision, and the price the side's own stops are taken as moved to.
+#[allow(clippy::too_many_arguments)]
+fn decide_opening(
+    state: &mut AutoStopState,
+    as_read: &Book,
+    candidate: &Candidate,
+    mode: GateMode,
+    auto_stop_loss: bool,
+    options: OpeningOptions<'_>,
+    positions: &[HostPosition],
+    now: f64,
+) -> (OpeningDecision, Option<f64>) {
     let OpeningOptions {
         account,
         exchange_name,
     } = options;
-    let side = match candidate.side {
-        OrderSide::Buy => PositionSide::Long,
-        OrderSide::Sell => PositionSide::Short,
-    };
+    let side = position_side_of(candidate.side);
     let symbol = as_read.ctx.market.symbol.as_str();
     let moves = auto_stop_loss
         && candidate.reduce_only != Some(true)
@@ -424,7 +644,7 @@ pub fn decide_enforced_risk_opening(
                     }
                     _ => auto_stop_refusal(reason, symbol, side, none.blocked_by.as_ref()),
                 };
-                return OpeningDecision::Refuse { reason, message };
+                return (OpeningDecision::Refuse { reason, message }, None);
             }
         }
     }
@@ -469,13 +689,14 @@ pub fn decide_enforced_risk_opening(
     let auto_sized = auto_stop
         .as_ref()
         .is_some_and(|at| at.sent_size < at.requested_size * (1.0 - 1e-9));
-    OpeningDecision::Decision {
+    let decision = OpeningDecision::Decision {
         outcome,
         worded,
         candidate: admitted,
         auto_stop,
         auto_sized,
-    }
+    };
+    (decision, stop_at)
 }
 
 /// Whether one lot of each of `candidate`'s legs is admitted on the real book (the trader's stops
