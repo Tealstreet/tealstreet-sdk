@@ -1,5 +1,6 @@
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
+import { releaseUnsentCliOrders } from '../../order/enforcedRisk/gate';
 import { prepareCliOrders } from '../../order/prepareCliOrder';
 import { isOptionMarket, optionRefusal } from '../../order/optionMarket';
 import { OrderSide, OrderTimeInForce, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
@@ -211,6 +212,7 @@ export class ScaleCommand extends TradingBaseCommand {
           budgetNotional += this.checkBudget(ctx, exchange, order.symbol, order.amount, order.price, budgetNotional);
         }
       } catch (e) {
+        releaseUnsentCliOrders(preparedOrders);
         return this.error((e as Error).message);
       }
     }

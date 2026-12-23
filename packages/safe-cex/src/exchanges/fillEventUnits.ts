@@ -13,6 +13,7 @@ const FILL_EVENT_UNITS: Partial<Record<ExchangeName, 'native' | 'base'>> = {
   bybitinverse: 'native',
   bybitspot: 'native',
   hyrotrader: 'native',
+  paper: 'native',
   bitrue: 'native',
   binance: 'native',
   binancepm: 'native',

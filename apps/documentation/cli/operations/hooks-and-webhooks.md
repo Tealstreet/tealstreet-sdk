@@ -1,23 +1,13 @@
 ---
-title: Hooks & webhooks
+title: Local hooks
 sidebar_position: 2
 ---
 
-# Hooks & webhooks
+# Local hooks
 
-Hook secrets, commands and listener identity belong to the signed-in user. Switching users closes the old listener; pending work from the old login is cancelled. See [user profiles and migration](./config-files.md#login-logout-and-migration).
-Local hook commands keep their original login through asynchronous work.
+[TradingView webhooks](../recipes/webhook-from-tradingview.md) are currently unavailable in Tealstreet.
 
-The CLI runs webhooks only as **local hooks**: a fixed command fired by
-`POST /hook/<id>` on the loopback listener, reachable only from this machine.
-
-TradingView alerts are no longer relayed to the CLI or to a browser tab.
-Hosted TradingView webhooks run on your DELEGATED session instead — see
-[Webhook from TradingView](../recipes/webhook-from-tradingview.md).
-
----
-
-## Local hooks
+## How local hooks work {#local-hooks}
 
 A hook is a registered command body that fires over HTTP when the local
 listener receives a `POST /hook/<id>` with a matching `X-Hook-Token`. The
@@ -25,6 +15,10 @@ listener is local to the machine running the standalone CLI, so external
 senders need a route to that machine before the hook can fire.
 Standalone-only — hooks live inside the listener subsystem, see
 [Listener](./listener.md) for the underlying transport.
+
+Hook secrets and commands belong to the signed-in user. Switching users closes
+the old listener and cancels pending work from the old login. See
+[user profiles and migration](./config-files.md#login-logout-and-migration).
 
 ---
 
@@ -86,10 +80,8 @@ POST http://127.0.0.1:53219/hook/<id>
 X-Hook-Token: <32-hex secret>
 ```
 
-The request body is **ignored** — the command is whatever was registered at
-`hook create` time. Useful because most webhook senders (TradingView,
-alerting tools) only let you customize URL and headers, not control which
-command runs.
+The hook runs the command registered at `hook create` time and ignores the
+request body.
 
 | Status | Body                                          | Meaning                                                                                        |
 | ------ | --------------------------------------------- | ---------------------------------------------------------------------------------------------- |
@@ -109,14 +101,6 @@ $ curl -X POST http://127.0.0.1:53219/hook/4f3a1c8e... \
        -H "X-Hook-Token: 8b9d2e4a..."
 {"ok":true,"runId":"r_01HK…","command":"buy $250 SOLUSDT at 150"}
 ```
-
----
-
-## TradingView (and other senders)
-
-`127.0.0.1` is unreachable from the public internet, so external senders
-cannot hit a local hook. The CLI has no hosted webhook path — see
-[Webhook from TradingView](../recipes/webhook-from-tradingview.md).
 
 ---
 

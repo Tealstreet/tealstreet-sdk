@@ -126,7 +126,7 @@ fn address(text: Option<&str>) -> Result<String, String> {
 }
 
 /// Master's Hyperliquid engine read `key` and `vault` with or without `0x`
-/// (`ethereum::get_address`), so identity accepts both spellings.
+/// (`ethereum::get_address`), so identity accepts both spellings; Derive too.
 fn prefixed(text: &str) -> String {
     if text.starts_with("0x") || text.starts_with("0X") {
         text.to_owned()
@@ -170,6 +170,8 @@ pub(crate) fn check_sealed_signer(
             Family::Ethereum,
             address(init.grvt_signer_address.as_deref())?,
         ),
+        // Derive's `key` is the session key's address.
+        "derive" => (Family::Ethereum, address(Some(&prefixed(&init.key)))?),
         "paradex" => (Family::Stark, stark_public(init.subkey_address.as_deref())?),
         _ => return Ok(()),
     };
@@ -211,6 +213,16 @@ pub(super) fn key_id(init: &InitPayload) -> Result<String, String> {
         "grvt" => Ok(tuple(&[
             decimal(init.grvt_trading_account_id.as_deref(), u64::MAX)?.to_string(),
             address(init.grvt_signer_address.as_deref())?,
+        ])),
+        // A session key covers every subaccount of its owner wallet (the Application ID),
+        // so the subaccount, read as the venue reads it, is part of the identity.
+        "derive" => Ok(tuple(&[
+            address(Some(&prefixed(&init.key)))?,
+            address(init.application_id.as_deref().map(prefixed).as_deref())?,
+            match init.subaccount.as_deref().map(str::trim) {
+                None | Some("") => String::new(),
+                Some(id) => id.parse::<u64>().map_err(|_| INVALID)?.to_string(),
+            },
         ])),
         "paradex" => Ok(tuple(&[
             stark_address(init.paradex_address.as_deref())?,

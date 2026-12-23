@@ -7,6 +7,38 @@ pub const ACK_MAX: usize = 4 * 1024;
 pub const OUTCOME_MAX: usize = 8 * 1024;
 pub const KEY_MAX: usize = 128;
 
+/// Only the router's closed diagnostic vocabulary travels in receipts.
+pub(crate) fn unknown_cause(error: &Value) -> Option<&str> {
+    if error["outcome"] != "unknown" {
+        return None;
+    }
+    match error["causeCode"].as_str() {
+        code @ Some(
+            "WRITE_HTTP_4XX"
+            | "WRITE_HTTP_5XX"
+            | "WRITE_TIMEOUT"
+            | "WRITE_DECODE_UNPROVEN"
+            | "WRITE_INTERRUPTED",
+        ) => code,
+        _ => None,
+    }
+}
+
+pub(crate) fn copy_error_classification(error: &Value, receipt_error: &mut Value) {
+    if receipt_error["outcome"] == "notSent"
+        && error["outcome"] == "notSent"
+        && error["kind"] == "rateLimited"
+        && error["causeCode"] == "PHEMEX_TRADING_CAPACITY"
+    {
+        receipt_error["kind"] = "rateLimited".into();
+        receipt_error["causeCode"] = "PHEMEX_TRADING_CAPACITY".into();
+    } else if receipt_error["outcome"] == "unknown"
+        && let Some(code) = unknown_cause(error)
+    {
+        receipt_error["causeCode"] = code.into();
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DelegatedActions {

@@ -42,6 +42,12 @@ every brand; `brand.flags` only decides which spelling help shows.
   stopped-with-remaining gets `failAction`, stopped-and-filled is a
   no-op. `terminate()` cancels pending slice timers.
 
+- **TWAP slices below the venue minimum** — `TwapCommand.handleBuySell` refuses the plan
+  before it starts (TEAL-121). The CLI runs the TypeScript `TwapInstance`, which has no
+  start gate and no five-refusal pause, so this is its only guard. The limits (amount step,
+  minimum amount, minimum order value at the last price) come from the engine's
+  `sliceMinimum`, never from raw `market.limits`, whose unit differs per venue; the sentence
+  is safe-cex's shared `twapSliceMinimumError`.
 - **Options** — `scale`, `swarm`, `chase` and `twap` refuse an option market
   (`src/order/optionMarket.ts`: `market.option` or `info.instrumentKind`
   CALL/PUT, never symbol text) with the same words as the Rust algos'
@@ -278,6 +284,42 @@ equity, ETF, commodity and FX refuse; empty/innovation crypto pass; absent and
 new venue labels retain their unknown classification. No additional venue read
 or agreement signing occurs during preflight.
 
+## Enforced risk mode gates openings in `prepareCliOrder` (TEAL-471)
+
+`src/order/enforcedRisk/` is the CLI host over the shared core (`script-api-core` `enforceOpeningRisk`, cap mode,
+Sam 2026-12-11). It is inert until a host is registered (`setCliEnforcedRiskHost`); only the standalone CLI
+registers one, so the web worker and `exchange-mcp` never gate here (web refuses a governed account's CLI line).
+
+- `prepareCliOrder` gates last, on the rounded and clamped order. Reduce-only and `close` orders pass (R3); a
+  one-way flip the core would split is refused, as on web. The sent order carries the stop it was checked
+  against (`bracketStop`); a different own stop refuses. A sized-down order is reported through the host.
+- `attachedStopOnResting` is false, so resting openings refuse `restingNeedsStop`. `farthestBrackets` is the
+  planned stop plus brackets this process sent: web's server record is not read.
+- Every admitted send is reserved (core ledger, `ledger.ts`) and settled by `installCliEnforcedRiskSettlement`,
+  which wraps the exchange's `placeOrder`/`placeOrders` the first time a send is reserved. **Callers must read
+  `exchange.placeOrder` after preparing** (`exchange.placeOrder(prepareCliOrder(...))` reads the callee first,
+  so the first send would bypass the wrapper). A prepared order that will not be sent must be released with
+  `releaseUnsentCliOrders` (`prepareCliOrders` does it for a refused rung). Release is evidence only (answer,
+  fills, venue reads scheduled from every gate), never a timer (a TWAP start stand-in, below, also expires after 15 s). The proof is `readPositions` (fresh, in the store
+  when it resolves, only where `capabilities.freshPositions`); `refreshAccountOrders` is only a reconcile ask, so
+  rows may be the engine's copy. That is safe for the market sends gated today, NOT for resting openings: before
+  admitting those, wait for an orders read issued after the read starts. `fetchPositions` is never evidence. A
+  timed-out send needs a read issued 10 s past its timeout. Without fresh positions the loop does not run, and a
+  venue that also lacks `fillEventUnits` refuses openings (`cannotConfirmFills`): nothing could release them.
+  The CLI has no Clear: a restart drops the ledger.
+- Known gaps: a TWAP slice between leaving `ordersSizes` and its fill, and a chase's last fill before
+  the position frame (where fill events are not verified), are counted nowhere for that moment. Each TWAP start
+  claims exactly one new TWAP (`claimedTwaps`).
+- The CLI script adapter binds `admitOpeningOrders` to `admitCliOpeningOrders`: the core adapter re-prepares
+  orders before dispatch, so script sends settle through the admission's `reserve`, not the wrapper. Its
+  `sizing` reaches the script's result and the `[script]` audit row.
+- `chase` and `twap` call `gateCliAlgoStart` (Sam, 2026-12-13): the whole algo is one capped opening at the
+  reference price (a chase at its side's best price); its children are not gated. A chase instance is created
+  right after its gate. A TWAP starts after the command returns, so its admission is reserved until the TWAP
+  manager shows it (or 15 s pass without it, web's bound); the book then counts the running instance.
+- Overrides and planned stops are keyed by the CLI's saved account name.
+- Amends (`move`, `bump`) and stop edits are not gated in the CLI yet. Cross-trade copies are exempt (design Q7).
+
 ## Unknown position size refuses a close
 
 `nativeCloseSize` rejects the shared helper's null result before rounding or
@@ -317,6 +359,35 @@ browser), and the worker command executor. It is not CLI-only.
 is why the web **order form** was never affected. Don't "unify" by adding the
 conversion inside an exchange's `placeOrder` — the web order path would then
 double-convert. `BuyCommand.test.ts` now covers both linear ctVal directions.
+
+## The trigger order-command allowlist (`src/order/orderCommandAllowlist.ts`)
+
+`classifyOrderCommand(text)` turns a webhook trigger's command into typed actions
+(`buy`/`sell`/`close`, sizes and prices left unconverted) or one typed refusal. The
+router Worker's DO runs it at admission (REALTIME_EVENTS_v1 §13.5, TEAL-656), so:
+
+- **Its runtime imports are import-free modules only** (`order/orderTokens.ts`,
+  `commands/parseArgs.ts`, `preprocess/tokenize.ts`), held by
+  `orderCommandPurity.test.ts`. Do not import safe-cex, script-api-core or the
+  registry there; the Worker bundle is about 11 KB.
+- **The token grammar has one home, `orderTokens.ts`.** `parseSizeAndConvertIfUsd`,
+  `processPrice`, the non-symbol filter, `CloseCommand`'s size detector and selectors,
+  `BaseBuySellCommand`'s modifiers and the preprocessor's price anchors all read it.
+  Change a size, price, modifier or close selector there, and both sides follow.
+- **Argument placement mirrors `BaseBuySellCommand` and `CloseCommand`**, with the
+  symbol taken as written (the resident resolves it). `orderCommandAllowlist.cliParity.test.ts`
+  drives generated commands through `preprocessCommand` + `executeCommand` and
+  fails if a classified command places different orders, or if a grammar refusal
+  is one the CLI accepts. It lists markets spelled like modifiers and close selectors,
+  because a keyword read as a market is the misparse it exists to catch.
+- **A price amount offset adds with safe-math `add` on both CLI paths**: `processPrice`
+  (`at +0.005`) and the preprocessor's anchor fold (`$last +0.005`). The two forms
+  share one `PriceSpec`, and float addition at a half tick rounds a whole tick away,
+  so neither path, nor the resident, may add the offset with plain `+`.
+- It is stricter than the CLI on purpose: no focused symbol, one market per action,
+  only the `$last`/`$bid`/`$ask`/`$mark`/`$index` anchors (read from the ORDER's
+  market, since a trigger has no focus), and only `;` chains. `webhook/webhookGuard.ts`
+  is a different thing, the CLI REPL's denylist for relayed commands, and stays.
 
 ## Token detection gotcha — `validateSymbols` rejects size-shaped strings
 
@@ -643,7 +714,6 @@ The poller is a self-rescheduling `setTimeout` with `unref()`, never
 `setInterval` (root CLAUDE.md). The `unref` is not a nicety: a ref'd timer here
 reproduces the `logger.ts` bug users reported as "the CLI never exits".
 
-
 ## `buy` / `sell`: two parser traps that both routed real orders wrong
 
 **Any leftover bare number refuses, not just one >= 100.** The forgotten-`at`
@@ -681,7 +751,6 @@ This outer-executor contract covers errors that propagate from awaited order
 calls. Commands which aggregate or log errors internally (global close, swarm,
 and fire-and-forget nuke) keep their existing result semantics; the outer
 executor cannot recover metadata those command implementations have discarded.
-
 
 ## Side words and market aliases
 

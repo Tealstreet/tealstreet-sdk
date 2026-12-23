@@ -206,10 +206,11 @@ fn lighter_sign(
     ))
 }
 
-/// Derive: `derive-address` returns the session key's address for the device's own
-/// wallet; `derive-login` and `derive-order` rebuild the login and trade digests from
-/// a statement bound to that wallet, this signer and the account's network, returning
-/// the address and each signature (v 27/28). A supplied digest is never signed.
+/// Derive: `derive-address` confirms the session key address the account names (its
+/// `key`); `derive-login` and `derive-order` rebuild the login and trade digests from a
+/// statement bound to the owner wallet (the Application ID), this signer and the
+/// account's network, returning the address and each signature (v 27/28). A supplied
+/// digest is never signed.
 #[cfg(feature = "derive")]
 fn derive(
     identities: &Identities,
@@ -222,7 +223,10 @@ fn derive(
     use safe_cex_venue_derive::statement;
     let identity = identities.primary.as_ref().ok_or(SignError::Unavailable)?;
     let signing = identity.signing_ref()?.clone();
-    let owner = account.key.as_deref().ok_or(SignError::Unavailable)?;
+    let owner = account
+        .application_id
+        .as_deref()
+        .ok_or(SignError::Unavailable)?;
     let run = |operations: Vec<Operation>| -> Result<Vec<Vec<u8>>, SignError> {
         let work = SignRequest {
             receipt: Default::default(),
@@ -253,12 +257,13 @@ fn derive(
     };
     let values = match output_format {
         "derive-address" => {
-            let own = safe_cex_venue_derive::sign::parse_address(owner)
-                .map_err(|_| SignError::Unavailable)?;
-            if safe_cex_venue_derive::sign::parse_address(to_sign).ok() != Some(own) {
+            let claimed = safe_cex_venue_derive::sign::parse_address(to_sign)
+                .map_err(|_| SignError::InvalidRequest)?;
+            let values = run(vec![address()])?;
+            if values[0].as_slice() != claimed {
                 return Err(SignError::InvalidRequest);
             }
-            run(vec![address()])?
+            values
         }
         "derive-login" => {
             let digest = statement::login_digest_for(to_sign, owner, now_ms)?;

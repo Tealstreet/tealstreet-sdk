@@ -505,3 +505,23 @@ fn replaced_book_subscription_ignores_its_old_snapshot_after_the_new_reply() {
         assert!(!h.has_request(depth));
     }
 }
+
+#[test]
+fn spot_reads_its_minimum_order_value_from_the_notional_filter() {
+    let mut h = Harness::started(Options {
+        variant: Variant::Spot,
+        public_data_only: true,
+        ..Options::default()
+    });
+    let info = SPOT_INFO.replace(
+        r#""filters":["#,
+        r#""filters":[{"filterType":"NOTIONAL","minNotional":"5.00000000","applyMinToMarket":true,"maxNotional":"9000000.00000000","applyMaxToMarket":false,"avgPriceMins":5},"#,
+    );
+    h.respond("/api/v3/exchangeInfo", 200, &info);
+    h.respond("/api/v3/ticker/24hr", 200, SPOT_DAILY);
+    let market = h.engine.store().market("BTCUSDT").unwrap();
+    let minimum = h
+        .engine
+        .order_minimum(market, safe_cex_engine::model::OrderType::Market);
+    assert_eq!(minimum.value, 5.0);
+}

@@ -8,9 +8,8 @@ sidebar_position: 2
 > **New to the CLI?** Start with [Get started](./getting-started.md): install,
 > sign in, sync your keys from the web app, and a first order.
 
-Seven runnable recipes plus a note on TradingView webhooks. Pick the one
-closest to what you're doing and paste it. Every trading recipe assumes
-you already have a focused symbol and an account selected — run
+Pick the recipe closest to what you're doing and paste it. Every trading recipe
+assumes you already have a focused symbol and an account selected. Run
 [`status`](./reference/commands.md#status) to confirm.
 
 > **First-timer?** Flip simulation on for the first hour:
@@ -165,15 +164,6 @@ that every command you type in the web CLI runs in the standalone process
 — picking up that machine's accounts, hooks, simulation state, and chasers.
 
 → [Deep dive: Listener from web](./recipes/listener-from-web.md)
-
----
-
-## 8. TradingView webhooks
-
-TradingView alerts no longer run on the CLI. Hosted TradingView webhooks run
-on your DELEGATED session.
-
-→ [Webhook from TradingView](./recipes/webhook-from-tradingview.md)
 
 ---
 

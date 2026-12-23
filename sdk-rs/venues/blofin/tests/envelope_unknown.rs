@@ -28,10 +28,7 @@ fn answer(envelope: &str) -> Harness {
             json!({"orderId":(100+index).to_string(),"code":if index==19 {"102014"} else {"0"},"msg":if index==19 {"refused"} else {"success"}})
         })
         .collect::<Vec<_>>();
-    h.reply(
-        "batch-orders",
-        &json!({"code":envelope,"msg":"envelope diagnostic","data":rows}).to_string(),
-    );
+    h.reply_batch(&json!({"code":envelope,"msg":"envelope diagnostic","data":rows}).to_string());
     h
 }
 

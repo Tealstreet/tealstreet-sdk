@@ -27,6 +27,12 @@ subset — every standalone command except watch modes, hooks, recording,
 and a few host-process commands also works in the web CLI. See
 [Web CLI vs standalone](./reference/web-cli.md).
 
+:::note TradingView webhooks
+
+[TradingView webhooks](./recipes/webhook-from-tradingview.md) are currently unavailable in Tealstreet.
+
+:::
+
 ---
 
 ## 30-second tour
@@ -45,8 +51,7 @@ and a few host-process commands also works in the web CLI. See
 4. **Aliases for whole chains**. `alias z "cancel; close"` lets you bind a
    common cleanup to one keystroke.
 5. **Listener mode** lets the web terminal drive a trusted standalone CLI
-   running on the same machine. TradingView alerts do not run on the CLI;
-   see [Webhook from TradingView](./recipes/webhook-from-tradingview.md).
+   running on the same machine.
 
 ---
 
@@ -61,7 +66,7 @@ and a few host-process commands also works in the web CLI. See
 | Understand `$entry`, `$bid`, math, offsets      | [Variables & constants](./reference/variables.md)      |
 | Master `;`, `&`, loops, `wait`, `if`, retry     | [Workflow](./reference/workflow.md)                    |
 | Customize the status footer / where output goes | [Output](./reference/output.md)                        |
-| Fire a saved command from a local hook          | [Hooks & webhooks](./operations/hooks-and-webhooks.md) |
+| Run commands through a local HTTP hook           | [Local hooks](./operations/hooks-and-webhooks.md)      |
 | Pair the web terminal to a standalone listener  | [Pairing](./operations/pairing.md)                     |
 
 ---

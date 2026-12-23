@@ -101,6 +101,7 @@ export interface CoreAdapter {
   cancelOrder(orderId: string, opts: { account: string; symbol?: string }): MaybePromise<void>;
   cancelOrders(filter: CancelFilter, account: string): MaybePromise<{ canceled: number }>;
   updateOrder(orderId: string, patch: UpdateOrderPatch, account: string): MaybePromise<void>;
+  amendEntryStop(entryOrderId: string, stopPrice: number, account: string): MaybePromise<void>;
   closePosition(opts: Omit<ClosePositionOpts, 'account'>, account: string): MaybePromise<ClosePositionResult>;
   /** `side` names one leg of a hedge-mode position. Hosts whose venue has no
    *  per-side leverage ignore it; dropping it from the contract instead would

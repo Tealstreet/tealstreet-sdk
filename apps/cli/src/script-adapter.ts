@@ -9,7 +9,13 @@ import type {
   RunCommandResult,
 } from '@tealstreet/script-api-core';
 
-import { executeCommand, type CLIPlatformAdapter, type CLISession, type ExchangeLike } from '@tealstreet/cli-core';
+import {
+  admitCliOpeningOrders,
+  executeCommand,
+  type CLIPlatformAdapter,
+  type CLISession,
+  type ExchangeLike,
+} from '@tealstreet/cli-core';
 
 import { createCoreAdapter } from '@tealstreet/script-api-core';
 
@@ -133,6 +139,13 @@ export const createStandaloneHostBindings = (
       checkSession();
       const exchange = exchangeManager.getExchange(account);
       return exchange ? storeOf(exchange).tickers?.find((ticker) => ticker.symbol === symbol) : undefined;
+    },
+
+    /** Enforced risk mode (TEAL-471): a script's openings go through the same gate as a command's orders. */
+    admitOpeningOrders: (account, orders) => {
+      checkSession();
+      const exchange = exchangeManager.getExchange(account);
+      return exchange ? admitCliOpeningOrders(exchange, orders) : undefined;
     },
 
     /** The audit log. It fires from inside the body's own catch, so a

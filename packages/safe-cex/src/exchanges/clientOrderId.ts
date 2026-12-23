@@ -15,7 +15,7 @@ export type ClientOrderIdRule = {
   readonly isValid: (clientOrderId: string) => boolean;
   readonly isHonorableShape?: (opts: PlaceOrderOpts) => boolean;
   /** The venue's own generated-id format, so a minted id keeps its broker attribution. */
-  readonly mint?: () => string;
+  readonly mint?: (opts: PlaceOrderOpts) => string;
 };
 
 // Tried after a venue's own `mint`: one fits every alphanumeric rule, one every numeric rule.
@@ -57,6 +57,21 @@ export const isRegularClientOrderShape = (opts: PlaceOrderOpts): boolean =>
   opts.stopLoss === undefined &&
   opts.takeProfit === undefined;
 
+/** `ts` + alphanumerics, fixed length: Auto SL rewrites the prefix in place (TEAL-550). */
+export const mintTsClientOrderId = (length: number): string => {
+  let id = 'ts';
+  while (id.length < length) id += uuid();
+  return id.slice(0, length);
+};
+
+/** Plain orders plus one standalone stop-loss or take-profit, which the venue places as one conditional order. */
+export const isStandaloneStopClientOrderShape = (opts: PlaceOrderOpts): boolean =>
+  isRegularClientOrderShape(opts) ||
+  ((opts.type === OrderType.StopLoss || opts.type === OrderType.TakeProfit) &&
+    (opts.triggerPrice === undefined || opts.triggerPrice === opts.price) &&
+    opts.stopLoss === undefined &&
+    opts.takeProfit === undefined);
+
 export const clientOrderIdShapeMessage = (label: string, opts: PlaceOrderOpts): string =>
   `${label} clientOrderId cannot be honored for this order shape (type=${opts.type}` +
   `${opts.stopLoss !== undefined ? ' +stopLoss' : ''}` +
@@ -77,6 +92,15 @@ export const patternClientOrderIdRule = (
   requirement: `match ${pattern}`,
   isValid: (clientOrderId) => pattern.test(clientOrderId),
   ...overrides,
+});
+
+/**
+ * Bitrue documents IDs under 32 characters. A filtered nanoid can come out short, so two are joined and cut to a
+ * fixed 31 alphanumerics: every mint keeps `ts` and one length, which callers' own tags (NX auto stop) rely on.
+ */
+export const bitrueClientOrderIdRule = patternClientOrderIdRule('Bitrue', /^.{1,31}$/, {
+  isHonorableShape: isBitrueClientOrderShape,
+  mint: () => `ts${uuid()}${uuid()}`.slice(0, 31),
 });
 
 export type PlacedOrderRef = {

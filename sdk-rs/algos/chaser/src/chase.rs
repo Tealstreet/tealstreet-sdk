@@ -8,6 +8,21 @@ use safe_cex_engine::model::{Order, OrderSide, OrderStatus, PositionSide};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+pub struct PhemexWrite<'a> {
+    chase: &'a Chase,
+    units: usize,
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+impl Drop for PhemexWrite<'_> {
+    fn drop(&mut self) {
+        let pending = &self.chase.phemex_writes;
+        pending.set(pending.get() - self.units);
+        self.chase.placing_ended.notify_waiters();
+    }
+}
+
 /// `chase ... to <length>`: stop once the live price passes the threshold
 /// in the unfavorable direction (up for buys, down for sells).
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -161,6 +176,8 @@ struct State {
     cancels_claimed: Vec<String>,
     /// Orders whose stop cancel the venue refused while the store still had them open.
     cancel_refused: Vec<(String, String, VenueError)>,
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    capacity_refused_cancels: HashSet<String>,
     outcome_told: bool,
     /// A stop cancel ended without proof the order is gone.
     order_may_be_open: bool,
@@ -180,10 +197,16 @@ pub struct Chase {
     pub scope: Scope,
     /// The change watcher and timers, disposed first by cleanup.
     pub watch_scope: Scope,
+    /// The hosted nuke that took this chase's orders over.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) cleanup: RefCell<Option<std::rc::Rc<safe_cex_algos::cleanup::NukeCleanup>>>,
     /// Notes finished orders until the completion is out, past the supervisor's scope.
     pub end_watch: Scope,
     /// Wakes the supervisor: a change arrived or the chase stopped.
     pub wake: Notify,
+    /// Low bit owns cancel admission. Each pending cancel or cleanup holds two units.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    phemex_writes: Cell<usize>,
     pub dirty: Cell<Dirty>,
     /// A feed rejoin lost fill events; reconcile before the next replacement.
     pub needs_reconcile: Cell<bool>,
@@ -235,6 +258,8 @@ impl Chase {
             target_position_contracts,
             scope,
             watch_scope,
+            #[cfg(not(target_arch = "wasm32"))]
+            cleanup: RefCell::new(None),
             end_watch,
             wake: Notify::new(),
             dirty: Cell::new(Dirty::default()),
@@ -244,6 +269,8 @@ impl Chase {
             tickers_seen: Cell::new(0),
             placing: Cell::new(false),
             placing_ended: Notify::new(),
+            #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+            phemex_writes: Cell::new(0),
             placements: Cell::new(0),
             state: RefCell::new(State {
                 remaining: options.size,
@@ -267,6 +294,33 @@ impl Chase {
     /// Until no placement is on the wire and what landed is in `current`.
     pub async fn placement_settled(&self) {
         while self.placing.get() {
+            self.placing_ended.notified().await;
+        }
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    pub async fn phemex_cancel(&self) -> PhemexWrite<'_> {
+        let mut pending = self.begin_phemex_write();
+        while self.phemex_writes.get() & 1 != 0 {
+            self.placing_ended.notified().await;
+        }
+        self.phemex_writes.set(self.phemex_writes.get() + 1);
+        pending.units += 1;
+        pending
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    pub fn begin_phemex_write(&self) -> PhemexWrite<'_> {
+        self.phemex_writes.set(self.phemex_writes.get() + 2);
+        PhemexWrite {
+            chase: self,
+            units: 2,
+        }
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    pub async fn phemex_writes_settled(&self) {
+        while self.phemex_writes.get() != 0 {
             self.placing_ended.notified().await;
         }
     }
@@ -398,6 +452,23 @@ impl Chase {
                 .cancel_refused
                 .push((order_id.to_owned(), symbol.to_owned(), error));
         }
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    pub fn record_capacity_refused_cancel(&self, id: &str) -> bool {
+        let mut state = self.state.borrow_mut();
+        state.current.retain(|current| current != id);
+        state.capacity_refused_cancels.insert(id.to_owned())
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    pub fn capacity_refused_cancel(&self, id: &str) -> bool {
+        self.state.borrow().capacity_refused_cancels.contains(id)
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    pub fn has_capacity_refused_cancel(&self) -> bool {
+        !self.state.borrow().capacity_refused_cancels.is_empty()
     }
 
     pub fn note_outcome_told(&self) {

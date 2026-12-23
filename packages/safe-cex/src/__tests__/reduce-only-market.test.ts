@@ -34,6 +34,7 @@ const supported = [
   'okxdemo',
   'okxeu',
   'okxeudemo',
+  'paper',
   'paradex',
   'phemex',
   'what',

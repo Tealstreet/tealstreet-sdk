@@ -50,6 +50,7 @@ import {
   roundOrderSizeToNearest,
 } from '../order/orderPricing';
 import { nativePositionSize } from '../order/positionSizing';
+import { attachedStopLegOf } from '../order/attachedLegs';
 import { ScriptValidationError } from '../order/ScriptValidationError';
 import { bySymbol } from './HostBindings';
 import { ScriptBatchOrderError } from './ScriptBatchOrderError';
@@ -286,6 +287,50 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       throw new Error('Position notional is unknown; combined exposure is unavailable');
     }
     return { totalEquity, totalAvailable, totalUsed, totalUpnl, longExposure, shortExposure, currency: 'USD' };
+  };
+
+  const amendOrder = async (orderId: string, patch: UpdateOrderPatch, account: string): Promise<void> => {
+    guardWrites();
+    const exchange = requireExchange(account);
+    const updateOrder = requireMethod(exchange, 'updateOrder', account);
+    const summary = `updateOrder ${orderId}`;
+    try {
+      const order = (host.getStore(account)?.orders ?? []).find((candidate) => candidate.id === orderId);
+      if (!order) throw new Error(`updateOrder: no order with id '${orderId}' on account '${account}'`);
+      const market = requireMarket(order.symbol, account);
+      // Amends round to NEAREST for both fields, never the placement rule:
+      // truncating a resting order's size is a change nobody asked for.
+      const update = patch.update;
+      const rounded: { price?: number; amount?: number } = { ...update };
+      // A key present and `undefined` is not the same as an absent key: the
+      // venue-side `updateOrder` decides "price or amount?" with
+      // `Object.hasOwn`, so an explicit `undefined` would read as sent.
+      if ('price' in update && update.price === undefined) delete rounded.price;
+      if ('amount' in update && update.amount === undefined) delete rounded.amount;
+      if ('price' in update && update.price !== undefined) {
+        const price = roundOrderPrice(update.price, market);
+        if (!Number.isFinite(price) || price <= 0) {
+          throw new ScriptValidationError(`updateOrder: invalid price for '${order.symbol}': ${update.price}`);
+        }
+        assertMinimumPrice(price, market);
+        rounded.price = price;
+      }
+      if ('amount' in update && update.amount !== undefined) {
+        assertCloseLikeOrderAmount(update.amount, order, market, exchange.name);
+        const amount = roundOrderSizeToNearest(update.amount, market, exchange.name);
+        if (!Number.isFinite(amount) || amount < 0) {
+          throw new ScriptValidationError(`updateOrder: invalid amount for '${order.symbol}': ${update.amount}`);
+        }
+        rounded.amount = amount;
+      }
+      const options = { ...patch, update: rounded, order } as UpdateOrderOpts;
+      if (host.submitOrderAmend) await host.submitOrderAmend(account, options);
+      else await updateOrder(options);
+      observe('updateOrder', account, summary, true);
+    } catch (error) {
+      observe('updateOrder', account, summary, false, { error: messageOf(error) });
+      throw error;
+    }
   };
 
   return {
@@ -577,48 +622,24 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         throw error;
       }
     },
-    updateOrder: async (orderId, patch: UpdateOrderPatch, account) => {
+    updateOrder: (orderId, patch: UpdateOrderPatch, account) => amendOrder(orderId, patch, account),
+    amendEntryStop: async (entryOrderId, stopPrice, account) => {
       guardWrites();
-      const exchange = requireExchange(account);
-      const updateOrder = requireMethod(exchange, 'updateOrder', account);
-      const summary = `updateOrder ${orderId}`;
-      try {
-        const order = (host.getStore(account)?.orders ?? []).find((candidate) => candidate.id === orderId);
-        if (!order) throw new Error(`updateOrder: no order with id '${orderId}' on account '${account}'`);
-        const market = requireMarket(order.symbol, account);
-        // Amends round to NEAREST for both fields, never the placement rule:
-        // truncating a resting order's size is a change nobody asked for.
-        const update = patch.update;
-        const rounded: { price?: number; amount?: number } = { ...update };
-        // A key present and `undefined` is not the same as an absent key: the
-        // venue-side `updateOrder` decides "price or amount?" with
-        // `Object.hasOwn`, so an explicit `undefined` would read as sent.
-        if ('price' in update && update.price === undefined) delete rounded.price;
-        if ('amount' in update && update.amount === undefined) delete rounded.amount;
-        if ('price' in update && update.price !== undefined) {
-          const price = roundOrderPrice(update.price, market);
-          if (!Number.isFinite(price) || price <= 0) {
-            throw new ScriptValidationError(`updateOrder: invalid price for '${order.symbol}': ${update.price}`);
-          }
-          assertMinimumPrice(price, market);
-          rounded.price = price;
-        }
-        if ('amount' in update && update.amount !== undefined) {
-          assertCloseLikeOrderAmount(update.amount, order, market, exchange.name);
-          const amount = roundOrderSizeToNearest(update.amount, market, exchange.name);
-          if (!Number.isFinite(amount) || amount < 0) {
-            throw new ScriptValidationError(`updateOrder: invalid amount for '${order.symbol}': ${update.amount}`);
-          }
-          rounded.amount = amount;
-        }
-        const options = { ...patch, update: rounded, order } as UpdateOrderOpts;
-        if (host.submitOrderAmend) await host.submitOrderAmend(account, options);
-        else await updateOrder(options);
-        observe('updateOrder', account, summary, true);
-      } catch (error) {
-        observe('updateOrder', account, summary, false, { error: messageOf(error) });
+      const summary = `amendEntryStop ${entryOrderId}`;
+      const orders = host.getStore(account)?.orders ?? [];
+      const entry = orders.find((candidate) => candidate.id === entryOrderId);
+      // the attached stop is an order row of its own; moving it is an amend of that row (TEAL-541)
+      const leg = entry && attachedStopLegOf(entry, orders);
+      if (!leg) {
+        const error = new ScriptValidationError(
+          entry
+            ? `amendEntryStop: order '${entryOrderId}' has no attached stop loss; adding one is not supported`
+            : `amendEntryStop: no order with id '${entryOrderId}' on account '${account}'`,
+        );
+        observe('amendEntryStop', account, summary, false, { error: error.message });
         throw error;
       }
+      await amendOrder(leg.id, { update: { price: stopPrice } }, account);
     },
     closePosition: async (opts: Omit<ClosePositionOpts, 'account'>, account) => {
       const intent = capturePlacementIntent();

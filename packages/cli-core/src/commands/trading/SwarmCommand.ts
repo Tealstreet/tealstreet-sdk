@@ -192,7 +192,11 @@ export class SwarmCommand extends TradingBaseCommand {
     // callback it becomes one rejected promise, which is what the comment
     // above asks for — a single bad slice does not stop the rest.
     const results = await Promise.allSettled(
-      orders.map(async (o) => exchange.placeOrder!(prepareCliOrder(exchange, o))),
+      orders.map(async (o) => {
+        // prepare before reading `placeOrder`: enforced risk mode wraps it on its first reservation
+        const prepared = prepareCliOrder(exchange, o);
+        return exchange.placeOrder!(prepared);
+      }),
     );
     const ok = results.filter((r) => r.status === 'fulfilled').length;
     const fail = results.length - ok;

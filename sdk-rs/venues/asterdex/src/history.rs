@@ -904,9 +904,9 @@ impl AsterDex {
     ) {
         let error = match response {
             Ok(r) => account::venue_error(&r)
-                .map(|(_, m)| m)
-                .or_else(|| native_error(r.body)),
-            Err(e) => Some(e.into()),
+                .map(|(code, m)| crate::trading::read_refusal(code, m))
+                .or_else(|| native_error(r.body).map(safe_cex_engine::VenueError::new)),
+            Err(e) => Some(safe_cex_engine::VenueError::new(e)),
         };
         let mut incomplete: Option<(IncompleteReason, String)> = None;
         let mut skipped_notice = None;
@@ -1039,9 +1039,9 @@ impl AsterDex {
         let result = if let Some(e) = error {
             Err(e)
         } else if let Some(refused) = refusal {
-            Err(refused)
+            Err(safe_cex_engine::VenueError::new(refused))
         } else {
-            result.map_err(|e| e.to_string())
+            result.map_err(|e| safe_cex_engine::VenueError::new(e.to_string()))
         };
         if let (Ok(_), Some(text)) = (&result, skipped_notice) {
             cx.notice(Level::Warn, code::ROW_SKIPPED, text);

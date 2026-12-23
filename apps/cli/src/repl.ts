@@ -30,6 +30,8 @@ import {
   preprocessCommand,
   parseArgs,
   resolveDeferredCaptures,
+  resetCliEnforcedRiskLedgers,
+  setCliEnforcedRiskHost,
 } from '../../../packages/cli-core/src/index';
 import { FilePreprocessStore } from './preprocess-store';
 import { commandResultError, runCommandWithRetries } from './command-outcome';
@@ -124,6 +126,13 @@ import {
 import { enableStatusLine, redrawStatusLine } from './status-line';
 import { startListener, stopListener } from './listener';
 import { startAliasSync, stopAliasSync } from './alias-sync';
+import {
+  readEnforcedRiskSettings,
+  refreshEnforcedRiskSettings,
+  refreshEnforcedRiskSettingsIfStale,
+  startEnforcedRiskRefresh,
+  stopEnforcedRiskRefresh,
+} from './enforced-risk-settings';
 import { cmdClientsList, cmdClientsRevoke } from './listener/clients';
 import { cmdHookList, cmdHookCreate, cmdHookRevoke, cmdHookRotate, cmdHookShow } from './listener/hook-repl';
 import { getAdapterContext, runWithAdapterContext } from './listener/adapter-context';
@@ -183,6 +192,15 @@ let session: CLISession = {
   currentAccountName: undefined,
   currentSymbol: 'BTCUSDT',
 };
+
+// Enforced risk mode (TEAL-471): cli-core's gate reads the synced setting through this host.
+setCliEnforcedRiskHost({
+  readSettings: readEnforcedRiskSettings,
+  accountOf: (exchange) =>
+    exchangeManager.getAll().find((entry) => entry.exchange === exchange)?.accountName ??
+    (session.currentExchange === exchange ? session.currentAccountName || undefined : undefined),
+  report: (message) => adapter.printWarning(message),
+});
 
 let promptConfig: PromptConfig = PROMPT_PRESETS.default;
 
@@ -1650,6 +1668,10 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     overrideAccount !== undefined ? (exchangeManager.getExchange(overrideAccount) ?? null) : session.currentExchange;
   const isOverrideRun = overrideAccount !== undefined || overrideSymbol !== undefined;
 
+  // the synced enforced-risk setting governs any order this command places
+  await refreshEnforcedRiskSettingsIfStale();
+  ownerSession.assertCurrent();
+
   // Execute command via cli-core
   const result = await cliExecuteCommand(
     command,
@@ -2136,6 +2158,8 @@ async function runScriptStep(command: string, step: import('@tealstreet/cli-core
       // undefined and the error below kicks in.
     }
   }
+  // a script's orders are gated by the synced enforced-risk setting too
+  await refreshEnforcedRiskSettingsIfStale();
 
   ownerSession.assertCurrent();
   const record = lookupScript(parsed.name);
@@ -2497,6 +2521,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
   await startListener({ adapter, processCommand });
 
   startAliasSync(preprocessStore, (message) => adapter.printWarning(message));
+  startEnforcedRiskRefresh();
 
   rl.on('line', (line) => {
     const command = line.trim();
@@ -2525,6 +2550,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
           }
           stopListener();
           stopAliasSync();
+          stopEnforcedRiskRefresh();
           // Stop all exchanges (primary and enabled)
           await exchangeManager.stopAll();
           process.exit(0);
@@ -2569,6 +2595,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
 
     stopListener();
     stopAliasSync();
+    stopEnforcedRiskRefresh();
 
     // Stop all exchanges (primary and enabled)
     await exchangeManager.stopAll();
@@ -2665,6 +2692,8 @@ export async function runSingleCommand(
 
   session.currentSymbol = symbol || config.defaultSymbol || 'BTCUSDT';
 
+  // the enforced-risk read overlaps the connect; the command awaits it
+  void refreshEnforcedRiskSettings();
   try {
     session = await connectToAccount(account, session, adapter);
   } catch (error) {
@@ -2754,6 +2783,7 @@ async function runSingleCommandJson(commandString: string, accountName?: string,
         if (!account) return fail('ACCOUNT_NOT_FOUND', `Account "${accountName || 'default'}" not found`);
 
         resolvedSymbol = session.currentSymbol = symbol || config.defaultSymbol || 'BTCUSDT';
+        void refreshEnforcedRiskSettings();
         try {
           session = await connectToAccount(account, session, adapter);
         } catch (error) {
@@ -2858,3 +2888,5 @@ onStorageOwnerChange(() => {
   }
   if (rlInstance && 'history' in rlInstance) rlInstance.history = loadHistory();
 });
+// a new login holds none of the previous user's enforced-risk reservations
+onStorageOwnerChange(() => resetCliEnforcedRiskLedgers());

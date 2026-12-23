@@ -46,6 +46,7 @@ const EXCHANGE_NAMES = [
   'bybitinverse',
   'bybitspot',
   'hyrotrader',
+  'paper',
   'coinbase',
   'coinbasespot',
   'cryptocom',

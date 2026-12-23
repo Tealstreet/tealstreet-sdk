@@ -12,6 +12,11 @@ import {
   type Balance,
 } from '@tealstreet/safe-cex/src/types';
 import type { ExchangeLike } from '../../types';
+import { LINEAR_BTCUSDT } from '@tealstreet/script-api-core/src/order/enforcedRisk.fixtures';
+import { DEFAULT_ENFORCED_RISK_MODE } from '@tealstreet/script-api-core/src/order/enforcedRiskSettings';
+import { resetCliEnforcedRiskLedgers } from '../../order/enforcedRisk/gate';
+import { setCliEnforcedRiskHost } from '../../order/enforcedRisk/host';
+import { cliLedgerOf } from '../../order/enforcedRisk/ledger';
 
 function pos(p: Partial<Position> = {}): Position {
   return {
@@ -503,5 +508,36 @@ describe('SwarmCommand — options (TEAL-426)', () => {
     const r = await new SwarmCommand().execute(ctx(['swarm', 'buy', '$1000', 'into', '3'], ex));
     expect(r.success).toBe(true);
     expect(ex.placeOrder).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('SwarmCommand under enforced risk mode (TEAL-471)', () => {
+  it('settles every gated rung by the venue answer: it prepares before reading placeOrder', async () => {
+    resetCliEnforcedRiskLedgers();
+    setCliEnforcedRiskHost({
+      readSettings: () => ({
+        status: 'known',
+        settings: { ...DEFAULT_ENFORCED_RISK_MODE, enabled: true },
+        plannedStops: { main: { BTCUSDT: { long: 59_000 } } },
+      }),
+      accountOf: () => 'main',
+      report: vi.fn(),
+    });
+    try {
+      const ex = makeExchange();
+      ex.store.markets = [{ ...LINEAR_BTCUSDT, reduceOnlyMarket: true }];
+      ex.store.loaded = { positions: true } as never;
+      ex.store.tickers = [{ symbol: 'BTCUSDT', last: 60_000, bid: 60_000, ask: 60_000 } as never];
+      const venue = ex.placeOrder as ReturnType<typeof vi.fn>;
+      const r = await new SwarmCommand().execute(ctx(['swarm', 'buy', '$300', 'into', '3'], ex));
+      expect(r.success).toBe(true);
+      expect(venue).toHaveBeenCalledTimes(3);
+      expect(venue.mock.calls.every(([order]) => order.stopLoss === 59_000)).toBe(true);
+      // each reservation carries its venue id: a send that bypassed the wrapper would hold none
+      expect(cliLedgerOf('main').sends.map((r) => r.venueOrderIds)).toEqual([['order-1'], ['order-1'], ['order-1']]);
+    } finally {
+      setCliEnforcedRiskHost(undefined);
+      resetCliEnforcedRiskLedgers();
+    }
   });
 });

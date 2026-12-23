@@ -55,6 +55,7 @@ mod store_frames;
 use managed_http::{HttpPacket, HttpPhaseOut};
 
 trait AnyEngine {
+    fn background_read_admission(&mut self, _now: f64, _token: u32, _expires_at: f64) {}
     #[cfg(feature = "address-nonce")]
     fn has_started(&self) -> bool {
         false
@@ -369,6 +370,13 @@ impl<V: Venue> AnyEngine for Engine<V> {
     ) -> Result<(), &'static str> {
         Engine::apply_public_feed(self, now, update)
     }
+    fn background_read_admission(&mut self, now: f64, token: u32, expires_at: f64) {
+        Engine::handle(
+            self,
+            now,
+            Event::BackgroundReadAdmission { token, expires_at },
+        );
+    }
     fn start(&mut self, now: f64) {
         Engine::start(self, now);
     }
@@ -456,6 +464,12 @@ impl safe_cex_venues::Visit for Boxed {
 #[derive(Serialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 enum ActionOut<'a> {
+    BackgroundRead {
+        token: u32,
+        weight: u32,
+        url: &'a Option<String>,
+        core: bool,
+    },
     #[cfg(feature = "address-nonce")]
     RetireAddressSetup {
         task: u64,
@@ -662,6 +676,17 @@ fn encode(actions: &[Action]) -> String {
                 credential: *credential,
                 scope: *scope,
                 outcome: *outcome,
+            },
+            Action::Notice(Notice::BackgroundRead {
+                token,
+                weight,
+                url,
+                core,
+            }) => ActionOut::BackgroundRead {
+                token: *token,
+                weight: *weight,
+                url,
+                core: *core,
             },
             Action::Notice(Notice::Deactivate) => ActionOut::Deactivate,
             Action::Notice(Notice::CommandError { command, message }) => ActionOut::CommandError {
@@ -1547,6 +1572,13 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = syncHostTime)]
     pub fn sync_host_time(&mut self, now: f64, utc: f64) -> bool {
         self.inner.sync_host_time(now, utc)
+    }
+
+    /// Issuance scheduling grants no network or mutation authority.
+    #[wasm_bindgen(js_name = backgroundReadAdmission)]
+    pub fn background_read_admission(&mut self, token: u32, expires_at: f64, now: f64) -> String {
+        self.inner.background_read_admission(now, token, expires_at);
+        self.flush()
     }
 
     pub fn start(&mut self, now: f64) -> String {
@@ -2515,6 +2547,7 @@ mod tests {
             "bybitspot",
             "bybitdemo",
             "hyrotrader",
+            "paper",
             "cryptocom",
             "kucoin",
             "kucoinspot",
@@ -2615,6 +2648,7 @@ mod tests {
                         "bybit",
                         "bybitinverse",
                         "bybitdemo",
+                        "paper",
                         "hyrotrader",
                         "bitget",
                         "bitgetinverse",
@@ -2643,7 +2677,13 @@ mod tests {
                 ),
                 income_history: !no_orders_or_income
                     && !any(
-                        &["bybitspot", "hyrotrader", "coinbase", "coinbasespot"],
+                        &[
+                            "bybitspot",
+                            "hyrotrader",
+                            "paper",
+                            "coinbase",
+                            "coinbasespot",
+                        ],
                         venue,
                     ),
                 fills_by_order_id: venue == "grvt",
@@ -2677,6 +2717,7 @@ mod tests {
                         "bybit",
                         "bybitinverse",
                         "bybitdemo",
+                        "paper",
                         "bitget",
                         "bitgetinverse",
                         "bitgetusdc",
@@ -2734,6 +2775,7 @@ mod tests {
                     &[
                         "bybit",
                         "bybitdemo",
+                        "paper",
                         "bybitinverse",
                         "bybitspot",
                         "hyrotrader",
@@ -2765,6 +2807,7 @@ mod tests {
                     &[
                         "bybit",
                         "bybitdemo",
+                        "paper",
                         "hyrotrader",
                         "bybitinverse",
                         "bybitspot",
@@ -2790,7 +2833,7 @@ mod tests {
                     _ => safe_cex_engine::PositionHistory::Unsupported,
                 },
                 closed_position_format: match venue {
-                    "bybit" | "bybitdemo" | "hyrotrader" | "bybitinverse" => {
+                    "bybit" | "bybitdemo" | "hyrotrader" | "paper" | "bybitinverse" => {
                         safe_cex_engine::ClosedPositionFormat::Bybit
                     }
                     "okx" | "okxeu" | "okxdemo" | "okxeudemo" => {
@@ -2815,6 +2858,7 @@ mod tests {
                         "bybitinverse",
                         "bybitspot",
                         "bybitdemo",
+                        "paper",
                         "hyrotrader",
                     ],
                     venue,
@@ -2856,10 +2900,13 @@ mod tests {
                 ) || any(&OKX, venue),
                 order_read_covers: any(
                     &[
+                        "apexomni",
+                        "asterdex",
                         "binance",
                         "binancepm",
                         "binanceinverse",
                         "binancespot",
+                        "binanceoptions",
                         "bingx",
                         "bitget",
                         "bitgetinverse",
@@ -2867,6 +2914,7 @@ mod tests {
                         "blofin",
                         "bybit",
                         "bybitdemo",
+                        "paper",
                         "bybitinverse",
                         "bybitspot",
                         "hyperliquid",
@@ -2900,6 +2948,7 @@ mod tests {
                         "binanceinverse",
                         "bybit",
                         "bybitdemo",
+                        "paper",
                         "bybitinverse",
                         "bitget",
                         "bitgetinverse",
@@ -2921,6 +2970,7 @@ mod tests {
                     &[
                         "bybit",
                         "bybitdemo",
+                        "paper",
                         "bybitinverse",
                         "cryptocom",
                         "grvt",
@@ -2994,9 +3044,10 @@ mod tests {
         // TEAL-488: the uncertain-placement fence reads `reduce_only_enforced`, the
         // published capability, so the two agree for every venue and order kind.
         use safe_cex_engine::model::{Market, OrderType, PlaceOrderOpts};
-        const ENFORCING: [&str; 11] = [
+        const ENFORCING: [&str; 12] = [
             "bybit",
             "bybitdemo",
+            "paper",
             "bybitinverse",
             "cryptocom",
             "grvt",
@@ -3032,6 +3083,7 @@ mod tests {
             "bybitspot",
             "bybitdemo",
             "hyrotrader",
+            "paper",
             "cryptocom",
             "kucoin",
             "kucoinspot",
