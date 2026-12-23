@@ -2,6 +2,8 @@
 //! the changes with [`Store::take_pending`] and writes them into the flush
 //! frame with [`Store::write`].
 use crate::fence::{Epoch, Stamp};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::model::FilledStopGroup;
 use crate::model::{
     Balance, CoinBalance, CurrencyBalance, Loaded, MarginType, Market, Order, OrderStatus,
     Position, StopTriggerType, Ticker,
@@ -15,6 +17,8 @@ use crate::order_read_cover::{Covers, OrderReadMark, OrderReadScope};
 use crate::wire::market_flag;
 use crate::wire::{self, FrameWriter, loaded_flag, section};
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
 
 /// Captured provider rows retain receive time, so snapshots do not freshen their age.
 type PublicMessageStats = std::collections::BTreeMap<(u8, String), (bool, bool, Option<f64>)>;
@@ -71,6 +75,8 @@ pub struct Store {
     ticker_revision: u64,
     ticker_by_symbol: HashMap<Box<str>, u32>,
     orders: Vec<Order>,
+    #[cfg(not(target_arch = "wasm32"))]
+    filled_stop_groups: Option<Arc<VecDeque<FilledStopGroup>>>,
     /// Broad late-ACK fence: every row change advances it. Kept separate from
     /// the snapshot fence by docs/plans/RUST_ORDER_FENCE_DOMAINS.md.
     orders_revision: u64,
@@ -88,6 +94,9 @@ pub struct Store {
     order_snapshot_epoch: Epoch,
     /// Which read the rows are as fresh as, and which reads may replace them.
     read_covers: Covers,
+    /// While `loaded.orders_stale`: when the stream closed or reopened, and the parts of the
+    /// account listed by reads sent since.
+    orders_gap: (f64, Vec<Box<str>>),
     #[cfg(feature = "repair-mutations")]
     snapshot_begins: u64,
     positions: Vec<Position>,
@@ -715,6 +724,23 @@ impl Store {
         &self.orders
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn filled_stop_groups(&self) -> Option<Arc<VecDeque<FilledStopGroup>>> {
+        self.filled_stop_groups.clone()
+    }
+
+    /// Publish venue-validated stop closures to native algo hosts.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_filled_stop_groups(&mut self, groups: VecDeque<FilledStopGroup>) {
+        if self.filled_stop_groups.as_deref() == Some(&groups)
+            || (groups.is_empty() && self.filled_stop_groups.is_none())
+        {
+            return;
+        }
+        self.filled_stop_groups = (!groups.is_empty()).then(|| Arc::new(groups));
+        self.changes.orders = true;
+    }
+
     pub fn order(&self, id: &str) -> Option<&Order> {
         self.orders.iter().find(|order| order.id == id)
     }
@@ -886,6 +912,20 @@ impl Store {
         I: IntoIterator<Item = OrderSnapshotToken>,
         F: FnOnce(&[Order]) -> Vec<Order>,
     {
+        self.commit_orders_snapshot_part(tokens, None, publish)
+    }
+
+    /// `commit_orders_snapshot` for a read of one part of the account (see `set_orders_part`).
+    pub fn commit_orders_snapshot_part<I, F>(
+        &mut self,
+        tokens: I,
+        part: Option<(&str, &[&str])>,
+        publish: F,
+    ) -> bool
+    where
+        I: IntoIterator<Item = OrderSnapshotToken>,
+        F: FnOnce(&[Order]) -> Vec<Order>,
+    {
         let mut any = false;
         for token in tokens {
             any = true;
@@ -897,18 +937,59 @@ impl Store {
             return false;
         }
         let orders = publish(&self.orders);
-        self.set_orders(orders);
+        match part {
+            Some(part) => self.set_orders_part(orders, Some(part)),
+            None => self.set_orders(orders),
+        }
         true
     }
 
-    #[cfg(all(test, feature = "order-locks"))]
-    pub(crate) fn account_read_cover(&self) -> Option<f64> {
+    /// Earliest request release time covered by the last complete account order read.
+    pub fn account_read_cover(&self) -> Option<f64> {
         self.read_covers.account()
     }
 
-    /// Every required order read has answered: orders are loaded, rows as they are.
+    /// Every required order read has answered: orders are loaded, rows as they are. Startup may
+    /// end on a failed read, so this never says that a stream gap has been read over.
     pub fn set_orders_loaded(&mut self) {
         self.set_loaded(|loaded| loaded.orders = true);
+    }
+
+    /// The private stream has a gap: a loaded order list may miss changes until every part of
+    /// the account has been listed again.
+    pub(crate) fn mark_orders_stale(&mut self, now: f64) {
+        self.orders_gap = (now, Vec::new());
+        self.set_loaded(|loaded| loaded.orders_stale = loaded.orders);
+    }
+
+    /// `part` of the account was listed whole since the gap; `account` names every part.
+    fn orders_relisted(&mut self, part: &str, account: &[&str]) {
+        if !self.loaded.orders_stale {
+            return;
+        }
+        let listed = &mut self.orders_gap.1;
+        if !listed.iter().any(|known| **known == *part) {
+            listed.push(part.into());
+        }
+        if account
+            .iter()
+            .all(|part| listed.iter().any(|known| **known == **part))
+        {
+            self.set_loaded(|loaded| loaded.orders_stale = false);
+        }
+    }
+
+    /// `set_orders` with rows that are not a whole new list: one `part` of the account (with
+    /// the names of all its parts), or `None` for rows kept after a failed or discarded read.
+    pub fn set_orders_part(&mut self, orders: Vec<Order>, part: Option<(&str, &[&str])>) {
+        let stale = self.loaded.orders_stale;
+        self.set_orders(orders);
+        if stale {
+            self.set_loaded(|loaded| loaded.orders_stale = true);
+            if let Some((part, account)) = part {
+                self.orders_relisted(part, account);
+            }
+        }
     }
 
     /// The row sequence a read released now records (`OrderReadMark::seq`).
@@ -968,6 +1049,25 @@ impl Store {
         (candidates, admission)
     }
 
+    #[cfg(feature = "order-locks")]
+    pub(crate) fn set_orders_read_token(
+        &mut self,
+        epoch: u64,
+        token: String,
+        symbols: Option<&[String]>,
+    ) -> bool {
+        self.read_covers
+            .set_token(epoch, token, symbols, self.clock)
+    }
+
+    #[cfg(feature = "order-locks")]
+    pub(crate) fn orders_coverage_revision(&self, symbol: Option<&str>) -> u64 {
+        symbol.map_or_else(
+            || self.read_covers.last_mutation(),
+            |symbol| self.read_covers.symbol_revision(symbol),
+        )
+    }
+
     /// Commit one read's rows for `scope`, atomically with the cover it proves.
     /// A symbol whose rows changed after the read was released keeps them, and
     /// the read proves nothing for it; an account scope committed after the
@@ -1023,7 +1123,14 @@ impl Store {
             self.changes.orders = true;
         }
         if complete {
-            self.set_loaded(|loaded| loaded.orders = true);
+            self.set_orders_loaded();
+        }
+        if let OrderReadScope::Account { key, account } = scope
+            && read.sent >= self.orders_gap.0
+            && refused.is_empty()
+            && unproven.is_empty()
+        {
+            self.orders_relisted(key, account);
         }
         Some(refused)
     }
@@ -1037,6 +1144,10 @@ impl Store {
     /// Frame ingest: a data source's snapshot replaces every account section,
     /// so they start empty and unloaded (markets and tickers stay).
     pub fn reset_account(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.filled_stop_groups = None;
+        }
         let before = std::mem::take(&mut self.orders);
         // Failed snapshots may leave candidates from an earlier reset. Bound
         // their combined list by the larger batch, never by the number of resets.
@@ -1069,6 +1180,7 @@ impl Store {
         self.hedged = false;
         self.loaded.balance = false;
         self.loaded.orders = false;
+        self.loaded.orders_stale = false;
         self.loaded.positions = false;
         self.loaded.positions_complete = false;
         self.changes.orders = true;
@@ -1090,7 +1202,10 @@ impl Store {
                 .chain(before.into_iter().map(|order| (clock, order))),
         );
         self.changes.orders = true;
-        self.set_loaded(|loaded| loaded.orders = true);
+        self.set_loaded(|loaded| {
+            loaded.orders = true;
+            loaded.orders_stale = false;
+        });
     }
 
     /// Insert or replace by id. A closed or canceled row stays, with its
@@ -1878,6 +1993,18 @@ impl Store {
             if self.read_covers.any() {
                 self.write_orders_read(w);
             }
+            for (token, account, symbols) in self.read_covers.causal_covers(self.clock) {
+                w.begin(section::ORDERS_READ_TOKEN);
+                w.proof_string(token);
+                w.u32(u32::from(account));
+                let mut symbols: Vec<_> = symbols.collect();
+                symbols.sort_unstable();
+                w.u32(symbols.len() as u32);
+                for symbol in symbols {
+                    w.proof_string(symbol);
+                }
+                w.end();
+            }
         }
         if changes.positions {
             self.write_positions(w);
@@ -1908,6 +2035,7 @@ impl Store {
                 (l.tickers, loaded_flag::TICKERS),
                 (l.positions, loaded_flag::POSITIONS),
                 (self.positions_complete(), loaded_flag::POSITIONS_COMPLETE),
+                (l.orders && l.orders_stale, loaded_flag::ORDERS_STALE),
             ]
             .iter()
             .filter(|(set, _)| *set)
@@ -2742,6 +2870,154 @@ mod tests {
                 sent,
                 epoch: 0,
             }
+        }
+
+        #[cfg(feature = "order-locks")]
+        #[test]
+        fn orders_read_token_requires_a_post_ask_commit() {
+            const TOKEN: &str = "01234567-89ab-4def-8123-456789abcdef-000000000002";
+            let mut store = Store::default();
+            let before_ask = release(&store, 2_999.);
+            store.set_orders_read_token(1, TOKEN.to_owned(), None);
+            assert_eq!(
+                store.commit_orders_read(before_ask, ACCOUNT, |_| true, vec![], &[]),
+                Some(vec![])
+            );
+            assert!(
+                store
+                    .read_covers
+                    .causal_covers(store.clock)
+                    .next()
+                    .is_none()
+            );
+
+            let after_ask = OrderReadMark {
+                epoch: 1,
+                ..release(&store, 3_000.)
+            };
+            let btc = OrderReadScope::Symbols(&["BTC"]);
+            assert_eq!(
+                store.commit_orders_read(after_ask, btc, |_| false, vec![], &[]),
+                Some(vec![])
+            );
+            let (token, account, symbols) =
+                store.read_covers.causal_covers(store.clock).next().unwrap();
+            assert_eq!(token, TOKEN);
+            assert!(!account);
+            assert_eq!(symbols.collect::<Vec<_>>(), ["BTC"]);
+        }
+
+        #[cfg(feature = "order-locks")]
+        #[test]
+        fn stream_removal_publishes_orders_without_the_read_token() {
+            let mut store = Store::default();
+            store.set_orders_read_token(
+                1,
+                "01234567-89ab-4def-8123-456789abcdef-000000000002".into(),
+                None,
+            );
+            let read = OrderReadMark {
+                epoch: 1,
+                ..release(&store, 1.)
+            };
+            store.commit_orders_read(read, ACCOUNT, |_| true, vec![row("stop", "BTC")], &[]);
+
+            let drained_sections = |store: &mut Store| {
+                let pending = store.take_pending();
+                let mut writer = FrameWriter::new(Vec::new(), 2.);
+                store.write(&pending, &mut writer);
+                crate::wire::sections(&writer.finish())
+                    .map(|(kind, _)| kind)
+                    .filter(|kind| *kind != section::STRINGS)
+                    .collect::<Vec<_>>()
+            };
+            assert!(drained_sections(&mut store).contains(&section::ORDERS_READ_TOKEN));
+            store.remove_orders(&["stop"]);
+            let delta = drained_sections(&mut store);
+            assert!(store.orders().is_empty());
+            assert!(delta.contains(&section::ORDERS));
+            assert!(delta.contains(&section::ORDERS_READ));
+            assert!(!delta.contains(&section::ORDERS_READ_TOKEN));
+
+            store.reset_account();
+            let read = OrderReadMark {
+                epoch: 2,
+                ..release(&store, 3.)
+            };
+            store.commit_orders_read(read, ACCOUNT, |_| true, vec![], &[]);
+            assert!(!drained_sections(&mut store).contains(&section::ORDERS_READ_TOKEN));
+        }
+
+        #[cfg(feature = "order-locks")]
+        #[test]
+        fn a_new_namespace_keeps_an_older_in_flight_symbols_proof() {
+            const BTC: &str = "01234567-89ab-4def-8123-456789abcdef-000000000001";
+            const ETH: &str = "11234567-89ab-4def-8123-456789abcdef-000000000001";
+            let mut store = Store::default();
+            assert!(store.set_orders_read_token(1, BTC.into(), Some(&["BTC".into()])));
+            let btc = OrderReadMark {
+                epoch: 1,
+                ..release(&store, 1.)
+            };
+            assert!(store.set_orders_read_token(2, ETH.into(), Some(&["ETH".into()])));
+            store.commit_orders_read(
+                btc,
+                OrderReadScope::Symbols(&["BTC"]),
+                |_| true,
+                vec![],
+                &[],
+            );
+            assert!(!store.set_orders_read_token(2, ETH.into(), None));
+            let later_btc = OrderReadMark {
+                epoch: 2,
+                ..release(&store, 2.)
+            };
+            store.commit_orders_read(
+                later_btc,
+                OrderReadScope::Symbols(&["BTC"]),
+                |_| true,
+                vec![],
+                &[],
+            );
+            assert_eq!(store.read_covers.causal_covers(store.clock).count(), 1);
+            let eth = OrderReadMark {
+                epoch: 2,
+                ..release(&store, 2.)
+            };
+            store.commit_orders_read(
+                eth,
+                OrderReadScope::Symbols(&["ETH"]),
+                |_| true,
+                vec![],
+                &[],
+            );
+            let covers: Vec<_> = store
+                .read_covers
+                .causal_covers(store.clock)
+                .map(|(token, _, symbols)| (token, symbols.collect::<Vec<_>>()))
+                .collect();
+            assert_eq!(covers.len(), 2);
+            assert_eq!(covers[0], (ETH, vec!["ETH"]));
+            assert_eq!(covers[1], (BTC, vec!["BTC"]));
+            drop(covers);
+
+            let account = OrderReadMark {
+                epoch: 2,
+                ..release(&store, 3.)
+            };
+            store.commit_orders_read(account, ACCOUNT, |_| true, vec![], &[]);
+            let (token, account, symbols) =
+                store.read_covers.causal_covers(store.clock).next().unwrap();
+            assert_eq!(token, ETH);
+            assert!(!account);
+            assert_eq!(symbols.collect::<Vec<_>>(), ["ETH"]);
+            assert!(
+                store
+                    .read_covers
+                    .causal_covers(4. * crate::engine::ORDERS_REFRESH_DEADLINE_MS)
+                    .next()
+                    .is_none()
+            );
         }
 
         fn ids(store: &Store) -> Vec<&str> {
@@ -4130,6 +4406,81 @@ mod tests {
             last_update: None,
         }]);
         store
+    }
+
+    /// TEAL-933: part of the account, a failed read or a read sent before the gap ends nothing.
+    #[test]
+    fn stale_orders_clear_only_once_every_part_is_listed_after_the_gap() {
+        const ACCOUNT: &[&str] = &["regular", "stop"];
+        let mut store = Store::default();
+        store.set_orders(Vec::new());
+        store.mark_orders_stale(10.);
+        store.set_orders_loaded();
+        store.set_orders_part(Vec::new(), None);
+        store.set_orders_part(Vec::new(), Some(("stop", ACCOUNT)));
+        store.set_orders_part(Vec::new(), Some(("stop", ACCOUNT)));
+        assert!(store.loaded().orders_stale);
+        store.mark_orders_stale(20.);
+        store.set_orders_part(Vec::new(), Some(("regular", ACCOUNT)));
+        assert!(
+            store.loaded().orders_stale,
+            "a new gap forgets earlier parts"
+        );
+        store.set_orders_part(Vec::new(), Some(("stop", ACCOUNT)));
+        assert!(!store.loaded().orders_stale);
+
+        store.mark_orders_stale(30.);
+        let mut read = |sent: f64, key: &str, unproven: &[String]| {
+            let mark = OrderReadMark {
+                seq: store.order_read_sequence(),
+                sent,
+                epoch: 0,
+            };
+            let scope = OrderReadScope::Account {
+                key,
+                account: ACCOUNT,
+            };
+            store.commit_orders_read(mark, scope, |_| true, Vec::new(), unproven);
+            store.loaded().orders_stale
+        };
+        assert!(read(30., "regular", &[]));
+        assert!(read(29., "stop", &[]), "sent before the gap");
+        assert!(read(31., "stop", &[String::new()]), "partly unreadable");
+        assert!(read(31., "stop", &["BTC".into()]), "an unreadable market");
+        assert!(!read(31., "stop", &[]));
+    }
+
+    /// A market that changed while the list was out keeps its old rows, so a stop only the list
+    /// showed is still missing.
+    #[test]
+    fn a_list_refused_for_one_market_leaves_orders_stale() {
+        const ACCOUNT: &[&str] = &["all"];
+        let mut store = Store::default();
+        store.set_orders(Vec::new());
+        store.mark_orders_stale(10.);
+        let read = |store: &mut Store, seq: u64| {
+            let mark = OrderReadMark {
+                seq,
+                sent: 11.,
+                epoch: 0,
+            };
+            let scope = OrderReadScope::Account {
+                key: "all",
+                account: ACCOUNT,
+            };
+            let rows = vec![snapshot_order("pushed"), snapshot_order("stop")];
+            store.commit_orders_read(mark, scope, |_| true, rows, &[])
+        };
+        let sent = store.order_read_sequence();
+        store.upsert_order(snapshot_order("pushed"));
+        assert_eq!(
+            read(&mut store, sent).as_deref(),
+            Some(&["BTC/USDT".to_owned()][..])
+        );
+        assert!(store.order("stop").is_none() && store.loaded().orders_stale);
+        let sent = store.order_read_sequence();
+        assert_eq!(read(&mut store, sent).as_deref(), Some(&[][..]));
+        assert!(store.order("stop").is_some() && !store.loaded().orders_stale);
     }
 
     #[test]

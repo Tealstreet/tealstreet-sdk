@@ -51,6 +51,18 @@ pub trait PreparedHttp: Send + fmt::Debug {
 pub trait BoundHttp: Send + fmt::Debug {
     fn ready(&self) -> bool;
     fn dispatch(self: Box<Self>, events: Events) -> AbortHandle;
+
+    /// Carry command authority to the last controllable send for deferred transports.
+    fn dispatch_with_fence(
+        self: Box<Self>,
+        events: Events,
+        fence: Option<crate::CommandFence>,
+    ) -> Option<AbortHandle> {
+        if fence.as_ref().is_some_and(|check| check().is_err()) {
+            return None;
+        }
+        Some(self.dispatch(events))
+    }
 }
 
 struct Prepared {
@@ -105,6 +117,9 @@ struct Bound {
     arms: bool,
     bans: &'static Table,
     guard: Option<super::IoGuard>,
+    /// An unmanaged request has no release claim, so its fence refusal is typed not sent.
+    managed: bool,
+    fence_refusal: std::sync::Arc<std::sync::OnceLock<&'static str>>,
     venue: Option<std::sync::Arc<str>>,
     report_user: Option<crate::report::ReportUser>,
 }
@@ -454,6 +469,8 @@ impl PreparedHttp for Prepared {
             arms,
             bans: self.bans,
             guard: self.guard.clone(),
+            managed: self.managed,
+            fence_refusal: Default::default(),
             venue: self.venue.clone(),
             report_user: self.report_user.clone(),
         }))
@@ -469,6 +486,29 @@ impl BoundHttp for Bound {
         Instant::now() < self.deadline
             && before_engine_deadline(self.engine_deadline_ms)
             && super::io_allowed(&self.guard)
+    }
+
+    fn dispatch_with_fence(
+        mut self: Box<Self>,
+        events: Events,
+        fence: Option<crate::CommandFence>,
+    ) -> Option<AbortHandle> {
+        if let Some(check) = fence {
+            if check().is_err() {
+                return None;
+            }
+            let account_guard = self.guard.take();
+            let refusal = self.fence_refusal.clone();
+            self.guard = Some(std::sync::Arc::new(move || {
+                super::io_allowed(&account_guard)
+                    && check()
+                        .inspect_err(|message| {
+                            let _ = refusal.set(message);
+                        })
+                        .is_ok()
+            }));
+        }
+        Some(self.dispatch(events))
     }
 
     fn dispatch(self: Box<Self>, events: Events) -> AbortHandle {
@@ -488,6 +528,8 @@ impl BoundHttp for Bound {
             arms,
             bans,
             guard,
+            managed,
+            fence_refusal,
             venue,
             report_user,
         } = *self;
@@ -562,7 +604,11 @@ impl BoundHttp for Bound {
                 venue.as_deref(),
                 report_user.as_ref(),
             );
-            let _ = events.send(HostEvent::HttpFailed(request, error));
+            // Every guard refusal precedes the send, so nothing reached the venue.
+            let _ = events.send(match fence_refusal.get() {
+                Some(message) if !managed => HostEvent::HttpNotSent(request, message),
+                _ => HostEvent::HttpFailed(request, error),
+            });
         })
         .abort_handle()
     }
@@ -815,6 +861,90 @@ mod tests {
                 .unwrap()
                 .contains("/private/order")
         );
+    }
+
+    #[tokio::test]
+    async fn expired_command_fence_stops_a_scheduled_native_http_send() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (url, server) = answer_once("200 OK", "ok").await;
+        let transport = NetworkTransport::new().with_io_guard(Arc::new(|| true));
+        let packet = request(&url);
+        let bound = transport
+            .prepare_http(packet.clone(), RoutingIntent::Primary)
+            .await
+            .unwrap()
+            .bind(packet)
+            .unwrap();
+        let expired = Arc::new(AtomicBool::new(false));
+        let gate = expired.clone();
+        let fence = Arc::new(move || {
+            if gate.load(Ordering::Acquire) {
+                Err("deadline expired")
+            } else {
+                Ok(())
+            }
+        });
+        let (events, mut replies) = mpsc::unbounded_channel();
+
+        assert!(bound.dispatch_with_fence(events, Some(fence)).is_some());
+        expired.store(true, Ordering::Release);
+
+        let event = tokio::time::timeout(Duration::from_secs(2), replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(event, HostEvent::HttpFailed(_, _)));
+        assert!(!server.is_finished());
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    /// `passes` counts the checks that still allow the write: none refuses the handoff,
+    /// one lets it be scheduled and refuses the send itself.
+    #[tokio::test]
+    async fn an_unmanaged_write_refused_by_its_fence_is_typed_not_sent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for passes in [0, 1, usize::MAX] {
+            let (url, server) = answer_once("200 OK", "ok").await;
+            let checks = Arc::new(AtomicUsize::new(0));
+            let seen = checks.clone();
+            let fence: crate::CommandFence = Arc::new(move || {
+                if seen.fetch_add(1, Ordering::SeqCst) < passes {
+                    Ok(())
+                } else {
+                    Err("deadline expired")
+                }
+            });
+            let (events, mut replies) = mpsc::unbounded_channel();
+            let packet = request(&url);
+            let id = packet.id;
+            NetworkTransport::new().request_account(
+                packet,
+                None,
+                RequestClass::OrderWrite,
+                false,
+                Some(fence),
+                events,
+            );
+            let event = tokio::time::timeout(Duration::from_secs(2), replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if passes == usize::MAX {
+                assert!(matches!(event, HostEvent::HttpStart { status: 200, .. }));
+                assert!(server.await.unwrap().contains("/private/order"));
+                continue;
+            }
+            assert!(
+                matches!(event, HostEvent::HttpNotSent(request, "deadline expired") if request == id),
+                "{passes}"
+            );
+            assert!(replies.recv().await.is_none(), "one terminal event");
+            assert!(!server.is_finished());
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+        }
     }
 
     #[tokio::test]

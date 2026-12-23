@@ -198,6 +198,16 @@ pub struct Order {
     pub extra: Option<OrderExtra>,
 }
 
+impl Order {
+    /// Attached to another order, so not the position's own stop. A venue can name a group as the parent of a
+    /// stop that stands alone, and marks that stop (Orderly, TEAL-936).
+    pub fn is_attached(&self) -> bool {
+        self.parent_id.is_some()
+            && self.extra.as_ref().and_then(|extra| extra.stop_scope)
+                != Some(OrderStopScope::Standalone)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrderExtra {
@@ -783,6 +793,33 @@ pub enum AutoStopNoneReason {
 #[serde(rename_all = "camelCase")]
 pub struct AutoStopNone {
     pub reason: AutoStopNoneReason,
+    /// TS: blockedBy. Why no stop fits, on `noFit` and `pastMaxLoss` (TEAL-736); `None` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<AutoStopBlock>,
+    /// TS `minStopDistancePct`, from `autoStopOpening` on `noFit` only: the add floor alone kept
+    /// every whole lot out, as more fit without it (TEAL-844).
+    #[serde(
+        default,
+        rename = "minStopDistancePct",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub min_stop_distance_percent: Option<f64>,
+}
+
+/// TS: EnforcedRiskAutoStopBlock. What keeps the stop from sitting nearer: one tick past the
+/// market, or past the deepest entry on the side (a resting one or the order's own leg).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoStopBlock {
+    pub kind: AutoStopBlockKind,
+    pub price: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AutoStopBlockKind {
+    Market,
+    Entry,
 }
 
 /// TS: EnforcedRiskAutoStopRefused, without the tag.
@@ -791,6 +828,15 @@ pub struct AutoStopNone {
 pub struct AutoStopRefused {
     pub price: f64,
     pub reason: Refusal,
+    /// TS `minStopDistancePct`, from `autoStopOpening` only: the trade is over its max loss at the
+    /// add floor's own price, and the smallest size fits without the floor (TEAL-844). The host
+    /// still decides the order at `price` on the real book; only a refusal there is the floor's.
+    #[serde(
+        default,
+        rename = "minStopDistancePct",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub min_stop_distance_percent: Option<f64>,
 }
 
 /// TS: EnforcedRiskAutoStop.
@@ -821,7 +867,12 @@ pub struct AutoStopOpeningAt {
     pub legs: Vec<Leg>,
     pub requested_size: f64,
     pub sent_size: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// TS `minStopDistancePct`: present only when the floor lowered the admitted whole lots.
+    #[serde(
+        default,
+        rename = "minStopDistancePct",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub min_stop_distance_percent: Option<f64>,
 }
 

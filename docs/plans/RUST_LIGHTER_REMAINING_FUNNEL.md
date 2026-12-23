@@ -221,7 +221,8 @@ Core/nonce fit is CLEAR from codex-uufub4 at 42293b511fd against fff73624e85:
 retain engine::nonce::VenueCounter<MAX_SAFE>, ticket/seed/take/invalidate and
 the issued (Transaction, u64) through TxRecipe re-preparation. Only exact fresh
 nextNonce DATA seeds the captured original SeedTicket; stale and duplicate
-DATA is refused. The one-reseed budget belongs to the original job. There is
+DATA is refused. The one-reseed budget belongs to the original job (since
+TEALSTREET-NEXT-FC5: to each transaction of that job; see the venue README). There is
 no reviewed P5 seeded-counter API in clock-based dispatchNonceClaim, so this
 consumer does not enable dispatch-nonce or import its clock maxima/repair
 budget. A second 21104 or failed seed explicitly calls fail_plan; permission

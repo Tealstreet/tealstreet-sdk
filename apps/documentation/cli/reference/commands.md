@@ -140,6 +140,10 @@ by hand as `cancel stops; stop $entry` does not do the same thing: `cancel
 stops` means "everything that is not a limit or a market", which includes every
 rung of a TP ladder.
 
+**If cancelling an old stop fails, `be` still tries to place the new one.** It then
+reports an error that says whether the new stop was placed and which old stops
+are still listed as open, so check those before running it again.
+
 **If you are underwater, `be` warns you.** Break-even on a losing position sits
 on the far side of the market, so the order becomes a reduce-only take-profit
 rather than a stop — and the stop it replaced has already been cancelled. The
@@ -322,6 +326,9 @@ background task — list with [`chasers`](#chasers), kill with `kill <id>`.
 | `chase buy $100 to 49500` / `to $50` | Same, abs / dollar form                       |
 | `chase cancel`                       | Stop newest active chaser + cancel rest order |
 | `chase cancel keep`                  | Stop chaser but leave the order in book       |
+
+If Phemex refuses a cancel because trading is busy, the CLI shows the affected
+order IDs. Check Open Orders and cancel any that are still resting.
 
 Source: `ChaseCommand.ts`.
 
@@ -723,6 +730,9 @@ Stops monitors, listener, exchanges, then `process.exit(0)`.
 | `account enable --all`           | Start streaming for every account  |
 | `account disable acc1` / `--all` | Stop streaming                     |
 
+Disabling a Phemex account stops its scheduled TWAPs and blocks new orders
+while the CLI finishes chaser cleanup. Check any orders named in a warning.
+
 Source: `AccountCommand.ts`.
 
 ### `accounts` &nbsp; _(alias `config`)_
@@ -844,7 +854,7 @@ quirks.
 ## Listener subsystem &nbsp; _(standalone-only)_
 
 Detailed in [Operations → Listener](../operations/listener.md) and
-[Hooks & webhooks](../operations/hooks-and-webhooks.md). Listed here:
+[Local hooks](../operations/hooks-and-webhooks.md). Listed here:
 
 - `hook` / `hooks` / `hook create` / `hook revoke` / `hook rotate` / `hook show`
 - `clients` / `clients list` / `clients revoke`
