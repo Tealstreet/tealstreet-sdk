@@ -12,7 +12,7 @@ import {
 } from '@tealstreet/safe-cex/src/types';
 import { DEFAULT_AMOUNT_PRECISION } from '@tealstreet/utils/src/currency/currencyUtils';
 import { assertNativeReduceAmount, nativeAmountRules, sameNativeAmount } from './nativeAmountRules';
-import { venueUsesBaseAmountRails } from './orderPricing';
+import { isStopLikeOrderType, venueUsesBaseAmountRails } from './orderPricing';
 import { ScriptValidationError } from './ScriptValidationError';
 
 // MEXC's named policy converts every contract size, including DOGE's 100 base units.
@@ -84,11 +84,14 @@ export const downSizeReduceOrder = (
   {
     exchangeName,
     locksPositionSize = false,
+    bitgetAccountMode,
     onLocked,
   }: {
     exchangeName?: string;
-    /** `reduceOrdersLockPositionSize`: resting close orders hold position size at the venue. */
+    /** `reduceOrdersLockPositionSize`: resting reduce-only limits hold position size at the venue. */
     locksPositionSize?: boolean;
+    /** The exchange's detected mode. Classic holds size for sized stops too; undetected counts as unified. */
+    bitgetAccountMode?: 'classic' | 'uta';
     /** Told when held size, not the position, cut the order. */
     onLocked?: (lock: ReduceOrderLock) => void;
   } = {},
@@ -122,8 +125,11 @@ export const downSizeReduceOrder = (
     o.side === order.side &&
     (o.status === OrderStatus.Open || o.status === OrderStatus.Creating);
 
-  // Close orders the venue holds size for, at any price: reduce-only limits and sized plans.
-  const holding = locksPositionSize ? orders.filter((o) => resting(o) && o.reduceOnly && unfilled(o) > 0) : [];
+  // Close orders the venue holds size for, at any price. A unified Bitget account freezes nothing for stops and
+  // take profits (TEAL-1090); Classic holds sized ones like reduce-only limits.
+  const stopsHoldSize = bitgetAccountMode === 'classic';
+  const holds = (o: Order) => o.reduceOnly && unfilled(o) > 0 && (stopsHoldSize || !isStopLikeOrderType(o.type));
+  const holding = locksPositionSize ? orders.filter((o) => resting(o) && holds(o)) : [];
   const locked = heldSize(holding);
   const free = position.contracts - locked;
   if (holding.length > 0 && roundToNearestMultiple(Math.max(0, free), precision) <= 0) {

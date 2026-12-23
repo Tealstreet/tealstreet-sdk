@@ -42,6 +42,11 @@ favourable move, stops and trailing stops on an adverse one; a close order of
 unknown direction (`Conditional`, an in-flight market) is added outright.
 Summing them refused closing the unprotected half of a position whose TP and
 SL each covered the other half (AGT-44).
+**Sized TP/SL hold size on Bitget Classic only** (the
+exchange's detected `bitgetAccountMode`). A unified account freezes
+nothing for them, checked live (TEAL-1090), while resting reduce-only limits
+freeze size there too. An undetected mode counts no stops: counting them refused
+every close of a position with two stops.
 A whole-position TP/SL reaches here with amount 0 (the Bitget venue maps it so)
 and holds nothing; keep `unfilled(o) > 0` in the holding filter (AGT-70).
 

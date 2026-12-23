@@ -153,6 +153,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       // correct — just less current.
       restingOrders: host.readRestingOrders?.(account) ?? host.getStore(account)?.orders ?? EMPTY,
       ticker: findTicker(order.symbol, account),
+      bitgetAccountMode: exchange?.bitgetAccountMode,
     });
   };
 

@@ -2,7 +2,7 @@ import type { ExchangeLike } from '../types';
 
 import { describe, expect, it } from 'vitest';
 
-import { OrderSide, OrderType } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { nativeCloseSize, prepareCliAmendPrice, prepareCliOrder } from './prepareCliOrder';
 
 /**
@@ -342,5 +342,42 @@ describe('unknown close sizing', () => {
   });
   it('refuses when neither quantity is known', () => {
     expect(() => nativeCloseSize(exchange, { symbol: 'BTCUSDT', contracts: NaN })).toThrow(/unknown/i);
+  });
+});
+
+// TEAL-1090: a unified account holds no size for stops; Classic does, and only the exchange handle knows which it is.
+describe('a Bitget close beside a full-size stop', () => {
+  const close = (bitgetAccountMode?: 'classic' | 'uta') =>
+    prepareCliOrder(
+      exchange({
+        name: 'bitget',
+        bitgetAccountMode,
+        store: {
+          ...exchange().store,
+          positions: [{ symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 1 }],
+          orders: [
+            {
+              id: 'sl',
+              symbol: 'BTCUSDT',
+              type: OrderType.StopLoss,
+              side: OrderSide.Sell,
+              price: 50_000,
+              amount: 1,
+              filled: 0,
+              status: OrderStatus.Open,
+              reduceOnly: true,
+            },
+          ],
+        } as never,
+      }),
+      { symbol: 'BTCUSDT', side: OrderSide.Sell, type: OrderType.Market, amount: 1, reduceOnly: true },
+    );
+
+  it.each(['uta', undefined] as const)('sends the full size when the mode is %s', (mode) => {
+    expect(close(mode).amount).toBe(1);
+  });
+
+  it('refuses on a detected Classic account', () => {
+    expect(() => close('classic')).toThrow('reserved by 1 open close order; cancel them first');
   });
 });
