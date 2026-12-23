@@ -526,7 +526,7 @@ export class ChaseCommand extends TradingBaseCommand {
         }
       }
       if (chaserIds.length === 0) {
-        return this.error('No chasers started');
+        return this.failure(new Error('No chasers started'));
       }
       return this.formatStartMessage(ctx, chaserIds, startedSymbols);
     }
@@ -554,7 +554,7 @@ export class ChaseCommand extends TradingBaseCommand {
         }
       }
       if (chaserIds.length === 0) {
-        return this.error('No chasers started');
+        return this.failure(new Error('No chasers started'));
       }
       return this.formatStartMessage(ctx, chaserIds, startedSymbols);
     }
@@ -563,7 +563,7 @@ export class ChaseCommand extends TradingBaseCommand {
     const id = await spawn(ctx.symbol, args[2]);
     if (id) chaserIds.push(id);
     if (chaserIds.length === 0) {
-      return this.error('No chasers started');
+      return this.failure(new Error('No chasers started'));
     }
     return this.formatStartMessage(ctx, chaserIds, [ctx.symbol]);
   }

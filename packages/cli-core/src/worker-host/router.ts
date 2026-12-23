@@ -1,5 +1,7 @@
 import type { Exchange } from '@tealstreet/safe-cex/src/exchanges/base';
 import { executeCommand, type ExecuteResult } from '../commands/CommandExecutor';
+import type { CommandOutcome } from '@tealstreet/safe-cex/src/commandOutcome';
+import { combineOutcomes, outcomeOf } from '../order/orderOutcome';
 import { WorkerPlatformAdapter } from './WorkerPlatformAdapter';
 
 /**
@@ -64,9 +66,12 @@ export const routeCommands = async (exchange: Exchange, symbol: string, commands
     .filter((cmd) => cmd.length > 0);
 
   let lastResult: ExecuteResult | undefined;
+  // The reply is the last step's, but its outcome must not deny what an earlier step did.
+  let earlier: CommandOutcome = 'notSent';
   for (const command of commands) {
     if (command.startsWith('@')) {
       // Parallel execution - fire and forget
+      earlier = 'unknown';
       commandRouter(exchange, symbol, command.slice(1), reqId).catch((e) => {
         exchange.emitter.emit('exec-log', {
           message: `Error in parallel command: ${(e as Error).message}`,
@@ -75,6 +80,7 @@ export const routeCommands = async (exchange: Exchange, symbol: string, commands
       });
     } else {
       // Sequential execution - wait for completion
+      if (lastResult?.handled) earlier = combineOutcomes([earlier, outcomeOf(lastResult)]);
       lastResult = await commandRouter(exchange, symbol, command, reqId);
       if (reqId === undefined && lastResult.handled && lastResult.success === false && !lastResult.errorReported) {
         exchange.emitter.emit('exec-log', {
@@ -104,7 +110,13 @@ export const routeCommands = async (exchange: Exchange, symbol: string, commands
     };
     if (lastResult?.success !== undefined) payload.success = lastResult.success;
     if (lastResult?.error !== undefined) payload.error = lastResult.error;
-    if (lastResult?.errorDetails !== undefined) payload.errorDetails = lastResult.errorDetails;
+    if (lastResult?.errorDetails !== undefined) {
+      const { errorDetails } = lastResult;
+      payload.errorDetails =
+        errorDetails.outcome === undefined
+          ? errorDetails
+          : { ...errorDetails, outcome: combineOutcomes([earlier, errorDetails.outcome]) };
+    }
     if (lastResult?.errorReported !== undefined) payload.errorReported = lastResult.errorReported;
     if (lastResult?.data !== undefined) payload.data = lastResult.data;
     exchange.emitter.emit('exec-result', payload);

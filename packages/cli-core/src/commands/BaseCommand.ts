@@ -55,16 +55,14 @@ export abstract class BaseCommand implements Command {
     return { success: true, message, data };
   }
 
-  /**
-   * Helper: Create an error result
-   */
+  /** Helper: a refusal BEFORE anything was sent, which `retry` may repeat; otherwise use `failure` */
   protected error(error: string): CommandResult {
-    return { success: false, error };
+    return { success: false, error, errorDetails: { message: error, outcome: 'notSent' } };
   }
 
-  /** Helper: a failure of several requests, with what is known about each */
-  protected failure(error: Error): CommandResult {
-    return { success: false, error: error.message, errorDetails: serializeCommandError(error) };
+  /** Helper: a failure after sending began, with what is known about it */
+  protected failure(error: unknown, message = (error as Error).message): CommandResult {
+    return { success: false, error: message, errorDetails: { ...serializeCommandError(error), message } };
   }
 
   protected parseOrderNumber(token: string | undefined): number {

@@ -919,6 +919,27 @@ describe('position close hook and id-targeted close', () => {
     expect(f.writes.at(-1)).toMatchObject({ ok: true, orderIds: ['accepted'] });
   });
 
+  it.each([
+    ['notSent', 'rejected'],
+    ['rejected', 'rejected'],
+    ['unknown', 'unknown'],
+  ])('a later leg that failed as %s never denies the close already sent', async (own, outcome) => {
+    const f = fakeHost({ getStore: book as never });
+    const failure = Object.assign(new Error('no'), { venueCode: '110', outcome: own });
+    f.placeOrder.mockResolvedValueOnce(['accepted']).mockRejectedValueOnce(failure);
+    const error = await createCoreAdapter(f.host)
+      .closePosition({ symbol: 'BTCUSDT' }, 'main')
+      .catch((thrown: unknown) => thrown);
+    expect(error).toMatchObject({
+      message: 'no (Orders already sent: accepted)',
+      partialOrderIds: ['accepted'],
+      partialOrderCount: 1,
+      venueCode: '110',
+      cause: failure,
+      outcome,
+    });
+  });
+
   it('propagates an unknown send outcome once, retaining earlier ids in the audit', async () => {
     const failure = new Error('unknown outcome');
     const f = fakeHost({

@@ -341,3 +341,113 @@ fn the_time_limit_keeps_what_was_accepted_and_names_what_was_never_sent() {
     );
     assert_eq!(outcome(&p), "unknown");
 }
+
+/// Both sides of one symbol, with a stop on the long.
+fn hedged(command: &str, long_only: bool, replies: Vec<Reply>) -> Port {
+    let mut p = port("long");
+    let long = position("BTCUSDT", "long");
+    p.store["positions"] = if long_only {
+        json!([long])
+    } else {
+        json!([long, position("BTCUSDT", "short")])
+    };
+    p.store["orders"] = json!([{"id":"old","symbol":"BTCUSDT","status":"open","type":"stop_market","side":"sell","price":900,"amount":0}]);
+    let mut e = Exec::default();
+    e.handle(
+        &json!({"symbol":"BTCUSDT","command":command,"reqId":"r"}),
+        &mut p,
+    );
+    for (index, reply) in replies.into_iter().enumerate() {
+        let token = p.calls[index].0;
+        e.complete(token, reply, &mut p);
+    }
+    p
+}
+#[test]
+fn a_two_sided_close_never_reads_as_not_sent_once_one_side_went_through() {
+    let p = hedged(
+        "close",
+        false,
+        vec![placed("real-1"), failed("no", "notSent")],
+    );
+    assert_eq!(outcome(&p), "rejected");
+    assert_eq!(
+        error(&p),
+        "Closing: BTCUSDT long (order IDs real-1). Not closed: BTCUSDT short (no)."
+    );
+}
+#[test]
+fn a_break_even_never_reads_as_not_sent_once_the_old_stop_was_cancelled() {
+    for (cancel, place, expected) in [
+        (Ok(Value::Null), "notSent", "rejected"),
+        (Ok(Value::Null), "rejected", "rejected"),
+        (Ok(Value::Null), "unknown", "unknown"),
+        (failed("no", "notSent"), "notSent", "notSent"),
+        // Part of this refused cancel did take effect.
+        (
+            Err(
+                json!({"message":"no","outcome":"rejected","elements":[{"index":0,"status":"applied","effect":"cancel","targetOrderId":"old"}]}),
+            ),
+            "notSent",
+            "unknown",
+        ),
+    ] {
+        let p = hedged("be", true, vec![cancel, failed("no stop", place)]);
+        assert_eq!(outcome(&p), expected, "{place}: {}", result(&p));
+    }
+}
+#[test]
+fn a_command_refused_before_any_request_is_proven_not_sent() {
+    let long = "x".repeat(20_000_000);
+    for command in [
+        "buy",
+        "nuke sideways",
+        "close long short",
+        "be NOPE",
+        long.as_str(),
+    ] {
+        let p = hedged(command, false, vec![]);
+        assert!(p.calls.is_empty());
+        assert_eq!(outcome(&p), "notSent", "{}", result(&p));
+        assert_eq!(result(&p)["errorDetails"]["message"], result(&p)["error"]);
+    }
+}
+#[test]
+fn a_chain_never_reads_as_not_sent_once_an_earlier_step_went_out() {
+    let bad = "be NOPE";
+    for (chain, replies, expected) in [
+        (format!("{bad}; {bad}"), vec![], "notSent"),
+        (format!("wait 1s; {bad}"), vec![Ok(Value::Null)], "notSent"),
+        (format!("buy $100; {bad}"), vec![placed("a")], "rejected"),
+        (
+            format!("buy $100; {bad}"),
+            vec![failed("no", "notSent")],
+            "notSent",
+        ),
+        (
+            format!("buy $100; {bad}"),
+            vec![failed("no", "rejected")],
+            "rejected",
+        ),
+        (
+            format!("buy $100; {bad}"),
+            vec![failed("lost", "unknown")],
+            "unknown",
+        ),
+        (
+            format!("buy $100; {bad}"),
+            vec![Err(json!({"message":"lost"}))],
+            "unknown",
+        ),
+        (
+            "buy $100; sell $100".into(),
+            vec![failed("lost", "unknown"), failed("no", "rejected")],
+            "unknown",
+        ),
+        // Nobody has waited for the `@` step yet.
+        (format!("@buy $100; {bad}"), vec![], "unknown"),
+    ] {
+        let p = hedged(&chain, false, replies);
+        assert_eq!(outcome(&p), expected, "{chain}: {}", result(&p));
+    }
+}

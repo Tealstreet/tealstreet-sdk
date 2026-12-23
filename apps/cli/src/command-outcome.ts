@@ -1,11 +1,10 @@
 import type { ExecuteResult } from '../../../packages/cli-core/src/commands/CommandExecutor';
-import { hasEffects } from '../../../packages/cli-core/src/order/orderOutcome';
+import { provenNotSent } from '../../../packages/cli-core/src/order/orderOutcome';
 import { captureStorageSession } from './storage-context';
 
 import {
   deserializeCommandError,
   serializeCommandError,
-  type SerializedCommandError,
 } from '../../../packages/safe-cex/src/commandOutcome';
 
 export const commandResultError = (result: Pick<ExecuteResult, 'error' | 'errorDetails' | 'errorReported'>) => {
@@ -17,11 +16,7 @@ export const commandResultError = (result: Pick<ExecuteResult, 'error' | 'errorD
   return error;
 };
 
-/** `command` names a write the engine ran; without an outcome it is unclassified, not safe to resend. */
-const mayBeLive = (error: SerializedCommandError) =>
-  hasEffects(error) || error.outcome === 'unknown' || (error.outcome === undefined && error.command !== undefined);
-
-/** Never repeat a write which may already exist or has known accepted members. */
+/** Repeats only a command proven not sent: never a rejection, an unknown outcome or a missing one. */
 export const runCommandWithRetries = async (run: () => Promise<void>, retries: number): Promise<void> => {
   const ownerSession = captureStorageSession();
   if (!Number.isInteger(retries) || retries < 0 || retries > 10)
@@ -35,7 +30,7 @@ export const runCommandWithRetries = async (run: () => Promise<void>, retries: n
     } catch (failure) {
       ownerSession.assertCurrent();
       const details = serializeCommandError(failure);
-      if (mayBeLive(details)) throw failure;
+      if (!provenNotSent(details)) throw failure;
       if (attempt >= retries) {
         const error = deserializeCommandError(details) as Error & { alreadyReported?: boolean };
         error.message = `(after ${retries} retries) ${error.message}`;

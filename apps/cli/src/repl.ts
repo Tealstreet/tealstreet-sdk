@@ -2274,7 +2274,7 @@ async function runScriptStep(command: string, step: import('@tealstreet/cli-core
       surfaceFailure(`script '${record.name}' is not marked idempotent; cannot retry`);
       return;
     }
-    let lastErr: string | undefined;
+    let lastErr = '';
     for (let attempt = 0; attempt <= step.retry; attempt++) {
       ownerSession.assertCurrent();
       const result = await runOnce(attempt);
@@ -2284,11 +2284,12 @@ async function runScriptStep(command: string, step: import('@tealstreet/cli-core
         return;
       }
       lastErr = result.error ?? 'unknown error';
+      // Idempotent or not, a run is repeated only when all of its writes are proven not sent.
+      if (result.outcome !== 'notSent') break;
+      if (attempt === step.retry) lastErr = `(after ${step.retry} retries) ${lastErr}`;
     }
-    if (lastErr) {
-      recordInvocation(false, `(after ${step.retry} retries) ${lastErr}`);
-      surfaceFailure(`(after ${step.retry} retries) ${lastErr}`);
-    }
+    recordInvocation(false, lastErr);
+    surfaceFailure(lastErr);
     return;
   }
 

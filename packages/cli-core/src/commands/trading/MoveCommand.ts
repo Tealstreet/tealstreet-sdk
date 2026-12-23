@@ -119,7 +119,7 @@ export class MoveCommand extends BaseCommand {
       return this.success();
     } catch (error) {
       this.printError(ctx, `Failed to move order: ${(error as Error).message}`);
-      return this.error((error as Error).message);
+      return this.failure(error);
     }
   }
 }

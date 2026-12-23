@@ -27,7 +27,7 @@ it.each(switches)('does not retry a failed A attempt after switching during its 
   const run = vi.fn(async () => {
     if (run.mock.calls.length === 1) {
       await wait.promise;
-      throw new Error('retryable fixture');
+      throw Object.assign(new Error('retryable fixture'), { outcome: 'notSent' });
     }
   });
   const pending = storage.runInStorageSession(() => runCommandWithRetries(run, 1)).catch((error) => error);

@@ -42,7 +42,7 @@ export class NukeCommand extends TradingBaseCommand {
       } catch (e) {
         const message = `${operation} failed: ${(e as Error).message}`;
         this.printError(ctx, message);
-        return this.error(message);
+        return this.failure(e, message);
       }
     };
 

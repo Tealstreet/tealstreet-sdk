@@ -1,5 +1,5 @@
 //! Hosted CLI routing. The account runtime owns scheduling, I/O and disposal.
-use outcome::{Legs, Verb, settle};
+use outcome::{Legs, REJECTED, Verb, at_least, combined_outcome, refusal, settle, step_rank};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 
@@ -75,6 +75,26 @@ struct Chain {
     req_id: Option<Value>,
     steps: VecDeque<String>,
     last: Option<Value>,
+    /// Whether the current step makes requests that can change something.
+    sends: bool,
+    /// What the last step, and all steps before it, may have done (`outcome::step_rank`).
+    last_rank: usize,
+    earlier: usize,
+}
+impl Chain {
+    fn finish_step(&mut self, result: Value) {
+        self.earlier = self.earlier.max(self.last_rank);
+        self.last_rank = if self.sends { step_rank(&result) } else { 0 };
+        self.last = Some(result);
+    }
+    /// The last step's result, whose outcome never denies what an earlier step did.
+    fn into_reply(self) -> Value {
+        let mut result = self.last.unwrap_or_else(|| json!({"handled":false}));
+        if let Some(error) = result.get_mut("errorDetails") {
+            at_least(error, self.earlier);
+        }
+        result
+    }
 }
 struct Pending {
     #[cfg(not(target_arch = "wasm32"))]
@@ -152,19 +172,6 @@ impl UnconfirmedCancel {
                 "{symbol}: cancelling the old stops was not confirmed, and neither was the new {kind}. {open}"
             )
         }
-    }
-}
-/// Definite only when neither call can still take effect, so a caller may retry.
-fn combined_outcome(errors: &[&Value]) -> &'static str {
-    if errors.iter().all(|e| e["outcome"] == "notSent") {
-        "notSent"
-    } else if errors
-        .iter()
-        .all(|e| e["outcome"] == "notSent" || e["outcome"] == "rejected")
-    {
-        "rejected"
-    } else {
-        "unknown"
     }
 }
 fn message_of(error: &Value) -> &str {
@@ -302,11 +309,7 @@ impl Exec {
         let Some(command) = object.get("command").and_then(Value::as_str) else {
             let message = "Command failed: Invalid command payload.";
             log(host, &req_id, message);
-            reply(
-                host,
-                &req_id,
-                json!({"handled":true,"success":false,"error":message}),
-            );
+            reply(host, &req_id, refusal(message));
             #[cfg(not(target_arch = "wasm32"))]
             self.activities.dispatched(id, true, host);
             return;
@@ -350,6 +353,9 @@ impl Exec {
                 req_id,
                 steps,
                 last: None,
+                sends: false,
+                last_rank: 0,
+                earlier: 0,
             },
         );
         self.drive(id, host);
@@ -461,6 +467,12 @@ impl Exec {
             result = settled.error.map_or(Ok(Value::Null), Err);
             pending.leg_summary = result.is_err().then_some(message);
         }
+        // Without `legs`, an earlier part still went through (break-even's cancel).
+        if pending.succeeded > 0
+            && let Err(error) = &mut result
+        {
+            at_least(error, REJECTED);
+        }
         // An unknown replacement may be resting, so its absence is not claimed.
         if let (Err(error), Some(context)) = (&result, pending.failure_context.as_mut())
             && combined_outcome(&[error]) == "unknown"
@@ -541,7 +553,7 @@ impl Exec {
                 if chain.wait_barrier && result["success"] == false {
                     stop_wait_chain(chain, &mut result, host);
                 }
-                chain.last = Some(result);
+                chain.finish_step(result);
             }
             self.drive(id, host);
         }
@@ -613,7 +625,7 @@ impl Exec {
         self.activities.complete(group.activity, failed, host);
         if let Some(chain) = group.chain {
             if let Some(chain) = self.chains.get_mut(&chain) {
-                chain.last = Some(result);
+                chain.finish_step(result);
             }
             self.drive(chain, host);
         }
@@ -645,11 +657,8 @@ impl Exec {
             let Some(text) = chain.steps.pop_front() else {
                 #[cfg(not(target_arch = "wasm32"))]
                 self.activities.dispatched(id, false, host);
-                reply(
-                    host,
-                    &chain.req_id,
-                    chain.last.unwrap_or_else(|| json!({"handled":false})),
-                );
+                let req_id = chain.req_id.take();
+                reply(host, &req_id, chain.into_reply());
                 return;
             };
             let (parallel, text) = match text.strip_prefix('@') {
@@ -669,6 +678,21 @@ impl Exec {
                 .activities
                 .begin(id, text, &chain.symbol, &host.snapshot(), host);
             let action = evaluate(&chain.symbol, text, &host.snapshot(), &chain.req_id, host);
+            let sends = !matches!(
+                action,
+                Evaluation::Text { .. }
+                    | Evaluation::Done(_)
+                    | Evaluation::Call {
+                        method: "execWait" | "fetchOHLCV",
+                        ..
+                    }
+            );
+            if !parallel {
+                chain.sends = sends;
+            } else if sends {
+                // Nobody waits for this step, so the reply cannot say how it ended.
+                chain.earlier = outcome::UNKNOWN;
+            }
             match action {
                 Evaluation::Text { message, result } => {
                     #[cfg(not(target_arch = "wasm32"))]
@@ -676,7 +700,7 @@ impl Exec {
                         .complete((id, step), result["success"] == false, host);
                     log(host, &chain.req_id, &message);
                     if !parallel {
-                        chain.last = Some(result);
+                        chain.finish_step(result);
                     }
                     self.chains.insert(id, chain);
                 }
@@ -699,7 +723,7 @@ impl Exec {
                                 result["error"].as_str().unwrap_or("Command failed"),
                             );
                         }
-                        chain.last = Some(result);
+                        chain.finish_step(result);
                     }
                     self.chains.insert(id, chain);
                 }
@@ -760,9 +784,9 @@ impl Exec {
                     let count = orders.len();
                     if count + self.pending.len().max(host.parallel_in_flight()) > MAX_PARALLEL {
                         if !parallel {
-                            chain.last = Some(
-                                json!({"handled":true,"success":false,"error":"EXEC command exceeds native resource limits"}),
-                            );
+                            chain.finish_step(refusal(
+                                "EXEC command exceeds native resource limits",
+                            ));
                         }
                         log(
                             host,
@@ -851,7 +875,8 @@ impl Exec {
                         self.activities.complete((id, step), false, host);
                         log(host, &chain.req_id, &success.replace("{ok}", "0"));
                         if !parallel {
-                            chain.last = Some(json!({"handled":true,"success":true}));
+                            chain.sends = false;
+                            chain.finish_step(json!({"handled":true,"success":true}));
                         }
                         self.chains.insert(id, chain);
                         continue;
@@ -971,14 +996,10 @@ fn done() -> Evaluation {
 fn resource_refusal(host: &mut impl Host, req_id: &Option<Value>) {
     let message = "EXEC command exceeds native resource limits";
     log(host, req_id, message);
-    reply(
-        host,
-        req_id,
-        json!({"handled":true,"success":false,"error":message}),
-    );
+    reply(host, req_id, refusal(message));
 }
 fn failed(message: String) -> Evaluation {
-    Evaluation::Done(json!({"handled":true,"success":false,"error":message}))
+    Evaluation::Done(refusal(&message))
 }
 fn rows<'a>(store: &'a Value, key: &str) -> &'a [Value] {
     store

@@ -8,15 +8,32 @@ const UNCONFIRMED_ORDER = 'We couldn’t confirm this order. Check Open Orders a
 type Elements = NonNullable<SerializedCommandError['elements']>;
 
 /** Part of the failed request took effect, or is unsettled. */
-export const hasEffects = (error: SerializedCommandError): boolean =>
+const hasEffects = (error: SerializedCommandError): boolean =>
   !!error.partialOrderIds?.length ||
   !!error.partialOrderCount ||
   error.protection !== undefined ||
   !!error.elements?.some((row) => row.status !== 'notSent');
 
 /** What one failure proves about its request: definite only when no part of it took effect or is unsettled. */
-const callOutcome = (error: SerializedCommandError): CommandOutcome =>
+export const callOutcome = (error: SerializedCommandError): CommandOutcome =>
   hasEffects(error) ? 'unknown' : (error.outcome ?? 'unknown');
+
+/** Proven to have done nothing, so the command may be sent again; no outcome proves nothing. */
+export const provenNotSent = (error: SerializedCommandError): boolean => callOutcome(error) === 'notSent';
+
+const CERTAINTY: readonly CommandOutcome[] = ['notSent', 'rejected', 'unknown'];
+
+/** What writes made one after another prove together; an accepted one can no longer read `notSent`. */
+export const combineOutcomes = (outcomes: readonly CommandOutcome[]): CommandOutcome =>
+  CERTAINTY[Math.max(0, ...outcomes.map((outcome) => CERTAINTY.indexOf(outcome)))];
+
+/** What one finished command or write adds to that. */
+export const outcomeOf = (result: { success?: boolean; errorDetails?: SerializedCommandError }): CommandOutcome => {
+  const { success, errorDetails: error } = result;
+  if (success !== false && !error) return 'rejected';
+  if (!error?.outcome) return 'unknown';
+  return combineOutcomes([error.outcome, success !== false || hasEffects(error) ? 'rejected' : 'notSent']);
+};
 
 /** Marks an error raised before its request reached the exchange. */
 export const notSent = (error: unknown): Error => Object.assign(error as Error, { outcome: 'notSent' });

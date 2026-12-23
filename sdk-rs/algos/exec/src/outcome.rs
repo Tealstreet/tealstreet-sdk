@@ -21,6 +21,59 @@ pub(crate) fn call_outcome(error: &Value) -> &'static str {
     }
 }
 
+/// Definite only when none of these calls can still take effect.
+pub(crate) fn combined_outcome(errors: &[&Value]) -> &'static str {
+    OUTCOMES[errors
+        .iter()
+        .map(|e| rank(call_outcome(e)))
+        .max()
+        .unwrap_or(0)]
+}
+
+/// `outcome`, or the least it can be once an earlier part went through.
+#[inline(never)]
+pub(crate) fn at_least(error: &mut Value, earlier: usize) {
+    if let Some(outcome) = error.get_mut("outcome")
+        && outcome.as_str().is_some_and(|own| rank(own) < earlier)
+    {
+        *outcome = OUTCOMES[earlier].into();
+    }
+}
+
+/// What one finished step adds to a chain's rank; a step that sent nothing adds none.
+pub(crate) fn step_rank(result: &Value) -> usize {
+    let error = &result["errorDetails"];
+    let went_out = result["success"] == true;
+    if went_out && error.is_null() {
+        return REJECTED;
+    }
+    let Some(outcome) = error["outcome"].as_str() else {
+        return UNKNOWN;
+    };
+    let effects = went_out || call_outcome(error) != outcome;
+    rank(outcome).max(usize::from(effects))
+}
+
+fn rank(outcome: &str) -> usize {
+    OUTCOMES
+        .iter()
+        .position(|o| *o == outcome)
+        .unwrap_or(UNKNOWN)
+}
+
+/// A refusal before any request, so a caller may send the command again.
+pub(crate) fn refusal(message: &str) -> Value {
+    let mut details = Map::new();
+    put(&mut details, "message", message.into());
+    put(&mut details, "outcome", "notSent".into());
+    let mut result = Map::new();
+    put(&mut result, "handled", true.into());
+    put(&mut result, "success", false.into());
+    put(&mut result, "error", message.into());
+    put(&mut result, "errorDetails", Value::Object(details));
+    Value::Object(result)
+}
+
 /// Every request's answer as one result, in the engine's own batch error format.
 pub(crate) struct Settled {
     pub ids: Vec<Value>,
@@ -68,7 +121,7 @@ pub(crate) fn settle(results: Vec<Result<Value, Value>>, amended: &[Value]) -> S
             }
             Err(error) => {
                 let outcome = call_outcome(&error);
-                let rank = OUTCOMES.iter().position(|o| *o == outcome).unwrap_or(0);
+                let rank = rank(outcome);
                 let status = if rank == UNKNOWN {
                     settled.unconfirmed += 1;
                     "unknown"
@@ -119,7 +172,8 @@ pub(crate) fn settle(results: Vec<Result<Value, Value>>, amended: &[Value]) -> S
 
 /// Least to most uncertain.
 const OUTCOMES: [&str; 3] = ["notSent", "rejected", "unknown"];
-const UNKNOWN: usize = 2;
+pub(crate) const REJECTED: usize = 1;
+pub(crate) const UNKNOWN: usize = 2;
 
 // Kept out of line: inlined map writes made this several kilobytes in every venue's wasm.
 #[inline(never)]
@@ -237,53 +291,65 @@ impl Legs {
             Verb::Close => ("Closing", "Not closed"),
             Verb::Bump => ("Bumped", "Not bumped"),
         };
-        let (mut accepted, mut refused, mut unconfirmed) = (Vec::new(), Vec::new(), Vec::new());
+        let mut groups = [
+            (done, String::new()),
+            (not_done, String::new()),
+            ("Not confirmed", String::new()),
+        ];
         for (name, result) in self.names.iter().zip(&self.results) {
-            let ids = match result {
-                Ok(_) if !self.amended.is_empty() => &Value::Null,
-                Ok(ids) => ids,
-                Err(error) => &error["partialOrderIds"],
-            };
-            let ids: Vec<_> = ids
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|_| name_ids)
-                .filter_map(Value::as_str)
-                .collect();
-            let mut notes = Vec::new();
-            if !ids.is_empty() {
-                notes.push(format!("order IDs {}", ids.join(", ")));
-            }
-            let group = match result {
-                Ok(_) => &mut accepted,
-                Err(error) => {
-                    notes.push(message_of(error).trim_end_matches('.').to_string());
+            let (group, ids, error) = match result {
+                Ok(_) if !self.amended.is_empty() => (0, &Value::Null, None),
+                Ok(ids) => (0, ids, None),
+                Err(error) => (
                     if call_outcome(error) == "unknown" {
-                        &mut unconfirmed
+                        2
                     } else {
-                        &mut refused
-                    }
-                }
+                        1
+                    },
+                    &error["partialOrderIds"],
+                    Some(message_of(error).trim_end_matches('.')),
+                ),
             };
-            group.push(if notes.is_empty() {
-                name.clone()
-            } else {
-                format!("{name} ({})", notes.join("; "))
-            });
+            let text = &mut groups[group].1;
+            append(text, ", ", name);
+            let mut notes = String::new();
+            if let Some(ids) = ids.as_array().filter(|_| name_ids) {
+                for id in ids.iter().filter_map(Value::as_str) {
+                    append(&mut notes, ", ", id);
+                }
+            }
+            if !notes.is_empty() {
+                notes.insert_str(0, "order IDs ");
+            }
+            if let Some(error) = error {
+                append(&mut notes, "; ", error);
+            }
+            if !notes.is_empty() {
+                text.push_str(" (");
+                text.push_str(&notes);
+                text.push(')');
+            }
         }
-        let mut parts: Vec<_> = [
-            (done, &accepted),
-            (not_done, &refused),
-            ("Not confirmed", &unconfirmed),
-        ]
-        .into_iter()
-        .filter(|(_, names)| !names.is_empty())
-        .map(|(label, names)| format!("{label}: {}.", names.join(", ")))
-        .collect();
-        if !unconfirmed.is_empty() {
-            parts.push(UNCONFIRMED_ORDER.into());
+        let mut message = String::new();
+        for (label, names) in &groups {
+            if !names.is_empty() {
+                append(&mut message, " ", label);
+                message.push_str(": ");
+                message.push_str(names);
+                message.push('.');
+            }
         }
-        parts.join(" ")
+        if !groups[2].1.is_empty() {
+            append(&mut message, " ", UNCONFIRMED_ORDER);
+        }
+        message
     }
+}
+
+#[inline(never)]
+fn append(text: &mut String, separator: &str, part: &str) {
+    if !text.is_empty() {
+        text.push_str(separator);
+    }
+    text.push_str(part);
 }

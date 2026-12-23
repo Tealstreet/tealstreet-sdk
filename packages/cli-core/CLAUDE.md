@@ -756,6 +756,11 @@ requests (`order/orderOutcome.ts`, TEAL-1082 and TEAL-1108), the twin of
 `unknown` when any may be live. Change both together. All but swarm fail when any request
 did, and the error names what was accepted, what was not and what is unconfirmed.
 
+`BaseCommand.error()` is for a refusal BEFORE anything was sent: it carries `notSent`, which
+lets `retry` repeat the command. After sending began, return `failure()`, which keeps the
+error's own outcome. The worker's reply to a `;` chain is the last step's, but it never reads
+`notSent` once an earlier step went out, nor less than `unknown` after an `@` step.
+
 ## Side words and market aliases
 
 Stop `buy`/`sell`, close `long`/`short`, and bump side selectors belong to

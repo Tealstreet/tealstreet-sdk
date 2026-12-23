@@ -3,7 +3,8 @@ import { CommandCategory, type CommandContext, type CommandResult } from '../Com
 import { prepareCliOrder } from '../../order/prepareCliOrder';
 import { breakevenPrice } from '@tealstreet/script-api-core/src/order/breakevenPrice';
 import { OrderSide, OrderStatus, OrderTimeInForce, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
-import type { CommandOutcome } from '@tealstreet/safe-cex/src/commandOutcome';
+import { serializeCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
+import { callOutcome, combineOutcomes } from '../../order/orderOutcome';
 import type { Order, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 
 /**
@@ -202,12 +203,9 @@ const failureOf = async (call: () => Promise<unknown>): Promise<Error | undefine
   }
 };
 
-/** Definite only when neither call can still take effect, so a caller may retry. */
-const combinedOutcome = (...errors: Error[]): CommandOutcome => {
-  const outcomes = errors.map((error) => (error as { outcome?: CommandOutcome }).outcome);
-  if (outcomes.every((outcome) => outcome === 'notSent')) return 'notSent';
-  return outcomes.every((outcome) => outcome === 'notSent' || outcome === 'rejected') ? 'rejected' : 'unknown';
-};
+/** Definite only when neither call can still take effect. */
+const combinedOutcome = (...errors: Error[]) =>
+  combineOutcomes(errors.map((error) => callOutcome(serializeCommandError(error))));
 
 const unprotected = (symbol: string, placeError: Error): Error =>
   Object.assign(
@@ -219,6 +217,8 @@ const unprotected = (symbol: string, placeError: Error): Error =>
       }: ${placeError.message}`,
     ),
     placeError,
+    // The cancel went through, so the command as a whole never reads `notSent`.
+    { outcome: combineOutcomes(['rejected', combinedOutcome(placeError)]) },
   );
 
 const unconfirmedCancel = (

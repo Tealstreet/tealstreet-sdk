@@ -187,14 +187,18 @@ describe('BaseCommand', () => {
       const command = new TestCommand();
       const result = command.testError('Something went wrong');
 
-      expect(result).toEqual({ success: false, error: 'Something went wrong' });
+      expect(result).toEqual({
+        success: false,
+        error: 'Something went wrong',
+        errorDetails: { message: 'Something went wrong', outcome: 'notSent' },
+      });
     });
 
     it('should create error result with empty string', () => {
       const command = new TestCommand();
       const result = command.testError('');
 
-      expect(result).toEqual({ success: false, error: '' });
+      expect(result).toMatchObject({ success: false, error: '' });
     });
   });
 
