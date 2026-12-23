@@ -5682,3 +5682,36 @@ their caps and are unchanged.
 | --- | ---: | ---: | ---: | ---: | --- |
 | backpack | 2429886 | 2421760 | 2440192 | 10306 | `879bb08eb86b3c70900a9bbdce24b4ca1e27cde6049af4e4ae96865608e60faa` |
 | cryptocom | 2101502 | 2094080 | 2112512 | 11010 | `661675ddf98faf9a7b6c2f03f2f84696b39e48919db3d5a8c162480f3936906e` |
+
+## 2026-12-23 — TEAL-1006 causal open-orders read on Derive and Bitrue (#4522)
+
+Commit `b4da715612a`, built by CI as merge `9534f5b`, measured by its own CI family artifacts
+(run 51230750659). Derive is 39,422 B and Bitrue 13,016 B over its cap; both now commit their orders reads
+through the shared read covers. Against run 51217036400, Derive grew 50,285 B and Bitrue 15,159 B. Derive
+is larger because it now builds with the engine's `order-locks` feature, which the causal read needs and
+it did not have; that share is attributed, not measured separately. Rule 17 adds the 10,240 B reserve and
+rounds up to a KiB. Other families passed their caps and are unchanged.
+
+This corrects the #4520 entry above, which attributes most of that growth to shared engine code. Comparing
+function sizes before and after shows at least 5,873 B of added functions common to Backpack, Crypto.com,
+WEEX and Bitrue; the builds carry no names, so the rest is not split between engine and venue code.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| derive | 2238974 | 2199552 | 2249728 | 10754 | `e14e72d80b876e8779d9d8cbe0608b302d7da24f9e67c48982bb73748ac393d2` |
+| bitrue | 2201304 | 2188288 | 2211840 | 10536 | `5a1987cd9d2cddcaa932f3e0fbeb26b5bdc6bcf462b88c555faa696e647be5d8` |
+
+## 2026-12-23 — TEAL-1006 Derive read order and rate-limit wait (#4522)
+
+Commit `b841d492a3b`, measured by its own CI family artifact (run 51281263311). Derive was 2262809 B at
+`a9a8fec7ed9` (run 51275488371), 13,081 B over its cap. Sharing the trading reply type instead of adding a
+second one brought it to 2241681 B, 2,707 B above `8de7143608a` (run 51240993343). That is under the old
+cap, but leaves less than the reserve. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other
+families are unchanged.
+
+The CI drop is 21,128 B; the same change measured 4,115 B on macOS, where this code links to 2260594 B. A
+local build is therefore no guide to this family's cap.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| derive | 2241681 | 2249728 | 2252800 | 11119 | `4dd4a5f941f3ce07717fef308722f2c6e2208c685243c151b50239c27e3f0f97` |

@@ -18,6 +18,7 @@ const COVERS: &[&str] = &[
     "bitget",
     "bitgetinverse",
     "bitgetusdc",
+    "bitrue",
     "blofin",
     "bybit",
     "bybitdemo",
@@ -25,6 +26,7 @@ const COVERS: &[&str] = &[
     "bybitspot",
     "paper",
     "cryptocom",
+    "derive",
     "hyperliquid",
     "hyperliquidspot",
     "lighter",
@@ -40,12 +42,10 @@ const COVERS: &[&str] = &[
 const ASK_ONLY: &[&str] = &["txflow"];
 /// Refuse the ask `Unsupported`.
 const UNSUPPORTED: &[&str] = &[
-    "bitrue",
     "bitunix",
     "hyrotrader",
     "coinbase",
     "coinbasespot",
-    "derive",
     "grvt",
     "kraken",
     "krakenspot",
