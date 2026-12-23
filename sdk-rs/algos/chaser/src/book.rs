@@ -149,6 +149,8 @@ pub struct Progress {
 pub struct ChaserBook {
     cx: AlgoCx,
     chases: RefCell<Vec<Rc<Chase>>>,
+    /// Finished chases with an order that landed after they let go, kept for a later nuke.
+    left_resting: RefCell<Vec<Rc<Chase>>>,
     /// How recent chases ended, for a caller that waits on one (a TWAP slice).
     ended: RefCell<VecDeque<(String, Progress)>>,
     client_ids: ClientIdMinter,
@@ -287,6 +289,7 @@ impl ChaserBook {
         Rc::new(Self {
             cx,
             chases: RefCell::new(Vec::new()),
+            left_resting: RefCell::new(Vec::new()),
             ended: RefCell::new(VecDeque::new()),
             client_ids: ClientIdMinter::default(),
             next_id: Cell::new(0),
@@ -521,12 +524,17 @@ impl ChaserBook {
         stopped
     }
 
-    /// Every chase, all now stopped, and the ids of those that were running.
+    /// Every chase to settle, all now stopped, and the ids of those that were running.
     fn stop_running(&self, reason: &str) -> (Vec<Rc<Chase>>, Vec<String>) {
-        let chases = self.chases.borrow().clone();
+        let mut chases = self.chases.borrow().clone();
+        for chase in self.left_resting.take() {
+            chase.end_watch.dispose();
+            chases.push(chase);
+        }
         let mut stopped = Vec::new();
         for chase in &chases {
             chase.take_over();
+            chase.reclaim_landed();
             if !chase.is_stopped() {
                 chase.mark_complete(reason);
                 stopped.push(chase.id.clone());
@@ -562,6 +570,18 @@ impl ChaserBook {
         self.chases
             .borrow_mut()
             .retain(|other| !Rc::ptr_eq(other, chase));
+        let mut left = self.left_resting.borrow_mut();
+        left.push(chase.clone());
+        left.retain(|chase| {
+            let rests = chase
+                .landed()
+                .iter()
+                .any(|id| !self.known_closed(chase, id));
+            if !rests {
+                chase.end_watch.dispose();
+            }
+            rests
+        });
     }
 
     fn store(&self) -> std::cell::Ref<'_, AlgoStore> {
@@ -616,8 +636,8 @@ impl ChaserBook {
         }
     }
 
-    /// Every orders frame until the completion is out, stop cancels included: a
-    /// snapshot can drop a finished row before the chase next looks.
+    /// Every orders frame until the completion is out, stop cancels included, or while the
+    /// chase is in `left_resting`: a snapshot can drop a finished row before anyone looks.
     fn spawn_end_watch(self: &Rc<Self>, chase: &Rc<Chase>) {
         let mut changes = self.cx.port.subscribe();
         let book = self.clone();
@@ -638,12 +658,12 @@ impl ChaserBook {
                 .filter(|id| !self.known_closed(chase, id))
                 .collect();
             if !open.is_empty() {
-                chase.note_order_may_be_open();
                 self.error(&format!(
                     "Chase stopped, but its {} order {} may still be open. {CANCEL_WAY_OUT}",
                     chase.options.symbol,
                     open.join(", ")
                 ));
+                chase.note_landed(open);
             }
         }
         // A fill frame can beat the placement answer, before the chase knew the id.
@@ -2234,7 +2254,6 @@ impl ChaserBook {
                 order_may_be_open: chase.order_may_be_open(),
             },
         ));
-        chase.end_watch.dispose();
     }
 
     /// What the position grew by since the chase started, as the web's fallback.
