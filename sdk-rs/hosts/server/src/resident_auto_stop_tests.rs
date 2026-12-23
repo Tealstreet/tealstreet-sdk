@@ -4789,3 +4789,41 @@ async fn a_list_stale_for_good_still_places_and_moves_the_stop_where_nothing_is_
         );
     }
 }
+
+/// Reviews A and B (#4482): a wait begun within a minute of a logged one is still logged once
+/// that minute is over, keeping when it began, so a long wait is never silent in the journal.
+#[tokio::test]
+async fn a_wait_begun_soon_after_a_logged_one_is_logged_once_the_minute_is_over() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    world.resident.deliver(&delivery(1, true));
+    let stale =
+        |world: &World, stale: bool| set_loaded(world, |loaded| loaded.orders_stale = stale);
+    stale(&world, true);
+    world.resident.round(true).await;
+    assert!(
+        world
+            .resident
+            .waiting_for_orders
+            .as_ref()
+            .is_some_and(|wait| wait.logged)
+    );
+
+    stale(&world, false);
+    clock.set(1_005_000.0);
+    world.resident.round(true).await;
+    assert!(world.resident.waiting_for_orders.is_none());
+
+    stale(&world, true);
+    clock.set(1_010_000.0);
+    world.resident.round(true).await;
+    let wait = world.resident.waiting_for_orders.as_ref().unwrap();
+    assert!(!wait.logged, "throttled within the minute");
+    assert_eq!(wait.since, 1_010_000.0);
+
+    clock.set(1_061_000.0);
+    world.resident.round(true).await;
+    let wait = world.resident.waiting_for_orders.as_ref().unwrap();
+    assert!(wait.logged, "logged once the minute is over");
+    assert_eq!(wait.since, 1_010_000.0, "it keeps when it began");
+}

@@ -1662,21 +1662,24 @@ impl Resident {
         ))
     }
 
-    /// Starts a wait for a current order list, logging it at most once a minute.
+    /// Starts a wait for a current order list, logging it at most once a minute: a wait begun
+    /// within a minute of a logged one is logged once that minute is over, if it still lasts.
     fn wait_for_orders(&mut self) {
-        if self.waiting_for_orders.is_some() {
-            return;
-        }
-        let since = executor::now_ms();
-        let logged = since - self.order_wait_logged_at >= ORDER_WAIT_LOG_EVERY_MS;
-        if logged {
-            self.order_wait_logged_at = since;
+        let now = executor::now_ms();
+        let due = now - self.order_wait_logged_at >= ORDER_WAIT_LOG_EVERY_MS;
+        let since = match &self.waiting_for_orders {
+            Some(wait) if wait.logged || !due => return,
+            Some(wait) => wait.since,
+            None => now,
+        };
+        if due {
+            self.order_wait_logged_at = now;
             crate::state::Log::info(&format!(
                 "{}: resident auto stop waiting for a current order list",
                 self.account
             ));
         }
-        self.waiting_for_orders = Some(OrderWait { since, logged });
+        self.waiting_for_orders = Some(OrderWait { since, logged: due });
     }
 
     /// Ends a wait for a current order list; a logged wait logs how long it lasted.

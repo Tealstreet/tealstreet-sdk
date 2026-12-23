@@ -1710,6 +1710,15 @@ the policy the web page runs) on a DELEGATED account's algo thread, over the sam
 Its book is the CLI gate's (`cli_gate::read_store_book`): the store alone, every resting opening
 reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in the monorepo.
 
+- **Order coverage (TEAL-935).** On a venue declaring `Venue::reports_unreadable_orders` (OKX,
+  Phemex: every order keeping its list stale reaches the user as `orders.unreadable`), the resident
+  plans, writes and releases holds only on a current list (`OrderCoverage::Current`): a hold is
+  released after a native read confirms the projected `OrderView` (order revision plus freshness
+  generation), a write is admitted only on that view (`command_from_order_view`, refused `notSent`
+  with `RESIDENT_ORDER_VIEW_CHANGED`), and a frame restoring freshness wakes the waiting resident.
+  Every other venue keeps the loaded-list gate it had before (`OrderCoverage::Loaded`), since its
+  list can stay stale with nobody told, until per-symbol coverage (TEAL-992). Each wait's start
+  (at most one a minute, or once that minute ends) and its end with the duration are journal lines.
 - **Writer.** It sends only while all hold: `TEALSTREET_RESIDENT_AUTO_STOP` on (the default; read
   once per process), a client delivered the account's policy (`AlgoInput::RiskPolicy`, highest revision
   kept; a newer one also replaces the trader's exclusions and merges its ownership record), the

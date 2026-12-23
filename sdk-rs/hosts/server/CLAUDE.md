@@ -5,7 +5,8 @@ releasing an unresolved stop hold based on order evidence, but only on a venue t
 `Venue::reports_unreadable_orders` (OKX, Phemex): every order keeping its list stale is told
 there. Elsewhere the resident keeps its pre-TEAL-935 gate (a loaded list), since a stale list
 could hold it silently, until per-symbol coverage (TEAL-992). A wait's start and end (with
-its duration) are journal lines, at most one wait a minute. A frame that restores order
+its duration) are journal lines, at most one start a minute; a wait begun within that minute is
+logged once it is over. Contract: `DESIGN.md` "Resident Auto SL". A frame that restores order
 freshness wakes a waiting resident even when the orders table has identical rows (TEAL-935).
 Native admission checks the resident's projected order view (`OrderView`: order revision plus
 the store's freshness generation, which every gap advances) and live freshness in the same actor
