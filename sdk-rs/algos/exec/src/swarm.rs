@@ -245,6 +245,15 @@ fn element_error(error: &Value) -> Value {
     Value::Object(fields)
 }
 
+#[inline(never)]
+fn order_ids(ids: &[Value]) -> String {
+    let ids: Vec<_> = ids.iter().filter_map(Value::as_str).collect();
+    if ids.is_empty() {
+        return String::new();
+    }
+    format!(" (order IDs {})", ids.join(", "))
+}
+
 impl Settled {
     /// Nothing about any slice can have reached the exchange.
     #[cfg(not(target_arch = "wasm32"))]
@@ -269,7 +278,7 @@ impl Settled {
             };
         }
         let head = if *placed > 0 {
-            format!("Swarm partial: {placed} placed, ")
+            format!("Swarm partial: {placed} placed{}, ", order_ids(&self.ids))
         } else {
             "Swarm: ".into()
         };
@@ -278,12 +287,7 @@ impl Settled {
         } else {
             String::new()
         };
-        let named: Vec<_> = self.named.iter().filter_map(Value::as_str).collect();
-        let named = if named.is_empty() {
-            String::new()
-        } else {
-            format!(" (order IDs {})", named.join(", "))
-        };
+        let named = order_ids(&self.named);
         format!(
             "{head}{refused}{unconfirmed} {symbol} {side} order(s) not confirmed{named}. {UNCONFIRMED_ORDER}"
         )

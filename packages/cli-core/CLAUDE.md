@@ -753,7 +753,9 @@ fire-and-forget nuke) keep their existing result semantics; the outer
 executor cannot recover metadata those command implementations have discarded.
 Swarm returns `errorDetails` for all its orders (`order/swarmOutcome.ts`, TEAL-1082),
 the twin of `swarm::settle` in `sdk-rs/algos/exec/src/swarm.rs`: `notSent` only when
-every order is proven not sent, `unknown` when any may be live. Change both together.
+every order is proven not sent, `unknown` when any may be live. An unknown swarm fails even when
+other orders were accepted; it keeps and names their IDs. Change both together. `commandRouter`
+also emits an `unknown` failure as an `error` event, because a macro button reads no reply.
 
 ## Side words and market aliases
 

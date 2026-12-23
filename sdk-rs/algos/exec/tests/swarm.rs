@@ -96,11 +96,41 @@ fn mixed_unknown_and_success_keep_only_fulfilled_native_ids_and_never_retry_fail
     e.complete(first, Ok(json!(["late"])), &mut p);
     assert_eq!(p.calls.len(), 2);
     assert_eq!(result(&p, "r")["data"]["orderIds"], json!(["real"]));
-    assert_eq!(result(&p, "r")["success"], true);
+    assert_eq!(result(&p, "r")["success"], false);
     assert!(p.events.iter().any(|(_, d)| d["message"]
         == format!(
-            "Swarm partial: 1 placed, 1 BTCUSDT sell order(s) not confirmed. {UNCONFIRMED}"
+            "Swarm partial: 1 placed (order IDs real), 1 BTCUSDT sell order(s) not confirmed. {UNCONFIRMED}"
         )));
+}
+/// A macro button sends no `reqId`, so only an `error` event reaches its trader.
+#[test]
+fn a_macro_swarm_shows_an_unconfirmed_order_once() {
+    let errors = |answers: Vec<Result<Value, Value>>| {
+        let mut p = port();
+        let mut e = Exec::default();
+        let command = format!("swarm buy $1000 into {}", answers.len());
+        e.handle(&json!({"symbol":"BTCUSDT","command":command}), &mut p);
+        for (i, answer) in answers.into_iter().enumerate() {
+            e.complete(p.calls[i].0, answer, &mut p);
+        }
+        let shown = p.events.into_iter().filter(|(op, _)| op == "error");
+        shown.map(|(_, text)| text).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        errors(vec![
+            Ok(json!(["a"])),
+            failed("lost", "unknown"),
+            Ok(json!(["b"])),
+        ]),
+        [json!(format!(
+            "Swarm partial: 2 placed (order IDs a, b), 1 BTCUSDT buy order(s) not confirmed. {UNCONFIRMED}"
+        ))]
+    );
+    assert_eq!(
+        errors(vec![failed("no", "notSent"), failed("lost", "unknown")]).len(),
+        1
+    );
+    assert!(errors(vec![Ok(json!(["a"])), failed("no", "rejected")]).is_empty());
 }
 #[test]
 fn all_failed_swarm_returns_failure_with_native_error_details() {
@@ -292,8 +322,9 @@ fn an_accepted_order_survives_refused_and_lost_ones() {
         vec![Ok(json!(["placed"])), failed("lost", "unknown")],
         false,
     );
-    assert_eq!(lost["success"], true);
+    assert_eq!(lost["success"], false);
     assert_eq!(lost["data"]["orderIds"], json!(["placed"]));
+    assert_eq!(lost["errorDetails"]["partialOrderIds"], json!(["placed"]));
     assert_eq!(lost["errorDetails"]["outcome"], "unknown");
     // An accepted order without an ID cannot be a `placed` row, but it still counts.
     let nameless = swarm_result(vec![Ok(json!([])), failed("a", "notSent")], false);

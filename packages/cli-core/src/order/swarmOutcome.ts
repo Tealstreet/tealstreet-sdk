@@ -2,7 +2,7 @@ import type { CommandOutcome, SerializedCommandError } from '@tealstreet/safe-ce
 
 import { serializeCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
 
-/** The engine's `bracket_link::UNCONFIRMED_ORDER`. Hosts match this exact text, so keep it unchanged. */
+/** The engine's `error::UNCONFIRMED_ORDER`. Hosts match this exact text, so keep it unchanged. */
 const UNCONFIRMED_ORDER = 'We couldn’t confirm this order. Check Open Orders and Positions before trying again.';
 
 type Elements = NonNullable<SerializedCommandError['elements']>;
@@ -28,9 +28,12 @@ const elementError = ({ partialOrderIds, totalOrderCount, failedOrderIndex, ...e
   }),
 });
 
+const idList = (ids: readonly string[]) => (ids.length > 0 ? ` (order IDs ${ids.join(', ')})` : '');
+
 export type SwarmOutcome = {
   orderIds: string[];
   placed: number;
+  unconfirmed: number;
   summary: string;
   errorDetails?: SerializedCommandError;
 };
@@ -65,7 +68,7 @@ export const settleSwarm = (
   });
 
   const placed = results.length - failures.length;
-  if (failures.length === 0) return { orderIds, placed, summary: `Swarm placed: ${placed} ${symbol} ${side} order(s)` };
+  if (failures.length === 0) return { orderIds, placed, unconfirmed: 0, summary: `Swarm placed: ${placed} ${symbol} ${side} order(s)` };
 
   // Reads as the least certain failure, never as whichever order came first.
   const worst =
@@ -91,14 +94,13 @@ export const settleSwarm = (
   let summary: string;
   if (unconfirmed > 0) {
     const counts = [
-      ...(placed > 0 ? [`${placed} placed`] : []),
+      ...(placed > 0 ? [`${placed} placed${idList(orderIds)}`] : []),
       ...(refused > 0 ? [`${refused} failed`] : []),
       `${unconfirmed} ${symbol} ${side} order(s) not confirmed`,
     ].join(', ');
-    const ids = named.length > 0 ? ` (order IDs ${named.join(', ')})` : '';
-    summary = `Swarm${placed > 0 ? ' partial' : ''}: ${counts}${ids}. ${UNCONFIRMED_ORDER}`;
+    summary = `Swarm${placed > 0 ? ' partial' : ''}: ${counts}${idList(named)}. ${UNCONFIRMED_ORDER}`;
   } else {
     summary = placed > 0 ? `Swarm partial: ${placed} placed, ${refused} failed` : 'Swarm: all orders failed to place';
   }
-  return { orderIds, placed, summary, errorDetails };
+  return { orderIds, placed, unconfirmed, summary, errorDetails };
 };

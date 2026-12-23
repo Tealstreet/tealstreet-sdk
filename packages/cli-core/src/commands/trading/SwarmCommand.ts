@@ -205,7 +205,7 @@ export class SwarmCommand extends TradingBaseCommand {
         }
       }),
     );
-    const { orderIds, placed, summary, errorDetails } = settleSwarm(results, symbol, sideStr);
+    const { orderIds, placed, unconfirmed, summary, errorDetails } = settleSwarm(results, symbol, sideStr);
     // Charge the budget for exactly the slices that placed — sum their
     // own amounts (results is index-aligned with orders), so irregular
     // swarms with unequal slices are charged accurately, not prorated by
@@ -218,7 +218,8 @@ export class SwarmCommand extends TradingBaseCommand {
       const charged = this.sizeToNotional(exchange, symbol, placedAmount);
       if (charged > 0) ctx.preprocessStore?.addBudgetSpent(charged);
     }
-    if (placed === 0) return { success: false, error: summary, errorDetails };
+    if (placed === 0 || unconfirmed > 0)
+      return { success: false, error: summary, errorDetails, ...(placed > 0 && { data: { orderIds } }) };
     if (errorDetails) this.printWarning(ctx, summary);
     else this.printSuccess(ctx, summary);
     // `data` carries only the accepted IDs, so a partial capture is honest about what landed.
