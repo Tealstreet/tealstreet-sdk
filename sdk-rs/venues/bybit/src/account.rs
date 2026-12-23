@@ -2953,17 +2953,16 @@ impl BybitLinear {
         symbol: Option<&str>,
     ) {
         for id in std::mem::take(&mut self.account.unpriced_tpsl) {
-            if symbol.is_some_and(|symbol| cx.store.order(&id).is_some_and(|o| o.symbol != symbol))
-            {
-                self.account.unpriced_tpsl.insert(id);
-                continue;
-            }
-            if let Some(kind) = cx
-                .store
-                .order(&id)
-                .and_then(|o| priced_tpsl_kind(o, cx.store))
-            {
-                cx.store.update_order(&id, |order| order.kind = kind);
+            match cx.store.order(&id) {
+                Some(order) if symbol.is_none_or(|symbol| order.symbol == symbol) => {
+                    if let Some(kind) = priced_tpsl_kind(order, cx.store) {
+                        cx.store.update_order(&id, |order| order.kind = kind);
+                    }
+                }
+                // Another market's order, or one whose read has not committed yet.
+                _ => {
+                    self.account.unpriced_tpsl.insert(id);
+                }
             }
         }
     }

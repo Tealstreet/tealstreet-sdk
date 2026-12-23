@@ -732,8 +732,18 @@ fn a_symbol_wanted_again_before_its_unsubscribe_went_out_gets_a_new_snapshot() {
 
 #[test]
 fn a_spot_stop_whose_first_tick_beats_its_order_read_is_still_retyped() {
+    spot_stop_retyped_around_its_order_read(&["SOLUSDT"], &[]);
+}
+
+/// Another market's first tick must not use up a correction whose row is still being read.
+#[test]
+fn a_spot_stop_still_being_read_keeps_its_correction_when_another_market_ticks() {
+    spot_stop_retyped_around_its_order_read(&["ETHUSDT"], &["SOLUSDT"]);
+}
+
+fn spot_stop_retyped_around_its_order_read(during: &[&str], after: &[&str]) {
     let v = Variant::Spot;
-    let mut h = ready(v, Some(symbols(&["SOLUSDT".into()])));
+    let mut h = ready(v, Some(symbols(&["SOLUSDT".into(), "ETHUSDT".into()])));
     let row = r#"{"symbol":"SOLUSDT","orderId":"stop","orderStatus":"Untriggered","orderType":"Market","stopOrderType":"tpslOrder","side":"Sell","price":"0","triggerPrice":"3050","qty":"0.1","cumExecQty":"0","leavesQty":"0.1","createdTime":"1","updatedTime":"1"}"#;
     let page = |rows: &str, cursor: &str| {
         format!(
@@ -742,9 +752,14 @@ fn a_spot_stop_whose_first_tick_beats_its_order_read_is_still_retyped() {
     };
     // Stored 3000 reads the sell trigger at 3050 as a take-profit. The market is 3100.
     h.respond("/v5/order/realtime", 200, &page(row, "next"));
-    snapshot(&mut h, v, "SOLUSDT", "3100");
+    for symbol in during {
+        snapshot(&mut h, v, symbol, "3100");
+    }
     while h.has_request("/v5/order/realtime") {
         h.respond("/v5/order/realtime", 200, &page("", ""));
+    }
+    for symbol in after {
+        snapshot(&mut h, v, symbol, "3100");
     }
     assert_eq!(
         h.engine.store().order("stop").unwrap().kind,
