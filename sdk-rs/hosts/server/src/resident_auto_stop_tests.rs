@@ -733,7 +733,7 @@ async fn blofin_duplicate_whole_stop_waits_for_the_slot_to_be_seen_free() {
         }
         assert_eq!(world.placed().len(), 1);
         assert_eq!(world.placed()[0].amount, 0.0);
-        assert!(world.resident.rechecks.is_empty(), "no timed retry");
+        assert_eq!(world.resident.rechecks.len(), 1, "the refusal's backoff");
 
         for _ in 0..8 {
             clock.0.set(clock.0.get() + 180_001.0);
@@ -920,6 +920,38 @@ async fn blofin_places_a_sized_stop_beside_a_whole_take_profit() {
     executor::set_current(previous);
 }
 
+// TEAL-995 item 2: BloFin refuses while its relists never list the blocker; each relist used to
+// release the hold and resend (31 sends in 300 s).
+#[tokio::test]
+async fn blofin_unlisted_blocker_backs_off_across_relists() {
+    let start = 1_000_000.0;
+    let clock = Rc::new(Clock(Cell::new(start)));
+    let previous = executor::set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    {
+        let mut store = world.venue.store.borrow_mut();
+        store.venue = "blofin".into();
+        store.account_orders_read_at = Some(start - 20.0);
+    }
+    *world.venue.answer.borrow_mut() = Some(Box::new(hosted_blofin_refusal));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+
+    let change = Change {
+        orders_read: true,
+        ..Change::default()
+    };
+    for _ in 0..30 {
+        clock.0.set(clock.0.get() + 10_000.0);
+        world.venue.store.borrow_mut().account_orders_read_at = Some(clock.0.get());
+        world.resident.round(world.resident.wakes(&change)).await;
+    }
+    let sent = world.placed().len();
+    assert!((3..=6).contains(&sent), "{sent} sends in 300 s");
+    executor::set_current(previous);
+}
+
 fn hosted_blofin_refusal(command: &Command) -> Result<String, VenueError> {
     let Command::PlaceOrders { command, .. } = command else {
         panic!("expected a placement");
@@ -955,7 +987,6 @@ async fn blofin_cancellation_alone_releases_an_unseen_duplicate_stop() {
     world.resident.deliver(&delivery(1, true));
     world.resident.round(true).await;
     assert_eq!(world.placed().len(), 1);
-    assert!(world.resident.rechecks.is_empty());
 
     clock.0.set(refused_at + 100.0);
     let mut canceled = full_stop_at("91__stop_loss", 57_000.0);
@@ -1084,6 +1115,31 @@ fn with_two_own_stops(world: &World) {
         stop.client_order_id = Some(format!("tsasl{id}aaaaaaaaaaaaaaa"));
         store.orders.push(stop);
     }
+}
+
+// TEAL-1049: a refused move is due again on its own; a recheck the side already has is kept
+#[tokio::test]
+async fn a_refused_move_is_retried_without_a_frame() {
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = executor::set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    with_two_own_stops(&world);
+    *world.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Rejected), &[]))));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    let due = |world: &World| {
+        world
+            .resident
+            .rechecks
+            .values()
+            .copied()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(due(&world), vec![1_002_100.0]);
+    world.resident.round(true).await;
+    assert_eq!(due(&world), vec![1_002_100.0]);
+    executor::set_current(previous);
 }
 
 #[tokio::test]

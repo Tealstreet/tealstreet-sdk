@@ -1549,6 +1549,9 @@ impl Resident {
             Event::RecheckAfter { k, delay_ms } => {
                 self.rechecks.insert(k, now + delay_ms + 100.0);
             }
+            Event::RetryAfter { k, delay_ms } => {
+                self.rechecks.entry(k).or_insert(now + delay_ms + 100.0);
+            }
             Event::CancelRecheck { k } => {
                 self.rechecks.remove(&k);
             }
