@@ -64,3 +64,12 @@ guessed onto a symbol. While the store's orders are unloaded the message says "O
 orders are still loading"; otherwise it says "isn’t among your open orders". Bitunix
 does not answer `CancelOrdersWithSymbols`, so the engine refuses it before it reaches
 the venue.
+
+## No causal open-orders read (TEAL-1006)
+
+`refreshes_orders` stays false. [`get_pending_orders`](https://www.bitunix.com/api-docs/futures/trade/get_pending_orders.html)
+and [`get_pending_tp_sl_order`](https://www.bitunix.com/api-docs/futures/tp_sl/get_pending_tp_sl_order.html)
+return at most 100 rows and page only by `skip`. The TP/SL list has no cursor, total or stated
+order, so nothing shows that it held still between two pages, and one symbol can hold more than
+100 orders. Such an account would never get a cover, and an uncertain-order hold would then last
+until a reload. Both lists default to 10 rows, and the account polls send no `limit`.

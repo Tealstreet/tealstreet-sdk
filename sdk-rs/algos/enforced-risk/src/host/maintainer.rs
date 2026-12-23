@@ -35,6 +35,7 @@ use crate::types::{
 };
 use crate::venues::{
     AutoStopKind, AutoStopVenueSupport, auto_stop_places_before_cancel, auto_stop_venue_support,
+    leaves_entry_stops,
 };
 use crate::{auto_stop_opening, auto_stop_price, read_enforced_risk_budget};
 
@@ -712,7 +713,7 @@ pub fn plan_side(
         .cloned()
         .collect();
     state.keep_own_auto_stops_recorded(account, &stops, now);
-    let whole = state.whole_stop_of(account, &working, symbol, side, now);
+    let whole = state.whole_stop_of(account, &working, orders, symbol, side, now);
     if trade == Some(AutoStopTradeState::Open) {
         state.keep_own_slot_trigger_recorded(
             account,
@@ -984,6 +985,7 @@ impl MaintainerState {
     /// not why. `reason` is the pass's own answer (a core refusal or a failed move).
     fn record_protection(
         &mut self,
+        state: &AutoStopState,
         k: &str,
         m: &str,
         view: &StoreView<'_>,
@@ -1000,7 +1002,7 @@ impl MaintainerState {
                 .protected(k, WindowEnd::Flat, now, &mut self.events),
             Some(true) => {
                 let live = view.orders.iter().any(|o| {
-                    !o.is_attached()
+                    !state.is_resting_entry_stop(o, view.orders, &side.account)
                         && is_working(o)
                         && is_loss_stop_for(o, &side.symbol, side.side)
                 });
@@ -1109,6 +1111,7 @@ impl MaintainerState {
         account: &str,
         side: PositionSide,
         stops: &[Rc<Order>],
+        orders: &[Rc<Order>],
         exchange_name: &str,
         now: f64,
     ) {
@@ -1120,7 +1123,7 @@ impl MaintainerState {
                 continue;
             };
             seen.insert(stop.id.clone(), trigger);
-            if stop.is_attached() {
+            if state.is_resting_entry_stop(stop, orders, account) {
                 attached.insert(stop.id.clone());
             }
             let was = before.and_then(|before| before.get(&stop.id)).copied();
@@ -1422,7 +1425,7 @@ impl MaintainerState {
             view.orders
                 .iter()
                 .find(|o| {
-                    !o.is_attached()
+                    !state.is_resting_entry_stop(o, view.orders, account)
                         && is_loss_stop_for(o, symbol, side)
                         && is_working(o)
                         && sent
@@ -1470,6 +1473,8 @@ impl MaintainerState {
     #[allow(clippy::too_many_arguments)] // the TS signature
     fn consolidation_extras(
         &self,
+        state: &AutoStopState,
+        account: &str,
         view: &StoreView<'_>,
         k: &str,
         side: PositionSide,
@@ -1503,7 +1508,7 @@ impl MaintainerState {
             .filter(|o| {
                 o.id != kept.id
                     && !group.is_some_and(|group| group.parts.iter().any(|part| part.id == o.id))
-                    && !o.is_attached()
+                    && !state.is_resting_entry_stop(o, view.orders, account)
                     && is_working(o)
                     && stop_trigger_of(o).is_some_and(|trigger| nearer_goes || !nearer(trigger))
                     && !self.consolidate_cancelled.contains(&side_entry(k, &o.id))
@@ -2027,6 +2032,8 @@ enum Stage {
     Stops(usize),
     Final,
     AwaitAmend(After),
+    /// The amend of a resting entry's stop: a refusal waits until the side's own stop is done.
+    AwaitEntryStopAmend(After),
     AwaitReplacement {
         stop: Rc<Order>,
         price: f64,
@@ -2101,6 +2108,9 @@ pub struct SidePass {
     landed: bool,
     replaced: BTreeSet<String>,
     claimed: BTreeSet<String>,
+    /// TS EntryStopFailure. What a resting entry's stop refused its move with, said only once the
+    /// side's own stop is placed or moved (TEAL-1076).
+    entry_stop_failure: Option<Param>,
     pending_before_pass: bool,
     /// The backoff this pass's last refused write began, whose warning `finish` keeps with it.
     refused: Option<RefusedWrite>,
@@ -2127,6 +2137,7 @@ impl SidePass {
             landed: true,
             replaced: BTreeSet::new(),
             claimed: BTreeSet::new(),
+            entry_stop_failure: None,
             pending_before_pass: false,
             refused: None,
             stage: Stage::Done,
@@ -2235,6 +2246,7 @@ impl SidePass {
                 .is_auto_stop_exclusion_pending(&account, &symbol, side)
         {
             ctx.maintainer.record_protection(
+                ctx.state,
                 &k,
                 &m,
                 &view,
@@ -2261,6 +2273,7 @@ impl SidePass {
                 &account,
                 side,
                 &plan.stops,
+                view.orders,
                 view.exchange_name,
                 now,
             );
@@ -2316,8 +2329,14 @@ impl SidePass {
         match &plan.result {
             AutoStopOrRefused::None(none) => {
                 let reason = self.warn_none(ctx, &plan, none.reason);
-                ctx.maintainer
-                    .record_protection(&k, &m, &view, Some(reason.into()), now);
+                ctx.maintainer.record_protection(
+                    ctx.state,
+                    &k,
+                    &m,
+                    &view,
+                    Some(reason.into()),
+                    now,
+                );
                 Some(PassStep::Finished)
             }
             // only an opening order is refused, and a pass prices none
@@ -2419,6 +2438,7 @@ impl SidePass {
             &self.account,
             self.side,
             &plan.stops,
+            view.orders,
             view.exchange_name,
             ctx.now,
         );
@@ -2631,6 +2651,14 @@ impl SidePass {
                 SendResult::Failed { message, .. } => Err(PassError::Move(Param::Text(message))),
                 _ => Ok(after),
             },
+            Stage::AwaitEntryStopAmend(after) => {
+                if let SendResult::Failed { message, .. } = result {
+                    ctx.maintainer.failed_moves.insert(k.clone());
+                    self.landed = false;
+                    self.entry_stop_failure.get_or_insert(Param::Text(message));
+                }
+                Ok(after)
+            }
             Stage::AwaitReplacement {
                 stop,
                 price,
@@ -3011,12 +3039,18 @@ impl SidePass {
         let Some(stop) = plan.stops.iter().find(|o| o.id == id).cloned() else {
             return Ok(None);
         };
+        let of_entry = ctx
+            .state
+            .is_resting_entry_stop(&stop, ctx.view.orders, &self.account);
+        if of_entry && leaves_entry_stops(ctx.view.exchange_name) {
+            return Ok(None);
+        }
         // TEAL-692: beside the side's Full stop a standalone stop of its own size is consolidated, never moved
         let full_kept = plan.whole.as_ref().is_some_and(|whole| is_full_stop(whole))
             && keeps_full_stop_on(ctx.view.exchange_name);
         if full_kept
             && plan.whole.as_ref().is_some_and(|whole| whole.id != stop.id)
-            && !stop.is_attached()
+            && !of_entry
             && !is_full_stop(&stop)
         {
             return Ok(None);
@@ -3065,15 +3099,15 @@ impl SidePass {
             return Ok(None);
         }
         if places_before_cancel(ctx.view.exchange_name) {
-            if stop.is_attached() {
-                return Err(PassError::Move(
-                    messages::auto_attached_move_unsupported().into(),
-                ));
-            }
             return self.replace(ctx, stop, price, &plan, None, After::Stop(index + 1));
         }
         ctx.maintainer.note_own_write(&k, price, now);
-        self.stage = Stage::AwaitAmend(After::Stop(index + 1));
+        let after = After::Stop(index + 1);
+        self.stage = if of_entry {
+            Stage::AwaitEntryStopAmend(after)
+        } else {
+            Stage::AwaitAmend(after)
+        };
         Ok(Some(Action::Amend {
             order: stop,
             price: Some(price),
@@ -3125,7 +3159,8 @@ impl SidePass {
                 .stops
                 .iter()
                 .find(|o| {
-                    !o.is_attached()
+                    !ctx.state
+                        .is_resting_entry_stop(o, view.orders, &self.account)
                         && !uncertain.before.contains(&o.id)
                         && !own.is_some_and(|own| own.contains(&o.id))
                         && !self.claimed.contains(&o.id)
@@ -3169,6 +3204,7 @@ impl SidePass {
                 self.replaced.insert(stop.id.clone());
                 return self.continue_after(after);
             }
+            // `is_attached` only, as in `place_side_stop`
             let before: BTreeSet<String> = view
                 .orders
                 .iter()
@@ -3307,7 +3343,8 @@ impl SidePass {
             .stops
             .iter()
             .filter(|o| {
-                !o.is_attached()
+                !ctx.state
+                    .is_resting_entry_stop(o, view.orders, &self.account)
                     && !is_full_stop(o)
                     && o.reduce_only
                     && !ctx
@@ -3404,6 +3441,8 @@ impl SidePass {
         part: bool,
     ) -> Action {
         let view = ctx.view;
+        // `is_attached` only: a resting entry's stop that names no entry keeps its row once the entry
+        // fills, so it is known as resting before this send, never taken for the stop placed here (TEAL-1076)
         let before = view
             .orders
             .iter()
@@ -3458,7 +3497,7 @@ impl SidePass {
             .iter()
             .filter(|o| {
                 is_working(o)
-                    && !o.is_attached()
+                    && !ctx.state.is_resting_entry_stop(o, view.orders, account)
                     && is_loss_stop_for(o, symbol, side)
                     && ctx.state.owns_auto_stop(o, view.orders, account, now)
                     && !past_price(side, stop_trigger_of(o), price, market)
@@ -3623,6 +3662,8 @@ impl SidePass {
         let extras: Vec<Rc<Order>> = ctx
             .maintainer
             .consolidation_extras(
+                ctx.state,
+                &account,
                 &view,
                 &k,
                 side,
@@ -3749,6 +3790,10 @@ impl SidePass {
     /// clear and notice.
     fn finish(&mut self, ctx: &mut PassContext<'_, '_>, outcome: Result<(), PassError>) {
         self.stage = Stage::Done;
+        let outcome = outcome.and_then(|()| match self.entry_stop_failure.take() {
+            Some(message) => Err(PassError::Move(message)),
+            None => Ok(()),
+        });
         let m = self.m.clone();
         let side = self.side;
         let Some(initial) = self.initial.clone() else {
@@ -3815,11 +3860,11 @@ impl SidePass {
                     UnprotectedReason::MoveFailed
                 };
                 ctx.maintainer
-                    .record_protection(&self.k, &m, &view, Some(reason), now);
+                    .record_protection(ctx.state, &self.k, &m, &view, Some(reason), now);
             }
             Ok(_) => ctx
                 .maintainer
-                .record_protection(&self.k, &m, &view, None, now),
+                .record_protection(ctx.state, &self.k, &m, &view, None, now),
         }
         match outcome {
             Err(PassError::Retired) => {}
@@ -3861,6 +3906,12 @@ impl SidePass {
                     }
                     return;
                 }
+                // the position's own stop is right, a resting entry's is not and cannot be (TEAL-1076)
+                if self.held_entry_stop_past(ctx, price, &initial.market) {
+                    let reason = Param::reason(messages::auto_attached_move_unsupported().into());
+                    let message = messages::auto_move_failed(&self.symbol, side, price, reason);
+                    return ctx.maintainer.warn_once(&m, message, now);
+                }
                 ctx.maintainer.clear_warning(&m);
                 if matches!(&initial.result, AutoStopOrRefused::Price(at) if at.clamped_by_liquidation)
                 {
@@ -3870,13 +3921,36 @@ impl SidePass {
         }
     }
 
+    /// TS: heldEntryStopPast. A resting entry's stop no pass moves sits past the auto price, so its
+    /// fill can pass the max loss.
+    fn held_entry_stop_past(&self, ctx: &PassContext<'_, '_>, price: f64, market: &Market) -> bool {
+        let (view, account) = (&ctx.view, self.account.as_str());
+        leaves_entry_stops(view.exchange_name)
+            && view.orders.iter().any(|o| {
+                let at = stop_trigger_of(o);
+                is_working(o)
+                    && is_loss_stop_for(o, &self.symbol, self.side)
+                    && at.is_some()
+                    && past_price(self.side, at, price, market)
+                    && ctx.state.owns_auto_stop(o, view.orders, account, ctx.now)
+                    && ctx.state.is_resting_entry_stop(o, view.orders, account)
+            })
+    }
+
     /// TS: noticeNearLiquidation. Once per position, after every standalone stop rests there.
     fn notice_near_liquidation(&self, ctx: &mut PassContext<'_, '_>, plan: &SidePlan, price: f64) {
         let Some(risk) = &plan.risk else { return };
         if ctx.maintainer.near_liquidation_noticed.contains(&self.m) {
             return;
         }
-        let standalone: Vec<&Rc<Order>> = plan.stops.iter().filter(|o| !o.is_attached()).collect();
+        let standalone: Vec<&Rc<Order>> = plan
+            .stops
+            .iter()
+            .filter(|o| {
+                !ctx.state
+                    .is_resting_entry_stop(o, ctx.view.orders, &self.account)
+            })
+            .collect();
         if standalone.is_empty()
             || !standalone
                 .iter()
