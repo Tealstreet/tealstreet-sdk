@@ -51,7 +51,7 @@ fn terminal_events_fence_both_snapshot_and_out_of_order_frames() {
     h.reply("get-positions", EMPTY);
     h.reply("user-balance", BALANCE);
     h.reply(
-        "private/get-open-orders",
+        "advanced/get-open-orders",
         &format!("{{\"code\":0,\"result\":{{\"data\":[{ORDER}]}}}}"),
     );
     h.ws(
@@ -60,7 +60,7 @@ fn terminal_events_fence_both_snapshot_and_out_of_order_frames() {
             .replace("ACTIVE", "FILLED")
             .replace("\"update_time\":1", "\"update_time\":2"),
     );
-    h.reply("advanced/get-open-orders", EMPTY);
+    h.reply("private/get-open-orders", EMPTY);
     h.ws("user.order", ORDER);
     assert_eq!(h.engine.store().orders().len(), 1);
     assert_eq!(
@@ -78,8 +78,8 @@ fn failed_second_order_snapshot_keeps_the_first_good_state() {
     h.ws("user.order", ORDER);
     h.reply("get-positions", EMPTY);
     h.reply("user-balance", BALANCE);
-    h.reply("private/get-open-orders", EMPTY);
-    let r = h.http("advanced/get-open-orders");
+    h.reply("advanced/get-open-orders", EMPTY);
+    let r = h.http("private/get-open-orders");
     h.event(Event::HttpResponse {
         request: r.id,
         response: safe_cex_engine::Response {
@@ -300,11 +300,11 @@ fn cached_rest_order_cannot_rewind_stream_update_before_request_started() {
     h.ws("user.order", &live);
     h.reply("get-positions", EMPTY);
     h.reply("user-balance", BALANCE);
+    h.reply("advanced/get-open-orders", EMPTY);
     h.reply(
         "private/get-open-orders",
         &format!(r#"{{"code":0,"result":{{"data":[{ORDER}]}}}}"#),
     );
-    h.reply("advanced/get-open-orders", EMPTY);
     let row = &h.engine.store().orders()[0];
     assert_eq!(row.last_update, 30.0);
     assert_eq!(row.filled, 0.5);
@@ -542,8 +542,8 @@ fn owned_position_and_order_on_filtered_market_are_skipped_and_the_chain_commits
     let filtered_order = ORDER
         .replace("BTCUSD-PERP", "ETHUSD-PERP")
         .replace("9007199254740993", "2");
-    h.reply("private/get-open-orders", &rows(&[ORDER, &filtered_order]));
     h.reply("advanced/get-open-orders", EMPTY);
+    h.reply("private/get-open-orders", &rows(&[ORDER, &filtered_order]));
     let store = h.engine.store();
     let loaded = store.loaded();
     assert!(loaded.positions && loaded.balance && loaded.orders);
@@ -561,8 +561,8 @@ fn owned_position_on_malformed_market_preserves_the_previous_snapshot() {
     let mut h = Harness::with_instruments(&catalogue("50"));
     h.reply("get-positions", &rows(&[BTC_POSITION]));
     h.reply("user-balance", BALANCE);
-    h.reply("private/get-open-orders", EMPTY);
     h.reply("advanced/get-open-orders", EMPTY);
+    h.reply("private/get-open-orders", EMPTY);
     assert_eq!(h.engine.store().positions()[0].contracts, 1.0);
     next_tick(&mut h);
     let changed = BTC_POSITION.replace("\"1\"", "\"3\"").replace(":1}", ":2}");
@@ -588,10 +588,8 @@ fn working_order_on_malformed_market_rejects_snapshot_but_other_missing_rows_are
         let order = ORDER
             .replace("BTCUSD-PERP", symbol)
             .replace("ACTIVE", status);
+        h.reply("advanced/get-open-orders", EMPTY);
         h.reply("private/get-open-orders", &rows(&[&order]));
-        if loaded {
-            h.reply("advanced/get-open-orders", EMPTY);
-        }
         assert_eq!(
             h.engine.store().loaded().orders,
             loaded,
@@ -646,11 +644,11 @@ fn unmappable_snapshot_rows_are_skipped_and_keep_known_state() {
         &format!(r#"{{"code":0,"result":{{"data":[{short}]}}}}"#),
     );
     h.reply("user-balance", BALANCE);
+    h.reply("advanced/get-open-orders", EMPTY);
     h.reply(
         "private/get-open-orders",
         &format!(r#"{{"code":0,"result":{{"data":[{ORDER}]}}}}"#),
     );
-    h.reply("advanced/get-open-orders", EMPTY);
     assert_eq!(h.engine.store().positions()[0].contracts, 2.0);
     let bad_short = r#"{"instrument_name":"BTCUSD-PERP","quantity":"-2","cost":null}"#;
     let foreign = r#"{"instrument_name":"ETHUSD-PERP","quantity":null}"#;
@@ -671,7 +669,7 @@ fn unmappable_snapshot_rows_are_skipped_and_keep_known_state() {
         orders_read = h
             .actions
             .iter()
-            .any(|a| matches!(a, Action::Http(r) if r.url.contains("private/get-open-orders")));
+            .any(|a| matches!(a, Action::Http(r) if r.url.contains("advanced/get-open-orders")));
         if orders_read {
             break;
         }
@@ -685,11 +683,11 @@ fn unmappable_snapshot_rows_are_skipped_and_keep_known_state() {
     assert_eq!(position_skips, 1, "a persistent skip is logged once");
     let bad = r#"{"order_id":"9007199254740993","instrument_name":"BTCUSD-PERP","order_type":"LIMIT","side":"BUY","quantity":null}"#;
     let fresh = r#"{"order_id":"77","instrument_name":"BTCUSD-PERP","order_type":"LIMIT","side":"SELL","quantity":"1","limit_price":"110","cumulative_quantity":null,"time_in_force":null,"exec_inst":null}"#;
+    h.reply("advanced/get-open-orders", EMPTY);
     h.reply(
         "private/get-open-orders",
         &format!(r#"{{"code":0,"result":{{"data":[{bad},{fresh}]}}}}"#),
     );
-    h.reply("advanced/get-open-orders", EMPTY);
     assert!(warned(
         &h,
         "Crypto.com skipped unmappable order row 9007199254740993"
@@ -719,7 +717,7 @@ fn balance_snapshot_ignores_bad_rows_after_the_summary() {
         "user-balance",
         r#"{"code":0,"result":{"data":[{"total_margin_balance":"1000","total_available_balance":"950","total_initial_margin":"50","total_session_unrealized_pnl":"10"},{"total_margin_balance":null}]}}"#,
     );
-    h.reply("private/get-open-orders", EMPTY);
+    h.reply("advanced/get-open-orders", EMPTY);
     assert_eq!(h.engine.store().balance().total, 1000.0);
     assert!(warned(&h, "skipped 1 unmappable balance rows"));
 }
@@ -842,7 +840,7 @@ fn balance_snapshot_publishes_per_coin_balances_and_skips_bad_coins() {
         "user-balance",
         &BALANCE.replace(r#""10"}"#, &format!(r#""10",{COINS}}}"#)),
     );
-    h.reply("private/get-open-orders", EMPTY);
+    h.reply("advanced/get-open-orders", EMPTY);
     assert_eq!(
         (
             h.engine.store().balance().total,
@@ -905,15 +903,15 @@ fn reconcile_with_lists(
         h.reply("user-balance", BALANCE);
         if h.actions
             .iter()
-            .any(|a| matches!(a, Action::Http(r) if r.url.contains("private/get-open-orders")))
+            .any(|a| matches!(a, Action::Http(r) if r.url.contains("advanced/get-open-orders")))
         {
-            h.reply(
-                "private/get-open-orders",
-                &format!(r#"{{"code":0,"result":{{"data":[{orders}]}}}}"#),
-            );
             h.reply(
                 "advanced/get-open-orders",
                 &format!(r#"{{"code":0,"result":{{"data":[{advanced}]}}}}"#),
+            );
+            h.reply(
+                "private/get-open-orders",
+                &format!(r#"{{"code":0,"result":{{"data":[{orders}]}}}}"#),
             );
             break;
         }
@@ -952,6 +950,7 @@ fn an_unidentified_snapshot_row_protects_stored_rows_while_valid_peers_commit() 
         ),
     );
     h.reply("user-balance", BALANCE);
+    h.reply("advanced/get-open-orders", EMPTY);
     h.reply(
         "private/get-open-orders",
         &format!(
@@ -959,7 +958,6 @@ fn an_unidentified_snapshot_row_protects_stored_rows_while_valid_peers_commit() 
             order("110", 1)
         ),
     );
-    h.reply("advanced/get-open-orders", EMPTY);
     let eth = h
         .engine
         .store()
@@ -1012,12 +1010,12 @@ fn an_unidentified_row_protects_only_its_own_order_list() {
     h.reply("get-positions", r#"{"code":0,"result":{"data":[]}}"#);
     h.reply("user-balance", BALANCE);
     h.reply(
-        "private/get-open-orders",
-        &format!(r#"{{"code":0,"result":{{"data":[{ORDER}]}}}}"#),
-    );
-    h.reply(
         "advanced/get-open-orders",
         &format!(r#"{{"code":0,"result":{{"data":[{advanced}]}}}}"#),
+    );
+    h.reply(
+        "private/get-open-orders",
+        &format!(r#"{{"code":0,"result":{{"data":[{ORDER}]}}}}"#),
     );
     let ids = |h: &Harness| {
         let mut ids: Vec<_> = h
@@ -1052,8 +1050,8 @@ fn a_market_without_a_positive_step_is_malformed_and_holds_its_exposure() {
     assert!(h.engine.store().market("BADUSD-PERP").is_none());
     h.reply("get-positions", &rows(&[BTC_POSITION]));
     h.reply("user-balance", BALANCE);
-    h.reply("private/get-open-orders", EMPTY);
     h.reply("advanced/get-open-orders", EMPTY);
+    h.reply("private/get-open-orders", EMPTY);
     next_tick(&mut h);
     let changed = BTC_POSITION.replace("\"1\"", "\"3\"").replace(":1}", ":2}");
     let malformed = BTC_POSITION.replace("BTCUSD-PERP", "BADUSD-PERP");
@@ -1083,10 +1081,10 @@ fn decoded_position_rearms_skip_memory_before_the_snapshot_finishes() {
         h.reply("user-balance", BALANCE);
         if h.actions
             .iter()
-            .any(|a| matches!(a, Action::Http(r) if r.url.contains("private/get-open-orders")))
+            .any(|a| matches!(a, Action::Http(r) if r.url.contains("advanced/get-open-orders")))
         {
-            h.reply("private/get-open-orders", EMPTY);
             h.reply("advanced/get-open-orders", EMPTY);
+            h.reply("private/get-open-orders", EMPTY);
         }
         let reports = h
             .actions
@@ -1130,11 +1128,11 @@ fn snapshot_token_regular_advanced_join_preserves_absent_rows_after_invalidation
     h.reply("get-positions", EMPTY);
     h.reply("user-balance", BALANCE);
     h.reply(
-        "private/get-open-orders",
+        "advanced/get-open-orders",
         &format!(r#"{{"code":0,"result":{{"data":[{ORDER}]}}}}"#),
     );
     h.engine.store_mut().invalidate_order_snapshots();
-    h.reply("advanced/get-open-orders", EMPTY);
+    h.reply("private/get-open-orders", EMPTY);
     assert!(h.engine.store().orders().is_empty());
     assert!(!h.engine.store().loaded().orders);
     assert!(
@@ -1151,7 +1149,7 @@ fn snapshot_token_accepted_cancel_ack_fences_absent_rows_and_retry_keeps_authori
         h.reply("get-positions", EMPTY);
         h.reply("user-balance", BALANCE);
         h.reply(
-            "private/get-open-orders",
+            "advanced/get-open-orders",
             &format!(r#"{{"code":0,"result":{{"data":[{ORDER}]}}}}"#),
         );
         h.event(Event::Command(
@@ -1163,17 +1161,17 @@ fn snapshot_token_accepted_cancel_ack_fences_absent_rows_and_retry_keeps_authori
         h.reply("cancel-all-orders", r#"{"code":0,"result":{}}"#);
         if retry == 1 {
             h.reply(
-                "advanced/get-open-orders",
+                "private/get-open-orders",
                 r#"{"code":40101,"message":"retry auth"}"#,
             );
         } else if retry == 2 {
-            let failed = h.http("advanced/get-open-orders");
+            let failed = h.http("private/get-open-orders");
             h.event(Event::HttpFailed {
                 request: failed.id,
                 error: "transport loss",
             });
         }
-        h.reply("advanced/get-open-orders", EMPTY);
+        h.reply("private/get-open-orders", EMPTY);
         assert!(h.engine.store().orders().is_empty(), "retry={retry}");
         assert!(!h.engine.store().loaded().orders);
     }
@@ -1190,11 +1188,11 @@ fn snapshot_token_capture_and_late_exhaustion_preserve_reconciliation_timer() {
         h.reply("user-balance", BALANCE);
         if late {
             h.reply(
-                "private/get-open-orders",
+                "advanced/get-open-orders",
                 &format!(r#"{{"code":0,"result":{{"data":[{ORDER}]}}}}"#),
             );
             safe_cex_engine::test_support::exhaust_order_snapshots(h.engine.store_mut());
-            h.reply("advanced/get-open-orders", EMPTY);
+            h.reply("private/get-open-orders", EMPTY);
         } else {
             assert!(
                 !h.actions
@@ -1229,16 +1227,16 @@ fn snapshot_token_ws_advanced_peer_survives_and_regular_rows_progress() {
     h.reply("get-positions", EMPTY);
     h.reply("user-balance", BALANCE);
     let sibling = h.engine.store_mut().begin_orders_snapshot().unwrap();
-    h.reply(
-        "private/get-open-orders",
-        &format!(r#"{{"code":0,"result":{{"data":[{ORDER}]}}}}"#),
-    );
+    h.reply("advanced/get-open-orders", EMPTY);
     let advanced = ORDER
         .replace("9007199254740993", "8123")
         .replace("\"LIMIT\"", "\"STOP_LOSS\"")
         .replace("\"limit_price\":\"90\"", "\"trigger_price\":\"95\"");
     h.ws("user.advance.order", &advanced);
-    h.reply("advanced/get-open-orders", EMPTY);
+    h.reply(
+        "private/get-open-orders",
+        &format!(r#"{{"code":0,"result":{{"data":[{ORDER}]}}}}"#),
+    );
     assert!(h.engine.store().order("8123").is_some());
     assert!(h.engine.store().order("9007199254740993").is_some());
     assert!(h.engine.store().orders_snapshot_current(&sibling));
@@ -1561,7 +1559,7 @@ fn a_failed_order_list_after_a_reconnect_is_asked_for_in_the_next_census() {
     assert!(h.engine.store().loaded().orders_stale);
     h.reply("get-positions", EMPTY);
     h.reply("user-balance", BALANCE);
-    let failed = h.http("private/get-open-orders");
+    let failed = h.http("advanced/get-open-orders");
     h.event(Event::HttpResponse {
         request: failed.id,
         response: safe_cex_engine::Response {
@@ -1584,8 +1582,8 @@ fn a_failed_order_list_after_a_reconnect_is_asked_for_in_the_next_census() {
     h.event(Event::TimerFired { timer });
     h.reply("get-positions", EMPTY);
     h.reply("user-balance", BALANCE);
-    h.reply("private/get-open-orders", EMPTY);
     h.reply("advanced/get-open-orders", EMPTY);
+    h.reply("private/get-open-orders", EMPTY);
     assert!(!h.engine.store().loaded().orders_stale);
 }
 
@@ -1597,8 +1595,8 @@ fn settled() -> Harness {
     let mut h = Harness::new();
     h.reply("get-positions", EMPTY);
     h.reply("user-balance", BALANCE);
-    h.reply("private/get-open-orders", EMPTY);
     h.reply("advanced/get-open-orders", EMPTY);
+    h.reply("private/get-open-orders", EMPTY);
     assert!(h.engine.store().loaded().orders);
     h
 }
@@ -1623,9 +1621,9 @@ fn a_census_of_both_order_lists_answers_a_causal_ask() {
     ask_for_cover(&mut h);
     h.reply("get-positions", EMPTY);
     h.reply("user-balance", BALANCE);
-    h.reply("private/get-open-orders", &rows(&[ORDER]));
-    assert!(!covered(&mut h), "the advanced list is still out");
     h.reply("advanced/get-open-orders", &rows(&[STOP]));
+    assert!(!covered(&mut h), "the regular list is still out");
+    h.reply("private/get-open-orders", &rows(&[ORDER]));
     assert!(covered(&mut h));
     assert!(h.engine.store().order("9007199254740993").is_some());
     assert_eq!(
@@ -1633,20 +1631,48 @@ fn a_census_of_both_order_lists_answers_a_causal_ask() {
         safe_cex_engine::model::OrderType::StopLoss
     );
 }
+/// Crypto.com does not say whether the regular list holds waiting triggers. If it does not, one
+/// that fires moves into it, so the advanced list is read first and none is ever in neither.
+#[test]
+fn a_stop_limit_that_fires_between_the_two_lists_is_never_missed() {
+    let waiting = STOP.replace("STOP_LOSS", "STOP_LIMIT").replace(
+        r#""trigger_price""#,
+        r#""limit_price":"94","trigger_price""#,
+    );
+    let fired = waiting.replace(r#""update_time":1"#, r#""update_time":7"#);
+    for advanced in [rows(&[&waiting]), rows(&[])] {
+        let mut h = settled();
+        ask_for_cover(&mut h);
+        h.reply("get-positions", EMPTY);
+        h.reply("user-balance", BALANCE);
+        let out = |h: &Harness, path: &str| {
+            h.actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(r) if r.url.contains(path)))
+        };
+        assert!(!out(&h, "private/get-open-orders"), "advanced goes first");
+        h.reply("advanced/get-open-orders", &advanced);
+        h.reply("private/get-open-orders", &rows(&[&fired]));
+        assert!(covered(&mut h));
+        let orders = h.engine.store().orders();
+        assert_eq!(orders.len(), 1, "kept once: {advanced}");
+        assert_eq!(orders[0].last_update, 7.0, "the later read wins");
+    }
+}
 #[test]
 fn a_census_out_before_the_ask_does_not_answer_it() {
     let mut h = Harness::new();
     h.reply("get-positions", EMPTY);
     h.reply("user-balance", BALANCE);
-    h.reply("private/get-open-orders", EMPTY);
-    ask_for_cover(&mut h);
     h.reply("advanced/get-open-orders", EMPTY);
+    ask_for_cover(&mut h);
+    h.reply("private/get-open-orders", EMPTY);
     assert!(h.engine.store().loaded().orders);
-    assert!(!covered(&mut h), "its regular list predates the ask");
+    assert!(!covered(&mut h), "its advanced list predates the ask");
     h.reply("get-positions", EMPTY);
     h.reply("user-balance", BALANCE);
-    h.reply("private/get-open-orders", EMPTY);
     h.reply("advanced/get-open-orders", EMPTY);
+    h.reply("private/get-open-orders", EMPTY);
     assert!(covered(&mut h));
 }
 #[test]
@@ -1654,8 +1680,8 @@ fn a_failed_or_partly_unreadable_order_list_never_covers() {
     let bad = STOP.replace("\"quantity\":\"1\"", "\"quantity\":null");
     for (regular, advanced) in [
         (
-            rows(&[]),
             r#"{"code":50001,"message":"unavailable"}"#.into(),
+            rows(&[]),
         ),
         (rows(&[]), rows(&[&bad])),
         (rows(&[&bad]), rows(&[])),
@@ -1664,8 +1690,8 @@ fn a_failed_or_partly_unreadable_order_list_never_covers() {
         ask_for_cover(&mut h);
         h.reply("get-positions", EMPTY);
         h.reply("user-balance", BALANCE);
-        h.reply("private/get-open-orders", &regular);
         h.reply("advanced/get-open-orders", &advanced);
+        h.reply("private/get-open-orders", &regular);
         assert!(!covered(&mut h), "{regular} {advanced}");
     }
 }
@@ -1675,9 +1701,9 @@ fn an_order_placed_after_the_census_started_leaves_it_without_a_cover() {
     ask_for_cover(&mut h);
     h.reply("get-positions", EMPTY);
     h.reply("user-balance", BALANCE);
-    h.reply("private/get-open-orders", EMPTY);
-    h.ws("user.order", ORDER);
     h.reply("advanced/get-open-orders", EMPTY);
+    h.ws("user.order", ORDER);
+    h.reply("private/get-open-orders", EMPTY);
     assert!(!covered(&mut h));
     assert!(h.engine.store().order("9007199254740993").is_some());
 }
@@ -1693,11 +1719,11 @@ fn an_order_on_an_uncarried_market_leaves_the_carried_ones_covered() {
     ask_for_cover(&mut h);
     h.reply("get-positions", EMPTY);
     h.reply("user-balance", BALANCE);
+    h.reply("advanced/get-open-orders", EMPTY);
     h.reply(
         "private/get-open-orders",
         &rows(&[ORDER, &uncarried_order()]),
     );
-    h.reply("advanced/get-open-orders", EMPTY);
     assert!(covered(&mut h));
     assert!(h.engine.store().order("9007199254740993").is_some());
     assert!(
@@ -1715,8 +1741,8 @@ fn a_row_naming_no_market_never_covers() {
         ask_for_cover(&mut h);
         h.reply("get-positions", EMPTY);
         h.reply("user-balance", BALANCE);
-        h.reply("private/get-open-orders", &rows(&[&row]));
         h.reply("advanced/get-open-orders", EMPTY);
+        h.reply("private/get-open-orders", &rows(&[&row]));
         assert!(!covered(&mut h), "{row}");
     }
 }
@@ -1726,7 +1752,7 @@ fn a_write_sent_during_the_census_or_an_order_known_to_have_ended_never_covers()
     ask_for_cover(&mut h);
     h.reply("get-positions", EMPTY);
     h.reply("user-balance", BALANCE);
-    h.reply("private/get-open-orders", EMPTY);
+    h.reply("advanced/get-open-orders", EMPTY);
     h.event(Event::Command(safe_cex_engine::Command::PlaceOrders {
         command: 1,
         orders: serde_json::from_value(serde_json::json!([{
@@ -1737,7 +1763,7 @@ fn a_write_sent_during_the_census_or_an_order_known_to_have_ended_never_covers()
     h.now += 50.0;
     h.collect();
     h.http("private/create-order");
-    h.reply("advanced/get-open-orders", EMPTY);
+    h.reply("private/get-open-orders", EMPTY);
     assert!(!covered(&mut h), "the placement is still out");
 
     let mut h = settled();
@@ -1751,8 +1777,8 @@ fn a_write_sent_during_the_census_or_an_order_known_to_have_ended_never_covers()
     ask_for_cover(&mut h);
     h.reply("get-positions", EMPTY);
     h.reply("user-balance", BALANCE);
-    h.reply("private/get-open-orders", &rows(&[ORDER]));
     h.reply("advanced/get-open-orders", EMPTY);
+    h.reply("private/get-open-orders", &rows(&[ORDER]));
     assert!(!covered(&mut h), "the list still shows an ended order");
 }
 /// A page fed by this source holds a market after an unknown placement; the source's next
@@ -1819,8 +1845,8 @@ fn an_uncarried_order_does_not_keep_a_carried_market_held() {
     ask_for_cover(&mut source);
     source.reply("get-positions", EMPTY);
     source.reply("user-balance", BALANCE);
-    source.reply("private/get-open-orders", &rows(&[&uncarried_order()]));
     source.reply("advanced/get-open-orders", EMPTY);
+    source.reply("private/get-open-orders", &rows(&[&uncarried_order()]));
     let frame = source.engine.snapshot_frame(source.now).to_vec();
     page.engine.apply_frame(page.now, &frame, false).unwrap();
     assert!(place(&mut page, 3).is_some(), "the census lifts the hold");

@@ -109,13 +109,15 @@ query, body, signed payload, account name or free-form error is projected.
 ## Causal open-orders read (TEAL-1006)
 
 `refreshes_orders` is true: every published order census commits an account cover. A census is
-[`private/get-open-orders`](https://exchange-developer.crypto.com/exchange/v1/docs/api/rest/private-get-open-orders)
-and then
 [`private/advanced/get-open-orders`](https://exchange-developer.crypto.com/exchange/v1/docs/api/rest/private-advanced-get-open-orders)
-(advanced orders), both without `instrument_name`, which means all, and neither paged. The cover
-dates from the first list's release and speaks only for markets the client carries: an order on any
-other market is skipped, does not block the cover and is never claimed as absent. The docs do not
-say which list holds trigger orders, so only both together prove one. A failed list, a carried row
+and then
+[`private/get-open-orders`](https://exchange-developer.crypto.com/exchange/v1/docs/api/rest/private-get-open-orders),
+both without `instrument_name`, which means all, and neither paged. The cover dates from the first
+list's release and speaks only for markets the client carries: an order on any other market is
+skipped, does not block the cover and is never claimed as absent. The docs do not say whether the
+regular list also holds waiting triggers, so only both together prove one, and the order matters: a
+trigger that fires between the reads moves to the regular list, which is read last. An order in both
+keeps its regular row. A failed list, a carried row
 that does not map, a row naming no market, a working order on a malformed catalogue market, an
 order that changed while either list was out, or a write dispatched or ended meanwhile leaves the
 census without one.

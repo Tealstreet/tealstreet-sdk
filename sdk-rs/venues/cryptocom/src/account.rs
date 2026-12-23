@@ -35,7 +35,8 @@ fn commit_split(
     (rows, kept)
 }
 
-/// The regular and advanced lists together are the whole account; stops are in both.
+/// The advanced list and then the regular one are the whole account. Whether a waiting trigger is
+/// in both is undocumented, so the order matters: one that fires in between moves to the regular.
 const ORDERS_READ: OrderReadScope<'static> = OrderReadScope::Account {
     key: "orders",
     account: &["orders"],
@@ -90,6 +91,7 @@ pub struct Account {
     pub busy: bool,
     pub revision: u64,
     pub count: u32,
+    /// The advanced list, waiting for the regular one.
     pub order_rows: Option<SnapshotBuilder<String, Order>>,
     pub order_revision: u64,
     order_token: Option<OrderSnapshotToken>,
@@ -101,7 +103,7 @@ pub struct Account {
     /// Orders leg and its last leg may have read a page before a lost write: re-census.
     pub(crate) writes: u64,
     census_writes: u64,
-    /// The regular list's release: the census is as old as its first leg.
+    /// The advanced list's release: the census is as old as its first leg.
     order_mark: Option<OrderReadMark>,
     order_versions: HashMap<String, u64>,
     position_versions: HashMap<String, u64>,
@@ -947,25 +949,27 @@ impl Cryptocom {
                     self.account.order_read_fresh =
                         std::mem::take(&mut self.account.reconcile_owed);
                     self.account.census_writes = self.account.writes;
-                    self.read_account(cx, Read::Orders, 0);
+                    self.read_account(cx, Read::AdvancedOrders, 0);
                 } else {
                     self.account.count += 1;
                     self.schedule_reconcile(cx);
                 }
             }
             Rows::Orders(rows) => {
-                if let Read::Orders = request.read {
+                if let Read::AdvancedOrders = request.read {
                     self.account.order_mark = cx.order_read_mark();
                     self.account.order_rows = Some(rows);
-                    self.read_account(cx, Read::AdvancedOrders, 0);
+                    self.read_account(cx, Read::Orders, 0);
                 } else {
-                    if let (Some(regular), Some(token), Some(mark)) = (
+                    let regular = rows;
+                    if let (Some(advanced), Some(token), Some(mark)) = (
                         self.account.order_rows.take(),
                         self.account.order_token.take(),
                         self.account.order_mark.take(),
                     ) {
-                        let clean = regular.rejected() == 0 && rows.rejected() == 0;
-                        let unproven: Vec<String> = [regular.unproven(), rows.unproven()].concat();
+                        let clean = regular.rejected() == 0 && advanced.rejected() == 0;
+                        let unproven: Vec<String> =
+                            [regular.unproven(), advanced.unproven()].concat();
                         // A write dispatched or ended while either leg was out may have added an
                         // order neither lists, and a listed order this client holds as ended or
                         // changed leaves its market's absences unproven.
@@ -987,12 +991,13 @@ impl Cryptocom {
                                 .cloned()
                                 .partition(|o| self.account.advanced_orders.contains(&o.id));
                             let (mut regular, kept) = commit_split(regular, &regular_current);
-                            let (advanced, advanced_kept) = commit_split(rows, &advanced_current);
+                            let (advanced, advanced_kept) =
+                                commit_split(advanced, &advanced_current);
                             self.account.advanced_orders.extend(
                                 advanced.iter().chain(&advanced_kept).map(|o| o.id.clone()),
                             );
-                            regular.extend(advanced);
-                            for order in kept.into_iter().chain(advanced_kept) {
+                            // An order in both lists keeps its regular row, the later read.
+                            for order in advanced.into_iter().chain(kept).chain(advanced_kept) {
                                 if !regular.iter().any(|row| row.id == order.id) {
                                     regular.push(order);
                                 }
