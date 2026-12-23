@@ -134,6 +134,18 @@ describe('attaching an account', () => {
     expect(JSON.stringify(latest().sent)).not.toContain(SECRET);
   });
 
+  it('sends the Hyperliquid agent address it derives, never one it is given, and never the secret', async () => {
+    await flush();
+    latest().open();
+    const secret = `${'0'.repeat(63)}1`;
+    const options = { key: `0x${'1'.repeat(40)}`, secret, hyperliquidSignerAddress: 'stale' };
+    await add({ exchangeName: 'hyperliquid', options });
+    expect(latest().of('init')).toMatchObject([
+      { key: options.key, hyperliquidSignerAddress: '0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf' },
+    ]);
+    expect(JSON.stringify(latest().sent)).not.toContain(secret);
+  });
+
   it.each([
     ['a venue that cannot sign COSIGNED', { exchangeName: 'paradex' }],
     ['a DELEGATED account', { options: { key: 'k', secret: SECRET, signingMode: 'delegated' } }],
@@ -209,6 +221,16 @@ describe('answering the server', () => {
       exchangeName: 'bybit',
       kind: 'future-kind',
     });
+  });
+
+  it('refuses a request that names no account at once, and says so to the page once', async () => {
+    await connected();
+    await add({ accountName: 'Other' });
+    ask('http', { accountName: undefined, instanceId: undefined });
+    await flush();
+    expect(latest().of('sign-res')).toMatchObject([{ id: 'r1', reason: 'no_account' }]);
+    expect(onSignIssue).toHaveBeenCalledExactlyOnceWith({ reason: 'no_account', kind: 'http' });
+    expect(engine.signHttpRequest).not.toHaveBeenCalled();
   });
 
   it('ignores frames for an earlier registration', async () => {

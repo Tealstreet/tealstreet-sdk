@@ -20,6 +20,9 @@ Usage is in [`README.md`](README.md).
 - An answer goes only to the connection, registration and request copy that asked. Call
   `connectionChanged()` on every open and close. Admission proofs have their own single-use route
   and never fall back to ordinary signing.
+- A plain page sets the responder's `isPage`: it signs for every account it holds, so a request that
+  names no account or an unknown kind is refused at once. A worker host forwards those instead.
+- Only a registered account signs. Signing state left without its registration is refused.
 - `registerSigningExchange` makes the engine that sends manual orders also answer the server, so
   one engine issues every nonce. `registerSigningAccount` builds a separate engine from options.
 - A host's own admission rule goes through `registerSigningAccount`'s `admit`: it runs after the
