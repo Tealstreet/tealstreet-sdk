@@ -194,11 +194,13 @@ fn may_have_taken_effect(error: &VenueError) -> bool {
     !matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected))
 }
 
-/// `risk.autoStop.failed` reasons (TEAL-984), closed: the engine proved the stop unsent, the
-/// venue refused it, or its answer leaves it unknown (its side held, the stop perhaps resting).
-const NOT_SENT: &str = "notSent";
-const VENUE_REJECTED: &str = "venueRejected";
-const UNCONFIRMED: &str = "unconfirmed";
+// `risk.autoStop.failed` reasons (TEAL-984), closed in the events crate: the engine proved the
+// stop unsent, the venue refused it, or its answer leaves it unknown (its side held, the stop
+// perhaps resting).
+use tealstreet_events::v1::{
+    AUTO_STOP_NOT_SENT as NOT_SENT, AUTO_STOP_UNCONFIRMED as UNCONFIRMED,
+    AUTO_STOP_VENUE_REJECTED as VENUE_REJECTED,
+};
 
 fn failure_reason(error: &VenueError) -> &'static str {
     if may_have_taken_effect(error) {
@@ -748,30 +750,7 @@ impl Unresolved {
     /// A positions read proves its side flat, by the risk crate's `side_open`: an incomplete read
     /// with no row of it, or a row of zero contracts with notional left, proves nothing.
     fn guards_nothing(&self, store: &AlgoStore, guards: PositionSide) -> bool {
-        let loaded = store.loaded.unwrap_or_default();
-        let positions: Vec<HostPosition> = store
-            .positions
-            .iter()
-            .map(|position| HostPosition {
-                position: position_of(position, None),
-                liquidation_price: None,
-            })
-            .collect();
-        let remaining_native = |_: &Order| None;
-        let view = StoreView {
-            exchange_name: &store.venue,
-            orders: &[],
-            positions: &positions,
-            positions_loaded: loaded.positions,
-            positions_complete: loaded.positions_complete,
-            orders_loaded: loaded.orders,
-            orders_stale: loaded.orders_stale,
-            account_orders_read_at: store.account_orders_read_at,
-            market: None,
-            live_book: None,
-            remaining_native: &remaining_native,
-        };
-        side_open(&view, &self.symbol, guards) == Some(false)
+        proven_flat(store, &self.symbol, guards)
     }
 
     #[cfg(test)]
@@ -787,6 +766,36 @@ impl Unresolved {
     fn uncorrelated(&self) -> bool {
         self.ids.is_empty() && self.tag.is_none()
     }
+}
+
+/// A positions read proves `side` of `symbol` flat, by the risk crate's `side_open`: an unloaded
+/// read, an incomplete one with no row of it, or a row of zero contracts with notional left,
+/// proves nothing.
+fn proven_flat(store: &AlgoStore, symbol: &str, side: PositionSide) -> bool {
+    let loaded = store.loaded.unwrap_or_default();
+    let positions: Vec<HostPosition> = store
+        .positions
+        .iter()
+        .map(|position| HostPosition {
+            position: position_of(position, None),
+            liquidation_price: None,
+        })
+        .collect();
+    let remaining_native = |_: &Order| None;
+    let view = StoreView {
+        exchange_name: &store.venue,
+        orders: &[],
+        positions: &positions,
+        positions_loaded: loaded.positions,
+        positions_complete: loaded.positions_complete,
+        orders_loaded: loaded.orders,
+        orders_stale: loaded.orders_stale,
+        account_orders_read_at: store.account_orders_read_at,
+        market: None,
+        live_book: None,
+        remaining_native: &remaining_native,
+    };
+    side_open(&view, symbol, side) == Some(false)
 }
 
 /// The side a stop of `side` guards.
@@ -810,6 +819,7 @@ fn settle_shown(
     store: &AlgoStore,
     account: &str,
     state: &mut AutoStopState,
+    alerted: &mut BTreeSet<(String, bool)>,
 ) -> bool {
     let mut held = holds
         .lock()
@@ -829,6 +839,8 @@ fn settle_shown(
                 for id in placement.ids.iter().chain(&shown) {
                     state.remember_restored_auto_stop(id, account, scope, held_at, now);
                 }
+                // TEAL-984: the side holds its stop again, so a later failure is news
+                alerted.remove(&(placement.symbol.clone(), scope.1 == PositionSide::Long));
                 false
             }
             Some(Reconciled::Ended) => false,
@@ -1158,6 +1170,7 @@ impl Resident {
                 &self.port.store(),
                 &self.account,
                 &mut policy.state,
+                &mut self.failed,
             );
             // also when not the writer: a predecessor not yet disposed may end a shared hold
             self.take_on_confirmed(&mut policy.state);
@@ -1545,7 +1558,13 @@ impl Resident {
                 .collect(),
             Action::PlaceStop { symbol, side, .. } => vec![side_key(symbol, engine_side(*side))],
         };
-        settle_shown(&self.unresolved, &self.port.store(), &self.account, state);
+        settle_shown(
+            &self.unresolved,
+            &self.port.store(),
+            &self.account,
+            state,
+            &mut self.failed,
+        );
         // #4464 review H, I: a hold that ended since the round planned, here or in another resident
         // sharing the holds, may have shown a stop this write was planned without
         let ended = {
@@ -1848,7 +1867,8 @@ impl Resident {
         // a placement that is or may be resting holds its side until the store shows it
         if let Some((key, symbol, side, tag)) = placement {
             match failure {
-                // a fenced write is the account changing hands, not the stop failing: no news
+                // fenced after admission (a maintaining page joined, the key went back to a client,
+                // or a newer revision arrived and the resident replans): not the stop failing
                 _ if fenced => {}
                 Some(reason) => self.auto_stop_failed(&symbol, side, placed_price, reason),
                 // its side holds its maintained stop again: a later failure is news
@@ -1951,7 +1971,8 @@ impl Resident {
         });
     }
 
-    /// A failed side that went flat is armed again: its next position is a new one.
+    /// A failed side an authoritative read shows flat is armed again: its next position is a new
+    /// one. A read still loading, or incomplete without its row, proves nothing (`proven_flat`).
     fn rearm_flat_sides(&mut self) {
         if self.failed.is_empty() {
             return;
@@ -1959,14 +1980,11 @@ impl Resident {
         let store = self.port.store();
         self.failed.retain(|(symbol, long)| {
             let side = if *long {
-                engine::PositionSide::Long
+                PositionSide::Long
             } else {
-                engine::PositionSide::Short
+                PositionSide::Short
             };
-            store
-                .positions
-                .iter()
-                .any(|p| p.symbol == *symbol && p.side == side && p.contracts != 0.0)
+            !proven_flat(&store, symbol, side)
         });
     }
 

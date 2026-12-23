@@ -371,6 +371,7 @@ impl World {
             &resident.port.store(),
             &resident.account,
             &mut resident.policy.as_mut().unwrap().state,
+            &mut resident.failed,
         );
     }
 
@@ -4584,4 +4585,94 @@ async fn a_write_fenced_by_a_newer_revision_replans_rather_than_backing_off() {
         "maintained on revision 2 at once"
     );
     assert_eq!(placed(false).await, (0, 0), "control: a refusal backs off");
+}
+
+// TEAL-984 review B 2 / A 3: a placement that timed out sends `unconfirmed`; once its stop shows
+// resting the side holds its stop again, so when that stop later goes (the trader cancels it) and
+// the re-place is refused, the user hears again.
+#[tokio::test(start_paused = true)]
+async fn an_unconfirmed_stop_found_resting_arms_its_side_again() {
+    use engine::OrderStatus::Open;
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world_on("bitget", unknown_answer());
+    world.venue.silent.set(true);
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+    let reasons = |world: &World| {
+        auto_stop_failures(world)
+            .into_iter()
+            .map(|failure| failure.2)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        reasons(&world),
+        ["unconfirmed"],
+        "no answer in WRITE_ANSWER"
+    );
+    let tag = world.placed()[0].client_order_id.clone();
+    assert!(
+        tag.is_some(),
+        "bitget carries the tag that ties a row to it"
+    );
+
+    world.venue.silent.set(false);
+    world.venue.store.borrow_mut().orders = vec![placed_row(&world, "v-1", tag, Open)];
+    clock.0.set(1_200_000.0);
+    world.resident.round(true).await;
+    assert!(world.resident.held().is_empty(), "the stop rested");
+
+    world.venue.store.borrow_mut().orders.clear();
+    *world.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Rejected), &[]))));
+    clock.0.set(1_400_000.0);
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 2, "the control: it placed again");
+    assert_eq!(reasons(&world), ["unconfirmed", "venueRejected"]);
+    set_current(previous);
+}
+
+// TEAL-984 review A 1: only an authoritative read shows a side flat. A positions read still
+// loading, or an incomplete one without the row, arms nothing, so a retried refusal sends one
+// event; a complete read without it does arm the side (the control).
+#[tokio::test]
+async fn an_unproven_flat_read_does_not_arm_a_failed_side_again() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    *world.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Rejected), &[]))));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert_eq!(auto_stop_failures(&world).len(), 1);
+    let loaded = |world: &World, positions: bool, complete: bool| {
+        let mut store = world.venue.store.borrow_mut();
+        let mut flags = store.loaded.unwrap();
+        flags.positions = positions;
+        flags.positions_complete = complete;
+        store.loaded = Some(flags);
+    };
+    let mut at = 1_000_000.0;
+    for (positions, complete) in [(false, false), (true, false)] {
+        let position = world.venue.store.borrow_mut().positions.remove(0);
+        loaded(&world, positions, complete);
+        world.resident.round(true).await;
+        world.venue.store.borrow_mut().positions.push(position);
+        loaded(&world, true, true);
+        at += 200_000.0;
+        clock.0.set(at);
+        world.resident.round(true).await;
+        assert_eq!(
+            auto_stop_failures(&world).len(),
+            1,
+            "loaded={positions} complete={complete} proves nothing"
+        );
+    }
+    assert!(
+        world.placed().len() >= 3,
+        "the control: each retry was refused"
+    );
+    set_current(previous);
 }

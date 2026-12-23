@@ -1757,12 +1757,17 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   `{symbol, side, reason}` (T1 the stop price) through the account's host-notify lane
   (`AlgoNotify::push_event`, v1 ingest; `DELEGATED_RETENTION.md` "Host notification lane"). Reasons
   are closed: `notSent` (the engine proved it unsent), `venueRejected` (refused, no order kept) and
-  `unconfirmed` (no answer, an unreadable one, or one that may have rested: its side is held). Once
-  per position side, so a retry loop never pushes each attempt: a placement the venue acknowledges,
-  or the side going flat, arms it again (REALTIME_EVENTS_v1 §6.4). A side skipped because an earlier
-  stop may rest sends nothing more, nor does a write its authority fenced after admission (the
-  account changing hands, not the stop failing). `risk.gate.refused` belongs to the automated-opening gate
-  (TEAL-985), which is not on this box yet.
+  `unconfirmed` (no answer, an unreadable one, or one that may have rested: its side is held); the
+  set is closed in the events crate (`AUTO_STOP_FAILED_REASONS`, enforced by `validate`). Once per
+  position side, so a retry loop never pushes each attempt. The side is armed again when it holds
+  its stop again (a placement the venue acknowledges, or a held placement found resting) or when an
+  authoritative positions read shows it flat (`side_open`: a read still loading, or incomplete
+  without the row, proves nothing) (REALTIME_EVENTS_v1 §6.4). The set is in memory: a rebuilt
+  resident or a box restart may send a side's event again, under a new id. A side skipped because
+  an earlier stop may rest sends nothing more, nor does a write its authority fenced after
+  admission: a maintaining page joined, the key went back to a client, or a newer revision arrived
+  (the resident replans, and a failure then is not fenced). `risk.gate.refused` belongs to the
+  automated-opening gate (TEAL-985), which is not on this box yet.
 - **Holds.** The maintainer keeps the web's 15 s loosening hold, 30 s own-write hold and its skip
   of attached legs, against writers it cannot see (a LOCAL page).
 - **Writes.** Stops are reduce-only `stop_market`, triggered at the price, good till cancelled,
