@@ -12,8 +12,8 @@ mod parity {
 use parity::book;
 use parity::wire::{Wire, diff};
 use safe_cex_enforced_risk::host::maintainer::{
-    Action, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult, SidePass,
-    StoreView, tighten_needs_attached_move,
+    Action, AmountLimits, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult,
+    SidePass, StoreView, tighten_needs_attached_move,
 };
 use safe_cex_enforced_risk::host::messages::RuntimeMessage;
 use safe_cex_enforced_risk::host::opening::{
@@ -573,6 +573,7 @@ impl Replay {
                 orders_stale: false,
                 account_orders_read_at: None,
                 market: Some(&self.market),
+                amount_limits: AmountLimits::default(),
                 live_book: Some(&book),
                 remaining_native: &remaining_native,
             },
@@ -764,6 +765,12 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
             let preview = expected.get("preview");
             let answer = preview.opt("reason").unwrap_or(preview.get("kind")).str();
             checked.reached.insert(format!("{venue} {answer}"));
+            let refused = preview
+                .opt("outcome")
+                .is_some_and(|o| !o.get("send").is_true());
+            if input.get("ownStopUnderAuto").is_true() && refused {
+                checked.reached.insert(format!("{venue} ownStopRefused"));
+            }
         }
         let found = if expected.opt("$error").is_some() {
             Some(format!(
@@ -878,7 +885,7 @@ fn check_family(family: &str, shard: Option<(usize, usize)>) {
     if family == "web.attachedStop" {
         // the venue named, another reason given, and a decision by the gate, on both venues (TEAL-1004)
         for venue in ["hyperliquid", "bitrue"] {
-            for answer in ["attachedStop", "pastMaxLoss", "decision"] {
+            for answer in ["attachedStop", "pastMaxLoss", "decision", "ownStopRefused"] {
                 let wanted = format!("{venue} {answer}");
                 assert!(
                     checked.reached.contains(&wanted),
