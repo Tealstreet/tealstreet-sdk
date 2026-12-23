@@ -73,6 +73,9 @@ struct Inner {
     /// slice cancels, even for a slice that lands later, expire when it closes,
     /// [`crate::CANCEL_BOUND_MS`] in. A TWAP started afterwards is in no window.
     shutdown: RefCell<HashMap<String, Rc<ShutdownWindow>>>,
+    /// The last hosted nuke's window: a disposal closes it with its own.
+    #[cfg(not(target_arch = "wasm32"))]
+    nuke_window: RefCell<Option<Rc<ShutdownWindow>>>,
     owner_provider: RefCell<Option<OwnerProvider>>,
 }
 
@@ -133,6 +136,8 @@ impl TwapFactory {
                 placing: Cell::new(0),
                 placed: Notify::new(),
                 shutdown: RefCell::new(HashMap::new()),
+                #[cfg(not(target_arch = "wasm32"))]
+                nuke_window: RefCell::new(None),
                 owner_provider: RefCell::new(None),
             }),
         }
@@ -180,23 +185,26 @@ impl TwapFactory {
     /// spawned. Chase slices are the chaser book's: await `ChaserBook::shutdown`
     /// before disposing the account scope.
     pub fn terminate_all(&self) {
-        self.terminate_all_with_port(None);
-    }
-
-    fn terminate_all_with_port(&self, port: Option<Rc<dyn safe_cex_algos::AccountPort>>) {
-        let window = Rc::new(ShutdownWindow {
-            port,
-            ..ShutdownWindow::default()
-        });
+        let window = Rc::new(ShutdownWindow::default());
+        #[cfg(not(target_arch = "wasm32"))]
+        let nuke = self.inner.nuke_window.borrow_mut().take();
         let closes = safe_cex_algos::executor::sleep_from_now(crate::CANCEL_BOUND_MS);
         self.inner.cx.spawn({
             let window = window.clone();
             async move {
                 closes.await;
-                window.closed.set(true);
-                window.closing.notify_waiters();
+                window.close();
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(nuke) = nuke {
+                    nuke.close();
+                }
             }
         });
+        self.terminate_in(window);
+    }
+
+    /// Ends every TWAP; their slice cancels, late ones included, follow `window`.
+    fn terminate_in(&self, window: Rc<ShutdownWindow>) {
         let ids = self.inner.book.borrow().entry_ids();
         let mut shutdown = self.inner.shutdown.borrow_mut();
         shutdown.retain(|id, _| ids.contains(id));
@@ -213,15 +221,26 @@ impl TwapFactory {
     /// slice, and return the ids it stopped. Its chase slices stop with the
     /// chaser book's `stop_for_nuke`; then await [`Self::placements_settled`].
     pub fn stop_for_nuke(&self) -> Vec<String> {
-        self.stop_for_nuke_with_port(None)
+        let stopped = self.inner.book.borrow().running_ids();
+        self.terminate_all();
+        stopped
     }
 
-    pub fn stop_for_nuke_with_port(
+    /// `stop_for_nuke` for a hosted nuke: every slice cancel goes through `cleanup`, which
+    /// bounds it, so a slice that lands late still gets its cancel and its answer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stop_for_hosted_nuke(
         &self,
-        port: Option<Rc<dyn safe_cex_algos::AccountPort>>,
+        cleanup: Rc<safe_cex_algos::cleanup::NukeCleanup>,
     ) -> Vec<String> {
         let stopped = self.inner.book.borrow().running_ids();
-        self.terminate_all_with_port(port);
+        let window = Rc::new(ShutdownWindow {
+            cleanup: Some(cleanup),
+            reducing: self.inner.book.borrow().reduce_only_ids(),
+            ..ShutdownWindow::default()
+        });
+        *self.inner.nuke_window.borrow_mut() = Some(window.clone());
+        self.terminate_in(window);
         stopped
     }
 
@@ -653,6 +672,8 @@ impl Inner {
                 return;
             }
             #[cfg(not(target_arch = "wasm32"))]
+            inner.note_unconfirmed_slice(&twap_id, &request, &outcome);
+            #[cfg(not(target_arch = "wasm32"))]
             if let Ok(ids) = &outcome {
                 task_cx.port.emit(
                     "algo:orders",
@@ -667,6 +688,26 @@ impl Inner {
             }
         });
         true
+    }
+
+    /// A limit slice a hosted nuke waited for, whose placement the exchange never confirmed.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn note_unconfirmed_slice(
+        &self,
+        twap_id: &str,
+        request: &TwapOrderRequest,
+        outcome: &Result<Vec<String>, SliceFailure>,
+    ) {
+        let shutdown = self.shutdown.borrow();
+        let cleanup = shutdown
+            .get(twap_id)
+            .and_then(|window| window.cleanup.as_ref());
+        if let (Some(cleanup), OrderKind::Limit, Err(failure)) = (cleanup, request.kind, outcome)
+            && !crate::known_refusal(failure)
+        {
+            // An ID the failure did name gets its own cancel.
+            cleanup.note_left_open(&request.symbol, None);
+        }
     }
 
     /// Cancel every slice not known to have ended. Rows the store lists go in one cancel in
@@ -706,7 +747,7 @@ impl Inner {
                 continue;
             }
             let by_symbol = is_lost && lost_by_symbol;
-            let orders = sent
+            let orders: Vec<CancelOrderRef> = sent
                 .iter()
                 .flat_map(|slice| &slice.order_ids)
                 .map(|id| CancelOrderRef {
@@ -714,24 +755,58 @@ impl Inner {
                     symbol: symbol.to_owned(),
                 })
                 .collect();
-            let command = cx.port.next_command_id();
-            let command = if by_symbol {
-                Command::CancelOrdersWithSymbols {
-                    command,
-                    orders,
-                    own_orders: true,
+            let build = move |command, orders| {
+                if by_symbol {
+                    Command::CancelOrdersWithSymbols {
+                        command,
+                        orders,
+                        own_orders: true,
+                    }
+                } else {
+                    safe_cex_algos::cancel_command(&capabilities, command, orders)
                 }
-            } else {
-                safe_cex_algos::cancel_command(&capabilities, command, orders)
             };
             let shutdown = inner.shutdown.borrow().get(twap_id).cloned();
-            let port = shutdown
-                .as_ref()
-                .and_then(|window| window.port.as_ref())
-                .unwrap_or(&cx.port);
-            let cancel = port.command(command);
+            #[cfg(not(target_arch = "wasm32"))]
+            let cleanup = shutdown.as_ref().and_then(|window| window.cleanup.clone());
+            let batch = CancelBatch {
+                symbol: symbol.to_owned(),
+                side,
+                slices: sent,
+                lost: is_lost,
+                #[cfg(not(target_arch = "wasm32"))]
+                cleanup: cleanup.clone(),
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(cleanup) = cleanup {
+                let reduces = shutdown
+                    .as_ref()
+                    .is_some_and(|window| window.reducing.contains(twap_id))
+                    .then(|| symbol.to_owned());
+                let port = cx.port.clone();
+                let answer = before_closing(shutdown, async move {
+                    let resting = || {
+                        let store = port.store();
+                        !orders
+                            .iter()
+                            .all(|order| store.order(&order.id).is_some_and(ended))
+                    };
+                    let build = |command| build(command, orders.clone());
+                    cleanup
+                        .cancel(crate::CANCEL_BOUND_MS, reduces.as_deref(), resting, build)
+                        .await
+                });
+                Self::send_cancel(inner, cx, batch, answer);
+                continue;
+            }
+            let cancel = cx.port.command(build(cx.port.next_command_id(), orders));
             let answer = before_closing(shutdown, cancel);
-            Self::send_cancel(inner, cx, symbol, side, sent, answer, is_lost);
+            Self::send_cancel(inner, cx, batch, async {
+                safe_cex_algos::executor::timeout(crate::CANCEL_BOUND_MS, answer)
+                    .await
+                    .ok()
+                    .flatten()
+            });
         }
     }
 
@@ -739,22 +814,23 @@ impl Inner {
     fn send_cancel(
         inner: &Rc<Self>,
         cx: &AlgoCx,
-        symbol: &str,
-        side: OrderSide,
-        sent: Vec<LimitSlice>,
+        batch: CancelBatch,
         answer: impl Future<Output = Option<Result<String, VenueError>>> + 'static,
-        lost: bool,
     ) {
         inner.placing.set(inner.placing.get() + 1);
-        let (inner, task_cx, symbol) = (inner.clone(), cx.clone(), symbol.to_owned());
+        let (inner, task_cx) = (inner.clone(), cx.clone());
         cx.spawn(async move {
-            let result = safe_cex_algos::executor::timeout(crate::CANCEL_BOUND_MS, answer)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| {
-                        Err(VenueError::new("The cancel got no answer").outcome(Outcome::Unknown))
-                    });
+            let CancelBatch {
+                symbol,
+                side,
+                slices: sent,
+                lost,
+                #[cfg(not(target_arch = "wasm32"))]
+                cleanup,
+            } = batch;
+            let result = answer.await.unwrap_or_else(|| {
+                Err(VenueError::new("The cancel got no answer").outcome(Outcome::Unknown))
+            });
             inner.placing.set(inner.placing.get() - 1);
             inner.placed.notify_waiters();
             let Err(error) = result else {
@@ -767,6 +843,12 @@ impl Inner {
                 let open = |slice: &LimitSlice| !store.order(&slice.order_ids[0]).is_some_and(ended);
                 refused.retain(open);
                 unknown.retain(open);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(cleanup) = cleanup {
+                for id in refused.iter().chain(&unknown).flat_map(|slice| &slice.order_ids) {
+                    cleanup.note_left_open(&symbol, Some(id));
+                }
             }
             if lost {
                 unknown.append(&mut refused);
@@ -813,6 +895,17 @@ impl Inner {
         Self::observe_slices(inner, cx);
         inner.rescheduled.notify_one();
     }
+}
+
+/// Limit slices going out in one cancel.
+struct CancelBatch {
+    symbol: String,
+    side: OrderSide,
+    slices: Vec<LimitSlice>,
+    /// The store has no row for them.
+    lost: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    cleanup: Option<Rc<safe_cex_algos::cleanup::NukeCleanup>>,
 }
 
 /// A placement refused before sending, settled notSent after its effect batch.
@@ -899,7 +992,13 @@ impl TwapMarketView for CxView<'_> {
         self.cx.port.store().is_option(symbol)
     }
 
-    fn amount_rules(&self, symbol: &str, kind: OrderKind) -> Option<(f64, f64)> {
+    fn amount_rules(
+        &self,
+        symbol: &str,
+        kind: OrderKind,
+        reduce_only: bool,
+        slices: u32,
+    ) -> Option<(f64, f64)> {
         let store = self.cx.port.store();
         let market = store.markets.get(symbol)?;
         // The venue's own minimum, in order units: OKX, BloFin and MEXC count
@@ -912,7 +1011,11 @@ impl TwapMarketView for CxView<'_> {
             || safe_cex_engine::order_minimum::OrderMinimum::of_market(market),
             |minimums| minimums.of_kind(kind),
         );
-        Some((minimum.step, minimum.amount))
+        let price = store.tickers.get(symbol).map_or(0.0, |ticker| ticker.last);
+        Some((
+            minimum.step,
+            minimum.required(market, price, reduce_only, slices),
+        ))
     }
 
     /// As the chaser's: only the account's markets, never an order the venue would split.
@@ -1035,12 +1138,22 @@ async fn before_closing<T>(
 /// Disposal's or a nuke's window for slice cancels to answer before the host disposes.
 #[derive(Default)]
 struct ShutdownWindow {
-    port: Option<Rc<dyn safe_cex_algos::AccountPort>>,
+    /// A hosted nuke's cancels, bounded there; its window closes only with a disposal's.
+    #[cfg(not(target_arch = "wasm32"))]
+    cleanup: Option<Rc<safe_cex_algos::cleanup::NukeCleanup>>,
+    /// The nuked TWAPs that could only reduce a position.
+    #[cfg(not(target_arch = "wasm32"))]
+    reducing: std::collections::HashSet<String>,
     closed: Cell<bool>,
     closing: Notify,
 }
 
 impl ShutdownWindow {
+    fn close(&self) {
+        self.closed.set(true);
+        self.closing.notify_waiters();
+    }
+
     async fn closed(&self) {
         while !self.closed.get() {
             self.closing.notified().await;

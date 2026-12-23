@@ -2443,6 +2443,20 @@ struct IoCore {
 }
 
 impl IoCore {
+    /// The host answers with `refreshAccountOrders`; `None` is the account. Pushed past the
+    /// host's diagnostic log filter, which a control ask must survive.
+    fn ask_source_orders(&mut self, symbols: Option<Vec<String>>, message: &str) {
+        let named = symbols.map(|s| s.join(",")).unwrap_or_default();
+        self.actions.push(Action::Notice(Notice::Event(LogEvent {
+            level: Level::Info,
+            code: crate::log::code::ORDERS_REFRESH,
+            message: message.into(),
+            fields: vec![("symbols", Value::Str(named))],
+        })));
+    }
+}
+
+impl IoCore {
     // Keep common completion bookkeeping out of every Engine<V> instance.
     // Managed delivery and legacy failures still return to the venue caller.
     #[inline(never)]
@@ -3889,6 +3903,14 @@ impl<P> Cx<'_, P> {
         false
     }
 
+    /// Frame-fed: ask the data source, which owns the rows, for a fresh orders read of the
+    /// account. A no-op on an engine that is not frame-fed; it grants no authority.
+    pub fn ask_source_orders(&mut self, message: &str) {
+        if self.frame_fed() {
+            self.io.core.ask_source_orders(None, message);
+        }
+    }
+
     /// Forward bounded cancel targets before the ordinary source refresh ask.
     /// This grants no read-cover, write or reconciliation authority.
     #[cfg(feature = "command-bitget")]
@@ -5192,6 +5214,11 @@ pub trait Venue {
     fn refreshes_orders(&self) -> bool {
         false
     }
+
+    /// A `RefreshOrders` ask at a source whose reads prove no cover
+    /// (`refreshes_orders` false): read soon if it can, bounding its own rate.
+    /// It opens no epoch, grants no authority, and the ask is answered at once.
+    fn refresh_uncovered_orders(&mut self, _cx: &mut Cx<'_, Self::Pending>) {}
 
     /// Whether an explicit symbol belongs to this source's orders census.
     fn refreshes_orders_symbol(&self, _symbol: &str) -> bool {
@@ -7488,6 +7515,9 @@ impl<V: Venue> Engine<V> {
                         cx.io.queue_reconcile(scope, now);
                     }
                 }
+                if !cx.io.core.frame_fed && !self.venue.refreshes_orders() {
+                    self.venue.refresh_uncovered_orders(&mut cx);
+                }
                 cx.done(command, "null".into());
             }
             Event::Command(Command::Venue {
@@ -8106,17 +8136,10 @@ impl<V: Venue> Engine<V> {
                         };
                         cx.source_cancel_checks(&targets);
                     }
-                    let named = symbols.map(|s| s.join(",")).unwrap_or_default();
-                    // A control ask must survive the host's diagnostic log filter.
-                    self.io
-                        .core
-                        .actions
-                        .push(Action::Notice(Notice::Event(LogEvent {
-                            level: Level::Info,
-                            code: crate::log::code::ORDERS_REFRESH,
-                            message: "An unknown cancel requests a fresh source orders read".into(),
-                            fields: vec![("symbols", Value::Str(named))],
-                        })));
+                    self.io.core.ask_source_orders(
+                        symbols,
+                        "An unknown cancel requests a fresh source orders read",
+                    );
                     None
                 } else {
                     due
