@@ -161,10 +161,9 @@ fn market_order_policy_matches_native_source_values() {
         String::from_utf8_lossy(&output.stderr)
     );
     let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
-    // 52 current venue records (Derive, then OKX Spot and Demo Spot, TEAL-756) plus 14
-    // prototype/unknown witnesses, for two predicates. Retired venues are excluded;
-    // every remaining source row is compared. By op: 768*5 rounding, (52+14)*2 venue
-    // predicates, 6 stop-like, 612 prepareOrder, 528 downsizing, 2120 clamp, 3 errors.
+    // 52 current venue records plus 14 prototype/unknown witnesses, for two predicates.
+    // Retired venues are excluded; every remaining source row is compared.
+    // 12*8*2*2*5*2 + (52+14)*2 + 6 + 6*7*7*2+24 + 6*2*2*2*11*5 + 8 + 3.
     assert_eq!(rows.len(), 7241, "ORDER market source cardinality");
     let mut compared = [0; 12];
     for row in &rows {

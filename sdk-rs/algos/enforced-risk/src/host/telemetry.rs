@@ -328,6 +328,8 @@ pub enum UnprotectedReason {
     AwaitingConfirmation,
     MoveFailed,
     Placing,
+    /// Its max loss needs a balance not read yet, or its turn-on is not judged for want of one.
+    BalanceUnread,
 }
 
 impl UnprotectedReason {
@@ -345,6 +347,7 @@ impl UnprotectedReason {
             UnprotectedReason::AwaitingConfirmation => "awaitingConfirmation",
             UnprotectedReason::MoveFailed => "moveFailed",
             UnprotectedReason::Placing => "placing",
+            UnprotectedReason::BalanceUnread => "balanceUnread",
         }
     }
 }
