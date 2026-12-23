@@ -10,6 +10,7 @@ use safe_cex_num::{
     js_to_precision, math_max, math_max_of, math_min, math_min_of, number_from_string,
 };
 
+use super::client_order_id::is_auto_stop_client_order_id;
 use super::messages;
 use super::messages::{Param, RuntimeMessage};
 use super::opening::AutoStopRefusalReason;
@@ -17,6 +18,11 @@ use super::state::{
     AutoStopState, AutoStopTradeState, HostPosition, is_full_slot_stop, is_full_stop,
     is_loss_stop_for, keeps_full_stop_on, shares_order_with_take_profit, stop_guards_side,
     stop_trigger_of,
+};
+use super::telemetry::{
+    AutoStopDecision, AutoStopRecord, AutoStopTelemetry, AutoStopWhere, DecisionInput,
+    FailureFields, LifecycleEvent, UnprotectedReason, WindowEnd, WriteAction, WriteAnswer,
+    WriteDetails, WriteError,
 };
 use crate::attached_legs::is_working_opening_row;
 use crate::currency::{native_position_size, risk_currency_of};
@@ -100,6 +106,8 @@ pub enum Event {
     RecheckAfter { k: String, delay_ms: f64 },
     /// The recheck of `k` is no longer wanted (TS clearFirstStopRefusal).
     CancelRecheck { k: String },
+    /// TEAL-631: a telemetry record for the host's diagnostic path (`super::telemetry`).
+    Record(Box<AutoStopRecord>),
 }
 
 /// A venue write the pass asks for. Every stop it places is reduce-only and minted with the
@@ -128,11 +136,12 @@ pub enum Action {
 pub enum SendResult {
     /// It landed; a placement's ids (none where the venue answered without one).
     Done { ids: Vec<String> },
-    /// It failed. `may_have_taken_effect` is TS `mayHaveTakenEffect(error)`.
+    /// It failed. `may_have_taken_effect` is TS `mayHaveTakenEffect(error)`; `fields` are the
+    /// venue error's typed fields, for telemetry only.
     Failed {
         message: String,
         may_have_taken_effect: bool,
-        venue_code: Option<String>,
+        fields: FailureFields,
     },
     /// TS AccountBindingChangedError, or the owner's lifetime ended: the pass stops quietly.
     AccountChanged,
@@ -206,6 +215,8 @@ pub struct SidePlan {
     pub book: Book,
     pub options: AutoStopOptions,
     pub risk: Option<PlanRisk>,
+    /// The plan as telemetry records it (TEAL-631).
+    pub decision: AutoStopDecision,
 }
 
 /// What the side risks at its stops as they rest, set only for a liquidation clamp.
@@ -283,6 +294,8 @@ pub struct MaintainerState {
     /// Sides whose stop last shared its order with a take profit (Bitunix, TEAL-939).
     shared_stops: BTreeMap<String, SharedStop>,
     events: Vec<Event>,
+    /// TEAL-631: what has been recorded of each side.
+    telemetry: AutoStopTelemetry,
     /// A sent stop arrives only by an id its answer returned, never by its price: see
     /// [`MaintainerState::arriving_by_id`].
     arrivals_by_id: bool,
@@ -451,7 +464,7 @@ pub fn plan_side(
     // TEAL-633: while only entries rest their stops keep the first entry's max loss
     let entry_working = orders
         .iter()
-        .any(|o| o.symbol == symbol && is_working_opening_row(o, entry_side(side), orders));
+        .any(|o| o.symbol == symbol && is_working_opening_row(o, entry_side(side), orders, None));
     let opening = candidate_legs.is_some() && open == Some(false);
     let trade = match open {
         Some(true) => Some(AutoStopTradeState::Open),
@@ -531,15 +544,35 @@ pub fn plan_side(
         )),
         None => pricing.auto_stop_price(&priced, side, &options),
     };
-    let risk = match &result {
-        AutoStopOrRefused::Price(at) if at.clamped_by_liquidation => {
-            pricing.read_budget(&book, side).map(|budget| PlanRisk {
+    let budget = pricing.read_budget(&book, side);
+    let risk = match (&result, &budget) {
+        (AutoStopOrRefused::Price(at), Some(budget)) if at.clamped_by_liquidation => {
+            Some(PlanRisk {
                 committed_loss: budget.committed_loss,
                 currency: risk_currency_of(&book.ctx),
             })
         }
         _ => None,
     };
+    let position = view
+        .positions
+        .iter()
+        .map(|row| &row.position)
+        .find(|p| p.symbol == symbol && p.side == side && p.contracts != 0.0);
+    let decision = AutoStopDecision::of(
+        &result,
+        DecisionInput {
+            open,
+            position: position.map(|p| (p.contracts, p.entry_price)),
+            budget: budget.as_ref(),
+            buffer_bps: Some(policy.buffer_bps),
+            stops: stops.len(),
+            whole: whole.is_some(),
+            reference_price: book.reference_price,
+            liquidation_price: options.liquidation_price,
+            candidate: candidate_legs.is_some(),
+        },
+    );
     Some(SidePlan {
         market: market.clone(),
         result,
@@ -550,6 +583,7 @@ pub fn plan_side(
         book: priced,
         options,
         risk,
+        decision,
     })
 }
 
@@ -587,11 +621,26 @@ impl MaintainerState {
     }
 
     /// TS warnOnce: compares the text, as TS compares the translated string.
-    fn warn_once(&mut self, m: &str, message: RuntimeMessage) {
+    fn warn_once(&mut self, m: &str, message: RuntimeMessage, now: f64) {
         if self.warned.get(m) == Some(&message.text) {
             return;
         }
         self.warned.insert(m.to_owned(), message.text.clone());
+        let k = m.split_once('\u{0}').map_or(m, |(_, k)| k);
+        if let Some(side) = self.telemetry.side_of(k).cloned() {
+            self.telemetry.lifecycle(
+                k,
+                &side,
+                LifecycleEvent::Warning,
+                None,
+                None,
+                None,
+                Some(&message.text),
+                None,
+                now,
+                &mut self.events,
+            );
+        }
         self.events.push(Event::Warn {
             m: m.to_owned(),
             message,
@@ -609,6 +658,130 @@ impl MaintainerState {
             k: k.to_owned(),
             delay_ms,
         });
+    }
+
+    /// TS recordAutoStopPlan: the plan's decision, and with `observe` the side's working loss
+    /// stops (stops taken over, stops gone).
+    fn record_plan(
+        &mut self,
+        k: &str,
+        view: &StoreView<'_>,
+        plan: &SidePlan,
+        observe: bool,
+        now: f64,
+    ) {
+        let Some(side) = AutoStopWhere::of_key(k, view.exchange_name) else {
+            return;
+        };
+        self.telemetry
+            .decision(k, &side, plan.decision.clone(), now, &mut self.events);
+        if observe {
+            let stops: Vec<(String, bool, Option<f64>)> = plan
+                .stops
+                .iter()
+                .map(|o| {
+                    let tagged = is_auto_stop_client_order_id(o.client_order_id.as_deref());
+                    (o.id.clone(), tagged, stop_trigger_of(o))
+                })
+                .collect();
+            let complete = view.orders_loaded && !view.orders_stale;
+            self.telemetry.observe_stops(
+                k,
+                &side,
+                &stops,
+                complete,
+                plan.open,
+                now,
+                &mut self.events,
+            );
+        }
+    }
+
+    /// TS recordProtection: whether the open side has a live standalone loss stop now, and if
+    /// not why. `reason` is the pass's own answer (a core refusal or a failed move).
+    fn record_protection(
+        &mut self,
+        k: &str,
+        m: &str,
+        view: &StoreView<'_>,
+        reason: Option<UnprotectedReason>,
+        now: f64,
+    ) {
+        let Some(side) = AutoStopWhere::of_key(k, view.exchange_name) else {
+            return;
+        };
+        match side_open(view, &side.symbol, side.side) {
+            None => {} // unproven: neither starts nor ends a window
+            Some(false) => self
+                .telemetry
+                .protected(k, WindowEnd::Flat, now, &mut self.events),
+            Some(true) => {
+                let live = view.orders.iter().any(|o| {
+                    !o.is_attached()
+                        && is_working(o)
+                        && is_loss_stop_for(o, &side.symbol, side.side)
+                });
+                if live {
+                    return self
+                        .telemetry
+                        .protected(k, WindowEnd::StopLive, now, &mut self.events);
+                }
+                let reason = reason.unwrap_or(if self.first_stop_refusals.contains_key(m) {
+                    UnprotectedReason::PlacementRejected
+                } else if self.whole_pending(k, now) {
+                    UnprotectedReason::AwaitingConfirmation
+                } else {
+                    UnprotectedReason::Placing
+                });
+                self.telemetry
+                    .unprotected(k, &side, reason, now, &mut self.events);
+            }
+        }
+    }
+
+    fn record_window_end(&mut self, k: &str, end: WindowEnd, now: f64) {
+        self.telemetry.protected(k, end, now, &mut self.events);
+    }
+
+    fn record_retry(&mut self, k: &str, action: WriteAction, delay: f64, now: f64) {
+        if let Some(side) = self.telemetry.side_of(k).cloned() {
+            self.telemetry
+                .retry(k, &side, action, delay, now, &mut self.events);
+        }
+    }
+
+    /// TEAL-631: records each unprotected window open `UNPROTECTED_REPORT_AFTER_MS` as overdue,
+    /// once per window. The host calls it from its own timer ([`Self::next_unprotected_overdue`]).
+    pub fn check_unprotected(&mut self, now: f64) {
+        self.telemetry.overdue(now, &mut self.events);
+    }
+
+    /// When the next open window becomes overdue.
+    pub fn next_unprotected_overdue(&self) -> Option<f64> {
+        self.telemetry.next_overdue_at()
+    }
+
+    /// TS endAutoStopWindows: `account`'s open windows end, as when the host stops maintaining it
+    /// (`Inactive`) or another writer takes it over (`HandedOver`).
+    pub fn end_unprotected_windows(&mut self, account: &str, end: WindowEnd, now: f64) {
+        self.telemetry
+            .end_windows(account, end, None, now, &mut self.events);
+    }
+
+    /// TS recordAutoStopGateRefusal: a refusal the host's gate made on an auto stop loss side,
+    /// carrying the gate's `decision` (else the side's last), its open window and last venue error.
+    pub fn record_gate_refusal(
+        &mut self,
+        k: &str,
+        exchange: &str,
+        message: &str,
+        decision: Option<AutoStopDecision>,
+        now: f64,
+    ) {
+        if let Some(side) = AutoStopWhere::of_key(k, exchange) {
+            self.telemetry
+                .gate_refusal(k, &side, message, decision, now, &mut self.events);
+        }
     }
 
     /// TS: holdLoosening. An opening's tighten holds every pass's loosening for 15 s.
@@ -1009,6 +1182,19 @@ impl MaintainerState {
         for k in triggers {
             self.forget_side_trigger(&k);
         }
+        // TEAL-631: a side no pass visits (nothing on its symbol) ends its window, once the store
+        // can say so
+        if positions_loaded && positions_complete && orders_loaded {
+            let kept: BTreeSet<String> = symbols.iter().cloned().collect();
+            self.telemetry.end_windows(
+                account,
+                WindowEnd::Flat,
+                Some(&kept),
+                now,
+                &mut self.events,
+            );
+            self.telemetry.forget_sides_beyond(account, &kept);
+        }
         symbols
     }
 
@@ -1298,6 +1484,9 @@ pub struct SidePass {
     claimed: BTreeSet<String>,
     pending_before_pass: bool,
     stage: Stage,
+    /// The write `next` asked for, as telemetry records it, until `resolve` hears its answer;
+    /// with the moved stop's trigger before the write.
+    writing: Option<(WriteAction, WriteDetails, Option<f64>)>,
 }
 
 impl SidePass {
@@ -1317,6 +1506,7 @@ impl SidePass {
             claimed: BTreeSet::new(),
             pending_before_pass: false,
             stage: Stage::Done,
+            writing: None,
         }
     }
 
@@ -1369,6 +1559,8 @@ impl SidePass {
             .state
             .auto_stop_active(&account, view.market, view.exchange_name)
         {
+            ctx.maintainer
+                .record_window_end(&k, WindowEnd::Inactive, now);
             ctx.maintainer.clear_first_stop_refusal(&k, &m);
             ctx.maintainer.forget_consolidation(&m);
             return Some(PassStep::Finished);
@@ -1376,6 +1568,18 @@ impl SidePass {
         // TEAL-600: an excluded side is the trader's until it is seen flat
         if ctx.state.is_auto_stop_excluded(&account, &symbol, side) {
             if side_open(&view, &symbol, side) != Some(false) {
+                if let Some(at) = AutoStopWhere::of_key(&k, view.exchange_name) {
+                    let maintainer = &mut *ctx.maintainer;
+                    maintainer.telemetry.decision(
+                        &k,
+                        &at,
+                        AutoStopDecision::excluded(),
+                        now,
+                        &mut maintainer.events,
+                    );
+                }
+                ctx.maintainer
+                    .record_window_end(&k, WindowEnd::Excluded, now);
                 ctx.maintainer.clear_first_stop_refusal(&k, &m);
                 ctx.maintainer.forget_consolidation(&m);
                 ctx.maintainer.clear_warning(&m);
@@ -1402,6 +1606,7 @@ impl SidePass {
             now,
         );
         if let Some(plan) = &plan {
+            ctx.maintainer.record_plan(&k, &view, plan, true, now);
             ctx.maintainer.observe_side_trigger(
                 ctx.state,
                 &k,
@@ -1446,7 +1651,9 @@ impl SidePass {
         }
         match &plan.result {
             AutoStopOrRefused::None(none) => {
-                self.warn_none(ctx, &plan, none.reason);
+                let reason = self.warn_none(ctx, &plan, none.reason);
+                ctx.maintainer
+                    .record_protection(&k, &m, &view, Some(reason.into()), now);
                 Some(PassStep::Finished)
             }
             // only an opening order is refused, and a pass prices none
@@ -1461,12 +1668,13 @@ impl SidePass {
     }
 
     /// TS: the `none` arm of runPasses: say why no stop is kept, naming an own stop-limit.
+    /// Returns the reason it gave.
     fn warn_none(
         &self,
         ctx: &mut PassContext<'_, '_>,
         plan: &SidePlan,
         reason: AutoStopNoneReason,
-    ) {
+    ) -> AutoStopRefusalReason {
         let (account, symbol, side) = (self.account.as_str(), self.symbol.as_str(), self.side);
         let orders = ctx.view.orders;
         let state = &*ctx.state;
@@ -1501,10 +1709,11 @@ impl SidePass {
                 .map(|message| messages::side_message(symbol, side, message))
         };
         match message {
-            Some(message) => ctx.maintainer.warn_once(&self.m, message),
+            Some(message) => ctx.maintainer.warn_once(&self.m, message, now),
             None if reason == AutoStopNoneReason::Flat => ctx.maintainer.clear_warning(&self.m),
             None => {}
         }
+        effective_reason
     }
 
     /// TS applySide's `fresh`: the plan as it is now, while auto stop loss still runs there.
@@ -1529,6 +1738,13 @@ impl SidePass {
             self.candidate_legs.as_deref(),
             ctx.now,
         )?;
+        ctx.maintainer.record_plan(
+            &self.k,
+            &view,
+            &plan,
+            self.candidate_legs.is_none(),
+            ctx.now,
+        );
         ctx.maintainer.observe_side_trigger(
             ctx.state,
             &self.k,
@@ -1544,6 +1760,162 @@ impl SidePass {
 
     /// The next write, planned on the snapshot in `ctx`.
     pub fn next(&mut self, ctx: &mut PassContext<'_, '_>) -> PassStep {
+        let step = self.advance(ctx);
+        if let PassStep::Send(action) = &step {
+            self.record_sent(ctx, action);
+        }
+        step
+    }
+
+    /// The outcome of the write `next` asked for; then the following step.
+    pub fn resolve(&mut self, ctx: &mut PassContext<'_, '_>, result: SendResult) -> PassStep {
+        self.record_answer(ctx, &result);
+        self.settle(ctx, result)
+    }
+
+    /// TEAL-631: the write as sent. A replacement is the placement of a stop's replacement.
+    fn record_sent(&mut self, ctx: &mut PassContext<'_, '_>, action: &Action) {
+        let (write, from) = match action {
+            Action::Amend {
+                order,
+                price,
+                amount,
+            } => (
+                (
+                    if price.is_some() {
+                        WriteAction::Amend
+                    } else {
+                        WriteAction::Resize
+                    },
+                    WriteDetails {
+                        price: *price,
+                        size: *amount,
+                        order_id: Some(order.id.clone()),
+                        ..WriteDetails::default()
+                    },
+                ),
+                stop_trigger_of(order),
+            ),
+            Action::PlaceStop { price, amount, .. } => {
+                let replacing = match &self.stage {
+                    Stage::AwaitReplacement { stop, .. } => Some(stop),
+                    _ => None,
+                };
+                (
+                    (
+                        if replacing.is_some() {
+                            WriteAction::Replace
+                        } else {
+                            WriteAction::Place
+                        },
+                        WriteDetails {
+                            price: Some(*price),
+                            size: Some(*amount),
+                            order_id: replacing.map(|stop| stop.id.clone()),
+                            ..WriteDetails::default()
+                        },
+                    ),
+                    replacing.and_then(|stop| stop_trigger_of(stop)),
+                )
+            }
+            Action::Cancel { orders } => (
+                (
+                    WriteAction::Cancel,
+                    WriteDetails {
+                        order_ids: Some(orders.iter().map(|o| o.id.clone()).collect()),
+                        ..WriteDetails::default()
+                    },
+                ),
+                None,
+            ),
+        };
+        let (kind, details) = write;
+        if let Some(side) = AutoStopWhere::of_key(&self.k, ctx.view.exchange_name) {
+            let maintainer = &mut *ctx.maintainer;
+            maintainer.telemetry.write_sent(
+                &self.k,
+                &side,
+                kind,
+                details.clone(),
+                ctx.now,
+                &mut maintainer.events,
+            );
+        }
+        self.writing = Some((kind, details, from));
+    }
+
+    /// TEAL-631: the write's answer, and what an acked move did to the side's stop.
+    fn record_answer(&mut self, ctx: &mut PassContext<'_, '_>, result: &SendResult) {
+        let Some((kind, details, from)) = self.writing.take() else {
+            return;
+        };
+        let Some(side) = AutoStopWhere::of_key(&self.k, ctx.view.exchange_name) else {
+            return;
+        };
+        let answer = match result {
+            SendResult::Done { ids } => WriteAnswer::Acked { ids: ids.clone() },
+            SendResult::Failed {
+                message,
+                may_have_taken_effect,
+                fields,
+            } => WriteAnswer::Failed {
+                error: WriteError::of(fields, message),
+                may_have_taken_effect: *may_have_taken_effect,
+            },
+            SendResult::AccountChanged => WriteAnswer::AccountChanged,
+        };
+        let acked = matches!(answer, WriteAnswer::Acked { .. });
+        let (order_id, to) = (details.order_id.clone(), details.price);
+        let maintainer = &mut *ctx.maintainer;
+        let now = ctx.now;
+        maintainer.telemetry.write_settled(
+            &self.k,
+            &side,
+            kind,
+            details,
+            answer,
+            now,
+            &mut maintainer.events,
+        );
+        if !acked {
+            return;
+        }
+        // a replacement at the stop's own trigger only resized it (a sized stop following an add)
+        let same_trigger = from
+            .zip(to)
+            .is_some_and(|(from, to)| (to - from).abs() <= from.abs() * 1e-9);
+        let event = match (kind, to) {
+            (WriteAction::Resize, _) => LifecycleEvent::Resized,
+            (WriteAction::Replace, _) if same_trigger => LifecycleEvent::Resized,
+            (WriteAction::Amend | WriteAction::Replace, Some(to)) => {
+                let tighter = from.is_none_or(|from| match self.side {
+                    PositionSide::Long => to > from,
+                    PositionSide::Short => to < from,
+                });
+                if tighter {
+                    LifecycleEvent::Tightened
+                } else {
+                    LifecycleEvent::Loosened
+                }
+            }
+            _ => return,
+        };
+        let to = (event != LifecycleEvent::Resized).then_some(to).flatten();
+        maintainer.telemetry.lifecycle(
+            &self.k,
+            &side,
+            event,
+            order_id,
+            from.filter(|_| to.is_some()),
+            to,
+            None,
+            None,
+            now,
+            &mut maintainer.events,
+        );
+    }
+
+    fn advance(&mut self, ctx: &mut PassContext<'_, '_>) -> PassStep {
         loop {
             let step = match std::mem::replace(&mut self.stage, Stage::Done) {
                 Stage::Start => {
@@ -1577,8 +1949,7 @@ impl SidePass {
         }
     }
 
-    /// The outcome of the write `next` asked for; then the following step.
-    pub fn resolve(&mut self, ctx: &mut PassContext<'_, '_>, result: SendResult) -> PassStep {
+    fn settle(&mut self, ctx: &mut PassContext<'_, '_>, result: SendResult) -> PassStep {
         if result == SendResult::AccountChanged {
             if self.tighten.is_some() {
                 self.tighten = Some(Some(TightenResult::Retired));
@@ -1708,6 +2079,8 @@ impl SidePass {
                         },
                     );
                     ctx.maintainer.recheck_after(&k, delay);
+                    ctx.maintainer
+                        .record_retry(&k, WriteAction::Cancel, delay, now);
                     Err(PassError::OldStopKept(Param::Text(message)))
                 }
                 _ => {
@@ -1729,7 +2102,7 @@ impl SidePass {
                 SendResult::Failed {
                     message,
                     may_have_taken_effect,
-                    venue_code,
+                    fields,
                 } => {
                     if may_have_taken_effect {
                         ctx.maintainer.hold_for_frame(&k, &[], now);
@@ -1743,7 +2116,7 @@ impl SidePass {
                         );
                     } else if ctx.view.exchange_name == "blofin"
                         && amount == 0.0
-                        && venue_code.as_deref() == Some("102114")
+                        && fields.venue_code.as_deref() == Some("102114")
                     {
                         ctx.maintainer.clear_first_stop_refusal(&k, &m);
                         ctx.maintainer.blofin_stop_slot_holds.insert(
@@ -1771,6 +2144,8 @@ impl SidePass {
                             },
                         );
                         ctx.maintainer.recheck_after(&k, delay);
+                        ctx.maintainer
+                            .record_retry(&k, WriteAction::Place, delay, now);
                     }
                     Err(PassError::Move(Param::Text(message)))
                 }
@@ -2409,12 +2784,24 @@ impl SidePass {
             return;
         };
         let price = initial.price().unwrap_or(f64::NAN);
+        let now = ctx.now;
         if self.tighten.is_some() {
             let result = match outcome {
                 Err(PassError::Retired) => TightenResult::Retired,
                 Err(PassError::Move(message) | PassError::OldStopKept(message)) => {
-                    ctx.maintainer
-                        .warn_once(&m, messages::auto_tighten_kept(&self.symbol, side, price));
+                    ctx.maintainer.warn_once(
+                        &m,
+                        messages::auto_tighten_kept(&self.symbol, side, price),
+                        now,
+                    );
+                    // TS tightenAutoStop's caller: the gate refuses the opening with this
+                    ctx.maintainer.record_gate_refusal(
+                        &self.k,
+                        ctx.view.exchange_name,
+                        &messages::auto_tighten_failed(message.clone()).text,
+                        None,
+                        now,
+                    );
                     TightenResult::Failed(message)
                 }
                 Ok(_) => TightenResult::Done,
@@ -2422,19 +2809,40 @@ impl SidePass {
             self.tighten = Some(Some(result));
             return;
         }
+        // TS observeProtection: a refused first stop is a placement refusal, any other throw a failed move
+        let view = ctx.view;
+        match &outcome {
+            Err(PassError::Retired) => {}
+            Err(_) => {
+                let reason = if ctx.maintainer.first_stop_refusals.contains_key(&m) {
+                    UnprotectedReason::PlacementRejected
+                } else {
+                    UnprotectedReason::MoveFailed
+                };
+                ctx.maintainer
+                    .record_protection(&self.k, &m, &view, Some(reason), now);
+            }
+            Ok(_) => ctx
+                .maintainer
+                .record_protection(&self.k, &m, &view, None, now),
+        }
         match outcome {
             Err(PassError::Retired) => {}
             Err(PassError::OldStopKept(message)) => ctx.maintainer.warn_once(
                 &m,
                 messages::auto_cancel_failed(&self.symbol, side, price, Param::reason(message)),
+                now,
             ),
             Err(PassError::Move(message)) => ctx.maintainer.warn_once(
                 &m,
                 messages::auto_move_failed(&self.symbol, side, price, Param::reason(message)),
+                now,
             ),
-            Ok(Some(warning)) => ctx
-                .maintainer
-                .warn_once(&m, messages::side_message(&self.symbol, side, warning)),
+            Ok(Some(warning)) => ctx.maintainer.warn_once(
+                &m,
+                messages::side_message(&self.symbol, side, warning),
+                now,
+            ),
             Ok(None) => {
                 // a backed-off side returned early with no stop: keep its refusal warning up
                 if ctx.maintainer.first_stop_refusals.contains_key(&m)

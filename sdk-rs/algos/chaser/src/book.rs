@@ -485,9 +485,21 @@ impl ChaserBook {
     /// its resting order, and return the ids it stopped. Unlike `shutdown`, the
     /// account stays up, so no disposal warning is emitted.
     pub async fn stop_for_nuke(self: &Rc<Self>, reason: &str) -> Vec<String> {
+        self.stop_for_nuke_with_port(reason, None).await
+    }
+
+    /// Keep a hosted nuke's command authority on cleanup, including a racing supervisor.
+    pub async fn stop_for_nuke_with_port(
+        self: &Rc<Self>,
+        reason: &str,
+        port: Option<&Rc<dyn safe_cex_algos::AccountPort>>,
+    ) -> Vec<String> {
         let chases = self.chases.borrow().clone();
         let mut stopped = Vec::new();
         for chase in &chases {
+            if let Some(port) = port {
+                *chase.cleanup_port.borrow_mut() = Some(port.clone());
+            }
             if !chase.is_stopped() {
                 chase.mark_complete(reason);
                 stopped.push(chase.id.clone());
@@ -847,17 +859,22 @@ impl ChaserBook {
                     symbol: symbol.into(),
                 })
                 .collect();
-            let sent = self.command(|command| {
-                if lost && lost_by_symbol {
-                    Command::CancelOrdersWithSymbols {
-                        command,
-                        orders,
-                        own_orders: true,
-                    }
-                } else {
-                    safe_cex_algos::cancel_command(&capabilities, command, orders)
+            let port = chase
+                .cleanup_port
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| self.cx.port.clone());
+            let command = port.next_command_id();
+            let command = if lost && lost_by_symbol {
+                Command::CancelOrdersWithSymbols {
+                    command,
+                    orders,
+                    own_orders: true,
                 }
-            });
+            } else {
+                safe_cex_algos::cancel_command(&capabilities, command, orders)
+            };
+            let sent = port.command(command);
             // A cancel that got no answer in time is a timeout, tried again like a lost link.
             let answer = safe_cex_algos::executor::timeout(ANSWER_BOUND_MS, sent)
                 .await
