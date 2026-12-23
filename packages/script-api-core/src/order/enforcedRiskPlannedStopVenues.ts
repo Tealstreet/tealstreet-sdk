@@ -62,6 +62,8 @@ const ATTACHED_STOP_HELD: Readonly<Partial<Record<ExchangeName, AttachedStopHeld
   // a stop is moved by placing a new one and cancelling the old, which cannot stay attached
   hyperliquid: 'attachedStop',
   bitrue: 'attachedStop',
+  // its engine refuses every stop amend (TEAL-1074)
+  coinbase: 'attachedStop',
   // its engine refuses an edit of a grouped stop before sending it
   lighter: 'attachedStop',
   // the stop is a field of the entry's row, with no stop row beside it
