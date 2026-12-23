@@ -75,8 +75,6 @@ enum ReadData {
         observations: Vec<crate::repair::Observation>,
         /// Native mapping-time decisions, applied only after whole-read admission.
         unpriced: Vec<(String, bool)>,
-        /// Markets the venue listed an order for that this client does not carry.
-        unlisted: Vec<String>,
         /// A working order on a catalogue-malformed market keeps the last snapshot.
         hold: bool,
         token: OrderSnapshotToken,
@@ -557,7 +555,6 @@ impl Backpack {
                 repairs: vec![],
                 observations: vec![],
                 unpriced: vec![],
-                unlisted: vec![],
                 hold: false,
                 token,
                 next,
@@ -646,20 +643,22 @@ impl Backpack {
                 repairs,
                 observations,
                 unpriced: pending_unpriced,
-                unlisted,
                 hold,
                 ..
             } => {
                 observations.push(crate::repair::Observation::capture(item));
                 let observation = observations.last_mut().expect("captured order evidence");
-                let Ok(r) = serde_json::from_str::<OrderRow<'_>>(item) else {
+                // A row naming no market might belong to a carried one, so it proves nothing.
+                let Some(r) = serde_json::from_str::<OrderRow<'_>>(item)
+                    .ok()
+                    .filter(|r| !r.symbol.is_empty())
+                else {
                     observation.rejected();
                     self.reject_order(cx, rows, hold, item);
                     return;
                 };
                 if cx.store.market(&r.symbol).is_none() {
                     observation.rejected();
-                    unlisted.push(r.symbol.to_string());
                     // Only a working order on a malformed market holds the snapshot.
                     if self.report_skipped_market(cx, &r.symbol) {
                         *hold |= status(&r.status) == OrderStatus::Open;
@@ -872,7 +871,6 @@ impl Backpack {
                     repairs: native_repairs,
                     observations,
                     unpriced,
-                    unlisted,
                     hold,
                     token,
                     next: _,
@@ -882,33 +880,20 @@ impl Backpack {
                     }
                     let complete = rows.rejected() == 0;
                     let first = !cx.store.loaded().orders;
-                    // A repair grant is settled by its own whole-list commit, which proves no
-                    // cover; every other read commits one.
-                    if native_repairs.is_empty() && self.repairs_idle() {
-                        if self.commit_orders(cx, rows, unpriced, &unlisted, token) {
-                            if !std::mem::take(&mut self.account.orders_owed) || !first {
-                                return Ok(());
-                            }
-                            self.account.orders_owed = true;
-                        }
+                    // The cover commits first: a repair may wait as long as its order rests, and
+                    // uncertain-order holds must still lift meanwhile.
+                    let committed = self.commit_orders(cx, rows, unpriced, &token);
+                    let owed = std::mem::take(&mut self.account.orders_owed);
+                    if owed && (first || !committed) {
+                        self.account.orders_owed = true;
                         self.retry_owed_orders(cx);
+                    }
+                    if !committed || (native_repairs.is_empty() && self.repairs_is_empty()) {
                         return Ok(());
                     }
-                    let account = &mut self.account;
+                    // The rows are published; this commit only issues the repair receipt.
                     let accepted =
-                        cx.commit_repair_snapshot(read.context(), [token], None, |current| {
-                            if rows.rejected() == 0 {
-                                account.order_skips.clear();
-                            }
-                            for (id, pending) in unpriced {
-                                if pending {
-                                    account.unpriced_triggers.insert(id);
-                                } else {
-                                    account.unpriced_triggers.remove(&id);
-                                }
-                            }
-                            rows.commit(current.iter().cloned(), |o| o.id.clone())
-                        });
+                        cx.commit_repair_snapshot(read.context(), [token], None, <[Order]>::to_vec);
                     if let Some(receipt) = accepted {
                         self.repair_snapshot(
                             cx,
@@ -950,10 +935,9 @@ impl Backpack {
         cx: &mut Cx<'_, Pending>,
         rows: SnapshotBuilder<String, Order>,
         unpriced: Vec<(String, bool)>,
-        unlisted: &[String],
-        token: OrderSnapshotToken,
+        token: &OrderSnapshotToken,
     ) -> bool {
-        if !cx.store.orders_snapshot_current(&token)
+        if !cx.store.orders_snapshot_current(token)
             || !cx
                 .orders_read_refusals(ORDERS_READ, |_| true, rows.rows())
                 .is_some_and(|refused| refused.is_empty())
@@ -970,7 +954,7 @@ impl Backpack {
                 self.account.unpriced_triggers.remove(&id);
             }
         }
-        let unproven = [rows.unproven(), unlisted].concat();
+        let unproven = rows.unproven().to_vec();
         let rows = rows.commit(cx.store.orders().iter().cloned(), |o| o.id.clone());
         let _ = cx.commit_orders_read(ORDERS_READ, |_| true, rows, &unproven);
         cx.store.set_orders_loaded();

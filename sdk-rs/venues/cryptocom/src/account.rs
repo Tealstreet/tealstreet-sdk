@@ -420,7 +420,7 @@ fn row_label(key: &RowKey<'_>) -> Option<String> {
 // Rows for instruments outside the loaded markets are ignored whether or not they map.
 fn foreign(cx: &Cx<'_, Pending>, key: Option<&RowKey<'_>>) -> bool {
     key.and_then(|k| k.instrument_name)
-        .is_some_and(|symbol| cx.store.market(symbol).is_none())
+        .is_some_and(|symbol| !symbol.is_empty() && cx.store.market(symbol).is_none())
 }
 
 /// Applies each mappable row of a pushed frame; bad rows are skipped with one summary per frame.
@@ -683,7 +683,7 @@ impl Cryptocom {
         if matches!(request.rows, Rows::Positions(_)) {
             cx.store.invalidate_positions();
         }
-        let result = match &mut request.rows {
+        let mapped = match &mut request.rows {
             Rows::Positions(rows) => serde_json::from_str::<PositionRow>(item).map(|row| {
                 self.account.position_skips.forget(row.instrument_name);
                 if cx.store.market(row.instrument_name).is_some() {
@@ -702,8 +702,8 @@ impl Cryptocom {
                 } else if row.quantity.parse::<f64>().is_err() {
                     request.unlisted.push(row.instrument_name.to_owned());
                 }
-            }),
-            Rows::Orders(rows) => serde_json::from_str::<OrderRow>(item).map(|row| {
+            }).is_ok(),
+            Rows::Orders(rows) => serde_json::from_str::<OrderRow>(item).ok().filter(|row| !row.instrument_name.is_empty()).map(|row| {
                 self.account.order_skips.forget(&id(row.order_id));
                 if cx.store.market(row.instrument_name).is_some() {
                     rows.push(row.order(cx.now, cx.store.order(&id(row.order_id))));
@@ -717,14 +717,14 @@ impl Cryptocom {
                         );
                     }
                 }
-            }),
+            }).is_some(),
             Rows::Balance(balance) => serde_json::from_str::<BalanceRow>(item).map(|row| {
                 if balance.is_none() {
                     *balance = Some((row.balance(), row.currencies(cx)));
                 }
-            }),
+            }).is_ok(),
         };
-        if result.is_ok() {
+        if mapped {
             return;
         }
         let key = row_key(item);

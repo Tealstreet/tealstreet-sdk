@@ -823,7 +823,6 @@ impl Venue for WeexFutures {
             account: safe_cex_engine::AccountLookup::Query,
             order_book_query: true,
             leverage_query: safe_cex_engine::LeverageQuery::OnReadAndMetadata,
-            order_read_covers: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -1362,10 +1361,6 @@ impl Venue for WeexFutures {
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
         self.account.invalidate_orders();
         self.refresh_account(cx);
-    }
-    // Each one-page read of both order lists commits its cover (`ORDERS_READ`).
-    fn refreshes_orders(&self) -> bool {
-        true
     }
     fn unproven_http_evidence(
         &self,

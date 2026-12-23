@@ -66,13 +66,10 @@ code. A replacement refused after the cancel is still a loss: it reads "cancelle
 replacement was declined" for a documented refusal, and stays Unknown otherwise. It is
 never resent.
 
-## Causal open-orders read (TEAL-1006)
+## No causal open-orders read (TEAL-1006)
 
-`refreshes_orders` is true: a complete cycle of
-[`openOrders`](https://www.weex.com/legacy-docs/contract/Transaction_API/GetCurrentOrderStatus) and
-[`openAlgoOrders`](https://www.weex.com/legacy-docs/contract/Transaction_API/GetCurrentPendingOrders)
-(stops, take-profits and trailing stops) commits one account cover, dated from the earlier release.
-Both lists page by number, and a list can shift between two such pages, so a cycle that needed a
-second page still publishes its rows but proves no cover: an account with 100 or more orders in
-either list has none. A failed list, a row that does not map, a listed order WEEX already
-reported as ended, or an order change while the cycle was out also leaves it without one.
+`refreshes_orders` stays false. [`openOrders`, `openAlgoOrders` and `trailing/openOrders`](https://www.weex.com/api-doc/catalog/core-trading-futures/api/rest-api/transaction-api)
+return at most 100 rows a page and state no sort order, total or next-page marker, so nothing
+shows that a list held still between two pages, and one symbol can hold more than 100 orders. The
+docs also do not say whether `openAlgoOrders` lists trailing stops placed on WEEX itself, which
+have their own endpoint. A read that can miss a resting order must not prove one absent.

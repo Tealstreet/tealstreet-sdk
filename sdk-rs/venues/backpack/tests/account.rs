@@ -1582,3 +1582,59 @@ fn an_order_placed_after_the_read_started_leaves_it_uncovered_until_a_newer_read
     reply(&mut e, &next, 200, &format!("[{ORDER}]"));
     assert!(covered(&mut e));
 }
+/// An order on a market the client does not carry, listed beside `ORDER`.
+fn with_uncarried_order() -> String {
+    let spot = ORDER
+        .replace(SYMBOL, "SOL_USDC")
+        .replace("\"123\"", "\"456\"");
+    format!("[{spot},{ORDER}]")
+}
+#[test]
+fn an_order_on_an_uncarried_market_leaves_the_carried_ones_covered() {
+    let (mut e, _) = ready();
+    let read = ask_for_cover(&mut e);
+    reply(&mut e, &read, 200, &with_uncarried_order());
+    assert!(covered(&mut e));
+    assert!(e.store().order("123").is_some());
+    assert!(e.store().order("456").is_none(), "skipped, never claimed");
+    // A page lifts a held market on this send time, so it must move with every such read.
+    e.handle(
+        9000.0,
+        Event::Command(safe_cex_engine::Command::Venue {
+            command: 901,
+            action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+        }),
+    );
+    let read = orders_request(&mut e, 9000.0).expect("the ask reads the orders");
+    reply(&mut e, &read, 200, &with_uncarried_order());
+    assert_eq!(e.store().account_read_cover(), Some(9000.0));
+}
+#[test]
+fn a_row_naming_no_market_never_covers() {
+    for row in [
+        ORDER.replace(SYMBOL, ""),
+        ORDER.replace(&format!(r#""symbol":"{SYMBOL}","#), ""),
+    ] {
+        let (mut e, _) = ready();
+        let read = ask_for_cover(&mut e);
+        reply(&mut e, &read, 200, &format!("[{row}]"));
+        assert!(!covered(&mut e), "{row}");
+    }
+}
+#[test]
+fn a_pending_trigger_repair_does_not_withhold_the_read_that_lifts_holds() {
+    // No triggerBy: the read proposes a repair, which waits while the order rests.
+    let unrepaired = TRIGGER.replace(r#""triggerBy":"MarkPrice","#, "");
+    let (mut e, _) = ready();
+    e.handle(
+        9000.0,
+        Event::Command(safe_cex_engine::Command::Venue {
+            command: 900,
+            action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+        }),
+    );
+    let read = orders_request(&mut e, 9000.0).expect("the ask reads the orders");
+    reply(&mut e, &read, 200, &format!("[{ORDER},{unrepaired}]"));
+    assert!(e.store().order("124").is_some());
+    assert_eq!(e.store().account_read_cover(), Some(9000.0));
+}

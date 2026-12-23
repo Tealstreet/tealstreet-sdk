@@ -153,7 +153,7 @@ impl Backpack {
             ),
         }
     }
-    #[cfg(test)]
+    /// No repair grant is held or running, so an orders read has none to settle.
     pub(crate) fn repairs_is_empty(&self) -> bool {
         self.repairs.grants.is_empty() && self.repairs.active.is_empty()
     }
@@ -342,10 +342,6 @@ impl Backpack {
             }
         }
         self.retire_unsafe_replacements(cx);
-    }
-    /// No repair grant is held or running, so an orders read has none to settle.
-    pub(crate) fn repairs_idle(&self) -> bool {
-        self.repairs.grants.is_empty() && self.repairs.active.is_empty()
     }
     pub(crate) fn retire_unsafe_replacements(&mut self, cx: &mut Cx<'_, Pending>) {
         let revoked: Vec<_> = self
