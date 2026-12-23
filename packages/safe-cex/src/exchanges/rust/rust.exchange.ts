@@ -3353,6 +3353,11 @@ export class RustEngineExchange extends BaseExchange {
       this.emitter.emit('clock-advice', event);
       return;
     }
+    // The venue cancelled the rest, so the user is told; a warning log alone is never shown.
+    if (event.code === 'order.partially_filled' && this.emitter.hasListeners('warning')) {
+      this.emitter.emit('warning', event.message);
+      return;
+    }
     if (event.level === 'error')
       this.emitAndLogError(
         event.code === 'ws.public_unavailable'
