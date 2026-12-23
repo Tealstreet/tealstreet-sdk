@@ -556,15 +556,18 @@ fn exactly_admits(book: &Book, side: PositionSide, edit: &StopEdit, budget: &Exa
             }
             return paired.iter().all(|old| {
                 old.loss == f64::INFINITY
-                    || old.leaves.iter().any(|was| {
-                        world.leaves.iter().all(|leaf| {
-                            affine_most(
-                                &leaf
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(c, value)| value - was[c])
-                                    .collect::<Vec<_>>(),
-                            ) <= LOSS_EPSILON
+                    || world.leaves.iter().all(|leaf| {
+                        old.leaves.iter().any(|was| {
+                            (was.fills.is_none() || was.fills == leaf.fills)
+                                && affine_most(
+                                    &leaf
+                                        .total
+                                        .iter()
+                                        .zip(&was.total)
+                                        .map(|(value, was)| value - was)
+                                        .collect::<Vec<_>>(),
+                                    leaf.fills.as_deref(),
+                                ) <= LOSS_EPSILON
                         })
                     })
             });

@@ -722,7 +722,7 @@ export const CORE_FAMILIES: Record<string, Family> = {
 const partialBesideFullInput = (rng: Rng) => {
   const side = sideOf(rng);
   const at = (price: number) => (side === PositionSide.Long ? price : 200 - price);
-  const market = { ...LINEAR_BTCUSDT, takerFee: 0, precision: { amount: 0.5, price: 0.01 } };
+  const market = { ...LINEAR_BTCUSDT, takerFee: rng.pick([0, 0.0005]), precision: { amount: 0.5, price: 0.01 } };
   const position = { extra: { stopScope: OrderStopScope.Position } };
   const full = rng.int(80, 94);
   const entries = Array.from({ length: rng.int(1, 3) }, (_, i) => {
@@ -742,7 +742,7 @@ const partialBesideFullInput = (rng: Rng) => {
   ];
   const { nativeRemaining: remaining, ...data } = enforcedRiskBook({
     market,
-    bufferBps: 0,
+    bufferBps: rng.pick([0, 5]),
     referencePrice: 100,
     maxLoss: { kind: 'amount', value: rng.int(20, 160) },
     positions: rng.chance(0.8) ? [openPosition(side, rng.int(1, 2), 100, market)] : [],

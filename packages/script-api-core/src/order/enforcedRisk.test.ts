@@ -113,9 +113,10 @@ const editStop = (
 const DRAG_FRAME_TEST_TIMEOUT_MS = 30_000;
 // Wall-clock drag-frame bounds fail whenever the CI runner is loaded (788 ms at load 30), so CI bounds counted work:
 // remaining-size reads grow with every world and walk, market reads with every price. The heaviest decision makes
-// 28,056 and 313,243 (about 300 ms unloaded); DRAG_FRAME_TIMING=1 also asserts the 500 ms frame.
+// 28,056 and 313,243 (170 ms unloaded). Listing fills a stop flattens only in part (TEAL-559) reads the market most,
+// 650,195 times in 58 ms; DRAG_FRAME_TIMING=1 also asserts the 500 ms frame.
 const DRAG_FRAME_REMAINING_READS = 40_000;
-const DRAG_FRAME_MARKET_READS = 450_000;
+const DRAG_FRAME_MARKET_READS = 900_000;
 const withinDragFrame = <B extends EnforcedRiskBook>(book: B, run: (counted: B) => unknown) => {
   let remainingReads = 0;
   let marketReads = 0;
@@ -2069,10 +2070,10 @@ describe('TEAL-479: hosts without replacement capability use the current decisio
   // TEAL-479/512 baseline includes TEAL-736's exact-world correction for duplicate known-bracket evidence.
   // Both old digests were reproduced; all 80k books match a control containing only that exact-walk fix.
   // Newly admitted sizes were checked against the independent venue walk before refreshing this baseline.
-  // TEAL-559 moved 15 of the 320k answers: each reads at most 5e-7 more loss, and no admitted size changed.
+  // TEAL-559 moved 24 of the 320k answers, each onto an independent brute force's loss; no admitted size changed.
   const baselineDigests = [
-    'f3e411eb95f70045ccf9685ba0b7208eff6055571c14b708d0e0cec6f53ac3bc',
-    'a4461c72b309bc39698ca866dde49770c470edf2c9c9a64e754bceb5d11f8ca8',
+    '20a4995b149c9358b95654b5aaef63366821315fbb52fee4a2fc633d281c6d87',
+    '8ce432bac56262499cebf4bc11e033b7414b692a3287be3b5220a8b3a201fac0',
   ];
   it.each([1_400_001, 21_400_001])(
     'matches the baseline across 40k absent-capability books (seed %i)',
@@ -10180,24 +10181,22 @@ describe("Luke's review (TEAL-485)", () => {
         // stops, the sized stop closes part, and the stopless buy fills into a trade that bracket still closes. At
         // 59,800 the full stop closes the trade first; the bracketed buy fills and its stop replaces the whole stops
         // (the far one included), the sized stop closes it, its bracket goes with the flat position, and the stopless
-        // buy fills with nothing to close it. The whole-position walk already reads that buy as beyond at 59,100, so it
-        // was counted as stranded already and the edit passed.
-        expect(readEnforcedRiskBudget(withStopless(), side)?.entriesBeyondLastStop).toBe(1);
+        // buy fills with nothing to close it. The whole-position walk reads that buy as beyond at 59,100, so it was
+        // counted as stranded already and the edit passed; every listed world covers it there.
+        expect(readEnforcedRiskBudget(withStopless(), side)?.entriesBeyondLastStop).toBe(0);
         // round 5: short of the bracketed buy at 59,300 the stop crosses no entry, so it passes there
         const refusal = {
           kind: 'refuse',
           reason: 'beyondLastStop',
           maxLossPrice: null,
           messageInfo: expect.any(Object),
-          message: `Stop not moved. The resting entry ${entrySide} 0.01 at ${at(59_050)} would fill after the stops close the trade, with no stop loss to close it. Cancel it first. The nearest stop that keeps it covered is ${at(59_299.99)}. ${unboundedWarning([stopless]).message}`,
+          message: `Stop not moved. The resting entry ${entrySide} 0.01 at ${at(59_050)} would fill after the stops close the trade, with no stop loss to close it. Cancel it first. The nearest stop that keeps it covered is ${at(59_299.99)}.`,
           unknownBracketEntries: [stopless],
-          warning: unboundedWarning([stopless]),
         };
         expect(decideStopEdit(withStopless(), side, closer, 'refuse')).toEqual(refusal);
         expect(decideStopEdit(withStopless(), side, closer, 'snap')).toEqual({
           kind: 'snap',
           price: at(59_299.99),
-          warning: unboundedWarning([stopless]),
         });
         // the advice clears it: with the stopless buy cancelled the edit goes through
         expect(decideStopEdit(book(), side, closer, 'refuse')).toEqual({ kind: 'allow' });
@@ -16345,12 +16344,6 @@ describe('TEAL-559: a Partial bracket survives beside a later Full bracket', () 
         const scope = world.scopes[entry];
         return scope !== undefined && scope !== 'perOrder' && scope.keepsPartials;
       };
-      // only the bracket that fills second may leave the first one working
-      expect(worlds!.some((world) => keeps(world, 'entry:0'))).toBe(false);
-      // and only where that first one is Partial: a Full one is replaced, which is the same world twice
-      const keeping = worlds!.filter((world) => keeps(world, 'entry:1'));
-      expect(keeping.length).toBeGreaterThan(0);
-      expect(keeping.every((world) => world.scopes['entry:0'] === 'perOrder')).toBe(true);
       const survived = worlds!.find(
         (world) =>
           world.scopes['entry:0'] === 'perOrder' &&
@@ -16409,6 +16402,60 @@ describe('TEAL-559: a Partial bracket survives beside a later Full bracket', () 
         isLong ? marketBuy(100, 1, { attachedStop: at(99) }) : marketSell(100, 1, { attachedStop: at(99) }),
       );
       expect(decision).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop' });
+    });
+
+    it(`${side}: one Full stop beside entries with their own stops caps at the most the venue holds`, () => {
+      // What Auto SL leaves on Bybit (TEAL-1076). A surviving Partial flattens some fills of a later entry and not others;
+      // giving up on the listing there capped this at 0.5, though 1 is within the max loss.
+      const entries = [
+        { id: 'far', price: at(95), size: 2, bracket: at(80.25) },
+        { id: 'near', price: at(99), size: 1, bracket: at(98.25) },
+        { id: 'mid', price: at(97), size: 1, bracket: at(88.25) },
+      ];
+      const book = enforcedRiskBook({
+        market,
+        bufferBps: 0,
+        referencePrice: 100,
+        maxLoss: { kind: 'amount', value: 116 },
+        positions: [openPosition(side, 2, 100, market)],
+        orders: [
+          stopOrder(side, at(93), 0, { id: 'fullStop', extra: { stopScope: OrderStopScope.Position } }),
+          ...entries.map(({ id, price, size, bracket }) => limitEntry(side, price, size, { id, stopLoss: bracket })),
+        ],
+        farthestBrackets: record(side, at(80.25)),
+      });
+      const decision = decide(
+        book,
+        isLong ? marketBuy(100, 3, { attachedStop: at(94) }) : marketSell(100, 3, { attachedStop: at(94) }),
+      );
+      const truthAt = (admitted: number) =>
+        Math.max(
+          ...Array.from({ length: admitted / 0.5 }, (_, i) => (i + 1) * 0.5).flatMap((opened) =>
+            ([false, 'brackets', 'all'] as const).map(
+              (dropOnFlat) =>
+                walkVenue({
+                  isLong,
+                  fee: 0,
+                  buffer: 0,
+                  held: [
+                    { size: 2, price: 100, id: 'held' },
+                    { size: opened, price: 100, id: 'opening' },
+                  ],
+                  stops: [{ price: at(93), exit: at(93), size: 'whole', position: true }],
+                  brackets: [{ price: at(94), size: opened }],
+                  entries,
+                  mode: 'wholeStops',
+                  mixed: true,
+                  partial: 0.5,
+                  cancellable: true,
+                  dropOnFlat,
+                }).loss,
+            ),
+          ),
+        );
+      expect(decision).toMatchObject({ kind: 'cap', availableSize: 1 });
+      expect(truthAt(1)).toBeLessThanOrEqual(116);
+      expect(truthAt(1.5)).toBeGreaterThan(116);
     });
 
     it(`${side}: with a stop on every entry the gate's admission holds in every world, partial fills and cancels included`, () => {

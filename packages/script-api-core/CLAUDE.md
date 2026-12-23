@@ -831,9 +831,10 @@ entries } }` names every entry the trader can cancel (working rows and
   world is walked in every fill configuration at once, every entry that may
   fill in part filled wholly, then each alone at one lot. Where every branch
   agrees across them at every fill size, each order's loss is affine in the
-  fills, so its worst is at a corner and these bound it. Where one may go
-  either way (a sized stop, or a bracket left standing once flat, flattens
-  some fills and not others), where a resting entry that may fill in part
+  fills, so its worst is at a corner and these bound it. Where a sized stop, or
+  a bracket left standing once flat, flattens some fills and not others, the
+  walk splits the fills there and each part goes on alone (`ExactFills`,
+  TEAL-559). Where a resting entry that may fill in part
   rests at a stop's or bracket's own price (a part may fill before it fires
   and the rest after), or on an inverse market valued in quote (the loss then
   depends on which lots a stop closes), the listing is undefined and the strict
@@ -842,12 +843,10 @@ entries } }` names every entry the trader can cancel (working rows and
   Full position stop set elsewhere may sit beside our Partial brackets.
   A later Full bracket either replaces earlier Partial brackets or leaves them
   working beside it, as Bybit does (TEAL-559): the surviving Partial can
-  flatten the trade and take the Full bracket with the position. The choice is
-  listed only where a Partial bracket can be live: its entry fills before the
-  Full one's, or at its price (`listExactVenueWorlds` exposes the listing to
-  tests). Unless the flat
-  drops every bracket, such a world often leaves a Partial standing once flat,
-  so the listing is undefined more often and the strict walk decides.
+  flatten the trade and take the Full bracket with the position
+  (`listExactVenueWorlds` exposes the listing to tests). A world is walked only
+  where it makes a choice no walked world made the same way (`met`); it is
+  charged one step otherwise.
   The listing includes every combination within the same work budget; a world
   mixing scopes can refuse what uniform scopes would admit (review A of #4223, B3:
   long 0.03 @ 60,000, a whole stop at 58,700, a sized stop for 0.06 at 58,900,
