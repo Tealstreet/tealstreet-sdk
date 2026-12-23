@@ -1802,9 +1802,11 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   One refused with the private connection down is tried again once on the reconnect, refuted or not, and
   a refusal then backs off from 10 s again, as on the web (TEAL-1060). Keeping an own whole stop ends the hold.
   A trade closed and reopened between two views is never seen flat, so its position tells the two apart: an entry
-  that moved on a position that did not grow starts the slot clean, and a position that grew, which may be an add,
-  waits until 10 s after the last refusal at most. One reopened at the same entry and no larger still waits the
-  backoff out (TEAL-1063).
+  that moved on a position that did not grow forgets the slot 10 s after the last refusal, and a position that grew,
+  which may be an add, ends its backoff then and still needs a relist, so 10 to 20 s. Neither is sooner, since an
+  entry can move on every update. Forgetting the slot forgets it was refuted too, so an entry that keeps moving beside
+  a view that keeps dropping the order draws up to about two refused stops per 10 s, as on the web. One reopened at
+  the same entry and no larger still waits the backoff out (TEAL-1063).
   Each refusal keeps its warning, with BloFin's reason, up while the side is held. A new read cover
   wakes a held side even if the order rows are unchanged (TEAL-969).
   A placement that is or may be resting holds its side (`Unresolved`), reserved inside the admission step before

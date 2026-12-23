@@ -1338,7 +1338,7 @@ fn blofin_refuted_world() -> World {
 }
 
 // TEAL-1063: closed and reopened between two views, so never seen flat. Its entry moved and it did not grow, which no
-// add or partial close does: the new trade does not wait out the old one's refusal.
+// add or partial close does: the new trade waits 10 s from the old one's refusal, not its backoff. No relist is needed.
 #[test]
 fn blofin_a_reopened_position_does_not_wait_out_the_last_trades_refusal() {
     for contracts in [0.002, 0.001] {
@@ -1348,12 +1348,56 @@ fn blofin_a_reopened_position_does_not_wait_out_the_last_trades_refusal() {
         reopened.position.entry_price = 59_900.0;
         world.positions = vec![reopened];
         world.pass();
+        assert_eq!(world.placed().len(), sent, "{contracts}: not at once");
+        let wait = world.recheck().expect("a recheck is asked for");
+        assert!(wait <= WHOLE_PENDING_MS, "{wait}");
+        world.advance(wait - 1.0);
+        world.pass();
+        assert_eq!(world.placed().len(), sent, "{contracts}: not before");
+        world.advance(1.0);
+        world.events.clear();
+        world.pass();
         assert_eq!(world.placed().len(), sent + 1, "{contracts}");
         assert_eq!(
             world.recheck(),
             Some(WHOLE_PENDING_MS),
             "and a refusal of its own starts at 10 s"
         );
+    }
+}
+
+// An add with a partial close, an entry REST and the WebSocket round differently, and a row with no average price:
+// each moves the entry at the same size, again and again.
+#[test]
+fn blofin_an_entry_that_keeps_moving_never_sends_sooner_than_ten_seconds_after_a_refusal() {
+    let entries: [fn(i32) -> f64; 3] = [
+        |update| 60_000.0 - f64::from(update),
+        |update| if update % 2 == 0 { 60_000.0 } else { 60_000.01 },
+        |update| if update % 2 == 0 { 60_000.0 } else { 0.0 },
+    ];
+    for (case, entry_at) in entries.into_iter().enumerate() {
+        let mut world = blofin_refuted_world();
+        let refused_at = world.now - 4_000.0;
+        let mut sent_at = vec![refused_at];
+        for update in 1..=60 {
+            let mut moved = long(0.002);
+            moved.position.entry_price = entry_at(update);
+            world.positions = vec![moved];
+            world.orders_read_at = Some(world.now);
+            let before = world.placed().len();
+            world.pass();
+            if world.placed().len() > before {
+                sent_at.push(world.now);
+            }
+            world.advance(1_000.0);
+        }
+        assert!(
+            sent_at
+                .windows(2)
+                .all(|sent| sent[1] - sent[0] >= WHOLE_PENDING_MS),
+            "{case}: {sent_at:?}"
+        );
+        assert!(sent_at.len() >= 4, "{case}: {sent_at:?}");
     }
 }
 
@@ -1392,8 +1436,56 @@ fn blofin_a_partial_close_keeps_the_backoff() {
     let mut world = blofin_refuted_world();
     let sent = world.placed().len();
     world.positions = vec![long(0.001)];
-    world.pass();
+    for _ in 0..20 {
+        world.orders_read_at = Some(world.now);
+        world.pass();
+        world.advance(1_000.0);
+    }
     assert_eq!(world.placed().len(), sent);
+}
+
+// TEAL-1063: a position that grew may still be the trade BloFin refused, so only a relist frees its slot.
+#[test]
+fn blofin_a_position_that_grew_still_waits_for_a_relist() {
+    let mut world = blofin_refuted_world();
+    let sent = world.placed().len();
+    let mut grown = long(0.004);
+    grown.position.entry_price = 59_900.0;
+    world.positions = vec![grown];
+    for _ in 0..20 {
+        world.pass();
+        world.advance(1_000.0);
+    }
+    assert_eq!(world.placed().len(), sent);
+    world.orders_read_at = Some(world.now);
+    world.pass();
+    assert_eq!(world.placed().len(), sent + 1);
+}
+
+// TEAL-1063: only the slot's own refusal is cut short: one for another reason since keeps its backoff.
+#[test]
+fn blofin_a_moved_entry_keeps_the_backoff_of_another_refusal() {
+    let mut world = blofin_refuted_world();
+    let sent = world.placed().len();
+    world.venue = Box::new(|_, _| SendResult::Failed {
+        message: "Insufficient margin.".into(),
+        may_have_taken_effect: false,
+        fields: FailureFields::default(),
+    });
+    for _ in 0..90 {
+        world.orders_read_at = Some(world.now);
+        world.pass();
+        world.advance(1_000.0);
+    }
+    assert_eq!(world.placed().len(), sent + 1, "refused for margin once");
+    let mut moved = long(0.002);
+    moved.position.entry_price = 59_900.0;
+    world.positions = vec![moved];
+    for _ in 0..12 {
+        world.pass();
+        world.advance(1_000.0);
+    }
+    assert_eq!(world.placed().len(), sent + 1);
 }
 
 // TEAL-995: the slot's backoff wakes the side by itself, held or with a sized stop kept: no frame need come.
