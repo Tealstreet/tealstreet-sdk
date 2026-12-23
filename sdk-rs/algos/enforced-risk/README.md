@@ -91,7 +91,7 @@ CI runs it on every SDK PR in `.github/workflows/nx-integration.yml`, against NX
 overlaid, through `harness/run-all-checks.mjs` like every CI cargo test. Elsewhere its checks are `#[ignore]`d,
 and run without `ENFORCED_RISK_NX_ROOT` they fail rather than pass. There is one test per family, and the
 maintainer family runs as four shards (`ENFORCED_RISK_PARITY_SHARD=k/n` in the oracle) so each stays under the
-120 s per-test cap. `web_families_match` holds the oracle's family list to `FAMILIES` in both directions. The
+120 s per-test cap. `web.restingEntryStop` is the same maintainer drawn around resting entries. `web_families_match` holds the oracle's family list to `FAMILIES` in both directions. The
 oracle's stderr and the full divergent cases go to files under `target/tmp/enforced-risk-web-parity/`, never to
 the log, because CI runs in a public mirror's job and the oracle is private NX code. The shared core resolves
 from the checkout that holds this crate, so that checkout needs its own `yarn install` as well as the NX one:

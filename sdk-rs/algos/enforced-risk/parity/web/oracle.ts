@@ -589,7 +589,9 @@ const FAMILIES: Record<string, Family> = {
       };
     },
   },
-  'web.maintainer': { cases: 400, run: (rng) => maintainerCase(rng) },
+  'web.maintainer': { cases: 400, run: (rng) => maintainerCase(rng, MAINTAINER_VENUES) },
+  // the same maintainer, drawn around an entry that rests, fills in parts or goes, beside the side's own stop (TEAL-1076)
+  'web.restingEntryStop': { cases: 160, run: (rng) => maintainerCase(rng, ENTRY_STOP_VENUES, ENTRY_KINDS) },
 };
 
 // --- the maintainer: seeded events on a clock ----------------------------------------------------------------
@@ -608,11 +610,31 @@ const MAINTAINER_VENUES = [
 ];
 const STEPS = [300, 1_000, 2_500, 5_000, 9_000, 12_500, 14_000, 15_500, 16_000, 31_000];
 
-const maintainerCase = async (rng: Rng) => {
+/** Where a pass leaves a resting entry's stop alone, and two where it moves one. */
+const ENTRY_STOP_VENUES = ['hyperliquid', 'kucoin', 'bitrue', 'bybit', 'blofin'];
+const KINDS = [
+  'frame',
+  'frame',
+  'move',
+  'move',
+  'replace',
+  'trader',
+  'entry',
+  'marketEntry',
+  'dropEntries',
+  'resize',
+  'flat',
+  'reopen',
+  'putBack',
+];
+const ENTRY_KINDS = ['frame', 'entry', 'entryStatus', 'partFill', 'fill', 'cancelEntry', 'move', 'resize'];
+
+/** Seeded events of `kinds` on one of `venues`; the resting-entry family always starts with an entry. */
+const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readonly string[] = KINDS) => {
   const scene = genScene(rng);
   const market = { ...scene.market, isSpot: undefined, takerFee: 0.0005 } as Market;
   const side = rng.pick([PositionSide.Long, PositionSide.Short]);
-  const venue = rng.pick(MAINTAINER_VENUES);
+  const venue = rng.pick(venues);
   /** Bybit's API, the demo account's included: its slot rows carry `stopScope: 'position'`. */
   const bybitRows = venue.startsWith('bybit') || venue === 'paper';
   const mode = { ...genMode(rng), enabled: true, autoStopLoss: true, accountOverrides: undefined };
@@ -672,6 +694,8 @@ const maintainerCase = async (rng: Rng) => {
       ...fields,
     } as Order;
   };
+  const entryStatus = () =>
+    rng.pick([OrderStatus.Open, OrderStatus.Open, OrderStatus.Canceling, OrderStatus.Updating, OrderStatus.Creating]);
   /** The stop of the resting entry `id`, as the venue's engine lists it. */
   const entryStop = (id: string, ownEntry: boolean, price: number, amount: number): Order => {
     const child = `${id}__stop_loss`;
@@ -825,13 +849,7 @@ const maintainerCase = async (rng: Rng) => {
           {
             id,
             // a cancel, an amend or a send still unanswered: the entry may fill, and then needs its stop (TEAL-1076)
-            status: rng.pick([
-              OrderStatus.Open,
-              OrderStatus.Open,
-              OrderStatus.Canceling,
-              OrderStatus.Updating,
-              OrderStatus.Creating,
-            ]),
+            status: entryStatus(),
             symbol: SYMBOL,
             type: OrderType.Limit,
             side: entrySide(side),
@@ -886,6 +904,31 @@ const maintainerCase = async (rng: Rng) => {
         ];
         break;
       }
+      case 'entryStatus':
+        store.orders = store.orders.map((o) => (o.type === OrderType.Limit ? { ...o, status: entryStatus() } : o));
+        break;
+      case 'partFill':
+      case 'fill':
+      case 'cancelEntry': {
+        const resting = store.orders.filter((o) => o.type === OrderType.Limit);
+        if (resting.length === 0) break;
+        const entry = rng.pick(resting);
+        const filled = kind === 'partFill' ? Math.floor(entry.remaining / lot / 2) * lot : entry.remaining;
+        if (kind !== 'cancelEntry') {
+          const current = (store.positions[0]?.extra as { contractsNative?: number } | undefined)?.contractsNative ?? 0;
+          store.positions = [position(current + filled)];
+        }
+        // the entry's stop outlives it here: a filled one's is the position's, a cancelled one's is left behind
+        store.orders =
+          kind === 'partFill'
+            ? store.orders.map((o) =>
+                o === entry ? { ...o, filled: o.filled + filled, remaining: o.remaining - filled } : o,
+              )
+            : store.orders
+                .filter((o) => o !== entry)
+                .map((o) => (o.parentId === entry.id ? { ...o, parentId: undefined, reduceOnly: true } : o));
+        break;
+      }
       case 'dropEntries':
         store.orders = store.orders.filter((o) => o.type !== OrderType.Limit && o.parentId === undefined);
         break;
@@ -903,24 +946,9 @@ const maintainerCase = async (rng: Rng) => {
         break;
     }
   };
-  const KINDS = [
-    'frame',
-    'frame',
-    'move',
-    'move',
-    'replace',
-    'trader',
-    'entry',
-    'marketEntry',
-    'dropEntries',
-    'resize',
-    'flat',
-    'reopen',
-    'putBack',
-  ];
   const steps = rng.int(4, 10);
   for (let i = 0; i < steps; i += 1) {
-    const kind = i === 0 ? 'frame' : rng.pick(KINDS);
+    const kind = i > 0 ? rng.pick(kinds) : kinds === ENTRY_KINDS ? 'entry' : 'frame';
     leg = undefined;
     entries = undefined;
     mutate(kind);

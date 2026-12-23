@@ -15,7 +15,7 @@ use safe_cex_enforced_risk::host::maintainer::{
     Action, AmountLimits, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult,
     SidePass, StoreView, opening_on_its_way,
 };
-use safe_cex_enforced_risk::host::messages::RuntimeMessage;
+use safe_cex_enforced_risk::host::messages::{self, RuntimeMessage};
 use safe_cex_enforced_risk::host::opening::{
     AutoStopRefusalReason, OpeningDecision, OpeningOptions, auto_stop_worded, auto_stop_wording,
     decide_enforced_risk_opening, past_max_loss_alone,
@@ -41,7 +41,7 @@ const ACCOUNT: &str = "main";
 const SYMBOL: &str = "SYM";
 const T0: f64 = 1_765_800_000_000.0;
 /// Every family the oracle prints; one printed by only one side fails.
-const FAMILIES: [&str; 10] = [
+const FAMILIES: [&str; 11] = [
     "web.ownedRecord",
     "web.ownership",
     "web.autoStopOptionsOf",
@@ -52,6 +52,7 @@ const FAMILIES: [&str; 10] = [
     "web.attachedStopVenues",
     "web.pastMaxLossAlone",
     "web.maintainer",
+    "web.restingEntryStop",
 ];
 const MAX_REPORTED_PER_FAMILY: usize = 5;
 
@@ -351,7 +352,7 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
             &book::build(input.get("book")),
             side_of(input.get("side")),
         )),
-        "web.maintainer" => Replay::new(input).run(),
+        "web.maintainer" | "web.restingEntryStop" => Replay::new(input).run(),
         _ => return None,
     })
 }
@@ -729,7 +730,7 @@ struct Checked {
     cases: BTreeMap<String, usize>,
     failures: BTreeMap<String, Vec<(f64, String)>>,
     unknown: Vec<String>,
-    /// What `web.attachedStop` answered, by venue.
+    /// What `web.attachedStop` answered and `web.restingEntryStop` warned, by venue.
     reached: BTreeSet<String>,
 }
 
@@ -776,6 +777,21 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
             let answer = expected.opt("reason").unwrap_or(expected.get("kind")).str();
             let venue = input.get("exchangeName").str();
             checked.reached.insert(format!("{venue} {answer}"));
+        }
+        if family == "web.restingEntryStop" && expected.opt("$error").is_none() {
+            let venue = input.get("venue").str();
+            let warnings = expected.get("warnings").to_json().to_string();
+            for (said, text) in [
+                (
+                    "left alone",
+                    messages::auto_attached_move_unsupported().text,
+                ),
+                ("refused", "amend refused".into()),
+            ] {
+                if warnings.contains(&text) {
+                    checked.reached.insert(format!("{venue} {said}"));
+                }
+            }
         }
         let found = if expected.opt("$error").is_some() {
             Some(format!(
@@ -912,6 +928,21 @@ fn check_family(family: &str, shard: Option<(usize, usize)>) {
             }
         }
     }
+    if family == "web.restingEntryStop" {
+        for wanted in [
+            "hyperliquid left alone",
+            "kucoin left alone",
+            "bitrue left alone",
+            "bybit refused",
+            "blofin refused",
+        ] {
+            assert!(
+                checked.reached.contains(wanted),
+                "the draws no longer reach {wanted}: {:?}",
+                checked.reached
+            );
+        }
+    }
     assert_agrees(&label, &checked);
 }
 
@@ -945,6 +976,7 @@ web_family! {
     web_maintainer_1 => "web.maintainer", shard 1 of 4;
     web_maintainer_2 => "web.maintainer", shard 2 of 4;
     web_maintainer_3 => "web.maintainer", shard 3 of 4;
+    web_resting_entry_stop => "web.restingEntryStop";
 }
 
 #[test]
