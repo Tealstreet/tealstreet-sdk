@@ -2213,6 +2213,12 @@ impl BybitLinear {
         if self.account.orders.is_some() {
             return;
         }
+        // An earlier read that was dropped leaves labels to correct on rows never stored.
+        // One still to commit queues its own again.
+        let store = &cx.store;
+        self.account
+            .unpriced_tpsl
+            .retain(|id| store.order(id).is_some());
         self.account.orders_generation += 1;
         let generation = self.account.orders_generation;
         let coins = self.settle_coins();
@@ -2990,13 +2996,6 @@ impl BybitLinear {
             }
             _ => {}
         }
-    }
-
-    /// Drops the labels to correct on rows never stored. Only once a read has stored or lost
-    /// its rows: a follow-up read may have started by then, but has not answered.
-    fn forget_unstored_tpsl(&mut self, store: &Store) {
-        let unpriced = &mut self.account.unpriced_tpsl;
-        unpriced.retain(|id| store.order(id).is_some());
     }
 
     fn note_unpriced_tpsl(&mut self, mapped: &Mapped) {
@@ -3883,7 +3882,6 @@ impl BybitLinear {
             self.fetch_orders(cx);
         }
         if join.failed {
-            self.forget_unstored_tpsl(cx.store);
             self.account.mark_orders_stale();
             if self.variant.is_hyro() {
                 self.hyro_read_failed(cx, "orders reconciliation failed");
@@ -3941,13 +3939,15 @@ impl BybitLinear {
                 continue;
             }
             // Rows parsed before a seed or tick that has since landed are relabelled here.
-            if (mapped.unpriced_tpsl || (mapped.price_typed && self.tickers_narrowed()))
-                && let Some(kind) = priced_tpsl_kind(&mapped.orders[0], cx.store)
-            {
-                mapped.orders[0].kind = kind;
-                // One still waiting for its first tick stays queued for it.
-                if !self.ticker_unstreamed(&mapped.orders[0].symbol) {
-                    priced.push((mapped.orders[0].id.clone(), mapped.orders[0].symbol.clone()));
+            if mapped.unpriced_tpsl || (mapped.price_typed && self.tickers_narrowed()) {
+                let kind = priced_tpsl_kind(&mapped.orders[0], cx.store);
+                let order = &mut mapped.orders[0];
+                order.kind = kind.unwrap_or(order.kind);
+                if kind.is_some() && !self.ticker_unstreamed(&order.symbol) {
+                    priced.push((order.id.clone(), order.symbol.clone()));
+                } else {
+                    // Queued here, for its first tick: another read may have cleared it.
+                    self.account.unpriced_tpsl.insert(order.id.clone());
                 }
             }
             let identity = || (mapped.orders[0].id.clone(), mapped.orders[0].symbol.clone());
@@ -4058,7 +4058,6 @@ impl BybitLinear {
                 }
             }
         }
-        self.forget_unstored_tpsl(cx.store);
         self.orders_loaded.insert(self.category);
         if self
             .required_categories()
