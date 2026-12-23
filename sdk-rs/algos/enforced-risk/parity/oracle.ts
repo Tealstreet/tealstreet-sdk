@@ -3,6 +3,7 @@ import type { Family } from './families';
 import { writeSync } from 'node:fs';
 import { CORE_FAMILIES } from './families';
 import { AMEND_FAMILIES } from './amendFamilies';
+import { autoStopDifference, drawsAutoStop } from './autoStopInvariance';
 import { CLI_FAMILIES } from './cliFamilies';
 import { LEAF_FAMILIES } from './leafFamilies';
 import { RESERVATION_FAMILIES } from './reservationFamilies';
@@ -49,6 +50,9 @@ const write = (line: string) => {
   }
 };
 
+const autoStopFailures: string[] = [];
+let autoStopCases = 0;
+
 for (const [family, { cases, input, run }] of Object.entries(FAMILIES)) {
   if (only && !only.includes(family)) continue;
   const count = Math.max(1, Math.round(cases * scale));
@@ -68,6 +72,17 @@ for (const [family, { cases, input, run }] of Object.entries(FAMILIES)) {
     } catch {
       output = { $error: true };
     }
+    if (drawsAutoStop(decoded)) {
+      autoStopCases += 1;
+      const difference = autoStopDifference(decoded, output, run);
+      if (difference) autoStopFailures.push(`${family}#${i}: autoStopLoss ${difference}\n  input: ${text}`);
+    }
     write(`{"family":${JSON.stringify(family)},"id":${i},"input":${text},"output":${encode(output ?? null)}}`);
   }
+}
+
+if (autoStopFailures.length > 0) {
+  console.error(autoStopFailures.slice(0, 5).join('\n'));
+  console.error(`autoStopLoss: ${autoStopFailures.length} of ${autoStopCases} cases differ`);
+  process.exitCode = 1;
 }
