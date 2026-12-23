@@ -97,8 +97,9 @@ const lossSign = (side: PositionSide) => (side === PositionSide.Long ? -1 : 1);
 
 /**
  * A generated book's orders as a host holds them: some tagged, some Bybit position-scoped or Full, some an Orderly
- * position stop listed under its entry's group (`g<entry>`, standalone), and some standalone stops beside a copy named
- * as Bitunix names one sharing its order with a take profit, `<order>__<position>__sl` (TEAL-939).
+ * position stop listed under its entry's group (`g<entry>`, standalone), some stop-limits (TEAL-614), and some
+ * standalone stops beside a copy named as Bitunix names one sharing its order with a take profit,
+ * `<order>__<position>__sl` (TEAL-939).
  */
 const dress = (rng: Rng, orders: readonly Order[]): Order[] =>
   orders.flatMap((order) => {
@@ -112,12 +113,21 @@ const dress = (rng: Rng, orders: readonly Order[]): Order[] =>
           : undefined;
     const grouped = stop && order.parentId !== undefined && rng.chance(0.2);
     const scope = grouped ? 'standalone' : stop && rng.chance(0.3) ? 'position' : undefined;
+    const limited = order.type === OrderType.StopLoss && order.price > 0 && rng.chance(0.2);
     const dressed = {
       ...order,
       ...(clientOrderId ? { clientOrderId } : {}),
       ...(stop && rng.chance(0.1) ? { close: true } : {}),
       ...(grouped ? { parentId: `g${order.parentId}` } : {}),
-      ...(scope ? { extra: { ...order.extra, stopScope: scope } } : {}),
+      ...(scope || limited
+        ? {
+            extra: {
+              ...order.extra,
+              ...(scope ? { stopScope: scope } : {}),
+              ...(limited ? { conditionalOrderPrice: order.price } : {}),
+            },
+          }
+        : {}),
       ...(rng.chance(0.3) ? { lastUpdate: T0 - rng.int(0, 60_000) } : {}),
     } as Order;
     const shared = stop && order.parentId === undefined && rng.chance(0.2);
