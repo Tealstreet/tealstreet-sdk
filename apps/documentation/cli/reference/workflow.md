@@ -287,12 +287,21 @@ Source: `preprocess/ifElse.ts`, `preprocess.ts:204-213` (end),
 retry N <body>
 ```
 
-Re-runs `<body>` up to N times after a failure. First attempt is "try 0",
-so `retry 3` means up to 4 total attempts.
+Repeats `<body>` up to N times, but only while nothing was sent. First attempt
+is "try 0", so `retry 3` means up to 4 total attempts.
 
-If an exchange reports an unknown write outcome or a batch reports accepted
-orders before a failure, the CLI stops retrying that command. Reconcile the
-account before placing a replacement; a timeout does not prove an order failed.
+| How the attempt ended                                        | Repeated? |
+| ------------------------------------------------------------ | --------- |
+| Nothing was sent, for example no price was available yet     | Yes       |
+| The exchange rejected the order                              | No        |
+| Some orders were accepted and others failed                  | No        |
+| No confirmed result, for example a timeout or a lost answer  | No        |
+
+When the result is not confirmed, check Open Orders and Positions before
+placing a replacement: a timeout does not prove an order failed.
+
+[`script:<name>`](./commands.md) follows the same rule, and only scripts marked
+idempotent can be retried at all.
 
 | Bound       | Behavior                                                       |
 | ----------- | -------------------------------------------------------------- |
@@ -306,7 +315,7 @@ retry 5 close
 ```
 
 Source: `preprocess/preprocess.ts:31-32, 146-157`. Runner side at
-`apps/cli/src/repl.ts:1618+`.
+`apps/cli/src/command-outcome.ts`.
 
 ---
 

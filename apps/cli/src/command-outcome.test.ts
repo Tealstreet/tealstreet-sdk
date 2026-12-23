@@ -1,6 +1,8 @@
 import { expect, it, vi } from 'vitest';
 
 import { executeCommand } from '../../../packages/cli-core/src/commands/CommandExecutor';
+import { MemoryPreprocessStore, preprocessCommand } from '../../../packages/cli-core/src/preprocess';
+import { clearTriggers, listTriggers } from '../../../packages/cli-core/src/triggers/triggerRegistry';
 import type { ExchangeLike } from '../../../packages/cli-core/src/types';
 import { WorkerPlatformAdapter } from '../../../packages/cli-core/src/worker-host/WorkerPlatformAdapter';
 import { commandResultError, runCommandWithRetries } from './command-outcome';
@@ -86,6 +88,32 @@ it.each([
   });
   await expect(runCommandWithRetries(run, 1)).rejects.toThrow();
   expect(run).toHaveBeenCalledTimes(runs);
+});
+
+it.each([
+  ['lost', { outcome: 'unknown' }],
+  ['missing', {}],
+])('never sets a second trigger when the answer to "retry N when" is %s', async (_name, fields) => {
+  const { exchange } = fixture(new Error('unused'));
+  const adapter = Object.assign(new WorkerPlatformAdapter(exchange), { runChain: vi.fn() });
+  const { steps } = preprocessCommand('retry 3 when (price >= 60000) (buy 100$)', {
+    symbol: 'BTCUSDT', exchange, store: new MemoryPreprocessStore(),
+  });
+  expect(steps).toMatchObject([{ command: 'when (price >= 60000) (buy 100$)', retry: 3 }]);
+  const lost = Object.assign(new Error('No answer'), fields);
+  const run = vi.fn(async () => {
+    const result = await executeCommand(steps[0].command, 'BTCUSDT', undefined, exchange, adapter);
+    if (result.success === false) throw commandResultError(result);
+    throw lost;
+  });
+  clearTriggers();
+  try {
+    await expect(runCommandWithRetries(run, steps[0].retry!)).rejects.toBe(lost);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(listTriggers()).toHaveLength(1);
+  } finally {
+    clearTriggers();
+  }
 });
 
 it('does not require an ID array to respect a positive known accepted count', async () => {
