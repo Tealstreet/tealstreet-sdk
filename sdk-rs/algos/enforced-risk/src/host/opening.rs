@@ -3,23 +3,24 @@
 
 use std::rc::Rc;
 
-use safe_cex_num::{js_number_string, math_min};
+use safe_cex_num::{js_number_string, math_min, round_down_to_multiple};
 
 use super::messages::{self, RuntimeMessage};
-use super::state::{AutoStopState, HostPosition};
+use super::state::{
+    AutoStopState, HostPosition, holds_one_whole_stop, is_full_stop, is_loss_stop_for,
+    takes_whole_stop_alone,
+};
 use crate::attached_legs::is_working_opening_row;
 use crate::core::auto_stop::{auto_stop_add_floor, auto_stop_entry_bound, auto_stop_entry_prices};
 use crate::core::exposure::valid_price;
+use crate::currency::native_position_size;
 use crate::types::{
     AutoStopBlock, AutoStopBlockKind, AutoStopNoneReason, AutoStopOpening, AutoStopOpeningAt,
     AutoStopOpeningOptions, AutoStopOptions, AutoStopOrRefused, Book, BracketEntry, Candidate,
-    CandidateHead, Decision, GateMode, Leg, Literal, NotSentOutcome, Order, OrderHook, OrderSide,
-    Outcome, OwnsEntryBracket, PositionSide, Refusal,
+    CandidateHead, Decision, GateMode, HostFn, Leg, Literal, NotSentOutcome, Order, OrderSide,
+    OrderStatus, OrderType, Outcome, OwnsEntryBracket, OwnsStop, PositionSide, Refusal,
 };
-use crate::{
-    auto_stop_book, auto_stop_entry_bracket_movable, auto_stop_opening, auto_stop_price,
-    enforce_opening_risk,
-};
+use crate::{auto_stop_book, auto_stop_opening, auto_stop_price, enforce_opening_risk};
 
 /// TS: AutoStopRefusalReason. The core's `none` reasons, and `stopLimit` (SDK TEAL-614).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,7 +172,112 @@ fn owns_entry_bracket_of(
         .owns_entry_bracket
 }
 
-/// TS: tightenedBook. The core's tightened book with the trader's own stops and entry brackets put
+/// The id of the row `with_stop_to_come` adds; no venue order carries it.
+const STOP_TO_COME: &str = "auto-stop-to-come:stop";
+
+/// TS: stopStillToCome. Whether auto stop loss will still place the open side's stop: its own stops
+/// leave part of the position bare.
+fn stop_still_to_come(
+    state: &mut AutoStopState,
+    book: &Book,
+    account: &str,
+    side: PositionSide,
+    exchange_name: Option<&str>,
+    now: f64,
+) -> bool {
+    let market = &book.ctx.market;
+    let symbol = market.symbol.as_str();
+    let Some(exchange_name) = exchange_name.filter(|name| takes_whole_stop_alone(name)) else {
+        return false;
+    };
+    let Some(position) = book
+        .positions
+        .iter()
+        .find(|p| p.symbol == symbol && p.side == side && p.contracts != 0.0)
+    else {
+        return false;
+    };
+    if holds_one_whole_stop(exchange_name)
+        && state
+            .trader_full_slot_stop(account, &book.orders, symbol, side, exchange_name, now)
+            .is_some()
+    {
+        return false;
+    }
+    let working =
+        |o: &&Rc<Order>| o.status == OrderStatus::Open && is_loss_stop_for(o, symbol, side);
+    // one that may be another session's or the trader's: nothing is placed beside it until its owner is known
+    for order in book.orders.iter().filter(working) {
+        if state
+            .auto_stop_ownership_pending(order, account, exchange_name, now)
+            .is_some()
+        {
+            return false;
+        }
+    }
+    let own: Vec<&Rc<Order>> = book
+        .orders
+        .iter()
+        .filter(working)
+        .filter(|o| !o.is_attached() && state.owns_auto_stop(o, &book.orders, account, now))
+        .collect();
+    if own.iter().any(|o| is_full_stop(o)) {
+        return false;
+    }
+    let covered: f64 = own.iter().map(|o| (book.native_remaining)(o)).sum();
+    native_position_size(position, market)
+        .is_some_and(|size| size > 0.0 && covered < size * (1.0 - 1e-9))
+}
+
+/// TS: withStopsToCome, for the stop an open side does not have yet (TEAL-1049): shown as a row the
+/// core can move, looser than any price it tries. The web also shows its own sends no row shows yet;
+/// that needs the page's send record, which no host of this crate keeps.
+fn with_stop_to_come(
+    state: &mut AutoStopState,
+    book: &Book,
+    account: &str,
+    side: PositionSide,
+    exchange_name: Option<&str>,
+    now: f64,
+) -> Option<Rc<Order>> {
+    let market = &book.ctx.market;
+    let tick = market.precision.price;
+    let reference = book.reference_price.filter(|at| valid_price(Some(*at)))?;
+    if !valid_price(Some(tick))
+        || !stop_still_to_come(state, book, account, side, exchange_name, now)
+    {
+        return None;
+    }
+    let (stop_side, price) = match side {
+        PositionSide::Long => (OrderSide::Sell, tick),
+        PositionSide::Short => (
+            OrderSide::Buy,
+            round_down_to_multiple(reference * 100.0, tick),
+        ),
+    };
+    Some(Rc::new(Order {
+        id: STOP_TO_COME.to_owned(),
+        parent_id: None,
+        status: OrderStatus::Open,
+        symbol: market.symbol.clone(),
+        order_type: OrderType::StopLoss,
+        side: stop_side,
+        price,
+        amount: 0.0,
+        filled: 0.0,
+        remaining: 0.0,
+        reduce_only: true,
+        close: Some(true),
+        client_order_id: None,
+        last_update: 0.0,
+        take_profit: None,
+        stop_loss: None,
+        extra: None,
+    }))
+}
+
+/// TS: tightenedBook. The book an opening is decided on: every stop auto stop loss moves behind it at
+/// the new price, landed or not (TEAL-1049), with the trader's own stops and entry brackets put
 /// back where they rest. An entry is judged as an entry (TEAL-736): one recorded but untagged is
 /// auto stop loss's though no stop rule names it.
 pub fn tightened_book(
@@ -191,7 +297,7 @@ pub fn tightened_book(
                 .as_ref()
                 .is_none_or(|owns| (owns.0)(BracketEntry::Order(order)))
         } else {
-            state.owns_auto_stop(order, &book.orders, account, now)
+            order.id == STOP_TO_COME || state.owns_auto_stop(order, &book.orders, account, now)
         }
     };
     tightened.orders = tightened
@@ -206,74 +312,9 @@ pub fn tightened_book(
     tightened
 }
 
-/// TS: withOwnEntryStopsShown. The send's own book with auto stop loss's entries at the stop their
-/// row shows (TEAL-736): the tighten's amend of an own entry reserves nothing, so the reservation
-/// still holds the bracket it was sent with. Which entries move is the core's rule
-/// (`auto_stop_entry_bracket_movable`, NX's `mayCarryOneBracket` included); any other keeps the
-/// reservation's.
-pub fn with_own_entry_stops_shown(
-    state: &AutoStopState,
-    book: &Book,
-    account: &str,
-    side: PositionSide,
-    now: f64,
-) -> Book {
-    let entry_side = entry_side_of(side);
-    let owns_entry_bracket = owns_entry_bracket_of(state, book, account, side, now);
-    let shown: Vec<Rc<Order>> = book
-        .orders
-        .iter()
-        .filter(|order| {
-            order.stop_loss.is_some_and(|stop| stop > 0.0)
-                && is_working_opening_row(order, entry_side, &book.orders, book.leg_of.as_ref())
-                && owns_entry_bracket
-                    .as_ref()
-                    .is_none_or(|owns| (owns.0)(BracketEntry::Order(order)))
-                && auto_stop_entry_bracket_movable(book, side, order)
-        })
-        .cloned()
-        .collect();
-    if shown.is_empty() {
-        return book.clone();
-    }
-    let shown = Rc::new(shown);
-    let shown_stop = {
-        let shown = shown.clone();
-        move |order: &Rc<Order>| {
-            shown
-                .iter()
-                .any(|row| Rc::ptr_eq(row, order))
-                .then_some(order.stop_loss)
-                .flatten()
-        }
-    };
-    let bracket_stop_of = {
-        let inner = book.bracket_stop_of.clone();
-        let shown_stop = shown_stop.clone();
-        Rc::new(move |order: &Rc<Order>| match shown_stop(order) {
-            Some(stop) => Some(Some(stop)),
-            None => inner.as_ref().and_then(|of| of(order)),
-        }) as OrderHook<Option<Option<f64>>>
-    };
-    let known_stops_of = {
-        let inner = book.known_stops_of.clone();
-        Rc::new(move |order: &Rc<Order>| match shown_stop(order) {
-            Some(stop) => Some(vec![stop]),
-            None => inner.as_ref().and_then(|of| of(order)),
-        }) as OrderHook<Option<Vec<f64>>>
-    };
-    Book {
-        bracket_stop_of: Some(bracket_stop_of),
-        known_stops_of: Some(known_stops_of),
-        ..book.clone()
-    }
-}
-
 /// TS: EnforcedRiskOpeningOptions.
 #[derive(Clone, Copy, Debug)]
 pub struct OpeningOptions<'a> {
-    /// TS default false.
-    pub preview: bool,
     pub account: &'a str,
     pub exchange_name: Option<&'a str>,
 }
@@ -296,13 +337,15 @@ pub enum OpeningDecision {
     },
 }
 
-/// TS: decideEnforcedRiskOpening. TS default: `autoStopLoss` false. `positions` are the book's
+/// TS: decideEnforcedRiskOpening, for a send and a preview alike: with auto stop loss's stops where
+/// they go once the order is sent (TEAL-1049). The README names what a host that sends on it must
+/// add. TS default: `autoStopLoss` false. `positions` are the book's
 /// rows with their liquidation price, which the crate's `Position` does not carry; `now` is the
 /// clock `ownsAutoStop` reads.
 #[allow(clippy::too_many_arguments)]
 pub fn decide_enforced_risk_opening(
-    state: &AutoStopState,
-    book: &Book,
+    state: &mut AutoStopState,
+    as_read: &Book,
     candidate: &Candidate,
     mode: GateMode,
     auto_stop_loss: bool,
@@ -311,7 +354,6 @@ pub fn decide_enforced_risk_opening(
     now: f64,
 ) -> OpeningDecision {
     let OpeningOptions {
-        preview,
         account,
         exchange_name,
     } = options;
@@ -319,17 +361,34 @@ pub fn decide_enforced_risk_opening(
         OrderSide::Buy => PositionSide::Long,
         OrderSide::Sell => PositionSide::Short,
     };
-    let symbol = book.ctx.market.symbol.as_str();
+    let symbol = as_read.ctx.market.symbol.as_str();
+    let moves = auto_stop_loss
+        && candidate.reduce_only != Some(true)
+        && candidate.closes_position != Some(true);
+    let to_come = if moves {
+        with_stop_to_come(state, as_read, account, side, exchange_name, now)
+    } else {
+        None
+    };
+    let state = &*state;
+    let mut shown = as_read.clone();
+    shown.orders.extend(to_come.clone());
+    let book = &shown;
     let mut auto_stop: Option<AutoStopOpeningAt> = None;
     let mut refused_at: Option<f64> = None;
     // the add floor the core named on its refusal (TEAL-844): the floor's only if the gate refuses
     let mut refused_floor: Option<f64> = None;
-    if auto_stop_loss
-        && candidate.reduce_only != Some(true)
-        && candidate.closes_position != Some(true)
-    {
-        let core_book = state.core_book_of(book, account, symbol, side, exchange_name, now);
-        let owned = state.auto_stop_options_of(account, &book.orders, positions, symbol, side, now);
+    if moves {
+        let mut core_book = state.core_book_of(as_read, account, symbol, side, exchange_name, now);
+        core_book.orders.extend(to_come);
+        let owned =
+            state.auto_stop_options_of(account, &as_read.orders, positions, symbol, side, now);
+        let owns_stop: Option<OwnsStop> = owned.owns_stop.map(|owns| {
+            HostFn(
+                Rc::new(move |order: &Order| order.id == STOP_TO_COME || (owns.0)(order))
+                    as Rc<dyn Fn(&Order) -> bool>,
+            )
+        });
         let opening_options = AutoStopOpeningOptions {
             stop_order_id: owned.stop_order_id,
             candidate: Some(CandidateHead {
@@ -340,7 +399,7 @@ pub fn decide_enforced_risk_opening(
             }),
             liquidation_price: owned.liquidation_price,
             liquidation_buffer_bps: owned.liquidation_buffer_bps,
-            owns_stop: owned.owns_stop,
+            owns_stop,
             owns_entry_bracket: owned.owns_entry_bracket,
         };
         match auto_stop_opening(&core_book, side, &candidate.legs, &opening_options) {
@@ -371,11 +430,8 @@ pub fn decide_enforced_risk_opening(
     }
     let stop_at = auto_stop.as_ref().map(|at| at.price).or(refused_at);
     let decision_book = match stop_at {
-        Some(stop_at) if preview || refused_at.is_some() => {
-            tightened_book(state, book, account, side, stop_at, now)
-        }
-        _ if auto_stop.is_some() => with_own_entry_stops_shown(state, book, account, side, now),
-        _ => book.clone(),
+        Some(stop_at) => tightened_book(state, book, account, side, stop_at, now),
+        None => as_read.clone(),
     };
     let mut admitted = candidate.clone();
     if let Some(at) = &auto_stop {
