@@ -154,6 +154,44 @@ describe('Rust Hyperliquid wrapper', () => {
     expect(referralRetries(timeouts)).toHaveLength(2);
   });
 
+  it('logs one Info line, with no account detail, when every ask answers pending', async () => {
+    const timeouts = vi.spyOn(globalThis, 'setTimeout');
+    const { exchange, referrals } = setup({}, () => ({ result: 'pending' }));
+    const logs = vi.fn();
+    exchange.on('log', logs);
+    await exchange.start();
+    for (let asked = 2; asked <= 30; asked++) {
+      await vi.waitFor(() => expect(referralRetries(timeouts)).toHaveLength(asked - 1));
+      referralRetries(timeouts).at(-1)!();
+    }
+    await vi.waitFor(() =>
+      expect(logs.mock.calls.filter(([message]) => String(message).includes('referral'))).toHaveLength(1),
+    );
+    expect(referrals).toHaveLength(30);
+    const [[message, severity]] = logs.mock.calls.filter(([text]) => String(text).includes('referral'));
+    expect(message).toBe(
+      '[hyperliquid] Hyperliquid referral code not set: the account was never quiet long enough to send it',
+    );
+    expect(severity).toBe('info');
+    expect(message).not.toContain('api-wallet');
+    expect(referralRetries(timeouts)).toHaveLength(29);
+  });
+
+  it('never names a failed referral read as the reason a start timed out', async () => {
+    const { exchange } = setup();
+    const receive = (exchange as unknown as { receiveEvent: (event: unknown) => void }).receiveEvent;
+    receive({
+      code: 'request.failed',
+      level: 'info',
+      message: 'referral read failed',
+      fields: { readKind: 'referral' },
+    });
+    expect(exchange.lastReadFailure).toBeUndefined();
+    // Control: any other read is still the reason.
+    receive({ code: 'request.failed', level: 'info', message: 'orders read failed', fields: { readKind: 'orders' } });
+    expect(exchange.lastReadFailure).toBe('orders read failed');
+  });
+
   it('keeps a refused referral write silent: no error event and no warning', async () => {
     const { exchange, referrals } = setup({}, () => ({
       error: 'Hyperliquid setReferrer rejected: Referrer already set',

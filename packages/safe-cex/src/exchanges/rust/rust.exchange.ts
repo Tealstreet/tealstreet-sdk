@@ -6,10 +6,10 @@ import type {
   EngineCapabilities,
   EngineConstruction,
   EngineEvent,
-  HostObserverDiagnostic,
   EngineHealth,
   EngineHelperCapabilities,
   EngineHost as EngineHostType,
+  HostObserverDiagnostic,
   Transport,
   VenueErrorDetail,
   WasmEngineLike,
@@ -129,8 +129,8 @@ import {
   HYROTRADER_SIMULATOR_WS_URL,
 } from '../bybit/bybit.types';
 import {
-  decodeWorkerOrderIds,
   bitrueClientOrderIdRule,
+  decodeWorkerOrderIds,
   isRegularClientOrderShape,
   isStandaloneStopClientOrderShape,
   mintTsClientOrderId,
@@ -219,6 +219,8 @@ const BALANCE_INFO_SYNC_MS = 2_000;
 /** `ensureReferrer` answers `pending` until its read lands and trading is quiet: ask again, a bounded number of times. */
 const REFERRER_RETRY_MS = 10_000;
 const REFERRER_TRIES = 30;
+/** Logged once when every ask answered `pending`; names no account, address or key. */
+const REFERRER_GAVE_UP = 'Hyperliquid referral code not set: the account was never quiet long enough to send it';
 // ApeX and KuCoin Spot retain their existing getAccount command aliases below.
 const orderlyClientOrderIdRule = patternClientOrderIdRule('Orderly', /^(?!-)[\x00-\x09\x0b\x0c\x0e-\x7f]{1,36}$/);
 const bitgetClientOrderIdRule = patternClientOrderIdRule('Bitget', /^[.A-Z:/a-z0-9_-]{1,32}$/, {
@@ -2382,7 +2384,10 @@ export class RustEngineExchange extends BaseExchange {
           try {
             host.syncHostTime(utc);
           } catch (error) {
-            this.log(`Host clock sync was not applied: ${error instanceof Error ? error.message : String(error)}`, LogSeverity.Warning);
+            this.log(
+              `Host clock sync was not applied: ${error instanceof Error ? error.message : String(error)}`,
+              LogSeverity.Warning,
+            );
           }
         });
       }
@@ -3011,7 +3016,11 @@ export class RustEngineExchange extends BaseExchange {
     if (this.isDisposed) return;
     this.command<string>({ op: 'ensureReferrer' }, { report: false }).then(
       (answer) => {
-        if (answer !== 'pending' || tries <= 1 || this.isDisposed) return;
+        if (answer !== 'pending' || this.isDisposed) return;
+        if (tries <= 1) {
+          this.log(REFERRER_GAVE_UP, LogSeverity.Info);
+          return;
+        }
         this.referrerTimer = setTimeout(() => this.ensureReferrer(tries - 1), REFERRER_RETRY_MS);
         this.referrerTimer.unref?.();
       },
@@ -3330,7 +3339,9 @@ export class RustEngineExchange extends BaseExchange {
       failedPrivateReadKind(event.fields?.lastFailedPrivateReadKind) === 'discovery'
     )
       this.invalidateInfoCatalogue?.();
-    if (event.code === 'request.failed' || event.code === 'auth.rejected') this.lastReadFailure = event.message;
+    // The referral read is no part of startup, so it never becomes a start timeout's reason.
+    if ((event.code === 'request.failed' && event.fields?.readKind !== 'referral') || event.code === 'auth.rejected')
+      this.lastReadFailure = event.message;
     if (event.code === 'auth.rejected') this.noteAuthFailure();
     if (event.code === 'settings.held' && this.frameFed) this.refreshSourceSettings(event.fields?.symbol);
     if (event.code === 'orders.held' && this.frameFed) this.askSourceForOrders(event.fields);

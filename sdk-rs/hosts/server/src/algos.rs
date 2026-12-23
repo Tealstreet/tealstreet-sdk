@@ -1687,11 +1687,13 @@ const REFERRER_TRIES: u32 = 30;
 
 /// DELEGATED only: each ask holds the resident signer until it settles, so a return to
 /// COSIGNED waits for it and a browser, which may predate the action, never signs it.
-/// The venue sends at most one `setReferrer` per engine; no outcome is reported.
+/// Only asks count toward the tries, so a COSIGNED account upgraded in place later is
+/// still asked. The venue sends at most one `setReferrer` per engine; nothing is reported.
 async fn ensure_referrer(port: Rc<Port>) {
     let mut every = tokio::time::interval(REFERRER_EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    for _ in 0..REFERRER_TRIES {
+    let mut asked = 0;
+    while asked < REFERRER_TRIES {
         every.tick().await;
         if !port.store().loaded.is_some_and(|loaded| loaded.balance) {
             continue;
@@ -1699,12 +1701,18 @@ async fn ensure_referrer(port: Rc<Port>) {
         let Some(_hold) = port.running.hold_resident_signer() else {
             continue;
         };
+        asked += 1;
         let answer = venue_read(&port, VenueAction::EnsureReferrer).await;
         if answer.as_ref().and_then(Value::as_str) != Some("pending") {
             return;
         }
     }
+    crate::state::Log::info(REFERRER_GAVE_UP);
 }
+
+/// Logged once when every ask answered `pending`; names no account, address or key.
+const REFERRER_GAVE_UP: &str =
+    "Hyperliquid referral code not set: the account was never quiet long enough to send it";
 
 /// Engine cache reads (Bybit's last wallet poll, Lighter's last limits read): no
 /// venue request, so no egress weight. Still skipped while no live socket holds

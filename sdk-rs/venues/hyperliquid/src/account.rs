@@ -364,6 +364,10 @@ pub struct Account {
     pub(crate) referral: crate::trading::Referral,
     /// This engine already sent `setReferrer`; another start retries, never this one.
     pub(crate) referrer_sent: bool,
+    /// The sent write's outcome has been logged (`referrer_answered`).
+    pub(crate) referrer_logged: bool,
+    /// The engine sealed the write without the venue seeing it; logged next turn.
+    pub(crate) referrer_sealed: bool,
     /// The saved address is a sub-account (`userRole`), whose referral is its master's.
     pub(crate) sub_account: bool,
 }
@@ -1089,9 +1093,11 @@ impl Hyperliquid {
     /// Follows the fee read, so startup never holds more than two ancillary reads:
     /// a third would take the last background slot a fence's order read needs.
     /// `referrer_master` excludes vaults, so the read names the master account.
-    fn read_referral(&mut self, cx: &mut Cx<'_, Pending>) {
+    pub(crate) fn read_referral(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.referrer_eligible(cx) {
             self.account_read(cx, "referral", None, Request::Referral, false);
+        } else if self.referrer_master().is_some() && !cx.frame_fed() {
+            self.account.referral = crate::trading::Referral::Deferred;
         }
     }
     fn request_builder(&mut self, cx: &mut Cx<'_, Pending>, startup: bool) -> bool {

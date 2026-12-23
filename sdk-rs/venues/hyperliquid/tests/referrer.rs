@@ -34,6 +34,8 @@ struct Account {
     actions: Vec<Action>,
     /// What startup emitted, before `actions` is cleared for the test proper.
     startup: Vec<Action>,
+    /// Timers already fired by `advance`, by id and due time.
+    fired: Vec<(u64, u64)>,
     now: f64,
 }
 
@@ -61,6 +63,7 @@ impl Account {
             writes: Vec::new(),
             actions: Vec::new(),
             startup: Vec::new(),
+            fired: Vec::new(),
             now: 1000.0,
         };
         account.pump();
@@ -174,6 +177,44 @@ impl Account {
         self.pump();
     }
 
+    /// Fires every timer due by `until`, in order, as the host would.
+    fn advance(&mut self, until: f64) {
+        loop {
+            let due = self
+                .actions
+                .iter()
+                .filter_map(|action| match action {
+                    Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+                    _ => None,
+                })
+                .filter(|(timer, at)| {
+                    *at <= until && !self.fired.contains(&(timer.0, at.to_bits()))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            let Some((timer, at)) = due else { break };
+            self.fired.push((timer.0, at.to_bits()));
+            self.now = self.now.max(at);
+            self.engine.handle(self.now, Event::TimerFired { timer });
+            self.pump();
+        }
+        self.now = self.now.max(until);
+        self.pump();
+    }
+
+    /// One Info line's messages for `code`: never Debug, never Warn.
+    fn info_logs(&self, code: &str) -> Vec<String> {
+        self.actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Notice(Notice::Event(event)) if event.code == code => {
+                    assert_eq!(event.level, Level::Info, "{code}: {}", event.message);
+                    Some(event.message.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     fn done(&self, owner: u32) -> Option<String> {
         self.actions.iter().find_map(|action| match action {
             Action::Notice(Notice::CommandDone { command, result }) if *command == owner => {
@@ -285,7 +326,7 @@ fn an_unreferred_account_gets_the_tealstreet_code_once_trading_is_quiet() {
     assert!(account.logs("referrer.unset").is_empty());
     // The one visible trace that the feature set a code, at Info.
     assert_eq!(
-        account.logs("referrer.set"),
+        account.info_logs("referrer.set"),
         ["Hyperliquid referral code set"]
     );
     assert_eq!(account.ensure_quiet(8).as_deref(), Some(r#""alreadySet""#));
@@ -423,8 +464,12 @@ fn an_unproven_referral_write_is_silent_and_never_resent() {
         account.assert_silent();
         assert!(account.logs("order.outcome_unknown").is_empty());
         assert!(account.logs("referrer.unset").is_empty());
-        // Where the venue sees the reply at all, one Info note; never a refusal.
-        assert!(account.logs("referrer.unconfirmed").len() <= 1);
+        // One Info note for every unproven outcome; never a refusal.
+        assert_eq!(
+            account.info_logs("referrer.unconfirmed").len(),
+            1,
+            "{status:?} {body}"
+        );
         assert!(
             !account
                 .reads
@@ -486,6 +531,7 @@ fn a_frame_fed_page_engine_never_reads_or_sends_it() {
         writes: Vec::new(),
         actions: Vec::new(),
         startup: Vec::new(),
+        fired: Vec::new(),
         now: 1000.0,
     };
     account.pump();
@@ -597,6 +643,7 @@ fn remote_account(device: bool) -> (Account, std::sync::Arc<std::sync::atomic::A
         writes: Vec::new(),
         actions: Vec::new(),
         startup: Vec::new(),
+        fired: Vec::new(),
         now: 1000.0,
     };
     account.pump();
@@ -640,4 +687,156 @@ fn a_remote_signer_is_never_asked_to_sign_the_referral() {
         "the device signer admits the user's own order"
     );
     assert!(account.failed(1).is_none());
+}
+
+/// The write's own 2 s bound (`referrer::TIMEOUT_MS`): a user order arriving while an
+/// unanswered referral write is out waits at most that long, and the write ends silently.
+#[test]
+fn an_unanswered_referral_write_holds_the_user_order_for_at_most_two_seconds() {
+    const TIMEOUT_MS: f64 = 2_000.0;
+    let mut account = Account::start(Account::main(), UNREFERRED);
+    account.ensure_quiet(7);
+    let sent_at = account.now;
+    assert_eq!(account.writes.len(), 1);
+    assert_eq!(action(&account.writes[0])["type"], "setReferrer");
+    account.place(1);
+    account.advance(sent_at + TIMEOUT_MS - 50.0);
+    assert_eq!(account.writes.len(), 1, "the order waits behind the write");
+    assert!(account.failed(7).is_none());
+    account.advance(sent_at + TIMEOUT_MS + 50.0);
+    assert_eq!(
+        account.writes.len(),
+        2,
+        "the order goes out once the bound passes"
+    );
+    assert_eq!(action(&account.writes[1])["type"], "order");
+    let error = account
+        .failed(7)
+        .expect("the unanswered write fails its command");
+    assert_ne!(error.outcome, Some(Outcome::Rejected));
+    account.assert_silent();
+    assert!(account.logs("referrer.unset").is_empty());
+    assert_eq!(account.info_logs("referrer.unconfirmed").len(), 1);
+    assert!(
+        account.failed(1).is_none(),
+        "the user's order is unaffected"
+    );
+    assert_eq!(account.ensure_quiet(8).as_deref(), Some(r#""skipped""#));
+    let referrals = account
+        .writes
+        .iter()
+        .filter(|write| action(write)["type"] == "setReferrer")
+        .count();
+    assert_eq!(referrals, 1, "never sent again");
+}
+
+/// The box's COSIGNED `EngineSigner` follows its installed provider: a browser link, then
+/// the resident key once the account is upgraded to DELEGATED in place.
+struct Switchable(
+    safe_cex_engine::signing::Provider,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+);
+impl safe_cex_engine::signing::Signer for Switchable {
+    fn sign(
+        &self,
+        request: safe_cex_engine::signing::SignRequest,
+    ) -> safe_cex_engine::signing::SignFuture {
+        self.0.sign(request)
+    }
+    fn can_sign(
+        &self,
+        key: &safe_cex_engine::signing::KeyRef,
+        algorithm: safe_cex_engine::signing::Algorithm,
+    ) -> safe_cex_engine::signing::Capability {
+        self.0.can_sign(key, algorithm)
+    }
+    fn immediate(&self) -> bool {
+        self.1.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn sign_ready(
+        &self,
+        request: &safe_cex_engine::signing::SignRequest,
+    ) -> Option<Result<safe_cex_engine::signing::SignResult, safe_cex_engine::signing::SignError>>
+    {
+        self.immediate()
+            .then(|| self.0.sign_ready(request))
+            .flatten()
+    }
+    fn owned_public_address_capability(&self) -> safe_cex_engine::signing::Capability {
+        self.0.owned_public_address_capability()
+    }
+    fn create_public_address_setup(
+        &self,
+        request: safe_cex_engine::signing::SignRequest,
+    ) -> Option<Box<dyn safe_cex_engine::signing::OwnedSetupExecution>> {
+        self.0.create_public_address_setup(request)
+    }
+}
+
+/// A COSIGNED account switched in place to DELEGATED: the read skipped at start runs on
+/// the first ask that finds the engine signing for itself, the code is set once, and a
+/// later switch back and forth never sets it again.
+#[test]
+fn an_account_switched_in_place_to_its_own_key_reads_then_sets_the_code_once() {
+    let local = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (provider, identities) = support::agent(&support::test_agent_secret(SCALAR));
+    let mut engine = safe_cex_engine::test_support::seeded_engine(Hyperliquid::new(Options {
+        credentials: identities.primary.clone(),
+        ..Account::main()
+    }));
+    engine
+        .set_signer(Some(std::sync::Arc::new(Switchable(
+            provider,
+            local.clone(),
+        ))))
+        .unwrap();
+    engine.set_identities(identities).unwrap();
+    // The agent address was bound when the link was set up; the browser signs from here.
+    engine.initialize_address_nonce(999.0).unwrap();
+    local.store(false, std::sync::atomic::Ordering::SeqCst);
+    engine.set_log_level(Level::Debug);
+    engine.start(1000.0);
+    let mut account = Account {
+        engine,
+        referral: Some((200, UNREFERRED)),
+        role: r#"{"role":"user"}"#,
+        reads: Vec::new(),
+        referral_reads: Vec::new(),
+        writes: Vec::new(),
+        actions: Vec::new(),
+        startup: Vec::new(),
+        fired: Vec::new(),
+        now: 1000.0,
+    };
+    account.pump();
+    assert!(
+        account.referral_reads.is_empty(),
+        "a browser-signed start reads nothing"
+    );
+    assert_eq!(account.ensure_quiet(6).as_deref(), Some(r#""skipped""#));
+    local.store(true, std::sync::atomic::Ordering::SeqCst);
+    // The first ask after the switch reads the record, under bootstrap's admission.
+    assert_eq!(account.ensure(7).as_deref(), Some(r#""pending""#));
+    assert_eq!(account.referral_reads, [ACCOUNT]);
+    assert!(account.writes.is_empty());
+    account.ensure_quiet(8);
+    assert_eq!(account.writes.len(), 1);
+    assert_eq!(
+        action(&account.writes[0]),
+        serde_json::json!({"type": "setReferrer", "code": "TEALSTREET"})
+    );
+    account.answer_write(200, OK);
+    assert_eq!(account.done(8).as_deref(), Some(r#""set""#));
+    assert_eq!(
+        account.info_logs("referrer.set"),
+        ["Hyperliquid referral code set"]
+    );
+    account.assert_silent();
+    // Returned to the browser, then upgraded again: nothing more is read or sent.
+    local.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(account.ensure_quiet(9).as_deref(), Some(r#""skipped""#));
+    local.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(account.ensure_quiet(10).as_deref(), Some(r#""alreadySet""#));
+    assert_eq!(account.referral_reads.len(), 1);
+    assert_eq!(account.writes.len(), 1);
 }

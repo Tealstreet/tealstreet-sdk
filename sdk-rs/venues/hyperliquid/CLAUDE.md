@@ -142,6 +142,10 @@ holds four rules; do not relax one without the lead.
   public, frame-fed engines, any second call in one engine, and any engine whose signer is not
   local (`Cx::signs_locally`: false for a COSIGNED link, a browser `remoteSigner` or
   `payloadSigner`), which also never reads the record. No device is ever asked to sign it.
+  Bootstrap marks such an engine `Referral::Deferred`; once it signs for itself (a COSIGNED
+  account upgraded in place to DELEGATED) the first ask issues the read and answers
+  `pending`, so the code is still set once. The server counts only its real asks toward its
+  30 tries; either host logs one Info line, naming no account, when its tries run out.
   The device statement still admits only `{type, code: "TEALSTREET"}` with no vault
   (`statement::derive`), and the server additionally holds the resident signer while it asks.
 - **Per engine, not per wallet.** Two engines on one wallet (two tabs, LOCAL plus the box) may

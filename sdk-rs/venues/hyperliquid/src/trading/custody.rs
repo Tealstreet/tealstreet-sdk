@@ -714,6 +714,16 @@ impl Hyperliquid {
             {
                 self.trading.retired_intent_timers.push(timer);
             }
+            // A 5xx or 429 the engine sealed itself: the venue never saw the answer.
+            if self
+                .trading
+                .active
+                .as_ref()
+                .is_some_and(|job| job.result.is_some())
+                && !self.account.referrer_logged
+            {
+                self.account.referrer_sealed = true;
+            }
             self.trading.active = None;
             self.trading.inflight = false;
             self.trading.builder_wait = None;

@@ -2269,6 +2269,7 @@ impl Venue for Hyperliquid {
         self.account.fresh_positions.retired(owner);
     }
     fn finish_deferred_commands(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.referrer_sealed(cx);
         self.resume_candle_reads(cx);
     }
     fn on_sign_error(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: VenueError) {

@@ -38,6 +38,11 @@ pub(crate) enum Referral {
     /// Not answered yet.
     #[default]
     Unread,
+    /// Bootstrap reached the read while this engine could not set the code (a COSIGNED
+    /// signer, say); it is read on the first ask once the engine signs for itself.
+    Deferred,
+    /// An ask found the engine now signs for itself; read at the end of that turn.
+    Wanted,
     Referred,
     /// `referredBy` is present and `null`, as read at this engine time.
     Unreferred {
@@ -104,6 +109,14 @@ impl Hyperliquid {
                 _ if self.account.referrer_sent => "\"skipped\"",
                 Referral::Unknown => "\"skipped\"",
                 Referral::Unread => "\"pending\"",
+                // A COSIGNED account switched in place to DELEGATED: read now, under the
+                // same admission as bootstrap, and answer once it has landed.
+                // Read once this command has answered, outside it (`referrer_sealed`).
+                Referral::Deferred => {
+                    self.account.referral = Referral::Wanted;
+                    "\"pending\""
+                }
+                Referral::Wanted => "\"pending\"",
                 Referral::Unreferred { at } if !self.trading_quiet(cx.now, at) => "\"pending\"",
                 Referral::Unreferred { .. } => return self.send_referrer(cx, command),
             }
@@ -155,6 +168,19 @@ impl Hyperliquid {
         );
     }
 
+    /// Engine-owned follow-up outside any command: a read an ask wanted, and the log
+    /// of a write the engine sealed on retirement, which has no Cx of its own.
+    pub(crate) fn referrer_sealed(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.referral == Referral::Wanted && self.referrer_eligible(cx) {
+            self.account.referral = Referral::Unread;
+            self.read_referral(cx);
+        }
+        if std::mem::take(&mut self.account.referrer_sealed) && !self.account.referrer_logged {
+            let error = VenueError::new("the exchange reply did not prove the outcome");
+            self.referrer_answered(cx, &Err(error));
+        }
+    }
+
     /// Records the venue's answer, at Info: each path runs at most once per engine
     /// (`referrer_sent`), so a log line cannot repeat, and none reaches the user.
     pub(super) fn referrer_answered(
@@ -162,6 +188,7 @@ impl Hyperliquid {
         cx: &mut Cx<'_, Pending>,
         outcome: &Result<(), VenueError>,
     ) {
+        self.account.referrer_logged = true;
         let refused = match outcome {
             Ok(()) => {
                 self.account.referral = Referral::Referred;
