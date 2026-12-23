@@ -1,6 +1,6 @@
 use safe_cex_engine::model::{OrderSide, OrderStatus, OrderType, PositionSide};
 use safe_cex_engine::signing::{Identities, Provider};
-use safe_cex_engine::{Action, Engine, Event, HttpRequest, Notice, Response, SocketId};
+use safe_cex_engine::{Action, Engine, Event, HttpRequest, Notice, Response, SocketId, TimerId};
 use safe_cex_venue_derive::sign::login_digest;
 use safe_cex_venue_derive::{Derive, Options};
 
@@ -88,6 +88,31 @@ impl Harness {
         );
         self.collect();
         request
+    }
+    /// Answers with a rate-limit refusal and returns the timer that ends the wait.
+    fn limit(&mut self, needle: &str, response: Response<'_>, wait: f64) -> TimerId {
+        let i = self
+            .requests
+            .iter()
+            .position(|r| r.url.ends_with(needle))
+            .unwrap_or_else(|| panic!("no request {needle}"));
+        let request = self.requests.remove(i);
+        self.actions.clear();
+        self.e.handle(
+            NOW,
+            Event::HttpResponse {
+                request: request.id,
+                response,
+            },
+        );
+        self.collect();
+        self.actions
+            .iter()
+            .find_map(|a| match a {
+                Action::SetTimer { timer, at_ms } if *at_ms == NOW + wait => Some(*timer),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no timer in {wait} ms"))
     }
     fn seed_public(&mut self) {
         let body = format!(
@@ -424,6 +449,58 @@ fn a_held_stop_in_neither_list_has_ended_and_the_market_is_covered() {
     assert!(h.e.store().order("t-1").is_none());
     assert!(covered(&mut h));
 }
+/// Neither the rest of the pair nor a read asked for meanwhile goes out during the wait.
+#[test]
+fn a_rate_limited_read_waits_out_its_retry_delay_before_the_next_pair() {
+    // The documented reply; its HTTP status is not documented.
+    let named = r#"{"jsonrpc":"2.0","id":42,"error":{"code":-32000,"message":"Rate limit exceeded","data":"Retry after 3120 ms"}}"#;
+    let unnamed = r#"{"error":{"code":-32000,"message":"Rate limit exceeded"}}"#;
+    let first = "/private/get_trigger_orders";
+    let second = "/private/get_subaccount";
+    for (failed, status, headers, body, wait) in [
+        (first, 200, "", named, 3_120.),
+        (second, 429, "", named, 3_120.),
+        (first, 200, "", unnamed, 10_000.),
+        (second, 429, "Retry-After: 30", "", 30_000.),
+        (first, 429, "", "", 10_000.),
+    ] {
+        let mut h = asked();
+        if failed == second {
+            h.reply(first, STOP);
+        }
+        let timer = h.limit(
+            failed,
+            Response {
+                status,
+                headers,
+                body,
+            },
+            wait,
+        );
+        h.e.handle(
+            NOW,
+            Event::Command(safe_cex_engine::Command::Venue {
+                command: 903,
+                action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+            }),
+        );
+        h.collect();
+        let reads = |h: &Harness| {
+            let reads = h.requests.iter().filter(|r| r.url.contains("/private/"));
+            reads.count()
+        };
+        assert_eq!(reads(&h), 0, "{failed}");
+        assert!(!covered(&mut h), "{failed}");
+
+        h.e.handle(NOW, Event::TimerFired { timer });
+        h.collect();
+        assert_eq!(reads(&h), 1, "{failed}");
+        h.reply("/private/get_trigger_orders", STOP);
+        h.reply("/private/get_subaccount", &snapshot(ORDER, ""));
+        assert!(covered(&mut h), "{failed}");
+        assert_eq!(h.e.store().orders().len(), 2, "{failed}");
+    }
+}
 /// The order of release is the whole guarantee, so it is pinned.
 #[test]
 fn the_book_is_read_only_after_the_trigger_list_answers() {
@@ -436,7 +513,7 @@ fn the_book_is_read_only_after_the_trigger_list_answers() {
 }
 #[test]
 fn a_failed_or_partly_unreadable_list_never_covers() {
-    let refused = r#"{"error":{"code":-32000,"message":"unavailable"}}"#;
+    let refused = r#"{"error":{"code":-32603,"message":"unavailable"}}"#;
     let odd = STOP.replace("untriggered", "unheard_of");
     for body in [refused, "{}", odd.as_str()] {
         let mut h = asked();

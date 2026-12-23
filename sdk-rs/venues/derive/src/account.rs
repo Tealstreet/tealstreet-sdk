@@ -17,6 +17,7 @@ use safe_cex_engine::socket_lifecycle::{
     AuthEvidence, AuthMode, AuthRecovery, Control, ControlPolicy, EncodedBatch, FeedId, FeedPolicy,
     Interest, Invalidation, LifecycleEvent, SocketError, TrafficPolicy,
 };
+use safe_cex_engine::startup::{MAX_RATE_LIMIT_PAUSE_MS, rate_limit_pause_ms};
 use safe_cex_engine::store::MarketSetting;
 use safe_cex_engine::{
     ControlFrame, Cx, ErrorKind, Fill, FillFinancials, Level, Method, Response, SocketChannel,
@@ -57,6 +58,8 @@ pub(crate) struct Account {
     snapshot_due: bool,
     loaded: bool,
     refresh: Option<TimerId>,
+    /// The venue rate-limited a read; `refresh` ends the wait it asked for.
+    limited: bool,
     seen: HashSet<String>,
     seen_order: VecDeque<String>,
 }
@@ -243,6 +246,37 @@ pub(crate) fn rpc_error(error: &RpcError, what: &str) -> VenueError {
         .venue_message(error.message.clone())
 }
 
+/// The wait a rate-limited read asks for: Derive's error codes -32000 to -32099 with
+/// `"data": "Retry after 3120 ms"`, or a plain HTTP 429.
+/// https://docs.derive.xyz/reference/rate-limits
+fn rate_limit(response: &Response<'_>) -> Option<f64> {
+    #[derive(Deserialize)]
+    struct Refusal {
+        error: Limit,
+    }
+    #[derive(Deserialize)]
+    struct Limit {
+        code: i64,
+        #[serde(default)]
+        data: serde_json::Value,
+    }
+    let refusal = serde_json::from_str::<Refusal>(response.body)
+        .ok()
+        .filter(|refusal| (-32_099..=-32_000).contains(&refusal.error.code));
+    let Some(refusal) = refusal else {
+        return Some(rate_limit_pause_ms(response, REFRESH_MS)).filter(|pause| *pause > 0.);
+    };
+    let asked = refusal.error.data.as_str().and_then(|data| {
+        let ms = data.strip_prefix("Retry after ")?.strip_suffix(" ms")?;
+        ms.parse::<f64>().ok()
+    });
+    Some(
+        asked
+            .filter(|ms| ms.is_finite() && *ms > 0.)
+            .map_or(REFRESH_MS, |ms| ms.min(MAX_RATE_LIMIT_PAUSE_MS)),
+    )
+}
+
 fn side(direction: &str) -> Option<OrderSide> {
     match direction {
         "buy" => Some(OrderSide::Buy),
@@ -387,7 +421,7 @@ impl Derive {
         let Some(id) = self.account.subaccount else {
             return;
         };
-        if self.account.snapshot_inflight {
+        if self.account.snapshot_inflight || self.account.limited {
             self.account.snapshot_due = true;
             return;
         }
@@ -765,6 +799,9 @@ impl Derive {
             return;
         }
         let _ = cx.finish_http_context(job.read().context());
+        if let Some(pause) = rate_limit(&response) {
+            return self.account_limited(cx, pause);
+        }
         match job {
             Request::Subaccounts { .. } => {
                 let parsed = serde_json::from_str::<Envelope<Subaccounts>>(response.body);
@@ -1034,6 +1071,25 @@ impl Derive {
         self.retry_selection(cx);
     }
 
+    /// No account read goes out until the wait is over. The refresh timer then reads the whole
+    /// pair again, which also answers anything asked for meanwhile.
+    fn account_limited(&mut self, cx: &mut Cx<'_, Pending>, pause: f64) {
+        cx.notice(
+            Level::Warn,
+            code::RATE_LIMITED,
+            format!("Derive rate-limited an account read; reading again in {pause} ms"),
+        );
+        self.account.snapshot_inflight = false;
+        self.account.limited = true;
+        if self.account.subaccount.is_none() {
+            self.account.started = false;
+        }
+        if let Some(timer) = self.account.refresh.take() {
+            cx.clear_timer(timer);
+        }
+        self.account.refresh = Some(cx.set_timer(pause));
+    }
+
     /// Selection ended without a subaccount; the next refresh tick retries it.
     fn retry_selection(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.account.subaccount.is_none() {
@@ -1046,6 +1102,7 @@ impl Derive {
         if self.account.refresh != Some(timer) {
             return false;
         }
+        self.account.limited = false;
         if self.account.subaccount.is_none() {
             self.account.refresh = None;
             self.account_start(cx);

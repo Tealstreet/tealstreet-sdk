@@ -173,7 +173,11 @@ fails construction.
     row (1 when absent). Each position's leverage is that market's setting; a
     market with no position keeps its last setting;
   - open orders commit only if no streamed order row landed while the read was in
-    flight. Otherwise another read follows.
+    flight. Otherwise another read follows;
+  - after a [rate-limit refusal](https://docs.derive.xyz/reference/rate-limits) (error codes
+    -32000 to -32099, or an HTTP 429) no snapshot read goes out until the wait it names
+    (`"data": "Retry after 3120 ms"`) has passed, or 10 s without one. The pair then starts
+    again from the trigger list.
 - **Streams.** `{id}.balances`, `{id}.orders` and `{id}.trades` in one subscribe
   frame. An open or untriggered order row upserts; filled, cancelled, rejected and
   expired rows remove it. A trade is one fill keyed by `trade_id` (a replayed frame
