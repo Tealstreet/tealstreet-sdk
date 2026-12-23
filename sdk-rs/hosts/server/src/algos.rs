@@ -2443,10 +2443,7 @@ pub(crate) async fn run_with_identity(
                                 Err(serde_json::json!({"message": done["warning"], "outcome": "unknown"})),
                             outcome => outcome,
                         };
-                        let audit = match &outcome {
-                            Ok(_) => Value::from("ok"),
-                            Err(error) => error["message"].clone(),
-                        };
+                        let audit = nuke_audit(mode, &outcome);
                         crate::audit::log(&who, "callMethod", &crate::audit::algo_op("nuke", &Value::from(mode).to_string()), audit);
                         if let Some(receipt) = action { receipt.finish(outcome); return; }
                         let data = match outcome {
@@ -2762,6 +2759,21 @@ fn resident_order_check(port: &Rc<Port>) -> crate::resident_auto_stop::OrderView
             port.handle.confirms_order_view(view).await && port.order_view.get() == view
         })
     })
+}
+
+/// What a nuke's audit line records: `ok`, or the scrubbed text of what went wrong.
+fn nuke_audit(mode: &str, outcome: &Result<Value, Value>) -> Value {
+    let text = match outcome {
+        // The browser's own reply carries this as a warning.
+        Ok(done) if mode == "algos" => &done["warning"],
+        Ok(_) => &Value::Null,
+        Err(error) => &error["message"],
+    };
+    match (text.as_str(), outcome) {
+        (Some(text), _) => safe_cex_engine::diagnostic::scrub(text).into(),
+        (None, Ok(_)) => "ok".into(),
+        (None, Err(_)) => text.clone(),
+    }
 }
 
 /// A chase's or TWAP's own end: without it a page reads the vanished row as lost.

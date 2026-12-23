@@ -1211,7 +1211,9 @@ impl Session {
             _ => Vec::new(),
         };
         if let Some(user) = &self.identity.user {
-            self.taken_over = self.registry.open_session(&self.resume_id, user);
+            self.taken_over = self
+                .registry
+                .open_session(&self.resume_id, user, self.socket);
         }
         self.send(envelope::session_with_delegated(
             &self.resume_id,
@@ -1585,7 +1587,9 @@ impl Session {
                     return Ok(());
                 }
                 self.forget_disposed();
-                if !self.joined.contains_key(&account_name) {
+                if !self.joined.contains_key(&account_name)
+                    && !self.dispose_unresumed(&account_name)
+                {
                     self.refuse_session(&account_name, envelope::SessionRefusal::NotAdmitted);
                 }
                 self.drop_early(&account_name);
@@ -1638,6 +1642,27 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// A `dispose` for a label the session this socket named still holds, because the
+    /// resume found that session already resumed, or still open. False when it holds none.
+    fn dispose_unresumed(&self, name: &str) -> bool {
+        let Some(from) = self.identity.resume_from.as_deref() else {
+            return false;
+        };
+        let released = self.identity.resumable
+            && self.identity.user.is_some()
+            && self
+                .registry
+                .release_unresumed_label(from, self.user(), self.socket, name);
+        if released {
+            Log::info(&format!(
+                "dispose label {name} of the session socket {} could not resume",
+                self.socket
+            ));
+            self.metrics.note_dispose();
+        }
+        released
     }
 
     fn refuse_delegated_not_offered(&mut self, name: &str) {
@@ -4539,6 +4564,7 @@ mod tests {
     mod delegated_instance_id;
     mod delegated_venue_admission;
     mod instance_id;
+    mod offline_removal;
 
     const WEB_CHASE: &str = r#"{"symbol":"BTCUSDT","size":0.01,"side":"buy","maxAttempts":1000,"reduceOnly":false,"delay":500,"origin":"web"}"#;
     const WEB_TWAP: &str = r#"{"accountName":"acct","activeMarket":{"id":"BTCUSDT","symbol":"BTCUSDT","base":"BTC","quote":"USDT","active":true,"precision":{"amount":0.001,"price":0.1},"limits":{"amount":{"min":0.001,"max":1000},"leverage":{"min":1,"max":100}},"isPerpetual":true},"size":0.1,"duration":600,"ordersCount":10,"side":"buy","chaserDelay":500,"reduceOnly":false,"randomnessPercentage":0,"useLimitOrders":false,"useChaserOrders":false,"origin":"web"}"#;
