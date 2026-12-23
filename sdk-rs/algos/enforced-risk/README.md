@@ -106,6 +106,30 @@ needs this crate imported there first, so it lands after the import (TEAL-657).
 
 `host/*_tests.rs` are functional tests ported from the web suites, each naming the TS test it comes from.
 
+### An opening is not held for its stop (TEAL-1049)
+
+`decide_enforced_risk_opening` judges a send and a preview alike, on the book with Auto SL's stops where
+they go once the order is sent, moved yet or not. A side whose first stop has not shown yet counts it as still
+to come, except where the venue's engine places none by itself (Orderly), where the trader's whole stop
+holds the slot, or while a stop's owner is unknown.
+
+A move that fails is the maintainer's to finish: it warns and emits `Event::RetryAfter`, 2 s after the first
+failure and doubling to 60 s, which a host honours only where the side has no recheck set. A BloFin slot hold gets none: it ends on
+evidence that the slot is free. A replacement with
+no answer warns `auto_move_unanswered` and keeps the warning until the stop rests or the side is flat.
+
+An add that needs a resting entry's attached stop moved is refused where no pass can move it (TEAL-1004), since the
+order would be out before its stop could follow. `venues::attached_stop_held_by` is script-api-core's `attachedStopHeldBy`, which
+carries each venue's reason; the `venues` and `web.attachedStopVenues` parity families fail if a copy differs.
+The reason is the venue's only where the same order goes through once those stops could move. The web applies it to a
+send no row shows yet as well, and to an order with the trader's own stop; both rest on the unported parts below.
+
+Not ported, because they rest on the web page's own memory or I/O and no host of this crate sends openings:
+deciding on the stop where it rests after a failed move (`isStopMoveFailed`, `autoMoveStuck`), a first stop held
+back (`isFirstStopHeldBack`), the page's sends that no row shows yet (`isAutoStopSend`), an order with the
+trader's own stop (`autoStopFollows`), the 15 s answer deadline, the orders read after an unknown answer, and
+the hand-over to another session. A host that sends openings on this decision needs the first four.
+
 Host messages are `host::messages::RuntimeMessage`: the web's `trade.enforced-risk-runtime-*` key, its
 params, and the English default, so a host translates them as the web does today.
 
@@ -149,19 +173,6 @@ The server's resident (`hosts/server/src/resident_auto_stop.rs`) journals every 
 one `resident_auto_stop.unprotected` Sentry event per overdue window. The web keeps its own
 `autoStopTelemetry.ts` until it runs this crate's maintainer (TEAL-657), and then forwards these
 records instead.
-
-### Attached stops a venue cannot move (TEAL-1004)
-
-Hyperliquid and Bitrue move a stop by replacing it (`places_before_cancel`), which an entry's attached stop cannot
-survive as attached. `tighten_needs_attached_move` is the one question: a looser row attached to an entry, or an own
-entry whose own row shows a looser stop. `SidePass::tighten` asks it before its first write, and again on each
-re-planned price, so a refused order never leaves the position's stop moved. `decide_enforced_risk_opening` asks the
-same for a preview. It answers `AttachedStop` only where the same order goes through once those stops could move;
-otherwise the reason is what refuses it there (the trader's stop, the minimum distance). An order with
-its own stop is decided again at that stop (`own_stop_under_auto`), as the gate would. A tighten held after a stop
-already moved answers `AttachedMoveHeld { moved_one: true }`, so its refusal never says the stop is unchanged. A Hyperliquid attached stop is
-a row with no parent, so only the entry's reservation knows the bracket (`with_reserved_stops_shown`). The
-`web.attachedStop` parity family draws every shape on both venues and fails if it stops reaching a named venue.
 
 ### Auto SL add sizing
 

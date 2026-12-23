@@ -11,6 +11,7 @@ import { createStore as createJotaiStore, getDefaultStore } from 'jotai';
 
 import { i18nController } from '@tealstreet/i18n-controller/src/i18nController';
 
+import { exchangeMetadata } from '@tealstreet/safe-cex/src/exchangeMetadata';
 import { OrderSide, OrderStatus, OrderType, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { autoStopPrice, enforceOpeningRisk } from '../../../../../packages/script-api-core/src/order/enforcedRisk';
 import {
@@ -212,6 +213,7 @@ const decodeParam = (value: unknown): unknown => {
   return reason && reason.index === 0 ? { parenthesized: decodeParam(reason[1]) } : value;
 };
 let state: Web;
+let gate: Web;
 let opening: Web;
 let exclusion: Web;
 let record: Web;
@@ -273,39 +275,33 @@ const ownershipCase = (rng: Rng) => {
 };
 
 /** `decideEnforcedRiskOpening` on a drawn case, its message read back as the key and params Rust carries. */
-const decidedOf = (
-  input: {
-    readonly book: unknown;
-    readonly candidate: unknown;
-    readonly gateMode: unknown;
-    readonly autoStopLoss: boolean;
-    readonly withExchange: boolean;
-    readonly exchangeName: string;
-    readonly ownStopUnderAuto: boolean;
-  },
-  preview: boolean,
-): Record<string, unknown> => {
+const decidedOf = (input: {
+  readonly book: unknown;
+  readonly candidate: unknown;
+  readonly gateMode: unknown;
+  readonly autoStopLoss: boolean;
+  readonly withExchange: boolean;
+  readonly exchangeName: string;
+}): Record<string, unknown> => {
   const decided = (opening.decideEnforcedRiskOpening as (...a: unknown[]) => Record<string, unknown>)(
     buildLegacyAutoStopBook(input.book as BookSpec),
     input.candidate,
     input.gateMode,
     input.autoStopLoss,
-    {
-      preview,
-      account: ACCOUNT,
-      exchangeName: input.withExchange ? input.exchangeName : undefined,
-      ownStopUnderAuto: input.ownStopUnderAuto,
-    },
+    { account: ACCOUNT, exchangeName: input.withExchange ? input.exchangeName : undefined },
   );
+  // the book it decided on is the sender's to reuse; the crate does not return it, and `outcome` rests on it
+  const { decisionBook: _decisionBook, ...result } = decided;
   return decided.kind === 'refuse'
-    ? { ...decided, message: decodeMessage(decided.message) ?? decided.message }
-    : { ...decided, worded: wordedOf(decided.outcome) };
+    ? { ...result, message: decodeMessage(decided.message) ?? decided.message }
+    : { ...result, worded: wordedOf(decided.outcome) };
 };
 
 /**
- * A trade at its max loss with auto stop loss's own resting entry (TEAL-1004), on the venues that cannot move the stop
- * attached to it: that stop a row attached to the entry, only on the entry's row, a row that is not reduce-only, or a
- * row of its own that only the reservation ties to the entry. Beside some, a stop or an entry of the trader's.
+ * A trade at its max loss with auto stop loss's own resting entry (TEAL-1004), on the venues where the stop
+ * attached to it cannot follow, and Bybit where it does: that stop a row attached to the entry, only on the entry's row, a row that is not reduce-only, or a
+ * row of its own that only the reservation ties to the entry. Beside some, a stop or an entry of the trader's, or
+ * a market add listed before it fills.
  */
 const attachedCase = (rng: Rng) => {
   const scene = genScene(rng);
@@ -343,6 +339,7 @@ const attachedCase = (rng: Rng) => {
   const nearer = rng.chance(0.15) ? away(distance * 0.6) : stopAt;
   const shown = shape === 'row' || shape === 'entryOnly' || shape === 'openLeg';
   const partly = rng.chance(0.1);
+  const listsMarketAdd = rng.chance(0.2);
   const orders = [
     row('whole', true, { amount: rng.chance(0.5) ? 0 : held }),
     ...(shape === 'none'
@@ -356,16 +353,21 @@ const attachedCase = (rng: Rng) => {
     ...(shape === 'row' ? [row('c1', false, { parentId: 'e1', price: nearer })] : []),
     ...(shape === 'openLeg' ? [row('c1', false, { parentId: 'e1', price: nearer, reduceOnly: false })] : []),
     ...(shape === 'separate' ? [row('c1', true, { price: nearer })] : []),
+    ...(listsMarketAdd
+      ? [
+          entry('m1', true, { type: OrderType.Market, price: scene.center, amount: lot, stopLoss: nearer }),
+          row('m1c', false, { parentId: 'm1', price: nearer, amount: lot }),
+        ]
+      : []),
     ...(rng.chance(0.15) ? [row('theirStop', false, { price: away(distance * 2), amount: held })] : []),
     ...(rng.chance(0.15) ? [entry('theirs', false, { stopLoss: away(distance * 2), amount: lot })] : []),
   ];
-  const own = rng.chance(0.25);
   const maxLoss = { kind: 'amount', value: loss * rng.range(1.01, 1.3) };
   const size = rng.int(1, 20) * lot;
   return drawn({
     mode: { enabled: true, autoStopLoss: true, maxLoss, bufferBps: 5 },
     record: undefined,
-    exchangeName: rng.pick(['hyperliquid', 'hyperliquid', 'bitrue', 'bitrue', 'kucoin']),
+    exchangeName: rng.pick(['hyperliquid', 'bitrue', 'lighter', 'mexc', 'bitunix', 'blofin', 'kucoin', 'bybit']),
     withExchange: true,
     now: T0,
     side: sideName(side),
@@ -405,12 +407,9 @@ const attachedCase = (rng: Rng) => {
     candidate: {
       side: entrySide(side),
       legs: [{ price: scene.center, nativeSize: size, marketFilled: true }],
-      ...(own ? { attachedStop: away(distance * rng.pick([0.5, 3, 12])) } : {}),
     },
     gateMode: rng.pick(['cap', 'cap', 'refuse']),
-    autoStopLoss: !own,
-    ownStopUnderAuto: own,
-    prices: [stopAt, away(distance * 0.9), away(distance * 0.5), away(distance * 1.5)],
+    autoStopLoss: true,
   });
 };
 
@@ -523,12 +522,10 @@ const FAMILIES: Record<string, Family> = {
         candidate: genCandidate(rng, base.book as BookSpec),
         gateMode: rng.pick(['cap', 'refuse']),
         autoStopLoss: rng.chance(0.85),
-        preview: rng.chance(0.4),
         withExchange: rng.chance(0.8),
-        ownStopUnderAuto: rng.chance(0.2),
       });
       noteLegsOf(input, settle(input.mode, input.record, input.now));
-      return { input, output: decidedOf(input, input.preview) };
+      return { input, output: decidedOf(input) };
     },
   },
   'web.attachedStop': {
@@ -536,18 +533,7 @@ const FAMILIES: Record<string, Family> = {
     run: (rng) => {
       const input = attachedCase(rng);
       settle(input.mode, input.record, input.now);
-      const { orders, ctx } = input.book;
-      const held = state.tightenNeedsAttachedMove as (...a: unknown[]) => boolean;
-      const preview = decidedOf(input, true);
-      const send = decidedOf(input, false);
-      return {
-        input,
-        output: {
-          preview,
-          send,
-          held: input.prices.map((price) => held(orders, ACCOUNT, ctx.market, input.side, price, input.exchangeName)),
-        },
-      };
+      return { input, output: decidedOf(input) };
     },
   },
   'web.autoStopWorded': {
@@ -559,6 +545,20 @@ const FAMILIES: Record<string, Family> = {
       spoken.clear();
       const worded = (opening.autoStopWorded as (o: unknown) => unknown)(outcome);
       return { input, output: { outcome: worded, worded: wordedOf(worded) } };
+    },
+  },
+  // the web's own copy of the venue lists, until it imports script-api-core's (`leaf.venues` holds that one)
+  'web.attachedStopVenues': {
+    cases: 400,
+    run: (rng) => {
+      const input = { venue: rng.pick([...Object.keys(exchangeMetadata), 'notavenue']), conditional: rng.chance(0.3) };
+      return {
+        input,
+        output: {
+          attaches: (gate.attachesStopOnResting as (...a: unknown[]) => boolean)(input.venue, input.conditional),
+          heldBy: (state.attachedStopHeldBy as (...a: unknown[]) => unknown)(input.venue) ?? null,
+        },
+      };
     },
   },
   'web.pastMaxLossAlone': {
@@ -921,9 +921,10 @@ const main = async () => {
   Object.defineProperty(globalThis.navigator, 'locks', { value: undefined, configurable: true });
   (i18nController as unknown as { getInstance: () => unknown }).getInstance = () => recorder;
   const load = (name: string) => import(join(ORDER_DIR, `${name}.ts`)) as Promise<Web>;
-  [state, opening, exclusion, record, maintainer, owner] = await Promise.all(
+  [state, gate, opening, exclusion, record, maintainer, owner] = await Promise.all(
     [
       'enforcedRiskAutoStopState',
+      'enforcedRiskGate',
       'enforcedRiskOpening',
       'enforcedRiskAutoStopExclusion',
       'autoStopOwnedRecord',

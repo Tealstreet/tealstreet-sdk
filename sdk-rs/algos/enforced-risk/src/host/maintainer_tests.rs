@@ -248,6 +248,89 @@ fn only_reprices_the_full_stop_as_fills_land() {
     assert_eq!(prices, asked);
 }
 
+/// The retries asked for since the last look.
+fn retries(world: &mut World) -> Vec<f64> {
+    let events = std::mem::take(&mut world.events);
+    events
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::RetryAfter { delay_ms, .. } => Some(delay_ms),
+            _ => None,
+        })
+        .collect()
+}
+
+// TEAL-1049: no order waits for a move, so a failed one is tried again with no frame to bring it
+#[test]
+fn a_failed_move_is_retried_with_a_doubling_wait_until_it_lands() {
+    let mut world = World::new();
+    world.venue = Box::new(|_, _| fail("amend refused"));
+    let mut waits = Vec::new();
+    for _ in 0..7 {
+        world.pass();
+        waits.extend(retries(&mut world));
+    }
+    assert_eq!(
+        waits,
+        vec![
+            2_000.0, 4_000.0, 8_000.0, 16_000.0, 32_000.0, 60_000.0, 60_000.0
+        ]
+    );
+    assert_eq!(world.amends().len(), 7);
+    world.venue = Box::new(ok_venue);
+    world.pass();
+    assert!(
+        world
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::ClearWarning { .. }))
+    );
+    assert!(retries(&mut world).is_empty());
+    // the next failure starts over
+    world.set_orders(vec![stop("a", 57_000.0)]);
+    world.venue = Box::new(|_, _| fail("amend refused"));
+    world.pass();
+    assert_eq!(retries(&mut world), vec![2_000.0]);
+}
+
+// TEAL-1049: a replacement with no answer is warned about at once, and the warning stays until it shows
+#[test]
+fn an_unanswered_replacement_warns_until_it_shows() {
+    let mut world = bitrue();
+    world.venue = Box::new(|action, orders| match action {
+        Action::PlaceStop { .. } => SendResult::Failed {
+            message: "timed out".into(),
+            may_have_taken_effect: true,
+            fields: Default::default(),
+        },
+        other => ok_venue(other, orders),
+    });
+    let unanswered = messages::auto_move_failed(
+        SYMBOL,
+        PositionSide::Long,
+        58_000.0,
+        Param::reason(messages::auto_move_unanswered().into()),
+    );
+    let cleared = |world: &World| {
+        world
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::ClearWarning { .. }))
+    };
+    world.pass();
+    assert_eq!(world.warnings(), vec![unanswered.clone()]);
+    // no frame shows it yet: nothing is sent again and the warning stays
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    assert_eq!(world.warnings(), vec![unanswered]);
+    assert!(!cleared(&world));
+    world.set_orders(vec![sized("a", 1.0, 57_000.0), sized("new", 1.0, 58_000.0)]);
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    assert_eq!(world.cancelled(), vec!["a".to_owned()]);
+    assert!(cleared(&world));
+}
+
 // TS: "backs off a refused Full stop rather than resend it every pass, and keeps the warning up"
 #[test]
 fn backs_off_a_refused_full_stop() {
@@ -1616,101 +1699,12 @@ fn a_side_seen_flat_ends_its_window() {
     assert_eq!(windows[0]["durationMs"], 4_000.0);
 }
 
-// NX enforcedRiskAutoStop.attachedMove.test.ts: "naming the venue, before any write" (TEAL-1004)
 #[test]
-fn a_tighten_that_needs_an_attached_stop_moved_writes_nothing() {
-    let entry = |stop_loss| Order {
-        order_type: OrderType::Limit,
-        side: OrderSide::Buy,
-        price: 59_500.0,
-        amount: 1.0,
-        remaining: 1.0,
-        reduce_only: false,
-        stop_loss,
-        ..stop("entry", 0.0)
-    };
-    let leg = Order {
-        parent_id: Some("entry".into()),
-        client_order_id: None,
-        amount: 1.0,
-        remaining: 1.0,
-        ..stop("leg", 57_000.0)
-    };
-    let open_leg = Order {
-        reduce_only: false,
-        ..leg.clone()
-    };
-    let whole = || stop("whole", 57_000.0);
-    let shapes = [
-        vec![whole(), entry(Some(57_000.0)), leg.clone()],
-        vec![whole(), entry(Some(57_000.0))],
-        vec![whole(), entry(None), open_leg],
-        // nothing of the position's own to move: still refused, never a first stop placed
-        vec![entry(Some(57_000.0))],
-    ];
-    for exchange in ["hyperliquid", "bitrue"] {
-        for orders in &shapes {
-            let mut world = World::new();
-            world.exchange = exchange.into();
-            world.set_orders(orders.clone());
-            let before = world.orders.clone();
-            let result = tighten(&mut world, exchange);
-            assert_eq!(
-                result,
-                Some(TightenResult::AttachedMoveHeld { moved_one: false }),
-                "{exchange}"
-            );
-            assert!(world.sent.is_empty(), "{exchange}: {:?}", world.sent);
-            assert_eq!(world.orders, before);
-        }
-        // a nearer attached stop is in no tighten's way
-        let mut world = World::new();
-        world.exchange = exchange.into();
-        world.set_orders(vec![whole(), entry(Some(58_500.0))]);
-        assert!(matches!(
-            tighten(&mut world, exchange),
-            Some(TightenResult::Done)
-        ));
-        assert_eq!(writes(&world), ["place", "cancel"], "{exchange}");
-    }
-}
-
-// NX: "never says the stop is unchanged once one was replaced and the price then passed an attached stop"
-#[test]
-fn a_tighten_held_after_a_stop_moved_says_one_did() {
-    for exchange in ["hyperliquid", "bitrue"] {
-        let mut world = World::new();
-        world.exchange = exchange.into();
-        world.set_orders(vec![sized("a", 0.5, 57_000.0), sized("b", 0.5, 57_000.0)]);
-        let mut accepts = std::mem::replace(&mut world.venue, Box::new(refused_by_venue));
-        // an own entry rests with the first replacement, its attached stop looser than the price
-        world.venue = Box::new(move |action, orders| {
-            let result = accepts(action, orders);
-            if !orders.iter().any(|o| o.id == "entry") {
-                orders.push(Rc::new(Order {
-                    order_type: OrderType::Limit,
-                    side: OrderSide::Buy,
-                    price: 59_500.0,
-                    amount: 0.01,
-                    remaining: 0.01,
-                    reduce_only: false,
-                    stop_loss: Some(57_000.0),
-                    ..stop("entry", 0.0)
-                }));
-            }
-            result
-        });
-        assert_eq!(
-            tighten(&mut world, exchange),
-            Some(TightenResult::AttachedMoveHeld { moved_one: true }),
-            "{exchange}"
-        );
-        assert_eq!(writes(&world), ["place", "cancel"], "{exchange}");
-    }
-}
-
-/// TS tightenAutoStop's `applySide` for a one-lot market buy, answered by the world's venue.
-fn tighten(world: &mut World, exchange: &str) -> Option<TightenResult> {
+fn a_failed_pre_entry_tighten_records_the_gate_refusal_behind_it() {
+    let mut world = World::new();
+    world.exchange = "bitrue".into();
+    world.set_orders(vec![stop("loose", 57_000.0)]);
+    world.venue = Box::new(refused_by_venue);
     let legs = vec![Leg {
         price: 60_000.0,
         native_size: 0.001,
@@ -1721,7 +1715,7 @@ fn tighten(world: &mut World, exchange: &str) -> Option<TightenResult> {
         let book = book(&world.orders, MaxLoss::Amount { value: 100.0 });
         let remaining_native = |_: &Order| None;
         let view = StoreView {
-            exchange_name: exchange,
+            exchange_name: "bitrue",
             orders: &world.orders,
             positions: &world.positions,
             positions_loaded: true,
@@ -1749,21 +1743,13 @@ fn tighten(world: &mut World, exchange: &str) -> Option<TightenResult> {
     let mut pass = SidePass::tighten(ACCOUNT, SYMBOL, PositionSide::Long, K, M, plan, legs);
     let mut step = world.step(|pass, ctx| pass.next(ctx), &mut pass);
     while let PassStep::Send(action) = step {
-        world.sent.push(action.clone());
         let result = (world.venue)(&action, &mut world.orders);
         step = world.step(|pass, ctx| pass.resolve(ctx, result.clone()), &mut pass);
     }
-    pass.tighten_result().cloned()
-}
-
-#[test]
-fn a_failed_pre_entry_tighten_records_the_gate_refusal_behind_it() {
-    let mut world = World::new();
-    world.exchange = "bitrue".into();
-    world.set_orders(vec![stop("loose", 57_000.0)]);
-    world.venue = Box::new(refused_by_venue);
-    let result = tighten(&mut world, "bitrue");
-    assert!(matches!(result, Some(TightenResult::Failed(_))));
+    assert!(matches!(
+        pass.tighten_result(),
+        Some(TightenResult::Failed(_))
+    ));
     let records = world.records();
     let writes = of_type(&records, "write");
     assert_eq!(writes[0]["action"], "replace");

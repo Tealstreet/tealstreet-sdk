@@ -56,6 +56,11 @@ pub const PUT_BACK_MS: f64 = 5_000.0;
 /// TS: PUT_BACK_LIMIT_MS. The whole wait, with the time that stop still shows as being cancelled.
 pub const PUT_BACK_LIMIT_MS: f64 = 20_000.0;
 
+/// TS: MOVE_RETRY_MS. The wait before a failed move is tried again, doubling per failure.
+pub const MOVE_RETRY_MS: f64 = 2_000.0;
+/// TS: MOVE_RETRY_MAX_MS.
+pub const MOVE_RETRY_MAX_MS: f64 = 60_000.0;
+
 /// TS: UNSEEN_STOP_LOOK_MS. How soon a side growing by a part looks again for one sent before.
 pub const PART_LOOK_MS: f64 = 1_000.0;
 
@@ -117,6 +122,8 @@ pub enum Event {
     /// TS recheckAfter: run the account's maintenance `delay_ms + 100` later; replaces any earlier
     /// recheck of `k`.
     RecheckAfter { k: String, delay_ms: f64 },
+    /// The same for a failed move, only where no recheck of `k` is set (TEAL-1049).
+    RetryAfter { k: String, delay_ms: f64 },
     /// The recheck of `k` is no longer wanted (TS clearFirstStopRefusal).
     CancelRecheck { k: String },
     /// TEAL-631: a telemetry record for the host's diagnostic path (`super::telemetry`).
@@ -309,6 +316,9 @@ pub struct MaintainerState {
     consolidate_retry: BTreeMap<String, Backoff>,
     consolidate_seen: BTreeMap<String, (String, f64)>,
     near_liquidation_noticed: BTreeSet<String>,
+    /// TS: failedStopMoves. Sides whose last move failed or got no answer, none confirmed since.
+    failed_moves: BTreeSet<String>,
+    move_retry_ms: BTreeMap<String, f64>,
     warned: BTreeMap<String, String>,
     /// Sides whose stop the venue's engine may place again (Bitunix, WOO, BloFin, TEAL-939).
     shared_stops: BTreeMap<String, SharedStop>,
@@ -342,66 +352,6 @@ fn stop_side(side: PositionSide) -> OrderSide {
 /// TS: placesBeforeCancel. Hyperliquid's trigger amend mints a new cloid, so it replaces explicitly.
 pub fn places_before_cancel(exchange_name: &str) -> bool {
     auto_stop_places_before_cancel(exchange_name) || exchange_name == "hyperliquid"
-}
-
-/// TS: canMoveAttachedStop. An attached stop can only be amended: replaced, it would no longer be the
-/// entry's (TEAL-547). No venue named moves everything.
-pub fn can_move_attached_stop(exchange_name: Option<&str>) -> bool {
-    exchange_name.is_none_or(|name| !places_before_cancel(name))
-}
-
-/// TS: isLooserStop.
-fn is_looser_stop(at: Option<f64>, price: f64, side: PositionSide, market: &Market) -> bool {
-    at.is_none_or(|at| {
-        (match side {
-            PositionSide::Long => at < price,
-            PositionSide::Short => at > price,
-        }) && !same_price(Some(at), price, market)
-    })
-}
-
-/// TS: ownWorkingEntries. Auto stop loss's own working entries that open `side`.
-pub(crate) fn own_working_entries<'a>(
-    state: &'a AutoStopState,
-    orders: &'a [Rc<Order>],
-    account: &'a str,
-    symbol: &'a str,
-    side: PositionSide,
-) -> impl Iterator<Item = &'a Rc<Order>> {
-    orders.iter().filter(move |o| {
-        o.symbol == symbol
-            && is_working_opening_row(o, entry_side(side), orders, None)
-            && state.is_own_entry(o, account)
-    })
-}
-
-/// TS: tightenNeedsAttachedMove. Whether tightening the side to `price` needs an attached stop moved
-/// on a venue that cannot (TEAL-1004): a row attached to an entry, or an own entry whose row shows
-/// the stop. A tighten asks it before any write, and a preview asks the same.
-#[allow(clippy::too_many_arguments)] // the TS arguments, with the state and clock the port passes
-pub fn tighten_needs_attached_move(
-    state: &AutoStopState,
-    orders: &[Rc<Order>],
-    account: &str,
-    market: &Market,
-    side: PositionSide,
-    price: f64,
-    exchange_name: Option<&str>,
-    now: f64,
-) -> bool {
-    let symbol = market.symbol.as_str();
-    !can_move_attached_stop(exchange_name)
-        && (orders.iter().any(|o| {
-            is_working(o)
-                && o.is_attached()
-                && is_loss_stop_for(o, symbol, side)
-                && state.owns_auto_stop(o, orders, account, now)
-                && is_looser_stop(stop_trigger_of(o), price, side, market)
-        }) || own_working_entries(state, orders, account, symbol, side).any(|entry| {
-            entry
-                .stop_loss
-                .is_some_and(|stop| stop > 0.0 && is_looser_stop(Some(stop), price, side, market))
-        }))
 }
 
 /// TS: tickOf.
@@ -745,6 +695,17 @@ impl MaintainerState {
 
     fn recheck_after(&mut self, k: &str, delay_ms: f64) {
         self.events.push(Event::RecheckAfter {
+            k: k.to_owned(),
+            delay_ms,
+        });
+    }
+
+    /// No order waits for a move and no frame need follow it (TEAL-1049): try again until it lands.
+    fn retry_move(&mut self, k: &str) {
+        let last = self.move_retry_ms.get(k).copied();
+        let delay_ms = math_min(last.unwrap_or(MOVE_RETRY_MS / 2.0) * 2.0, MOVE_RETRY_MAX_MS);
+        self.move_retry_ms.insert(k.to_owned(), delay_ms);
+        self.events.push(Event::RetryAfter {
             k: k.to_owned(),
             delay_ms,
         });
@@ -1425,6 +1386,10 @@ impl MaintainerState {
         self.consolidate_retry.remove(m);
         self.consolidate_seen.remove(m);
         self.near_liquidation_noticed.remove(m);
+        if let Some((_, k)) = m.split_once('\u{0}') {
+            self.failed_moves.remove(k);
+            self.move_retry_ms.remove(k);
+        }
         self.clear_warning(m);
     }
 }
@@ -1615,10 +1580,6 @@ enum PassError {
     Move(Param),
     /// TS OldStopKeptError, worded `autoCancelFailed`.
     OldStopKept(Param),
-    /// TS AttachedMoveHeldError (TEAL-1004), thrown only in a tighten; `moved_one` once a stop moved.
-    AttachedMoveHeld {
-        moved_one: bool,
-    },
     Retired,
 }
 
@@ -1687,13 +1648,6 @@ pub enum TightenResult {
     Done,
     /// The opening is refused with `messages::auto_tighten_failed` of this venue reason.
     Failed(Param),
-    /// The venue cannot move an entry's attached stop (TEAL-1004). The opening is refused with what
-    /// `decide_enforced_risk_opening` previews for it, the order's own stop included. Only where that
-    /// is `AttachedStop` and a stop already moved is it `messages::auto_moving` instead, since that
-    /// refusal says the stop is unchanged.
-    AttachedMoveHeld {
-        moved_one: bool,
-    },
     Retired,
 }
 
@@ -1709,6 +1663,10 @@ pub struct SidePass {
     initial: Option<SidePlan>,
     candidate_legs: Option<Vec<Leg>>,
     stop_ids: Vec<String>,
+    /// In applySide's loop over the side's stops: a throw there is a failed move.
+    moving: bool,
+    /// TS landed. Every stop the loop saw is known to rest where it should, or nearer.
+    landed: bool,
     replaced: BTreeSet<String>,
     claimed: BTreeSet<String>,
     pending_before_pass: bool,
@@ -1731,6 +1689,8 @@ impl SidePass {
             initial: None,
             candidate_legs: None,
             stop_ids: Vec::new(),
+            moving: true,
+            landed: true,
             replaced: BTreeSet::new(),
             claimed: BTreeSet::new(),
             pending_before_pass: false,
@@ -1790,6 +1750,7 @@ impl SidePass {
         {
             ctx.maintainer
                 .record_window_end(&k, WindowEnd::Inactive, now);
+            ctx.maintainer.failed_moves.remove(&k);
             ctx.maintainer.clear_first_stop_refusal(&k, &m);
             ctx.maintainer.part_refusals.remove(&m);
             ctx.maintainer.forget_consolidation(&m);
@@ -1856,6 +1817,7 @@ impl SidePass {
             && none.reason == AutoStopNoneReason::Flat
         {
             ctx.maintainer.forget_side_trigger(&k);
+            ctx.maintainer.failed_moves.remove(&k);
             if ctx.maintainer.sides_seen_open.remove(&k) {
                 ctx.state.forget_own_auto_stop_legs(
                     &account,
@@ -2152,18 +2114,9 @@ impl SidePass {
         loop {
             let step = match std::mem::replace(&mut self.stage, Stage::Done) {
                 Stage::Start => {
-                    let held = self.initial.as_ref().and_then(|plan| {
-                        self.refuse_held_attached_stop(ctx, plan, plan.price()?)
-                            .err()
-                    });
-                    match held {
-                        Some(error) => Err(error),
-                        None => {
-                            self.prelude(ctx);
-                            self.stage = Stage::Stops(0);
-                            continue;
-                        }
-                    }
+                    self.prelude(ctx);
+                    self.stage = Stage::Stops(0);
+                    continue;
                 }
                 Stage::Stops(index) => self.stop_step(ctx, index),
                 Stage::Final => self.final_step(ctx),
@@ -2230,6 +2183,8 @@ impl SidePass {
                             },
                         );
                         self.replaced.insert(stop.id.clone());
+                        ctx.maintainer.failed_moves.insert(k.clone());
+                        self.landed = false;
                         Ok(after)
                     }
                     SendResult::Failed { message, .. } => {
@@ -2518,33 +2473,6 @@ impl SidePass {
                 .is_some_and(|awaiting| !awaiting.is_empty());
     }
 
-    /// TS tightenAutoStop, before any write (TEAL-1004): a stop replaced first would stay moved for an
-    /// order never sent.
-    fn refuse_held_attached_stop(
-        &self,
-        ctx: &PassContext<'_, '_>,
-        plan: &SidePlan,
-        price: f64,
-    ) -> Result<(), PassError> {
-        if self.candidate_legs.is_some()
-            && tighten_needs_attached_move(
-                ctx.state,
-                ctx.view.orders,
-                &self.account,
-                &plan.market,
-                self.side,
-                price,
-                Some(ctx.view.exchange_name),
-                ctx.now,
-            )
-        {
-            return Err(PassError::AttachedMoveHeld {
-                moved_one: !self.replaced.is_empty(),
-            });
-        }
-        Ok(())
-    }
-
     /// TS applySide's loop over the stops the pass started with.
     fn stop_step(
         &mut self,
@@ -2552,6 +2480,10 @@ impl SidePass {
         index: usize,
     ) -> Result<Option<Action>, PassError> {
         let Some(id) = self.stop_ids.get(index).cloned() else {
+            self.moving = false;
+            if self.landed {
+                ctx.maintainer.failed_moves.remove(&self.k);
+            }
             self.stage = Stage::Final;
             return Ok(None);
         };
@@ -2561,8 +2493,6 @@ impl SidePass {
         if !ctx.settings_current {
             return self.done(ctx);
         }
-        // asked again on each re-planned price
-        self.refuse_held_attached_stop(ctx, &plan, price)?;
         self.stage = Stage::Stops(index + 1);
         let Some(stop) = plan.stops.iter().find(|o| o.id == id).cloned() else {
             return Ok(None);
@@ -2581,6 +2511,7 @@ impl SidePass {
         // moved by another session: it may be the trader's now; not moved until a read shows
         if let Some(wait) = ctx.state.auto_stop_move_recheck(&stop, &self.account, now) {
             ctx.maintainer.recheck_after(&k, wait);
+            self.landed = false;
             return Ok(None);
         }
         let pending_key = side_entry(&k, &stop.id);
@@ -2706,6 +2637,7 @@ impl SidePass {
                     .replaced_pending_cancel
                     .insert(pending_key.clone());
             } else if self.pending_before_pass {
+                self.landed = false;
                 self.replaced.insert(stop.id.clone());
                 return self.continue_after(after);
             } else {
@@ -2719,6 +2651,7 @@ impl SidePass {
         {
             // a replacement may already be on its way to a frame: wait for it
             if self.pending_before_pass {
+                self.landed = false;
                 self.replaced.insert(stop.id.clone());
                 return self.continue_after(after);
             }
@@ -3294,10 +3227,6 @@ impl SidePass {
         if self.tighten.is_some() {
             let result = match outcome {
                 Err(PassError::Retired) => TightenResult::Retired,
-                // worded, warned and recorded by the caller, which has the order
-                Err(PassError::AttachedMoveHeld { moved_one }) => {
-                    TightenResult::AttachedMoveHeld { moved_one }
-                }
                 Err(PassError::Move(message) | PassError::OldStopKept(message)) => {
                     ctx.maintainer.warn_once(
                         &m,
@@ -3318,6 +3247,24 @@ impl SidePass {
             };
             self.tighten = Some(Some(result));
             return;
+        }
+        match &outcome {
+            Err(PassError::Move(_)) if self.moving => {
+                ctx.maintainer.failed_moves.insert(self.k.clone());
+            }
+            // a replacement still unanswered, or a pass that could not act: the side keeps its warning
+            Ok(()) if ctx.maintainer.failed_moves.contains(&self.k) => {
+                if !ctx.maintainer.warned.contains_key(&m) {
+                    let reason = Param::reason(messages::auto_move_unanswered().into());
+                    let message = messages::auto_move_failed(&self.symbol, side, price, reason);
+                    ctx.maintainer.warn_once(&m, message, now);
+                }
+                return;
+            }
+            Ok(()) => {
+                ctx.maintainer.move_retry_ms.remove(&self.k);
+            }
+            Err(_) => {}
         }
         // TS observeProtection: a refused first stop is a placement refusal, any other throw a failed move
         let view = ctx.view;
@@ -3343,18 +3290,23 @@ impl SidePass {
                 .record_protection(&self.k, &m, &view, None, now),
         }
         match outcome {
-            // only a tighten is held, and it returned above
-            Err(PassError::Retired | PassError::AttachedMoveHeld { .. }) => {}
+            Err(PassError::Retired) => {}
             Err(PassError::OldStopKept(message)) => ctx.maintainer.warn_once(
                 &m,
                 messages::auto_cancel_failed(&self.symbol, side, price, Param::reason(message)),
                 now,
             ),
-            Err(PassError::Move(message)) => ctx.maintainer.warn_once(
-                &m,
-                messages::auto_move_failed(&self.symbol, side, price, Param::reason(message)),
-                now,
-            ),
+            Err(PassError::Move(message)) => {
+                ctx.maintainer.warn_once(
+                    &m,
+                    messages::auto_move_failed(&self.symbol, side, price, Param::reason(message)),
+                    now,
+                );
+                // a BloFin slot hold ends on evidence the slot is free, never on time
+                if !ctx.maintainer.blofin_stop_slot_holds.contains_key(&m) {
+                    ctx.maintainer.retry_move(&self.k);
+                }
+            }
             Ok(()) => {
                 if let Some(warning) = warning {
                     let message = messages::side_message(&self.symbol, side, warning);
