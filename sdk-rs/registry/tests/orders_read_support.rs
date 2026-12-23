@@ -8,6 +8,7 @@ use safe_cex_venues::{EngineOptions, Visit, build, supported};
 const COVERS: &[&str] = &[
     "apexomni",
     "asterdex",
+    "backpack",
     "binance",
     "binanceinverse",
     "binancepm",
@@ -17,12 +18,15 @@ const COVERS: &[&str] = &[
     "bitget",
     "bitgetinverse",
     "bitgetusdc",
+    "bitrue",
     "blofin",
     "bybit",
     "bybitdemo",
     "bybitinverse",
     "bybitspot",
     "paper",
+    "cryptocom",
+    "derive",
     "hyperliquid",
     "hyperliquidspot",
     "lighter",
@@ -38,14 +42,10 @@ const COVERS: &[&str] = &[
 const ASK_ONLY: &[&str] = &["txflow"];
 /// Refuse the ask `Unsupported`.
 const UNSUPPORTED: &[&str] = &[
-    "backpack",
-    "bitrue",
     "bitunix",
     "hyrotrader",
     "coinbase",
     "coinbasespot",
-    "cryptocom",
-    "derive",
     "grvt",
     "kraken",
     "krakenspot",

@@ -212,6 +212,10 @@ struct World {
     frames: Rc<RefCell<Vec<Value>>>,
     /// Command ids the resident marked as its own on the port.
     marked: Rc<RefCell<Vec<CommandId>>>,
+    /// The `risk.*` event bodies it sent (TEAL-984).
+    risk: Rc<RefCell<Vec<AccountBody>>>,
+    /// The account's private connection is up.
+    connected: Rc<Cell<bool>>,
 }
 
 fn world() -> World {
@@ -284,6 +288,8 @@ fn world_reading(gate: Gate, maintaining: Box<dyn Fn() -> u64>) -> World {
     let frames = Rc::new(RefCell::new(Vec::new()));
     let stopped = Rc::new(Cell::new(false));
     let marked = Rc::new(RefCell::new(Vec::new()));
+    let risk = Rc::new(RefCell::new(Vec::new()));
+    let connected = Rc::new(Cell::new(true));
     let resident = Resident::new(
         venue.clone(),
         ACCOUNT,
@@ -313,6 +319,17 @@ fn world_reading(gate: Gate, maintaining: Box<dyn Fn() -> u64>) -> World {
                 Box::new(()) as Mark
             })
         },
+        {
+            let risk = risk.clone();
+            Box::new(move |body| risk.borrow_mut().push(body))
+        },
+        {
+            let connected = connected.clone();
+            Box::new(move || Connection {
+                connected: connected.get(),
+                closes: 0,
+            })
+        },
     );
     World {
         venue,
@@ -325,6 +342,8 @@ fn world_reading(gate: Gate, maintaining: Box<dyn Fn() -> u64>) -> World {
         stopped,
         frames,
         marked,
+        risk,
+        connected,
     }
 }
 
@@ -363,6 +382,7 @@ impl World {
             &resident.port.store(),
             &resident.account,
             &mut resident.policy.as_mut().unwrap().state,
+            &mut resident.failed,
         );
     }
 
@@ -1145,6 +1165,37 @@ async fn a_refused_move_is_retried_without_a_frame() {
     executor::set_current(previous);
 }
 
+// TEAL-1049: Auto SL turned off and on again before the resident's next round still ends the wait
+#[tokio::test]
+async fn a_turn_off_taken_with_its_turn_on_forgets_the_moves_wait() {
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = executor::set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    with_two_own_stops(&world);
+    *world.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Rejected), &[]))));
+    world.resident.deliver(&delivery(1, true));
+    let wait = |world: &World| {
+        let due = world.resident.rechecks.values().copied();
+        due.fold(f64::INFINITY, f64::min) - clock.0.get()
+    };
+    for expected in [2_100.0, 4_100.0, 8_100.0] {
+        world.resident.rechecks.clear();
+        world.resident.round(true).await;
+        assert_eq!(wait(&world), expected);
+    }
+    for (revision, on) in [(2, false), (3, true)] {
+        world
+            .resident
+            .take_input(Input::Deliver(Box::new(delivery(revision, on))));
+    }
+    assert!(world.resident.apply_queued());
+    assert!(world.resident.rechecks.is_empty());
+    world.resident.round(true).await;
+    assert_eq!(wait(&world), 2_100.0);
+    executor::set_current(previous);
+}
+
 // TEAL-1049: the side's other recheck (a refused first stop's, up to 180 s) neither delays a retry nor is lost
 #[tokio::test]
 async fn a_long_recheck_never_holds_back_a_moves_retry() {
@@ -1337,8 +1388,10 @@ async fn a_stale_order_list_wakes_the_resident_when_its_wait_ends() {
         assert!(kept(&world));
         world.resident.round(true).await;
         assert_eq!(kept(&world), stale);
-        let due = world.resident.rechecks.values().copied().next();
-        assert_eq!(due, stale.then_some(1_015_000.0));
+        let own = [(STALE_ORDERS_RECHECK.to_owned(), 1_015_000.0)];
+        let own: BTreeMap<_, _> = own.into_iter().filter(|_| stale).collect();
+        assert_eq!(world.resident.rechecks, own, "its own wake-up alone");
+        let due = own.values().copied().next();
         if let Some(due) = due {
             clock.0.set(due);
             world.resident.rechecks.clear();
@@ -1348,6 +1401,31 @@ async fn a_stale_order_list_wakes_the_resident_when_its_wait_ends() {
         }
     }
     set_current(previous);
+}
+
+// TS staleOrdersWaited: the list asked for on a reconnect gets its own wait, and with no row to wake it
+// the resident wakes when that one ends (TEAL-1060)
+#[tokio::test]
+async fn a_reconnect_starts_the_wait_on_a_stale_order_list_over() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    {
+        let mut store = world.venue.store.borrow_mut();
+        store.positions.clear();
+        store.loaded.as_mut().unwrap().orders_stale = true;
+    }
+    let due = |world: &World| world.resident.rechecks.get(STALE_ORDERS_RECHECK).copied();
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert_eq!(due(&world), Some(1_015_000.0));
+    clock.set(1_002_000.0);
+    world.connected.set(false);
+    world.resident.note_connection();
+    clock.set(1_022_000.0);
+    world.connected.set(true);
+    world.resident.rechecks.clear();
+    assert!(!world.resident.note_connection());
+    assert_eq!(due(&world), Some(1_037_000.0));
 }
 
 fn tickers_only() -> Change {
@@ -4621,6 +4699,66 @@ async fn a_maintaining_client_gone_before_the_first_read_still_costs_the_settle(
     set_current(previous);
 }
 
+/// The `risk.autoStop.failed` events sent: symbol, side, reason and stop price.
+fn auto_stop_failures(world: &World) -> Vec<(String, EventPositionSide, String, Option<f64>)> {
+    world
+        .risk
+        .borrow()
+        .iter()
+        .map(|body| match body {
+            AccountBody::RiskAutoStopFailed { t0, t1 } => (
+                t0.symbol.clone(),
+                t0.side,
+                t0.reason.clone(),
+                t1.present().and_then(|t1| t1.stop_price),
+            ),
+            _ => panic!("only risk.autoStop.failed is sent"),
+        })
+        .collect()
+}
+
+// TEAL-984: a stop the venue refused leaves the side without its maintained stop, which the user
+// hears with the app closed; once per side, so a retry loop never pages them on every attempt.
+#[tokio::test]
+async fn a_refused_stop_sends_one_auto_stop_failed_until_its_side_goes_flat() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    *world.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Rejected), &[]))));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    let placed = world.placed()[0].trigger_price;
+    assert_eq!(
+        auto_stop_failures(&world),
+        vec![(
+            SYMBOL.to_owned(),
+            EventPositionSide::Long,
+            "venueRejected".to_owned(),
+            placed
+        )]
+    );
+    // past the refusal's backoff it is placed and refused again: still one event
+    clock.0.set(1_200_000.0);
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 2, "the control: it did retry");
+    assert_eq!(auto_stop_failures(&world).len(), 1, "once per side");
+    // the side goes flat, then opens again and its stop is refused: a new event
+    let position = world.venue.store.borrow_mut().positions.remove(0);
+    world.resident.round(true).await;
+    world.venue.store.borrow_mut().positions.push(position);
+    clock.0.set(1_400_000.0);
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 3);
+    assert_eq!(
+        auto_stop_failures(&world).len(),
+        2,
+        "a flat side is armed again"
+    );
+    set_current(previous);
+}
+
 // TEAL-631: the resident journals every Auto SL record, reports a window still open past the
 // report delay to Sentry once, from closed fields, and ends its windows when a client takes over.
 #[tokio::test]
@@ -4698,6 +4836,35 @@ async fn journals_auto_sl_records_and_reports_an_overdue_window_once() {
     set_current(previous);
 }
 
+// TEAL-984: the reason is closed: a refusal the engine proved unsent, and a placement whose
+// answer leaves it unknown (its side held, the stop perhaps resting), each say so.
+#[tokio::test]
+async fn an_auto_stop_failure_names_how_the_placement_failed() {
+    for (outcome, reason) in [
+        (Some(Outcome::NotSent), "notSent"),
+        (Some(Outcome::Unknown), "unconfirmed"),
+        (None, "unconfirmed"),
+    ] {
+        let mut world = world();
+        *world.venue.answer.borrow_mut() = Some(Box::new(move |_| Err(refusal(outcome, &[]))));
+        world.resident.deliver(&delivery(1, true));
+        world.resident.round(true).await;
+        let failures = auto_stop_failures(&world);
+        assert_eq!(failures.len(), 1, "{outcome:?}");
+        assert_eq!(failures[0].2, reason, "{outcome:?}");
+    }
+}
+
+// TEAL-984: a stop that rests sends nothing.
+#[tokio::test]
+async fn a_placed_stop_sends_no_risk_event() {
+    let mut world = world();
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+    assert!(world.risk.borrow().is_empty());
+}
+
 // TEAL-631 review: a venue's code reaches telemetry only when it is short and plain. The filter
 // is the crate's `WriteError::of` (#4311 review B #2); the maintainer still reads the raw code.
 #[test]
@@ -4746,6 +4913,10 @@ async fn a_write_fenced_at_the_claim_settles_again_rather_than_backing_off() {
     world.resident.deliver(&delivery(1, true));
     world.resident.round(true).await;
     assert!(world.placed().is_empty(), "fenced at the claim");
+    assert!(
+        world.risk.borrow().is_empty(),
+        "a fenced write is no Auto SL failure"
+    );
     assert_eq!(
         world.resident.rechecks.get(TAKEOVER_RECHECK).copied(),
         Some(1_002_000.0),
@@ -4798,6 +4969,611 @@ async fn a_write_fenced_by_a_newer_revision_replans_rather_than_backing_off() {
         "maintained on revision 2 at once"
     );
     assert_eq!(placed(false).await, (0, 0), "control: a refusal backs off");
+}
+
+// TEAL-984 review B 2 / A 3: a placement that timed out sends `unconfirmed`; once its stop shows
+// resting the side holds its stop again, so when that stop later goes (the trader cancels it) and
+// the re-place is refused, the user hears again.
+#[tokio::test(start_paused = true)]
+async fn an_unconfirmed_stop_found_resting_arms_its_side_again() {
+    use engine::OrderStatus::Open;
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world_on("bitget", unknown_answer());
+    world.venue.silent.set(true);
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+    let reasons = |world: &World| {
+        auto_stop_failures(world)
+            .into_iter()
+            .map(|failure| failure.2)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        reasons(&world),
+        ["unconfirmed"],
+        "no answer in WRITE_ANSWER"
+    );
+    let tag = world.placed()[0].client_order_id.clone();
+    assert!(
+        tag.is_some(),
+        "bitget carries the tag that ties a row to it"
+    );
+
+    world.venue.silent.set(false);
+    world.venue.store.borrow_mut().orders = vec![placed_row(&world, "v-1", tag, Open)];
+    clock.0.set(1_200_000.0);
+    world.resident.round(true).await;
+    assert!(world.resident.held().is_empty(), "the stop rested");
+
+    world.venue.store.borrow_mut().orders.clear();
+    *world.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Rejected), &[]))));
+    clock.0.set(1_400_000.0);
+    world.resident.round(true).await;
+    assert_eq!(world.placed().len(), 2, "the control: it placed again");
+    assert_eq!(reasons(&world), ["unconfirmed", "venueRejected"]);
+    set_current(previous);
+}
+
+// TEAL-984 review A 1: only an authoritative read shows a side flat. A positions read still
+// loading, or an incomplete one without the row, arms nothing, so a retried refusal sends one
+// event. A complete read without it does arm the side
+// (`a_refused_stop_sends_one_auto_stop_failed_until_its_side_goes_flat`).
+#[tokio::test]
+async fn an_unproven_flat_read_does_not_arm_a_failed_side_again() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    *world.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Rejected), &[]))));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert_eq!(auto_stop_failures(&world).len(), 1);
+    let loaded = |world: &World, positions: bool, complete: bool| {
+        let mut store = world.venue.store.borrow_mut();
+        let mut flags = store.loaded.unwrap();
+        flags.positions = positions;
+        flags.positions_complete = complete;
+        store.loaded = Some(flags);
+    };
+    let mut at = 1_000_000.0;
+    for (positions, complete) in [(false, false), (true, false)] {
+        let position = world.venue.store.borrow_mut().positions.remove(0);
+        loaded(&world, positions, complete);
+        world.resident.round(true).await;
+        world.venue.store.borrow_mut().positions.push(position);
+        loaded(&world, true, true);
+        at += 200_000.0;
+        clock.0.set(at);
+        world.resident.round(true).await;
+        assert_eq!(
+            auto_stop_failures(&world).len(),
+            1,
+            "loaded={positions} complete={complete} proves nothing"
+        );
+    }
+    assert!(
+        world.placed().len() >= 3,
+        "the control: each retry was refused"
+    );
+    set_current(previous);
+}
+
+/// A client holds the account (it maintains Auto SL), the resident yields, and the client goes.
+async fn client_comes_and_goes(world: &mut World, while_held: impl FnOnce(&World)) {
+    world.held.set(true);
+    world.resident.take_input(Input::Joined);
+    world.resident.round(false).await;
+    while_held(world);
+    world.resident.round(true).await;
+    world.held.set(false);
+    world.resident.take_input(Input::Left);
+    world.resident.round(true).await;
+}
+
+// TEAL-984 re-review A: the alert brings the trader back; their page takes the account over and
+// places the Auto SL stop, so the side holds its maintained stop again, whoever placed it. When
+// that stop later goes and the resident's re-place is refused, the trader hears again.
+#[tokio::test]
+async fn a_stop_a_page_placed_after_the_alert_arms_the_side_again() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    *world.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Rejected), &[]))));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert_eq!(auto_stop_failures(&world).len(), 1);
+    client_comes_and_goes(&mut world, |world| {
+        let mut stop = full_stop_at("page-1", 59_000.0);
+        stop.client_order_id = Some("tsaslaaaaaaaaaaaaaaaaaaa".into());
+        world.venue.store.borrow_mut().orders = vec![stop];
+    })
+    .await;
+    world.venue.store.borrow_mut().orders.clear();
+    clock.0.set(1_400_000.0);
+    world.resident.round(true).await;
+    assert!(world.placed().len() >= 2, "the control: it placed again");
+    assert_eq!(
+        auto_stop_failures(&world).len(),
+        2,
+        "the side held its stop again in between"
+    );
+    set_current(previous);
+}
+
+// TEAL-984 re-review A: a handover that fixed nothing (the page placed no stop, or the only stop
+// is the trader's own, which Auto SL does not own) leaves the side alerted: no repeat alert.
+#[tokio::test]
+async fn a_handover_that_placed_no_owned_stop_sends_no_repeat_alert() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    *world.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Rejected), &[]))));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert_eq!(auto_stop_failures(&world).len(), 1);
+    client_comes_and_goes(&mut world, |_| {}).await;
+    clock.0.set(1_400_000.0);
+    world.resident.round(true).await;
+    assert!(world.placed().len() >= 2, "the control: it placed again");
+    assert_eq!(auto_stop_failures(&world).len(), 1, "nothing was fixed");
+    set_current(previous);
+}
+
+/// Takes every input a take profit's watch told the resident.
+fn hear(world: &mut World, heard: &mut mpsc::UnboundedReceiver<Input>) {
+    while let Ok(input) = heard.try_recv() {
+        world.resident.take_input(input);
+    }
+}
+
+fn whole_take_profit() -> PlaceOrderOpts {
+    serde_json::from_value(json!({
+        "symbol": SYMBOL, "type": "take_profit_market", "side": "sell", "amount": 0.0,
+        "price": 70_000.0, "reduceOnly": true,
+    }))
+    .unwrap()
+}
+
+/// TEAL-1060: on WOO and BloFin the engine places the resident's whole stop again, under a new
+/// id, with a take profit a client sends. The answer names it, so the resident still moves it;
+/// without the answer, or at another price, it reads as the trader's. OKX leaves the stop alone.
+#[tokio::test]
+async fn keeps_its_stop_once_a_clients_take_profit_joins_it() {
+    for (venue, answer, again, off, writer, kept) in [
+        (
+            "woo",
+            Some(json!(["88", "89", "87"])),
+            "89",
+            0.0,
+            false,
+            true,
+        ),
+        (
+            "blofin",
+            Some(json!(["92"])),
+            "92__stop_loss",
+            0.0,
+            false,
+            true,
+        ),
+        (
+            "blofin",
+            Some(json!(["92"])),
+            "92__stop_loss",
+            0.0,
+            true,
+            true,
+        ),
+        ("woo", None, "89", 0.0, false, false),
+        ("blofin", None, "92__stop_loss", 0.0, false, false),
+        (
+            "blofin",
+            Some(json!(["92"])),
+            "92__stop_loss",
+            50.0,
+            false,
+            false,
+        ),
+        ("okx", None, "auto-1", 0.0, false, true),
+    ] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let mut world = world();
+        world.venue.store.borrow_mut().venue = venue.into();
+        world.resident.deliver(&delivery(1, true));
+        world.resident.round(true).await;
+        let trigger = world.placed()[0].trigger_price.unwrap();
+        let row = stop_row_id(venue, "auto-1");
+        world.venue.store.borrow_mut().orders = vec![full_stop_at(&row, trigger)];
+        clock.set(1_011_000.0);
+        world.resident.round(true).await;
+        assert_eq!(world.writes(), ["place"], "{venue}: its own stop is kept");
+
+        // a page that maintains sends it while it is the writer, or one that stands down
+        world.held.set(writer);
+        let (tell, mut heard) = mpsc::unbounded_channel();
+        let watch = watch_whole_orders(venue, &[whole_take_profit()], move |input| {
+            tell.send(input).ok().unwrap();
+        });
+        assert_eq!(watch.is_some(), venue != "okx");
+        hear(&mut world, &mut heard);
+        let mut take_profit = full_stop_at("88", 70_000.0);
+        take_profit.kind = engine::OrderType::TakeProfit;
+        world.venue.store.borrow_mut().orders =
+            vec![take_profit, full_stop_at(again, trigger + off)];
+        world.resident.round(true).await;
+        match (watch, answer) {
+            (Some(watch), Some(ids)) => watch.answered(&ids),
+            (watch, _) => drop(watch),
+        }
+        hear(&mut world, &mut heard);
+        world.resident.round(true).await;
+        assert!(world.resident.whole_orders.is_empty());
+        world.held.set(false);
+        world.resident.round(false).await;
+
+        // the position doubles: the stop that keeps it within the max loss is nearer
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.positions[0].contracts = 0.2;
+            store.positions[0].notional = 12_000.0;
+        }
+        clock.set(1_060_000.0);
+        world.resident.round(true).await;
+        let expected: &[&str] = if kept {
+            &["place", "amend"]
+        } else {
+            &["place"]
+        };
+        assert_eq!(world.writes(), expected, "{venue} {again} off {off}");
+    }
+}
+
+/// TEAL-1060: a stop refused with the private connection down is placed again as soon as it is
+/// back and the orders were read since, not once its backoff ends.
+#[tokio::test]
+async fn a_stop_refused_offline_is_placed_again_on_the_reconnect() {
+    for offline in [true, false] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let mut world = world();
+        *world.venue.answer.borrow_mut() =
+            Some(Box::new(|_| Err(refusal(Some(Outcome::NotSent), &[]))));
+        world.connected.set(!offline);
+        world.resident.deliver(&delivery(1, true));
+        world.resident.round(true).await;
+        assert_eq!(world.placed().len(), 1);
+        *world.venue.answer.borrow_mut() = None;
+
+        clock.set(1_001_000.0);
+        let stale = |world: &World, stale| {
+            let mut store = world.venue.store.borrow_mut();
+            store.loaded.as_mut().unwrap().orders_stale = stale;
+        };
+        stale(&world, true);
+        world.connected.set(true);
+        assert!(!world.resident.note_connection(), "not read since");
+        stale(&world, false);
+        let woken = world.resident.note_connection();
+        assert_eq!(woken, offline);
+        world.resident.round(woken).await;
+        assert_eq!(world.placed().len(), 1 + usize::from(offline));
+    }
+}
+
+fn whole_stop(price: f64) -> PlaceOrderOpts {
+    let mut stop = whole_take_profit();
+    stop.kind = engine::OrderType::StopLoss;
+    stop.price = Some(price);
+    stop
+}
+
+fn resting_take_profit(id: &str) -> engine::Order {
+    let mut take_profit = full_stop_at(id, 70_000.0);
+    take_profit.kind = engine::OrderType::TakeProfit;
+    take_profit
+}
+
+/// A resident on `venue` whose own whole stop, returned with its trigger, rests beside a long.
+async fn with_own_stop(venue: &str, holds: Holds) -> (World, f64) {
+    let mut world = world_holding(holds);
+    world.venue.store.borrow_mut().venue = venue.into();
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    let trigger = world.placed()[0].trigger_price.unwrap();
+    rest(
+        &world,
+        vec![full_stop_at(&stop_row_id(venue, "auto-1"), trigger)],
+    );
+    world.resident.round(true).await;
+    (world, trigger)
+}
+
+fn rest(world: &World, orders: Vec<engine::Order>) {
+    world.venue.store.borrow_mut().orders = orders;
+}
+
+/// Tells the resident of `orders` as a client sends them; the returned call tells it the answer.
+fn send_whole(
+    world: &mut World,
+    orders: &[PlaceOrderOpts],
+) -> (WholeOrdersWatch, mpsc::UnboundedReceiver<Input>) {
+    let venue = world.venue.store.borrow().venue.clone();
+    let (tell, mut heard) = mpsc::unbounded_channel();
+    let watch = watch_whole_orders(&venue, orders, move |input| {
+        tell.send(input).ok().unwrap();
+    });
+    hear(world, &mut heard);
+    (watch.unwrap(), heard)
+}
+
+/// Doubles the position, so a stop of the resident's has to move nearer; true when it did.
+async fn moves_its_stop_on_an_add(world: &mut World, clock: &ClockGuard) -> bool {
+    let before = world.writes().len();
+    {
+        let mut store = world.venue.store.borrow_mut();
+        store.positions[0].contracts = 0.2;
+        store.positions[0].notional = 12_000.0;
+    }
+    clock.set(1_100_000.0);
+    world.resident.round(true).await;
+    let writes = world.writes();
+    assert!(
+        writes[before..].iter().all(|write| *write == "amend"),
+        "{writes:?}"
+    );
+    writes.len() > before
+}
+
+/// Review of #4534: with no policy yet, a take profit's answer left the run loop spinning, so it
+/// never read a delivery or `Stop` and starved the account's algo host. Until a policy arrives the
+/// resident does nothing with it, and reads on. On its own thread: a spin never yields to a timer.
+#[test]
+fn whole_orders_before_any_policy_leave_the_resident_reading_its_inputs() {
+    for (venue, order, policy) in [
+        ("woo", whole_take_profit(), false),
+        ("blofin", whole_take_profit(), false),
+        ("bybit", whole_stop(59_000.0), false),
+        ("woo", whole_take_profit(), true),
+        ("blofin", whole_take_profit(), true),
+    ] {
+        let (ended, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            tokio::task::LocalSet::new().block_on(&runtime, async move {
+                let mut world = world();
+                world.venue.store.borrow_mut().venue = venue.into();
+                if !policy {
+                    world.resident.connection = Box::new(|| panic!("work before a policy"));
+                }
+                let sent = world.venue.clone();
+                let (tx, rx) = mpsc::unbounded_channel();
+                let tell = tx.clone();
+                let watch = watch_whole_orders(venue, &[order], move |input| {
+                    tell.send(input).ok().unwrap();
+                });
+                let task = tokio::task::spawn_local(world.resident.run(rx));
+                watch.unwrap().answered(&json!(["88", "89"]));
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                if policy {
+                    tx.send(Input::Deliver(Box::new(delivery(1, true))))
+                        .ok()
+                        .unwrap();
+                    while sent.sent.borrow().is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                tx.send(Input::Stop).ok().unwrap();
+                task.await.unwrap();
+                ended.send(sent.sent.borrow().len()).unwrap();
+            });
+        });
+        let writes = wait.recv_timeout(Duration::from_secs(10));
+        assert_eq!(writes, Ok(usize::from(policy)), "{venue} policy {policy}");
+    }
+}
+
+/// Review of #4534: the trader's own whole stop takes the slot, as the web's sendTraderFullStops
+/// has it, so one sent with a take profit at our price is never adopted from the answer.
+#[tokio::test]
+async fn the_traders_whole_stop_sent_with_a_take_profit_stays_the_traders() {
+    for (venue, answer, row) in [
+        ("woo", json!(["88", "89"]), "89"),
+        ("blofin", json!(["92"]), "92__stop_loss"),
+    ] {
+        for apart in [false, true] {
+            let clock = ClockGuard::at(1_000_000.0);
+            let (mut world, trigger) = with_own_stop(venue, Holds::default()).await;
+            let batch = if apart {
+                vec![whole_take_profit()]
+            } else {
+                vec![whole_take_profit(), whole_stop(trigger)]
+            };
+            let (watch, mut heard) = send_whole(&mut world, &batch);
+            // or as a second order, before the take profit's answer
+            let second = apart.then(|| send_whole(&mut world, &[whole_stop(trigger)]));
+            watch.answered(&answer);
+            hear(&mut world, &mut heard);
+            rest(
+                &world,
+                vec![resting_take_profit("88"), full_stop_at(row, trigger)],
+            );
+            world.resident.round(true).await;
+            assert!(
+                !moves_its_stop_on_an_add(&mut world, &clock).await,
+                "{venue} apart {apart}"
+            );
+            drop(second);
+        }
+    }
+}
+
+/// The trader's whole stop may keep the id of ours it replaced (Bybit): it is theirs, for a rebuilt
+/// account's resident too, unless the send is proven to have done nothing.
+#[tokio::test]
+async fn the_traders_whole_stop_takes_the_slot_unless_it_is_refused() {
+    for venue in ["bybit", "woo", "blofin", "okx"] {
+        for (refused, rebuilt) in [(false, false), (true, false), (false, true), (true, true)] {
+            let clock = ClockGuard::at(1_000_000.0);
+            let holds = Holds::default();
+            let (mut world, trigger) = with_own_stop(venue, holds.clone()).await;
+            if venue == "bybit" {
+                world.venue.store.borrow_mut().orders[0]
+                    .extra
+                    .get_or_insert_default()
+                    .stop_scope = Some(engine::StopScope::Position);
+                world.resident.round(true).await;
+            }
+            let (watch, mut heard) = send_whole(&mut world, &[whole_stop(trigger)]);
+            world.resident.round(false).await;
+            if refused {
+                watch.had_no_effect();
+            } else {
+                watch.answered(&json!(["auto-1"]));
+            }
+            hear(&mut world, &mut heard);
+            world.resident.round(true).await;
+            if rebuilt {
+                let store = world.venue.store.borrow().clone();
+                world = world_holding(holds);
+                *world.venue.store.borrow_mut() = store;
+                world.resident.deliver(&delivery(1, true));
+                world.resident.round(true).await;
+            }
+            assert_eq!(
+                moves_its_stop_on_an_add(&mut world, &clock).await,
+                refused,
+                "{venue} refused {refused} rebuilt {rebuilt}"
+            );
+        }
+    }
+}
+
+/// A take profit that fills in part, before its answer or after, leaves the paired stop ours.
+#[tokio::test]
+async fn keeps_its_stop_while_the_take_profit_fills_in_part() {
+    for (venue, answer, row) in [
+        ("woo", json!(["88", "89"]), "89"),
+        ("blofin", json!(["92"]), "92__stop_loss"),
+    ] {
+        for before_answer in [true, false] {
+            let clock = ClockGuard::at(1_000_000.0);
+            let (mut world, trigger) = with_own_stop(venue, Holds::default()).await;
+            let (watch, mut heard) = send_whole(&mut world, &[whole_take_profit()]);
+            let filled_in_part = |world: &World| {
+                let mut take_profit = resting_take_profit("88");
+                take_profit.filled = 0.04;
+                rest(world, vec![take_profit, full_stop_at(row, trigger)]);
+                let mut store = world.venue.store.borrow_mut();
+                store.positions[0].contracts = 0.06;
+                store.positions[0].notional = 3_600.0;
+            };
+            if before_answer {
+                filled_in_part(&world);
+                world.resident.round(true).await;
+            }
+            watch.answered(&answer);
+            hear(&mut world, &mut heard);
+            rest(
+                &world,
+                vec![resting_take_profit("88"), full_stop_at(row, trigger)],
+            );
+            filled_in_part(&world);
+            world.resident.round(true).await;
+            assert!(
+                moves_its_stop_on_an_add(&mut world, &clock).await,
+                "{venue} before the answer {before_answer}"
+            );
+        }
+    }
+}
+
+/// Cancelling the take profit makes BloFin's engine put the stop back under an id no answer names:
+/// as on the web it reads as the trader's, so it holds the side and nothing is placed beside it. A
+/// stop that keeps its row stays ours.
+#[tokio::test]
+async fn a_stop_put_back_after_the_take_profit_is_cancelled_reads_as_the_traders() {
+    for (left, ours) in [("95__stop_loss", false), ("92__stop_loss", true)] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let (mut world, trigger) = with_own_stop("blofin", Holds::default()).await;
+        let (watch, mut heard) = send_whole(&mut world, &[whole_take_profit()]);
+        watch.answered(&json!(["92"]));
+        hear(&mut world, &mut heard);
+        rest(
+            &world,
+            vec![
+                resting_take_profit("92"),
+                full_stop_at("92__stop_loss", trigger),
+            ],
+        );
+        world.resident.round(true).await;
+        rest(&world, vec![]);
+        clock.set(1_020_000.0);
+        world.resident.round(true).await;
+        assert_eq!(world.writes(), ["place"], "waits for the put-back");
+        rest(&world, vec![full_stop_at(left, trigger)]);
+        clock.set(1_021_000.0);
+        world.resident.round(true).await;
+        assert_eq!(
+            moves_its_stop_on_an_add(&mut world, &clock).await,
+            ours,
+            "{left}"
+        );
+    }
+}
+
+/// A reconnect between the answer and the re-placed row, orders unread meanwhile, forgets nothing.
+#[tokio::test]
+async fn a_reconnect_before_the_placed_again_row_shows_keeps_it_ours() {
+    for (venue, answer, row) in [
+        ("woo", json!(["88", "89"]), "89"),
+        ("blofin", json!(["92"]), "92__stop_loss"),
+    ] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let (mut world, trigger) = with_own_stop(venue, Holds::default()).await;
+        let (watch, mut heard) = send_whole(&mut world, &[whole_take_profit()]);
+        world.connected.set(false);
+        let loaded = |world: &World, orders: bool| {
+            let mut store = world.venue.store.borrow_mut();
+            let loaded = store.loaded.as_mut().unwrap();
+            (loaded.orders, loaded.orders_stale) = (orders, !orders);
+        };
+        loaded(&world, false);
+        rest(&world, vec![]);
+        watch.answered(&answer);
+        hear(&mut world, &mut heard);
+        world.resident.round(true).await;
+        clock.set(1_010_000.0);
+        world.connected.set(true);
+        world.resident.note_connection();
+        world.resident.round(true).await;
+        loaded(&world, true);
+        rest(
+            &world,
+            vec![resting_take_profit("88"), full_stop_at(row, trigger)],
+        );
+        world.resident.round(true).await;
+        assert_eq!(
+            world.writes(),
+            ["place"],
+            "{venue}: nothing placed meanwhile"
+        );
+        assert!(
+            moves_its_stop_on_an_add(&mut world, &clock).await,
+            "{venue}"
+        );
+    }
 }
 
 /// Auto SL at 1% of the balance, with `excluded` as the settings carry it.
@@ -5007,4 +5783,186 @@ async fn a_loaded_balance_of_no_amount_is_a_max_loss_of_zero() {
             }
         }
     }
+}
+
+/// Where the fixture's own auto stop goes.
+async fn auto_stop_price() -> f64 {
+    let mut probe = world();
+    probe.resident.deliver(&delivery(1, true));
+    probe.resident.round(true).await;
+    probe.placed()[0].trigger_price.unwrap()
+}
+
+/// A tagged sized stop of the long at `price`.
+fn own_part(id: &str, price: f64, amount: f64) -> engine::Order {
+    let mut part = full_stop_at(id, price);
+    (part.amount, part.remaining) = (amount, amount);
+    part.client_order_id = Some(format!("tsasl{id}aaaaaaaaaaaaaaaaaa"));
+    part
+}
+
+/// WOO with two own parts of 0.04 at the auto price under a 0.04 lot cap and a whole take
+/// profit: the 0.1 long needs a third part, which no part has room to grow into (TEAL-961).
+fn woo_short_of_a_part(at: f64) -> World {
+    let world = world();
+    {
+        let mut store = world.venue.store.borrow_mut();
+        store.venue = "woo".into();
+        store.markets.get_mut(SYMBOL).unwrap().limits.amount.max = 0.04;
+        let mut take_profit = full_stop_at("tp", 70_000.0);
+        take_profit.kind = engine::OrderType::TakeProfit;
+        store.orders.push(take_profit);
+        store.orders.push(own_part("p1", at, 0.04));
+        store.orders.push(own_part("p2", at, 0.04));
+    }
+    world
+}
+
+/// Rounds as the resident's own timers wake it (a refused move's retry, a part's backoff),
+/// else 200 s apart.
+async fn timed_rounds(world: &mut World, clock: &Clock, count: usize) {
+    for _ in 0..count {
+        world.resident.round(true).await;
+        let now = clock.0.get();
+        let due = world
+            .resident
+            .rechecks
+            .values()
+            .copied()
+            .filter(|due| *due > now)
+            .fold(f64::INFINITY, f64::min);
+        clock.0.set(if due.is_finite() {
+            due
+        } else {
+            now + 200_000.0
+        });
+    }
+}
+
+fn order_ids(world: &World) -> Vec<String> {
+    let store = world.venue.store.borrow();
+    store.orders.iter().map(|order| order.id.clone()).collect()
+}
+
+// TEAL-984 re-reviews A and B: a placement refused beside an own stop already resting (a move
+// placed before its old stop's cancel, a WOO growth part beside kept parts) leaves that stop
+// resting, and it never arms the side again: however often it is retried, the side alerts once.
+#[tokio::test]
+async fn a_refused_placement_beside_a_resting_owned_stop_alerts_once() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let at = auto_stop_price().await;
+    for name in ["move", "woo part"] {
+        clock.0.set(1_000_000.0);
+        let mut world = if name == "move" {
+            let world = world();
+            with_two_own_stops(&world);
+            world
+        } else {
+            woo_short_of_a_part(at)
+        };
+        let before = order_ids(&world);
+        *world.venue.answer.borrow_mut() = Some(Box::new(|command| match command {
+            Command::PlaceOrders { .. } => Err(refusal(Some(Outcome::Rejected), &[])),
+            _ => Ok("null".to_owned()),
+        }));
+        world.resident.deliver(&delivery(1, true));
+        timed_rounds(&mut world, &clock, 12).await;
+        let placed = world.placed();
+        assert!(
+            placed.len() >= 3,
+            "{name}: the control, it was retried ({:?})",
+            world.writes()
+        );
+        if name == "woo part" {
+            assert!(
+                placed
+                    .iter()
+                    .all(|order| (order.amount - 0.02).abs() < 1e-9),
+                "{name}: the control, a growth part ({:?})",
+                placed.iter().map(|order| order.amount).collect::<Vec<_>>()
+            );
+        } else {
+            assert!(
+                placed.iter().all(|order| order.trigger_price == Some(at)),
+                "{name}: the control, a move to the auto price"
+            );
+        }
+        assert_eq!(
+            order_ids(&world),
+            before,
+            "{name}: the own stops kept resting"
+        );
+        assert_eq!(auto_stop_failures(&world).len(), 1, "{name}: once per side");
+    }
+    set_current(previous);
+}
+
+// TEAL-984 re-review A's control: once a placement lands the side is armed again, so a later
+// refusal on it is a second event.
+#[tokio::test]
+async fn a_side_whose_placement_lands_alerts_again_on_a_later_refusal() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let at = auto_stop_price().await;
+    for name in ["move", "woo part"] {
+        clock.0.set(1_000_000.0);
+        let mut world = if name == "move" {
+            let world = world();
+            with_two_own_stops(&world);
+            world
+        } else {
+            woo_short_of_a_part(at)
+        };
+        let refusing = Rc::new(Cell::new(true));
+        let refuses = refusing.clone();
+        *world.venue.answer.borrow_mut() = Some(Box::new(move |command| match command {
+            Command::PlaceOrders { .. } if refuses.get() => {
+                Err(refusal(Some(Outcome::Rejected), &[]))
+            }
+            Command::PlaceOrders { .. } => Ok(r#"["landed"]"#.to_owned()),
+            _ => Ok("null".to_owned()),
+        }));
+        world.resident.deliver(&delivery(1, true));
+        timed_rounds(&mut world, &clock, 2).await;
+        assert_eq!(auto_stop_failures(&world).len(), 1, "{name}");
+        // the venue takes the retry
+        refusing.set(false);
+        let sent = world.placed().len();
+        timed_rounds(&mut world, &clock, 8).await;
+        let landed = world.placed();
+        assert!(landed.len() > sent, "{name}: the control, it was retried");
+        let landed = landed.last().unwrap().clone();
+        assert_eq!(
+            auto_stop_failures(&world).len(),
+            1,
+            "{name}: a landing sends nothing"
+        );
+        // it shows, and later goes (cancelled on the venue), and its retry is refused
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.orders.retain(|order| !order.id.starts_with("tsasl"));
+            let mut own = own_part("landed", landed.trigger_price.unwrap(), landed.amount);
+            own.client_order_id = None;
+            store.orders.push(own);
+        }
+        timed_rounds(&mut world, &clock, 2).await;
+        refusing.set(true);
+        world
+            .venue
+            .store
+            .borrow_mut()
+            .orders
+            .retain(|order| order.id != "landed");
+        timed_rounds(&mut world, &clock, 4).await;
+        assert_eq!(
+            auto_stop_failures(&world).len(),
+            2,
+            "{name}: armed again by its landing ({:?})",
+            world.writes()
+        );
+    }
+    set_current(previous);
 }

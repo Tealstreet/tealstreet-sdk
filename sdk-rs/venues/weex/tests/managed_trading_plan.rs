@@ -323,6 +323,46 @@ fn accepted_prefix_is_known_partial_after_a_proven_later_refusal() {
     );
 }
 
+/// TEAL-1015: the host refused a claimed write before its send.
+#[test]
+fn a_released_write_that_never_left_the_host_is_not_sent() {
+    let refuse = |engine: &mut Engine<WeexFutures>, request, now| {
+        engine.http_not_sent(
+            now,
+            request,
+            safe_cex_engine::request_context::Error::Revoked,
+            VenueError::new("refused before send"),
+        );
+        collect(engine, now)
+    };
+    let mut first_step = engine();
+    place(&mut first_step, 6);
+    let first = packet(&collect(&mut first_step, START));
+    let actions = refuse(&mut first_step, first.id, START + 1.);
+    let errors = failures(&actions);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].outcome, Some(Outcome::NotSent), "{errors:?}");
+    assert!(errors[0].message.contains("refused before send"));
+    assert!(writes(&actions).is_empty(), "never sent again on its own");
+
+    let mut second_step = engine();
+    place(&mut second_step, 6);
+    let first = packet(&collect(&mut second_step, START));
+    let second = packet(&acknowledge(&mut second_step, &first, START + 1., 9_000));
+    let actions = refuse(&mut second_step, second.id, START + 2.);
+    let errors = failures(&actions);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].outcome, None, "{errors:?}");
+    assert_eq!(
+        errors[0]
+            .partial
+            .as_ref()
+            .map(|partial| partial.order_ids.len()),
+        Some(5)
+    );
+    assert!(writes(&actions).is_empty());
+}
+
 #[test]
 fn a_system_error_code_does_not_prove_the_write_was_refused() {
     let mut engine = engine();
