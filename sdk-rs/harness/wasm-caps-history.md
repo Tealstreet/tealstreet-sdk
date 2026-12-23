@@ -5632,3 +5632,14 @@ families passed their caps and are unchanged.
 | --- | ---: | ---: | ---: | ---: | --- |
 | apexomni | 2399888 | 2392064 | 2410496 | 10608 | `fb25d0449d0f608c6125be6bc2f75ba7c1266c30d5d26c77aa38fe4b38be2876` |
 | asterdex | 2604406 | 2593792 | 2615296 | 10890 | `a5197d775827cdfcc9ceb4c7ae08438d56b466aa686f6915cfa29463785e0013` |
+
+## 2026-12-23 — TEAL-1021 incremental algo-store reads (#4513)
+
+Commit `ab72cf70ed0`, built by CI as merge `f48a0d34f38`, measured by its own CI family artifact (run
+51260208827). KuCoin Spot is 2,528 B larger than on master `424b23386` and 314 B over its cap. The growth is
+the Store's change revisions and the algo projection that reads only what they mark as changed. Rule 17
+adds the 10,240 B reserve and rounds up to a KiB. Other families passed their caps and are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| kucoinspot | 2881850 | 2881536 | 2892800 | 10950 | `21921c7c6823f30954d5640db86917c63f7f010ebcc46c2c9f380fd8b6ca15e7` |
