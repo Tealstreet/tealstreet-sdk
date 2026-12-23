@@ -8,6 +8,7 @@ use safe_cex_engine::fresh_positions::FreshPositions;
 use safe_cex_engine::json::{self, ArrayAt};
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
+use safe_cex_engine::order_read_cover::{OrderReadMark, OrderReadScope};
 use safe_cex_engine::request_context::RetryPolicy;
 use safe_cex_engine::selected_read::{AdmittedRead, ReadPolicy, ReadRequest, SelectedRead};
 use safe_cex_engine::{Cx, Fill, Method, OrderSnapshotToken, TimerId, VenueError, num};
@@ -33,6 +34,12 @@ fn commit_split(
     let kept = rows.split_off(accepted);
     (rows, kept)
 }
+
+/// The regular and advanced lists together are the whole account; stops are in both.
+const ORDERS_READ: OrderReadScope<'static> = OrderReadScope::Account {
+    key: "orders",
+    account: &["orders"],
+};
 
 #[derive(Clone, Copy)]
 pub enum Read {
@@ -94,6 +101,8 @@ pub struct Account {
     /// Orders leg and its last leg may have read a page before a lost write: re-census.
     pub(crate) writes: u64,
     census_writes: u64,
+    /// The regular list's release: the census is as old as its first leg.
+    order_mark: Option<OrderReadMark>,
     order_versions: HashMap<String, u64>,
     position_versions: HashMap<String, u64>,
     symbol_closures: HashMap<String, (u64, f64)>,
@@ -646,6 +655,7 @@ impl Cryptocom {
         }
         self.account.order_rows = None;
         self.account.order_token = None;
+        self.account.order_mark = None;
         cx.retried_failure("cryptocom.account:471", error);
         let leg = request.read;
         if matches!(leg, Read::Positions) {
@@ -945,16 +955,28 @@ impl Cryptocom {
             }
             Rows::Orders(rows) => {
                 if let Read::Orders = request.read {
+                    self.account.order_mark = cx.order_read_mark();
                     self.account.order_rows = Some(rows);
                     self.read_account(cx, Read::AdvancedOrders, 0);
                 } else {
-                    if let (Some(regular), Some(token)) = (
+                    if let (Some(regular), Some(token), Some(mark)) = (
                         self.account.order_rows.take(),
                         self.account.order_token.take(),
+                        self.account.order_mark.take(),
                     ) {
                         let clean = regular.rejected() == 0 && rows.rejected() == 0;
                         let unproven: Vec<String> = [regular.unproven(), rows.unproven()].concat();
-                        let committed = cx.store.commit_orders_snapshot([token], |current| {
+                        // A write dispatched or ended while either leg was out may have added an
+                        // order neither lists, and a listed order this client holds as ended or
+                        // changed leaves its market's absences unproven.
+                        let mut cover_unproven = unproven.clone();
+                        if self.account.writes != self.account.census_writes {
+                            cover_unproven.push(String::new());
+                        }
+                        let committed = cx.store.orders_snapshot_current(&token);
+                        if committed {
+                            let current = cx.store.orders().to_vec();
+                            let current = &current;
                             if clean {
                                 self.account.order_skips.clear();
                             }
@@ -976,12 +998,16 @@ impl Cryptocom {
                                 }
                             }
                             regular.retain(|o| {
-                                !self.account.terminal.contains(&o.id)
+                                let held = !self.account.terminal.contains(&o.id)
                                     && self
                                         .account
                                         .order_versions
                                         .get(&o.id)
-                                        .is_none_or(|v| *v <= self.account.order_revision)
+                                        .is_none_or(|v| *v <= self.account.order_revision);
+                                if !held {
+                                    cover_unproven.push(o.symbol.clone());
+                                }
+                                held
                             });
                             regular.extend(
                                 current
@@ -1001,11 +1027,27 @@ impl Cryptocom {
                                     *row = live.clone();
                                 }
                             }
+                            let clean = cx
+                                .orders_read_refusals_from(mark, ORDERS_READ, |_| true, &regular)
+                                .is_some_and(|refused| refused.is_empty());
+                            // An order that moved while the lists were out is merged above, so
+                            // the rows still publish; the commit then only reports the read as
+                            // overtaken and proves nothing.
+                            if !clean {
+                                cx.store.set_orders(regular.clone());
+                            }
+                            let _ = cx.commit_orders_read_from(
+                                mark,
+                                ORDERS_READ,
+                                |_| true,
+                                regular,
+                                &cover_unproven,
+                            );
+                            cx.store.set_orders_loaded();
                             self.account
                                 .advanced_orders
-                                .retain(|id| regular.iter().any(|row| row.id == *id));
-                            regular
-                        });
+                                .retain(|id| cx.store.order(id).is_some());
+                        }
                         // Both lists published cleanly from a read started after the mark,
                         // with no write dispatched or ended while either leg was out.
                         if committed && std::mem::take(&mut self.account.order_read_fresh) {

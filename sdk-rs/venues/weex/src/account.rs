@@ -11,6 +11,7 @@ use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
     Balance, MarginType, Order, OrderStatus, Position, PositionMode, PositionSide,
 };
+use safe_cex_engine::order_read_cover::{OrderReadMark, OrderReadScope};
 use safe_cex_engine::request_context::{Context, RetryPolicy};
 use safe_cex_engine::selected_read::{
     BackgroundReadError, ReadPolicy, ReadRequest, ReadRole, SelectedRead,
@@ -49,6 +50,11 @@ pub struct Request {
     skipped_rows: usize,
     skipped: Skipped,
 }
+/// `openOrders` and `openAlgoOrders` together list the whole account, stops in the second.
+const ORDERS_READ: OrderReadScope<'static> = OrderReadScope::Account {
+    key: "orders",
+    account: &["orders"],
+};
 /// Order or position IDs of malformed rows a read skipped. A malformed row is
 /// not evidence that its row closed; one without an ID protects every row.
 #[derive(Default)]
@@ -195,6 +201,10 @@ pub struct State {
     settings_revision: u64,
     order_stage: Vec<Order>,
     order_skipped: Skipped,
+    /// The earliest release among this cycle's order pages, both lists.
+    order_mark: Option<OrderReadMark>,
+    /// A list ran past one page, so an order leaving it may have moved another between pages.
+    orders_paged: bool,
     /// Revision, staged rows, and IDs of positions whose rows were malformed.
     position_stage: Option<(u64, Vec<StagedPosition>, Skipped)>,
     deferred: Vec<(TimerId, Request)>,
@@ -393,6 +403,8 @@ impl WeexFutures {
         self.account.orders_failed = false;
         self.account.order_stage.clear();
         self.account.order_skipped = Skipped::default();
+        self.account.order_mark = None;
+        self.account.orders_paged = false;
         self.account.position_stage = None;
         for kind in [
             Kind::Metadata,
@@ -645,7 +657,17 @@ impl WeexFutures {
             self.account_failed(cx, request, &detail);
             return;
         }
+        if matches!(request.kind, Kind::Normal | Kind::Algo)
+            && let Some(mark) = cx.order_read_mark()
+        {
+            let earliest = self
+                .account
+                .order_mark
+                .map_or(mark, |held| held.earliest(mark));
+            self.account.order_mark = Some(earliest);
+        }
         if matches!(request.kind, Kind::Normal | Kind::Algo) && request.page_rows == 100 {
+            self.account.orders_paged = true;
             if request.page >= 1000 {
                 self.account_failed(
                     cx,
@@ -740,10 +762,20 @@ impl WeexFutures {
                 self.account.order_skipped.extend(request.skipped);
                 if self.account.order_parts == 3 && !self.account.orders_failed {
                     let mut seen = HashSet::new();
+                    // WEEX still lists an order this client holds as ended, so the lists prove
+                    // nothing about that market's absences.
+                    let mut unproven = Vec::new();
                     let mut orders: Vec<_> = std::mem::take(&mut self.account.order_stage)
                         .into_iter()
                         .filter(|order| seen.insert(order.id.clone()))
-                        .filter_map(|order| self.account.snapshot_order(order))
+                        .filter_map(|order| {
+                            let symbol = order.symbol.clone();
+                            let kept = self.account.snapshot_order(order);
+                            if kept.is_none() {
+                                unproven.push(symbol);
+                            }
+                            kept
+                        })
                         .collect();
                     let skipped = std::mem::take(&mut self.account.order_skipped);
                     rearm_skips(
@@ -763,11 +795,45 @@ impl WeexFutures {
                             })
                             .filter_map(|o| self.account.snapshot_order(o.clone())),
                     );
-                    cx.store.set_orders(orders);
-                    self.account.unreconciled_fills = false;
-                    // A fresh authoritative read also replaces optimistic
-                    // ownership; an older failed write must not roll it back.
-                    self.account.invalidate_orders();
+                    if !skipped.is_empty() {
+                        unproven.push(String::new());
+                    }
+                    let whole = match self.account.order_mark {
+                        Some(mark) if !self.account.orders_paged => {
+                            let refused = cx.commit_orders_read_from(
+                                mark,
+                                ORDERS_READ,
+                                |_| true,
+                                orders,
+                                &unproven,
+                            );
+                            if refused.is_some() {
+                                cx.store.set_orders_loaded();
+                            }
+                            refused.is_some_and(|refused| refused.is_empty())
+                        }
+                        // Rows still publish, but numbered pages never prove a cover.
+                        // The commit after them only reports the read, so an ask is not left waiting.
+                        mark => {
+                            cx.store.set_orders(orders);
+                            if let Some(mark) = mark {
+                                let _ = cx.commit_orders_read_from(
+                                    mark,
+                                    ORDERS_READ,
+                                    |_| true,
+                                    vec![],
+                                    &unproven,
+                                );
+                            }
+                            true
+                        }
+                    };
+                    if whole {
+                        self.account.unreconciled_fills = false;
+                        // A fresh authoritative read also replaces optimistic
+                        // ownership; an older failed write must not roll it back.
+                        self.account.invalidate_orders();
+                    }
                 }
             }
             _ => {}

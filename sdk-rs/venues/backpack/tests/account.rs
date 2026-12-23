@@ -1499,3 +1499,86 @@ fn native_expiry_reasons_reach_the_host_as_closed_refusal_causes() {
         }
     }
 }
+
+const TRIGGER: &str = r#"{"id":"124","symbol":"SOL_USDC_PERP","side":"Ask","orderType":"Market","triggerPrice":"130","triggerBy":"MarkPrice","triggerQuantity":"5","quantity":"5","executedQuantity":"0","reduceOnly":true,"status":"TriggerPending","createdAt":1000}"#;
+
+/// Asks for a causal read of SOL; only a read released after this can answer.
+fn ask_for_cover(e: &mut Driver) -> safe_cex_engine::HttpRequest {
+    e.handle(
+        1000.0,
+        Event::Command(safe_cex_engine::Command::Venue {
+            command: 900,
+            action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+                symbols: Some(vec![SYMBOL.into()]),
+                token: "01234567-89ab-4def-8123-456789abcdef-000000000001".into(),
+            },
+        }),
+    );
+    orders_request(e, 1000.0).expect("the ask reads the orders")
+}
+fn orders_request(e: &mut Driver, now: f64) -> Option<safe_cex_engine::HttpRequest> {
+    safe_cex_engine::test_support::prepared_actions(e, now)
+        .into_iter()
+        .find_map(|action| match action {
+            Action::Http(request) if request.url.ends_with("/api/v1/orders") => Some(request),
+            _ => None,
+        })
+}
+fn covered(e: &mut Driver) -> bool {
+    use safe_cex_engine::wire::{section, sections};
+    sections(e.snapshot_frame(1000.0)).any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+}
+#[test]
+fn the_whole_orders_list_with_its_triggers_answers_a_causal_ask() {
+    let (mut e, _) = ready();
+    assert!(!covered(&mut e));
+    let read = ask_for_cover(&mut e);
+    assert!(!covered(&mut e));
+    reply(&mut e, &read, 200, &format!("[{ORDER},{TRIGGER}]"));
+    assert!(e.store().order("123").is_some());
+    assert!(e.store().order("124").is_some());
+    assert!(covered(&mut e));
+}
+#[test]
+fn a_failed_or_partly_unreadable_orders_list_never_covers() {
+    let bad = TRIGGER.replace(r#""createdAt":1000"#, r#""createdAt":{}"#);
+    for (status, body) in [
+        (500, "{}".to_owned()),
+        (200, "{}".to_owned()),
+        (200, format!("[{ORDER},{bad}]")),
+    ] {
+        let (mut e, _) = ready();
+        let read = ask_for_cover(&mut e);
+        reply(&mut e, &read, status, &body);
+        assert!(!covered(&mut e), "{status} {body}");
+    }
+}
+#[test]
+fn an_order_placed_after_the_read_started_leaves_it_uncovered_until_a_newer_read() {
+    let (mut e, socket) = ready();
+    e.handle(1000.0, Event::WsOpened { socket });
+    seed_requests(&mut e, 1000.0);
+    let read = ask_for_cover(&mut e);
+    ws(
+        &mut e,
+        socket,
+        "account.orderUpdate",
+        r#"{"e":"orderAccepted","i":"123","c":42,"E":2000000,"X":"New","s":"SOL_USDC_PERP","o":"Limit","S":"Bid","p":"140","q":"5","z":"0","f":"GTC"}"#,
+    );
+    reply(&mut e, &read, 200, "[]");
+    assert!(!covered(&mut e));
+    assert!(e.store().order("123").is_some());
+    let timers: Vec<_> = e
+        .drain_actions()
+        .filter_map(|action| match action {
+            Action::SetTimer { timer, at_ms } if at_ms <= 3000.0 => Some((timer, at_ms)),
+            _ => None,
+        })
+        .collect();
+    for (timer, at) in timers {
+        e.handle(at, Event::TimerFired { timer });
+    }
+    let next = orders_request(&mut e, 3000.0).expect("the owed ask reads again");
+    reply(&mut e, &next, 200, &format!("[{ORDER}]"));
+    assert!(covered(&mut e));
+}

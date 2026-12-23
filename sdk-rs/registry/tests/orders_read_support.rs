@@ -8,6 +8,7 @@ use safe_cex_venues::{EngineOptions, Visit, build, supported};
 const COVERS: &[&str] = &[
     "apexomni",
     "asterdex",
+    "backpack",
     "binance",
     "binanceinverse",
     "binancepm",
@@ -23,6 +24,7 @@ const COVERS: &[&str] = &[
     "bybitinverse",
     "bybitspot",
     "paper",
+    "cryptocom",
     "hyperliquid",
     "hyperliquidspot",
     "lighter",
@@ -33,18 +35,17 @@ const COVERS: &[&str] = &[
     "okxeudemo",
     "paradex",
     "phemex",
+    "weex",
 ];
 /// Take the ask and re-read, but advertise no covers.
 const ASK_ONLY: &[&str] = &["txflow"];
 /// Refuse the ask `Unsupported`.
 const UNSUPPORTED: &[&str] = &[
-    "backpack",
     "bitrue",
     "bitunix",
     "hyrotrader",
     "coinbase",
     "coinbasespot",
-    "cryptocom",
     "derive",
     "grvt",
     "kraken",
@@ -58,7 +59,6 @@ const UNSUPPORTED: &[&str] = &[
     "what",
     "woofi",
     "polymarket",
-    "weex",
     "woo",
 ];
 

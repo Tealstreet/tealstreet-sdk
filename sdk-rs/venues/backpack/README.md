@@ -249,3 +249,13 @@ Tests use documented payloads and public deterministic signing keys. Generate
 the private replay tape with `corepack yarn -s rust:private-tape-backpack`; the
 public fixture comes from a read-only live recording. Gate corrections for TS
 mapping and throttling defects are declared in `../../harness/gate.mjs`.
+
+## Causal open-orders read (TEAL-1006)
+
+`refreshes_orders` is true: an accepted [`GET /api/v1/orders`](https://docs.backpack.exchange/)
+commits an account cover. Without a symbol it returns every open order in one unpaged answer, and
+its rows carry the trigger fields. A failed read, a row that does not map, or an order change or
+placement answer while the read was out leaves it without a cover; an overtaken refresh reads
+again after one second. A read that settles a trigger repair commits through the repair path and
+proves no cover, so an ask made during a repair waits for the next orders read. An uncertain
+write starts no extra read, as before.

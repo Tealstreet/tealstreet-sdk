@@ -65,3 +65,14 @@ available, so this band has not been checked live, and WEEX documents no band re
 code. A replacement refused after the cancel is still a loss: it reads "cancelled and its
 replacement was declined" for a documented refusal, and stays Unknown otherwise. It is
 never resent.
+
+## Causal open-orders read (TEAL-1006)
+
+`refreshes_orders` is true: a complete cycle of
+[`openOrders`](https://www.weex.com/legacy-docs/contract/Transaction_API/GetCurrentOrderStatus) and
+[`openAlgoOrders`](https://www.weex.com/legacy-docs/contract/Transaction_API/GetCurrentPendingOrders)
+(stops, take-profits and trailing stops) commits one account cover, dated from the earlier release.
+Both lists page by number, and a list can shift between two such pages, so a cycle that needed a
+second page still publishes its rows but proves no cover: an account with 100 or more orders in
+either list has none. A failed list, a row that does not map, a listed order WEEX already
+reported as ended, or an order change while the cycle was out also leaves it without one.

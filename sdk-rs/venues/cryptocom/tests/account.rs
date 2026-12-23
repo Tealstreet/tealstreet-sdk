@@ -1588,3 +1588,96 @@ fn a_failed_order_list_after_a_reconnect_is_asked_for_in_the_next_census() {
     h.reply("advanced/get-open-orders", EMPTY);
     assert!(!h.engine.store().loaded().orders_stale);
 }
+
+const READ_TOKEN: &str = "01234567-89ab-4def-8123-456789abcdef-000000000001";
+const STOP: &str = r#"{"order_id":"8123","instrument_name":"BTCUSD-PERP","order_type":"STOP_LOSS","side":"SELL","quantity":"1","trigger_price":"95","cumulative_quantity":"0","status":"ACTIVE","time_in_force":"GOOD_TILL_CANCEL","update_time":1}"#;
+
+/// A loaded account with nothing in flight.
+fn settled() -> Harness {
+    let mut h = Harness::new();
+    h.reply("get-positions", EMPTY);
+    h.reply("user-balance", BALANCE);
+    h.reply("private/get-open-orders", EMPTY);
+    h.reply("advanced/get-open-orders", EMPTY);
+    assert!(h.engine.store().loaded().orders);
+    h
+}
+/// Asks for a causal read of BTCUSD-PERP; only a census released after this can answer.
+fn ask_for_cover(h: &mut Harness) {
+    h.event(Event::Command(safe_cex_engine::Command::Venue {
+        command: 900,
+        action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+            symbols: Some(vec!["BTCUSD-PERP".into()]),
+            token: READ_TOKEN.into(),
+        },
+    }));
+}
+fn covered(h: &mut Harness) -> bool {
+    use safe_cex_engine::wire::{section, sections};
+    sections(h.engine.snapshot_frame(h.now)).any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+}
+#[test]
+fn a_census_of_both_order_lists_answers_a_causal_ask() {
+    let mut h = settled();
+    assert!(!covered(&mut h));
+    ask_for_cover(&mut h);
+    h.reply("get-positions", EMPTY);
+    h.reply("user-balance", BALANCE);
+    h.reply("private/get-open-orders", &rows(&[ORDER]));
+    assert!(!covered(&mut h), "the advanced list is still out");
+    h.reply("advanced/get-open-orders", &rows(&[STOP]));
+    assert!(covered(&mut h));
+    assert!(h.engine.store().order("9007199254740993").is_some());
+    assert_eq!(
+        h.engine.store().order("8123").unwrap().kind,
+        safe_cex_engine::model::OrderType::StopLoss
+    );
+}
+#[test]
+fn a_census_out_before_the_ask_does_not_answer_it() {
+    let mut h = Harness::new();
+    h.reply("get-positions", EMPTY);
+    h.reply("user-balance", BALANCE);
+    h.reply("private/get-open-orders", EMPTY);
+    ask_for_cover(&mut h);
+    h.reply("advanced/get-open-orders", EMPTY);
+    assert!(h.engine.store().loaded().orders);
+    assert!(!covered(&mut h), "its regular list predates the ask");
+    h.reply("get-positions", EMPTY);
+    h.reply("user-balance", BALANCE);
+    h.reply("private/get-open-orders", EMPTY);
+    h.reply("advanced/get-open-orders", EMPTY);
+    assert!(covered(&mut h));
+}
+#[test]
+fn a_failed_or_partly_unreadable_order_list_never_covers() {
+    let bad = STOP.replace("\"quantity\":\"1\"", "\"quantity\":null");
+    for (regular, advanced) in [
+        (
+            rows(&[]),
+            r#"{"code":50001,"message":"unavailable"}"#.into(),
+        ),
+        (rows(&[]), rows(&[&bad])),
+        (rows(&[&bad]), rows(&[])),
+    ] {
+        let mut h = settled();
+        ask_for_cover(&mut h);
+        h.reply("get-positions", EMPTY);
+        h.reply("user-balance", BALANCE);
+        h.reply("private/get-open-orders", &regular);
+        h.reply("advanced/get-open-orders", &advanced);
+        assert!(!covered(&mut h), "{regular} {advanced}");
+    }
+}
+#[test]
+fn an_order_placed_after_the_census_started_leaves_it_without_a_cover() {
+    let mut h = settled();
+    ask_for_cover(&mut h);
+    h.reply("get-positions", EMPTY);
+    h.reply("user-balance", BALANCE);
+    h.reply("private/get-open-orders", EMPTY);
+    h.ws("user.order", ORDER);
+    h.reply("advanced/get-open-orders", EMPTY);
+    assert!(!covered(&mut h));
+    assert!(h.engine.store().order("9007199254740993").is_some());
+}

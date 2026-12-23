@@ -1755,3 +1755,87 @@ fn fresh_rest_omission_cannot_prove_absent_protection() {
         );
     }
 }
+
+const READ_TOKEN: &str = "01234567-89ab-4def-8123-456789abcdef-000000000001";
+
+/// Asks for a causal read of BTCUSDT; only a cycle released after this can answer.
+fn ask_for_cover(e: &mut Engine<WeexFutures>) -> Vec<Action> {
+    e.handle(
+        NOW,
+        Event::Command(safe_cex_engine::Command::Venue {
+            command: 900,
+            action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+                symbols: Some(vec!["BTCUSDT".into()]),
+                token: READ_TOKEN.into(),
+            },
+        }),
+    );
+    e.prepared_actions(NOW).collect()
+}
+fn covered(e: &mut Engine<WeexFutures>) -> bool {
+    use safe_cex_engine::wire::{section, sections};
+    sections(e.snapshot_frame(NOW)).any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+}
+/// A loaded account whose next read answers an ask.
+fn asked() -> (Engine<WeexFutures>, Vec<Action>) {
+    let (mut e, actions) = started(false);
+    complete(&mut e, &actions, "[]", "[]");
+    e.prepared_actions(NOW).for_each(drop);
+    assert!(!covered(&mut e));
+    let actions = ask_for_cover(&mut e);
+    (e, actions)
+}
+#[test]
+fn both_order_lists_answer_a_causal_ask() {
+    let (mut e, actions) = asked();
+    response(&mut e, request(&actions, "/openOrders"), 200, NORMAL);
+    assert!(!covered(&mut e), "the conditional list is still out");
+    response(&mut e, request(&actions, "/openAlgoOrders"), 200, ALGO);
+    assert!(covered(&mut e));
+    assert!(e.store().order("702345678901234600").is_some());
+    assert!(e.store().order("812345678901234500").is_some());
+}
+#[test]
+fn a_cycle_out_before_the_ask_does_not_answer_it() {
+    let (mut e, actions) = started(false);
+    ask_for_cover(&mut e);
+    complete(&mut e, &actions, "[]", "[]");
+    assert!(!covered(&mut e));
+    let actions = next_cycle(&mut e);
+    complete(&mut e, &actions, "[]", "[]");
+    assert!(covered(&mut e));
+}
+#[test]
+fn a_failed_unreadable_or_paged_order_list_never_covers() {
+    let bad = ALGO.replace(r#""quantity":"0.01""#, r#""quantity":"bad""#);
+    for (status, algo) in [(500, "{}"), (200, "{}"), (200, bad.as_str())] {
+        let (mut e, actions) = asked();
+        response(&mut e, request(&actions, "/openOrders"), 200, "[]");
+        response(&mut e, request(&actions, "/openAlgoOrders"), status, algo);
+        assert!(!covered(&mut e), "{status} {algo}");
+    }
+    // Numbered pages can skip an order when another leaves the list between them.
+    let (mut e, actions) = asked();
+    let page = format!("[{}]", vec![&NORMAL[1..NORMAL.len() - 1]; 100].join(","));
+    response(&mut e, request(&actions, "/openAlgoOrders"), 200, "[]");
+    response(&mut e, request(&actions, "/openOrders"), 200, &page);
+    let next: Vec<_> = e.prepared_actions(NOW).collect();
+    assert!(!covered(&mut e), "the second page is missing");
+    response(&mut e, request(&next, "/openOrders"), 200, "[]");
+    assert!(e.store().order("702345678901234600").is_some());
+    assert!(!covered(&mut e));
+}
+#[test]
+fn an_order_placed_after_the_read_started_leaves_it_without_a_cover() {
+    let (mut e, actions) = started(true);
+    let socket = private_socket(&actions);
+    e.handle(NOW, Event::WsOpened { socket });
+    complete(&mut e, &actions, "[]", "[]");
+    e.prepared_actions(NOW).for_each(drop);
+    let actions = ask_for_cover(&mut e);
+    response(&mut e, request(&actions, "/openOrders"), 200, "[]");
+    e.handle(NOW, Event::WsMessage {socket,text:r#"{"e":"orders","d":[{"id":"702345678901234600","symbol":"BTCUSDT","orderSide":"BUY","type":"LIMIT","status":"NEW","size":"0.02","price":"69500","updatedTime":"1773295701000"}]}"#});
+    response(&mut e, request(&actions, "/openAlgoOrders"), 200, "[]");
+    assert!(!covered(&mut e));
+    assert!(e.store().order("702345678901234600").is_some());
+}

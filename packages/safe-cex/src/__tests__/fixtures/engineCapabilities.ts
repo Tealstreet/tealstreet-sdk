@@ -143,6 +143,7 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
     orderReadCovers: is(
       'apexomni',
       'asterdex',
+      'backpack',
       'binance',
       'binancepm',
       'binanceinverse',
@@ -157,6 +158,7 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
       'bybitdemo',
       'bybitinverse',
       'bybitspot',
+      'cryptocom',
       'hyperliquid',
       'hyperliquidspot',
       'lighter',
@@ -164,6 +166,7 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
       ...OKX,
       'paradex',
       'phemex',
+      'weex',
     ),
     enforcesReduceOnly: is(
       'bybit', 'bybitdemo', 'bybitinverse', 'cryptocom', 'grvt', 'hyperliquid', 'kraken', 'lighter',
