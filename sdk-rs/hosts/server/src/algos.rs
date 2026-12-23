@@ -59,6 +59,8 @@ pub enum AlgoInput {
     AutoStopHolders,
     /// A registration left (TEAL-838): the resident re-reads its writer at once.
     AutoStopHolderLeft,
+    /// A client's whole orders, for the resident's Auto SL (`watch_whole_orders`).
+    WholeOrders(crate::resident_auto_stop::Input),
     /// The account is going away: settle algos, then dispose the engine.
     /// The reason reaches the order audit log and the client. With no browser
     /// to tell, `stopped` keeps the notice for the account's next init.
@@ -894,6 +896,8 @@ struct Port {
     pending: RefCell<HashMap<CommandId, PendingAlgoCommand>>,
     /// Resident Auto SL also retains native write evidence and pre-dispatch refusals.
     resident_commands: RefCell<std::collections::HashSet<CommandId>>,
+    /// The resident Auto SL's inputs, where the account runs one.
+    resident: std::cell::OnceCell<mpsc::UnboundedSender<crate::resident_auto_stop::Input>>,
     name: String,
     who: crate::audit::Who,
     emit: Emit,
@@ -1094,6 +1098,20 @@ impl Port {
             fields,
             write: |line| println!("{line}"),
         });
+        // the resident's own writes carry an authority and are its own
+        let watch = match (&command, self.resident.get()) {
+            (Command::PlaceOrders { orders, .. }, Some(resident)) if authority.is_none() => {
+                let resident = resident.clone();
+                crate::resident_auto_stop::watch_whole_orders(
+                    &self.who.venue,
+                    orders,
+                    move |input| {
+                        let _ = resident.send(input);
+                    },
+                )
+            }
+            _ => None,
+        };
         let id = command.completion_id();
         let (tx, rx) = oneshot::channel();
         if let Some(id) = id {
@@ -1126,6 +1144,14 @@ impl Port {
                     None => Ok("null".into()),
                 }
             };
+            if let Some(watch) = watch {
+                match &result {
+                    Ok(ids) => watch.answered(&serde_json::from_str(ids).unwrap_or_default()),
+                    // `settle` drops a rejection's kept orders here, so only this proves nothing rests
+                    Err(error) if error.outcome == Some(Outcome::NotSent) => watch.had_no_effect(),
+                    Err(_) => {}
+                }
+            }
             if let Some(audit) = audit {
                 audit.settled(crate::audit::venue_result(&result));
             }
@@ -1837,6 +1863,7 @@ pub(crate) async fn run_with_identity(
         next: Cell::new(0),
         pending: RefCell::default(),
         resident_commands: RefCell::default(),
+        resident: Default::default(),
         name: name.clone(),
         who: who.clone(),
         emit,
@@ -1966,7 +1993,20 @@ pub(crate) async fn run_with_identity(
             }),
             resident_stopped.clone(),
             resident_marker(&port),
+            {
+                use safe_cex_enforced_risk::host::maintainer::Connection;
+                let handle = handle.clone();
+                Box::new(move || {
+                    let now = crate::accounts::now_ms();
+                    let summary = handle.socket_health().summary(now);
+                    Connection {
+                        connected: summary.private_initialized,
+                        closes: summary.private.close_count_total.into(),
+                    }
+                })
+            },
         );
+        let _ = port.resident.set(tx.clone());
         let account = name.clone();
         cx.spawn(async move {
             use futures_util::FutureExt;
@@ -2370,10 +2410,7 @@ pub(crate) async fn run_with_identity(
                                 Err(serde_json::json!({"message": done["warning"], "outcome": "unknown"})),
                             outcome => outcome,
                         };
-                        let audit = match &outcome {
-                            Ok(_) => Value::from("ok"),
-                            Err(error) => error["message"].clone(),
-                        };
+                        let audit = nuke_audit(mode, &outcome);
                         crate::audit::log(&who, "callMethod", &crate::audit::algo_op("nuke", &Value::from(mode).to_string()), audit);
                         if let Some(receipt) = action { receipt.finish(outcome); return; }
                         let data = match outcome {
@@ -2415,6 +2452,7 @@ pub(crate) async fn run_with_identity(
                 Some(AlgoInput::RiskPolicy(delivery)) => {
                     tell_resident(crate::resident_auto_stop::Input::Deliver(delivery));
                 }
+                Some(AlgoInput::WholeOrders(input)) => tell_resident(input),
                 Some(AlgoInput::AutoStopHolders) => {
                     tell_resident(crate::resident_auto_stop::Input::Joined);
                 }
@@ -2679,6 +2717,21 @@ impl Drop for Unmark {
     }
 }
 
+/// What a nuke's audit line records: `ok`, or the scrubbed text of what went wrong.
+fn nuke_audit(mode: &str, outcome: &Result<Value, Value>) -> Value {
+    let text = match outcome {
+        // The browser's own reply carries this as a warning.
+        Ok(done) if mode == "algos" => &done["warning"],
+        Ok(_) => &Value::Null,
+        Err(error) => &error["message"],
+    };
+    match (text.as_str(), outcome) {
+        (Some(text), _) => safe_cex_engine::diagnostic::scrub(text).into(),
+        (None, Ok(_)) => "ok".into(),
+        (None, Err(_)) => text.clone(),
+    }
+}
+
 /// A chase's or TWAP's own end: without it a page reads the vanished row as lost.
 fn is_algo_end(op: &str) -> bool {
     matches!(op, "chaser:complete" | "twap:complete")
@@ -2739,6 +2792,7 @@ mod tests {
             next: Cell::new(0),
             pending: RefCell::default(),
             resident_commands: RefCell::default(),
+            resident: Default::default(),
             name: "main".into(),
             who: crate::audit::Who {
                 user: "A".into(),
@@ -2798,6 +2852,10 @@ mod tests {
                         Box::new(|_| {}),
                         Rc::new(Cell::new(false)),
                         resident_marker(&port),
+                        Box::new(|| safe_cex_enforced_risk::host::maintainer::Connection {
+                            connected: true,
+                            closes: 0,
+                        }),
                     );
                     let (tx, rx) = mpsc::unbounded_channel();
                     tokio::task::spawn_local(resident.run(rx));
@@ -2986,6 +3044,56 @@ mod tests {
             .await;
     }
 
+    /// TEAL-1060: a script's whole take profit on WOO is told to the resident before it goes out,
+    /// then the ids its answer names, or none when it failed. The resident's own writes are not.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_port_tells_the_resident_of_a_take_profit_and_its_answer() {
+        use crate::resident_auto_stop::{Input, WholeOrdersAnswer};
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (account, _inbox) = test_account();
+                let mut port = test_port(&account);
+                port.who.venue = "woo".into();
+                let (tell, mut told) = mpsc::unbounded_channel();
+                port.resident.set(tell).unwrap();
+                let place = |command| Command::PlaceOrders {
+                    command,
+                    orders: vec![
+                        serde_json::from_value(json!({"symbol":"BTCUSDT","type":"take_profit_market","side":"sell","amount":0.0,"price":70000.0}))
+                            .unwrap(),
+                    ],
+                };
+                let placed = WholeOrdersAnswer::Placed(vec!["88".into(), "89".into()]);
+                for (id, outcome, expected) in [
+                    (1, json!({"result":"[\"88\",\"89\"]"}), placed),
+                    (2, json!({"error":"refused","detail":{"outcome":"notSent"}}), WholeOrdersAnswer::NoEffect),
+                    (3, json!({"error":"refused","detail":{"outcome":"rejected"}}), WholeOrdersAnswer::Unknown),
+                ] {
+                    let sent = port.dispatch_command(place(id), false, None, None);
+                    let Input::WholeOrdersSent(key, orders) = told.try_recv().unwrap() else {
+                        panic!("told before it is sent");
+                    };
+                    assert_eq!(orders[0].symbol, "BTCUSDT");
+                    let mut answer = outcome;
+                    answer["type"] = "done".into();
+                    answer["command"] = id.into();
+                    port.settle(&answer);
+                    let _ = sent.await;
+                    let Input::WholeOrdersAnswered(answered, heard) = told.try_recv().unwrap()
+                    else {
+                        panic!("told of the answer");
+                    };
+                    assert_eq!((answered, heard), (key, expected));
+                }
+                let own: safe_cex_engine::CommandAuthority =
+                    Arc::new(|| Some(Box::new(()) as safe_cex_engine::AuthorityGuard));
+                drop(port.dispatch_command(place(4), false, Some(own), None));
+                assert!(told.try_recv().is_err(), "the resident's own write");
+                account.handle.dispose();
+            })
+            .await;
+    }
+
     /// TEAL-872 (Claude r1): the algo port hands a command's host authority to the account with
     /// it, so a placement whose authority already ended is never handled; its control is.
     #[tokio::test(flavor = "current_thread")]
@@ -3014,6 +3122,7 @@ mod tests {
                     next: Cell::new(0),
                     pending: RefCell::default(),
                     resident_commands: RefCell::default(),
+                    resident: Default::default(),
                     name: "main".into(),
                     who: crate::audit::Who {
                         user: "A".into(),
