@@ -284,6 +284,8 @@
     "notificationWebPushBlocked": "Notifications are blocked for this site. Re-enable them in your browser settings, then reload.",
     "notificationWebPushOffHere": "Push is not turned on in this browser yet.",
     "notificationWebPushTurnOnHere": "Turn on in this browser",
+    "notificationWebPushOnHere": "Push is turned on in this browser.",
+    "notificationWebPushTurnOffHere": "Turn off in this browser",
     "notificationDesktopOff": "Off",
     "notificationDesktopAlways": "Always",
     "notificationDesktopUnfocused": "When the app is not focused",
