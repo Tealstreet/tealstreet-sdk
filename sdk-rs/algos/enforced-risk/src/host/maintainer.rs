@@ -560,38 +560,6 @@ pub fn waits_for_balance(
     open != Some(true) || !frozen.is_some_and(is_positive_finite)
 }
 
-/// TS: isOwnedStopLimit. Any own exit-side trigger order that closes, on the loss side of
-/// `reference`, carrying a limit.
-// ports JS `!(a > b)`, which NaN satisfies; the arguments are the TS closure's captures
-#[allow(clippy::neg_cmp_op_on_partial_ord, clippy::too_many_arguments)]
-fn is_owned_stop_limit(
-    state: &AutoStopState,
-    order: &Order,
-    orders: &[Rc<Order>],
-    account: &str,
-    symbol: &str,
-    side: PositionSide,
-    reference: Option<f64>,
-    now: f64,
-) -> bool {
-    let limit = order
-        .extra
-        .as_ref()
-        .and_then(|extra| extra.conditional_order_price);
-    order.symbol == symbol
-        && state.owns_auto_stop(order, orders, account, now)
-        && order.side == stop_side(side)
-        && order.order_type != OrderType::Limit
-        && order.order_type != OrderType::Market
-        && (order.reduce_only || order.close == Some(true) || order.amount == 0.0)
-        && limit.is_some_and(is_positive_finite)
-        && (!(order.price > 0.0)
-            || reference.is_none_or(|reference| match side {
-                PositionSide::Long => order.price < reference,
-                PositionSide::Short => order.price > reference,
-            }))
-}
-
 fn price_of_opening(opening: AutoStopOpening) -> AutoStopOrRefused {
     match opening {
         AutoStopOpening::Price(at) => AutoStopOrRefused::Price(AutoStopAt {
@@ -2333,7 +2301,7 @@ impl SidePass {
         }
         match &plan.result {
             AutoStopOrRefused::None(none) => {
-                let reason = self.warn_none(ctx, &plan, none.reason);
+                let reason = self.warn_none(ctx, none.reason);
                 ctx.maintainer.record_protection(
                     ctx.state,
                     &k,
@@ -2360,40 +2328,20 @@ impl SidePass {
     fn warn_none(
         &self,
         ctx: &mut PassContext<'_, '_>,
-        plan: &SidePlan,
         reason: AutoStopNoneReason,
     ) -> AutoStopRefusalReason {
-        let (account, symbol, side) = (self.account.as_str(), self.symbol.as_str(), self.side);
+        let (symbol, side) = (self.symbol.as_str(), self.side);
         let orders = ctx.view.orders;
-        let state = &*ctx.state;
         let now = ctx.now;
-        let owned_stop_limit = |o: &Order| {
-            is_owned_stop_limit(state, o, orders, account, symbol, side, plan.reference, now)
-        };
-        // a core from before SDK TEAL-614 answers `unknown`: priced without the stop-limit, a price
-        // means cancelling it helps
-        let effective = if reason == AutoStopNoneReason::Unknown
-            && plan.book.orders.iter().any(|o| owned_stop_limit(o))
-        {
-            let mut book = plan.book.clone();
-            book.orders.retain(|o| !owned_stop_limit(o));
-            ctx.pricing.auto_stop_price(&book, side, &plan.options)
-        } else {
-            plan.result.clone()
-        };
-        let effective_reason = match &effective {
-            AutoStopOrRefused::None(none) => AutoStopRefusalReason::from(none.reason),
-            _ => AutoStopRefusalReason::StopLimit,
-        };
-        let stop_limit = effective_reason == AutoStopRefusalReason::StopLimit;
+        let refusal = AutoStopRefusalReason::from(reason);
         // a trader's stop is kept too: auto stop loss never touches it (TEAL-645)
         let has_stop = orders
             .iter()
             .any(|o| is_working(o) && is_loss_stop_for(o, symbol, side));
-        let message = if stop_limit {
+        let message = if reason == AutoStopNoneReason::StopLimit {
             Some(messages::auto_stop_limit_cancel(symbol, side))
         } else {
-            none_warning(effective_reason, has_stop)
+            none_warning(refusal, has_stop)
                 .map(|message| messages::side_message(symbol, side, message))
         };
         match message {
@@ -2401,7 +2349,7 @@ impl SidePass {
             None if reason == AutoStopNoneReason::Flat => ctx.maintainer.clear_warning(&self.m),
             None => {}
         }
-        effective_reason
+        refusal
     }
 
     /// TS applySide's `fresh`: the plan as it is now, while auto stop loss still runs there.
