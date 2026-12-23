@@ -148,6 +148,7 @@ import { getCliTranspile } from './bun-transpile';
 import { parseScriptInvocation } from './script-dispatcher';
 import { BRAND } from './brand';
 import { onTerminalGone, stopOnce } from './broken-pipe';
+import { endReplSession, endReplSessionOnClose, isReplExitCommand, setReplSessionStop } from './repl-session-end';
 
 const adapter = createStandalonePlatformAdapter();
 /**
@@ -413,7 +414,7 @@ export function recreateReadline(): void {
       appendToHistory(trimmedLine);
       commandQueue = enqueueSessionWork(
         commandQueue,
-        () => processCommand(trimmedLine),
+        () => (isReplExitCommand(trimmedLine) ? sayGoodbyeAndEnd() : processCommand(trimmedLine)),
         (message) => adapter.printInfo(message),
       ).catch((error) => {
         if (!(error instanceof StorageSessionCancelledError)) console.error(error);
@@ -425,19 +426,22 @@ export function recreateReadline(): void {
     });
   });
 
-  newRl.on('close', () => {
-    // Skip if we're recreating readline (not a real close)
-    if (isRecreatingReadline) return;
-
-    if (stopMonitorFn) {
-      stopMonitorFn();
-    }
-    originalConsoleLog('\nGoodbye!');
-    process.exit(0);
-  });
+  endReplSessionOnClose(
+    newRl,
+    () => isRecreatingReadline,
+    () => {
+      if (stopMonitorFn) stopMonitorFn();
+      originalConsoleLog('\nGoodbye!');
+    },
+  );
 
   newRl.prompt();
 }
+
+const sayGoodbyeAndEnd = (): Promise<void> => {
+  adapter.printInfo('Goodbye!');
+  return endReplSession();
+};
 
 /**
  * Start watch account mode - continuously display positions and orders
@@ -2632,6 +2636,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
     await exchangeManager.stopAll();
   });
   onTerminalGone(stopSession);
+  setReplSessionStop(stopSession);
 
   rl.on('line', (line) => {
     const command = line.trim();
@@ -2648,11 +2653,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
     commandQueue = enqueueSessionWork(
       commandQueue,
       async () => {
-        if (command === 'exit' || command === 'quit') {
-          adapter.printInfo('Goodbye!');
-          await stopSession();
-          process.exit(0);
-        }
+        if (isReplExitCommand(command)) return sayGoodbyeAndEnd();
 
         // Process command
         await processCommand(command);
@@ -2675,12 +2676,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
     });
   });
 
-  rl.on('close', async () => {
-    // Skip if we're recreating readline (not a real close)
-    if (isRecreatingReadline) return;
-    await stopSession();
-    process.exit(0);
-  });
+  endReplSessionOnClose(rl, () => isRecreatingReadline);
 }
 
 // Execute a single command and exit

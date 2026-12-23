@@ -7,16 +7,20 @@ import { afterEach, expect, it } from 'vitest';
 // TEALSTREET-CLI-A/B end to end, in a real pty: Python's `pty` drives it because Node has none.
 const hasPython = spawnSync('python3', ['-c', 'import pty'], { encoding: 'utf8' }).status === 0;
 
-// Starts the fixture on a pty; `crash` keeps the terminal open, every other mode closes it and
-// sends SIGHUP twice. `gnu-nohup` runs it under the system nohup, which also moves stdin off the
-// terminal; `bsd-nohup` does what macOS nohup does instead: ignore SIGHUP and redirect only
-// stdout and stderr, leaving stdin on the terminal. Prints the fixture's exit code.
+// Starts the fixture on a pty; `crash` keeps the terminal open, `watch-exit` types `exit` into it,
+// `watch-eof` types Ctrl+D, every other mode closes it and sends SIGHUP twice. `gnu-nohup` runs it under the system nohup,
+// which also moves stdin off the terminal; `bsd-nohup` does what macOS nohup does instead: ignore
+// SIGHUP and redirect only stdout and stderr, leaving stdin on the terminal, and both note in the
+// log when the hangup went out. Prints the fixture's exit code.
 const DRIVER = String.raw`
 import os, pty, select, signal, sys, time
 fixture, log, mode = sys.argv[1:4]
 pid, fd = pty.fork()
 if pid == 0:
     os.chdir(os.path.dirname(log))
+    os.environ['HOME'] = os.path.dirname(log)
+    if mode.startswith('watch-'):
+        os.execvp('bun', ['bun', fixture, log, 'watch'])
     if mode == 'gnu-nohup':
         os.execvp('nohup', ['nohup', 'bun', fixture, log, 'detached'])
     if mode == 'bsd-nohup':
@@ -40,9 +44,15 @@ deadline = time.time() + 15
 while not ready() and time.time() < deadline:
     drain(0.05)
 drain(0.2)
-if mode != 'crash':
+if mode == 'watch-exit':
+    os.write(fd, b'exit\r')
+if mode == 'watch-eof':
+    os.write(fd, b'\x04')
+if mode not in ('crash', 'watch-exit', 'watch-eof'):
     os.close(fd)
     os.kill(pid, signal.SIGHUP)
+    if mode.endswith('nohup'):
+        open(log, 'a').write('hung-up\n')
     time.sleep(0.1)
     try:
         os.kill(pid, signal.SIGHUP)
@@ -64,7 +74,9 @@ afterEach(() => {
   dir = undefined;
 });
 
-const run = (mode: 'hangup' | 'crash' | 'gnu-nohup' | 'bsd-nohup') => {
+type Mode = 'hangup' | 'crash' | 'gnu-nohup' | 'bsd-nohup' | 'watch-hangup' | 'watch-exit' | 'watch-eof';
+
+const run = (mode: Mode) => {
   dir = mkdtempSync(join(tmpdir(), 'terminal-gone-'));
   const log = join(dir, 'log');
   const result = spawnSync(
@@ -115,7 +127,28 @@ it.skipIf(!hasPython).each(['gnu-nohup', 'bsd-nohup'] as const)(
   (mode) => {
     const { status, lines } = run(mode);
     expect(status).toBe(0);
-    expect(lines).toEqual(['ready', 'finished', 'exit 0']);
+    // `hung-up` before `finished`: the run outlived the hangup rather than ending before it.
+    expect(lines).toEqual(['ready', 'hung-up', 'finished', 'exit 0']);
+  },
+  40_000,
+);
+
+// The readline the REPL rebuilds after a watch screen ends the session through the same stop:
+// it used to exit at once on close (`watch-eof`) and ignore `exit` (review on #4560). Bun destroys
+// stdin on a hangup rather than ending it, so there the readline never closes; `watch-hangup`
+// pins that the hangup's own stop still runs to the end.
+it.skipIf(!hasPython).each(['watch-hangup', 'watch-exit', 'watch-eof'] as const)(
+  'stops the chase once and exits once after a watch screen, on %s',
+  (mode) => {
+    const { status, lines } = run(mode);
+    expect(status).toBe(0);
+    expect(lines.filter((line) => line.startsWith('sentry-event'))).toEqual([]);
+    expect(lines.filter((line) => line !== 'terminal-error')).toEqual([
+      'ready',
+      'chase-stopping',
+      'chase-stopped',
+      'exit 0',
+    ]);
   },
   40_000,
 );

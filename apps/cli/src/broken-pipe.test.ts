@@ -97,7 +97,7 @@ describe('a terminal that went away', () => {
     const exits: number[] = [];
     const hangups: boolean[] = [];
     endQuietlyOnClosedOutput(
-      (hangup) => (hangups.push(hangup), 0),
+      (terminalGone) => (hangups.push(terminalGone), 0),
       [],
       (code) => void exits.push(code),
       signals,
@@ -109,9 +109,23 @@ describe('a terminal that went away', () => {
     signals.emit('SIGHUP');
     expect(signals.listenerCount('SIGHUP')).toBe(1);
     await vi.waitFor(() => expect(exits).toEqual([0]));
-    // The run's code is told a hangup ended it, so an unfinished --json run can exit 129.
+    // The run's code is told the terminal ended it, so an unfinished --json run can exit 129.
     expect(hangups).toEqual([true]);
     expect(stop).toHaveBeenCalledTimes(1);
+  });
+
+  it('tells the run’s code a write EIO ended it, and a closed pipe did not', async () => {
+    const stdout = new EventEmitter();
+    const seen: boolean[] = [];
+    endQuietlyOnClosedOutput(
+      (terminalGone) => (seen.push(terminalGone), 0),
+      [stdout],
+      () => {},
+      new EventEmitter(),
+    );
+    stdout.emit('error', errno('EPIPE'));
+    stdout.emit('error', eio());
+    await vi.waitFor(() => expect(seen).toEqual([false, true]));
   });
 
   it('leaves a run without a terminal to the inherited SIGHUP action, as nohup sets it', () => {

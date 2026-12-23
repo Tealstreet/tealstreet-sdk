@@ -1,5 +1,6 @@
 // Run by terminal-gone.test.ts inside a real pty: a chase is running when its terminal hangs up.
 // `detached` is a recorder or daemon started under nohup: it reads no stdin and outlives the hangup.
+// `watch` is the REPL after a watch screen: the real WatchMode, then the real recreateReadline.
 // The stub transport keeps every event local, so nothing reaches Sentry.
 import { appendFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
@@ -11,7 +12,10 @@ import {
   onTerminalGone,
   stopOnce,
 } from './broken-pipe';
+import { recreateReadline } from './repl';
+import { endReplSessionOnClose, setReplSessionStop } from './repl-session-end';
 import { captureCliError, cliSentryOptions, flushCliSentry } from './sentry';
+import { WatchMode } from './utils/watch-mode';
 
 const [logPath, mode] = process.argv.slice(2);
 const log = (line: string) => appendFileSync(logPath, `${line}\n`);
@@ -62,6 +66,25 @@ if (mode === 'detached') {
     }
   };
   work();
+} else if (mode === 'watch') {
+  // startRepl's readline and stop, a watch screen of the chase, then the readline the REPL rebuilds.
+  setReplSessionStop(stopChase);
+  let replacing = false;
+  const first = createInterface({ input: process.stdin, output: process.stdout });
+  endReplSessionOnClose(first, () => replacing);
+  const watch = new WatchMode({
+    mode: 'repl',
+    onCleanup: () => {
+      replacing = true;
+      first.close();
+      replacing = false;
+      recreateReadline();
+      log('ready');
+    },
+  });
+  watch.enter();
+  watch.render('chasing');
+  setTimeout(() => watch.exit(), 200);
 } else {
   // The REPL's readline close, which EOF on a hung-up pty fires too, awaits the same stop.
   createInterface({ input: process.stdin }).on('close', async () => {
@@ -80,4 +103,4 @@ if (mode === 'detached') {
   render();
 }
 if (mode === 'crash') setTimeout(() => void (null as unknown as { boom(): void }).boom(), 100);
-log('ready');
+if (mode !== 'watch') log('ready');
