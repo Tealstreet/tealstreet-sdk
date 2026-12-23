@@ -910,6 +910,57 @@ fn an_order_with_the_traders_own_stop_is_held_by_its_tighten_too() {
     }
 }
 
+// TS (NX): "gives an order's own stop as the reason where that is what blocks"
+#[test]
+fn an_order_its_own_stop_refuses_never_names_the_venue() {
+    let candidate = Candidate {
+        attached_stop: Some(20_000.0),
+        ..market_buy(44_535.0, 0.136)
+    };
+    for shape in [
+        AttachedShape::Row,
+        AttachedShape::EntryOnly,
+        AttachedShape::Separate,
+    ] {
+        let book = attached_book(shape);
+        let decide = |venue| {
+            decide_enforced_risk_opening(
+                &state(),
+                &book,
+                &candidate,
+                GateMode::Cap,
+                false,
+                OpeningOptions {
+                    preview: true,
+                    exchange_name: Some(venue),
+                    own_stop_under_auto: true,
+                    ..options()
+                },
+                &[],
+                T0,
+            )
+        };
+        for venue in ["hyperliquid", "bitrue"] {
+            let decided = decide(venue);
+            let OpeningDecision::Decision {
+                outcome: Outcome::NotSent(refused),
+                ..
+            } = &decided
+            else {
+                panic!("{shape:?} on {venue}: {decided:?}");
+            };
+            let OpeningDecision::Decision {
+                outcome: Outcome::NotSent(movable),
+                ..
+            } = decide("kucoin")
+            else {
+                panic!("{shape:?} on kucoin");
+            };
+            assert_eq!(refused.message, movable.message, "{shape:?} on {venue}");
+        }
+    }
+}
+
 // TS: AUTO_STOP_REFUSALS — what keeps the stop from sitting nearer (TEAL-736)
 #[test]
 fn names_what_keeps_the_stop_from_sitting_nearer() {

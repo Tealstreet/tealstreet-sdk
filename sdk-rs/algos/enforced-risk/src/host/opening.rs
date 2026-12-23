@@ -510,14 +510,24 @@ pub fn decide_enforced_risk_opening(
     {
         return decided;
     }
+    let shown = with_reserved_stops_shown(book, &entries);
+    // an order with the trader's own stop is sent with it: once the side's stops moved, the gate
+    // decides it at that stop
+    let (movable_book, own_stop) = match priced {
+        Some(price) if own_stop_under_auto => (
+            tightened_book(state, &shown, account, side, price, None, now),
+            true,
+        ),
+        _ => (shown, false),
+    };
     let if_movable = decide_opening(
         state,
-        &with_reserved_stops_shown(book, &entries),
+        &movable_book,
         candidate,
         mode,
-        true,
+        !own_stop,
         OpeningOptions {
-            preview: true,
+            preview: !own_stop,
             account,
             exchange_name: None,
             own_stop_under_auto: false,

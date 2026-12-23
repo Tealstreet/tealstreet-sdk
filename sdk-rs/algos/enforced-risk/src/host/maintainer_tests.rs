@@ -1655,12 +1655,10 @@ fn a_tighten_that_needs_an_attached_stop_moved_writes_nothing() {
             world.set_orders(orders.clone());
             let before = world.orders.clone();
             let result = tighten(&mut world, exchange);
-            let Some(TightenResult::Failed(message)) = result else {
-                panic!("{exchange}: {result:?}");
-            };
             assert_eq!(
-                message,
-                Param::from(messages::auto_attached_move_unsupported())
+                result,
+                Some(TightenResult::AttachedMoveHeld { moved_one: false }),
+                "{exchange}"
             );
             assert!(world.sent.is_empty(), "{exchange}: {:?}", world.sent);
             assert_eq!(world.orders, before);
@@ -1673,6 +1671,40 @@ fn a_tighten_that_needs_an_attached_stop_moved_writes_nothing() {
             tighten(&mut world, exchange),
             Some(TightenResult::Done)
         ));
+        assert_eq!(writes(&world), ["place", "cancel"], "{exchange}");
+    }
+}
+
+// NX: "never says the stop is unchanged once one was replaced and the price then passed an attached stop"
+#[test]
+fn a_tighten_held_after_a_stop_moved_says_one_did() {
+    for exchange in ["hyperliquid", "bitrue"] {
+        let mut world = World::new();
+        world.exchange = exchange.into();
+        world.set_orders(vec![sized("a", 0.5, 57_000.0), sized("b", 0.5, 57_000.0)]);
+        let mut accepts = std::mem::replace(&mut world.venue, Box::new(refused_by_venue));
+        // an own entry rests with the first replacement, its attached stop looser than the price
+        world.venue = Box::new(move |action, orders| {
+            let result = accepts(action, orders);
+            if !orders.iter().any(|o| o.id == "entry") {
+                orders.push(Rc::new(Order {
+                    order_type: OrderType::Limit,
+                    side: OrderSide::Buy,
+                    price: 59_500.0,
+                    amount: 0.01,
+                    remaining: 0.01,
+                    reduce_only: false,
+                    stop_loss: Some(57_000.0),
+                    ..stop("entry", 0.0)
+                }));
+            }
+            result
+        });
+        assert_eq!(
+            tighten(&mut world, exchange),
+            Some(TightenResult::AttachedMoveHeld { moved_one: true }),
+            "{exchange}"
+        );
         assert_eq!(writes(&world), ["place", "cancel"], "{exchange}");
     }
 }

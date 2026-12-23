@@ -157,7 +157,9 @@ survive as attached. `tighten_needs_attached_move` is the one question: a looser
 entry whose own row shows a looser stop. `SidePass::tighten` asks it before its first write, and again on each
 re-planned price, so a refused order never leaves the position's stop moved. `decide_enforced_risk_opening` asks the
 same for a preview. It answers `AttachedStop` only where the same order goes through once those stops could move;
-otherwise the reason is what refuses it there (the trader's stop, the minimum distance). A Hyperliquid attached stop is
+otherwise the reason is what refuses it there (the trader's stop, the minimum distance). An order with
+its own stop is decided again at that stop (`own_stop_under_auto`), as the gate would. A tighten held after a stop
+already moved answers `AttachedMoveHeld { moved_one: true }`, so its refusal never says the stop is unchanged. A Hyperliquid attached stop is
 a row with no parent, so only the entry's reservation knows the bracket (`with_reserved_stops_shown`). The
 `web.attachedStop` parity family draws every shape on both venues and fails if it stops reaching a named venue.
 

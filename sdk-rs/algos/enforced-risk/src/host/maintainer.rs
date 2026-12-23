@@ -1615,6 +1615,10 @@ enum PassError {
     Move(Param),
     /// TS OldStopKeptError, worded `autoCancelFailed`.
     OldStopKept(Param),
+    /// TS AttachedMoveHeldError (TEAL-1004), thrown only in a tighten; `moved_one` once a stop moved.
+    AttachedMoveHeld {
+        moved_one: bool,
+    },
     Retired,
 }
 
@@ -1683,6 +1687,13 @@ pub enum TightenResult {
     Done,
     /// The opening is refused with `messages::auto_tighten_failed` of this venue reason.
     Failed(Param),
+    /// The venue cannot move an entry's attached stop (TEAL-1004). The opening is refused with what
+    /// `decide_enforced_risk_opening` previews for it, the order's own stop included. Only where that
+    /// is `AttachedStop` and a stop already moved is it `messages::auto_moving` instead, since that
+    /// refusal says the stop is unchanged.
+    AttachedMoveHeld {
+        moved_one: bool,
+    },
     Retired,
 }
 
@@ -2527,9 +2538,9 @@ impl SidePass {
                 ctx.now,
             )
         {
-            return Err(PassError::Move(
-                messages::auto_attached_move_unsupported().into(),
-            ));
+            return Err(PassError::AttachedMoveHeld {
+                moved_one: !self.replaced.is_empty(),
+            });
         }
         Ok(())
     }
@@ -3283,6 +3294,10 @@ impl SidePass {
         if self.tighten.is_some() {
             let result = match outcome {
                 Err(PassError::Retired) => TightenResult::Retired,
+                // worded, warned and recorded by the caller, which has the order
+                Err(PassError::AttachedMoveHeld { moved_one }) => {
+                    TightenResult::AttachedMoveHeld { moved_one }
+                }
                 Err(PassError::Move(message) | PassError::OldStopKept(message)) => {
                     ctx.maintainer.warn_once(
                         &m,
@@ -3328,7 +3343,8 @@ impl SidePass {
                 .record_protection(&self.k, &m, &view, None, now),
         }
         match outcome {
-            Err(PassError::Retired) => {}
+            // only a tighten is held, and it returned above
+            Err(PassError::Retired | PassError::AttachedMoveHeld { .. }) => {}
             Err(PassError::OldStopKept(message)) => ctx.maintainer.warn_once(
                 &m,
                 messages::auto_cancel_failed(&self.symbol, side, price, Param::reason(message)),

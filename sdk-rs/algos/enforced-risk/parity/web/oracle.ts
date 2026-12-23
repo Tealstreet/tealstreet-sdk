@@ -359,7 +359,7 @@ const attachedCase = (rng: Rng) => {
     ...(rng.chance(0.15) ? [row('theirStop', false, { price: away(distance * 2), amount: held })] : []),
     ...(rng.chance(0.15) ? [entry('theirs', false, { stopLoss: away(distance * 2), amount: lot })] : []),
   ];
-  const own = rng.chance(0.15);
+  const own = rng.chance(0.25);
   const maxLoss = { kind: 'amount', value: loss * rng.range(1.01, 1.3) };
   const size = rng.int(1, 20) * lot;
   return drawn({
@@ -405,7 +405,7 @@ const attachedCase = (rng: Rng) => {
     candidate: {
       side: entrySide(side),
       legs: [{ price: scene.center, nativeSize: size, marketFilled: true }],
-      ...(own ? { attachedStop: away(distance * 0.5) } : {}),
+      ...(own ? { attachedStop: away(distance * rng.pick([0.5, 3, 12])) } : {}),
     },
     gateMode: rng.pick(['cap', 'cap', 'refuse']),
     autoStopLoss: !own,
