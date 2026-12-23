@@ -7,7 +7,8 @@ use std::rc::Rc;
 use serde_json::{Value, json};
 
 use super::maintainer::{
-    Action, Event, MaintainerState, PassContext, PassStep, Pricing, SendResult, SidePass, StoreView,
+    Action, AmountLimits, Event, MaintainerState, PassContext, PassStep, Pricing, SendResult,
+    SidePass, StoreView,
 };
 use super::state::{AutoStopState, HostPosition};
 use crate::currency::RiskCurrencyContext;
@@ -278,6 +279,8 @@ pub struct World {
     pub positions_complete: bool,
     pub balance_loaded: bool,
     pub market: Market,
+    pub amount_limits: AmountLimits,
+    pub orders_stale: bool,
     pub pricing: FixedPrice,
     pub settings_current: bool,
     pub now: f64,
@@ -308,6 +311,8 @@ impl World {
             positions_complete: true,
             balance_loaded: true,
             market: market(),
+            amount_limits: AmountLimits::default(),
+            orders_stale: false,
             pricing: FixedPrice {
                 price: Cell::new(58_000.0),
                 clamped: Cell::new(false),
@@ -357,9 +362,10 @@ impl World {
             balance_loaded: self.balance_loaded,
             positions_complete: self.positions_complete,
             orders_loaded: true,
-            orders_stale: false,
+            orders_stale: self.orders_stale,
             account_orders_read_at: None,
             market: Some(&self.market),
+            amount_limits: self.amount_limits,
             live_book: Some(&book),
             remaining_native: &remaining_native,
         };
