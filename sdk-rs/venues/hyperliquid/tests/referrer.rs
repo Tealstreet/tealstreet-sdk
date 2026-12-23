@@ -170,6 +170,33 @@ impl Account {
         self.pump();
     }
 
+    /// Fires each timer set so far that is due by `until`, once and in order.
+    fn fire_timers(&mut self, until: f64) {
+        let mut fired = std::collections::HashSet::new();
+        loop {
+            let next = self
+                .actions
+                .iter()
+                .filter_map(|action| match action {
+                    Action::SetTimer { timer, at_ms }
+                        if *at_ms <= until && !fired.contains(timer) =>
+                    {
+                        Some((*timer, *at_ms))
+                    }
+                    _ => None,
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            let Some((timer, at)) = next else {
+                self.now = self.now.max(until);
+                return;
+            };
+            fired.insert(timer);
+            self.now = self.now.max(at);
+            self.engine.handle(self.now, Event::TimerFired { timer });
+            self.pump();
+        }
+    }
+
     fn answer_write(&mut self, status: u16, body: &str) {
         let write = self.writes.last().cloned().expect("an exchange write");
         self.now += 1.0;
@@ -351,6 +378,53 @@ fn a_user_order_at_startup_is_never_queued_behind_the_referral_write() {
     account.ensure_quiet(9);
     assert_eq!(account.writes.len(), 2);
     assert_eq!(action(&account.writes[1])["type"], "setReferrer");
+}
+
+/// Once out, the referral write holds the trade queue, so it has its own 2 s bound: a
+/// user order placed behind a write HL never answers goes out once that bound passes.
+#[test]
+fn a_user_order_behind_an_unanswered_referral_write_waits_only_its_short_bound() {
+    const BOUND_MS: f64 = 2_000.0;
+    let mut account = Account::start(Account::main(), UNREFERRED);
+    account.ensure_quiet(7);
+    assert_eq!(account.writes.len(), 1);
+    let sent_at = account.now;
+    assert_eq!(account.writes[0].timeout_ms, Some(BOUND_MS as u32));
+    account.place(1);
+    assert_eq!(
+        account.writes.len(),
+        1,
+        "the order waits behind the referral write"
+    );
+    account.fire_timers(sent_at + BOUND_MS - 1.0);
+    assert_eq!(
+        account.writes.len(),
+        1,
+        "still within the referral write's bound"
+    );
+    assert!(account.failed(7).is_none());
+    // The bound passes with no answer: the write is unproven and the order goes out.
+    account.fire_timers(sent_at + BOUND_MS + 1_000.0);
+    let error = account
+        .failed(7)
+        .expect("the unanswered write fails at its bound");
+    assert_ne!(error.outcome, Some(Outcome::Rejected));
+    account.assert_silent();
+    assert!(account.logs("referrer.unset").is_empty());
+    assert_eq!(
+        account.writes.len(),
+        2,
+        "the user's order goes out after the bound"
+    );
+    assert_eq!(action(&account.writes[1])["type"], "order");
+    assert_eq!(account.writes[1].timeout_ms, Some(20_000));
+    assert_eq!(account.ensure_quiet(8).as_deref(), Some(r#""skipped""#));
+    let referrals = account
+        .writes
+        .iter()
+        .filter(|write| action(write)["type"] == "setReferrer")
+        .count();
+    assert_eq!(referrals, 1, "never resent");
 }
 
 #[test]
