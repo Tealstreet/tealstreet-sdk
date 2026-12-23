@@ -1,7 +1,7 @@
 //! Concurrent one-shot market slices; account credits are checked before release.
 use crate::placement::{Placement, n, prepare_order};
 use crate::{Host, call_outcome, message_of, resolve, rows};
-use safe_cex_engine::bracket_link::UNCONFIRMED_ORDER;
+use safe_cex_engine::error::UNCONFIRMED_ORDER;
 use serde_json::{Map, Value, json};
 pub(crate) fn prepare(
     symbol: &str,
