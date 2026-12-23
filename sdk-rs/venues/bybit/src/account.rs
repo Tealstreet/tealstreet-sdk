@@ -2213,6 +2213,11 @@ impl BybitLinear {
         if self.account.orders.is_some() {
             return;
         }
+        // An earlier read that was dropped leaves labels to correct on rows never stored.
+        let store = &cx.store;
+        self.account
+            .unpriced_tpsl
+            .retain(|id| store.order(id).is_some());
         self.account.orders_generation += 1;
         let generation = self.account.orders_generation;
         let coins = self.settle_coins();

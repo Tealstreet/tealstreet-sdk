@@ -113,6 +113,7 @@ fn unstreamed(
     (engine, commands, said)
 }
 
+#[cfg(feature = "algos-exec")]
 fn exec(command: &str) -> String {
     serde_json::json!({"symbol": "BTCUSDT", "command": command, "reqId": "r"}).to_string()
 }
@@ -141,6 +142,7 @@ fn placed(commands: &RefCell<Vec<Command>>) -> Vec<(OrderType, Option<f64>, Opti
 
 /// TEAL-943: the stored 100.25 is up to 30 s old and the market is at 200.
 #[test]
+#[cfg(feature = "algos-exec")]
 fn every_exec_command_prices_an_unstreamed_symbol_from_a_fresh_read() {
     use OrderType::{Limit, Market, StopLoss, TrailingStopLoss};
     let mut wrong = Vec::new();
@@ -176,6 +178,7 @@ fn every_exec_command_prices_an_unstreamed_symbol_from_a_fresh_read() {
 }
 
 #[test]
+#[cfg(feature = "algos-exec")]
 fn every_exec_command_refuses_visibly_when_the_price_cannot_be_read() {
     for command in [
         "buy $500 at 1%",
@@ -207,6 +210,7 @@ fn every_exec_command_refuses_visibly_when_the_price_cannot_be_read() {
 
 /// Reducing risk never waits on a price it does not use.
 #[test]
+#[cfg(feature = "algos-exec")]
 fn a_command_that_uses_no_price_reads_none() {
     for (command, amount) in [("close", 10.0), ("close 50%", 5.0)] {
         let (_, commands, said) = unstreamed(PriceRead::Fails, "exec", &exec(command));
@@ -216,6 +220,7 @@ fn a_command_that_uses_no_price_reads_none() {
 }
 
 #[test]
+#[cfg(feature = "algos-exec")]
 fn an_exec_chain_waits_for_the_read_and_then_runs_in_order() {
     let (mut engine, commands, _) = unstreamed(
         PriceRead::Held(None),
@@ -237,6 +242,7 @@ fn an_exec_chain_waits_for_the_read_and_then_runs_in_order() {
 }
 
 #[test]
+#[cfg(feature = "algos-exec")]
 fn an_exec_wait_on_an_unstreamed_price_reads_it_before_deciding() {
     let wait = exec("wait price > 150 timeout=2s; buy $500");
     let (_, commands, _) = unstreamed(PriceRead::At(200.0), "exec", &wait);
@@ -328,8 +334,64 @@ fn a_twap_stopped_while_its_price_is_read_sends_no_slice() {
     assert_eq!(placed(&commands), []);
 }
 
+/// The host runs nothing while its feed is quiet: an op itself notices the price grew old.
+#[test]
+fn a_twap_started_after_a_quiet_spell_reads_the_price_first() {
+    OLD_FROM.set(5_000.0);
+    let idle = r#""nothing""#;
+    let (mut engine, commands, _) = unstreamed(PriceRead::At(200.0), "twap:stop", idle);
+    engine
+        .algo_op("twap:start", &limit_twap(), 6_000.0, WALL + 6_000.0)
+        .unwrap();
+    OLD_FROM.set(0.0);
+    assert_eq!(reads(&commands), 1);
+    assert_eq!(
+        placed(&commands),
+        [(OrderType::Limit, Some(200.0), None, 0.5)]
+    );
+}
+
+/// The last saved row of the only TWAP.
+fn saved_twap(emits: &[Value]) -> Value {
+    emits
+        .iter()
+        .filter(|emit| emit["op"] == "twap:stateUpdate")
+        .filter_map(|emit| emit["data"].as_object()?.values().next().cloned())
+        .next_back()
+        .unwrap_or_else(|| panic!("no TWAP: {emits:?}"))
+}
+
+/// A restore counts an in-flight slice as possibly sent, so one that only waits for its
+/// price is saved as still scheduled.
+#[test]
+fn a_twap_waiting_for_a_price_saves_its_slice_as_unsent() {
+    let (mut engine, commands, said) =
+        unstreamed(PriceRead::Held(None), "twap:start", &limit_twap());
+    let waiting = saved_twap(&said).to_string();
+    assert!(waiting.contains(r#""status":"running""#), "{waiting}");
+    assert!(!waiting.contains(r#""inFlight":{"#), "{waiting}");
+    assert!(waiting.contains(r#""ordersSizes":[0.5,0.5]"#), "{waiting}");
+    engine.ws_message(1.0, "price 200", 100.0).unwrap();
+    engine.algo_advance(100.0, WALL + 100.0);
+    assert_eq!(placed(&commands).len(), 1);
+    let sent = Value::from(emits(&mut engine)).to_string();
+    assert!(sent.contains(r#""inFlight":{"#), "{sent}");
+}
+
+/// A condition that needs no price is met at once, whatever its other branch is reading.
+#[cfg(feature = "algos-exec")]
+#[test]
+fn an_exec_wait_already_met_ends_without_a_price() {
+    let wait = exec("wait either (position) or (price > 150) timeout=1s; buy 1");
+    let (_, _, said) = unstreamed(PriceRead::Held(None), "exec", &wait);
+    // The buy then sizes itself, so the one unanswered read is its own.
+    let steps = |emit: &Value| emit["data"]["completedSteps"].as_f64();
+    assert_eq!(said.iter().rev().find_map(steps), Some(1.0), "{said:?}");
+}
+
 /// An expired wait never sends, even when the price it was reading then meets it.
 #[test]
+#[cfg(feature = "algos-exec")]
 fn a_price_that_arrives_after_an_exec_wait_timed_out_sends_nothing() {
     let wait = exec("wait price > 150 timeout=1s; buy $500");
     for (answered, sent) in [(900.0, 1), (1_500.0, 0)] {
@@ -345,6 +407,7 @@ fn a_price_that_arrives_after_an_exec_wait_timed_out_sends_nothing() {
 
 /// A read nobody answers does not hold the wait open past its timeout.
 #[test]
+#[cfg(feature = "algos-exec")]
 fn an_exec_wait_times_out_on_time_while_its_price_read_stalls() {
     let wait = exec("wait price > 150 timeout=1s; buy $500");
     let (mut engine, commands, _) = unstreamed(PriceRead::Held(None), "exec", &wait);
@@ -358,6 +421,7 @@ fn an_exec_wait_times_out_on_time_while_its_price_read_stalls() {
 
 /// A streamed price seen on a late wake (a computer that slept) is too late as well.
 #[test]
+#[cfg(feature = "algos-exec")]
 fn an_exec_wait_that_wakes_after_its_timeout_sends_nothing() {
     for (woke, sent) in [(900.0, 1), (60_000.0, 0)] {
         let wait = exec("wait price > 150 timeout=1s; buy $500");
@@ -394,6 +458,7 @@ fn a_chase_past_its_limit_still_ends_when_its_price_cannot_be_read() {
 
 /// Age runs on the algos' clock: no engine event is needed for a price to grow old.
 #[test]
+#[cfg(feature = "algos-exec")]
 fn a_price_that_grew_old_during_a_quiet_wait_is_read_before_the_order() {
     OLD_FROM.set(5_000.0);
     let (mut engine, commands, _) =

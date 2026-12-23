@@ -362,7 +362,10 @@ pub(crate) async fn run(
             let mut read_at = f64::NEG_INFINITY;
             let mut expired = false;
             loop {
-                if crate::READS && !expired && elapsed_ms() - read_at >= READ_RETRY_MS {
+                // Checked before any read: a branch that needs no price is met without one.
+                let mut met = !expired && condition.check(&snapshot(), &symbol);
+                let unread = crate::READS && !met && !expired;
+                if unread && elapsed_ms() - read_at >= READ_RETRY_MS {
                     for symbol in &priced {
                         if !expired && cx.port.store().is_stale(symbol) {
                             // Unread, the condition stays unmet and the wait times out.
@@ -373,10 +376,11 @@ pub(crate) async fn run(
                             expired = read_at >= timeout;
                         }
                     }
+                    met = !expired && condition.check(&snapshot(), &symbol);
                 }
                 let elapsed = elapsed_ms();
                 // A late wake or a late price never meets a wait that has run out.
-                if !expired && condition.check(&snapshot(), &symbol) {
+                if met {
                     let since = *held.get_or_insert(elapsed);
                     if elapsed - since >= sustain {
                         break;

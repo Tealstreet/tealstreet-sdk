@@ -37,8 +37,9 @@ anything read them. `setTickerInterest` lets a host say what it reads.
   before using it. An `exec wait` on a price does too, and the symbol then streams for 30 s
   at a time. If the read fails the order is refused as not sent, with the reason, and a
   chaser's resting order stays where it is, though its length limit still ends it on the
-  last known price. A wait whose price arrives after its timeout sends nothing, and a TWAP
-  slice paused during its read goes out after the resume at another fresh price.
+  last known price. A wait whose price arrives after its timeout sends nothing, and one
+  already met by something else reads no price. A TWAP slice stays scheduled during its read,
+  so a pause, stop or restore treats it as unsent; after a resume it is priced again.
 - **Options** are not named here. They stream for `setActiveTickerSymbols` and
   `setOptionInterest`, as before (`option-tickers.md`).
 - **Hosted and shared-feed accounts** are not narrowed: a hosted client sending the command

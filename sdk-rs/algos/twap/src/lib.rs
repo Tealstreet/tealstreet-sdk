@@ -58,6 +58,11 @@ pub struct ChaserProgress {
 /// Read-only views of the engine store and the chaser runtime.
 pub trait TwapMarketView {
     fn ticker(&self, symbol: &str) -> Option<TickerQuote>;
+    /// The stored ticker is too old to quote from (`AlgoStore::is_stale`).
+    #[cfg(feature = "ticker-interest")]
+    fn is_stale(&self, _symbol: &str) -> bool {
+        false
+    }
     /// `None` once the chaser runtime has dropped the chaser.
     fn chaser(&self, chaser_id: &str) -> Option<ChaserProgress>;
     /// Start a slice's chaser. Asked, not an effect: the slice's count and the
@@ -222,6 +227,10 @@ pub enum TwapEffect {
         element_index: usize,
         request: TwapOrderRequest,
     },
+    /// A limit slice is due and its stored price is old: read it, then report to
+    /// `TwapBook::price_read`. The slice stays scheduled until then.
+    #[cfg(feature = "ticker-interest")]
+    ReadPrice { twap_id: String, symbol: String },
     /// Stop the chaser and cancel its open order.
     RemoveChaser { twap_id: String, chaser_id: String },
     /// The TWAP ended: cancel whatever of its direct limit slices still rests. A
@@ -524,28 +533,20 @@ impl TwapBook {
     }
 
     #[cfg(feature = "ticker-interest")]
-    pub(crate) fn is_paused(&self, twap_id: &str) -> bool {
-        self.entries.iter().any(|entry| {
-            entry.instance.id == twap_id && entry.instance.state.status == TwapStatus::Paused
-        })
-    }
-
-    /// `None` once the TWAP was stopped.
-    #[cfg(feature = "ticker-interest")]
-    pub(crate) fn requoted(
+    pub(crate) fn price_read(
         &mut self,
         twap_id: &str,
-        token: u64,
-        price: f64,
-    ) -> Option<Vec<TwapEffect>> {
-        let mut entries = self.entries.iter_mut();
-        let entry = entries.find(|entry| entry.instance.id == twap_id)?;
-        if !entry.instance.requoted(token, price) {
-            return None;
-        }
+        outcome: Result<(), String>,
+        env: &mut dyn TwapEnv,
+        view: &dyn TwapMarketView,
+    ) -> Vec<TwapEffect> {
         let mut effects = Vec::new();
+        let mut entries = self.entries.iter_mut();
+        if let Some(entry) = entries.find(|entry| entry.instance.id == twap_id) {
+            entry.instance.price_read(outcome, env, view, &mut effects);
+        }
         self.settle(&mut effects);
-        Some(effects)
+        effects
     }
 
     pub fn placement_settled(

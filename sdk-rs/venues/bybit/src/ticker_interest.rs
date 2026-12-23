@@ -91,7 +91,20 @@ impl BybitLinear {
 
     /// The stored price is not from this socket's stream, so it may be a refresh old.
     pub(crate) fn ticker_unstreamed(&self, symbol: &str) -> bool {
-        self.tickers_narrowed() && !self.public.heard_tickers.contains(symbol)
+        let category = self.category_for(symbol);
+        // Options keep their own streams.
+        if !self.tickers_narrowed() || category == Category::Option {
+            return false;
+        }
+        let public = if category == self.category {
+            Some(&self.public)
+        } else {
+            let mut products = self.products.iter();
+            products
+                .find(|product| product.category == category)
+                .map(|product| &product.public)
+        };
+        public.is_some_and(|public| !public.heard_tickers.contains(symbol))
     }
 
     pub(crate) fn set_ticker_interest(
@@ -132,21 +145,9 @@ impl BybitLinear {
         self.refresh_unstreamed_tickers(cx);
     }
 
-    /// The stored price is old and nothing streams it. Options keep their own streams.
+    /// The stored price is old and nothing streams it.
     pub(crate) fn ticker_stale(&self, store: &Store, symbol: &str, now: f64) -> bool {
-        let category = self.category_for(symbol);
-        if !self.tickers_narrowed() || category == Category::Option {
-            return false;
-        }
-        let public = if category == self.category {
-            Some(&self.public)
-        } else {
-            let mut products = self.products.iter();
-            products
-                .find(|product| product.category == category)
-                .map(|product| &product.public)
-        };
-        public.is_some_and(|public| !public.heard_tickers.contains(symbol))
+        self.ticker_unstreamed(symbol)
             && store
                 .reference_seen_at(symbol, StopTriggerType::LastPrice)
                 .is_some_and(|seen| now - seen > FRESH_TICKER_MS)
@@ -423,8 +424,8 @@ impl BybitLinear {
                 self.owns_symbol(&market.symbol)
                     && !self.public.heard_tickers.contains(&market.symbol)
             });
-            if missing && !self.public.refreshing_tickers {
-                self.public.refreshing_tickers = true;
+            if missing && self.public.refreshing_tickers.is_none() {
+                self.public.refreshing_tickers = Some(cx.now);
                 let query = Query::new().str("category", self.paths.category);
                 self.send_discovery(
                     cx,
@@ -442,7 +443,7 @@ impl BybitLinear {
         tickers: Vec<Ticker>,
         failure: Option<String>,
     ) {
-        self.public.refreshing_tickers = false;
+        let sent_at = self.public.refreshing_tickers.take();
         if let Some(error) = failure {
             cx.notice(
                 Level::Warn,
@@ -454,6 +455,15 @@ impl BybitLinear {
         for ticker in tickers {
             // The stream has answered since the read went out, and is newer.
             if self.public.heard_tickers.contains(&ticker.symbol) {
+                continue;
+            }
+            // So has an algo's own read of this one price.
+            let last = StopTriggerType::LastPrice;
+            let seen = cx.store.reference_seen_at(&ticker.symbol, last);
+            if seen
+                .zip(sent_at)
+                .is_some_and(|(seen, sent_at)| seen >= sent_at)
+            {
                 continue;
             }
             if let Some(ticker) = self.listed_ticker(cx.store, ticker) {

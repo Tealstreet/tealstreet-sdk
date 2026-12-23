@@ -938,15 +938,22 @@ fn our_own_cancel_frame_is_not_a_change_on_every_profile() {
     }
 }
 
-/// TEAL-943: once the old stop is gone, a price that is only on display never vetoes its
-/// replacement. The last streamed one still does.
+/// TEAL-943: once the old stop is gone, a price read over REST never vetoes its replacement,
+/// whether a list refresh stored it or an algo's own read. A streamed one still does.
 #[test]
-fn a_display_price_after_the_cancel_never_vetoes_the_replacement() {
+fn a_price_that_is_not_streamed_never_vetoes_the_replacement_after_the_cancel() {
+    use safe_cex_engine::ticker_interest::TickerInterest;
     let profile = PROFILES[0];
-    for (display, placed) in [(true, 1), (false, 0)] {
+    for (named, display, placed) in [(true, true, 1), (true, false, 1), (false, false, 0)] {
         let mut h = ready(profile);
         let original = incident_stop(&mut h, "partial");
         edit(&mut h, 91, "partial");
+        if named {
+            // The socket holds no snapshot of this ticker, as after a feed was lost.
+            h.command(Command::SetTickerInterest {
+                interest: TickerInterest::Symbols(Vec::new()),
+            });
+        }
         // 94 would fire the new 95 stop at once.
         let mut row = h.engine.store().ticker("BTCUSDT").unwrap().clone();
         (row.mark, row.last) = (94.0, 94.0);
@@ -960,6 +967,10 @@ fn a_display_price_after_the_cancel_never_vetoes_the_replacement() {
         census(&mut h);
         let writes = stop_writes(&h);
         let replaced = writes.iter().filter(|body| body["stopLoss"] == "95");
-        assert_eq!(replaced.count(), placed, "display {display}: {writes:?}");
+        assert_eq!(
+            replaced.count(),
+            placed,
+            "named {named}, display {display}: {writes:?}"
+        );
     }
 }

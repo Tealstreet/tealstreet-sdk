@@ -2034,7 +2034,9 @@ impl BybitLinear {
                     .front()
                     .is_some_and(|leg| matches!(leg.planned.call, Call::PartialStop { .. }))
             })
-            .and_then(|flow| flow.replacement_refusal(cx.store))
+            .and_then(|flow| {
+                flow.replacement_refusal(cx.store, !self.ticker_unstreamed(flow.symbol()))
+            })
         else {
             return;
         };
@@ -2061,7 +2063,7 @@ impl BybitLinear {
             return false;
         };
         if self.trading.gone_before_cancel.contains(replaced)
-            || flow.validate(cx.store, true).is_err()
+            || flow.validate(cx.store, false).is_err()
         {
             return false;
         }
@@ -2394,7 +2396,9 @@ impl BybitLinear {
             let refusal = run
                 .partial
                 .as_ref()
-                .and_then(|flow| flow.replacement_refusal(cx.store))
+                .and_then(|flow| {
+                    flow.replacement_refusal(cx.store, !self.ticker_unstreamed(flow.symbol()))
+                })
                 .unwrap_or_else(|| error.message.clone());
             let swapped = self.swap_replacement_for_put_back(cx, request.command, run, refusal);
             self.trading.gone_before_cancel.remove(&replaced);
@@ -2532,8 +2536,10 @@ impl BybitLinear {
         }
         if let Some(flow) = &run.partial {
             match active.leg.planned.call {
-                Call::PartialStop { .. } => flow.validate(store, false)?,
-                Call::RestorePartialStop { .. } => flow.validate(store, true)?,
+                Call::PartialStop { .. } => {
+                    flow.validate(store, !self.ticker_unstreamed(flow.symbol()))?
+                }
+                Call::RestorePartialStop { .. } => flow.validate(store, false)?,
                 _ => {}
             }
         }

@@ -504,18 +504,44 @@ impl Inner {
         if Self::refresh_owner(inner, cx) {
             return;
         }
-        let effects = {
-            let mut env = inner.env.borrow_mut();
-            env.now = cx.now_ms().max(due_at);
-            let view = CxView {
-                cx,
-                chasers: &*inner.chasers,
-                client_ids: &inner.client_ids,
-                chaser_dispatched: Cell::new(false),
-            };
-            inner.book.borrow_mut().wake(&mut *env, &view)
-        };
+        let now = cx.now_ms().max(due_at);
+        let effects = Self::drive(inner, cx, now, |book, host, view| book.wake(host, view));
         Self::run(inner, cx, effects);
+    }
+
+    fn drive(
+        inner: &Rc<Self>,
+        cx: &AlgoCx,
+        now: f64,
+        step: impl FnOnce(&mut TwapBook, &mut CxEnv, &CxView<'_>) -> Vec<TwapEffect>,
+    ) -> Vec<TwapEffect> {
+        let mut host = inner.env.borrow_mut();
+        host.now = now;
+        let view = CxView {
+            cx,
+            chasers: &*inner.chasers,
+            client_ids: &inner.client_ids,
+            chaser_dispatched: Cell::new(false),
+        };
+        step(&mut inner.book.borrow_mut(), &mut host, &view)
+    }
+
+    #[cfg(feature = "ticker-interest")]
+    fn read_price(inner: &Rc<Self>, cx: &AlgoCx, twap_id: String, symbol: String) {
+        let owner = inner.owner_snapshot();
+        let (inner, cx) = (inner.clone(), cx.clone());
+        cx.clone().spawn(async move {
+            let read = cx.fresh_price(&symbol).await;
+            let outcome = read.map_err(|error| error.message);
+            if Self::refresh_owner(&inner, &cx) | (inner.owner_snapshot() != owner) {
+                return;
+            }
+            let effects = Self::drive(&inner, &cx, cx.now_ms(), |book, host, view| {
+                book.price_read(&twap_id, outcome, host, view)
+            });
+            Self::run(&inner, &cx, effects);
+            inner.rescheduled.notify_one();
+        });
     }
 
     fn run(inner: &Rc<Self>, cx: &AlgoCx, effects: Vec<TwapEffect>) -> bool {
@@ -586,6 +612,11 @@ impl Inner {
                         &mut refused,
                     );
                 }
+                #[cfg(feature = "ticker-interest")]
+                TwapEffect::ReadPrice { twap_id, symbol } => {
+                    Self::read_price(inner, cx, twap_id, symbol);
+                    dispatched = true;
+                }
                 TwapEffect::RemoveChaser { chaser_id, .. } => inner.chasers.remove(cx, &chaser_id),
                 TwapEffect::CancelSlices {
                     twap_id,
@@ -638,109 +669,6 @@ impl Inner {
     }
 
     fn place(
-        inner: &Rc<Self>,
-        cx: &AlgoCx,
-        twap_id: String,
-        settle_token: Option<u64>,
-        element_index: usize,
-        request: &TwapOrderRequest,
-        refused: &mut Vec<RefusedPlacement>,
-    ) -> bool {
-        // A limit slice was quoted from the stored price; an old one is read again first.
-        #[cfg(feature = "ticker-interest")]
-        if request.price.is_some() && cx.port.store().is_stale(&request.symbol) {
-            Self::place_requoted(inner, cx, twap_id, settle_token, element_index, request);
-            return true;
-        }
-        Self::send(
-            inner,
-            cx,
-            twap_id,
-            settle_token,
-            element_index,
-            request,
-            refused,
-        )
-    }
-
-    #[cfg(feature = "ticker-interest")]
-    fn place_requoted(
-        inner: &Rc<Self>,
-        cx: &AlgoCx,
-        twap_id: String,
-        settle_token: Option<u64>,
-        element_index: usize,
-        request: &TwapOrderRequest,
-    ) {
-        let owner = inner.owner_snapshot();
-        inner.placing.set(inner.placing.get() + 1);
-        let (inner, cx, mut request) = (inner.clone(), cx.clone(), request.clone());
-        cx.clone().spawn(async move {
-            let quoted = Self::requote(&inner, &cx, &twap_id, settle_token, &mut request).await;
-            let mut refused = Vec::new();
-            if owner != inner.owner_snapshot() {
-                Self::refresh_owner(&inner, &cx);
-            } else if let Err(message) = quoted {
-                refused.push(RefusedPlacement {
-                    twap_id,
-                    settle_token,
-                    element_index,
-                    message,
-                });
-            } else {
-                Self::send(
-                    &inner,
-                    &cx,
-                    twap_id,
-                    settle_token,
-                    element_index,
-                    &request,
-                    &mut refused,
-                );
-            }
-            inner.placing.set(inner.placing.get() - 1);
-            inner.placed.notify_waiters();
-            Self::settle_refused(&inner, &cx, refused);
-        });
-    }
-
-    /// Reads the slice's old price and quotes it again. An error is why it is not sent.
-    #[cfg(feature = "ticker-interest")]
-    async fn requote(
-        inner: &Rc<Self>,
-        cx: &AlgoCx,
-        twap_id: &str,
-        settle_token: Option<u64>,
-        request: &mut TwapOrderRequest,
-    ) -> Result<(), String> {
-        let owner = inner.owner_snapshot();
-        loop {
-            let read = cx.fresh_price(&request.symbol).await;
-            read.map_err(|error| error.message)?;
-            // Paused meanwhile: the slice waits for the resume, and is then quoted again.
-            let paused = || inner.book.borrow().is_paused(twap_id);
-            if !paused() {
-                break;
-            }
-            while paused() {
-                if owner != inner.owner_snapshot() {
-                    return Err("The TWAP stopped before this slice was sent".into());
-                }
-                cx.sleep_ms(PAUSE_POLL_MS).await;
-            }
-        }
-        let quote = crate::instance::slice_quote(ticker_quote(cx, &request.symbol), request.side);
-        request.price = Some(quote.ok_or("The current price isn’t available")?);
-        if let (Some(token), Some(price)) = (settle_token, request.price) {
-            // The new price is published first, so a restore names what was really sent.
-            let requoted = inner.book.borrow_mut().requoted(twap_id, token, price);
-            let effects = requoted.ok_or("The TWAP stopped before this slice was sent")?;
-            Self::run(inner, cx, effects);
-        }
-        Ok(())
-    }
-
-    fn send(
         inner: &Rc<Self>,
         cx: &AlgoCx,
         twap_id: String,
@@ -1059,15 +987,6 @@ fn place_command(cx: &AlgoCx, request: &TwapOrderRequest) -> Result<Command, Str
     })
 }
 
-fn ticker_quote(cx: &AlgoCx, symbol: &str) -> Option<TickerQuote> {
-    let store = cx.port.store();
-    store.tickers.get(symbol).map(|ticker| TickerQuote {
-        bid: Some(ticker.bid),
-        ask: Some(ticker.ask),
-        last: Some(ticker.last),
-    })
-}
-
 struct CxView<'a> {
     cx: &'a AlgoCx,
     chasers: &'a dyn TwapChasers,
@@ -1077,7 +996,21 @@ struct CxView<'a> {
 
 impl TwapMarketView for CxView<'_> {
     fn ticker(&self, symbol: &str) -> Option<TickerQuote> {
-        ticker_quote(self.cx, symbol)
+        self.cx
+            .port
+            .store()
+            .tickers
+            .get(symbol)
+            .map(|ticker| TickerQuote {
+                bid: Some(ticker.bid),
+                ask: Some(ticker.ask),
+                last: Some(ticker.last),
+            })
+    }
+
+    #[cfg(feature = "ticker-interest")]
+    fn is_stale(&self, symbol: &str) -> bool {
+        self.cx.port.store().is_stale(symbol)
     }
 
     fn chaser(&self, chaser_id: &str) -> Option<ChaserProgress> {
@@ -1138,10 +1071,6 @@ struct CxEnv {
     now: f64,
     state: u64,
 }
-
-/// How often a slice whose TWAP was paused during its price read looks for the resume.
-#[cfg(feature = "ticker-interest")]
-const PAUSE_POLL_MS: u64 = 250;
 
 const NANOID_ALPHABET: &[u8] = b"useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict";
 

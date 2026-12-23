@@ -41,11 +41,16 @@ pub(crate) fn reference(order: &PlaceOrderOpts) -> Option<StopTriggerType> {
     if order.kind == OrderType::TrailingStopLoss {
         return Some(StopTriggerType::LastPrice);
     }
-    Some(match trigger_by(order)? {
-        "MarkPrice" => StopTriggerType::MarkPrice,
-        "IndexPrice" => StopTriggerType::IndexPrice,
-        _ => StopTriggerType::LastPrice,
-    })
+    match trigger_by(order) {
+        Some("MarkPrice") => Some(StopTriggerType::MarkPrice),
+        Some("IndexPrice") => Some(StopTriggerType::IndexPrice),
+        Some(_) => Some(StopTriggerType::LastPrice),
+        // A limit or market order carrying a trigger gets its side the same way.
+        None => order
+            .trigger_price
+            .filter(|price| *price != 0.0)
+            .map(|_| StopTriggerType::LastPrice),
+    }
 }
 
 impl BybitLinear {

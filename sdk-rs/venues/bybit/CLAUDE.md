@@ -19,15 +19,18 @@ are easy to break:
 - A released ticker lingers 30 s. Rows that do not stream are read over REST every 30 s,
   and once when a host opens every market.
 - A REST read never overwrites a row this socket has delivered: linear deltas omit
-  unchanged fields, so a wrong value would stay. It goes in through `Store::show_ticker`,
+  unchanged fields, so a wrong value would stay. Nor does a list read overwrite a price read
+  after the list was asked for. It goes in through `Store::show_ticker`,
   which never counts as a fresh reference; `update_ticker` would.
-- Once an interest was ever named, a conditional, stop or trailing order with no reference
+- Once an interest was ever named, a conditional, stop or trailing order, or a limit or
+  market order with a trigger, with no reference
   under 5 s old reads the price before it is sent (`trading/ordinary/price.rs`), under
   "every market" too, whose subscribes are paced. A read older than 5 s prices nothing, and
   without a price the order is refused `notSent`. A stop closing the whole position needs none.
   Moving a trailing stop counts too, and a kept read answers only the references it held.
 - After a partial-stop edit has cancelled the old stop, only a streamed price may veto the
-  replacement, never a display one: that would leave the position without a stop.
+  replacement, never one read over REST, for display or for an algo: that would leave the
+  position without a stop.
 - An algo prices from the host's copy of the store, so it asks first: `stale_tickers` names
   rows nothing streams whose last price is over 5 s old, and `VenueAction::ReadTicker` reads
   one into the store and streams it for 30 s (`AlgoCx::fresh_price`). Any new algo code that
@@ -35,6 +38,8 @@ are easy to break:
   Two exceptions: ending a chase still runs on the last known price when a read fails, and a
   TWAP start checks its slices against the minimum order value at the stored price, up to
   30 s old. That check sizes nothing, and every slice still reads before it is sent.
+  A slice waiting for that read stays in the schedule: once taken out it is saved as in
+  flight, which a restore must treat as possibly sent.
 - A symbol wanted again while its unsubscribe is still queued is resubscribed: without a
   new snapshot its unchanged prices could never count as fresh.
 - Hyro keeps its own capped set and ignores the interest.

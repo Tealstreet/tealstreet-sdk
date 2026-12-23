@@ -258,8 +258,8 @@ struct Connection {
     /// This feed's busiest market. It streams beside any other, because a feed that
     /// hears nothing for a minute is redialled, and one quiet market alone would be.
     ticker_anchor: Option<String>,
-    /// A `Then::TickerRefresh` read is in flight.
-    refreshing_tickers: bool,
+    /// When the `Then::TickerRefresh` read still in flight was sent.
+    refreshing_tickers: Option<f64>,
     /// Topics Bybit refused as unknown ("handler not found", e.g. an expired
     /// dated contract): not replayed on this feed's reconnects while the
     /// catalogue keeps their market.
@@ -276,7 +276,7 @@ impl Connection {
             ticker_references: HashMap::new(),
             heard_tickers: HashSet::new(),
             ticker_anchor: None,
-            refreshing_tickers: false,
+            refreshing_tickers: None,
             refused_topics: HashSet::new(),
         }
     }

@@ -692,6 +692,12 @@ impl WasmEngine {
         if algos.disposing {
             return Err(JsError::new("algos are stopping"));
         }
+        // A price can have grown old since the last run, with no frame to say so.
+        #[cfg(feature = "ticker-interest")]
+        {
+            let _installed = algos.install();
+            algos.port.refresh(&*self.inner, now_ms, Vec::new());
+        }
         algos.advance(now_ms, wall_ms);
         algos
             .dispatch(op, data_json)

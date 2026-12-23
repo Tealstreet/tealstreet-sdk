@@ -809,6 +809,56 @@ fn an_algo_reads_a_stale_ticker_into_the_store_and_streams_it_for_a_while() {
     assert_eq!(streaming(&h, v), bases(&[]));
 }
 
+/// The list read left first, so its answer is older than the algo's.
+#[test]
+fn a_list_read_sent_before_an_algos_own_never_replaces_its_price() {
+    let v = Variant::Linear;
+    let mut h = ready(v, Some(symbols(&[])));
+    run(&mut h, v, 10_000.0);
+    h.advance(20_000.0);
+    let list = h.take("/v5/market/tickers?category=linear");
+    algo_read(&mut h, 40, "SOLUSDT");
+    price(&mut h, "SOLUSDT", "3100");
+    assert_eq!(last(&h, "SOLUSDT"), 3100.0);
+    let row = |symbol: &str| {
+        format!(
+            r#"{{"symbol":"{symbol}","lastPrice":"2000","indexPrice":"2000","markPrice":"2000"}}"#
+        )
+    };
+    h.reply(
+        list.id,
+        200,
+        &format!(
+            r#"{{"retCode":0,"result":{{"category":"linear","list":[{},{}]}}}}"#,
+            row("SOLUSDT"),
+            row("ETHUSDT")
+        ),
+    );
+    assert_eq!((last(&h, "SOLUSDT"), last(&h, "ETHUSDT")), (3100.0, 2000.0));
+    assert!(!stale(&h, "SOLUSDT"));
+}
+
+/// A limit or market order may carry a trigger too, and its side is read off the price.
+#[test]
+fn a_limit_or_market_order_with_a_trigger_reads_its_price_first() {
+    let v = Variant::Linear;
+    for kind in [OrderType::Limit, OrderType::Market] {
+        let mut h = ready(v, Some(symbols(&[])));
+        run(&mut h, v, 10_000.0);
+        let mut place = conditional("SOLUSDT", 3050.0);
+        let Command::PlaceOrders { orders, .. } = &mut place else {
+            unreachable!()
+        };
+        orders[0].kind = kind;
+        orders[0].price = (kind == OrderType::Limit).then_some(3050.0);
+        h.command(place);
+        h.respond(&format!("{POSITION_READ}SOLUSDT"), 200, ONE_WAY);
+        price(&mut h, "SOLUSDT", "3100");
+        let body = h.take("/v5/order/create").body.unwrap();
+        assert!(body.contains(r#""triggerDirection":"2""#), "{body}");
+    }
+}
+
 /// A read that repeats the stored price is still news: the price is current.
 #[test]
 fn an_unchanged_read_ends_staleness() {

@@ -7,8 +7,8 @@ use crate::types::{
     TwapStatus,
 };
 use crate::{
-    ChaserRequest, OrderKind, SliceFailure, TickerQuote, TwapEffect, TwapEnd, TwapEnv,
-    TwapMarketView, TwapOrderRequest,
+    ChaserRequest, OrderKind, SliceFailure, TwapEffect, TwapEnd, TwapEnv, TwapMarketView,
+    TwapOrderRequest,
 };
 use safe_cex_engine::error::{Outcome, VenueError};
 use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementResult, WritePlan};
@@ -75,6 +75,9 @@ pub struct TwapInstance {
     end: Option<TwapEnd>,
     /// Definite slice refusals since the last placed slice; see [`REFUSALS_BEFORE_PAUSE`].
     consecutive_refusals: u32,
+    /// A due slice is waiting for its price ([`TwapEffect::ReadPrice`]).
+    #[cfg(feature = "ticker-interest")]
+    awaiting_price: bool,
 }
 
 /// Definite refusals in a row that pause a running TWAP (AGT-286): a plan that cannot
@@ -133,6 +136,8 @@ impl TwapInstance {
             elements_per_slice,
             end: None,
             consecutive_refusals: 0,
+            #[cfg(feature = "ticker-interest")]
+            awaiting_price: false,
         }
     }
 
@@ -498,6 +503,17 @@ impl TwapInstance {
         view: &dyn TwapMarketView,
         effects: &mut Vec<TwapEffect>,
     ) {
+        self.start_slice(None, env, view, effects);
+    }
+
+    /// `unread` is why the slice's price could not be read: it is then not sent.
+    fn start_slice(
+        &mut self,
+        unread: Option<String>,
+        env: &mut dyn TwapEnv,
+        view: &dyn TwapMarketView,
+        effects: &mut Vec<TwapEffect>,
+    ) {
         if matches!(
             self.state.status,
             TwapStatus::Completed | TwapStatus::Paused
@@ -508,6 +524,28 @@ impl TwapInstance {
         if self.state.status == TwapStatus::Running && self.state.orders_sizes.is_empty() {
             self.complete();
             self.report_shortfall(effects);
+            return;
+        }
+        let now = env.now_ms();
+        if self.state.status == TwapStatus::Idle {
+            self.state.status = TwapStatus::Running;
+            self.state.next_order_at = now;
+            self.state.started_at = Some(now);
+            self.state_changed = true;
+        }
+        // Read before the slice leaves the schedule: until then it is plainly unsent, for a
+        // pause, a stop or a restore alike.
+        #[cfg(feature = "ticker-interest")]
+        if unread.is_none()
+            && self.options.use_limit_orders
+            && !self.options.use_chaser_orders
+            && view.is_stale(self.options.symbol())
+        {
+            self.awaiting_price = true;
+            effects.push(TwapEffect::ReadPrice {
+                twap_id: self.id.clone(),
+                symbol: self.options.symbol().to_owned(),
+            });
             return;
         }
         let order_size =
@@ -521,27 +559,29 @@ impl TwapInstance {
         );
         let wait_ms = self.slice_interval_ms();
         let wait_ms = wait_ms + wait_ms * rand;
-        let now = env.now_ms();
         let next_order_at = now + wait_ms;
-
-        if self.state.status == TwapStatus::Idle {
-            self.state.status = TwapStatus::Running;
-            self.state.next_order_at = now;
-            self.state.started_at = Some(now);
-            self.state_changed = true;
-        }
 
         let executed_before = self.state.orders_executed;
         let element_index = self.next_element_index;
         self.next_element_index += self.elements_per_slice;
         // Legacy TS sends a sub-step slice and the venue refuses it: a definite
         // refusal for this slice that leaves later slices scheduled.
-        if let Some(SliceSize::BelowStep { size, step }) = order_size {
-            let message = format!(
-                "TWAP {} slice {slice_number} of {} not sent: {size} is below the market's amount step of {step}",
-                self.options.symbol(),
-                self.state.orders_count,
-            );
+        let refusal = match (unread, &order_size) {
+            (Some(reason), _) => Some((
+                format!("TWAP {} slice failed: {reason}", self.options.symbol()),
+                reason,
+            )),
+            (None, Some(SliceSize::BelowStep { size, step })) => Some((
+                format!(
+                    "TWAP {} slice {slice_number} of {} not sent: {size} is below the market's amount step of {step}",
+                    self.options.symbol(),
+                    self.state.orders_count,
+                ),
+                "below the market's amount step".to_owned(),
+            )),
+            _ => None,
+        };
+        if let Some((message, reason)) = refusal {
             self.record(
                 element_index,
                 ElementResult::NotSent {
@@ -554,7 +594,7 @@ impl TwapInstance {
             effects.push(TwapEffect::Log { message });
             self.finish_slice(executed_before, next_order_at, wait_ms, now);
             self.report_shortfall(effects);
-            self.note_refusal("below the market's amount step", effects);
+            self.note_refusal(&reason, effects);
             return;
         }
         let order_size = order_size.and_then(|size| match size {
@@ -605,7 +645,11 @@ impl TwapInstance {
 
         let symbol = self.options.symbol().to_owned();
         let price = if self.options.use_limit_orders {
-            slice_quote(view.ticker(&symbol), self.options.side).unwrap_or(0.0)
+            view.ticker(&symbol)
+                .map_or(0.0, |ticker| match self.options.side {
+                    OrderSide::Buy => truthy(ticker.bid).or(truthy(ticker.last)).unwrap_or(0.0),
+                    OrderSide::Sell => truthy(ticker.ask).or(truthy(ticker.last)).unwrap_or(0.0),
+                })
         } else {
             0.0
         };
@@ -674,21 +718,20 @@ impl TwapInstance {
         );
     }
 
-    /// The slice goes out at `price`, not the one it was first quoted at. False once the
-    /// TWAP was stopped: nothing is on the wire yet, so nothing should be sent.
+    /// The answer to [`TwapEffect::ReadPrice`]. A TWAP paused, stopped or rescheduled
+    /// meanwhile starts its slice from its own timer instead, which asks again if need be.
     #[cfg(feature = "ticker-interest")]
-    pub(crate) fn requoted(&mut self, token: u64, price: f64) -> bool {
-        let mut pending = self.pending.iter_mut();
-        if let Some(slice) = pending.find(|slice| slice.token == token)
-            && let Some((quoted, _)) = &mut slice.limit
-        {
-            *quoted = price;
+    pub(crate) fn price_read(
+        &mut self,
+        outcome: Result<(), String>,
+        env: &mut dyn TwapEnv,
+        view: &dyn TwapMarketView,
+        effects: &mut Vec<TwapEffect>,
+    ) {
+        let waited = std::mem::take(&mut self.awaiting_price);
+        if waited && self.state.status == TwapStatus::Running && self.slice_due_at.is_none() {
+            self.start_slice(outcome.err(), env, view, effects);
         }
-        if let Some(in_flight) = &mut self.state.in_flight {
-            in_flight.price = Some(price);
-            self.state_changed = true;
-        }
-        self.state.status != TwapStatus::Completed
     }
 
     /// The engine's answer to a slice [`TwapEffect::PlaceOrder`]: the order ids,
@@ -1022,9 +1065,7 @@ impl TwapInstance {
     pub fn resume(&mut self, env: &mut dyn TwapEnv) {
         if self.state.status == TwapStatus::Paused {
             let now = env.now_ms();
-            // A slice still going out schedules the next one itself when it settles.
-            let due_at = self.state.next_order_at.max(now);
-            self.slice_due_at = self.pending.is_empty().then_some(due_at);
+            self.slice_due_at = Some(self.state.next_order_at.max(now));
             self.set_status(TwapStatus::Running);
         }
     }
@@ -1054,16 +1095,6 @@ impl TwapInstance {
         self.state.mark_for_cleanup = Some(true);
         self.state_changed = true;
     }
-}
-
-/// A limit slice's price: its own side of the book, else the last trade.
-pub(crate) fn slice_quote(ticker: Option<TickerQuote>, side: OrderSide) -> Option<f64> {
-    let ticker = ticker?;
-    let own_side = match side {
-        OrderSide::Buy => ticker.bid,
-        OrderSide::Sell => ticker.ask,
-    };
-    truthy(own_side).or(truthy(ticker.last))
 }
 
 /// JS truthiness of an optional number.
