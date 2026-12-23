@@ -1,8 +1,14 @@
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { join } from 'node:path';
-import { expect, it } from 'vitest';
-import { endQuietlyOnClosedOutput } from './broken-pipe';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  endOnDeadTerminal,
+  endQuietlyOnClosedOutput,
+  isDeadTerminalError,
+  onTerminalGone,
+  resetTerminalGoneForTest,
+} from './broken-pipe';
 
 const errno = (code: string) => Object.assign(new Error(`${code}: broken pipe, write`), { code, syscall: 'write' });
 
@@ -37,3 +43,83 @@ it('ends a run quietly with status 0 when its stdout reader closes', async () =>
   expect(stderr).toBe('');
   expect(status).toBe(0);
 }, 20_000);
+
+// TEALSTREET-CLI-A/B: the terminal went away under a running TUI (a closed SSH session or pty).
+describe('a terminal that went away', () => {
+  afterEach(() => {
+    resetTerminalGoneForTest();
+    vi.useRealTimers();
+  });
+
+  it('is told apart from other errors', () => {
+    const write = Object.assign(new Error('EIO: i/o error, write'), { code: 'EIO', errno: -5, syscall: 'write' });
+    expect(isDeadTerminalError(new Error('setRawMode failed with errno: 5'))).toBe(true);
+    expect(isDeadTerminalError(write)).toBe(true);
+    expect(isDeadTerminalError({ ...write, syscall: 'read' })).toBe(true);
+    // A file's EIO names its path: a failing disk, not the terminal.
+    expect(isDeadTerminalError({ ...write, path: '/home/u/.tealstreet/recording.db' })).toBe(false);
+    expect(isDeadTerminalError(new Error('setRawMode failed with errno: 13'))).toBe(false);
+    expect(isDeadTerminalError(errno('ECONNRESET'))).toBe(false);
+    expect(isDeadTerminalError(new TypeError("Cannot read properties of undefined (reading 'isTTY')"))).toBe(false);
+    expect(isDeadTerminalError('EIO')).toBe(false);
+    expect(isDeadTerminalError(null)).toBe(false);
+  });
+
+  it('stops every running mode before exiting with the run’s code, once, and reports nothing', async () => {
+    const stdout = new EventEmitter();
+    const exits: number[] = [];
+    endQuietlyOnClosedOutput(
+      () => 0,
+      [stdout],
+      (code) => void exits.push(code),
+    );
+    const stopped: string[] = [];
+    onTerminalGone(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      stopped.push('exchanges');
+    });
+    onTerminalGone(() => void stopped.push('recorder'));
+
+    const eio = Object.assign(new Error('EIO: i/o error, write'), { code: 'EIO', syscall: 'write' });
+    expect(() => stdout.emit('error', eio)).not.toThrow();
+    // A second write, and the raw-mode failure behind it, while those stops run.
+    expect(() => stdout.emit('error', eio)).not.toThrow();
+    endOnDeadTerminal();
+    expect(exits).toEqual([]);
+    await vi.waitFor(() => expect(exits).toEqual([0]));
+    expect(stopped.sort()).toEqual(['exchanges', 'recorder']);
+  });
+
+  it('exits even when a stop throws or never settles', async () => {
+    vi.useFakeTimers();
+    const exits: number[] = [];
+    endQuietlyOnClosedOutput(
+      () => 3,
+      [],
+      (code) => void exits.push(code),
+    );
+    onTerminalGone(() => {
+      throw new Error('stop failed');
+    });
+    onTerminalGone(() => new Promise(() => {}));
+    endOnDeadTerminal();
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(exits).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(exits).toEqual([3]);
+  });
+
+  it('no longer stops a mode that unregistered', async () => {
+    const exits: number[] = [];
+    endQuietlyOnClosedOutput(
+      () => 0,
+      [],
+      (code) => void exits.push(code),
+    );
+    const stop = vi.fn();
+    onTerminalGone(stop)();
+    endOnDeadTerminal();
+    await vi.waitFor(() => expect(exits).toEqual([0]));
+    expect(stop).not.toHaveBeenCalled();
+  });
+});

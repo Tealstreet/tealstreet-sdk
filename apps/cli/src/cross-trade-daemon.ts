@@ -37,6 +37,7 @@ import { recordCrossTradeEvent } from './audit-log';
 import { logger } from './logger';
 import { BRAND } from './brand';
 import { G } from './console-glyphs';
+import { onTerminalGone } from './broken-pipe';
 
 const STATUS_INTERVAL_MS = 30_000;
 
@@ -313,5 +314,6 @@ export async function runCrossTradeDaemon(opts: RunCrossTradeDaemonOpts = {}): P
     });
     process.once('SIGINT', () => void shutdown('SIGINT'));
     process.once('SIGTERM', () => void shutdown('SIGTERM'));
+    onTerminalGone(() => shutdown('Terminal closed'));
   });
 }

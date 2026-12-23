@@ -147,6 +147,7 @@ import { awaitScriptsLoaded, loadScripts, lookupScript, getScriptsDir } from './
 import { getCliTranspile } from './bun-transpile';
 import { parseScriptInvocation } from './script-dispatcher';
 import { BRAND } from './brand';
+import { onTerminalGone } from './broken-pipe';
 
 const adapter = createStandalonePlatformAdapter();
 /**
@@ -2662,10 +2663,8 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
     });
   });
 
-  rl.on('close', async () => {
-    // Skip if we're recreating readline (not a real close)
-    if (isRecreatingReadline) return;
-
+  // What the session stops when it ends, also when its terminal goes away under it (TEALSTREET-CLI-A/B).
+  const stopSession = async () => {
     // Stop connection monitor
     if (connectionMonitor) {
       connectionMonitor.stop();
@@ -2685,6 +2684,13 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
 
     // Stop all exchanges (primary and enabled)
     await exchangeManager.stopAll();
+  };
+  onTerminalGone(stopSession);
+
+  rl.on('close', async () => {
+    // Skip if we're recreating readline (not a real close)
+    if (isRecreatingReadline) return;
+    await stopSession();
     process.exit(0);
   });
 }

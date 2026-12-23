@@ -231,6 +231,12 @@ Load-bearing details:
 - **A closed stdout or stderr reader is not a crash** (`tealstreet ... | head`,
   TEALSTREET-CLI-9). `endQuietlyOnClosedOutput` (`src/broken-pipe.ts`) exits on an EPIPE
   from those two streams only, with the `--json` document's code; nothing is printed or reported.
+- **Nor is a terminal that went away** (a closed SSH session or pty under a running TUI,
+  TEALSTREET-CLI-A/B). EIO on those streams, Bun's `setRawMode failed with errno: 5`, or a
+  stream (no `path`) read/write EIO reaching the crash handlers calls `endOnDeadTerminal`: nothing
+  is reported, every long-running mode's `onTerminalGone` stop runs (the REPL's `stopSession`, the
+  recorders, the cross-trade daemon), and the run exits with that same code after them, or after
+  10 s. A new long-running mode registers its stop there, or a dead terminal ends it unstopped.
 - **This binary runs on user machines against their own accounts**, so the
   shared restrictive Sentry `dataCollection` baseline is used, `server_name` is
   deleted, and the HTTP/fetch integrations are filtered out (`Http` plus

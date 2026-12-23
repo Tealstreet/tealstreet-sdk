@@ -31,7 +31,7 @@ import { cleanupStaleUpdate } from './windows-update';
 import { fireCheckin } from './checkin';
 import { getAuthState, login, logout, showAuthStatus } from './auth';
 import { emitJsonAndExit, enterJsonMode, isJsonMode, jsonExitCode } from './jsonMode';
-import { endQuietlyOnClosedOutput } from './broken-pipe';
+import { endOnDeadTerminal, endQuietlyOnClosedOutput, isDeadTerminalError, onTerminalGone } from './broken-pipe';
 import { initCliSentry, captureCliError, flushCliSentry } from './sentry';
 
 // Start console interception early to catch all logs
@@ -86,6 +86,8 @@ const reportJsonCrash = (reason: unknown) => {
 };
 
 process.on('uncaughtException', (error: Error) => {
+  // The terminal going away under the run (TEALSTREET-CLI-A/B) is not a crash: stop quietly.
+  if (isDeadTerminalError(error)) return endOnDeadTerminal();
   if (reportJsonCrash(error)) return;
   logger.error(`Uncaught exception: ${error.message}`, error.stack);
   console.error(error.message);
@@ -98,6 +100,7 @@ process.on('uncaughtException', (error: Error) => {
 endQuietlyOnClosedOutput(() => (JSON_MODE ? jsonExitCode() : 0));
 
 process.on('unhandledRejection', (reason: unknown) => {
+  if (isDeadTerminalError(reason)) return endOnDeadTerminal();
   const message = reason instanceof Error ? reason.message : String(reason);
   const stack = reason instanceof Error ? reason.stack : undefined;
   logger.error(`Unhandled rejection: ${message}`, stack);
@@ -581,6 +584,7 @@ recordCmd
 
         process.on('SIGINT', shutdown);
         process.on('SIGTERM', shutdown);
+        onTerminalGone(shutdown);
       });
     } catch (error) {
       console.error(
@@ -776,6 +780,7 @@ recordCmd
 
         process.on('SIGINT', shutdown);
         process.on('SIGTERM', shutdown);
+        onTerminalGone(shutdown);
       });
     } catch (error) {
       console.error(
