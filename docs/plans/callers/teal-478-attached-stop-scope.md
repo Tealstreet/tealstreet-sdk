@@ -19,8 +19,8 @@ entry (the book's `attachedStopOnResting`). It replaces NX's local `ATTACHED_STO
 `apps/web/src/order/enforcedRiskGate.ts`, with the same entries. A venue is listed only when it is
 measured atomic **and** order-scoped below; anything else keeps refusing `restingNeedsStop`.
 Admitted for resting LIMIT entries (NX #11356, TEAL-478): hyperliquid, bitunix, blofin, kucoin,
-mexc, lighter. Bybit and bybitinverse join only once this change ships in all three engines that send
-Bybit orders: the NX wasm pin, the hosted box and mobile; until then one Full stop covers the position. No trigger (stop-entry) kind is
+mexc, lighter, and bybit and bybitinverse since 2026-12-13, when every engine that sends Bybit orders carried this
+change. `attachedStopHeldBy` beside it lists where auto stop loss cannot move such a stop later (TEAL-1004). No trigger (stop-entry) kind is
 admitted: Bitget, Bitunix, Hyperliquid, Lighter, MEXC and KuCoin refuse a stop on a stop entry
 (`stop_entry_legs_refusal`, KuCoin's own refusal), and no venue was measured with one.
 

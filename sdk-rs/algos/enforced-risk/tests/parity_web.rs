@@ -13,7 +13,7 @@ use parity::book;
 use parity::wire::{Wire, diff};
 use safe_cex_enforced_risk::host::maintainer::{
     Action, AmountLimits, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult,
-    SidePass, StoreView,
+    SidePass, StoreView, opening_on_its_way,
 };
 use safe_cex_enforced_risk::host::messages::RuntimeMessage;
 use safe_cex_enforced_risk::host::opening::{
@@ -22,7 +22,8 @@ use safe_cex_enforced_risk::host::opening::{
 };
 use safe_cex_enforced_risk::host::owned_record::{merge_auto_stop_owned, read_auto_stop_owned};
 use safe_cex_enforced_risk::host::state::{
-    AutoStopState, HostPosition, is_full_slot_stop, is_full_stop, is_loss_stop_for, stop_trigger_of,
+    AutoStopState, HostPosition, is_full_slot_stop, is_full_stop, is_loss_stop_for, stop_row_id,
+    stop_trigger_of,
 };
 use safe_cex_enforced_risk::host::telemetry::FailureFields;
 use safe_cex_enforced_risk::settings::with_enforced_risk_defaults;
@@ -30,7 +31,8 @@ use safe_cex_enforced_risk::types::{
     AutoStopOpening, BracketEntry, Candidate, GateMode, Market, Order, Position, PositionSide,
     WorkingEntry,
 };
-use std::collections::{BTreeMap, VecDeque};
+use safe_cex_enforced_risk::venues::{attached_stop_held_by, attaches_stop_on_resting};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -40,13 +42,15 @@ const ACCOUNT: &str = "main";
 const SYMBOL: &str = "SYM";
 const T0: f64 = 1_765_800_000_000.0;
 /// Every family the oracle prints; one printed by only one side fails.
-const FAMILIES: [&str; 8] = [
+const FAMILIES: [&str; 10] = [
     "web.ownedRecord",
     "web.ownership",
     "web.autoStopOptionsOf",
     "web.coreBookOf",
     "web.decideOpening",
+    "web.attachedStop",
     "web.autoStopWorded",
+    "web.attachedStopVenues",
     "web.pastMaxLossAlone",
     "web.maintainer",
 ];
@@ -118,6 +122,8 @@ fn reason_text(reason: AutoStopRefusalReason) -> &'static str {
         AutoStopRefusalReason::NoFit => "noFit",
         AutoStopRefusalReason::Liquidation => "liquidation",
         AutoStopRefusalReason::StopLimit => "stopLimit",
+        AutoStopRefusalReason::AttachedStop => "attachedStop",
+        AutoStopRefusalReason::AttachedStopUnread => "attachedStopUnread",
     }
 }
 
@@ -188,6 +194,18 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
                             SYMBOL,
                             side,
                             &name,
+                            now(),
+                        )),
+                    ),
+                    (
+                        "besideTakeProfit",
+                        id_or_null(state.own_stop_beside_new_take_profit(
+                            ACCOUNT,
+                            &name,
+                            &orders,
+                            SYMBOL,
+                            side,
+                            (0.0, false),
                             now(),
                         )),
                     ),
@@ -262,7 +280,7 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
                 now(),
             ))
         }
-        "web.decideOpening" => {
+        "web.decideOpening" | "web.attachedStop" => {
             let mut state = seeded_state();
             let name = exchange();
             let candidate: Candidate = input.get("candidate").read();
@@ -322,6 +340,19 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
                 ("worded", worded_wire(worded)),
             ])
         }
+        "web.attachedStopVenues" => {
+            let venue = input.get("venue").str();
+            object(vec![
+                (
+                    "attaches",
+                    Wire::Bool(attaches_stop_on_resting(
+                        venue,
+                        input.get("conditional").is_true(),
+                    )),
+                ),
+                ("heldBy", Wire::of(&attached_stop_held_by(venue))),
+            ])
+        }
         "web.pastMaxLossAlone" => Wire::Bool(past_max_loss_alone(
             &book::build(input.get("book")),
             side_of(input.get("side")),
@@ -342,6 +373,7 @@ enum Step {
 enum Timer {
     Debounce,
     Recheck(String),
+    Retry(String),
 }
 
 /// The web host's scheduling around `host/` as the oracle's fake clock runs it: a frame schedules the
@@ -353,6 +385,7 @@ struct Replay {
     exchange: String,
     side: PositionSide,
     market: Market,
+    amount_limits: AmountLimits,
     spec: Wire,
     orders: Vec<Rc<Order>>,
     positions: Wire,
@@ -373,12 +406,17 @@ impl Replay {
     fn new(input: &Wire) -> Self {
         let mut state = state_of(input);
         state.set_auto_stop_owned_reader(false);
+        let limits = input.get("market").get("limits").get("amount");
         Replay {
             state,
             maintainer: MaintainerState::default(),
             exchange: input.get("venue").str().to_string(),
             side: side_of(input.get("side")),
             market: input.get("market").read(),
+            amount_limits: AmountLimits {
+                min: limits.get("min").num(),
+                max: limits.get("max").num(),
+            },
             spec: input.get("spec").clone(),
             orders: Vec::new(),
             positions: Wire::Arr(Vec::new()),
@@ -397,6 +435,7 @@ impl Replay {
     }
 
     fn run(mut self) -> Wire {
+        let mut beside_take_profit = Vec::new();
         for event in std::mem::take(&mut self.events) {
             self.fire_until(event.get("at").num());
             // the gate's leg record for an own market entry, written as the oracle's event drew it
@@ -421,6 +460,10 @@ impl Replay {
                 self.state
                     .remember_own_auto_stop_entries(&ids, ACCOUNT, T0 + self.now);
             }
+            if let Some(sent) = event.opt("takeProfit") {
+                let own = self.take_profit_sent(sent);
+                beside_take_profit.push(own);
+            }
             self.orders = orders_of(event.get("orders"));
             self.positions = event.get("positions").clone();
             self.schedule();
@@ -429,7 +472,32 @@ impl Replay {
         object(vec![
             ("sends", Wire::Arr(self.sends)),
             ("warnings", Wire::Arr(self.warnings)),
+            ("besideTakeProfit", Wire::Arr(beside_take_profit)),
         ])
+    }
+
+    /// A whole take profit sent from Tealstreet, as the web's order entry notes it before and after.
+    fn take_profit_sent(&mut self, sent: &Wire) -> Wire {
+        let now = T0 + self.now;
+        let own = self.state.own_stop_beside_new_take_profit(
+            ACCOUNT,
+            &self.exchange,
+            &orders_of(sent.get("before")),
+            SYMBOL,
+            self.side,
+            (sent.get("amount").num(), sent.get("close").is_true()),
+            now,
+        );
+        if let (Some(own), Some(answered)) = (&own, sent.opt("answered")) {
+            let ids: Vec<String> = answered
+                .arr()
+                .iter()
+                .map(|id| id.str().to_owned())
+                .collect();
+            self.state
+                .note_own_stop_placed_again(ACCOUNT, &self.exchange, own, &ids, now);
+        }
+        id_or_null(own)
     }
 
     fn add_timer(&mut self, due: f64, timer: Timer) {
@@ -462,7 +530,7 @@ impl Replay {
             self.now = due;
             match timer {
                 Timer::Debounce => self.round(),
-                Timer::Recheck(_) => self.schedule(),
+                Timer::Recheck(_) | Timer::Retry(_) => self.schedule(),
             }
         }
         self.now = limit;
@@ -482,6 +550,7 @@ impl Replay {
     /// its first send, so every side plans before any sends; after that they alternate at each send.
     fn round(&mut self) {
         let positions = positions_of(&self.positions);
+        let live = self.view_book();
         let symbols = self.maintainer.begin_account_round(
             &mut self.state,
             ACCOUNT,
@@ -491,6 +560,8 @@ impl Replay {
             true,
             true,
             true,
+            false,
+            &|symbol, side| opening_on_its_way(&live, symbol, side),
             T0 + self.now,
         );
         self.drain_events();
@@ -538,7 +609,7 @@ impl Replay {
                 orders_stale: false,
                 account_orders_read_at: None,
                 market: Some(&self.market),
-                amount_limits: AmountLimits::default(),
+                amount_limits: self.amount_limits,
                 live_book: Some(&book),
                 remaining_native: &remaining_native,
             },
@@ -567,15 +638,17 @@ impl Replay {
                     self.add_timer(self.now + delay_ms + 100.0, Timer::Recheck(k));
                 }
                 Event::RetryAfter { k, delay_ms } => {
-                    let timer = Timer::Recheck(k);
-                    if !self.timers.iter().any(|(_, _, set)| *set == timer) {
-                        self.add_timer(self.now + delay_ms + 100.0, timer);
+                    let retry = Timer::Retry(k);
+                    if !self.timers.iter().any(|(_, _, timer)| *timer == retry) {
+                        self.add_timer(self.now + delay_ms + 100.0, retry);
                     }
                 }
-                Event::CancelRecheck { k } => {
-                    self.timers
-                        .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone()));
-                }
+                Event::CancelRetry { k } => self
+                    .timers
+                    .retain(|(_, _, timer)| *timer != Timer::Retry(k.clone())),
+                Event::CancelRecheck { k } => self
+                    .timers
+                    .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone())),
                 Event::ClearWarning { .. } | Event::NearLiquidation { .. } | Event::Record(_) => {}
             }
         }
@@ -670,7 +743,7 @@ impl Replay {
             } => {
                 if let Some(id) = placed.first() {
                     let mut stop: Order = Wire::from_json(serde_json::json!({
-                        "id": id, "status": "open", "symbol": SYMBOL, "type": "stop_market",
+                        "id": stop_row_id(&self.exchange, id), "status": "open", "symbol": SYMBOL, "type": "stop_market",
                         "side": side, "price": price, "amount": amount, "filled": 0, "remaining": amount,
                         "reduceOnly": true, "lastUpdate": 0,
                     }))
@@ -688,6 +761,8 @@ struct Checked {
     cases: BTreeMap<String, usize>,
     failures: BTreeMap<String, Vec<(f64, String)>>,
     unknown: Vec<String>,
+    /// What `web.attachedStop` answered, by venue.
+    reached: BTreeSet<String>,
 }
 
 /// Runs the web oracle with `env` and every printed case through `run`. Its stderr goes to a file beside the
@@ -719,6 +794,7 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
         cases: BTreeMap::new(),
         failures: BTreeMap::new(),
         unknown: Vec::new(),
+        reached: BTreeSet::new(),
     };
     for line in lines.lines() {
         let line = line.expect("oracle line");
@@ -728,6 +804,11 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
         let input = case.get("input");
         let expected = case.get("output");
         *checked.cases.entry(family.clone()).or_default() += 1;
+        if family == "web.attachedStop" && expected.opt("$error").is_none() {
+            let answer = expected.opt("reason").unwrap_or(expected.get("kind")).str();
+            let venue = input.get("exchangeName").str();
+            checked.reached.insert(format!("{venue} {answer}"));
+        }
         let found = if expected.opt("$error").is_some() {
             Some(format!(
                 "the web oracle threw: {}",
@@ -838,6 +919,31 @@ fn check_family(family: &str, shard: Option<(usize, usize)>) {
         "enforced-risk NX parity {label}: {} cases",
         checked.cases[family]
     );
+    if family == "web.attachedStop" {
+        // the stop named, another reason given, and a decision by the gate, on every venue (TEAL-1004)
+        for venue in [
+            "hyperliquid",
+            "bitrue",
+            "lighter",
+            "mexc",
+            "bitunix",
+            "blofin",
+            "kucoin",
+        ] {
+            let named = match venue {
+                "hyperliquid" | "bitrue" | "lighter" => "attachedStop",
+                _ => "attachedStopUnread",
+            };
+            for answer in [named, "pastMaxLoss", "decision"] {
+                let wanted = format!("{venue} {answer}");
+                assert!(
+                    checked.reached.contains(&wanted),
+                    "the draws no longer reach {wanted}: {:?}",
+                    checked.reached
+                );
+            }
+        }
+    }
     assert_agrees(&label, &checked);
 }
 
@@ -863,7 +969,9 @@ web_family! {
     web_auto_stop_options_of => "web.autoStopOptionsOf";
     web_core_book_of => "web.coreBookOf";
     web_decide_opening => "web.decideOpening";
+    web_attached_stop => "web.attachedStop";
     web_auto_stop_worded => "web.autoStopWorded";
+    web_attached_stop_venues => "web.attachedStopVenues";
     web_past_max_loss_alone => "web.pastMaxLossAlone";
     web_maintainer_0 => "web.maintainer", shard 0 of 4;
     web_maintainer_1 => "web.maintainer", shard 1 of 4;

@@ -6,6 +6,20 @@ pub(super) struct ExpiredOutcome {
     pub order_ids: Vec<Value>,
     pub error: Option<Value>,
     pub completed: bool,
+    /// Proven for the whole command, not only for the reply `error` describes.
+    pub nothing_sent: bool,
+}
+
+/// Whether this one reply proves its call had no effect at the exchange.
+fn proves_unsent(error: &Value) -> bool {
+    error["outcome"] == "notSent"
+        && !error["partialOrderIds"]
+            .as_array()
+            .is_some_and(|ids| !ids.is_empty())
+        && !error["protection"].is_string()
+        && !error["elements"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["status"] != "notSent"))
 }
 
 impl Exec {
@@ -16,6 +30,17 @@ impl Exec {
         host: &mut impl Host,
     ) {
         let previous_successes = pending.succeeded;
+        // A waited-for first step is the only one begun: an `@` step leaves no `last`. A
+        // nuke sends many calls, and its error can drop an earlier unanswered one.
+        let nothing_sent = result.as_ref().err().is_some_and(proves_unsent)
+            && previous_successes == 0
+            && pending.failed == 0
+            && !pending.native_summary
+            && pending.activity.1 == 0
+            && pending
+                .chain
+                .and_then(|id| self.chains.get(&id))
+                .is_some_and(|chain| chain.last.is_none());
         let confirmed = result.is_ok();
         pending.succeeded += usize::from(confirmed);
         let mut error = result.as_ref().err().cloned();
@@ -111,6 +136,7 @@ impl Exec {
                 order_ids,
                 error,
                 completed: confirmed && pending.failed == 0 && pending.actions.is_empty(),
+                nothing_sent,
             },
             host,
         );
@@ -129,6 +155,7 @@ impl Exec {
             order_ids,
             error,
             completed,
+            nothing_sent,
         } = outcome;
         let skipped_steps = chain
             .and_then(|id| self.chains.remove(&id))
@@ -197,9 +224,9 @@ impl Exec {
                 result["error"] = json!(message);
                 result["errorReported"] = json!(true);
                 if let Some(mut error) = error {
-                    // This error describes one reply. It cannot prove the
-                    // whole expired command is safe to retry.
-                    if let Some(fields) = error.as_object_mut() {
+                    // This error describes one reply. Alone it cannot prove
+                    // the whole expired command is safe to retry.
+                    if !nothing_sent && let Some(fields) = error.as_object_mut() {
                         fields.insert("outcome".into(), json!("unknown"));
                     }
                     result["errorDetails"] = error;
