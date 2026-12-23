@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { DemoAccountError, freeDemoAccountName, mintDemoKey, PAPER_SERVICE_ORIGIN } from './demoAccount';
+import {
+  DEMO_ACCOUNT_NAME,
+  DemoAccountError,
+  freeDemoAccountName,
+  mintDemoKey,
+  PAPER_SERVICE_ORIGIN,
+} from './demoAccount';
 
 const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -83,7 +89,7 @@ describe('mintDemoKey', () => {
 
 describe('freeDemoAccountName', () => {
   it('never lands on a name another account already uses', () => {
-    expect(freeDemoAccountName('DEMO', ['main', undefined])).toBe('DEMO');
-    expect(freeDemoAccountName('DEMO', [' demo ', 'Demo 2'])).toBe('DEMO 3');
+    expect(freeDemoAccountName(['main', undefined])).toBe(DEMO_ACCOUNT_NAME);
+    expect(freeDemoAccountName([' tealstreet demo ', 'Tealstreet DEMO 2'])).toBe('Tealstreet Demo 3');
   });
 });

@@ -81,8 +81,8 @@ Once paired, that browser keeps connecting automatically. Details:
 
 ### Or start with the demo account
 
-No exchange account needed: once signed in (step 2), this adds an account named
-`DEMO` that trades demo money at live prices.
+No exchange account needed: once signed in (step 2), this adds an account
+that trades demo money at live prices.
 
 ```bash
 tealstreet account demo --default

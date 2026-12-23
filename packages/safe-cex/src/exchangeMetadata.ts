@@ -479,6 +479,7 @@ const PaperMetadata: ExchangeMetadata = {
   supportsTrailingStopLoss: false,
   supportsPositionMargin: false,
   supportsClosedPnLEndpoint: false,
+  // On since TEAL-593: place, amend, fill and cancel were chased end to end on the demo service.
   supportsChaser: true,
   forbidCors: false,
   enforceWsTunnel: false,

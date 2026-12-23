@@ -1,9 +1,12 @@
 /**
  * Opens Tealstreet's built-in demo account (venue `paper`): `POST /v1/account` on
- * the demo service with the user's proxy JWT, idempotent per owner. The one copy
- * the web app and the CLI share. The origin matches the SDK's `Variant::Paper`.
+ * the demo service with the user's proxy JWT, idempotent per owner. The CLI uses this
+ * copy; the web app still has its own until it switches. Origin: `Variant::Paper`.
  */
 export const PAPER_SERVICE_ORIGIN = 'https://paper-tyo.tealstreet.io';
+
+/** Every client saves the account under this name: another one would add a second `paper` account with the same key. */
+export const DEMO_ACCOUNT_NAME = 'Tealstreet Demo';
 
 export type DemoAccountErrorReason = 'signed-out' | 'unavailable';
 
@@ -75,12 +78,12 @@ export const mintDemoKey = async ({ getToken, origin, fetchImpl = fetch }: MintD
 const nameKey = (name: string | undefined): string => name?.trim().toLocaleLowerCase() || '';
 
 /**
- * `base`, or `base 2`, `base 3`... when taken. Saving under a taken name would
+ * `DEMO_ACCOUNT_NAME`, or that plus ` 2`, ` 3`... when taken. Saving under a taken name would
  * replace that account's keys; names compare trimmed and case-insensitively.
  */
-export const freeDemoAccountName = (base: string, takenNames: readonly (string | undefined)[]): string => {
+export const freeDemoAccountName = (takenNames: readonly (string | undefined)[]): string => {
   const taken = new Set(takenNames.map(nameKey));
-  let name = base;
-  for (let n = 2; taken.has(nameKey(name)); n += 1) name = `${base} ${n}`;
+  let name = DEMO_ACCOUNT_NAME;
+  for (let n = 2; taken.has(nameKey(name)); n += 1) name = `${DEMO_ACCOUNT_NAME} ${n}`;
   return name;
 };

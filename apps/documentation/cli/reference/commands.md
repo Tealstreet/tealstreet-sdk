@@ -757,8 +757,8 @@ used by web. Exchange-specific fields include `--passphrase`,
 
 `tealstreet account demo` adds Tealstreet's built-in demo account, which trades
 demo money at live Bybit prices. It needs `tealstreet login` first and no
-exchange key, and saves the account as `DEMO` (`DEMO 2` if you already use that
-name). Each login has one demo account, so running it again only refreshes the
+exchange key. The account gets the same name as in the web app, with a number
+added if another of your accounts already uses it. Each login has one demo account, so running it again only refreshes the
 saved key. `--default` also makes it the default account. Orders, `close`,
 `chase` and the rest work on it as on any other account.
 
@@ -971,8 +971,12 @@ REPL. With a subcommand, it runs one-shot.
 > persisted task records from `~/.tealstreet/tasks.json`. REPL `tasks` lists
 > live chasers + TWAPs from memory. Don't conflate them.
 
-One-shot trading commands wait up to 10 seconds for the exchange's first prices
-before they run, so an order right after connecting can be sized.
+One-shot commands that need a price wait up to 10 seconds for the first one, so
+an order right after connecting can be sized. These are `buy`, `sell`, `scale`,
+`swarm`, `stop`, `trail`, `be`, `max`, `chase buy|sell`, new `twap`s, and any
+chain that uses a price such as `$last`. If no price arrives, a warning names
+the market and the command runs anyway. Other commands, such as `nuke`,
+`cancel`, `close` and `balance`, never wait.
 
 One-shot `exec` commands that start TWAPs keep the process alive until those
 TWAPs finish, then disconnect the exchange session.

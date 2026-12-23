@@ -2,10 +2,10 @@ import { buildExchangeAccountConfig } from '@tealstreet/safe-cex/src/accounts/bu
 import { DemoAccountError, freeDemoAccountName, mintDemoKey } from '@tealstreet/safe-cex/src/accounts/demoAccount';
 import { getAuthState, getProxyTokenFromConfig } from './auth';
 import { BRAND } from './brand';
+import { describeCause } from './error-cause';
 import { addAccount, listAccounts, loadConfig, setDefaultAccount, updateAccount } from './config';
 import { assertStorageSession, getStorageEpoch } from './storage-context';
 
-export const DEMO_ACCOUNT_NAME = 'DEMO';
 const DEMO_EXCHANGE = 'paper';
 const TIMEOUT_MS = 15_000;
 
@@ -15,8 +15,17 @@ export type OpenedDemoAccount =
 /**
  * Mints the demo key with the CLI login and saves it. The service answers the same
  * account for the same login, so a demo account already saved keeps its name.
+ * Never throws: a throw here reached only the log, and the command exited 0 in silence.
  */
-export async function openDemoAccount({ setDefault = false } = {}): Promise<OpenedDemoAccount> {
+export async function openDemoAccount(options: { setDefault?: boolean } = {}): Promise<OpenedDemoAccount> {
+  try {
+    return await mintAndSave(options);
+  } catch (error) {
+    return { ok: false, error: describeCause(error) };
+  }
+}
+
+async function mintAndSave({ setDefault = false }: { setDefault?: boolean }): Promise<OpenedDemoAccount> {
   const epoch = getStorageEpoch();
   let key;
   try {
@@ -34,12 +43,7 @@ export async function openDemoAccount({ setDefault = false } = {}): Promise<Open
 
   const accounts = listAccounts();
   const existing = accounts.find((account) => account.exchange === DEMO_EXCHANGE);
-  const name =
-    existing?.name ??
-    freeDemoAccountName(
-      DEMO_ACCOUNT_NAME,
-      accounts.map((account) => account.name),
-    );
+  const name = existing?.name ?? freeDemoAccountName(accounts.map((account) => account.name));
   if (existing) updateAccount(name, key);
   else addAccount(buildExchangeAccountConfig({ name, exchange: DEMO_EXCHANGE, ...key }));
   if (setDefault) setDefaultAccount(name);
