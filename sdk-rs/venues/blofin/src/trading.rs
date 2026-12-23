@@ -4407,7 +4407,7 @@ impl Blofin {
             let mut error = if let Effect::Setting = &request.step.effect {
                 setting_failure(request.step.path, response.status, detail, false)
             } else {
-                http_failure(response.status, response.body)
+                http_failure(response.status, detail, response.body)
             };
             self.record_failed(cx, context, &CODES, native, &mut error);
             return Err(error);
@@ -4943,7 +4943,7 @@ impl Blofin {
                 let (code, msg) =
                     failed_detail(&reply.code, &reply.msg, &rows, request.step.intent())
                         .expect("failed TP/SL answer");
-                let message = format!("BloFin TP/SL amend {code}: {msg}");
+                let message = format!("BloFin TP/SL amend {code}: {}", venue_reason(msg, code));
                 let mut error = VenueError::new(message);
                 self.record_failed(cx, context, codes, Some(native(code, msg)), &mut error);
                 job.settle_write(
@@ -4986,6 +4986,7 @@ impl Blofin {
                         && msg
                             .to_ascii_lowercase()
                             .contains("filled, triggered, canceled or does not exist"));
+                let reason = venue_reason(msg, code);
                 let message = if gone {
                     format!(
                         "Your {symbol} was already filled, triggered or canceled; nothing was edited"
@@ -4993,10 +4994,12 @@ impl Blofin {
                 } else if code == "102060" {
                     // Post-only move that would match: the engine reason ends it (TEAL-209).
                     safe_cex_engine::error::post_only_refused_text(&format!(
-                        "Your {symbol} is unchanged: BloFin refused the edit ({code}: {msg})"
+                        "Your {symbol} is unchanged: BloFin refused the edit ({code}: {reason})"
                     ))
                 } else {
-                    format!("Your {symbol} is unchanged: BloFin refused the edit ({code}: {msg})")
+                    format!(
+                        "Your {symbol} is unchanged: BloFin refused the edit ({code}: {reason})"
+                    )
                 };
                 let mut error = VenueError::new(message.clone());
                 self.record_failed(cx, context, codes, Some(native(code, msg)), &mut error);
@@ -5272,7 +5275,8 @@ fn setting_failure(
                 .to_owned()
         }
         Some((code, message)) => format!(
-            "BloFin {setting} setting rejected (HTTP {status}, venue code {code}): {message}"
+            "BloFin {setting} setting rejected (HTTP {status}, venue code {code}): {}",
+            venue_reason(message, code)
         ),
         None => {
             format!("BloFin {setting} setting rejected (HTTP {status}): no BloFin error details")
@@ -5282,9 +5286,14 @@ fn setting_failure(
 }
 
 /// A non-2xx answer's native text. Its outcome and kind are the journal's,
-/// from the recorded fact (`CODES`).
-fn http_failure(status: u16, body: &str) -> VenueError {
-    VenueError::new(format!("BloFin HTTP {status}: {body}"))
+/// from the recorded fact (`CODES`). A body without BloFin's envelope is its own text.
+fn http_failure(status: u16, detail: Option<(&str, &str)>, body: &str) -> VenueError {
+    let http = status.to_string();
+    let (code, message) = detail.unwrap_or((&http, body));
+    VenueError::new(format!(
+        "BloFin HTTP {status}: {}",
+        venue_reason(message, code)
+    ))
 }
 
 // PARITY-EXCEPTION wording follows the engine without changing its fence.
