@@ -880,7 +880,7 @@ fn trigger(value: Option<StopTriggerType>) -> &'static str {
 /// release) enters an error or the journal (TEAL-868): spaces and trailing stops trimmed,
 /// and its code when nothing is left. Policy checks (dispatch, classification) still read
 /// the text as BloFin sent it.
-fn venue_reason(message: &str, code: &str) -> String {
+pub(crate) fn venue_reason(message: &str, code: &str) -> String {
     let text = message.trim().trim_end_matches(|c: char| {
         c.is_whitespace() || matches!(c, '.' | ',' | ';' | ':' | '!' | '?')
     });
@@ -4407,7 +4407,7 @@ impl Blofin {
             let mut error = if let Effect::Setting = &request.step.effect {
                 setting_failure(request.step.path, response.status, detail, false)
             } else {
-                http_failure(response.status, detail, response.body)
+                VenueError::new(http_failure_text(response.status, detail, response.body))
             };
             self.record_failed(cx, context, &CODES, native, &mut error);
             return Err(error);
@@ -5285,15 +5285,12 @@ fn setting_failure(
     VenueError::new(message)
 }
 
-/// A non-2xx answer's native text. Its outcome and kind are the journal's,
-/// from the recorded fact (`CODES`). A body without BloFin's envelope is its own text.
-fn http_failure(status: u16, detail: Option<(&str, &str)>, body: &str) -> VenueError {
+/// A non-2xx answer's native text, for reads and writes. A write's outcome and kind are
+/// the journal's, from the recorded fact (`CODES`). A body without BloFin's envelope is its own text.
+pub(crate) fn http_failure_text(status: u16, detail: Option<(&str, &str)>, body: &str) -> String {
     let http = status.to_string();
     let (code, message) = detail.unwrap_or((&http, body));
-    VenueError::new(format!(
-        "BloFin HTTP {status}: {}",
-        venue_reason(message, code)
-    ))
+    format!("BloFin HTTP {status}: {}", venue_reason(message, code))
 }
 
 // PARITY-EXCEPTION wording follows the engine without changing its fence.
