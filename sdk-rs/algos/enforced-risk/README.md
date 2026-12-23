@@ -117,7 +117,9 @@ A move that fails is the maintainer's to finish: it warns and emits `Event::Retr
 failure and doubling to 60 s, which a host keeps on a timer of its own: the side's other recheck can be 180 s away, and must neither hold a
 retry back nor be lost to it. A refused BloFin slot gets none, since its hold decides when
 to try again; a move that fails while the slot is held does. The wait ends with the trade: a side seen to open or close, or a symbol with
-nothing left on it, starts over from 2 s and emits `Event::CancelRetry`. A replacement with
+nothing left on it, starts over from 2 s and emits `Event::CancelRetry`; so does turning Auto SL off. A trade
+closed and reopened too fast to be seen flat still keeps the old wait (TEAL-1063 is that gap for a refused first
+stop). Once a move lands its warning goes, and a first stop still refused is warned about again. A replacement with
 no answer warns `auto_move_unanswered` and keeps the warning until the stop rests or the side is flat.
 
 **Nothing calls `decide_enforced_risk_opening` yet.** Not ported, because they rest on the web page's own memory or I/O and no host of this crate sends openings:

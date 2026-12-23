@@ -323,7 +323,10 @@ pub struct MaintainerState {
     failed_moves: BTreeSet<String>,
     /// TS: moveRetries. The wait after a side's failed moves, and whether the side was open then.
     move_retries: BTreeMap<String, (f64, Option<bool>)>,
-    warned: BTreeMap<String, String>,
+    warned: BTreeMap<String, RuntimeMessage>,
+    /// TS: moveWarnings. Sides whose warning is about a failed move, with the one it replaced: a stop
+    /// still refused is said again once the move lands.
+    move_warnings: BTreeMap<String, Option<RuntimeMessage>>,
     /// Sides whose stop the venue's engine may place again (Bitunix, WOO, BloFin, TEAL-939).
     shared_stops: BTreeMap<String, SharedStop>,
     events: Vec<Event>,
@@ -666,10 +669,10 @@ impl MaintainerState {
 
     /// TS warnOnce: compares the text, as TS compares the translated string.
     fn warn_once(&mut self, m: &str, message: RuntimeMessage, now: f64) {
-        if self.warned.get(m) == Some(&message.text) {
+        if self.warned.get(m).map(|shown| &shown.text) == Some(&message.text) {
             return;
         }
-        self.warned.insert(m.to_owned(), message.text.clone());
+        self.warned.insert(m.to_owned(), message.clone());
         let k = m.split_once('\u{0}').map_or(m, |(_, k)| k);
         if let Some(side) = self.telemetry.side_of(k).cloned() {
             self.telemetry.lifecycle(
@@ -692,6 +695,7 @@ impl MaintainerState {
     }
 
     fn clear_warning(&mut self, m: &str) {
+        self.move_warnings.remove(m);
         if self.warned.remove(m).is_some() {
             self.events.push(Event::ClearWarning { m: m.to_owned() });
         }
@@ -706,7 +710,10 @@ impl MaintainerState {
 
     /// No order waits for a move and no frame need follow it (TEAL-1049): try again until it lands.
     fn retry_move(&mut self, k: &str, open: Option<bool>) {
-        let last = self.move_retries.get(k).map(|(delay, _)| *delay);
+        let last = self.move_retries.get(k).copied();
+        // positions not read when it failed: the side is what it was, not a new trade
+        let open = open.or(last.and_then(|(_, open)| open));
+        let last = last.map(|(delay, _)| delay);
         let delay_ms = math_min(last.unwrap_or(MOVE_RETRY_MS / 2.0) * 2.0, MOVE_RETRY_MAX_MS);
         self.move_retries.insert(k.to_owned(), (delay_ms, open));
         self.events.push(Event::RetryAfter {
@@ -827,6 +834,16 @@ impl MaintainerState {
     /// TS endAutoStopWindows: `account`'s open windows end, as when the host stops maintaining it
     /// (`Inactive`) or another writer takes it over (`HandedOver`).
     pub fn end_unprotected_windows(&mut self, account: &str, end: WindowEnd, now: f64) {
+        // its moves start over when it maintains again
+        let retried: Vec<String> = self
+            .move_retries
+            .keys()
+            .filter(|k| k.split('\u{0}').nth(1) == Some(account))
+            .cloned()
+            .collect();
+        for k in retried {
+            self.forget_move_retry(&k);
+        }
         self.telemetry
             .end_windows(account, end, None, now, &mut self.events);
     }
@@ -1771,6 +1788,7 @@ impl SidePass {
         {
             ctx.maintainer
                 .record_window_end(&k, WindowEnd::Inactive, now);
+            ctx.maintainer.forget_move_retry(&k);
             ctx.maintainer.failed_moves.remove(&k);
             ctx.maintainer.clear_first_stop_refusal(&k, &m);
             ctx.maintainer.part_refusals.remove(&m);
@@ -3290,6 +3308,7 @@ impl SidePass {
                 if !ctx.maintainer.warned.contains_key(&m) {
                     let reason = Param::reason(messages::auto_move_unanswered().into());
                     let message = messages::auto_move_failed(&self.symbol, side, price, reason);
+                    ctx.maintainer.move_warnings.insert(m.clone(), None);
                     ctx.maintainer.warn_once(&m, message, now);
                 }
                 return;
@@ -3330,6 +3349,15 @@ impl SidePass {
                 now,
             ),
             Err(PassError::Move(message)) => {
+                if ctx.maintainer.failed_moves.contains(&self.k) {
+                    let shown = ctx.maintainer.warned.get(&m).cloned();
+                    ctx.maintainer
+                        .move_warnings
+                        .entry(m.clone())
+                        .or_insert(shown);
+                } else {
+                    ctx.maintainer.move_warnings.remove(&m);
+                }
                 ctx.maintainer.warn_once(
                     &m,
                     messages::auto_move_failed(&self.symbol, side, price, Param::reason(message)),
@@ -3351,6 +3379,11 @@ impl SidePass {
                     || ctx.maintainer.blofin_stop_slot_holds.contains_key(&m)
                     || ctx.maintainer.consolidate_retry.contains_key(&m)
                 {
+                    match ctx.maintainer.move_warnings.remove(&m) {
+                        Some(Some(replaced)) => ctx.maintainer.warn_once(&m, replaced, now),
+                        Some(None) => ctx.maintainer.clear_warning(&m),
+                        None => {}
+                    }
                     return;
                 }
                 ctx.maintainer.clear_warning(&m);
