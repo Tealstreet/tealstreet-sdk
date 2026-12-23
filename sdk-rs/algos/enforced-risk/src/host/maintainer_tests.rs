@@ -2084,3 +2084,78 @@ fn never_consolidates_on_an_out_of_date_order_list() {
     settle(&mut world);
     assert!(world.sent.is_empty(), "{:?}", world.sent);
 }
+
+// TEAL-1060: the stop the engine placed again with the trader's take profit is still maintained;
+// OKX leaves ours in place under its id
+#[test]
+fn keeps_moving_its_whole_stop_once_a_take_profit_joins_it() {
+    for (venue, id, again) in [
+        ("woo", "slot", "89"),
+        ("blofin", "91__stop_loss", "92__stop_loss"),
+        ("okx", "slot", "slot"),
+    ] {
+        let own = slot_stop(id, 57_000.0);
+        let mut world = world_on(venue, 0.002, vec![own]);
+        world.state.remember_own_auto_stop(id, ACCOUNT, world.now);
+        let beside = world.state.own_stop_beside_new_take_profit(
+            ACCOUNT,
+            venue,
+            &world.orders,
+            SYMBOL,
+            PositionSide::Long,
+            (0.0, false),
+            world.now,
+        );
+        assert_eq!(beside.is_some(), venue != "okx");
+        world.set_orders(vec![whole_take_profit(), slot_stop(again, 57_000.0)]);
+        // before the answer names it, the row reads as the trader's
+        world.pass();
+        assert_eq!(world.sent.is_empty(), venue != "okx", "{venue}");
+        if let Some(own) = beside {
+            let answer = ["88".to_owned(), "89".to_owned(), "92".to_owned()];
+            world
+                .state
+                .note_own_stop_placed_again(ACCOUNT, venue, &own, &answer, world.now);
+            world.pass();
+        }
+        assert_eq!(world.amends(), [(again.to_owned(), Some(58_000.0), None)]);
+        assert!(world.placed().is_empty(), "{venue}");
+    }
+}
+
+// TS: "tries again at once on the reconnect after a long outage…" and "tries a growth part refused
+// offline again at once on the reconnect"
+#[test]
+fn tries_a_stop_refused_offline_again_at_once_on_the_reconnect() {
+    let first = || world_on("woo", 0.002, Vec::new());
+    let part = || woo_parts(0.007, &[("101", 0.002), ("102", 0.002), ("103", 0.002)]);
+    for (what, make) in [
+        ("first stop", &first as &dyn Fn() -> World),
+        ("growth part", &part),
+    ] {
+        for offline in [true, false] {
+            let mut world = make();
+            world.venue = Box::new(|_, _| fail("refused"));
+            assert!(!world.maintainer.note_connection(ACCOUNT, !offline, true));
+            for _ in 0..4 {
+                world.pass();
+                world.advance(world.recheck().unwrap() + 100.0);
+            }
+            world.pass();
+            world.clear();
+            world.venue = Box::new(ok_venue);
+            world.advance(1_000.0);
+            world.pass();
+            assert!(world.sent.is_empty(), "{what}: backed off");
+
+            let up = |world: &mut World, current| {
+                world.maintainer.note_connection(ACCOUNT, true, current)
+            };
+            assert!(!up(&mut world, false), "{what}: the list is out of date");
+            assert_eq!(up(&mut world, true), offline, "{what}");
+            assert!(!up(&mut world, true), "{what}: once");
+            world.pass();
+            assert_eq!(world.placed().len(), usize::from(offline), "{what}");
+        }
+    }
+}

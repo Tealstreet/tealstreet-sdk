@@ -1107,6 +1107,29 @@ impl Account {
         }
     }
 
+    /// TEAL-1060: tells the resident of the take profits an engine command (as JSON) places, before
+    /// it is sent; the watch tells it their answer.
+    pub(crate) fn watch_take_profits(
+        &self,
+        command: &serde_json::Value,
+    ) -> Option<crate::resident_auto_stop::TakeProfitWatch> {
+        let algos = self.algos.as_ref().filter(|_| self.resident_auto_stop)?;
+        if command["op"] != "placeOrders"
+            || !safe_cex_enforced_risk::host::state::pairs_by_replacement(&self.venue)
+        {
+            return None;
+        }
+        let orders: Vec<_> = command["orders"]
+            .as_array()?
+            .iter()
+            .filter_map(|order| serde_json::from_value(order.clone()).ok())
+            .collect();
+        let algos = algos.clone();
+        crate::resident_auto_stop::watch_take_profits(&self.venue, &orders, move |input| {
+            let _ = algos.send(crate::algos::AlgoInput::TakeProfits(input));
+        })
+    }
+
     /// Sends a frame, if given, to every live socket holding this account.
     fn reach_live(&self, text: Option<String>) -> crate::algos::Holding {
         let holders = self.holders.lock().unwrap();
@@ -5608,6 +5631,54 @@ pub mod testing {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// TEAL-1060: a client's whole take profit reaches the algo host, for the resident, only on an
+    /// account that runs one and a venue whose engine places the whole stop again with it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_clients_take_profit_is_told_to_the_resident_only_where_its_stop_is_placed_again() {
+        use crate::{algos::AlgoInput, resident_auto_stop::Input};
+        let order = |kind: &str| {
+            serde_json::json!({"op": "placeOrders", "command": 7, "orders": [{
+                "symbol": "BTCUSDT", "type": kind, "side": "sell", "amount": 0.0, "price": 70_000.0}]})
+        };
+        for (venue, resident, kind, told) in [
+            ("woo", true, "take_profit_market", true),
+            ("blofin", true, "take_profit_market", true),
+            ("okx", true, "take_profit_market", false),
+            ("woo", false, "take_profit_market", false),
+            ("woo", true, "stop_market", false),
+        ] {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (mut account, mut inbox) = testing::account_on(
+                        testing::HeldLoad {
+                            placed: Arc::default(),
+                            load_after_ms: None,
+                            ticker: false,
+                        },
+                        ("A", "main", venue),
+                        None,
+                        "fingerprint".into(),
+                        Arc::new(crate::algos::Running::new(Arc::new(
+                            tokio::sync::watch::channel(0).0,
+                        ))),
+                    );
+                    Arc::get_mut(&mut account).unwrap().resident_auto_stop = resident;
+                    let watch = account.watch_take_profits(&order(kind));
+                    assert_eq!(watch.is_some(), told, "{venue} {resident} {kind}");
+                    assert_eq!(
+                        matches!(
+                            inbox.try_recv(),
+                            Ok(AlgoInput::TakeProfits(Input::TakeProfitsSent(..)))
+                        ),
+                        told,
+                        "{venue} {resident} {kind}"
+                    );
+                    account.handle.dispose();
+                })
+                .await;
+        }
+    }
+
     fn grant_init_owner(registry: &Registry, epoch: u64) {
         let now = now_ms();
         registry

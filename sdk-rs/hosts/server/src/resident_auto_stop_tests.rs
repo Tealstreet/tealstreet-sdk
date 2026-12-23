@@ -212,6 +212,8 @@ struct World {
     frames: Rc<RefCell<Vec<Value>>>,
     /// Command ids the resident marked as its own on the port.
     marked: Rc<RefCell<Vec<CommandId>>>,
+    /// The account's private connection is up.
+    connected: Rc<Cell<bool>>,
 }
 
 fn world() -> World {
@@ -284,6 +286,7 @@ fn world_reading(gate: Gate, maintaining: Box<dyn Fn() -> u64>) -> World {
     let frames = Rc::new(RefCell::new(Vec::new()));
     let stopped = Rc::new(Cell::new(false));
     let marked = Rc::new(RefCell::new(Vec::new()));
+    let connected = Rc::new(Cell::new(true));
     let resident = Resident::new(
         venue.clone(),
         ACCOUNT,
@@ -313,6 +316,10 @@ fn world_reading(gate: Gate, maintaining: Box<dyn Fn() -> u64>) -> World {
                 Box::new(()) as Mark
             })
         },
+        {
+            let connected = connected.clone();
+            Box::new(move || connected.get())
+        },
     );
     World {
         venue,
@@ -325,6 +332,7 @@ fn world_reading(gate: Gate, maintaining: Box<dyn Fn() -> u64>) -> World {
         stopped,
         frames,
         marked,
+        connected,
     }
 }
 
@@ -4607,4 +4615,144 @@ async fn a_write_fenced_by_a_newer_revision_replans_rather_than_backing_off() {
         "maintained on revision 2 at once"
     );
     assert_eq!(placed(false).await, (0, 0), "control: a refusal backs off");
+}
+
+/// Takes every input a take profit's watch told the resident.
+fn hear(world: &mut World, heard: &mut mpsc::UnboundedReceiver<Input>) {
+    while let Ok(input) = heard.try_recv() {
+        world.resident.take_input(input);
+    }
+}
+
+fn whole_take_profit() -> PlaceOrderOpts {
+    serde_json::from_value(json!({
+        "symbol": SYMBOL, "type": "take_profit_market", "side": "sell", "amount": 0.0,
+        "price": 70_000.0, "reduceOnly": true,
+    }))
+    .unwrap()
+}
+
+/// TEAL-1060: on WOO and BloFin the engine places the resident's whole stop again, under a new
+/// id, with a take profit a client sends. The answer names it, so the resident still moves it;
+/// without the answer, or at another price, it reads as the trader's. OKX leaves the stop alone.
+#[tokio::test]
+async fn keeps_its_stop_once_a_clients_take_profit_joins_it() {
+    for (venue, answer, again, off, writer, kept) in [
+        (
+            "woo",
+            Some(json!(["88", "89", "87"])),
+            "89",
+            0.0,
+            false,
+            true,
+        ),
+        (
+            "blofin",
+            Some(json!(["92"])),
+            "92__stop_loss",
+            0.0,
+            false,
+            true,
+        ),
+        (
+            "blofin",
+            Some(json!(["92"])),
+            "92__stop_loss",
+            0.0,
+            true,
+            true,
+        ),
+        ("woo", None, "89", 0.0, false, false),
+        ("blofin", None, "92__stop_loss", 0.0, false, false),
+        (
+            "blofin",
+            Some(json!(["92"])),
+            "92__stop_loss",
+            50.0,
+            false,
+            false,
+        ),
+        ("okx", None, "auto-1", 0.0, false, true),
+    ] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let mut world = world();
+        world.venue.store.borrow_mut().venue = venue.into();
+        world.resident.deliver(&delivery(1, true));
+        world.resident.round(true).await;
+        let trigger = world.placed()[0].trigger_price.unwrap();
+        let row = stop_row_id(venue, "auto-1");
+        world.venue.store.borrow_mut().orders = vec![full_stop_at(&row, trigger)];
+        clock.set(1_011_000.0);
+        world.resident.round(true).await;
+        assert_eq!(world.writes(), ["place"], "{venue}: its own stop is kept");
+
+        // a page that maintains sends it while it is the writer, or one that stands down
+        world.held.set(writer);
+        let (tell, mut heard) = mpsc::unbounded_channel();
+        let watch = watch_take_profits(venue, &[whole_take_profit()], move |input| {
+            tell.send(input).ok().unwrap();
+        });
+        assert_eq!(watch.is_some(), venue != "okx");
+        hear(&mut world, &mut heard);
+        let mut take_profit = full_stop_at("88", 70_000.0);
+        take_profit.kind = engine::OrderType::TakeProfit;
+        world.venue.store.borrow_mut().orders =
+            vec![take_profit, full_stop_at(again, trigger + off)];
+        world.resident.round(true).await;
+        match (watch, answer) {
+            (Some(watch), Some(ids)) => watch.answered(&ids),
+            (watch, _) => drop(watch),
+        }
+        hear(&mut world, &mut heard);
+        assert!(world.resident.take_profits.is_empty());
+        world.resident.round(true).await;
+        world.held.set(false);
+        world.resident.round(false).await;
+
+        // the position doubles: the stop that keeps it within the max loss is nearer
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.positions[0].contracts = 0.2;
+            store.positions[0].notional = 12_000.0;
+        }
+        clock.set(1_060_000.0);
+        world.resident.round(true).await;
+        let expected: &[&str] = if kept {
+            &["place", "amend"]
+        } else {
+            &["place"]
+        };
+        assert_eq!(world.writes(), expected, "{venue} {again} off {off}");
+    }
+}
+
+/// TEAL-1060: a stop refused with the private connection down is placed again as soon as it is
+/// back and the orders were read since, not once its backoff ends.
+#[tokio::test]
+async fn a_stop_refused_offline_is_placed_again_on_the_reconnect() {
+    for offline in [true, false] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let mut world = world();
+        *world.venue.answer.borrow_mut() =
+            Some(Box::new(|_| Err(refusal(Some(Outcome::NotSent), &[]))));
+        world.connected.set(!offline);
+        world.resident.deliver(&delivery(1, true));
+        world.resident.round(true).await;
+        assert_eq!(world.placed().len(), 1);
+        *world.venue.answer.borrow_mut() = None;
+
+        clock.set(1_001_000.0);
+        let stale = |world: &World, stale| {
+            let mut store = world.venue.store.borrow_mut();
+            store.loaded.as_mut().unwrap().orders_stale = stale;
+        };
+        stale(&world, true);
+        world.connected.set(true);
+        assert!(!world.resident.note_connection(), "not read since");
+        stale(&world, false);
+        let woken = world.resident.note_connection();
+        assert_eq!(woken, offline);
+        world.resident.round(woken).await;
+        assert_eq!(world.placed().len(), 1 + usize::from(offline));
+    }
 }

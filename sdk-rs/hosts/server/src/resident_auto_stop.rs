@@ -24,8 +24,8 @@ use safe_cex_enforced_risk::host::maintainer::{
     SidePass, StoreView, side_open,
 };
 use safe_cex_enforced_risk::host::state::{
-    AutoStopState, HostPosition, ScopedStop, is_loss_stop_for, puts_stops_back, shared_order_id_of,
-    stop_row_id,
+    AutoStopState, HostPosition, ScopedStop, is_loss_stop_for, pairs_by_replacement,
+    puts_stops_back, shared_order_id_of, stop_row_id,
 };
 use safe_cex_enforced_risk::host::telemetry::{
     AutoStopRecord, FailureFields, RecordBody, WindowEnd,
@@ -110,8 +110,92 @@ pub enum Input {
     /// A holder left (released, or parked on a socket close): the next round re-reads the
     /// writer, so a takeover and its settle start now, not at the next idle round.
     Left,
+    /// A client or a script is sending whole take profits (`watch_take_profits`).
+    TakeProfitsSent(u64, Vec<SentTakeProfit>),
+    /// The ids their answer named; none when it failed or never came.
+    TakeProfitsAnswered(u64, Vec<String>),
     /// The account is being disposed: write nothing more.
     Stop,
+}
+
+/// A whole take profit on its way to a venue whose engine places a resting whole stop again with
+/// it, under a new id (WOO, BloFin; TS createStopLossOrder and sendTraderFullStops).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SentTakeProfit {
+    pub symbol: String,
+    /// The position side it closes.
+    pub side: PositionSide,
+    pub amount: f64,
+    pub close: bool,
+}
+
+/// Tells the resident how take profits it was told of ended: `answered` names their ids, and a
+/// drop says they failed.
+pub struct TakeProfitWatch {
+    key: u64,
+    tell: Box<dyn Fn(Input) + Send>,
+    ids: Vec<String>,
+}
+
+impl TakeProfitWatch {
+    /// `ids` is a placement's JSON answer.
+    pub fn answered(mut self, ids: &Value) {
+        self.ids = ids
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+    }
+}
+
+impl Drop for TakeProfitWatch {
+    fn drop(&mut self) {
+        (self.tell)(Input::TakeProfitsAnswered(
+            self.key,
+            std::mem::take(&mut self.ids),
+        ));
+    }
+}
+
+/// Called before `orders` go out on `venue`, by anyone but the resident: it notes which of its
+/// stops they will find, since the venue's row for the stop put back looks like the trader's.
+pub fn watch_take_profits(
+    venue: &str,
+    orders: &[PlaceOrderOpts],
+    tell: impl Fn(Input) + Send + 'static,
+) -> Option<TakeProfitWatch> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !pairs_by_replacement(venue) {
+        return None;
+    }
+    let sent: Vec<SentTakeProfit> = orders
+        .iter()
+        .filter(|order| order.kind == engine::OrderType::TakeProfit)
+        .map(|order| SentTakeProfit {
+            symbol: order.symbol.clone(),
+            side: guarded(order.side),
+            amount: order.amount,
+            close: order.close == Some(true),
+        })
+        .collect();
+    if sent.is_empty() {
+        return None;
+    }
+    let key = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tell(Input::TakeProfitsSent(key, sent));
+    Some(TakeProfitWatch {
+        key,
+        tell: Box::new(tell),
+        ids: Vec::new(),
+    })
+}
+
+/// What the store showed when a take profit was sent, for the ownership check at its answer.
+struct BesideTakeProfit {
+    sent: Vec<SentTakeProfit>,
+    orders: Vec<Rc<Order>>,
 }
 
 /// What the account lends its maintainer.
@@ -479,6 +563,12 @@ pub(crate) struct Resident {
     taken_on: BTreeSet<(String, String, &'static str)>,
     /// The holds record change last sent to live holders (`auto-stop-owned`); None resends.
     published: Option<u64>,
+    /// Whether the account's private connection is up.
+    connected: Box<dyn Fn() -> bool>,
+    /// Take profits sent and not answered yet, by their watch's key.
+    take_profits: BTreeMap<u64, BesideTakeProfit>,
+    /// Answered ones, with the ids named and when, until a round notes them.
+    answered: Vec<(BesideTakeProfit, Vec<String>, f64)>,
 }
 
 /// A write that is or may be in effect but the store has not shown (TEAL-898: amends and cancels
@@ -912,6 +1002,7 @@ impl Resident {
         broadcast: Box<dyn Fn(String)>,
         stopped: Rc<Cell<bool>>,
         mark: Box<dyn Fn(CommandId) -> Mark>,
+        connected: Box<dyn Fn() -> bool>,
     ) -> Self {
         let unresolved = gate.holds.clone();
         Resident {
@@ -944,6 +1035,9 @@ impl Resident {
             warned: BTreeSet::new(),
             taken_on: BTreeSet::new(),
             published: None,
+            connected,
+            take_profits: BTreeMap::new(),
+            answered: Vec::new(),
         }
     }
 
@@ -1048,6 +1142,7 @@ impl Resident {
                 }
             };
             self.inputs = Some(inputs);
+            woken |= self.note_connection();
             self.check_unprotected(false);
             // one round for everything already queued: it reads the store as it is now
             while let Ok(change) = changes.try_recv() {
@@ -1065,7 +1160,7 @@ impl Resident {
                 }
                 let delivered = self.apply_queued();
                 self.round(woken || delivered).await;
-                if self.queued.is_empty() {
+                if self.queued.is_empty() && self.answered.is_empty() {
                     break;
                 }
                 woken = true;
@@ -1098,6 +1193,19 @@ impl Resident {
                 false
             }
             Input::Left => false,
+            Input::TakeProfitsSent(key, sent) => {
+                let orders = self.orders();
+                self.take_profits
+                    .insert(key, BesideTakeProfit { sent, orders });
+                false
+            }
+            Input::TakeProfitsAnswered(key, ids) => {
+                let beside = self.take_profits.remove(&key).filter(|_| !ids.is_empty());
+                let noted = beside.is_some();
+                self.answered
+                    .extend(beside.map(|beside| (beside, ids, executor::now_ms())));
+                noted
+            }
             // pages that heard "resident" take Auto SL back now, or once a pending write settles
             Input::Stop => {
                 self.stopped.set(true);
@@ -1121,6 +1229,46 @@ impl Resident {
             self.take_input(input);
         }
         !self.queued.is_empty()
+    }
+
+    /// Tells the maintainer whether the private connection is up; true when a stop refused while
+    /// it was down is to be tried again now that it is back and the orders were read since.
+    fn note_connection(&mut self) -> bool {
+        let loaded = self.port.store().loaded.unwrap_or_default();
+        self.maintainer.note_connection(
+            &self.account,
+            (self.connected)(),
+            loaded.orders && !loaded.orders_stale,
+        )
+    }
+
+    fn orders(&self) -> Vec<Rc<Order>> {
+        let store = self.port.store();
+        store.orders.iter().map(|o| Rc::new(order_of(o))).collect()
+    }
+
+    /// Remembers the resident's stops that answered take profits had the engine place again: each
+    /// is its own once a row with an answered id shows at the price it held.
+    fn note_placed_again(&mut self, state: &mut AutoStopState) {
+        if self.answered.is_empty() {
+            return;
+        }
+        let venue = self.port.store().venue.clone();
+        for (BesideTakeProfit { sent, orders }, ids, at) in std::mem::take(&mut self.answered) {
+            for take_profit in sent {
+                if let Some(own) = state.own_stop_beside_new_take_profit(
+                    &self.account,
+                    &venue,
+                    &orders,
+                    &take_profit.symbol,
+                    take_profit.side,
+                    (take_profit.amount, take_profit.close),
+                    at,
+                ) {
+                    state.note_own_stop_placed_again(&self.account, &venue, &own, &ids, at);
+                }
+            }
+        }
     }
 
     fn apply_queued(&mut self) -> bool {
@@ -1162,6 +1310,7 @@ impl Resident {
             );
             // also when not the writer: a predecessor not yet disposed may end a shared hold
             self.take_on_confirmed(&mut policy.state);
+            self.note_placed_again(&mut policy.state);
             self.keep_confirmed(&policy.state);
             self.policy = Some(policy);
         }
@@ -1335,6 +1484,12 @@ impl Resident {
         }
         let now = executor::now_ms();
         let orders: Vec<Rc<Order>> = store.orders.iter().map(|o| Rc::new(order_of(o))).collect();
+        // whoever writes: the wait for a stop put back under a new id ends while a client does
+        if let Some(policy) = &mut self.policy {
+            policy
+                .state
+                .adopt_own_stops_placed_again(&self.account, &store.venue, &orders, now);
+        }
         let positions: Vec<HostPosition> = store
             .positions
             .iter()
@@ -1436,6 +1591,10 @@ impl Resident {
         run: impl FnOnce(&mut SidePass, &mut PassContext<'_, '_>) -> T,
     ) -> T {
         let now = executor::now_ms();
+        self.note_placed_again(&mut policy.state);
+        if self.note_connection() {
+            self.rechecks.insert(REPLAN_RECHECK.to_owned(), now);
+        }
         let snapshot = self.snapshot(policy, Some(symbol), now);
         let remaining = |order: &Order| snapshot.native.get(&order.id).copied();
         let view = StoreView {

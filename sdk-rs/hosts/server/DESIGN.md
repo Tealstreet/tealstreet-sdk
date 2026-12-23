@@ -1775,7 +1775,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   price is still chosen against last, so a stop within the mark/last spread may trigger at once. A journal
   line `resident auto stop <kind>` precedes each write's order audit line. Outcomes map as TS
   `mayHaveTakenEffect`: `notSent` and `rejected` with no kept order took no effect (the maintainer
-  backs off); anything else, an unreadable placement answer included, may rest. Hosted completion
+  backs off; a refusal made while the private connection was down is tried again once it is back
+  and the orders were read since, TEAL-1060); anything else, an unreadable placement answer included, may rest. Hosted completion
   retains the refusal kind and venue code. After a definite BloFin whole-stop refusal with
   `102114`, a current order view showing the observed stop gone, a complete post-refusal relist,
   or a same-side whole-stop cancellation dated after the refusal can release the hold once the slot
@@ -2004,8 +2005,15 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     `<id>__stop_loss`, the id its row has. Like the web on every frame, the resident notes those
     stops on every round woken by rows, writer or not, so taking over mid-put-back still waits; a
     stop shared and unshared within one round's sends is missed. The opening tighten's pieces
-    (`takesWholeStopAlone`, its put-back wait) are not ported: no host runs the tighten yet, and nor is the web's 20-30 s look for an answered stop no
-    list shows (`stopMayStillShow`), which the resident's own hold on that side covers.
+    (`takesWholeStopAlone`, its put-back wait) are not ported: no host runs the tighten yet. The web's look for an answered stop no list shows
+    (`stopMayStillShow`) is a plain 30 s wait in the crate, with no orders read; the resident's
+    own hold on that side covers it (TEAL-1060).
+    On WOO and BloFin the engine puts the resident's whole stop back under a new id beside a whole
+    take profit. Sent by a client or a script of this account, the resident notes the stop it finds
+    then, and once the answer names the new id it keeps that row as its own while the price is the
+    same (`watch_take_profits`, TEAL-1060). A take profit set in the venue's app, one whose answer
+    never came, or a stop already put back before the note reads as the trader's, so the resident
+    stands aside.
     Orderly, WOO, BloFin and Bitunix never adopt a whole stop as an older build's
     (`NO_LEGACY_ADOPTION_VENUES`). Orderly and Bitunix add a price-based path: a slot stop owned by
     the trigger Auto SL last kept there (`keep_own_slot_trigger_recorded`,

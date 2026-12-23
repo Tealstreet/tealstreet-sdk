@@ -69,6 +69,8 @@ struct Pending {
     incomplete: Option<Box<HistoryCompleteness>>,
     /// Order-affecting commands are logged with their result when they settle.
     audit: Option<Audit>,
+    /// Tells the account's resident Auto SL how the take profits this placed ended.
+    take_profits: Option<crate::resident_auto_stop::TakeProfitWatch>,
 }
 
 struct Audit {
@@ -3198,6 +3200,7 @@ impl Session {
             group: group.clone(),
             incomplete: None,
             audit: None,
+            take_profits: None,
         };
         if !self.joined[name].account.running.io_allowed() {
             self.command_failure(
@@ -3266,6 +3269,7 @@ impl Session {
             },
         });
         completion.audit = audit;
+        completion.take_profits = joined.account.watch_take_profits(&command);
         joined.client.pending.lock().unwrap().insert(id, completion);
         let (client, handle) = (joined.client.id, joined.account.handle.clone());
         let (pending, out, name) = (joined.client.pending.clone(), out, name.to_owned());
@@ -3574,6 +3578,9 @@ fn after_load_pool<'a>(
 }
 
 fn settle(out: &Out, name: &str, mut pending: Pending, outcome: Result<Value, Value>) {
+    if let (Some(watch), Ok(ids)) = (pending.take_profits.take(), &outcome) {
+        watch.answered(ids);
+    }
     let audit = pending.audit.take().map(|mut audit| {
         if let Err(error) = &outcome
             && error["outcome"] == "notSent"
@@ -7538,6 +7545,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 audit: None,
+                take_profits: None,
             },
         );
         notice_to_msg(&out, "acct", &json!({"type":"event","command":1}), &pending);
@@ -7575,6 +7583,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 audit: None,
+                take_profits: None,
             },
         );
         let event = json!({"type":"event","level":"info","code":"history.incomplete","message":"partial","fields":{"command":3}});
@@ -7648,6 +7657,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 audit: None,
+                take_profits: None,
             },
         );
         let notice =
@@ -7675,6 +7685,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 audit: None,
+                take_profits: None,
             },
         );
         let message = "Your BTCUSDT edit was sent before the old stop’s cancellation was confirmed ({}). Check your open orders for a second stop.";
@@ -7684,6 +7695,59 @@ mod tests {
         let reply: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert_eq!(reply["d"]["data"]["success"], false);
         assert_eq!(reply["d"]["data"]["result"]["message"], message);
+    }
+
+    /// TEAL-1060: the resident hears the ids a client's take profit was answered with, and none
+    /// when it failed or the client left before the answer.
+    #[test]
+    fn a_clients_take_profit_tells_the_resident_its_answer() {
+        use crate::resident_auto_stop::{Input, watch_take_profits};
+        let take_profit: safe_cex_engine::model::PlaceOrderOpts = serde_json::from_value(json!({
+            "symbol": "BTCUSDT", "type": "take_profit_market", "side": "sell", "amount": 0.0,
+            "price": 70_000.0}))
+        .unwrap();
+        let (out, _sent, _) = Out::channel(16);
+        for (notice, ids) in [
+            (
+                Some(json!({"type":"done","command":3,"result":"[\"88\",\"89\"]"})),
+                vec!["88".to_owned(), "89".to_owned()],
+            ),
+            (
+                Some(json!({"type":"done","command":3,"error":"refused"})),
+                vec![],
+            ),
+            (None, vec![]),
+        ] {
+            let (tell, told) = std::sync::mpsc::channel();
+            let watch =
+                watch_take_profits("woo", std::slice::from_ref(&take_profit), move |input| {
+                    tell.send(input).unwrap();
+                });
+            let pending = Arc::new(Mutex::new(HashMap::from([(
+                3,
+                Pending {
+                    request_id: json!(9),
+                    method: "placeOrder".into(),
+                    reply: methods::Reply::Result,
+                    group: None,
+                    incomplete: None,
+                    audit: None,
+                    take_profits: watch,
+                },
+            )])));
+            assert!(matches!(
+                told.try_recv().unwrap(),
+                Input::TakeProfitsSent(..)
+            ));
+            match notice {
+                Some(notice) => notice_to_msg(&out, "acct", &notice, &pending),
+                None => drop(pending),
+            }
+            let Input::TakeProfitsAnswered(_, named) = told.try_recv().unwrap() else {
+                panic!("told of the answer");
+            };
+            assert_eq!(named, ids);
+        }
     }
 
     #[test]
@@ -7701,6 +7765,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 audit: None,
+                take_profits: None,
             },
         );
         let notice = json!({"type":"done","command":3,"result":"[\"o1\"]"});

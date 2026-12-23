@@ -58,6 +58,8 @@ pub const PUT_BACK_LIMIT_MS: f64 = 20_000.0;
 
 /// TS: UNSEEN_STOP_LOOK_MS. How soon a side growing by a part looks again for one sent before.
 pub const PART_LOOK_MS: f64 = 1_000.0;
+/// TS: UNSEEN_STOP_READ_MS.
+const UNSEEN_STOP_READ_MS: f64 = 30_000.0;
 
 /// TS: `market.limits.amount`, in the order's amount unit; 0 is no limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -252,6 +254,15 @@ impl SidePlan {
 struct Backoff {
     delay: f64,
     retry_at: f64,
+    /// Refused with the private connection down, so it says nothing about the stop itself.
+    offline: bool,
+}
+
+/// TS: an `unseenStops` entry. A side stop sent, perhaps taken by the venue, and not seen since.
+#[derive(Clone, Debug, PartialEq)]
+struct UnseenStop {
+    ids: Vec<String>,
+    sent_at: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -300,6 +311,11 @@ pub struct MaintainerState {
     own_replacements: BTreeMap<String, BTreeSet<String>>,
     awaiting_frame: BTreeMap<String, BTreeSet<String>>,
     stop_awaiting_frame: BTreeMap<String, SentStop>,
+    /// TS: unseenStops. No host here can ask for the orders read it looks with, so a new placement
+    /// never waits on it; it only keeps `stop_awaiting_frame` past `WHOLE_PENDING_MS`.
+    unseen_stops: BTreeMap<String, UnseenStop>,
+    /// Accounts whose private connection is down ([`MaintainerState::note_connection`]).
+    disconnected: BTreeSet<String>,
     first_stop_refusals: BTreeMap<String, Backoff>,
     /// TS: partRefusals. A refused growth part backs off apart from the first stop, which a kept
     /// stop clears on every pass (WOO, TEAL-961).
@@ -525,6 +541,7 @@ pub fn plan_side(
     let book = state.with_frozen_max_loss(live, account, symbol, candidate_legs.is_none());
     state.note_own_attached_legs(account, view.exchange_name, orders, now);
     state.adopt_own_legs_after_fill(account, view.exchange_name, orders, now);
+    state.adopt_own_stops_placed_again(account, view.exchange_name, orders, now);
     state.adopt_legacy_auto_stops(account, view.exchange_name, orders, view.orders_loaded, now);
     let working: Vec<Rc<Order>> = orders.iter().filter(|o| is_working(o)).cloned().collect();
     let stops: Vec<Rc<Order>> = working
@@ -981,8 +998,14 @@ impl MaintainerState {
             FIRST_STOP_MAX_BACKOFF_MS,
         );
         let retry_at = now + delay;
-        self.consolidate_retry
-            .insert(m.to_owned(), Backoff { delay, retry_at });
+        self.consolidate_retry.insert(
+            m.to_owned(),
+            Backoff {
+                delay,
+                retry_at,
+                offline: false,
+            },
+        );
         self.recheck_after(k, delay);
         self.record_retry(k, action, delay, now);
     }
@@ -1022,6 +1045,50 @@ impl MaintainerState {
         MaintainerState {
             cancels_first: true,
             ..self
+        }
+    }
+
+    /// TS: noteConnection and retryOfflineRefusals. What was refused while `account`'s private
+    /// connection was down is tried again at the next pass, with no delay built up, once it is back
+    /// and `orders_current` says the order list was read since. True when the host should run one.
+    pub fn note_connection(
+        &mut self,
+        account: &str,
+        connected: bool,
+        orders_current: bool,
+    ) -> bool {
+        if !connected {
+            self.disconnected.insert(account.to_owned());
+            return false;
+        }
+        self.disconnected.remove(account);
+        if !orders_current {
+            return false;
+        }
+        let mut retry = false;
+        for (m, refusal) in self
+            .first_stop_refusals
+            .iter_mut()
+            .chain(&mut self.part_refusals)
+        {
+            if refusal.offline && m.split('\u{0}').nth(2) == Some(account) {
+                *refusal = Backoff {
+                    delay: WHOLE_PENDING_MS / 2.0,
+                    retry_at: 0.0,
+                    offline: false,
+                };
+                retry = true;
+            }
+        }
+        retry
+    }
+
+    /// TS placeSideStop's `unseenStops.set`. A host whose stops arrive by id has its own hold.
+    fn note_unseen_stop(&mut self, k: &str, ids: &[String], now: f64) {
+        if !self.arrivals_by_id {
+            let (ids, sent_at) = (ids.to_vec(), now);
+            self.unseen_stops
+                .insert(k.to_owned(), UnseenStop { ids, sent_at });
         }
     }
 
@@ -1085,6 +1152,13 @@ impl MaintainerState {
                 })
                 .cloned()
         });
+        if self.unseen_stops.get(k).is_some_and(|unseen| {
+            arrived.is_some()
+                || unseen.ids.iter().any(|id| in_store.contains(id.as_str()))
+                || now - unseen.sent_at >= UNSEEN_STOP_READ_MS
+        }) {
+            self.unseen_stops.remove(k);
+        }
         if let Some(arrived) = arrived {
             state.remember_own_auto_stop(&arrived.id, account, now);
             self.stop_awaiting_frame.remove(k);
@@ -1094,10 +1168,12 @@ impl MaintainerState {
                 awaiting.remove("?");
             }
         }
-        if !self.whole_pending(k, now) {
+        let pending = self.whole_pending(k, now);
+        // kept while still looked for: a row with no id and no tag is known as ours by this alone
+        if !pending && !self.unseen_stops.contains_key(k) {
             self.stop_awaiting_frame.remove(k);
         }
-        self.stop_awaiting_frame.contains_key(k)
+        pending && self.stop_awaiting_frame.contains_key(k)
     }
 
     /// TS: consolidationExtras. Once the side's one stop covers the position, every other own
@@ -1189,6 +1265,7 @@ impl MaintainerState {
         };
         if positions_loaded && positions_complete && orders_loaded {
             self.blofin_stop_slot_holds.retain(|m, _| !gone(m, 2));
+            self.unseen_stops.retain(|k, _| !gone(k, 1));
             let live: BTreeSet<String> = symbols.iter().cloned().collect();
             state.forget_frozen_max_loss_beyond(account, &live);
             // a side seen open whose symbol now holds nothing: its trade ended
@@ -1806,6 +1883,7 @@ impl SidePass {
         };
         if plan.open == Some(false) {
             ctx.maintainer.near_liquidation_noticed.remove(&m);
+            ctx.maintainer.unseen_stops.remove(&k);
             ctx.maintainer.clear_first_stop_refusal(&k, &m);
             ctx.maintainer.part_refusals.remove(&m);
             ctx.maintainer.blofin_stop_slot_holds.remove(&m);
@@ -2266,6 +2344,7 @@ impl SidePass {
                 } => {
                     if may_have_taken_effect {
                         ctx.maintainer.hold_for_frame(&k, &[], now);
+                        ctx.maintainer.note_unseen_stop(&k, &[], now);
                         ctx.maintainer.stop_awaiting_frame.insert(
                             k.clone(),
                             SentStop {
@@ -2290,6 +2369,7 @@ impl SidePass {
                             },
                         );
                     } else {
+                        let offline = ctx.maintainer.disconnected.contains(&self.account);
                         let refusals = if part {
                             &mut ctx.maintainer.part_refusals
                         } else {
@@ -2307,6 +2387,7 @@ impl SidePass {
                             Backoff {
                                 delay,
                                 retry_at: now + delay,
+                                offline,
                             },
                         );
                         ctx.maintainer.recheck_after(&k, delay);
@@ -2338,6 +2419,7 @@ impl SidePass {
                         );
                     }
                     ctx.maintainer.hold_for_frame(&k, &ids, now);
+                    ctx.maintainer.note_unseen_stop(&k, &ids, now);
                     ctx.maintainer.stop_awaiting_frame.insert(
                         k.clone(),
                         SentStop {
@@ -2798,6 +2880,7 @@ impl SidePass {
         if self.pending_before_pass || ctx.maintainer.whole_pending(&k, now) {
             return self.done(ctx);
         }
+        ctx.maintainer.unseen_stops.remove(&k); // TS: stopMayStillShow
         let refused_for = ctx
             .maintainer
             .part_refusals
@@ -3132,11 +3215,15 @@ impl SidePass {
             .maintainer
             .wait_for_blofin_stop_slot(&m, view, &symbol, side)
             || ctx.maintainer.whole_pending(&k, now)
-            || ctx
-                .maintainer
-                .first_stop_refusals
-                .get(&m)
-                .is_some_and(|refusal| refusal.retry_at > now)
+        {
+            return self.done(ctx);
+        }
+        ctx.maintainer.unseen_stops.remove(&k); // TS: stopMayStillShow
+        if ctx
+            .maintainer
+            .first_stop_refusals
+            .get(&m)
+            .is_some_and(|refusal| refusal.retry_at > now)
         {
             return self.done(ctx);
         }
