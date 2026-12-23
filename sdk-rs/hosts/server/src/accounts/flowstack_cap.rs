@@ -215,14 +215,13 @@ mod tests {
             key: "synthetic-key".into(),
             ..init("private")
         };
+        let refusal = registry.probe_permit("fs:one:1", &private).err().unwrap();
         assert!(matches!(
-            registry
-                .probe_permit("fs:one:1", &private)
-                .err()
-                .unwrap()
-                .resident_limit,
+            refusal.resident_limit,
             Some(ResidentRefusal::FlowstackUser)
         ));
+        // Waiting frees nothing: this user has to close an account.
+        assert!(!refusal.transient);
         assert!(registry.probe_permit("fs:one:2", &private).is_ok());
         open(&registry, "fs:one:2", "a", 2).await.unwrap();
         open(&registry, "fs:one:3", "a", 3).await.unwrap();

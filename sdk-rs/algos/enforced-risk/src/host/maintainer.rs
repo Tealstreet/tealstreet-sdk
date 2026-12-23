@@ -40,6 +40,8 @@ use crate::{auto_stop_opening, auto_stop_price, read_enforced_risk_budget};
 
 /// TS: LOOSEN_HOLD_MS.
 pub const LOOSEN_HOLD_MS: f64 = 15_000.0;
+/// TS: ORDERS_WAIT_MS. How long an out-of-date order list is waited for before it is all there is.
+pub const ORDERS_WAIT_MS: f64 = 15_000.0;
 /// TS: OWN_WRITE_MS.
 pub const OWN_WRITE_MS: f64 = 30_000.0;
 /// TS: WHOLE_PENDING_MS.
@@ -124,8 +126,11 @@ pub enum Event {
     /// TS recheckAfter: run the account's maintenance `delay_ms + 100` later; replaces any earlier
     /// recheck of `k`.
     RecheckAfter { k: String, delay_ms: f64 },
-    /// The same for a failed move, only where no recheck of `k` is set (TEAL-1049).
+    /// The same for a failed move (TEAL-1049), on a timer of its own: a recheck of `k` may be 180 s
+    /// away, and neither replaces nor holds back the other. A retry of `k` already set stays.
     RetryAfter { k: String, delay_ms: f64 },
+    /// The retry of `k` is no longer wanted.
+    CancelRetry { k: String },
     /// The recheck of `k` is no longer wanted (TS clearFirstStopRefusal).
     CancelRecheck { k: String },
     /// TEAL-631: a telemetry record for the host's diagnostic path (`super::telemetry`).
@@ -257,10 +262,28 @@ impl SidePlan {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// TS: Refusal. A refused write's backoff, with the warning said for it, shown while it lasts.
+#[derive(Clone, Debug, PartialEq)]
 struct Backoff {
     delay: f64,
     retry_at: f64,
+    said: Option<RuntimeMessage>,
+}
+
+/// Which backoff the write a pass just had refused began.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefusedWrite {
+    FirstStop,
+    Part,
+    Consolidation,
+}
+
+/// TS: ShownWarning, as far as a host needs it.
+#[derive(Clone, Debug, PartialEq)]
+struct ShownWarning {
+    message: RuntimeMessage,
+    /// About a failed move: it goes once the move lands, even beside a stop still refused.
+    of_move: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -330,10 +353,13 @@ pub struct MaintainerState {
     near_liquidation_noticed: BTreeSet<String>,
     /// TS: failedStopMoves. Sides whose last move failed or got no answer, none confirmed since.
     failed_moves: BTreeSet<String>,
-    move_retry_ms: BTreeMap<String, f64>,
-    warned: BTreeMap<String, String>,
+    /// TS: moveRetries. The wait after a side's failed moves, and whether the side was open then.
+    move_retries: BTreeMap<String, (f64, Option<bool>)>,
+    warned: BTreeMap<String, ShownWarning>,
     /// Sides whose stop the venue's engine may place again (Bitunix, WOO, BloFin, TEAL-939).
     shared_stops: BTreeMap<String, SharedStop>,
+    /// Since when each account's order list has been seen out of date (TS `staleOrders`).
+    orders_stale_since: BTreeMap<String, f64>,
     events: Vec<Event>,
     /// TEAL-631: what has been recorded of each side.
     telemetry: AutoStopTelemetry,
@@ -528,6 +554,47 @@ fn price_of_opening(opening: AutoStopOpening) -> AutoStopOrRefused {
     }
 }
 
+/// TS: openingOnItsWay. An opening on the side the venue's list may not show yet, as the live book holds
+/// it: a send with no row (an algo's rest too), or a page's optimistic row, which stands in for its send
+/// once answered.
+pub fn opening_on_its_way(book: &Book, symbol: &str, side: PositionSide) -> bool {
+    let rows = &book.orders;
+    rows.iter()
+        .any(|o| o.symbol == symbol && is_working_opening_row(o, entry_side(side), rows, None))
+        || book.extra_entries.iter().flatten().any(|entry| {
+            entry.side == entry_side(side)
+                && !entry.close_only
+                && !entry.filled
+                && entry.native_size != 0.0
+        })
+}
+
+/// TS: currentMaxLossOf. The side's max loss at the balance now, never the frozen one. A percentage needs
+/// no walk, so a side with only entries still reads it when the walk cannot price them (an unread
+/// bracket): left unfrozen it would move their stops with every balance tick (TEAL-633).
+fn current_max_loss_of(
+    pricing: &dyn Pricing,
+    live: &Book,
+    side: PositionSide,
+    open: bool,
+    max_loss: &MaxLoss,
+) -> Option<f64> {
+    let mut current = live.clone();
+    current.frozen_max_loss = None;
+    let read = |book: &Book| {
+        pricing
+            .read_budget(book, side)
+            .map(|budget| budget.max_loss)
+    };
+    let resolved = read(&current);
+    if resolved.is_some() || open || !matches!(max_loss, MaxLoss::PercentOfAdjustedBalance { .. }) {
+        return resolved;
+    }
+    current.orders = Vec::new();
+    current.extra_entries = None;
+    read(&current)
+}
+
 /// TS: planSide. The side's auto stop as the core prices it, after freezing or forgetting the
 /// trade's max loss. `candidate_legs` prices an opening order as the gate sends it.
 #[allow(clippy::too_many_arguments)]
@@ -553,23 +620,25 @@ pub fn plan_side(
     let entry_working = orders
         .iter()
         .any(|o| o.symbol == symbol && is_working_opening_row(o, entry_side(side), orders, None));
-    let opening = candidate_legs.is_some() && open == Some(false);
+    let opening = candidate_legs.is_some() && open != Some(true);
+    // a sent entry holds the max loss it was placed at until its row shows
+    let entering = entry_working || opening_on_its_way(live, symbol, side) || opening;
+    // some accounts never prove a side flat (a Bybit position in an unlisted market), so their entries
+    // freeze too; an unread order list proves no entry gone
     let trade = match open {
         Some(true) => Some(AutoStopTradeState::Open),
-        Some(false) if entry_working || opening => Some(AutoStopTradeState::Resting),
+        Some(false) if entering => Some(AutoStopTradeState::Resting),
         Some(false) => Some(AutoStopTradeState::Flat),
-        None => None,
+        None if entering => Some(AutoStopTradeState::RestingUnproven),
+        None => {
+            (view.orders_loaded && !view.orders_stale).then_some(AutoStopTradeState::IdleUnproven)
+        }
     };
     // always the current max loss: a close must not hand the frozen value on to an add
-    let resolved = match trade {
-        Some(AutoStopTradeState::Open | AutoStopTradeState::Resting) => {
-            let mut current = live.clone();
-            current.frozen_max_loss = None;
-            pricing
-                .read_budget(&current, side)
-                .map(|budget| budget.max_loss)
-        }
-        _ => None,
+    let resolved = if open == Some(true) || entering {
+        current_max_loss_of(pricing, live, side, open == Some(true), &policy.max_loss)
+    } else {
+        None
     };
     state.note_auto_stop_trade(
         account,
@@ -710,10 +779,20 @@ impl MaintainerState {
 
     /// TS warnOnce: compares the text, as TS compares the translated string.
     fn warn_once(&mut self, m: &str, message: RuntimeMessage, now: f64) {
-        if self.warned.get(m) == Some(&message.text) {
+        self.warn(m, message, false, now);
+    }
+
+    fn warn(&mut self, m: &str, message: RuntimeMessage, of_move: bool, now: f64) {
+        if self.warned.get(m).map(|shown| &shown.message.text) == Some(&message.text) {
             return;
         }
-        self.warned.insert(m.to_owned(), message.text.clone());
+        self.warned.insert(
+            m.to_owned(),
+            ShownWarning {
+                message: message.clone(),
+                of_move,
+            },
+        );
         let k = m.split_once('\u{0}').map_or(m, |(_, k)| k);
         if let Some(side) = self.telemetry.side_of(k).cloned() {
             self.telemetry.lifecycle(
@@ -749,14 +828,69 @@ impl MaintainerState {
     }
 
     /// No order waits for a move and no frame need follow it (TEAL-1049): try again until it lands.
-    fn retry_move(&mut self, k: &str) {
-        let last = self.move_retry_ms.get(k).copied();
+    fn retry_move(&mut self, k: &str, open: Option<bool>) {
+        let last = self.move_retries.get(k).copied();
+        // positions not read when it failed: the side is what it was, not a new trade
+        let open = open.or(last.and_then(|(_, open)| open));
+        let last = last.map(|(delay, _)| delay);
         let delay_ms = math_min(last.unwrap_or(MOVE_RETRY_MS / 2.0) * 2.0, MOVE_RETRY_MAX_MS);
-        self.move_retry_ms.insert(k.to_owned(), delay_ms);
+        self.move_retries.insert(k.to_owned(), (delay_ms, open));
         self.events.push(Event::RetryAfter {
             k: k.to_owned(),
             delay_ms,
         });
+    }
+
+    /// TS forgetMoveRetry. The next failure starts from the shortest wait, and no retry still set
+    /// holds it back.
+    fn forget_move_retry(&mut self, k: &str) {
+        if self.move_retries.remove(k).is_some() {
+            self.events.push(Event::CancelRetry { k: k.to_owned() });
+        }
+    }
+
+    fn forget_move_retries_of(&mut self, account: &str) {
+        let retried: Vec<String> = self
+            .move_retries
+            .keys()
+            .filter(|k| k.split('\u{0}').nth(1) == Some(account))
+            .cloned()
+            .collect();
+        for k in retried {
+            self.forget_move_retry(&k);
+        }
+    }
+
+    /// TS followMoveRetrySettings. A host calls it as each settings change lands, so a turn-off no pass
+    /// ran in still ends the wait; a host looks at the account itself once the setting is on again.
+    pub fn follow_move_retry_settings(&mut self, state: &AutoStopState, account: &str) {
+        if !state.auto_stop_setting_on(account) {
+            self.forget_move_retries_of(account);
+        }
+    }
+
+    /// TS refusalsOf. The side's refused writes still backing off, the one that leaves the most
+    /// uncovered first: the warning said for it.
+    fn refusal_said(&self, m: &str) -> Option<RuntimeMessage> {
+        [
+            &self.first_stop_refusals,
+            &self.part_refusals,
+            &self.consolidate_retry,
+        ]
+        .into_iter()
+        .find_map(|refusals| refusals.get(m)?.said.clone())
+    }
+
+    /// Keeps `message` with the backoff `write` began, for as long as that lasts.
+    fn note_refusal_said(&mut self, m: &str, write: RefusedWrite, message: &RuntimeMessage) {
+        let refusals = match write {
+            RefusedWrite::FirstStop => &mut self.first_stop_refusals,
+            RefusedWrite::Part => &mut self.part_refusals,
+            RefusedWrite::Consolidation => &mut self.consolidate_retry,
+        };
+        if let Some(refusal) = refusals.get_mut(m) {
+            refusal.said = Some(message.clone());
+        }
     }
 
     /// TS recordAutoStopPlan: the plan's decision, and with `observe` the side's working loss
@@ -863,6 +997,8 @@ impl MaintainerState {
     /// TS endAutoStopWindows: `account`'s open windows end, as when the host stops maintaining it
     /// (`Inactive`) or another writer takes it over (`HandedOver`).
     pub fn end_unprotected_windows(&mut self, account: &str, end: WindowEnd, now: f64) {
+        // its moves start over when it maintains again
+        self.forget_move_retries_of(account);
         self.telemetry
             .end_windows(account, end, None, now, &mut self.events);
     }
@@ -1089,8 +1225,14 @@ impl MaintainerState {
             FIRST_STOP_MAX_BACKOFF_MS,
         );
         let retry_at = now + delay;
-        self.consolidate_retry
-            .insert(m.to_owned(), Backoff { delay, retry_at });
+        self.consolidate_retry.insert(
+            m.to_owned(),
+            Backoff {
+                delay,
+                retry_at,
+                said: None,
+            },
+        );
         self.recheck_after(k, delay);
         self.record_retry(k, action, delay, now);
     }
@@ -1259,7 +1401,8 @@ impl MaintainerState {
     /// TS: the account round `scheduleAutoStopMaintenance` runs before its passes: the symbols to
     /// visit (both sides each, in order), and the memory of sides no symbol holds any more forgotten.
     /// Keys must be TS-shaped: `k` is `owner\0account\0symbol\0side`, `m` is `lifetime\0k`.
-    /// `orders_loaded` is `store.loaded.orders === true`.
+    /// `orders_loaded` is `store.loaded.orders === true`; `on_its_way` is [`opening_on_its_way`] on a
+    /// symbol's live book.
     #[allow(clippy::too_many_arguments)]
     pub fn begin_account_round(
         &mut self,
@@ -1271,6 +1414,8 @@ impl MaintainerState {
         positions_loaded: bool,
         positions_complete: bool,
         orders_loaded: bool,
+        orders_stale: bool,
+        on_its_way: &dyn Fn(&str, PositionSide) -> bool,
         now: f64,
     ) -> Vec<String> {
         let mut symbols: Vec<String> = Vec::new();
@@ -1295,11 +1440,16 @@ impl MaintainerState {
             parts.get(at).map(String::as_str) == Some(account)
                 && parts.get(at + 1).is_some_and(|symbol| !held(symbol))
         };
-        if positions_loaded && positions_complete && orders_loaded {
+        // an out-of-date list can miss an order on the symbol; past the wait it is all there is
+        let orders_read = self.stale_orders_settled(account, orders_stale, now) && orders_loaded;
+        let positions_proven = positions_loaded && positions_complete;
+        if orders_read {
+            let live: BTreeSet<String> = symbols.iter().cloned().collect();
+            state.forget_frozen_max_loss_beyond(account, &live, positions_proven, on_its_way);
+        }
+        if orders_read && positions_proven {
             self.blofin_stop_slot_holds.retain(|m, _| !gone(m, 2));
             self.blofin_stop_slot_retries.retain(|m, _| !gone(m, 2));
-            let live: BTreeSet<String> = symbols.iter().cloned().collect();
-            state.forget_frozen_max_loss_beyond(account, &live);
             // a side seen open whose symbol now holds nothing: its trade ended
             let ended: Vec<String> = self
                 .sides_seen_open
@@ -1339,6 +1489,15 @@ impl MaintainerState {
             self.forget_consolidation(&m);
         }
         self.near_liquidation_noticed.retain(|m| !gone(m, 2));
+        let retried: Vec<String> = self
+            .move_retries
+            .keys()
+            .filter(|k| gone(k, 1))
+            .cloned()
+            .collect();
+        for k in retried {
+            self.forget_move_retry(&k);
+        }
         let triggers: Vec<String> = self
             .seen_trigger
             .keys()
@@ -1362,6 +1521,27 @@ impl MaintainerState {
             self.telemetry.forget_sides_beyond(account, &kept);
         }
         symbols
+    }
+
+    /// TS: staleOrdersWaited, on the clock alone: the crate sees no socket health, so a reconnect does
+    /// not start the wait over.
+    fn stale_orders_settled(&mut self, account: &str, stale: bool, now: f64) -> bool {
+        if !stale {
+            self.orders_stale_since.remove(account);
+            return true;
+        }
+        let since = *self
+            .orders_stale_since
+            .entry(account.to_owned())
+            .or_insert(now);
+        now - since >= ORDERS_WAIT_MS
+    }
+
+    /// When the wait on `account`'s out-of-date order list ends, while it still runs. The web runs a
+    /// round on every frame; a host that wakes only on rows runs one more round then.
+    pub fn stale_orders_wait_ends(&self, account: &str, now: f64) -> Option<f64> {
+        let ends = self.orders_stale_since.get(account)? + ORDERS_WAIT_MS;
+        (ends > now).then_some(ends)
     }
 
     /// TS: noteSharedStops. Keeps `shared_stops` (Bitunix, WOO, BloFin) from the list as it is now, on
@@ -1476,7 +1656,7 @@ impl MaintainerState {
         self.near_liquidation_noticed.remove(m);
         if let Some((_, k)) = m.split_once('\u{0}') {
             self.failed_moves.remove(k);
-            self.move_retry_ms.remove(k);
+            self.forget_move_retry(k);
         }
         self.clear_warning(m);
     }
@@ -1758,6 +1938,8 @@ pub struct SidePass {
     replaced: BTreeSet<String>,
     claimed: BTreeSet<String>,
     pending_before_pass: bool,
+    /// The backoff this pass's last refused write began, whose warning `finish` keeps with it.
+    refused: Option<RefusedWrite>,
     stage: Stage,
     /// The write `next` asked for, as telemetry records it, until `resolve` hears its answer;
     /// with the moved stop's trigger before the write.
@@ -1782,6 +1964,7 @@ impl SidePass {
             replaced: BTreeSet::new(),
             claimed: BTreeSet::new(),
             pending_before_pass: false,
+            refused: None,
             stage: Stage::Done,
             writing: None,
         }
@@ -1838,6 +2021,7 @@ impl SidePass {
         {
             ctx.maintainer
                 .record_window_end(&k, WindowEnd::Inactive, now);
+            ctx.maintainer.forget_move_retry(&k);
             ctx.maintainer.failed_moves.remove(&k);
             ctx.maintainer.clear_first_stop_refusal(&k, &m);
             ctx.maintainer.part_refusals.remove(&m);
@@ -1938,6 +2122,18 @@ impl SidePass {
         }
         if plan.as_ref().is_some_and(|plan| plan.open == Some(true)) {
             ctx.maintainer.sides_seen_open.insert(k.clone());
+        }
+        // the trade the moves failed in is over, or its entry just filled: the next stop never waits
+        // out that backoff
+        if let Some(plan) = &plan
+            && plan.open.is_some()
+            && ctx
+                .maintainer
+                .move_retries
+                .get(&k)
+                .is_some_and(|(_, open)| *open != plan.open)
+        {
+            ctx.maintainer.forget_move_retry(&k);
         }
         let Some(plan) = plan else {
             ctx.maintainer.clear_first_stop_refusal(&k, &m);
@@ -2380,6 +2576,7 @@ impl SidePass {
                     // the extras still rest beside the one stop: over-covered, never uncovered
                     ctx.maintainer
                         .back_off_consolidation(&k, &m, WriteAction::Cancel, now);
+                    self.refused = Some(RefusedWrite::Consolidation);
                     Err(PassError::OldStopKept(Param::Text(message)))
                 }
                 _ => {
@@ -2397,6 +2594,7 @@ impl SidePass {
                     // the part keeps its size: over-covered, never uncovered
                     ctx.maintainer
                         .back_off_consolidation(&k, &m, WriteAction::Resize, now);
+                    self.refused = Some(RefusedWrite::Consolidation);
                     Err(PassError::Move(Param::Text(message)))
                 }
                 _ => {
@@ -2483,8 +2681,14 @@ impl SidePass {
                             Backoff {
                                 delay,
                                 retry_at: now + delay,
+                                said: None,
                             },
                         );
+                        self.refused = Some(if part {
+                            RefusedWrite::Part
+                        } else {
+                            RefusedWrite::FirstStop
+                        });
                         ctx.maintainer.recheck_after(&k, delay);
                         ctx.maintainer
                             .record_retry(&k, WriteAction::Place, delay, now);
@@ -3420,12 +3624,12 @@ impl SidePass {
                 if !ctx.maintainer.warned.contains_key(&m) {
                     let reason = Param::reason(messages::auto_move_unanswered().into());
                     let message = messages::auto_move_failed(&self.symbol, side, price, reason);
-                    ctx.maintainer.warn_once(&m, message, now);
+                    ctx.maintainer.warn(&m, message, true, now);
                 }
                 return;
             }
             Ok(()) => {
-                ctx.maintainer.move_retry_ms.remove(&self.k);
+                ctx.maintainer.forget_move_retry(&self.k);
             }
             Err(_) => {}
         }
@@ -3454,21 +3658,24 @@ impl SidePass {
         }
         match outcome {
             Err(PassError::Retired) => {}
-            Err(PassError::OldStopKept(message)) => ctx.maintainer.warn_once(
-                &m,
-                messages::auto_cancel_failed(&self.symbol, side, price, Param::reason(message)),
-                now,
-            ),
-            Err(PassError::Move(message)) => {
-                ctx.maintainer.warn_once(
-                    &m,
-                    messages::auto_move_failed(&self.symbol, side, price, Param::reason(message)),
-                    now,
-                );
-                // a BloFin slot hold ends on evidence the slot is free, never on time
-                if !ctx.maintainer.blofin_stop_slot_holds.contains_key(&m) {
-                    ctx.maintainer.retry_move(&self.k);
+            Err(PassError::OldStopKept(reason)) => {
+                let reason = Param::reason(reason);
+                let message = messages::auto_cancel_failed(&self.symbol, side, price, reason);
+                if let Some(write) = self.refused {
+                    ctx.maintainer.note_refusal_said(&m, write, &message);
                 }
+                ctx.maintainer.warn_once(&m, message, now);
+            }
+            Err(PassError::Move(reason)) => {
+                let reason = Param::reason(reason);
+                let message = messages::auto_move_failed(&self.symbol, side, price, reason);
+                if let Some(write) = self.refused {
+                    ctx.maintainer.note_refusal_said(&m, write, &message);
+                }
+                let of_move =
+                    self.refused.is_none() && ctx.maintainer.failed_moves.contains(&self.k);
+                ctx.maintainer.warn(&m, message, of_move, now);
+                ctx.maintainer.retry_move(&self.k, initial.open);
             }
             Ok(()) => {
                 if let Some(warning) = warning {
@@ -3481,6 +3688,12 @@ impl SidePass {
                     || ctx.maintainer.blofin_stop_slot_holds.contains_key(&m)
                     || ctx.maintainer.consolidate_retry.contains_key(&m)
                 {
+                    let of_move = ctx.maintainer.warned.get(&m).is_some_and(|w| w.of_move);
+                    match ctx.maintainer.refusal_said(&m) {
+                        Some(refused) => ctx.maintainer.warn_once(&m, refused, now),
+                        None if of_move => ctx.maintainer.clear_warning(&m),
+                        None => {}
+                    }
                     return;
                 }
                 ctx.maintainer.clear_warning(&m);
