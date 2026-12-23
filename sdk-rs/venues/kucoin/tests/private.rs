@@ -2127,3 +2127,37 @@ fn other_order_endings_do_not_report_a_cancelled_close() {
         }
     }
 }
+
+#[test]
+fn a_replayed_cancel_of_a_repeated_client_order_id_is_reported_once() {
+    let mut h = Harness::new();
+    h.ready();
+    for command in [1, 2] {
+        h.event(Event::Command(Command::PlaceOrders {
+            command,
+            orders: vec![serde_json::from_str(MARKET_CLOSE).unwrap()],
+        }));
+        let placement = h.http("/api/v1/orders");
+        h.respond(
+            &placement,
+            200,
+            r#"{"code":"200000","data":{"orderId":"own"}}"#,
+        );
+        h.pace();
+    }
+    for _ in 0..3 {
+        h.ws(
+            "/contractMarket/tradeOrders",
+            &market_order_event("canceled", 0),
+        );
+    }
+    assert_eq!(order_rejections(&h.actions).len(), 1);
+}
+
+/// The message needs the engine that places the close to also receive KuCoin's order events.
+/// Before adding KuCoin to `FRAME_FED_VENUES`, whose page engine places and opens no socket,
+/// move the TEAL-1092 record to where the events arrive.
+#[test]
+fn the_engine_that_places_a_close_owns_the_private_stream() {
+    assert!(!safe_cex_venues::frame_fed_supported("kucoin"));
+}

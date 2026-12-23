@@ -626,6 +626,10 @@ impl Kucoin {
 
     pub(crate) fn account_market_close_sent(&mut self, client_order_id: &str) {
         let closes = &mut self.account.market_closes;
+        // A retried placement keeps its client order ID; two copies would report one cancel twice.
+        if closes.iter().any(|id| id == client_order_id) {
+            return;
+        }
         closes.push_back(client_order_id.to_owned());
         // A refused placement gets no terminal event, so the list is bounded.
         if closes.len() > 256 {
@@ -648,7 +652,10 @@ impl Kucoin {
             return;
         };
         closes.remove(index);
-        if row.event != "canceled" || self.account_order_filled(&order.id) > 0.0 {
+        if self.account.terminal.contains(&order.id)
+            || row.event != "canceled"
+            || self.account_order_filled(&order.id) > 0.0
+        {
             return;
         }
         let side = if order.side == OrderSide::Buy {

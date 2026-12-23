@@ -104,7 +104,13 @@ So the engine remembers the client order ID of each reduce-only market placement
 event. An unfilled cancel of one is reported once as `ORDER_REJECTED`. Fills, limit orders, stops
 and orders placed elsewhere stay silent. The size is not trimmed: KuCoin decides against the live
 position, which the engine's copy may trail. A cancel missed while the private socket is down is
-not reported.
+not reported. A repeated client order ID or a replayed event does not repeat the message. The web
+shows it as a yellow warning (`packages/safe-cex/src/health/errorPatterns.ts`).
+
+This relies on one engine both placing the close and receiving KuCoin's order events: the account
+worker in LOCAL, the hosted server in COSIGNED and DELEGATED. KuCoin is not in `FRAME_FED_VENUES`, so
+the page never places. Adding it there would silence the message; `tests/private.rs` pins this.
+The TypeScript reference has no such message.
 
 ## Futures account reads refusing the key
 
