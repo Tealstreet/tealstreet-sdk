@@ -108,6 +108,19 @@ fn runtime<const N: usize>(
     }
 }
 
+pub fn auto_stop_distance_cap(percent: f64) -> RuntimeMessage {
+    runtime(
+        AUTO_STOP_DISTANCE_CAP.0,
+        AUTO_STOP_DISTANCE_CAP.1,
+        [("percent", Param::Number(percent))],
+    )
+}
+
+const AUTO_STOP_DISTANCE_CAP: (&str, &str) = (
+    "trade.enforced-risk-auto-stop-distance-cap",
+    "Size capped: the stop would be closer than {{percent}}% from price.",
+);
+
 fn text(value: &str) -> Param {
     Param::Text(value.to_owned())
 }
@@ -116,8 +129,10 @@ pub const AUTO_STOP_LIMIT_CANCEL_KEY: &str = "trade.enforced-risk-auto-stop-limi
 pub const AUTO_STOP_LIMIT_CANCEL_DEFAULT: &str = "Cancel your stop-limit on {{symbol}} {{side}}; auto stop loss then places a market stop at your max loss.";
 
 /// Every message the crate can emit, as `(key, English default)`. The English is the web's
-/// `riskText` default (no `en/trade.json` entry exists); other locales translate these keys.
-pub const RUNTIME_MESSAGES: [(&str, &str); 32] = [
+/// `riskText` default; `en/trade.json` holds it only for keys the SDK wrote (the Auto SL distance
+/// copy, TEAL-737 and TEAL-844, and the TEAL-736 bounds). Other locales translate these keys.
+pub const RUNTIME_MESSAGES: [(&str, &str); 37] = [
+    AUTO_STOP_DISTANCE_CAP,
     (NOT_SENT.0, NOT_SENT.1),
     (AUTO_MARKET.0, AUTO_MARKET.1),
     (AUTO_FLAT.0, AUTO_FLAT.1),
@@ -128,6 +143,13 @@ pub const RUNTIME_MESSAGES: [(&str, &str); 32] = [
     (AUTO_DATA.0, AUTO_DATA.1),
     (AUTO_PAST_MAX_LOSS.0, AUTO_PAST_MAX_LOSS.1),
     (AUTO_NO_FIT.0, AUTO_NO_FIT.1),
+    (
+        AUTO_PAST_MAX_LOSS_PAST_ENTRY.0,
+        AUTO_PAST_MAX_LOSS_PAST_ENTRY.1,
+    ),
+    (AUTO_NO_FIT_AT_MARKET.0, AUTO_NO_FIT_AT_MARKET.1),
+    (AUTO_NO_FIT_PAST_ENTRY.0, AUTO_NO_FIT_PAST_ENTRY.1),
+    (AUTO_NO_FIT_DISTANCE.0, AUTO_NO_FIT_DISTANCE.1),
     (AUTO_LIQUIDATION.0, AUTO_LIQUIDATION.1),
     (AUTO_STOP_LIMIT_CANCEL_KEY, AUTO_STOP_LIMIT_CANCEL_DEFAULT),
     (AUTO_NO_STOP.0, AUTO_NO_STOP.1),
@@ -197,6 +219,22 @@ const AUTO_NO_FIT: Entry = (
     "trade.enforced-risk-runtime-auto-no-fit",
     "Not sent. No stop loss keeps this trade within its max loss with even the smallest size of this order.",
 );
+const AUTO_PAST_MAX_LOSS_PAST_ENTRY: Entry = (
+    "trade.enforced-risk-runtime-auto-past-max-loss-entry",
+    "Not sent. This trade already uses all of its max loss: the stop can’t sit nearer than the resting entry at {{price}}. Cancelling or reducing that entry makes room, and reducing or closing still works.",
+);
+const AUTO_NO_FIT_AT_MARKET: Entry = (
+    "trade.enforced-risk-runtime-auto-no-fit-market",
+    "Not sent. To keep this trade within its max loss with even the smallest size of this order, the stop would have to cross the market at {{price}}.",
+);
+const AUTO_NO_FIT_PAST_ENTRY: Entry = (
+    "trade.enforced-risk-runtime-auto-no-fit-entry",
+    "Not sent. The stop can’t sit nearer than the entry at {{price}}, and even there the smallest size of this order takes this trade past its max loss. Cancelling that entry or moving it nearer the market makes room.",
+);
+const AUTO_NO_FIT_DISTANCE: Entry = (
+    "trade.enforced-risk-runtime-auto-no-fit-distance",
+    "Not sent. Even the smallest size of this order would put the stop closer than {{percent}}% from price.",
+);
 const AUTO_LIQUIDATION: Entry = (
     "trade.enforced-risk-runtime-auto-liquidation",
     "Not sent. With this order added, the max-loss stop would sit past liquidation. Send a smaller order or lower the leverage.",
@@ -255,7 +293,7 @@ const AUTO_MOVE_FAILED: Entry = (
 );
 const AUTO_TRADER_FULL_STOP_PAST: Entry = (
     "trade.enforced-risk-runtime-auto-trader-full-stop-past",
-    "your own Full stop sits past your max loss. This venue keeps one Full stop per position, so auto stop loss cannot add its own beside it. Move your stop to {{price}} or nearer, or cancel it.",
+    "your own Full stop sits past your max loss. This venue keeps one Full stop per position, so auto stop loss cannot add its own beside it. Move your stop to {{price}} or nearer.",
 );
 const AUTO_TIGHTEN_KEPT: Entry = (
     "trade.enforced-risk-runtime-auto-tighten-kept",
@@ -332,6 +370,42 @@ pub fn auto_past_max_loss() -> RuntimeMessage {
 /// TS: riskMessages.autoNoFit.
 pub fn auto_no_fit() -> RuntimeMessage {
     entry(AUTO_NO_FIT)
+}
+
+/// TS: riskMessages.autoPastMaxLossPastEntry.
+pub fn auto_past_max_loss_past_entry(price: f64) -> RuntimeMessage {
+    runtime(
+        AUTO_PAST_MAX_LOSS_PAST_ENTRY.0,
+        AUTO_PAST_MAX_LOSS_PAST_ENTRY.1,
+        [("price", Param::Number(price))],
+    )
+}
+
+/// TS: riskMessages.autoNoFitAtMarket.
+pub fn auto_no_fit_at_market(price: f64) -> RuntimeMessage {
+    runtime(
+        AUTO_NO_FIT_AT_MARKET.0,
+        AUTO_NO_FIT_AT_MARKET.1,
+        [("price", Param::Number(price))],
+    )
+}
+
+/// TS: riskMessages.autoNoFitPastEntry.
+pub fn auto_no_fit_past_entry(price: f64) -> RuntimeMessage {
+    runtime(
+        AUTO_NO_FIT_PAST_ENTRY.0,
+        AUTO_NO_FIT_PAST_ENTRY.1,
+        [("price", Param::Number(price))],
+    )
+}
+
+/// A `noFit` the minimum stop distance alone caused (TEAL-844), worded as `auto_stop_distance_cap`.
+pub fn auto_no_fit_distance(percent: f64) -> RuntimeMessage {
+    runtime(
+        AUTO_NO_FIT_DISTANCE.0,
+        AUTO_NO_FIT_DISTANCE.1,
+        [("percent", Param::Number(percent))],
+    )
 }
 
 /// TS: riskMessages.autoLiquidation.
@@ -559,6 +633,7 @@ mod tests {
         let side = PositionSide::Long;
         let reason = || Param::reason(text("x"));
         let emitted = [
+            auto_stop_distance_cap(0.5),
             not_sent(auto_market()),
             auto_flat(),
             auto_no_stop_yet(),
@@ -568,6 +643,10 @@ mod tests {
             auto_data(),
             auto_past_max_loss(),
             auto_no_fit(),
+            auto_past_max_loss_past_entry(1.0),
+            auto_no_fit_at_market(1.0),
+            auto_no_fit_past_entry(1.0),
+            auto_no_fit_distance(0.5),
             auto_liquidation(),
             auto_stop_limit_cancel("S", side),
             auto_no_stop(),

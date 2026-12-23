@@ -7,7 +7,8 @@ use std::rc::Rc;
 use serde_json::{Value, json};
 
 use super::maintainer::{
-    Action, Event, MaintainerState, PassContext, PassStep, Pricing, SendResult, SidePass, StoreView,
+    Action, AmountLimits, Event, MaintainerState, PassContext, PassStep, Pricing, SendResult,
+    SidePass, StoreView,
 };
 use super::state::{AutoStopState, HostPosition};
 use crate::currency::RiskCurrencyContext;
@@ -164,6 +165,7 @@ pub fn book(orders: &[Rc<Order>], max_loss: MaxLoss) -> Book {
         policy: AccountPolicy::Enforced(EnforcedPolicy {
             max_loss,
             buffer_bps: 5.0,
+            min_stop_distance_percent: None,
         }),
         adjusted_balance: 10_000.0,
         positions: Vec::new(),
@@ -239,6 +241,7 @@ impl Pricing for FixedPrice {
     ) -> AutoStopOpening {
         let at = self.at();
         AutoStopOpening::Price(AutoStopOpeningAt {
+            min_stop_distance_percent: None,
             price: at.price,
             clamped_by_liquidation: at.clamped_by_liquidation,
             clamped_by_venue_band: false,
@@ -275,6 +278,8 @@ pub struct World {
     pub positions: Vec<HostPosition>,
     pub positions_complete: bool,
     pub market: Market,
+    pub amount_limits: AmountLimits,
+    pub orders_stale: bool,
     pub pricing: FixedPrice,
     pub settings_current: bool,
     pub now: f64,
@@ -304,6 +309,8 @@ impl World {
             positions: vec![long(1.0)],
             positions_complete: true,
             market: market(),
+            amount_limits: AmountLimits::default(),
+            orders_stale: false,
             pricing: FixedPrice {
                 price: Cell::new(58_000.0),
                 clamped: Cell::new(false),
@@ -352,7 +359,10 @@ impl World {
             positions_loaded: true,
             positions_complete: self.positions_complete,
             orders_loaded: true,
+            orders_stale: self.orders_stale,
+            account_orders_read_at: None,
             market: Some(&self.market),
+            amount_limits: self.amount_limits,
             live_book: Some(&book),
             remaining_native: &remaining_native,
         };
@@ -409,6 +419,17 @@ impl World {
             .iter()
             .filter_map(|event| match event {
                 Event::Warn { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The telemetry records so far, as the web's `AutoStopRecord` JSON (TEAL-631).
+    pub fn records(&self) -> Vec<Value> {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Record(record) => Some(serde_json::to_value(record).unwrap()),
                 _ => None,
             })
             .collect()

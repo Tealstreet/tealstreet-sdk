@@ -24,22 +24,73 @@ impl ResidentLimits {
 
     fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let defaults = Self::default();
-        let limit = |name, default| {
-            var(name)
-                .filter(|value| !value.is_empty())
-                .map_or(Ok(default), |value| {
-                    value
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|value| *value > 0)
-                        .ok_or_else(|| format!("{name} must be a positive integer"))
-                })
-        };
         Ok(Self {
-            per_user: limit("TEALSTREET_DELEGATED_RESIDENTS_PER_USER", defaults.per_user)?,
-            per_box: limit("TEALSTREET_DELEGATED_RESIDENTS_PER_BOX", defaults.per_box)?,
+            per_user: positive(
+                &var,
+                "TEALSTREET_DELEGATED_RESIDENTS_PER_USER",
+                defaults.per_user,
+            )?,
+            per_box: positive(
+                &var,
+                "TEALSTREET_DELEGATED_RESIDENTS_PER_BOX",
+                defaults.per_box,
+            )?,
         })
     }
+}
+
+/// Accounts Flowstack's users may hold on this box at once, together and per app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlowstackLimits {
+    pub(crate) per_box: usize,
+    pub(crate) per_app: usize,
+}
+
+impl Default for FlowstackLimits {
+    fn default() -> Self {
+        Self {
+            per_box: 20,
+            per_app: 5,
+        }
+    }
+}
+
+impl FlowstackLimits {
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_vars(|name| std::env::var(name).ok())
+    }
+
+    fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let defaults = Self::default();
+        Ok(Self {
+            per_box: positive(
+                &var,
+                "TEALSTREET_FLOWSTACK_ACCOUNTS_PER_BOX",
+                defaults.per_box,
+            )?,
+            per_app: positive(
+                &var,
+                "TEALSTREET_FLOWSTACK_ACCOUNTS_PER_APP",
+                defaults.per_app,
+            )?,
+        })
+    }
+}
+
+fn positive(
+    var: impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: usize,
+) -> Result<usize, String> {
+    var(name)
+        .filter(|value| !value.is_empty())
+        .map_or(Ok(default), |value| {
+            value
+                .parse::<usize>()
+                .ok()
+                .filter(|value| *value > 0)
+                .ok_or_else(|| format!("{name} must be a positive integer"))
+        })
 }
 
 #[derive(Clone, Debug)]
@@ -62,6 +113,7 @@ pub struct Config {
 impl Config {
     pub fn from_env() -> Result<Self, String> {
         delegated_order_frames_from_env()?;
+        resident_auto_stop_from_env()?;
         let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
         let number = |name: &str, default: usize| -> Result<usize, String> {
             var(name).map_or(Ok(default), |value| {
@@ -129,10 +181,32 @@ pub(crate) fn delegated_order_frames_from_env() -> Result<bool, String> {
 }
 
 fn parse_delegated_order_frames(value: Option<&str>) -> Result<bool, String> {
+    parse_switch("TEALSTREET_DELEGATED_ORDER_FRAMES", value)
+}
+
+/// TEAL-835: whether a DELEGATED resident may maintain Auto SL itself. Startup-only, like
+/// `TEALSTREET_DELEGATED_ORDER_FRAMES`; on by default (Sam, 2026-12-18), `0` turns it off. It is
+/// inert until TEAL-656 delivers a risk policy.
+pub(crate) fn resident_auto_stop_from_env() -> Result<bool, String> {
+    parse_resident_auto_stop(
+        std::env::var("TEALSTREET_RESIDENT_AUTO_STOP")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn parse_resident_auto_stop(value: Option<&str>) -> Result<bool, String> {
+    match value {
+        None | Some("") => Ok(true),
+        value => parse_switch("TEALSTREET_RESIDENT_AUTO_STOP", value),
+    }
+}
+
+fn parse_switch(name: &str, value: Option<&str>) -> Result<bool, String> {
     match value {
         None | Some("" | "0") => Ok(false),
         Some("1") => Ok(true),
-        Some(_) => Err("TEALSTREET_DELEGATED_ORDER_FRAMES must be 0 or 1".into()),
+        Some(_) => Err(format!("{name} must be 0 or 1")),
     }
 }
 
@@ -147,7 +221,10 @@ fn release_label(value: Option<String>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ResidentLimits, parse_delegated_order_frames, release_label};
+    use super::{
+        FlowstackLimits, ResidentLimits, parse_delegated_order_frames, parse_resident_auto_stop,
+        release_label,
+    };
 
     #[test]
     fn resident_limits_use_defaults_or_strict_positive_overrides() {
@@ -180,6 +257,21 @@ mod tests {
     }
 
     #[test]
+    fn flowstack_limits_use_defaults_or_strict_positive_overrides() {
+        let limits = |per_box, per_app| Ok(FlowstackLimits { per_box, per_app });
+        assert_eq!(FlowstackLimits::from_vars(|_| None), limits(20, 5));
+        assert_eq!(
+            FlowstackLimits::from_vars(|_| Some(String::new())),
+            limits(20, 5)
+        );
+        let configured = |name: &str| Some(if name.ends_with("BOX") { "50" } else { "7" }.into());
+        assert_eq!(FlowstackLimits::from_vars(configured), limits(50, 7));
+        for value in ["0", "-1", "1.5", " 2", "off"] {
+            assert!(FlowstackLimits::from_vars(|_| Some(value.into())).is_err());
+        }
+    }
+
+    #[test]
     fn order_frame_runtime_control_is_default_off_and_strict() {
         for (value, expected) in [
             (None, Ok(false)),
@@ -195,6 +287,25 @@ mod tests {
         }
         for value in ["true", "false", "on", "off", " 1", "1 ", "2"] {
             assert!(parse_delegated_order_frames(Some(value)).is_err());
+        }
+    }
+
+    #[test]
+    fn resident_auto_stop_is_default_on_and_strict() {
+        const NAME: &str = "TEALSTREET_RESIDENT_AUTO_STOP";
+        for (value, expected) in [
+            (None, true),
+            (Some(""), true),
+            (Some("0"), false),
+            (Some("1"), true),
+        ] {
+            assert_eq!(parse_resident_auto_stop(value), Ok(expected), "{value:?}");
+        }
+        for value in ["true", "off", " 0", "2"] {
+            assert_eq!(
+                parse_resident_auto_stop(Some(value)),
+                Err(format!("{NAME} must be 0 or 1"))
+            );
         }
     }
 

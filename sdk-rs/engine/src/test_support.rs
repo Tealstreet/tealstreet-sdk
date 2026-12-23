@@ -929,3 +929,49 @@ pub fn outcome_unknown_events(actions: &[Action]) -> Vec<&crate::LogEvent> {
         })
         .collect()
 }
+
+/// A host send authority as a host keeps one (TEAL-872): revocation refuses while a guard the
+/// engine took is held, so it lands wholly before or after each commitment.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Default)]
+pub struct Revocable(std::sync::Arc<std::sync::Mutex<(bool, usize)>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+struct RevocableGuard(Revocable);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for RevocableGuard {
+    fn drop(&mut self) {
+        (self.0).0.lock().unwrap().1 -= 1;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Revocable {
+    pub fn authority(&self) -> crate::CommandAuthority {
+        let revocable = self.clone();
+        std::sync::Arc::new(move || {
+            let mut state = revocable.0.lock().unwrap();
+            if state.0 {
+                return None;
+            }
+            state.1 += 1;
+            Some(Box::new(RevocableGuard(revocable.clone())) as crate::AuthorityGuard)
+        })
+    }
+
+    /// Revokes unless a guard is held; whether it did.
+    pub fn revoke(&self) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if state.1 > 0 {
+            return false;
+        }
+        state.0 = true;
+        true
+    }
+
+    /// Guards the engine holds now.
+    pub fn held(&self) -> usize {
+        self.0.lock().unwrap().1
+    }
+}

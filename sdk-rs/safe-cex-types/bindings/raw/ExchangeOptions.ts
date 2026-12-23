@@ -77,7 +77,11 @@ kucoinBroker?: { partner: string, brokerKey: string, brokerName: string, verify?
 /**
  * @ts-mutable
  */
-okxBrokerId?: string, }, 
+okxBrokerId?: string, 
+/**
+ * @ts-mutable
+ */
+blofinBrokerId?: string, }, 
 /**
  * Typed extension consumed by the Polymarket source constructor.
  */

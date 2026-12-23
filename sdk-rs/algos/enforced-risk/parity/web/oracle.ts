@@ -17,7 +17,7 @@ import {
   resolveEnforcedRiskAccount,
   withEnforcedRiskDefaults,
 } from '../../../../../packages/script-api-core/src/order/enforcedRiskSettings';
-import { bookOut, buildBook } from '../book';
+import { bookOut, buildBook, buildLegacyAutoStopBook } from '../book';
 import { genBook, genCandidate, genScene, rngOf } from '../generate';
 import { world } from './stubs/world';
 
@@ -32,7 +32,23 @@ const ORDER_DIR = join(NX, 'apps/web/src/order');
 const ACCOUNT = 'main';
 const SYMBOL = 'SYM';
 const T0 = 1_765_800_000_000;
-const VENUES = ['bybit', 'bybitinverse', 'hyrotrader', 'mexc', 'kraken', 'hyperliquid', 'bitrue'];
+/** Bybit's slot, HyroTrader's, Orderly's (`woofi`, `kodiakfi`), Bitunix's, the demo account's, and the other whole-stop venues. */
+const VENUES = [
+  'bybit',
+  'bybitinverse',
+  'hyrotrader',
+  'mexc',
+  'kraken',
+  'hyperliquid',
+  'bitrue',
+  'woofi',
+  'kodiakfi',
+  'bitunix',
+  'paper',
+  'woo',
+  'blofin',
+  'okx',
+];
 
 const scale = Number(process.env.ENFORCED_RISK_PARITY_SCALE ?? '1');
 const seed = Number(process.env.ENFORCED_RISK_PARITY_SEED ?? '657');
@@ -75,19 +91,27 @@ const exitSide = (side: PositionSide) => (side === PositionSide.Long ? OrderSide
 const entrySide = (side: PositionSide) => (side === PositionSide.Long ? OrderSide.Buy : OrderSide.Sell);
 const lossSign = (side: PositionSide) => (side === PositionSide.Long ? -1 : 1);
 
-/** A generated book's orders as a host holds them: some tagged, some Bybit position-scoped or Full. */
+/**
+ * A generated book's orders as a host holds them: some tagged, some Bybit position-scoped or Full, some an Orderly
+ * position stop listed under its entry's group (`g<entry>`, standalone), and some standalone stops beside a copy named
+ * as Bitunix names one sharing its order with a take profit, `<order>__<position>__sl` (TEAL-939).
+ */
 const dress = (rng: Rng, orders: readonly Order[]): Order[] =>
-  orders.map((order) => {
+  orders.flatMap((order) => {
     const stop = order.type === OrderType.StopLoss || order.type === OrderType.TrailingStopLoss;
     const clientOrderId = rng.chance(0.4) ? tag(order.id) : rng.chance(0.1) ? `ts${'q'.repeat(15)}` : undefined;
-    const scoped = stop && rng.chance(0.3);
-    return {
+    const grouped = stop && order.parentId !== undefined && rng.chance(0.2);
+    const scope = grouped ? 'standalone' : stop && rng.chance(0.3) ? 'position' : undefined;
+    const dressed = {
       ...order,
       ...(clientOrderId ? { clientOrderId } : {}),
       ...(stop && rng.chance(0.1) ? { close: true } : {}),
-      ...(scoped ? { extra: { ...order.extra, stopScope: 'position' } } : {}),
+      ...(grouped ? { parentId: `g${order.parentId}` } : {}),
+      ...(scope ? { extra: { ...order.extra, stopScope: scope } } : {}),
       ...(rng.chance(0.3) ? { lastUpdate: T0 - rng.int(0, 60_000) } : {}),
     } as Order;
+    const shared = stop && order.parentId === undefined && rng.chance(0.2);
+    return shared ? [dressed, { ...dressed, id: `${order.id}__${SYMBOL}__sl` } as Order] : [dressed];
   });
 
 const times = (rng: Rng, ids: readonly string[]) =>
@@ -95,20 +119,35 @@ const times = (rng: Rng, ids: readonly string[]) =>
     ? ids.filter(() => rng.chance(0.5))
     : Object.fromEntries(ids.filter(() => rng.chance(0.4)).map((id) => [id, T0 - rng.int(0, 2 * 86_400_000)]));
 
-/** The synced ownership record: ids, disowns, entries and legs (HyroTrader Full, Bybit Partial) on two accounts. */
+/**
+ * The synced ownership record: ids (a Bitunix stop's order id among them), disowns, entries (an Orderly group among
+ * them) and legs (HyroTrader or Orderly Full, Bybit Partial, a sent Orderly entry's markers) on two accounts.
+ */
 const genRecord = (rng: Rng, orders: readonly Order[]): unknown => {
   if (rng.chance(0.15)) return undefined;
   if (rng.chance(0.04)) return rng.pick(['x', [], { ids: 5 }, null]);
-  const ids = orders.map((o) => o.id);
+  const ids = [
+    ...new Set(
+      orders.flatMap((o) => [
+        o.id,
+        ...(o.id.includes('__') ? [o.id.split('__')[0]] : []),
+        ...(o.parentId ? [o.parentId] : []),
+      ]),
+    ),
+  ];
   const triggers = orders.filter((o) => o.price > 0).map((o) => o.price);
+  // some legs near the case's clock, where a sent entry's price is still within its wait (TEAL-940)
   const legs = Object.fromEntries(
     [
       ...triggers.filter(() => rng.chance(0.3)).map((price) => `${SYMBOL}|${rng.pick(['long', 'short'])}|${price}`),
       ...triggers
         .filter(() => rng.chance(0.2))
         .map((price) => `${SYMBOL}|${rng.pick(['long', 'short'])}|partial|${price}`),
+      ...triggers
+        .filter(() => rng.chance(0.2))
+        .map((price) => `${SYMBOL}|${rng.pick(['long', 'short'])}|${rng.pick(['sent', 'shown'])}|${price}`),
       ...(rng.chance(0.2) ? [`${SYMBOL}|${rng.pick(['long', 'short'])}|flat`] : []),
-    ].map((key) => [key, T0 - rng.int(0, 2 * 86_400_000)]),
+    ].map((key) => [key, rng.chance(0.4) ? T0 + rng.int(-60_000, 600_000) : T0 - rng.int(0, 2 * 86_400_000)]),
   );
   const map = () => ({
     ...(rng.chance(0.9) ? { [ACCOUNT]: times(rng, ids) } : {}),
@@ -347,7 +386,7 @@ const FAMILIES: Record<string, Family> = {
       });
       noteLegsOf(input, settle(input.mode, input.record, input.now));
       const decided = (opening.decideEnforcedRiskOpening as (...a: unknown[]) => Record<string, unknown>)(
-        buildBook(input.book as BookSpec),
+        buildLegacyAutoStopBook(input.book as BookSpec),
         input.candidate,
         input.gateMode,
         input.autoStopLoss,
@@ -386,7 +425,17 @@ const FAMILIES: Record<string, Family> = {
 
 // --- the maintainer: seeded events on a clock ----------------------------------------------------------------
 
-const MAINTAINER_VENUES = ['bybit', 'hyrotrader', 'mexc', 'kraken', 'hyperliquid', 'bitrue'];
+const MAINTAINER_VENUES = [
+  'bybit',
+  'hyrotrader',
+  'mexc',
+  'kraken',
+  'hyperliquid',
+  'bitrue',
+  'bitunix',
+  'woofi',
+  'paper',
+];
 const STEPS = [300, 1_000, 2_500, 5_000, 9_000, 12_500, 14_000, 15_500, 16_000, 31_000];
 
 const maintainerCase = async (rng: Rng) => {
@@ -394,6 +443,8 @@ const maintainerCase = async (rng: Rng) => {
   const market = { ...scene.market, isSpot: undefined, takerFee: 0.0005 } as Market;
   const side = rng.pick([PositionSide.Long, PositionSide.Short]);
   const venue = rng.pick(MAINTAINER_VENUES);
+  /** Bybit's API, the demo account's included: its slot rows carry `stopScope: 'position'`. */
+  const bybitRows = venue.startsWith('bybit') || venue === 'paper';
   const mode = { ...genMode(rng), enabled: true, autoStopLoss: true, accountOverrides: undefined };
   const policy = resolveEnforcedRiskAccount(withEnforcedRiskDefaults(mode), ACCOUNT);
   const tick = market.precision.price;
@@ -445,7 +496,9 @@ const maintainerCase = async (rng: Rng) => {
       reduceOnly: true,
       lastUpdate: 0,
       ...(own ? { clientOrderId: tag(id) } : {}),
-      ...(venue.startsWith('bybit') && rng.chance(0.5) ? { extra: { stopScope: 'position' } } : {}),
+      ...(bybitRows && rng.chance(0.5) ? { extra: { stopScope: 'position' } } : {}),
+      // a whole Bitunix stop sharing its order with a take profit (TEAL-939)
+      ...(venue === 'bitunix' && amount === 0 && rng.chance(0.4) ? { id: `${id}__${SYMBOL}__sl` } : {}),
       ...fields,
     } as Order;
   };
@@ -459,13 +512,14 @@ const maintainerCase = async (rng: Rng) => {
       loaded: { positions: true, positionsComplete: true, orders: true },
     },
   };
+  // `readEnforcedRiskBookForEngine`'s field: NX #12045 renamed `book` to `bookAsRead`
   const book = () =>
     ({
       market,
-      book: buildBook({ ...spec, positions: engine.store.positions, orders: engine.store.orders } as never),
+      bookAsRead: buildBook({ ...spec, positions: engine.store.positions, orders: engine.store.orders } as never),
     }) as const;
   const priced = () => {
-    const result = autoStopPrice(book().book, side);
+    const result = autoStopPrice(book().bookAsRead, side);
     return result.kind === 'price' ? result.price : scene.center * (1 + lossSign(side) * 0.02);
   };
   const owned = rng.chance(0.4) ? { fresh: true } : rng.chance(0.5) ? undefined : { ids: {}, fresh: true };
@@ -527,10 +581,19 @@ const maintainerCase = async (rng: Rng) => {
     positions: Position[];
     kind: string;
     leg?: { trigger: number; restless: boolean };
+    entries?: string[];
   }[] = [];
   let leg: { trigger: number; restless: boolean } | undefined;
+  let entries: string[] | undefined;
+  /** A Bitunix stop whose take profit alone was cancelled: the engine places it again under a new order. */
+  let putBack: Order | undefined;
   const mutate = (kind: string) => {
     const store = engine.store;
+    if (putBack && rng.chance(0.8)) {
+      const { clientOrderId: _clientOrderId, ...stop } = putBack;
+      store.orders = [...store.orders, { ...stop, id: `s${++seq}` } as Order];
+    }
+    putBack = undefined;
     const stops = store.orders.filter((o) => o.type === OrderType.StopLoss && o.parentId === undefined);
     const any = () => rng.pick(stops);
     switch (kind) {
@@ -576,8 +639,28 @@ const maintainerCase = async (rng: Rng) => {
             stopLoss: legPrice,
             ...(ownEntry ? { clientOrderId: tag(id) } : {}),
           } as Order,
-          stopOrder(legPrice, false, amount, { id: `${id}__stop_loss`, parentId: id, reduceOnly: false }),
+          // Orderly lists the entry's stop under the group the entry's send answered with (TEAL-936)
+          venue === 'woofi'
+            ? stopOrder(legPrice, false, amount, {
+                id: `${id}__stop_loss`,
+                parentId: `g${id}`,
+                reduceOnly: false,
+                extra: { stopScope: 'standalone' },
+              })
+            : stopOrder(legPrice, false, amount, { id: `${id}__stop_loss`, parentId: id, reduceOnly: false }),
         ];
+        if (venue === 'woofi' && ownEntry) {
+          entries = [`g${id}`];
+          (state.rememberOwnAutoStopEntries as (...a: unknown[]) => void)(entries, ACCOUNT, getDefaultStore());
+        }
+        break;
+      }
+      case 'putBack': {
+        const shared = stops.filter((o) => /__.+__sl$/.test(o.id));
+        if (shared.length > 0) {
+          putBack = rng.pick(shared);
+          store.orders = store.orders.filter((o) => o !== putBack);
+        }
         break;
       }
       case 'marketEntry': {
@@ -602,7 +685,7 @@ const maintainerCase = async (rng: Rng) => {
         store.positions = [position(current + amount)];
         store.orders = [
           ...store.orders,
-          stopOrder(trigger, false, amount, venue.startsWith('bybit') ? { extra: { stopScope: 'position' } } : {}),
+          stopOrder(trigger, false, amount, bybitRows ? { extra: { stopScope: 'position' } } : {}),
         ];
         break;
       }
@@ -636,11 +719,13 @@ const maintainerCase = async (rng: Rng) => {
     'resize',
     'flat',
     'reopen',
+    'putBack',
   ];
   const steps = rng.int(4, 10);
   for (let i = 0; i < steps; i += 1) {
     const kind = i === 0 ? 'frame' : rng.pick(KINDS);
     leg = undefined;
+    entries = undefined;
     mutate(kind);
     events.push({
       at: Date.now() - T0,
@@ -648,6 +733,7 @@ const maintainerCase = async (rng: Rng) => {
       positions: engine.store.positions,
       kind,
       ...(leg ? { leg } : {}),
+      ...(entries ? { entries } : {}),
     });
     (maintainer.scheduleAutoStopMaintenance as (account: string) => void)(ACCOUNT);
     await clock.tickAsync(rng.pick(STEPS));

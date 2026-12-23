@@ -22,8 +22,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Account info that got no answer is read again after this wait, doubling to the cap.
 const ACCOUNT_INFO_RETRY_MIN_MS: f64 = 5_000.0;
-/// Code-less auth refusals reported as the key's even though no read of Bybit's
-/// time answered: a private stream that never authenticates is never silent.
+/// Code-less auth refusals in a row after which the stream is reported at error,
+/// as the key's only for unrecognised words: a private stream is never silent.
 const UNVERIFIED_AUTH_REFUSALS: u8 = 3;
 const ACCOUNT_INFO_RETRY_MAX_MS: f64 = 60_000.0;
 /// Positions and the wallet are re-read this often; the stream carries
@@ -278,6 +278,37 @@ struct HyroSnapshot {
     coins: Vec<CoinBalance>,
 }
 
+/// Bybit's private auth refusals carry no code, only these words (probed on
+/// live and Demo, 2026-12-16).
+enum AuthRefusal {
+    /// "Params Error": the `expires` lapsed, checked before the key is read.
+    Lapsed,
+    /// "API key is invalid.", REST's 10003 in the same words.
+    KeyInvalid,
+    Unrecognised,
+}
+
+impl AuthRefusal {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Lapsed => "lapsed",
+            Self::KeyInvalid => "keyInvalid",
+            Self::Unrecognised => "unrecognised",
+        }
+    }
+
+    fn of(message: &str) -> Self {
+        let words = message.trim().trim_end_matches('.');
+        if words.eq_ignore_ascii_case("Params Error") {
+            Self::Lapsed
+        } else if words.eq_ignore_ascii_case("API key is invalid") {
+            Self::KeyInvalid
+        } else {
+            Self::Unrecognised
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct AccountState {
     started: bool,
@@ -347,6 +378,9 @@ pub struct AccountState {
     /// Stale only because the last read rejected rows, on these markets: it is
     /// retried, but it still proves absence everywhere else.
     orders_stale_unproven: Option<Vec<String>>,
+    /// Markets the last read left out because they changed meanwhile (`""`: all of them).
+    /// Retried like a stale read, and their fences stay up; what the read did admit stands.
+    orders_refused: Vec<String>,
     last_orders_retry_at: f64,
     wallet_in_flight: bool,
     wallet_follow_up: bool,
@@ -586,21 +620,59 @@ pub(crate) fn success_with_null_list(body: &str) -> bool {
         .is_ok_and(|envelope| envelope.ret_code == 0 && envelope.result.list.get() == "null")
 }
 
-pub(crate) fn valid_snapshot_list(body: &str, cursor: &str) -> bool {
+#[derive(serde::Deserialize)]
+struct DeclaredCategory<'a> {
+    #[serde(borrow, default, deserialize_with = "present_category")]
+    category: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    symbol: Option<&'a serde_json::value::RawValue>,
+}
+
+fn present_category<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<&'de serde_json::value::RawValue>, D::Error> {
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
+fn decode_identity_text(raw: &serde_json::value::RawValue) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    serde_json::from_str::<&str>(raw.get())
+        .map(Cow::Borrowed)
+        .or_else(|_| serde_json::from_str::<String>(raw.get()).map(Cow::Owned))
+        .ok()
+}
+
+impl DeclaredCategory<'_> {
+    fn matches(&self, expected: Category) -> bool {
+        self.category.is_none_or(|category| {
+            decode_identity_text(category).is_some_and(|value| value == expected.as_str())
+        })
+    }
+}
+
+pub(crate) fn valid_snapshot_list(body: &str, cursor: &str, category: Option<Category>) -> bool {
     #[derive(serde::Deserialize)]
-    struct Envelope {
-        result: List,
+    struct Envelope<'a> {
+        #[serde(borrow)]
+        result: List<'a>,
     }
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
-    struct List {
+    struct List<'a> {
         list: Option<Vec<serde::de::IgnoredAny>>,
-        #[serde(default)]
+        #[serde(borrow, default, deserialize_with = "present_category")]
+        category: Option<&'a serde_json::value::RawValue>,
         next_page_cursor: Option<String>,
     }
-    serde_json::from_str::<Envelope>(body).is_ok_and(|envelope| {
+    serde_json::from_str::<Envelope<'_>>(body).is_ok_and(|envelope| {
         let _ = envelope.result.list;
-        envelope
+        category.is_none_or(|expected| {
+            DeclaredCategory {
+                category: envelope.result.category,
+                symbol: None,
+            }
+            .matches(expected)
+        }) && envelope
             .result
             .next_page_cursor
             .is_none_or(|next| next.is_empty() || next != cursor)
@@ -861,18 +933,27 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
     } else {
         None
     };
+    // Bybit sends "" or "0" for an order without a stop-loss; an absent field says nothing.
+    // HyroTrader's empty fields are not proven to mean the same (TEAL-963).
+    let stop_loss_absent = !hyro
+        && o.stop_loss
+            .as_deref()
+            .is_some_and(|text| text.is_empty() || float(text) == 0.0);
     let extra = (inverse
         || reject == Some(POST_ONLY_REJECT_REASON)
         || stop_limit.is_some()
-        || stop_scope.is_some())
-    .then(|| OrderExtra {
-        stop_scope,
-        remaining_native: inverse.then_some(remaining),
-        remaining_notional: inverse.then_some(remaining),
-        reject_reason: (reject == Some(POST_ONLY_REJECT_REASON)).then_some(RejectReason::PostOnly),
-        conditional_order_price: stop_limit,
-        ..OrderExtra::default()
-    });
+        || stop_scope.is_some()
+        || stop_loss_absent)
+        .then(|| OrderExtra {
+            stop_scope,
+            stop_loss_absent,
+            remaining_native: inverse.then_some(remaining),
+            remaining_notional: inverse.then_some(remaining),
+            reject_reason: (reject == Some(POST_ONLY_REJECT_REASON))
+                .then_some(RejectReason::PostOnly),
+            conditional_order_price: stop_limit,
+            ..OrderExtra::default()
+        });
     let id = o.order_id.to_string();
     let parent = Order {
         id: id.clone(),
@@ -1486,6 +1567,17 @@ impl BybitLinear {
             return is_inverse_symbol(symbol);
         }
         is_linear(category, symbol) && (!self.variant.is_hyro() || symbol.ends_with("USDT"))
+    }
+
+    fn unlisted_spot_order(&self, category: Option<&str>, symbol: &str) -> bool {
+        self.variant.is_spot()
+            && category == Some(Category::Spot.as_str())
+            && !symbol.is_empty()
+            && symbol
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+            && Category::for_symbol(symbol) == Category::Linear
+            && !self.owns_orders_symbol(symbol)
     }
 
     /// A REST row answers the category requested: spot rows carry it only at the top level.
@@ -2333,7 +2425,9 @@ impl BybitLinear {
             }
             return;
         }
-        if self.account.orders_stale && now - self.account.last_orders_retry_at >= ORDERS_RETRY_MS {
+        if (self.account.orders_stale || !self.account.orders_refused.is_empty())
+            && now - self.account.last_orders_retry_at >= ORDERS_RETRY_MS
+        {
             self.account.last_orders_retry_at = now;
             self.fetch_orders(cx);
         }
@@ -2680,24 +2774,39 @@ impl BybitLinear {
                 if op == "auth" {
                     // Each refusal's own clock read decides the next one.
                     let verified = std::mem::take(&mut self.account.auth_clock_verified);
-                    match frame.venue_code() {
-                        Some(code) => {
-                            error = error.venue_code(code);
-                            cx.notice_error(Level::Error, code::AUTH_REJECTED, &error);
-                        }
-                        // Bybit refuses a lapsed `expires` with no code, as when the auth was
-                        // signed before a frozen page or stalled relay (TEALSTREET-NEXT-ERM).
-                        // Only a refused re-auth on Bybit's read clock is the key's refusal.
-                        None => {
-                            let refusals = &mut self.account.auth_refusals;
-                            *refusals = refusals.saturating_add(1);
-                            if (*refusals > 1 && verified) || *refusals >= UNVERIFIED_AUTH_REFUSALS
-                            {
-                                cx.notice_error(Level::Error, code::AUTH_REJECTED, &error);
-                            } else {
-                                cx.notice(Level::Warn, code::STREAM_UNAVAILABLE, error.message);
+                    let refusal = AuthRefusal::of(message);
+                    if let Some(code) = frame.venue_code() {
+                        error = error.venue_code(code);
+                        cx.notice_error(Level::Error, code::AUTH_REJECTED, &error);
+                    } else {
+                        let refusals = &mut self.account.auth_refusals;
+                        *refusals = refusals.saturating_add(1);
+                        let refusals = *refusals;
+                        let (level, code) = match refusal {
+                            AuthRefusal::KeyInvalid => (Level::Error, code::AUTH_REJECTED),
+                            // A lapsed auth says nothing of the key, whatever clock signed it
+                            // (TEALSTREET-NEXT-ERT): a stream that stays down is reported once.
+                            AuthRefusal::Lapsed if refusals == UNVERIFIED_AUTH_REFUSALS => {
+                                (Level::Error, code::STREAM_UNAVAILABLE)
                             }
+                            AuthRefusal::Lapsed => (Level::Warn, code::STREAM_UNAVAILABLE),
+                            // Unrecognised words: only a refused re-auth on Bybit's read clock
+                            // is the key's refusal (TEALSTREET-NEXT-ERM).
+                            AuthRefusal::Unrecognised
+                                if (refusals > 1 && verified)
+                                    || refusals >= UNVERIFIED_AUTH_REFUSALS =>
+                            {
+                                (Level::Error, code::AUTH_REJECTED)
+                            }
+                            AuthRefusal::Unrecognised => (Level::Warn, code::STREAM_UNAVAILABLE),
+                        };
+                        // The closed-set reading reaches telemetry; the venue's words stay
+                        // in the message alone.
+                        let mut fields = vec![("authRefusal", refusal.as_str().into())];
+                        if matches!(refusal, AuthRefusal::KeyInvalid) {
+                            fields.push(("kind", ErrorKind::AuthInvalid.as_str().into()));
                         }
+                        cx.event(level, code, error.message, fields);
                     }
                 } else {
                     cx.notice(Level::Error, code::SUBSCRIPTION_REJECTED, error.message);
@@ -3167,6 +3276,23 @@ impl BybitLinear {
                 rejected,
                 ..
             } => {
+                if serde_json::from_str::<DeclaredCategory<'_>>(item).is_ok_and(|declared| {
+                    !declared.matches(self.category)
+                        || declared
+                            .symbol
+                            .and_then(decode_identity_text)
+                            .is_some_and(|symbol| {
+                                !symbol.is_empty()
+                                    && !self.owns_orders_symbol(&symbol)
+                                    && !self.unlisted_spot_order(
+                                        declared.category.and_then(decode_identity_text).as_deref(),
+                                        &symbol,
+                                    )
+                            })
+                }) {
+                    *invalid = true;
+                    return;
+                }
                 let Ok(row) = serde_json::from_str::<OrderRow>(item) else {
                     if self.variant.is_hyro() {
                         *invalid = true;
@@ -3183,7 +3309,14 @@ impl BybitLinear {
                     }
                     return;
                 }
-                if !self.read_row_trades(&row.category, &row.symbol) {
+                if self.unlisted_spot_order(row.category.as_deref(), &row.symbol) {
+                    rejected.reject_in(Some(row.order_id.to_string()), &row.symbol);
+                    return;
+                }
+                if !self.owns_orders_symbol(&row.symbol)
+                    || !self.read_row_trades(&row.category, &row.symbol)
+                {
+                    *invalid = true;
                     return;
                 }
                 let mapped = map_order(&row, cx.store, cx.now, self.variant.is_hyro());
@@ -3440,7 +3573,7 @@ impl BybitLinear {
                 let malformed = invalid
                     || outcome
                         .as_ref()
-                        .is_ok_and(|body| !valid_snapshot_list(body, &cursor));
+                        .is_ok_and(|body| !valid_snapshot_list(body, &cursor, Some(self.category)));
                 let outcome = if malformed {
                     Err("Malformed Bybit private snapshot".to_owned())
                 } else {
@@ -3502,7 +3635,7 @@ impl BybitLinear {
                 let malformed = invalid
                     || outcome
                         .as_ref()
-                        .is_ok_and(|body| !valid_snapshot_list(body, &cursor));
+                        .is_ok_and(|body| !valid_snapshot_list(body, &cursor, None));
                 let outcome = if malformed {
                     Err("Malformed Bybit private snapshot".to_owned())
                 } else {
@@ -3772,8 +3905,10 @@ impl BybitLinear {
         // This category's rows and the cover its read proves, together: a symbol
         // whose rows changed after the read went out keeps them, and a newer
         // committed read of this category refuses this one whole.
+        // Public startup can degrade options, but an account order cover
+        // must still wait for every enabled product's order census.
         let account: Vec<&str> = self
-            .required_categories()
+            .categories()
             .into_iter()
             .map(Category::as_str)
             .collect();
@@ -3792,6 +3927,8 @@ impl BybitLinear {
             merged,
             &unproven,
         );
+        // Nothing else would list the dropped rows again.
+        self.account.orders_refused = committed.clone().unwrap_or_else(|| vec![String::new()]);
         if let Some(refused) = committed {
             let refused_id = |id: &String| {
                 route_symbols
@@ -3831,8 +3968,9 @@ impl BybitLinear {
                 .iter()
                 .all(|state| state.account.orders.is_none() && state.account.orders_read_proves())
         {
-            // Only the markets of rejected rows stay fenced.
+            // Only the markets of rejected rows, and those a read left out, stay fenced.
             let mut unproven = join.rejected.unproven().to_vec();
+            unproven.extend(self.account.orders_refused.iter().cloned());
             for state in &self.products {
                 unproven.extend(
                     state
@@ -3840,6 +3978,7 @@ impl BybitLinear {
                         .orders_stale_unproven
                         .iter()
                         .flatten()
+                        .chain(&state.account.orders_refused)
                         .cloned(),
                 );
             }
@@ -4396,6 +4535,50 @@ mod row_class_tests {
         }
     }
 
+    /// TEAL-963: Bybit's empty or `0` stopLoss says the entry has no stop; an absent
+    /// field, a priced stop or a HyroTrader row says nothing more.
+    #[test]
+    fn empty_or_zero_stop_loss_marks_the_entry_as_having_no_stop() {
+        for (stop_loss, absent) in [
+            (Some(""), true),
+            (Some("0"), true),
+            (Some("0.00"), true),
+            (None, false),
+            (Some("95"), false),
+        ] {
+            let mut value = serde_json::json!({"orderId":"entry", "symbol":"BTCUSDT",
+                "side":"Buy", "orderType":"Limit", "orderStatus":"New", "qty":"1",
+                "leavesQty":"1", "price":"100", "stopOrderType":"", "reduceOnly":false,
+                "closeOnTrigger":false});
+            if let Some(stop_loss) = stop_loss {
+                value["stopLoss"] = stop_loss.into();
+            }
+            let json = value.to_string();
+            let row: OrderRow<'_> = serde_json::from_str(&json).unwrap();
+            let flag = |mapped: &Mapped| {
+                mapped.orders[0]
+                    .extra
+                    .as_ref()
+                    .is_some_and(|extra| extra.stop_loss_absent)
+            };
+            let mapped = map_order(&row, &Store::default(), 1., false).unwrap();
+            assert_eq!(flag(&mapped), absent, "{stop_loss:?}");
+            assert_eq!(mapped.orders[0].stop_loss, None);
+            assert_eq!(
+                mapped.orders.len(),
+                if stop_loss == Some("95") { 2 } else { 1 }
+            );
+            assert!(mapped.orders[1..].iter().all(|leg| {
+                !leg.extra
+                    .as_ref()
+                    .is_some_and(|extra| extra.stop_loss_absent)
+            }));
+            assert!(!flag(
+                &map_order(&row, &Store::default(), 1., true).unwrap()
+            ));
+        }
+    }
+
     #[test]
     fn close_on_trigger_stop_is_sized_reduce_only_and_standalone() {
         let json = r#"{"orderId":"stop", "symbol":"BTCUSDT", "side":"Sell",
@@ -4461,7 +4644,7 @@ mod row_class_tests {
     fn a_null_list_counts_only_on_success() {
         let null = r#"{"retCode":0,"result":{"list":null}}"#;
         assert!(success_with_null_list(null));
-        assert!(valid_snapshot_list(null, ""));
+        assert!(valid_snapshot_list(null, "", None));
         assert!(!success_with_null_list(
             r#"{"retCode":10001,"result":{"list":null}}"#
         ));
