@@ -25,6 +25,8 @@ const AUTH: &str = "/auth/api_key/login";
 const SUMMARY: &str = "/lite/v1/aggregated_account_summary";
 const POSITIONS: &str = "/lite/v1/positions";
 const ORDERS: &str = "/lite/v1/open_orders";
+/// The retry of a failed order list while `loaded.orders_stale`.
+const ORDERS_RELIST_MS: f64 = 5_000.0;
 const LEVERAGE: &str = "/lite/v1/get_all_initial_leverage";
 const BUILDERS: &str = "/full/v1/get_authorized_builders";
 const RECENT_LIMIT: usize = 1000;
@@ -2356,7 +2358,7 @@ impl Grvt {
                     }
                     cx.store.set_orders(orders);
                 } else {
-                    cx.store.set_orders(cx.store.orders().to_vec());
+                    cx.store.set_orders_part(cx.store.orders().to_vec(), None);
                     if self.account.orders_timer.is_none() {
                         self.account.orders_timer = Some(cx.set_timer(1_000.));
                     }
@@ -2495,7 +2497,7 @@ impl Grvt {
         }
     }
     pub(crate) fn check_builder(&mut self, cx: &mut Cx<'_, Pending>) {
-        if self.account.builder == BuilderState::Checking || self.options.builder_fee_exempt {
+        if self.account.builder == BuilderState::Checking || self.options.skip_builder_fee {
             return;
         }
         self.account.builder = BuilderState::Checking;
@@ -2580,7 +2582,7 @@ impl Grvt {
                 code::CONFIG_INVALID,
                 "GRVT trading account ID was not returned; configure a subaccount",
             );
-            cx.store.set_orders(cx.store.orders().to_vec());
+            cx.store.set_orders_part(cx.store.orders().to_vec(), None);
             cx.store.set_positions(cx.store.positions().to_vec());
         }
     }
@@ -2632,7 +2634,11 @@ impl Grvt {
                 if std::mem::take(&mut self.account.orders_again) {
                     self.refresh_orders(cx);
                 }
-                cx.store.set_orders(cx.store.orders().to_vec());
+                cx.store.set_orders_part(cx.store.orders().to_vec(), None);
+                // Nothing else lists orders after a stream gap.
+                if cx.store.loaded().orders_stale && self.account.orders_timer.is_none() {
+                    self.account.orders_timer = Some(cx.set_timer(ORDERS_RELIST_MS));
+                }
             }
             Request::Leverage { command, .. } => {
                 if let Some((command, _)) = command {

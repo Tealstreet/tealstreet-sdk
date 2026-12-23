@@ -722,7 +722,15 @@ impl BinanceFutures {
         // Events while no stream was open were never delivered, the first open included:
         // the startup snapshot was read before the stream subscribed.
         self.account.resync_orders_on_open = false;
-        if !cx.frame_fed() {
+        if cx.store.loaded().orders_stale && !cx.frame_fed() {
+            // A stop placed during the gap must not wait out the burst debounce. A list already
+            // in flight was asked for before the reopen: another follows it.
+            if self.account.orders.is_some() {
+                self.account.orders_owed = true;
+            } else {
+                self.fetch_orders(cx);
+            }
+        } else if !cx.frame_fed() {
             self.schedule_orders_refresh(cx);
         }
         // A snapshot from before the open still in flight proves nothing: repair after it.
@@ -3448,10 +3456,11 @@ impl BinanceFutures {
                     }
                 };
                 self.account.spot_subscription = Some(subscription.subscription_id);
-                self.private_ready(cx);
                 self.account.account_version += 1;
                 cx.store.invalidate_order_snapshots();
                 self.account.orders_stale = true;
+                // After the fence above, which would void the list this asks for.
+                self.private_ready(cx);
                 if !self.account.account_in_flight {
                     self.fetch_account(cx);
                 }

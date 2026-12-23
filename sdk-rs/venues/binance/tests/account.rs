@@ -1139,6 +1139,34 @@ fn reconnect_private(h: &mut Harness) -> f64 {
     delay
 }
 
+/// TEAL-933: a stop placed elsewhere during the gap is looked for at once, not after the 10 s
+/// burst debounce that every order event restarts.
+#[test]
+fn a_reopened_user_stream_lists_orders_at_once() {
+    let mut h = ready();
+    assert!(!h.engine.store().loaded().orders_stale);
+    reconnect_private(&mut h);
+    assert!(h.engine.store().loaded().orders_stale);
+    h.respond("/fapi/v1/openOrders", 200, OPEN_ORDERS);
+    assert!(h.engine.store().loaded().orders_stale, "stops still out");
+    h.respond("/fapi/v1/openAlgoOrders", 200, OPEN_ALGO_ORDERS);
+    assert!(!h.engine.store().loaded().orders_stale);
+}
+
+/// A list asked for during the gap proves nothing about it, so another follows.
+#[test]
+fn a_list_in_flight_at_the_reopen_is_followed_by_another() {
+    let mut h = ready();
+    reconnect_private(&mut h);
+    reconnect_private(&mut h);
+    h.respond("/fapi/v1/openOrders", 200, OPEN_ORDERS);
+    h.respond("/fapi/v1/openAlgoOrders", 200, OPEN_ALGO_ORDERS);
+    assert!(h.engine.store().loaded().orders_stale);
+    h.respond("/fapi/v1/openOrders", 200, OPEN_ORDERS);
+    h.respond("/fapi/v1/openAlgoOrders", 200, OPEN_ALGO_ORDERS);
+    assert!(!h.engine.store().loaded().orders_stale);
+}
+
 #[test]
 fn a_flapping_user_stream_backs_off_although_each_attempt_opens() {
     let mut h = ready();

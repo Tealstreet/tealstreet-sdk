@@ -592,6 +592,69 @@ fn native_stop_placeholder_child_does_not_hide_the_working_parent() {
     );
 }
 
+/// TEAL-936: every algo row names its root as parent, so a stop of the position's own is told apart by its scope.
+#[test]
+fn a_stop_is_marked_standalone_only_when_its_root_is_known_to_be_no_entry() {
+    use safe_cex_engine::model::StopScope;
+    let legs = r#""child_orders":[{"algo_order_id":101,"root_algo_order_id":100,"algo_type":"STOP_LOSS","algo_status":"NEW","type":"CLOSE_POSITION","side":"SELL","trigger_price":49000,"quantity":0,"reduce_only":true},{"algo_order_id":102,"root_algo_order_id":100,"algo_type":"TAKE_PROFIT","algo_status":"NEW","type":"CLOSE_POSITION","side":"SELL","trigger_price":55000,"quantity":0,"reduce_only":true}]"#;
+    let pair = format!(
+        r#"[{{"algo_order_id":100,"root_algo_order_id":100,"symbol":"PERP_BTC_USDC","algo_type":"POSITIONAL_TP_SL","algo_status":"NEW","margin_mode":"CROSS",{legs}}}]"#
+    );
+    let bracket = format!(
+        r#"[{{"algo_order_id":100,"root_algo_order_id":100,"symbol":"PERP_BTC_USDC","algo_type":"BRACKET","algo_status":"NEW","side":"BUY","type":"LIMIT","price":50000,"quantity":0.1,"reduce_only":false,"margin_mode":"CROSS","child_orders":[{{"algo_order_id":110,"root_algo_order_id":100,"algo_type":"POSITIONAL_TP_SL","algo_status":"NEW",{legs}}}]}}]"#
+    );
+    let lone = |side: &str, reduce: bool| {
+        format!(
+            r#"[{{"algo_order_id":101,"root_algo_order_id":101,"symbol":"PERP_BTC_USDC","algo_type":"STOP","algo_status":"NEW","side":"{side}","type":"MARKET","trigger_price":49000,"quantity":0.1,"reduce_only":{reduce},"margin_mode":"CROSS"}}]"#
+        )
+    };
+    let leaf = r#"{"topic":"algoexecutionreportv2","ts":3000,"data":{"algoOrderId":101,"rootAlgoOrderId":100,"symbol":"PERP_BTC_USDC","algoType":"STOP_LOSS","algoStatus":"NEW","type":"CLOSE_POSITION","side":"SELL","triggerPrice":48000,"quantity":0,"reduceOnly":true,"seq":9}}"#;
+    let opening_leg = pair.replace(r#""reduce_only":true"#, r#""reduce_only":false"#);
+    let own = Some(StopScope::Standalone);
+    for (rows, parent, listed, streamed) in [
+        (pair.as_str(), "100", own, Some(own)),
+        (bracket.as_str(), "100", None, Some(None)),
+        ("[]", "100", None, Some(None)),
+        (opening_leg.as_str(), "100", None, None),
+        (&lone("SELL", true), "101", own, None),
+        (&lone("BUY", false), "101", None, None),
+    ] {
+        let (mut e, socket) = ready_with(ORDER, rows, POSITIONS);
+        let scope = |store: &safe_cex_engine::Store| {
+            let order = store.order("101").unwrap();
+            assert_eq!(order.parent_id.as_deref(), Some(parent));
+            order.extra.as_ref().and_then(|extra| extra.stop_scope)
+        };
+        if rows != "[]" {
+            assert_eq!(scope(e.store()), listed, "{rows}");
+        }
+        if let Some(streamed) = streamed {
+            ws(&mut e, socket, leaf);
+            assert_eq!(e.store().order("101").unwrap().price, 48000.0);
+            assert_eq!(scope(e.store()), streamed, "after a leaf alone: {rows}");
+        }
+    }
+    for (rows, scope) in [(bracket.as_str(), None), ("[]", None), (pair.as_str(), own)] {
+        for root in ["", r#""rootAlgoOrderId":0,"#] {
+            let (mut e, socket) = ready_with(ORDER, rows, POSITIONS);
+            let rootless = leaf.replace(r#""rootAlgoOrderId":100,"#, root);
+            for text in [
+                rootless.as_str(),
+                &leaf.replace(r#""seq":9"#, r#""seq":10"#),
+            ] {
+                ws(&mut e, socket, text);
+                let order = e.store().order("101").unwrap();
+                assert_eq!(order.price, 48000.0);
+                assert_eq!(
+                    order.extra.as_ref().and_then(|extra| extra.stop_scope),
+                    scope,
+                    "{rows} {text}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn partial_bracket_entry_fill_and_triggerless_leaf_do_not_finalize_live_root_siblings() {
     use safe_cex_engine::model::OrderStatus;

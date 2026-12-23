@@ -724,6 +724,29 @@ fn an_attached_entry_move_whose_leg_reads_another_trigger_type_is_unknown() {
     unconfirmed(&h, "slTriggerPriceType reads \"mark\"");
 }
 
+/// A leg source carried over a row that omitted it (TEAL-755) is not proof material: a
+/// read that omits it too confirms the edit, as master did once the row dropped it.
+#[test]
+fn an_attached_entry_move_confirms_when_the_read_omits_a_carried_source() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    let row = |sources: &str| {
+        format!(
+            r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1"{sources}}}]}}"#
+        )
+    };
+    h.ws(&row(
+        r#","tpTriggerPriceType":"last","slTriggerPriceType":"mark""#,
+    ));
+    h.ws(&row(""));
+    attached_move_reads(
+        &mut h,
+        r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1","state":"live"}}"#,
+    );
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+}
+
 /// A read that lists the legs under `attachAlgoOrders`, as a census row can, confirms too.
 #[test]
 fn an_attached_entry_move_reads_legs_listed_as_attachments() {

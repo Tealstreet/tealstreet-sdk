@@ -124,6 +124,7 @@ import {
   hyperliquidOrderResponseHasDeferredOrderStatus,
   HyperliquidUnreadableOrderResponseError,
   isOnlyHyperliquidTerminalCancelError,
+  hyperliquidPartialFillNotice,
   parseHyperliquidOrderResponse,
 } from './hyperliquid.order-response';
 import {
@@ -3976,7 +3977,7 @@ export class HyperliquidExchange extends BaseExchange {
       // frozen at the startup snapshot. Being truthy-but-stale, it would win
       // this `||` chain and anchor the +/-5% marketable band to an hours-old
       // price — a spot market order on a pair that has moved more than 5%
-      // would rest as a limit instead of crossing. Perps keep mark-first
+      // would match nothing and be cancelled. Perps keep mark-first
       // (closer to oracle, avoids "price too far from oracle" rejections).
       const basePrice = this.getOrderBasePrice(market, 'market order');
       const coin = symbolToCoin(market.symbol);
@@ -3991,7 +3992,8 @@ export class HyperliquidExchange extends BaseExchange {
           limit_px: +this.priceToPrecision(market.symbol, limitPx),
           order_type: {
             limit: {
-              tif: 'Gtc' as any,
+              // It takes what the 5% cap allows and never rests (TEAL-1057).
+              tif: 'Ioc',
             },
           },
           reduce_only: this.resolveReduceOnly(market, Boolean(opts.reduceOnly)),
@@ -4020,14 +4022,13 @@ export class HyperliquidExchange extends BaseExchange {
       );
 
       const payload = { action, nonce, signature, ...(this.options.vault ? { vaultAddress: this.options.vault } : {}) };
-      // A market order is a Gtc limit at 5% slippage; an unfilled remainder rests as one.
       this.recordPlacement(orderWires, market.symbol);
       const data = await this.postOrderAction(payload);
 
       const orderIds = this.validateResponseAndExtractOrderIds(data);
 
-      // A market order is a Gtc limit at 5% slippage, so an unfilled remainder rests.
-      if (orderIds[0]) this.rememberLimitOrderTimeInForce(orderIds[0], OrderTimeInForce.GoodTillCancel);
+      const partial = hyperliquidPartialFillNotice(data, { symbol: market.symbol, side: opts.side, amount: size });
+      if (partial) this.emitter.emit('warning', partial);
 
       return orderIds;
     } else if (opts.type === OrderType.Limit) {
@@ -4140,7 +4141,7 @@ export class HyperliquidExchange extends BaseExchange {
       // frozen at the startup snapshot. Being truthy-but-stale, it would win
       // this `||` chain and anchor the +/-5% marketable band to an hours-old
       // price — a spot market order on a pair that has moved more than 5%
-      // would rest as a limit instead of crossing. Perps keep mark-first
+      // would match nothing and be cancelled. Perps keep mark-first
       // (closer to oracle, avoids "price too far from oracle" rejections).
       const basePrice = this.getOrderBasePrice(market, `${opts.type} order`);
 

@@ -35,9 +35,9 @@ const MAX_LABEL: usize = 64;
 /// Startup-only environment. An unset URL turns the whole lane off.
 #[derive(Clone)]
 pub struct Config {
-    url: reqwest::Url,
-    token: String,
-    box_id: String,
+    pub(crate) url: reqwest::Url,
+    pub(crate) token: String,
+    pub(crate) box_id: String,
 }
 
 impl std::fmt::Debug for Config {

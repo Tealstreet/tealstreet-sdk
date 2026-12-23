@@ -137,6 +137,29 @@ fn inverse_native_quantity_and_coin_position_units() {
 }
 
 #[test]
+fn inverse_public_pnl_follows_mark_without_changing_native_pnl() {
+    let mut h = startup(Variant::Inverse);
+    h.respond("/v5/order/realtime", 200, ORDER);
+    h.respond("/v5/position/list", 200, INVERSE);
+    h.respond("/v5/account/wallet-balance", 200, WALLET);
+    let mut tickers = h.engine.store().tickers().to_vec();
+    let ticker = tickers.iter_mut().find(|t| t.symbol == "BTCUSD").unwrap();
+    ticker.mark = 60_000.0;
+    ticker.last = 90_000.0;
+    h.engine.store_mut().set_tickers(tickers);
+    for (native, quote) in [(0.002, 120.0), (-0.002, -120.0), (0.0, 0.0)] {
+        h.engine
+            .store_mut()
+            .update_positions(|p| p.unrealized_pnl = native);
+        let store = h.engine.store();
+        assert_eq!(store.public_unrealized_pnl(0), Some(quote));
+        assert_eq!(store.public_positions()[0].unrealized_pnl, quote);
+        assert_eq!(store.positions()[0].unrealized_pnl, native);
+        assert_eq!(store.position_output_extras(0).unwrap()[1], Some(native));
+    }
+}
+
+#[test]
 fn spot_has_no_position_reads_or_derivative_private_rows() {
     let mut h = startup(Variant::Spot);
     assert!(!h.has_request("/v5/position/list"));
@@ -1981,4 +2004,75 @@ fn an_inverse_re_read_at_a_new_mark_leaves_the_wallet_total_alone() {
         );
     }
     assert_eq!(h.engine.store().balance().total, 1000.0);
+}
+
+#[test]
+fn spot_tokens_require_catalogue_membership_and_reject_foreign_order_rows() {
+    use safe_cex_engine::wire::{section, sections};
+    let refresh = |command, symbol: &str| Command::Venue {
+        command,
+        action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+            symbols: Some(vec![symbol.into()]),
+            token: format!("01234567-89ab-4def-8123-456789abcdef-{command:012x}"),
+        },
+    };
+    let valid = r#"{"retCode":0,"result":{"list":[{"symbol":"BTCUSDT","orderId":"known-spot","orderStatus":"New","orderType":"Limit","side":"Buy","price":"100","qty":"1"}]}}"#;
+    for foreign in [
+        ORDER.to_owned(),
+        ORDER.replace(
+            r#""symbol":"BTCUSD""#,
+            r#""category":"spot","symbol":"BTCUSDT-27DEC26""#,
+        ),
+    ] {
+        let mut h = startup(Variant::Spot);
+        h.respond("/v5/order/realtime", 200, valid);
+        assert!(h.engine.store().order("known-spot").is_some());
+
+        h.command(refresh(90, "BTCUSD"));
+        assert!(!h.has_request("/v5/order/realtime"));
+        h.command(refresh(91, "BTCUSDT"));
+        h.respond("/v5/order/realtime", 200, &foreign);
+        assert!(h.engine.store().order("known-spot").is_some());
+        assert!(
+            !sections(h.engine.snapshot_frame(h.now))
+                .any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+        );
+    }
+
+    let mut h = startup(Variant::Spot);
+    h.respond("/v5/order/realtime", 200, valid);
+    h.command(refresh(92, "BTCUSDT"));
+    let escaped = valid.replace("BTCUSDT", r"BTC\u0055SDT");
+    h.respond("/v5/order/realtime", 200, &escaped);
+    assert!(
+        sections(h.engine.snapshot_frame(h.now))
+            .any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+    );
+}
+
+#[test]
+fn unlisted_explicit_spot_row_withholds_proof_without_blocking_listed_orders() {
+    use safe_cex_engine::wire::{section, sections};
+    let mut h = startup(Variant::Spot);
+    h.respond("/v5/order/realtime", 200, EMPTY);
+    h.command(Command::Venue {
+        command: 92,
+        action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+            symbols: None,
+            token: "01234567-89ab-4def-8123-456789abcdef-000000000092".into(),
+        },
+    });
+    h.respond(
+        "/v5/order/realtime",
+        200,
+        r#"{"retCode":0,"result":{"category":"spot","list":[
+          {"symbol":"BTCUSDT","orderId":"known-spot","orderStatus":"New","orderType":"Limit","side":"Buy","price":"100","qty":"1"},
+          {"category":"spot","symbol":"NEWUSDT","orderId":"new-spot","orderStatus":"New","orderType":"Limit","side":"Buy","price":"100","qty":"1"}
+        ]}}"#,
+    );
+    assert!(h.engine.store().order("known-spot").is_some());
+    assert!(
+        !sections(h.engine.snapshot_frame(h.now))
+            .any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+    );
 }

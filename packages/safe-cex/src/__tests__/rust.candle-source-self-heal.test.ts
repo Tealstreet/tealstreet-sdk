@@ -14,14 +14,15 @@ const exchanges: RustEngineExchange[] = [];
 const opts = { symbol: 'BTCUSDT', interval: '15m' as const, from: 1_700_000_000_000, to: 1_700_000_900_000 };
 const candles = [{ timestamp: 1_700_000_000, open: 1, high: 2, low: 1, close: 2, volume: 1 }];
 
-type CandleRead = 'answers' | 'venueTimeout' | 'softTimeout' | 'softNetwork';
+type CandleRead = 'answers' | 'venueTimeout' | 'softTimeout' | 'softNetwork' | 'admissionRefused' | 'answersLater';
 
 /**
  * A mirror whose page candle sources are fake engines: `health` decides, per construction,
  * whether the source loads its markets, never does, or fails to start. `candleRead: 'venueTimeout'`
  * issues the candle request one dispatch hop after receipt and fails it when the engine's own
  * 20 s request budget runs out, as a venue that never answers does; an array picks per construction,
- * and a nested array per candle read.
+ * and a nested array per candle read. `admissionRefused` is the host's pre-send Hyperliquid `/info`
+ * admission refusal as the engine settles it; `answersLater` answers 5 s after receipt.
  */
 const fixture = (
   health: Array<'ok' | 'late' | 'stuck' | 'fails'>,
@@ -49,7 +50,7 @@ const fixture = (
           }),
         );
       const idle = () => '[]';
-      const pendingReads = new Map<number, { command: number; stage: 'issue' | 'deadline' }>();
+      const pendingReads = new Map<number, { command: number; stage: 'issue' | 'deadline' | 'answer' }>();
       let timers = 100;
       return {
         construction: () => JSON.stringify({ frameFed: false, publicDataOnly: page }),
@@ -66,6 +67,8 @@ const fixture = (
             return '[]';
           }
           pendingReads.delete(timer);
+          if (read.stage === 'answer')
+            return JSON.stringify([{ op: 'done', command: read.command, result: JSON.stringify(candles) }]);
           if (read.stage === 'issue') {
             pendingReads.set(++timers, { command: read.command, stage: 'deadline' });
             return JSON.stringify([{ op: 'setTimer', timer: timers, at: Date.now() + 20_000 }]);
@@ -94,6 +97,21 @@ const fixture = (
           if (read === 'venueTimeout') {
             pendingReads.set(++timers, { command: command.command, stage: 'issue' });
             return JSON.stringify([{ op: 'setTimer', timer: timers, at: Date.now() + 1 }]);
+          }
+          if (read === 'answersLater') {
+            pendingReads.set(++timers, { command: command.command, stage: 'answer' });
+            return JSON.stringify([{ op: 'setTimer', timer: timers, at: Date.now() + 5_000 }]);
+          }
+          if (read === 'admissionRefused') {
+            const message = 'HTTP admission deadline expired';
+            return JSON.stringify([
+              {
+                op: 'done',
+                command: command.command,
+                error: message,
+                detail: { message, kind: 'timeout', outcome: 'notSent' },
+              },
+            ]);
           }
           // OKX's native soft shape: an attributed timeout, then [] as the answer.
           if (read === 'softTimeout') {
@@ -210,6 +228,37 @@ it('a soft-shape network failure is unanswered: it neither clears the timeout ru
   for (let read = 0; read < 3; read++) expect(await settle(exchange.fetchOHLCV(opts))).toEqual({ value: [] });
   expect(built[0].freed).not.toHaveBeenCalled();
   expect(await settle(exchange.fetchOHLCV(opts))).toEqual({ value: [] });
+  expect(built[0].freed).toHaveBeenCalled();
+});
+
+// TEALSTREET-NEXT-EKR: a refusal by the shared Hyperliquid /info budget proves the source is alive and
+// the read was never sent. Counting it as a wedged source retired the source, failed its queued reads,
+// held every chart read through the rebuild backoff and re-ran market discovery on the same budget.
+it('pre-send admission refusals keep the source and its queued reads', async () => {
+  vi.useFakeTimers();
+  const { exchange, built } = fixture(['ok', 'ok'], [['answersLater', 'admissionRefused', 'admissionRefused']]);
+  const queued = settle(exchange.fetchOHLCV(opts), 6_000);
+  for (let read = 0; read < 2; read++)
+    expect(await settle(exchange.fetchOHLCV(opts), 0)).toMatchObject({
+      error: expect.objectContaining({
+        message: 'HTTP admission deadline expired',
+        kind: 'timeout',
+        outcome: 'notSent',
+      }),
+    });
+  expect(await queued).toEqual({ value: candles });
+  expect(built[0].freed).not.toHaveBeenCalled();
+  expect(await settle(exchange.fetchOHLCV(opts))).toEqual({ value: candles });
+  expect(built).toHaveLength(1);
+});
+
+it('an admission refusal neither counts toward nor clears a run of venue timeouts', async () => {
+  vi.useFakeTimers();
+  const { exchange, built } = fixture(['ok', 'ok'], [['venueTimeout', 'admissionRefused', 'venueTimeout']]);
+  expect(await settle(exchange.fetchOHLCV(opts), 26_000)).toHaveProperty('error');
+  expect(await settle(exchange.fetchOHLCV(opts), 0)).toHaveProperty('error');
+  expect(built[0].freed).not.toHaveBeenCalled();
+  expect(await settle(exchange.fetchOHLCV(opts), 26_000)).toHaveProperty('error');
   expect(built[0].freed).toHaveBeenCalled();
 });
 
