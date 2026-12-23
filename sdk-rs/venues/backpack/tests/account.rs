@@ -1638,3 +1638,39 @@ fn a_pending_trigger_repair_does_not_withhold_the_read_that_lifts_holds() {
     assert!(e.store().order("124").is_some());
     assert_eq!(e.store().account_read_cover(), Some(9000.0));
 }
+#[test]
+fn a_repair_that_only_waits_leaves_a_causal_ask_answered() {
+    let unrepaired = TRIGGER.replace(r#""triggerBy":"MarkPrice","#, "");
+    let rows = format!("[{ORDER},{unrepaired}]");
+    let (mut e, _) = ready();
+    let read = ask_for_cover(&mut e);
+    reply(&mut e, &read, 200, &rows);
+    let cancel = safe_cex_engine::test_support::prepared_actions(&mut e, 1000.0)
+        .into_iter()
+        .find_map(|action| match action {
+            Action::Http(request) if request.method == safe_cex_engine::Method::Delete => {
+                Some(request)
+            }
+            _ => None,
+        })
+        .expect("the repair cancels first");
+    assert!(!covered(&mut e), "starting the repair changes the order");
+    reply(
+        &mut e,
+        &cancel,
+        400,
+        r#"{"code":"INVALID_ORDER","message":"x"}"#,
+    );
+    // An ordinary later read answers the same ask: nothing asks again.
+    e.handle(
+        9000.0,
+        Event::Command(safe_cex_engine::Command::Venue {
+            command: 901,
+            action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+        }),
+    );
+    let read = orders_request(&mut e, 9000.0).expect("the refresh reads the orders");
+    reply(&mut e, &read, 200, &rows);
+    assert!(e.store().order("124").is_some());
+    assert!(covered(&mut e));
+}
