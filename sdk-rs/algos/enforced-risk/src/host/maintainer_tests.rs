@@ -2189,3 +2189,85 @@ fn a_pending_side_is_untouched_until_judged_or_flat() {
         "the next trade is auto stop loss's"
     );
 }
+
+/// Every write, or warning, the one-whole-stop venues' rules lead to (TEAL-959), as a world about
+/// to make it at 1% of a loaded balance.
+fn one_whole_stop_worlds() -> Vec<(&'static str, World)> {
+    let own = Order {
+        id: "own__stop_loss".into(),
+        ..sized("own", 0.002, 58_000.0)
+    };
+    let full = [("101", 0.002), ("102", 0.002), ("103", 0.002)];
+    let mut worlds = vec![
+        ("okx whole", world_on("okx", 0.002, Vec::new())),
+        ("blofin whole", world_on("blofin", 0.002, Vec::new())),
+        ("woo whole", world_on("woo", 0.002, Vec::new())),
+        (
+            "blofin sized",
+            world_on("blofin", 0.002, vec![whole_take_profit()]),
+        ),
+        (
+            "woo sized",
+            world_on("woo", 0.002, vec![whole_take_profit()]),
+        ),
+        (
+            "blofin resize",
+            world_on("blofin", 0.003, vec![own, slot_stop("theirs", 57_000.0)]),
+        ),
+        ("woo grow", woo_parts(0.005, &full[..2])),
+        ("woo new part", woo_parts(0.007, &full)),
+        ("woo shrink", woo_parts(0.005, &full)),
+        ("woo cancel", woo_parts(0.004, &full)),
+        (
+            "okx trader stop",
+            world_on("okx", 0.002, vec![slot_stop("theirs", 55_000.0)]),
+        ),
+    ];
+    for (_, world) in &mut worlds {
+        world.state.mode.max_loss = MaxLoss::PercentOfAdjustedBalance { value: 1.0 };
+    }
+    worlds
+}
+
+/// Long enough for every wait, a trader's stop proven not auto stop loss's own included.
+fn look(world: &mut World) {
+    for _ in 0..4 {
+        world.pass();
+        world.advance(15_000.0);
+    }
+}
+
+fn acted(world: &World) -> bool {
+    !world.sent.is_empty() || !world.warnings().is_empty()
+}
+
+// TEAL-1039 on the paths TEAL-959 added: nothing is sent, resized, cancelled or warned of
+#[test]
+fn one_whole_stop_venues_wait_for_the_balance_and_the_judgement() {
+    for (case, mut world) in one_whole_stop_worlds() {
+        world.balance_loaded = false;
+        look(&mut world);
+        assert!(!acted(&world), "{case}: {:?}", world.sent);
+        world.balance_loaded = true;
+        look(&mut world);
+        assert!(acted(&world), "{case}: once loaded");
+    }
+    for (case, mut world) in one_whole_stop_worlds() {
+        world
+            .state
+            .set_auto_stop_excluded(&json!({ACCOUNT: {SYMBOL: {"long": "pending"}}}));
+        look(&mut world);
+        assert!(!acted(&world), "{case}: {:?}", world.sent);
+        world.state.set_auto_stop_excluded(&json!({}));
+        look(&mut world);
+        assert!(acted(&world), "{case}: once judged");
+    }
+    // lost once the side was planned, before its first write
+    for (case, mut world) in one_whole_stop_worlds() {
+        let mut pass = SidePass::new(ACCOUNT, SYMBOL, PositionSide::Long, K, M);
+        assert!(world.plan(&mut pass).is_none(), "{case}");
+        world.balance_loaded = false;
+        let step = world.step(|pass, ctx| pass.next(ctx), &mut pass);
+        assert!(matches!(step, PassStep::Finished), "{case}: {step:?}");
+    }
+}

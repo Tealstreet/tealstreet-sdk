@@ -4696,6 +4696,15 @@ async fn an_unread_balance_moves_nothing_and_a_fixed_max_loss_needs_none() {
         .borrow_mut()
         .orders
         .push(full_stop_at("auto-1", trigger));
+    // in profit, where a max loss of 0 has a price to move the stop to
+    world
+        .venue
+        .store
+        .borrow_mut()
+        .tickers
+        .get_mut(SYMBOL)
+        .unwrap()
+        .last = 62_000.0;
     world.resident.deliver(&percent_delivery(2, json!({})));
     let clock = ClockGuard::at(executor::now_ms() + 60_000.0);
     world.rounds().await;
