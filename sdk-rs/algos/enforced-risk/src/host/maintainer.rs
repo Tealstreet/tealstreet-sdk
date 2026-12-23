@@ -263,10 +263,28 @@ impl SidePlan {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// TS: Refusal. A refused write's backoff, with the warning said for it, shown while it lasts.
+#[derive(Clone, Debug, PartialEq)]
 struct Backoff {
     delay: f64,
     retry_at: f64,
+    said: Option<RuntimeMessage>,
+}
+
+/// Which backoff the write a pass just had refused began.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefusedWrite {
+    FirstStop,
+    Part,
+    Consolidation,
+}
+
+/// TS: ShownWarning, as far as a host needs it.
+#[derive(Clone, Debug, PartialEq)]
+struct ShownWarning {
+    message: RuntimeMessage,
+    /// About a failed move: it goes once the move lands, even beside a stop still refused.
+    of_move: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -338,10 +356,7 @@ pub struct MaintainerState {
     failed_moves: BTreeSet<String>,
     /// TS: moveRetries. The wait after a side's failed moves, and whether the side was open then.
     move_retries: BTreeMap<String, (f64, Option<bool>)>,
-    warned: BTreeMap<String, RuntimeMessage>,
-    /// TS: moveWarnings. Sides whose warning is about a failed move, with the one it replaced: a stop
-    /// still refused is said again once the move lands.
-    move_warnings: BTreeMap<String, Option<RuntimeMessage>>,
+    warned: BTreeMap<String, ShownWarning>,
     /// Sides whose stop the venue's engine may place again (Bitunix, WOO, BloFin, TEAL-939).
     shared_stops: BTreeMap<String, SharedStop>,
     /// Since when each account's order list has been seen out of date (TS `staleOrders`).
@@ -765,10 +780,20 @@ impl MaintainerState {
 
     /// TS warnOnce: compares the text, as TS compares the translated string.
     fn warn_once(&mut self, m: &str, message: RuntimeMessage, now: f64) {
-        if self.warned.get(m).map(|shown| &shown.text) == Some(&message.text) {
+        self.warn(m, message, false, now);
+    }
+
+    fn warn(&mut self, m: &str, message: RuntimeMessage, of_move: bool, now: f64) {
+        if self.warned.get(m).map(|shown| &shown.message.text) == Some(&message.text) {
             return;
         }
-        self.warned.insert(m.to_owned(), message.clone());
+        self.warned.insert(
+            m.to_owned(),
+            ShownWarning {
+                message: message.clone(),
+                of_move,
+            },
+        );
         let k = m.split_once('\u{0}').map_or(m, |(_, k)| k);
         if let Some(side) = self.telemetry.side_of(k).cloned() {
             self.telemetry.lifecycle(
@@ -791,7 +816,6 @@ impl MaintainerState {
     }
 
     fn clear_warning(&mut self, m: &str) {
-        self.move_warnings.remove(m);
         if self.warned.remove(m).is_some() {
             self.events.push(Event::ClearWarning { m: m.to_owned() });
         }
@@ -823,6 +847,50 @@ impl MaintainerState {
     fn forget_move_retry(&mut self, k: &str) {
         if self.move_retries.remove(k).is_some() {
             self.events.push(Event::CancelRetry { k: k.to_owned() });
+        }
+    }
+
+    fn forget_move_retries_of(&mut self, account: &str) {
+        let retried: Vec<String> = self
+            .move_retries
+            .keys()
+            .filter(|k| k.split('\u{0}').nth(1) == Some(account))
+            .cloned()
+            .collect();
+        for k in retried {
+            self.forget_move_retry(&k);
+        }
+    }
+
+    /// TS followMoveRetrySettings. A host calls it as each settings change lands, so a turn-off no pass
+    /// ran in still ends the wait; a host looks at the account itself once the setting is on again.
+    pub fn follow_move_retry_settings(&mut self, state: &AutoStopState, account: &str) {
+        if !state.auto_stop_setting_on(account) {
+            self.forget_move_retries_of(account);
+        }
+    }
+
+    /// TS refusalsOf. The side's refused writes still backing off, the one that leaves the most
+    /// uncovered first: the warning said for it.
+    fn refusal_said(&self, m: &str) -> Option<RuntimeMessage> {
+        [
+            &self.first_stop_refusals,
+            &self.part_refusals,
+            &self.consolidate_retry,
+        ]
+        .into_iter()
+        .find_map(|refusals| refusals.get(m)?.said.clone())
+    }
+
+    /// Keeps `message` with the backoff `write` began, for as long as that lasts.
+    fn note_refusal_said(&mut self, m: &str, write: RefusedWrite, message: &RuntimeMessage) {
+        let refusals = match write {
+            RefusedWrite::FirstStop => &mut self.first_stop_refusals,
+            RefusedWrite::Part => &mut self.part_refusals,
+            RefusedWrite::Consolidation => &mut self.consolidate_retry,
+        };
+        if let Some(refusal) = refusals.get_mut(m) {
+            refusal.said = Some(message.clone());
         }
     }
 
@@ -933,15 +1001,7 @@ impl MaintainerState {
     /// (`Inactive`) or another writer takes it over (`HandedOver`).
     pub fn end_unprotected_windows(&mut self, account: &str, end: WindowEnd, now: f64) {
         // its moves start over when it maintains again
-        let retried: Vec<String> = self
-            .move_retries
-            .keys()
-            .filter(|k| k.split('\u{0}').nth(1) == Some(account))
-            .cloned()
-            .collect();
-        for k in retried {
-            self.forget_move_retry(&k);
-        }
+        self.forget_move_retries_of(account);
         self.telemetry
             .end_windows(account, end, None, now, &mut self.events);
     }
@@ -1169,8 +1229,14 @@ impl MaintainerState {
             FIRST_STOP_MAX_BACKOFF_MS,
         );
         let retry_at = now + delay;
-        self.consolidate_retry
-            .insert(m.to_owned(), Backoff { delay, retry_at });
+        self.consolidate_retry.insert(
+            m.to_owned(),
+            Backoff {
+                delay,
+                retry_at,
+                said: None,
+            },
+        );
         self.recheck_after(k, delay);
         self.record_retry(k, action, delay, now);
     }
@@ -1883,6 +1949,8 @@ pub struct SidePass {
     /// side's own stop is placed or moved (TEAL-1076).
     entry_stop_failure: Option<Param>,
     pending_before_pass: bool,
+    /// The backoff this pass's last refused write began, whose warning `finish` keeps with it.
+    refused: Option<RefusedWrite>,
     stage: Stage,
     /// The write `next` asked for, as telemetry records it, until `resolve` hears its answer;
     /// with the moved stop's trigger before the write.
@@ -1908,6 +1976,7 @@ impl SidePass {
             claimed: BTreeSet::new(),
             entry_stop_failure: None,
             pending_before_pass: false,
+            refused: None,
             stage: Stage::Done,
             writing: None,
         }
@@ -2533,6 +2602,7 @@ impl SidePass {
                     // the extras still rest beside the one stop: over-covered, never uncovered
                     ctx.maintainer
                         .back_off_consolidation(&k, &m, WriteAction::Cancel, now);
+                    self.refused = Some(RefusedWrite::Consolidation);
                     Err(PassError::OldStopKept(Param::Text(message)))
                 }
                 _ => {
@@ -2550,6 +2620,7 @@ impl SidePass {
                     // the part keeps its size: over-covered, never uncovered
                     ctx.maintainer
                         .back_off_consolidation(&k, &m, WriteAction::Resize, now);
+                    self.refused = Some(RefusedWrite::Consolidation);
                     Err(PassError::Move(Param::Text(message)))
                 }
                 _ => {
@@ -2636,8 +2707,14 @@ impl SidePass {
                             Backoff {
                                 delay,
                                 retry_at: now + delay,
+                                said: None,
                             },
                         );
+                        self.refused = Some(if part {
+                            RefusedWrite::Part
+                        } else {
+                            RefusedWrite::FirstStop
+                        });
                         ctx.maintainer.recheck_after(&k, delay);
                         ctx.maintainer
                             .record_retry(&k, WriteAction::Place, delay, now);
@@ -3586,8 +3663,7 @@ impl SidePass {
                 if !ctx.maintainer.warned.contains_key(&m) {
                     let reason = Param::reason(messages::auto_move_unanswered().into());
                     let message = messages::auto_move_failed(&self.symbol, side, price, reason);
-                    ctx.maintainer.move_warnings.insert(m.clone(), None);
-                    ctx.maintainer.warn_once(&m, message, now);
+                    ctx.maintainer.warn(&m, message, true, now);
                 }
                 return;
             }
@@ -3634,26 +3710,23 @@ impl SidePass {
         }
         match outcome {
             Err(PassError::Retired) => {}
-            Err(PassError::OldStopKept(message)) => ctx.maintainer.warn_once(
-                &m,
-                messages::auto_cancel_failed(&self.symbol, side, price, Param::reason(message)),
-                now,
-            ),
-            Err(PassError::Move(message)) => {
-                if ctx.maintainer.failed_moves.contains(&self.k) {
-                    let shown = ctx.maintainer.warned.get(&m).cloned();
-                    ctx.maintainer
-                        .move_warnings
-                        .entry(m.clone())
-                        .or_insert(shown);
-                } else {
-                    ctx.maintainer.move_warnings.remove(&m);
+            Err(PassError::OldStopKept(reason)) => {
+                let reason = Param::reason(reason);
+                let message = messages::auto_cancel_failed(&self.symbol, side, price, reason);
+                if let Some(write) = self.refused {
+                    ctx.maintainer.note_refusal_said(&m, write, &message);
                 }
-                ctx.maintainer.warn_once(
-                    &m,
-                    messages::auto_move_failed(&self.symbol, side, price, Param::reason(message)),
-                    now,
-                );
+                ctx.maintainer.warn_once(&m, message, now);
+            }
+            Err(PassError::Move(reason)) => {
+                let reason = Param::reason(reason);
+                let message = messages::auto_move_failed(&self.symbol, side, price, reason);
+                if let Some(write) = self.refused {
+                    ctx.maintainer.note_refusal_said(&m, write, &message);
+                }
+                let of_move =
+                    self.refused.is_none() && ctx.maintainer.failed_moves.contains(&self.k);
+                ctx.maintainer.warn(&m, message, of_move, now);
                 ctx.maintainer.retry_move(&self.k, initial.open);
             }
             Ok(()) => {
@@ -3667,9 +3740,10 @@ impl SidePass {
                     || ctx.maintainer.blofin_stop_slot_holds.contains_key(&m)
                     || ctx.maintainer.consolidate_retry.contains_key(&m)
                 {
-                    match ctx.maintainer.move_warnings.remove(&m) {
-                        Some(Some(replaced)) => ctx.maintainer.warn_once(&m, replaced, now),
-                        Some(None) => ctx.maintainer.clear_warning(&m),
+                    let of_move = ctx.maintainer.warned.get(&m).is_some_and(|w| w.of_move);
+                    match ctx.maintainer.refusal_said(&m) {
+                        Some(refused) => ctx.maintainer.warn_once(&m, refused, now),
+                        None if of_move => ctx.maintainer.clear_warning(&m),
                         None => {}
                     }
                     return;
