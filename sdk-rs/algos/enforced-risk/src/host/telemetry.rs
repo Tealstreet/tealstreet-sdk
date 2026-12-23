@@ -324,6 +324,8 @@ pub enum UnprotectedReason {
     Flat,
     NotEnforced,
     StopLimit,
+    AttachedStop,
+    AttachedStopUnread,
     PlacementRejected,
     AwaitingConfirmation,
     MoveFailed,
@@ -343,6 +345,8 @@ impl UnprotectedReason {
             UnprotectedReason::Flat => "flat",
             UnprotectedReason::NotEnforced => "notEnforced",
             UnprotectedReason::StopLimit => "stopLimit",
+            UnprotectedReason::AttachedStop => "attachedStop",
+            UnprotectedReason::AttachedStopUnread => "attachedStopUnread",
             UnprotectedReason::PlacementRejected => "placementRejected",
             UnprotectedReason::AwaitingConfirmation => "awaitingConfirmation",
             UnprotectedReason::MoveFailed => "moveFailed",
@@ -362,6 +366,8 @@ impl From<AutoStopRefusalReason> for UnprotectedReason {
             AutoStopRefusalReason::NoFit => UnprotectedReason::NoFit,
             AutoStopRefusalReason::Liquidation => UnprotectedReason::Liquidation,
             AutoStopRefusalReason::StopLimit => UnprotectedReason::StopLimit,
+            AutoStopRefusalReason::AttachedStop => UnprotectedReason::AttachedStop,
+            AutoStopRefusalReason::AttachedStopUnread => UnprotectedReason::AttachedStopUnread,
         }
     }
 }

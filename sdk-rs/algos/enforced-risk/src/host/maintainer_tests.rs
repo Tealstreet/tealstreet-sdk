@@ -293,6 +293,222 @@ fn a_failed_move_is_retried_with_a_doubling_wait_until_it_lands() {
     assert_eq!(retries(&mut world), vec![2_000.0]);
 }
 
+/// A side whose own stops fail to move until it waits a minute between tries.
+fn after_failed_moves(orders: Vec<Order>, size: Option<f64>) -> World {
+    let mut world = World::new();
+    world.positions = size.map(long).into_iter().collect();
+    world.set_orders(orders);
+    world.venue = Box::new(|_, _| fail("amend refused"));
+    for _ in 0..6 {
+        world.pass();
+    }
+    assert_eq!(retries(&mut world).last(), Some(&60_000.0));
+    world
+}
+
+fn cancels_retry(world: &World) -> bool {
+    world
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::CancelRetry { .. }))
+}
+
+// TS (autoStopAsyncAdds): "is retried from 2 s once the old trade closed", its flat row still listed or
+// nothing left on the symbol, where only the account's round can say so
+#[test]
+fn a_new_trade_never_waits_out_the_last_ones_failed_moves() {
+    for listed in [true, false] {
+        let mut world = after_failed_moves(vec![stop("a", 57_000.0)], Some(0.1));
+        world.set_orders(vec![]);
+        world.positions = if listed { vec![long(0.0)] } else { vec![] };
+        if listed {
+            world.pass();
+        } else {
+            world.maintainer.begin_account_round(
+                &mut world.state,
+                ACCOUNT,
+                "bybit",
+                &[],
+                &[],
+                true,
+                true,
+                true,
+                false,
+                &|_, _| false,
+                world.now,
+            );
+            let events = world.maintainer.take_events();
+            world.events.extend(events);
+        }
+        assert!(cancels_retry(&world), "listed: {listed}");
+        world.positions = vec![long(0.1)];
+        world.set_orders(vec![stop("n", 57_000.0)]);
+        world.clear();
+        world.pass();
+        assert_eq!(retries(&mut world), vec![2_000.0], "listed: {listed}");
+    }
+}
+
+// TS (autoStopAsyncAdds): "does so for an entry whose stop moves already failed while it rested"
+#[test]
+fn a_filled_entry_never_waits_out_the_moves_that_failed_while_it_rested() {
+    let rows = || {
+        vec![
+            entry("e1", Some("tsaslentryaaaaaaaaaaaa")),
+            leg("e1__stop_loss", "e1", 57_000.0),
+        ]
+    };
+    let mut world = after_failed_moves(rows(), None);
+    world.positions = vec![long(0.05)];
+    world.clear();
+    world.pass();
+    assert!(cancels_retry(&world));
+    assert_eq!(retries(&mut world), vec![2_000.0]);
+}
+
+// TS (autoStopAsyncAdds): "retries a failed move in seconds while a first stop refused waits minutes"
+#[test]
+fn a_landed_move_leaves_the_refused_first_stops_warning() {
+    let mut world = World::new();
+    world.positions = vec![long(0.1)];
+    world.set_orders(vec![]);
+    world.venue = Box::new(|_, _| fail("stop refused"));
+    world.pass();
+    world.set_orders(vec![
+        entry("e1", Some("tsaslentryaaaaaaaaaaaa")),
+        leg("e1__stop_loss", "e1", 57_000.0),
+    ]);
+    world.venue = Box::new(|_, _| fail("amend refused"));
+    world.pass();
+    world.venue = Box::new(ok_venue);
+    world.pass();
+    let said: Vec<String> = world.warnings().into_iter().map(|w| w.text).collect();
+    assert_eq!(said.len(), 3);
+    assert!(said[1].contains("amend refused"));
+    assert_eq!(said[2], said[0]);
+}
+
+// TS (autoStopAsyncAdds): "keeps a refused first stop warned about once the failed move lands". The refusal comes
+// while the failed move is unresolved: another session moved that stop, so the pass leaves it
+#[test]
+fn a_refusal_beside_an_unresolved_move_keeps_its_warning_once_that_lands() {
+    let mut world = World::new();
+    world.exchange = "woo".into();
+    world.positions = vec![long(0.1)];
+    world
+        .state
+        .set_stored_owned(&json!({ "ids": { ACCOUNT: { "x": T0 } }, "fresh": true }));
+    let moved = |price: f64| untagged(sized("x", 0.05, price));
+    world.set_orders(vec![moved(57_000.0)]);
+    world.venue = Box::new(|action, _| match action {
+        Action::Amend { .. } => fail("amend refused"),
+        _ => fail("no room"),
+    });
+    world.pass();
+    assert!(world.warnings()[0].text.contains("amend refused"));
+    world.set_orders(vec![moved(57_500.0)]);
+    world.pass();
+    assert_eq!(world.amends().len(), 1);
+    assert_eq!(world.placed().len(), 1);
+    assert!(world.warnings().last().unwrap().text.contains("no room"));
+    // that stop is right now, but WOO's whole one is still missing
+    world.clear();
+    world.set_orders(vec![sized("y", 0.05, 58_000.0)]);
+    world.pass();
+    assert!(world.sent.is_empty());
+    assert!(
+        !world
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::ClearWarning { .. }))
+    );
+}
+
+// TS (autoStopAsyncAdds): "starts over from 2 s when auto stop loss is turned off and on again before any frame"
+#[test]
+fn a_turn_off_no_pass_ran_in_forgets_the_wait() {
+    let mut world = after_failed_moves(vec![stop("a", 57_000.0)], Some(0.1));
+    world
+        .maintainer
+        .follow_move_retry_settings(&world.state, ACCOUNT);
+    world.pass();
+    assert_eq!(retries(&mut world), vec![60_000.0]); // still on: nothing to forget
+    let mut off = mode();
+    off.auto_stop_loss = false;
+    let turned_off = AutoStopState::new(off, &Value::Null, &json!({}), &json!({}));
+    world
+        .maintainer
+        .follow_move_retry_settings(&turned_off, ACCOUNT);
+    world.pass();
+    assert!(cancels_retry(&world));
+    assert_eq!(retries(&mut world), vec![2_000.0]);
+}
+
+// TS (autoStopAsyncAdds): "drops the wait and the retry when auto stop loss is turned off"
+#[test]
+fn a_host_that_stops_maintaining_forgets_the_wait() {
+    let mut world = after_failed_moves(vec![stop("a", 57_000.0)], Some(0.1));
+    world
+        .maintainer
+        .end_unprotected_windows(ACCOUNT, WindowEnd::HandedOver, world.now);
+    world.pass();
+    assert!(cancels_retry(&world));
+    assert_eq!(retries(&mut world), vec![2_000.0]);
+}
+
+// TS (autoStopAsyncAdds): "keeps the wait over a failure while the positions are not fully read"
+#[test]
+fn a_failure_with_positions_unread_keeps_the_wait() {
+    let mut world = World::new();
+    world.positions = vec![];
+    world.set_orders(vec![
+        entry("e1", Some("tsaslentryaaaaaaaaaaaa")),
+        leg("e1__stop_loss", "e1", 57_000.0),
+    ]);
+    world.venue = Box::new(|_, _| fail("amend refused"));
+    for complete in [true, true, false, true] {
+        world.positions_complete = complete;
+        world.pass();
+    }
+    assert_eq!(
+        retries(&mut world),
+        vec![2_000.0, 4_000.0, 8_000.0, 16_000.0]
+    );
+}
+
+// TEAL-1049: BloFin refused the side's whole stop for its slot, then the stop of an own entry cannot be moved
+#[test]
+fn a_move_that_fails_beside_a_held_blofin_slot_is_still_retried() {
+    let mut world = World::new();
+    world.exchange = "blofin".into();
+    world.positions = vec![long(0.1)];
+    world.set_orders(vec![]);
+    world.venue = Box::new(|_, _| SendResult::Failed {
+        message: "refused".into(),
+        may_have_taken_effect: false,
+        fields: FailureFields {
+            venue_code: Some("102114".into()),
+            ..Default::default()
+        },
+    });
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    assert!(world.maintainer.has_blofin_stop_slot_hold());
+    // as on the web, the refusal asks for a retry too: that pass sends nothing, and ends the wait
+    assert_eq!(retries(&mut world), vec![2_000.0]);
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    assert!(cancels_retry(&world));
+    world.clear();
+    world.set_orders(vec![
+        entry("e1", Some("tsaslentryaaaaaaaaaaaa")),
+        leg("e1__stop_loss", "e1", 57_000.0),
+    ]);
+    world.pass();
+    assert_eq!(world.amends().len(), 1);
+    assert_eq!(retries(&mut world), vec![2_000.0]);
+}
+
 // TEAL-1049: a replacement with no answer is warned about at once, and the warning stays until it shows
 #[test]
 fn an_unanswered_replacement_warns_until_it_shows() {
@@ -2138,6 +2354,8 @@ fn a_symbol_left_with_nothing_ends_its_window_and_is_forgotten() {
             true,
             complete,
             true,
+            false,
+            &|_, _| false,
             world.now + 1_000.0,
         );
         world.events.extend(world.maintainer.take_events());
