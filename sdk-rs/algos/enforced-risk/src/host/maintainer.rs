@@ -3302,7 +3302,10 @@ impl SidePass {
                     messages::auto_move_failed(&self.symbol, side, price, Param::reason(message)),
                     now,
                 );
-                ctx.maintainer.retry_move(&self.k);
+                // a BloFin slot hold ends on evidence the slot is free, never on time
+                if !ctx.maintainer.blofin_stop_slot_holds.contains_key(&m) {
+                    ctx.maintainer.retry_move(&self.k);
+                }
             }
             Ok(()) => {
                 if let Some(warning) = warning {

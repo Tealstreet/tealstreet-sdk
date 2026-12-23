@@ -114,7 +114,8 @@ to come, except where the venue's engine places none by itself (Orderly), where 
 holds the slot, or while a stop's owner is unknown.
 
 A move that fails is the maintainer's to finish: it warns and emits `Event::RetryAfter`, 2 s after the first
-failure and doubling to 60 s, which a host honours only where the side has no recheck set. A replacement with
+failure and doubling to 60 s, which a host honours only where the side has no recheck set. A BloFin slot hold gets none: it ends on
+evidence that the slot is free. A replacement with
 no answer warns `auto_move_unanswered` and keeps the warning until the stop rests or the side is flat.
 
 Not ported, because they rest on the web page's own memory or I/O and no host of this crate sends openings:
