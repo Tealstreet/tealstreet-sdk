@@ -2902,6 +2902,7 @@ mod tests {
                     &[
                         "apexomni",
                         "asterdex",
+                        "backpack",
                         "binance",
                         "binancepm",
                         "binanceinverse",
@@ -2917,6 +2918,7 @@ mod tests {
                         "paper",
                         "bybitinverse",
                         "bybitspot",
+                        "cryptocom",
                         "hyperliquid",
                         "hyperliquidspot",
                         "lighter",

@@ -5667,3 +5667,18 @@ families passed their caps and are unchanged.
 | --- | ---: | ---: | ---: | ---: | --- |
 | apexomni | 2399888 | 2392064 | 2410496 | 10608 | `fb25d0449d0f608c6125be6bc2f75ba7c1266c30d5d26c77aa38fe4b38be2876` |
 | asterdex | 2604406 | 2593792 | 2615296 | 10890 | `a5197d775827cdfcc9ceb4c7ae08438d56b466aa686f6915cfa29463785e0013` |
+
+## 2026-12-23 — TEAL-1006 causal open-orders read on Crypto.com and Backpack (#4520)
+
+Commit `03d897217d1`, built by CI as merge `34254e6`, measured by its own CI family artifacts
+(run 51228050639). Backpack is 8,126 B and Crypto.com 7,422 B over its cap; both now commit their orders
+reads through the shared read covers. They grew 16,269 B and 15,911 B, close to what WEEX (17,240 B) and
+Bitrue (15,159 B) measured in run 51222360337, so most of it is attributed to the engine's shared cover
+code, which each family links on its first use; it was not measured separately. Trimming came first: it
+took 501 B off Backpack. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other families passed
+their caps and are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| backpack | 2429886 | 2421760 | 2440192 | 10306 | `879bb08eb86b3c70900a9bbdce24b4ca1e27cde6049af4e4ae96865608e60faa` |
+| cryptocom | 2101502 | 2094080 | 2112512 | 11010 | `661675ddf98faf9a7b6c2f03f2f84696b39e48919db3d5a8c162480f3936906e` |
