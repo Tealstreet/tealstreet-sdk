@@ -661,6 +661,49 @@ fn the_next_trades_first_stop_takes_the_smaller_max_loss() {
     }
 }
 
+// TS: "gets its first stop at the frozen max loss while the balance $state"
+// An unread balance is a max loss of 0, which fits at the entry price once the trade is in profit.
+#[test]
+fn the_next_trades_first_stop_is_never_priced_from_an_unread_balance() {
+    for (state, balance, loaded) in [
+        ("is no finite number", f64::NAN, false),
+        ("has not loaded", 0.0, false),
+        ("has not loaded, and its last one was half", 5_000.0, false),
+        ("is no finite number in a loaded store", f64::NAN, true),
+    ] {
+        let mut trade = Trade::open(percent(1.0));
+        trade.restart(true, vec![]);
+        trade.scene.last = 62_000.0;
+        trade.tick(1_000.0);
+        (trade.scene.balance, trade.scene.balance_loaded) = (balance, loaded);
+        trade.scene.placed.clear();
+        trade.frame(vec![long(0.1)], vec![]);
+        rounds(&mut trade, 10_000.0);
+        assert!(!trade.scene.placed.is_empty(), "{state}");
+        for price in &trade.scene.placed {
+            assert!((59_000.0..59_150.0).contains(price), "{state}: {price}");
+        }
+        assert_eq!(trade.frozen(), Some(100.0), "{state}");
+    }
+}
+
+// A fixed amount needs no balance: the smaller max loss still prices the first stop.
+#[test]
+fn a_fixed_amounts_first_stop_needs_no_balance() {
+    let mut trade = Trade::open(MaxLoss::Amount { value: 100.0 });
+    let mut frozen = trade.scene.state.frozen().clone();
+    frozen[ACCOUNT][SYMBOL]["long"]["value"] = json!(200.0);
+    let mode = trade.scene.state.mode.clone();
+    trade.scene.state = AutoStopState::new(mode, &json!(null), &frozen, &json!({}));
+    trade.restart(true, vec![]);
+    assert_eq!(trade.frozen(), Some(200.0));
+    trade.tick(1_000.0);
+    (trade.scene.balance, trade.scene.balance_loaded) = (0.0, false);
+    trade.scene.placed.clear();
+    trade.frame(vec![long(0.1)], vec![]);
+    near(trade.scene.placed[0], 59_000.0);
+}
+
 // TS: "gets it there again when the trader cancels it"
 #[test]
 fn a_cancelled_stop_comes_back_where_it_was() {

@@ -485,7 +485,8 @@ fn is_working_entry_leg(
 }
 
 /// TS: firstHeldStop (TEAL-1071). The first stop of a trade that may be the next one is priced at the smaller of the
-/// frozen and the current max loss. Where no stop fits the current one, the frozen price stays.
+/// frozen and the current max loss. Where no stop fits the current one, the frozen price stays. Never
+/// called while the current one needs an unread balance.
 fn first_held_stop(
     pricing: &dyn Pricing,
     frozen: AutoStopOrRefused,
@@ -789,8 +790,12 @@ pub fn plan_side(
     let mut options = state.auto_stop_options_of(account, orders, &positions, symbol, side, now);
     options.stop_order_id = whole.as_ref().map(|o| o.id.clone());
     let priced = state.core_book_of(&book, account, symbol, side, None, now);
+    // an unread balance prices the current max loss as 0, and NaN or infinity is no reading (TEAL-1058)
+    let current_unread = matches!(policy.max_loss, MaxLoss::PercentOfAdjustedBalance { .. })
+        && !(view.balance_loaded && live.adjusted_balance.is_finite());
     // TEAL-1071: with an own stop resting, `held_stop_price` holds the side to it
     let first_of_doubted = candidate_legs.is_none()
+        && !current_unread
         && state.may_be_next_trade(account, symbol, side)
         && stops
             .iter()

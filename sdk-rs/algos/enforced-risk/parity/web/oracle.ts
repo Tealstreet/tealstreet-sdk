@@ -1110,12 +1110,14 @@ const FOLLOWER_ONLY_KINDS = ['balanceLoaded', 'balanceLoaded', 'ordersStale', 'o
  * asked for ends the record at once, where one it did not ask for says nothing until another lands 2 s on. And a next
  * trade with no stop gets its first one at the smaller max loss, also when a stop of its own is cancelled. An add's own
  * stop beside it is neither its first stop nor one it is held to, where the venue names no entry for it either (TEAL-1076).
+ * While the balance is unread, a percentage's first stop goes at the record's max loss alone.
  */
 const SCRIPTS = {
   nextTrade: ['frame', 'openNear', 'frame', 'positionsLoaded', 'positionsLoaded', 'rebuild', 'positionsLoaded', 'table', 'frame'],
   firstList: ['frame', 'positionsLoaded', 'frame', 'frame', 'table', 'openNear', 'frame'],
   firstStop: ['frame', 'openBare', 'frame', 'table', 'openNear', 'openBare', 'frame'],
   entryStop: ['frame', 'besideEntry', 'frame', 'table', 'besideEntry', 'frame', 'frame'],
+  unreadBalance: ['frame', 'balanceLoaded', 'openBare', 'frame', 'table', 'balanceLoaded', 'frame'],
 };
 /** These list a resting entry's stop with no `parentId`. */
 const UNNAMED_STOP_VENUES = ['kucoin', 'hyperliquid'];
@@ -1131,7 +1133,7 @@ const closedTradeCase = async (rng: Rng) => {
   const market = { ...scene.market, isSpot: undefined, takerFee: 0.0005 } as Market;
   const side = rng.pick([PositionSide.Long, PositionSide.Short]);
   const script = rng.chance(0.5)
-    ? rng.pick(['nextTrade', 'firstList', 'firstStop', 'entryStop', 'entryStop'] as const)
+    ? rng.pick(['nextTrade', 'firstList', 'firstStop', 'entryStop', 'entryStop', 'unreadBalance'] as const)
     : undefined;
   const venue = rng.pick(script === 'entryStop' ? UNNAMED_STOP_VENUES : ['bybit', 'mexc', 'kraken', 'kucoin', 'hyperliquid']);
   const mode = { ...genMode(rng), enabled: true, autoStopLoss: true, accountOverrides: undefined };
@@ -1240,13 +1242,18 @@ const closedTradeCase = async (rng: Rng) => {
   world.engine = engine;
   world.book = () => ({
     market,
-    bookAsRead: buildBook({
-      ...spec,
-      adjustedBalance: balance,
-      positionsLoaded: loaded.positions,
-      positions: engine.store.positions,
-      orders: engine.store.orders,
-    } as never),
+    // as the live reader: the wait for a balance asks whether a max loss is frozen
+    bookAsRead: (state.withFrozenMaxLoss as (book: unknown, account: string, symbol: string) => unknown)(
+      buildBook({
+        ...spec,
+        adjustedBalance: balance,
+        positionsLoaded: loaded.positions,
+        positions: engine.store.positions,
+        orders: engine.store.orders,
+      } as never),
+      ACCOUNT,
+      SYMBOL,
+    ),
   });
   world.current = true;
   world.sends = [];

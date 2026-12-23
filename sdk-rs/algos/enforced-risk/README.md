@@ -277,7 +277,8 @@ Until a proof arrives, a side with no row is unsettled (`closed_trade_unsettled`
 Its stops may move nearer, never farther, and that hold (`may_be_next_trade`) stays after a row shows, with no time
 limit, because the row may be the next trade's. A stop placed or resized meanwhile goes no farther than Auto SL's own
 nearest stop there (`held_stop_price`). With none resting, the first one takes the smaller of the frozen and the
-current max loss (`first_held_stop`), or the frozen one where no stop fits the current. A working entry's own leg is
+current max loss (`first_held_stop`), or the frozen one where no stop fits the current or where the current is a share
+of a balance that is unread or no finite number, which prices as 0. A working entry's own leg is
 not held and does not count as resting: it follows its entry. A leg that names its entry is told by that entry's row, one
 that names none (KuCoin, Hyperliquid) by `is_resting_entry_stop`. The hold outlives unread lists and, through
 `trade_memory` and `take_on_trades`, an account rebuilt on a new engine.
