@@ -914,32 +914,35 @@ pub(crate) fn decide_entry_stop_amend_strict(
         if !book.positions_loaded {
             return refuse_entry_stop(
                 StopEditRefusal::UnknownSize,
-                &refusal_message(Refusal::PositionsNotLoaded, None),
+                &refusal_message(Refusal::PositionsNotLoaded, None, false),
             );
         }
         if !valid_price(book.reference_price) || !conversion_ready(&book.ctx) {
             return refuse_entry_stop(
                 StopEditRefusal::NoPrice,
-                &refusal_message(Refusal::NoPrice, None),
+                &refusal_message(Refusal::NoPrice, None, false),
             );
         }
         if !costs_ready(&book.ctx, policy) {
             return refuse_entry_stop(
                 StopEditRefusal::InvalidFeeOrBuffer,
-                &refusal_message(Refusal::InvalidFeeOrBuffer, None),
+                &refusal_message(Refusal::InvalidFeeOrBuffer, None, false),
             );
         }
         let Some(position) = side_position(book, side) else {
             return refuse_entry_stop(
                 StopEditRefusal::UnknownSize,
-                &refusal_message(Refusal::UnknownSize, None),
+                &refusal_message(Refusal::UnknownSize, None, false),
             );
         };
         let model = model_trade(book, side, policy, &position, &ModelOptions::default());
         if let Some(unknown) = model.unknown {
             let entries = model.unknown_bracket_entries.as_deref();
             return with_entries(
-                refuse_entry_stop(unknown.into(), &refusal_message(unknown.into(), entries)),
+                refuse_entry_stop(
+                    unknown.into(),
+                    &refusal_message(unknown.into(), entries, false),
+                ),
                 entries,
             );
         }
@@ -1049,7 +1052,7 @@ pub(crate) fn decide_entry_stop_amend_strict(
     {
         return refuse_entry_stop(
             StopEditRefusal::OverRisked,
-            &refusal_message(Refusal::OverRisked, None),
+            &refusal_message(Refusal::OverRisked, None, false),
         );
     }
     refuse_entry_stop(
@@ -1228,7 +1231,7 @@ pub(crate) fn entry_stop_advice(
     candidate: &Candidate,
 ) -> Vec<UnknownBracketEntry> {
     let tick = book.ctx.market.precision.price;
-    if !valid_price(Some(tick)) {
+    if book.auto_stop_loss || !valid_price(Some(tick)) {
         return entries.to_vec();
     }
     entries

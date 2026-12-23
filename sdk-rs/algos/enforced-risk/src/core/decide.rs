@@ -130,6 +130,25 @@ pub(crate) fn refusal_base_text(reason: Refusal) -> &'static str {
     }
 }
 
+/// TS: AUTO_STOP_REFUSAL_TEXT. What replaces `refusal_base_text` where auto stop loss places the stops.
+pub(crate) fn auto_stop_refusal_text(reason: Refusal) -> Option<&'static str> {
+    match reason {
+        Refusal::NoStop => {
+            Some("Auto stop loss hasn't placed this trade's stop yet. Try again in a moment.")
+        }
+        Refusal::NotFullyStopped => Some(
+            "Auto stop loss is still covering the rest of the position. Try again in a moment.",
+        ),
+        Refusal::NeedsAttachedStop => {
+            Some("Every stop is sized, and auto stop loss can't give new size its own stop here.")
+        }
+        Refusal::RestingNeedsStop => {
+            Some("Auto stop loss can't attach its stop to this resting order yet.")
+        }
+        _ => None,
+    }
+}
+
 /// `x?.long` / `x?.short` of a per-side record.
 pub(crate) fn per_side(record: Option<&PerSide>, side: PositionSide) -> Option<f64> {
     record.and_then(|record| match side {
@@ -343,8 +362,17 @@ pub(crate) fn decide_with_bracket_only(
                 return corrected;
             };
             let advice = format!(
-                "A resting entry needs a stop loss strictly past its limit. {}",
-                refusal_text(refusal.reason, refusal.unknown_bracket_entries.as_deref())
+                "{}{}",
+                if book.auto_stop_loss {
+                    ""
+                } else {
+                    "A resting entry needs a stop loss strictly past its limit. "
+                },
+                refusal_text(
+                    refusal.reason,
+                    refusal.unknown_bracket_entries.as_deref(),
+                    book.auto_stop_loss
+                )
             );
             return BracketedDecision {
                 refusal_advice: Some(advice),
@@ -1093,6 +1121,9 @@ pub(crate) fn checked_entry_stop_add(
     entry: &UnknownBracketEntry,
 ) -> Option<f64> {
     // on `(book, book)` the strict path never admits an add to a stopless entry: only a proven replacement can
+    if book.auto_stop_loss {
+        return None;
+    }
     book.entry_stop_replacement_of.as_ref()?;
     let tick = book.ctx.market.precision.price;
     let row = book.orders.iter().find(|order| {
@@ -1220,6 +1251,8 @@ pub(crate) fn unbounded_trade_warning(
     let described = |entries: &[UnknownBracketEntry]| {
         listed(&entries.iter().map(describe_entry).collect::<Vec<_>>())
     };
+    let auto = book.auto_stop_loss;
+    let once_filled = plural(&resting, "it once it fills", "each one once it fills");
     let mut sentences: Vec<String> = Vec::new();
     if !resting.is_empty() {
         sentences.push(format!(
@@ -1252,10 +1285,22 @@ pub(crate) fn unbounded_trade_warning(
     }
     if !fills.is_empty() {
         sentences.push(format!(
-            "The {} {} may be left without a stop loss. To protect the trade, add a readable stop loss for the unprotected size.",
+            "The {} {} may be left without a stop loss. {}",
             plural(&fills, "fill", "fills"),
-            described(&fills)
+            described(&fills),
+            if auto {
+                format!(
+                    "Auto stop loss covers {} once the position updates.",
+                    plural(&fills, "it", "them")
+                )
+            } else {
+                "To protect the trade, add a readable stop loss for the unprotected size."
+                    .to_string()
+            }
         ));
+    }
+    if auto && !resting.is_empty() && stuck {
+        sentences.push(format!("Auto stop loss covers {once_filled}."));
     }
     if !resting.is_empty() && !stuck {
         let what = if alone {
@@ -1263,18 +1308,22 @@ pub(crate) fn unbounded_trade_warning(
         } else {
             format!("the resting {}", plural(&resting, "entry", "entries"))
         };
-        sentences.push(format!(
-            "{} {}{}.",
-            if alone {
-                "To protect the trade, cancel"
-            } else {
-                "Cancel"
-            },
-            what,
-            add
-        ));
+        sentences.push(if auto {
+            format!("Cancel {what}, or wait: auto stop loss covers {once_filled}.")
+        } else {
+            format!(
+                "{} {}{}.",
+                if alone {
+                    "To protect the trade, cancel"
+                } else {
+                    "Cancel"
+                },
+                what,
+                add
+            )
+        });
     }
-    if stuck && fills.is_empty() {
+    if !auto && stuck && fills.is_empty() {
         sentences.push(stop_only);
     }
     let entries: Vec<UnknownBracketEntry> = resting
@@ -1288,8 +1337,17 @@ pub(crate) fn unbounded_trade_warning(
             entries: entries.clone(),
             preceding: None,
             cancellable: stuck.then_some(Literal),
+            auto_stop: auto.then_some(Literal),
         }),
-        format!("The trade is still unbounded. {}", sentences.join(" ")),
+        format!(
+            "{}{}",
+            if auto {
+                ""
+            } else {
+                "The trade is still unbounded. "
+            },
+            sentences.join(" ")
+        ),
     );
     Some(Warning {
         message: message.message,
@@ -1398,7 +1456,22 @@ pub fn beyond_unknown_message(entries: Option<&[UnknownBracketEntry]>) -> String
 }
 
 /// TS: refusalMessage (`reason: ModelUnknown | EnforcedRiskRefusal`; pass a `ModelUnknown` via `into()`).
-pub(crate) fn refusal_message(reason: Refusal, entries: Option<&[UnknownBracketEntry]>) -> Message {
+/// `auto_stop_loss` is the book's: only the reasons `auto_stop_refusal_text` words read differently.
+pub(crate) fn refusal_message(
+    reason: Refusal,
+    entries: Option<&[UnknownBracketEntry]>,
+    auto_stop_loss: bool,
+) -> Message {
+    if let Some(text) = auto_stop_refusal_text(reason).filter(|_| auto_stop_loss) {
+        return risk_message(
+            MessageInfo::RiskReason(RiskReasonParams {
+                reason,
+                entries: None,
+                auto_stop: Some(Literal),
+            }),
+            text.to_string(),
+        );
+    }
     let named = entries.filter(|entries| !entries.is_empty());
     let text = match reason {
         Refusal::UnknownBracket => unknown_bracket_message(entries),
@@ -1409,14 +1482,19 @@ pub(crate) fn refusal_message(reason: Refusal, entries: Option<&[UnknownBracketE
         MessageInfo::RiskReason(RiskReasonParams {
             reason,
             entries: named.map(<[UnknownBracketEntry]>::to_vec),
+            auto_stop: None,
         }),
         text,
     )
 }
 
 /// TS: refusalText.
-pub(crate) fn refusal_text(reason: Refusal, entries: Option<&[UnknownBracketEntry]>) -> String {
-    refusal_message(reason, entries).message
+pub(crate) fn refusal_text(
+    reason: Refusal,
+    entries: Option<&[UnknownBracketEntry]>,
+    auto_stop_loss: bool,
+) -> String {
+    refusal_message(reason, entries, auto_stop_loss).message
 }
 
 /// TS: sizeText (`${Number(size.toPrecision(12))}`).
@@ -1502,7 +1580,8 @@ pub(crate) fn resting_needs_stop_advice(book: &Book, candidate: &Candidate) -> M
             text,
         );
     };
-    let stop = if market.reason == Refusal::NeedsAttachedStop {
+    // under auto stop loss the trader is never offered a stop to add
+    let stop = if market.reason == Refusal::NeedsAttachedStop && !book.auto_stop_loss {
         covering_whole_stop(book, side_of_order(candidate.side))
     } else {
         None
@@ -1534,7 +1613,11 @@ pub(crate) fn resting_needs_stop_advice(book: &Book, candidate: &Candidate) -> M
         }
     }
     let why = match &market_result.refusal_advice {
-        None => refusal_message(market.reason, market.unknown_bracket_entries.as_deref()),
+        None => refusal_message(
+            market.reason,
+            market.unknown_bracket_entries.as_deref(),
+            book.auto_stop_loss,
+        ),
         Some(advice) => risk_message(
             MessageInfo::CheckedAdvice(CheckedAdviceParams::default()),
             advice.clone(),
@@ -1556,6 +1639,7 @@ pub(crate) fn opening_refusal_message(
     blocker_advice: Option<&Message>,
     checked_advice: Option<&str>,
     holds_position: bool,
+    auto_stop_loss: bool,
 ) -> Message {
     let (reducing_size, refuse) = match decision {
         Decision::Cap(cap) => (cap.reducing_size, None),
@@ -1577,16 +1661,21 @@ pub(crate) fn opening_refusal_message(
             (Refusal::RestingNeedsStop, _, Some(resting)) => risk_message(
                 MessageInfo::RestingOrderUnsupported(AdviceParams {
                     advice: Box::new(resting.message_info.clone()),
+                    auto_stop: auto_stop_loss.then_some(Literal),
                 }),
                 format!(
                     "{} {}",
-                    refusal_base_text(Refusal::RestingNeedsStop),
+                    refusal_text(Refusal::RestingNeedsStop, None, auto_stop_loss),
                     resting.message
                 ),
             ),
-            _ => refusal_message(refuse.reason, refuse.unknown_bracket_entries.as_deref()),
+            _ => refusal_message(
+                refuse.reason,
+                refuse.unknown_bracket_entries.as_deref(),
+                auto_stop_loss,
+            ),
         },
-        _ => refusal_message(Refusal::NoStop, None),
+        _ => refusal_message(Refusal::NoStop, None, auto_stop_loss),
     };
     let checked = match checked_advice {
         Some(advice) if advice != standard.message => {
@@ -1616,6 +1705,7 @@ pub(crate) fn opening_refusal_message(
                     entries: warning.entries.clone(),
                     preceding: Some(Box::new(checked.message_info.clone())),
                     cancellable,
+                    auto_stop: auto_stop_loss.then_some(Literal),
                 }),
                 format!("{} {}", checked.message, warning.message),
             )
@@ -1868,7 +1958,7 @@ pub(crate) fn checked_opening_advice(
             .collect();
         checked.extend(entries.iter().filter(|entry| entry.filled).cloned());
         return Some(CheckedAdvice {
-            message: refusal_text(decision.reason, Some(&checked)),
+            message: refusal_text(decision.reason, Some(&checked), book.auto_stop_loss),
             entries: Some(checked),
         });
     }
@@ -1917,7 +2007,7 @@ pub(crate) fn checked_opening_advice(
             "Only {} fits within the max loss.",
             js_number_string(cap.available_size)
         ),
-        Decision::Refuse(refuse) => refusal_text(refuse.reason, None),
+        Decision::Refuse(refuse) => refusal_text(refuse.reason, None, book.auto_stop_loss),
         _ => String::new(),
     };
     let unknown = decision.reason == Refusal::UnknownBracket;
@@ -2212,7 +2302,11 @@ pub(crate) fn opening_blocker_advice(
         let projected = without_cancelled_remainders(book, &to_cancel);
         if admits(&projected) {
             return Some(BlockerAdvice {
-                message: refusal_message(Refusal::BeyondLastStop, Some(&repairs)),
+                message: refusal_message(
+                    Refusal::BeyondLastStop,
+                    Some(&repairs),
+                    book.auto_stop_loss,
+                ),
                 cancel: Some(repairs),
                 repair: false,
             });
@@ -2291,6 +2385,7 @@ pub fn enforce_opening_risk(book: &Book, candidate: &Candidate, mode: GateMode) 
             result.blocker_advice.as_ref(),
             result.refusal_advice.as_deref(),
             holds_position_on(book, opening_side),
+            book.auto_stop_loss,
         );
         Outcome::NotSent(NotSentOutcome {
             send: Literal,

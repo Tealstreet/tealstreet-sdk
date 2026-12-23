@@ -188,6 +188,7 @@ pub fn book(orders: &[Rc<Order>], max_loss: MaxLoss) -> Book {
         reservation_of: None,
         frozen_max_loss: None,
         auto_stop_max_adverse_move_bps: None,
+        auto_stop_loss: false,
     }
 }
 

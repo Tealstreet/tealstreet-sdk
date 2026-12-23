@@ -348,6 +348,7 @@ export const genBook = (rng: Rng, scene: Scene = genScene(rng)): BookSpec => {
     ...(extraEntries.length > 0 ? { extraEntries } : {}),
     ...(rng.chance(0.2) ? { frozenMaxLoss: sideRecord(1, () => rng.pick([5, 50, 200, -1])) } : {}),
     ...(rng.chance(0.15) ? { autoStopMaxAdverseMoveBps: sideRecord(1, () => rng.pick([100, 500, 2000, 0])) } : {}),
+    ...(rng.chance(0.4) ? { autoStopLoss: true } : {}),
     hooks: hooks as BookSpec['hooks'],
   };
   return rng.chance(0.45) ? tidy(rng, scene, spec) : spec;
