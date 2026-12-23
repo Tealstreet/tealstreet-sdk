@@ -1,6 +1,7 @@
 //! Ports of `enforcedRiskAutoStop.test.ts` (state) and the ownership rules the maintainer tests
 //! pin; each test names the TS test it ports.
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use serde_json::json;
@@ -382,7 +383,12 @@ fn forgets_frozen_records_of_symbols_outside_the_live_set() {
             false,
         );
     }
-    state.forget_frozen_max_loss_beyond(ACCOUNT, &[SYMBOL.to_owned()].into_iter().collect());
+    state.forget_frozen_max_loss_beyond(
+        ACCOUNT,
+        &[SYMBOL.to_owned()].into_iter().collect(),
+        true,
+        &|_, _| false,
+    );
     assert_eq!(
         state
             .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false)
@@ -395,6 +401,39 @@ fn forgets_frozen_records_of_symbols_outside_the_live_set() {
             .long,
         None
     );
+}
+
+// TS (TEAL-633): with positions unproven only resting records go, and `keeps` holds an opening's side
+#[test]
+fn forgets_only_resting_records_while_positions_are_unproven() {
+    let max_loss = percent(1.0);
+    for (proven, keeps_short, long, short) in [
+        (false, false, Some(100.0), None),
+        (false, true, Some(100.0), Some(60.0)),
+        (true, true, None, Some(60.0)),
+        (true, false, None, None),
+    ] {
+        let mut state = state();
+        for (side, trade, value) in [
+            (PositionSide::Long, AutoStopTradeState::Open, 100.0),
+            (PositionSide::Short, AutoStopTradeState::Resting, 60.0),
+        ] {
+            state.note_auto_stop_trade(
+                ACCOUNT,
+                SYMBOL,
+                side,
+                Some(trade),
+                &max_loss,
+                Some(value),
+                false,
+            );
+        }
+        state.forget_frozen_max_loss_beyond(ACCOUNT, &BTreeSet::new(), proven, &|_, side| {
+            keeps_short && side == PositionSide::Short
+        });
+        let left = state.frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, true);
+        assert_eq!((left.long, left.short), (long, short));
+    }
 }
 
 // TS: "hands the slot to the trader by id, and only on the trader's account"
