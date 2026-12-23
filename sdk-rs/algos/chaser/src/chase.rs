@@ -157,6 +157,9 @@ struct State {
     stop_reason: String,
     current: Vec<String>,
     orders_released: bool,
+    /// The orders it let go: a hosted nuke names them, and never cancels them again.
+    #[cfg(not(target_arch = "wasm32"))]
+    released: Vec<String>,
     /// A nuke or disposal is settling this chase, so a halt no longer lets its orders go.
     taken_over: bool,
     ever: Vec<String>,
@@ -527,7 +530,23 @@ impl Chase {
     pub fn release_orders(&self) {
         let mut state = self.state.borrow_mut();
         state.orders_released = !state.taken_over;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let released = std::mem::take(&mut state.current);
+            state.released.extend(released);
+        }
+        #[cfg(target_arch = "wasm32")]
         state.current.clear();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn take_released(&self) -> Vec<String> {
+        std::mem::take(&mut self.state.borrow_mut().released)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn placement_unknown(&self) -> bool {
+        self.state.borrow().placement_unknown
     }
 
     /// A nuke or disposal settles this chase, an order still on its way included.

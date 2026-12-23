@@ -2367,7 +2367,8 @@ pub(crate) async fn run_with_identity(
                         };
                         let audit = match &outcome {
                             // The browser's own reply carries this as a warning.
-                            Ok(done) if mode == "algos" && done["warning"].is_string() => done["warning"].clone(),
+                            Ok(done) if mode == "algos" && done["warning"].is_string() =>
+                                safe_cex_engine::diagnostic::scrub(done["warning"].as_str().unwrap_or_default()).into(),
                             Ok(_) => Value::from("ok"),
                             Err(error) => error["message"].clone(),
                         };

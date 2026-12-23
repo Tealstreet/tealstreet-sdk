@@ -236,7 +236,7 @@ unconfirmed. A lost row's refusal is always unconfirmed. Never resent.
 
 An Unknown halt still issues no write (#3355 above). A chase slice it halts with an order on
 its way stays in the chaser book until that placement answers, and the order is then named; a
-nuke or disposal settling that chase cancels it instead (TEAL-1066). For direct slices, the halt names each
+nuke or disposal settling that chase cancels it instead, disposal only until its deadline (TEAL-1066). For direct slices, the halt names each
 resting slice by side, size, price and order id, as do a refused restore and an
 owner change, which may not write for another owner.
 A limit slice whose placement answers after an owner change is named the same

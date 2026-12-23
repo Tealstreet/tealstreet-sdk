@@ -1904,8 +1904,12 @@ impl ChaserBook {
         let cleanup = chase.cleanup.borrow().clone();
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(cleanup) = cleanup {
+            let released = chase.take_released();
+            for id in released.iter().filter(|id| !self.known_closed(&chase, id)) {
+                cleanup.note_left_open(&self.order_symbol(&chase, id), Some(id));
+            }
             // A placement the exchange never confirmed, or an order an earlier stop left open.
-            if chase.order_may_be_open() {
+            if chase.placement_unknown() || (chase.order_may_be_open() && released.is_empty()) {
                 cleanup.note_left_open(&chase.options.symbol, None);
             }
             let (chase, cleanup) = (&chase, &cleanup);

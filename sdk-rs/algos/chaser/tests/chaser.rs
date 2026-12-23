@@ -1774,6 +1774,36 @@ async fn a_halted_chases_order_on_its_way_is_cancelled_by_a_nuke_or_disposal() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_nuke_names_an_order_whose_cancel_was_already_unknown_and_never_resends_it() {
+    local(async {
+        let port = FakePort::new("bybit");
+        port.accept_placements();
+        let cx = AlgoCx::new(port.clone(), Scope::new());
+        let factory = ChaserFactory::new(cx.clone());
+        let book = factory.book();
+        let options = serde_json::json!({"symbol":"BTCUSDT","size":1,"side":"buy",
+            "maxAttempts":10,"twapId":"t1"});
+        let mut options: safe_cex_chaser::ChaserOptions = serde_json::from_value(options).unwrap();
+        options.twap_id = Some("t1".into());
+        book.start_with_id("slice".into(), options).unwrap();
+        settle(1100).await;
+        cancels_fail_until(&port, VenueError::new("lost").outcome(Outcome::Unknown));
+        // The stopped slice is still reading its final fills when the nuke arrives.
+        port.query_answer_ms.set(3_000);
+        book.remove("slice");
+        settle(100).await;
+        assert_eq!(port.cancels(), ["o1"]);
+        let cleanup = Rc::new(safe_cex_algos::cleanup::NukeCleanup::new(port.clone()));
+        book.stop_for_hosted_nuke("nuked", &cleanup).await;
+        assert_eq!(port.cancels(), ["o1"], "an unknown cancel is never resent");
+        let left = cleanup.left_open();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0].id.as_deref(), Some("o1"));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_halted_chase_names_the_order_that_lands_afterwards_and_leaves_it() {
     local(async {
         let port = FakePort::new("bybit");

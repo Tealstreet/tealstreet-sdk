@@ -2173,8 +2173,9 @@ notice names its orders too. An accepted symbol cancel afterwards counts as proo
 where it misses unseen orders. A TWAP whose own outcome is unknown lets its chase slices'
 orders go without a write (#3355), but not once a nuke or disposal is settling those chases
 (`Chase::take_over`, TEAL-1066): an order still on its way is then cancelled when it lands.
+Disposal waits only for its 10-second deadline, so an order landing after that can stay open.
 A chase let go before the nuke stays in the book until its placement answers, so the nuke
-finds it too; with no nuke, the order that lands is named and left. `stopAlgos` settles unknown with the same words; the legacy
+finds it too; an order whose cancel was already unknown is named, not cancelled again. With no nuke, the order that lands is named and left. `stopAlgos` settles unknown with the same words; the legacy
 reply, whose browser goes on to cancel, carries them as `warning`, and its audit line
 records those words instead of `ok`.
 
