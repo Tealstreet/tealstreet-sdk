@@ -66,6 +66,14 @@ pub trait AccountPort {
             )
         })
     }
+    /// A stopped algo's cancel of orders it placed itself. `reduces` names the symbol whose
+    /// position they can only reduce. A port with a time limit may still send the ones that
+    /// only remove risk after it (TEAL-1034).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cancel_own_orders(&self, command: Command, reduces: Option<&str>) -> CommandFuture {
+        let _ = reduces;
+        self.command(command)
+    }
     /// The venue's capability record: which cancel and amend forms it accepts.
     fn capabilities(&self) -> Capabilities;
     /// A wire reply to the client that started the algo, under an existing op
