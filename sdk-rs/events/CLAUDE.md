@@ -53,12 +53,27 @@ implementations, so nothing restates these types by hand.
   `host_notify::notification_id` calls it, the hub mints `hostLost` with it,
   and the router reproduces its pinned test vector in TypeScript.
 - **`validate` is the one check**: producers run it before sending, the hub at
-  ingest. It admits the router's 512-byte owner and every venue spelling the
+  ingest. It admits the router's owner of 512 UTF-16 units and every venue spelling the
   gateway accepts today (`lighter-robinhood`). A reason code is camelCase
   with at most three digits and a letter outside a-f, so an id cannot pass as one. `WidgetClientFrame::validate` is
   the same for the device frames: the gateway runs it, not a check of its own.
 - **`sum_upnl` is the one summing rule** for rows and accounts: one currency,
   or the USD stablecoin class reported as `USD`; anything else is null.
+- **The event link's frames are here too** (§7, §8): `BoxFrame` (`hello`,
+  `events`, `state`, `gap`) and `HubFrame` (`ack`, `interest`, `slow`; any other
+  type parses as `Unknown`, which the box ignores). Box and hub only, so no
+  TypeScript; `tests/link.rs` pins every spelling. `interest` names its owner,
+  an account digest or `*`, one state kind, `cadenceMs`, `t1` and `leaseMs` (0
+  withdraws); naming both selectors, neither, or a selector as null does not
+  parse. A link
+  `state {envelope}` must carry `stream`, and a per-account one its `epoch`
+  (`box:boot:n`, `valid_epoch`) and a non-null `ownerEpoch` (missing reads
+  null). The structured epoch binds only box-made link frames
+  (`state`, `gap`, an `events` batch); a v1 envelope elsewhere keeps any id
+  as its epoch, as NX's fixtures send. An `events` batch skips kinds this build does not
+  know rather than refusing their siblings (§6.6). A gap's
+  `id` hashes owner, account, epoch, `fromSeq` and its revision
+  (`LinkGap::new`). Frame `Debug` prints no owner and no amount.
 - **Restated enums, each pinned.** The gateway's copy needs nothing from this
   workspace, so four enums restate another crate's and a test pins each in both
   directions (a variant added or removed on either side fails to compile, a

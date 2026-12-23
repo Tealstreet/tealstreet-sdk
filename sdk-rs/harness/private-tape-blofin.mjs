@@ -12,6 +12,7 @@ const PRIVATE = 'wss://openapi.blofin.com/ws/private';
 // Anchor signing and TS fallback fill timestamps to the authored history window.
 const records = [{ t: 0, type: 'meta', private: true, epoch: 1700000000000 }];
 const ok = (data) => ({ code: '0', msg: 'success', data });
+// Live BloFin echoes each placement's clientOrderId (2026-12-22); `<sent>` stands for a minted one.
 const http = (method, path, query, data, requestBody) =>
   records.push({
     t: 0,
@@ -171,7 +172,7 @@ command({
     },
   ],
 });
-http('POST', '/api/v1/trade/batch-orders', '', ok([{ orderId: '300', code: '0', msg: 'Order placed' }]), [
+http('POST', '/api/v1/trade/batch-orders', '', ok([{ orderId: '300', clientOrderId: 'b3cdedc0a20880baCaller123', code: '0', msg: 'Order placed' }]), [
   {
     instId: 'BTC-USDT',
     marginMode: 'cross',
@@ -211,7 +212,7 @@ command({
     { symbol: 'BTCUSDT', type: 'limit', side: 'buy', amount: 2, price: 59000, takeProfit: 65000, stopLoss: 55000 },
   ],
 });
-http('POST', '/api/v1/trade/batch-orders', '', ok([{ orderId: '301', code: '0', msg: 'success' }]), [
+http('POST', '/api/v1/trade/batch-orders', '', ok([{ orderId: '301', clientOrderId: '<sent>', code: '0', msg: 'success' }]), [
   {
     instId: 'BTC-USDT',
     marginMode: 'cross',
@@ -232,7 +233,7 @@ command({
   op: 'placeOrders',
   orders: [{ symbol: 'BTCUSDT', type: 'stop_market', side: 'sell', amount: 0.2, price: 55000 }],
 });
-http('POST', '/api/v1/trade/order-tpsl', '', ok({ tpslId: '700', code: '0', msg: null }), {
+http('POST', '/api/v1/trade/order-tpsl', '', ok({ tpslId: '700', clientOrderId: '<sent>', code: '0', msg: null }), {
   instId: 'BTC-USDT',
   marginMode: 'cross',
   positionSide: 'net',
@@ -241,7 +242,11 @@ http('POST', '/api/v1/trade/order-tpsl', '', ok({ tpslId: '700', code: '0', msg:
   reduceOnly: 'true',
   slTriggerPrice: '55000',
   slOrderPrice: '-1',
+  slTriggerPriceType: 'mark',
 });
+// The frozen TypeScript reference still leaves the stop on Last.
+const stopPlacement = records.at(-1);
+stopPlacement.tsRequestBody = { ...stopPlacement.requestBody, slTriggerPriceType: 'last' };
 ws(PRIVATE, {
   arg: { channel: 'orders-algo' },
   data: [
@@ -254,6 +259,7 @@ ws(PRIVATE, {
       marginMode: 'cross',
       size: '0.2',
       slTriggerPrice: '55000',
+      slTriggerPriceType: 'mark',
       // Documented inactive sibling fields may be null in native TPSL rows.
       tpTriggerPrice: null,
       tpOrderPrice: null,
@@ -338,6 +344,7 @@ ws(PRIVATE, {
       marginMode: 'cross',
       size: '0.2',
       slTriggerPrice: '55000',
+      slTriggerPriceType: 'mark',
       state: 'canceled',
     },
     { ...conditional, state: 'canceled' },

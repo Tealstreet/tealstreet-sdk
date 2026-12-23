@@ -566,9 +566,11 @@ fn queued_leverage_uses_margin_mode_from_preceding_command() {
     assert_eq!(b["action"]["leverage"], 5);
     assert!(!second.body.as_ref().unwrap().contains("5.0"));
 }
+// TEAL-950: the (50, approved 30) row used to place without a builder; every
+// configured pair now rides the order and Hyperliquid enforces the approved rate.
 #[test]
-fn configured_builder_pair_requires_the_configured_approval_rate() {
-    for (fee, expected) in [(30, true), (50, false)] {
+fn configured_builder_pair_rides_every_order_whatever_the_approved_rate() {
+    for fee in [30, 50] {
         let (mut e, _) = ready_custom(
             "disabled",
             false,
@@ -589,11 +591,64 @@ fn configured_builder_pair_requires_the_configured_approval_rate() {
         );
         let r = write(&mut e);
         let b = body(&r);
-        assert_eq!(!b["action"]["builder"].is_null(), expected);
-        if expected {
-            assert_eq!(b["action"]["builder"]["f"], fee);
-        }
+        assert_eq!(b["action"]["builder"]["f"], fee, "{b}");
     }
+}
+
+/// TEAL-950: an account with no current approval (added before the add-account
+/// gate, revoked later, or never approved from the CLI) still carries the builder,
+/// so Hyperliquid refuses the order instead of filling it fee-free.
+#[test]
+fn an_account_without_a_current_approval_still_carries_the_builder() {
+    // "0": never approved or revoked; "5": approved below the 1 bp rate; "x": unreadable.
+    for approval in ["0", "5", "x"] {
+        let (mut e, _) = ready_custom("disabled", false, None, approval);
+        e.handle(
+            2000.0,
+            Event::Command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![opts(
+                    r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1}"#,
+                )],
+            }),
+        );
+        // `write` advances only 334 ms: no placement waits on an approval read.
+        let b = body(&write(&mut e));
+        assert_eq!(b["action"]["builder"]["f"], 10, "{approval}: {b}");
+        assert_eq!(
+            b["action"]["builder"]["b"], "0xea629e1e8534b82f704a818643f2daf38cb7fd4d",
+            "{approval}"
+        );
+    }
+}
+
+/// Mainnet reply, 2026-12-21, for an order naming a builder the user has not approved.
+#[test]
+fn the_venue_refusing_an_unapproved_builder_fails_the_order_with_its_text() {
+    let (mut e, _) = ready_custom("disabled", false, None, "0");
+    e.handle(
+        2000.0,
+        Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![opts(
+                r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1}"#,
+            )],
+        }),
+    );
+    let r = write(&mut e);
+    reply(
+        &mut e,
+        &r,
+        200,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Builder fee has not been approved."}]}}}"#,
+    );
+    let [error] = failures(&mut e).try_into().unwrap();
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Rejected));
+    assert!(
+        error.message.contains("Builder fee has not been approved."),
+        "{}",
+        error.message
+    );
 }
 
 /// Off case: `bracket_honors_caller_id_and_mints_unique_leg_ids` (default builder, `f` 10).
@@ -1748,7 +1803,7 @@ fn market_entry_attaches_its_legs_under_normal_tpsl() {
         assert_eq!(wires.len(), 3, "{side}");
         assert_eq!(wires[0]["c"], CLOID);
         assert_eq!(wires[0]["p"], parent_p);
-        assert_eq!(wires[0]["t"]["limit"]["tif"], "Gtc");
+        assert_eq!(wires[0]["t"]["limit"]["tif"], "Ioc");
         assert_eq!(wires[0]["r"], false);
         for (wire, (kind, trigger)) in wires[1..].iter().zip([("sl", "80"), ("tp", "120")]) {
             assert_eq!(wire["a"], wires[0]["a"]);

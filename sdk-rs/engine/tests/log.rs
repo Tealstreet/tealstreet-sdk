@@ -293,6 +293,34 @@ fn connected(engine: &mut Engine<Logger>, role: &str) -> SocketId {
     }
 }
 
+/// TEAL-933, on a venue that drives its own sockets.
+#[test]
+fn only_a_private_close_marks_loaded_orders_stale() {
+    let mut engine = engine();
+    let public = connected(&mut engine, "public");
+    let private = connected(&mut engine, "private");
+    engine.handle(0., Event::WsOpened { socket: private });
+    engine.store_mut().set_orders(Vec::new());
+    let close = |socket| Event::WsClosed { socket, code: 1006 };
+    engine.handle(0., close(public));
+    assert!(!engine.store().loaded().orders_stale);
+    engine.handle(0., close(private));
+    assert!(engine.store().loaded().orders_stale);
+    engine.store_mut().set_orders(Vec::new());
+
+    let reopened = connected(&mut engine, "private");
+    assert!(!engine.store().loaded().orders_stale);
+    engine.handle(0., Event::WsOpened { socket: reopened });
+    assert!(engine.store().loaded().orders_stale);
+    engine.store_mut().set_orders(Vec::new());
+
+    send(&mut engine, &format!("close:{}", reopened.0));
+    assert!(
+        engine.store().loaded().orders_stale,
+        "a close the engine asked for hides changes too"
+    );
+}
+
 #[test]
 fn reconnects_count_a_role_reopened_after_a_close_never_a_first_or_parallel_connect() {
     let mut engine = engine();

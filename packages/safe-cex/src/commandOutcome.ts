@@ -216,6 +216,12 @@ export const deserializeCommandError = (value: unknown): Error & SerializedComma
   return Object.assign(new Error(details.message), details);
 };
 
+export const isPhemexTradingCapacityRefusal = (value: unknown): value is Error => {
+  if (!(value instanceof Error)) return false;
+  const { causeCode, kind, outcome } = value as Error & Partial<SerializedCommandError>;
+  return causeCode === 'PHEMEX_TRADING_CAPACITY' && kind === 'rateLimited' && outcome === 'notSent';
+};
+
 const isOrderIdentityReceipt = (value: unknown): value is OrderIdentityReceipt => {
   if (value === null || typeof value !== 'object') return false;
   const row = value as Record<string, unknown>;
@@ -335,6 +341,8 @@ export const engineEventClassified = (event: {
 const ERROR_CAUSES: readonly string[] = [
   'UNSUPPORTED_VENUE_ROUTE',
   'ORDER_GONE',
+  'STALE_NONCE',
+  'ORDER_FENCED',
   'PROTECTIVE_AMEND_REFUSED',
   'REDUCE_ONLY_NO_POSITION',
   'POST_ONLY_WOULD_TAKE',
