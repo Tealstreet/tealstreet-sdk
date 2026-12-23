@@ -1,6 +1,6 @@
 //! What a command of several requests can say about all of them.
 use crate::message_of;
-use safe_cex_engine::bracket_link::UNCONFIRMED_ORDER;
+use safe_cex_engine::error::UNCONFIRMED_ORDER;
 use serde_json::{Map, Value, json};
 
 /// What one error proves about its call: `notSent` and `rejected` only when no part of it
