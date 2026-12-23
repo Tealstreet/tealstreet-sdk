@@ -332,7 +332,7 @@ const BUILDER_UNAPPROVED: &str = "Builder fee has not been approved.";
 const BUILDER_UNCONFIRMED: &str =
     "the builder fee approval is not confirmed; approve the builder fee, then retry";
 /// Hyperliquid refuses an order worth less than this.
-const MIN_ORDER_VALUE: f64 = 10.0;
+pub(crate) const MIN_ORDER_VALUE: f64 = 10.0;
 /// Batched order actions weigh `1 + floor(n / 40)`, so 40 orders still cost one request.
 /// https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits
 const MAX_BATCH: usize = 40;

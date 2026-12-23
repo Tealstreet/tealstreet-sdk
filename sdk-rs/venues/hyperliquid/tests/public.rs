@@ -1032,3 +1032,11 @@ fn unchanged_fast_context_exports_its_real_receipt_time_for_shared_accounts() {
     assert_eq!(times[2], 8_000.);
     assert_eq!(source.store().ticker("BTC-PERP").unwrap().mark, 97_500.5);
 }
+
+#[test]
+fn the_minimum_order_value_reaches_the_order_minimum() {
+    let (e, _) = start();
+    let market = e.store().market("BTC-PERP").unwrap();
+    let minimum = e.order_minimum(market, safe_cex_engine::model::OrderType::Market);
+    assert_eq!(minimum.value, 10.0);
+}

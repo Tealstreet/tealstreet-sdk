@@ -14,6 +14,10 @@ pub struct OrderMinimum {
     pub amount: f64,
     /// Order amounts count contracts rather than the market's base currency.
     pub contracts: bool,
+    /// The smallest order value the venue publishes, in quote currency; 0 when it
+    /// publishes none. The engine does not refuse on it (the venue prices the order
+    /// itself): it is for algo start gates, through [`Self::required`] (TEAL-121).
+    pub value: f64,
 }
 
 impl OrderMinimum {
@@ -23,6 +27,38 @@ impl OrderMinimum {
             step: market.precision.amount,
             amount: market.limits.amount.min,
             contracts: market.is_inverse == Some(true),
+            value: 0.0,
+        }
+    }
+
+    /// The smallest order the venue takes at `price`, in order-amount units: the largest
+    /// of the step, the amount minimum and the value minimum. Venues let small positions
+    /// close below the value minimum, so a `reduce_only` order is not held to it.
+    pub fn required(&self, market: &Market, price: f64, reduce_only: bool) -> f64 {
+        let worth = if reduce_only {
+            0.0
+        } else {
+            self.amount_at(market, price)
+        };
+        self.step.max(self.amount).max(worth)
+    }
+
+    /// The smallest size worth [`Self::value`] at `price`, in order-amount units; 0
+    /// when the venue publishes no value minimum or the price is unknown.
+    fn amount_at(&self, market: &Market, price: f64) -> f64 {
+        // An inverse contract is worth its fixed quote value at any price.
+        let unit = if market.is_inverse == Some(true) {
+            per_contract(market, 1.0)
+        } else if self.contracts {
+            per_contract(market, 1.0) / price
+        } else {
+            1.0 / price
+        };
+        let amount = self.value * unit;
+        if amount.is_finite() && amount > 0.0 {
+            amount
+        } else {
+            0.0
         }
     }
 
@@ -385,6 +421,43 @@ mod tests {
                 "Order size 0.4 contracts is below MEXC's smallest order step of 1 contract (0.0001 BTC)."
             )
         );
+    }
+
+    #[test]
+    fn a_value_minimum_becomes_an_amount_at_the_price() {
+        let five = |m: &Market| OrderMinimum {
+            value: 5.0,
+            ..OrderMinimum::of_market(m)
+        };
+        let mut m = market(0.001, 0.001);
+        assert_eq!(five(&m).amount_at(&m, 100.0), 0.05);
+        assert_eq!(OrderMinimum::of_market(&m).amount_at(&m, 100.0), 0.0);
+        assert_eq!(five(&m).required(&m, 100.0, false), 0.05);
+        assert_eq!(five(&m).required(&m, 100.0, true), 0.001, "closing");
+        assert_eq!(five(&m).required(&m, 1e6, false), 0.001, "amount binds");
+        for unknown in [0.0, f64::NAN, -1.0] {
+            assert_eq!(five(&m).amount_at(&m, unknown), 0.0, "{unknown}");
+        }
+        // A contract is worth `contract_size` base; an inverse one, that much quote.
+        m.contract_size = Some(10.0);
+        let contracts = OrderMinimum {
+            value: 5.0,
+            ..OrderMinimum::of_contract_market(&m)
+        };
+        assert_eq!(contracts.amount_at(&m, 0.5), 1.0);
+        m.is_inverse = Some(true);
+        m.contract_size = None;
+        assert_eq!(five(&m).amount_at(&m, 100_000.0), 5.0);
+    }
+
+    #[test]
+    fn the_engine_does_not_refuse_on_value() {
+        let m = market(0.001, 0.001);
+        let minimum = OrderMinimum {
+            value: 1e9,
+            ..OrderMinimum::of_market(&m)
+        };
+        assert_eq!(refusal(&m, minimum, 0.001, false, None), None);
     }
 
     #[test]
