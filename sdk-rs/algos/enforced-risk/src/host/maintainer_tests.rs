@@ -1589,7 +1589,7 @@ fn never_moves_a_stop_another_session_disowned() {
 
 // TS: "names the stop-limit when a market stop in its place would fit"
 #[test]
-fn names_an_own_stop_limit_the_core_cannot_price() {
+fn names_an_own_stop_limit_a_market_stop_would_replace() {
     let mut world = World::new();
     world.set_orders(vec![Order {
         extra: Some(OrderExtra {
@@ -1598,24 +1598,12 @@ fn names_an_own_stop_limit_the_core_cannot_price() {
         }),
         ..stop("sl", 57_000.0)
     }]);
-    *world.pricing.answer.borrow_mut() = Some(Box::new(|book: &Book| {
-        if book.orders.iter().any(|o| {
-            o.extra
-                .as_ref()
-                .is_some_and(|e| e.conditional_order_price.is_some())
-        }) {
-            AutoStopOrRefused::None(crate::types::AutoStopNone {
-                reason: AutoStopNoneReason::Unknown,
-                blocked_by: None,
-                min_stop_distance_percent: None,
-            })
-        } else {
-            AutoStopOrRefused::Price(AutoStopAt {
-                price: 58_000.0,
-                clamped_by_liquidation: false,
-                clamped_by_venue_band: false,
-            })
-        }
+    *world.pricing.answer.borrow_mut() = Some(Box::new(|_: &Book| {
+        AutoStopOrRefused::None(crate::types::AutoStopNone {
+            reason: AutoStopNoneReason::StopLimit,
+            blocked_by: None,
+            min_stop_distance_percent: None,
+        })
     }));
     world.pass();
     assert!(world.sent.is_empty());
@@ -1636,14 +1624,9 @@ fn never_names_the_stop_limit_of_a_trade_past_its_max_loss() {
         }),
         ..stop("sl", 57_000.0)
     }]);
-    *world.pricing.answer.borrow_mut() = Some(Box::new(|book: &Book| {
-        let reason = if book.orders.iter().any(|o| o.extra.is_some()) {
-            AutoStopNoneReason::Unknown
-        } else {
-            AutoStopNoneReason::PastMaxLoss
-        };
+    *world.pricing.answer.borrow_mut() = Some(Box::new(|_: &Book| {
         AutoStopOrRefused::None(crate::types::AutoStopNone {
-            reason,
+            reason: AutoStopNoneReason::PastMaxLoss,
             blocked_by: None,
             min_stop_distance_percent: None,
         })

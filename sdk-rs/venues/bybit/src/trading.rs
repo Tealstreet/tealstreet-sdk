@@ -1432,7 +1432,9 @@ impl BybitLinear {
         amount: Option<f64>,
     ) -> Result<Job, VenueError> {
         if order.status != OrderStatus::Open {
-            return Err("Only an open Partial position stop can be amended".into());
+            return Err(safe_cex_engine::protective_amend::refused(Some(
+                "Only an open Partial position stop can be amended".into(),
+            )));
         }
         let native_price_only = price.is_some() && amount.is_none();
         if price.is_some_and(|value| !value.is_finite() || value <= 0.0)
