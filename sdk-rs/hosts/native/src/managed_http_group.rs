@@ -7,7 +7,8 @@ struct Member {
     token: Preparation,
     permit: Permit,
     packet: Option<Box<dyn BoundHttp>>,
-    task: Option<AbortHandle>,
+    /// `None` after a panicking send, which may have begun.
+    task: Option<Result<AbortHandle, SendRefusal>>,
 }
 
 impl<V: Venue, T: Transport> Host<V, T> {
@@ -183,29 +184,32 @@ impl<V: Venue, T: Transport> Host<V, T> {
                             || !release.send_before.is_finite()
                             || raw_now >= release.send_before
                         {
-                            return None;
+                            return Err(SendRefusal::Expired);
                         }
                         self.dispatch_http_packet(member.request, packet)
                     }))
-                    .ok()
-                    .flatten();
+                    .ok();
                 }
                 // All sends above precede resource notices and engine events.
                 for member in members {
-                    if let Some(task) = member.task {
-                        self.managed_http.resources.insert(
-                            member.request,
-                            Resource::InFlight {
-                                token: member.token,
-                                _task: Task(task),
-                            },
-                        );
-                    } else {
-                        let _ = self.events.send(HostEvent::HttpFailed(
+                    let event = match member.task {
+                        Some(Ok(task)) => {
+                            self.managed_http.resources.insert(
+                                member.request,
+                                Resource::InFlight {
+                                    token: member.token,
+                                    _task: Task(task),
+                                },
+                            );
+                            continue;
+                        }
+                        Some(Err(refusal)) => HostEvent::HttpNotSent(member.request, refusal),
+                        None => HostEvent::HttpFailed(
                             member.request,
                             "HTTP transport request failed".into(),
-                        ));
-                    }
+                        ),
+                    };
+                    let _ = self.events.send(event);
                 }
             }
             Ok(GroupClaim::WaitUntil(at)) => {
