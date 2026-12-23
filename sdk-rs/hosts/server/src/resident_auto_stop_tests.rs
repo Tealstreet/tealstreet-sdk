@@ -210,6 +210,8 @@ struct World {
     /// The account's newest delivered revision, as `Account::deliver_risk_policy` publishes it.
     delivered: Arc<std::sync::atomic::AtomicU64>,
     held: Rc<Cell<bool>>,
+    /// The account's private connection is up.
+    private_live: Rc<Cell<bool>>,
     /// The holding client said it stands its maintainer down (TEAL-838).
     stands_down: Rc<Cell<bool>>,
     /// Holds ever recorded for a client that maintains (`Presence::maintaining_holds`).
@@ -287,6 +289,7 @@ fn world_reading(gate: Gate, maintaining: Box<dyn Fn() -> u64>) -> World {
     let venue = venue();
     let held = Rc::new(Cell::new(false));
     let stands_down = Rc::new(Cell::new(false));
+    let private_live = Rc::new(Cell::new(true));
     let frames = Rc::new(RefCell::new(Vec::new()));
     let stopped = Rc::new(Cell::new(false));
     let marked = Rc::new(RefCell::new(Vec::new()));
@@ -302,6 +305,10 @@ fn world_reading(gate: Gate, maintaining: Box<dyn Fn() -> u64>) -> World {
                 writing: held.get() && !stands_down.get(),
                 maintaining_holds: maintaining(),
             })
+        },
+        {
+            let private_live = private_live.clone();
+            Box::new(move || private_live.get())
         },
         {
             let frames = frames.clone();
@@ -326,6 +333,7 @@ fn world_reading(gate: Gate, maintaining: Box<dyn Fn() -> u64>) -> World {
         delegated: Arc::default(),
         delivered: Arc::default(),
         held,
+        private_live,
         stands_down,
         maintaining_holds: Arc::default(),
         stopped,
@@ -1346,31 +1354,148 @@ async fn a_restarted_resident_asks_the_exchange_about_a_trade_it_never_saw() {
     assert!(open > flat, "25 stops closer than the 100 set now");
 }
 
-// TEAL-1071: with no such read, a minute without a row ends it, and the resident wakes itself for that.
+// TEAL-1071: a restarted box holds the settings before its engine has read a list. Where the exchange has no
+// positions read, the first complete list asked for after them ends a trade that closed meanwhile; time never does.
 #[tokio::test]
-async fn a_minute_without_a_row_ends_an_unseen_trade_where_there_is_no_read() {
+async fn the_first_complete_list_after_a_restart_ends_an_unseen_trade_where_there_is_no_read() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    let loaded = |world: &World, positions, asked: Option<f64>| {
+        let mut store = world.venue.store.borrow_mut();
+        store.positions.clear();
+        store.positions_requested_at = asked;
+        let loaded = store.loaded.as_mut().unwrap();
+        loaded.positions = positions;
+        loaded.positions_complete = asked.is_some();
+    };
+    loaded(&world, false, None);
+    world.resident.deliver(&frozen_long(1));
+    assert!(!world.resident.follow_trades(true));
+    clock.set(4_600_000.0);
+    assert!(!world.resident.follow_trades(true));
+    world.resident.ask_exchange();
+    assert_eq!(world.venue.asked(), 0);
+    assert_eq!(
+        world.resident.closed_trades_due(),
+        None,
+        "nothing to wait for"
+    );
+    assert_eq!(frozen_value(&world.resident), Some(25.0));
+
+    loaded(&world, true, Some(1_000_001.0));
+    world.private_live.set(false);
+    assert!(!world.resident.follow_trades(false), "not live");
+    world.private_live.set(true);
+    assert!(
+        world.resident.follow_trades(false),
+        "the connection wakes it"
+    );
+    assert_eq!(frozen_value(&world.resident), None);
+}
+
+// TEAL-1071: a list on its way before the settings came may be older than the trade, however long ago it landed. The
+// next one asked for counts.
+#[tokio::test]
+async fn a_list_asked_for_before_the_settings_came_ends_nothing() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    let land = |world: &World, asked: f64| {
+        let mut store = world.venue.store.borrow_mut();
+        store.positions_requested_at = Some(asked);
+        store.loaded.as_mut().unwrap().positions_complete = true;
+    };
+    world.venue.show(vec![]);
+    world.resident.deliver(&frozen_long(1));
+    land(&world, 999_999.0);
+    assert!(!world.resident.follow_trades(true));
+    clock.set(4_600_000.0);
+    assert!(!world.resident.follow_trades(true));
+    assert_eq!(frozen_value(&world.resident), Some(25.0));
+    land(&world, 4_599_900.0);
+    assert!(world.resident.follow_trades(false));
+    assert_eq!(frozen_value(&world.resident), None);
+}
+
+// TEAL-1071: a rebuilt account's resident knows what its predecessor did: a trade in doubt stays in doubt, though
+// its row is in the first list there, and one that ended stays over, though the settings still carry it.
+#[tokio::test]
+async fn a_rebuilt_resident_keeps_what_its_predecessor_knew_of_the_trades() {
+    let after = |ended: bool| {
+        let holds = Holds::default();
+        let mut first = world_holding(holds.clone());
+        let long = first.venue.store.borrow().positions.clone();
+        if !ended {
+            first.venue.show(vec![]);
+        }
+        first.resident.deliver(&frozen_long(1));
+        first.resident.follow_trades(true);
+        first.venue.show(if ended { vec![] } else { long });
+        first.resident.follow_trades(false);
+        drop(first);
+        holds
+    };
+    let successor = |holds: Holds| {
+        let mut world = world_holding(holds);
+        world.resident.deliver(&frozen_long(1));
+        world.resident.follow_trades(true);
+        let state = &world.resident.policy.as_ref().unwrap().state;
+        let doubted = state.may_be_next_trade(ACCOUNT, SYMBOL, PositionSide::Long);
+        (frozen_value(&world.resident), doubted)
+    };
+    assert_eq!(successor(Holds::default()), (Some(25.0), false), "control");
+    assert_eq!(successor(after(false)), (Some(25.0), true));
+    assert_eq!(successor(after(true)), (None, false));
+}
+
+// TEAL-1071: a list no request dates, as a stream's, ends an unseen trade once it lands 2 s on, and wakes the follower.
+#[tokio::test]
+async fn an_undated_complete_list_ends_an_unseen_trade_when_it_lands_later() {
     let clock = ClockGuard::at(1_000_000.0);
     let mut world = world();
     world.venue.show(vec![]);
+    let land = |world: &World| world.venue.store.borrow_mut().positions_undated += 1;
+    let complete = |world: &World| {
+        let mut store = world.venue.store.borrow_mut();
+        store.loaded.as_mut().unwrap().positions_complete = true;
+    };
+    complete(&world);
+    land(&world);
     world.resident.deliver(&frozen_long(1));
-    let mut waited = 0.0;
-    while !world.resident.follow_trades(waited == 0.0) {
-        world.resident.ask_exchange();
-        let due = world.resident.closed_trades_due().expect("it wakes itself");
-        waited = due - 1_000_000.0;
-        assert!(waited <= 60_000.0);
-        assert_eq!(frozen_value(&world.resident), Some(25.0));
-        clock.set(due);
-    }
-    assert_eq!(waited, 60_000.0);
+    assert!(!world.resident.follow_trades(true));
+    clock.set(1_001_000.0);
+    land(&world);
+    assert!(!world.resident.follow_trades(false));
+    clock.set(1_005_000.0);
+    assert!(!world.resident.follow_trades(true));
+    land(&world);
+    assert!(world.resident.follow_trades(false));
     assert_eq!(frozen_value(&world.resident), None);
-    assert_eq!(world.resident.closed_trades_due(), None);
-    assert!(world.venue.sent.borrow().is_empty(), "nothing to ask");
 }
 
-// TEAL-1071: while a client writes, the exchange is not asked and the wait proves nothing.
+// TEAL-1071: a restarted engine's empty list, published before it has read its balance, is no close.
 #[tokio::test]
-async fn an_unseen_trade_waits_while_a_client_writes() {
+async fn an_empty_list_with_no_balance_read_ends_nothing() {
+    let mut world = world();
+    let long = world.venue.store.borrow().positions.clone();
+    let balance = |world: &World, loaded| {
+        let mut store = world.venue.store.borrow_mut();
+        store.loaded.as_mut().unwrap().balance = loaded;
+    };
+    world.resident.deliver(&frozen_long(1));
+    world.resident.follow_trades(true);
+    balance(&world, false);
+    world.venue.show(vec![]);
+    assert!(!world.resident.follow_trades(false));
+    world.resident.round(true).await;
+    balance(&world, true);
+    world.venue.show(long);
+    assert!(!world.resident.follow_trades(false));
+    assert_eq!(frozen_value(&world.resident), Some(25.0));
+}
+
+// TEAL-1071: while a client writes, the exchange is not asked, and nor does the resident wake itself to ask.
+#[tokio::test]
+async fn the_exchange_is_asked_only_while_the_resident_writes() {
     let clock = ClockGuard::at(1_000_000.0);
     let mut world = world();
     world.venue.fresh_positions.set(true);
@@ -1379,13 +1504,24 @@ async fn an_unseen_trade_waits_while_a_client_writes() {
     world.resident.deliver(&frozen_long(1));
     world.resident.follow_trades(true);
     clock.set(1_300_000.0);
-    assert!(!world.resident.follow_trades(true));
     world.resident.ask_exchange();
-    assert_eq!(world.venue.asked(), 0);
+    assert_eq!(
+        (world.venue.asked(), world.resident.closed_trades_due()),
+        (0, None)
+    );
     world.held.set(false);
-    assert!(!world.resident.follow_trades(false), "asked first");
-    world.resident.ask_exchange();
-    assert_eq!(world.venue.asked(), 1);
+    for (at, asked) in [
+        (1_300_000.0, 1),
+        (1_314_999.0, 1),
+        (1_315_000.0, 2),
+        (1_344_999.0, 2),
+        (1_345_000.0, 3),
+    ] {
+        clock.set(at);
+        world.resident.ask_exchange();
+        assert_eq!(world.venue.asked(), asked, "at {at}");
+    }
+    assert_eq!(world.resident.closed_trades_due(), Some(1_405_000.0));
     assert_eq!(frozen_value(&world.resident), Some(25.0));
 }
 

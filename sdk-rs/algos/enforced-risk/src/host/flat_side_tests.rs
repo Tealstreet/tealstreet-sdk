@@ -31,9 +31,15 @@ pub(super) struct Scene {
     pub(super) positions_loaded: bool,
     pub(super) balance_loaded: bool,
     pub(super) positions_complete: bool,
+    /// When the last list proven complete was asked for, and whether the private connection is up.
+    pub(super) positions_requested_at: Option<f64>,
+    pub(super) positions_undated: u64,
+    pub(super) private_live: bool,
     pub(super) orders_loaded: bool,
     pub(super) orders_stale: bool,
     pub(super) balance: f64,
+    /// The market's price.
+    pub(super) last: f64,
     pub(super) max_loss: MaxLoss,
     /// An unread bracket makes the budget unreadable.
     pub(super) unread: bool,
@@ -42,6 +48,8 @@ pub(super) struct Scene {
     /// Rows the live book holds before the venue's list does (a page's optimistic rows).
     pub(super) optimistic: Vec<Rc<Order>>,
     pub(super) now: f64,
+    /// The prices of the stops the passes placed.
+    pub(super) placed: Vec<f64>,
 }
 
 impl Scene {
@@ -54,14 +62,19 @@ impl Scene {
             positions_loaded: true,
             balance_loaded: true,
             positions_complete: true,
+            positions_requested_at: None,
+            positions_undated: 0,
+            private_live: true,
             orders_loaded: true,
             orders_stale: false,
             balance: 10_000.0,
+            last: 60_000.0,
             max_loss: percent(1.0),
             unread: false,
             sending: Vec::new(),
             optimistic: Vec::new(),
             now: T0,
+            placed: Vec::new(),
         };
         scene.state.mode.max_loss = percent(1.0);
         scene.rest(FAR_STOP);
@@ -98,6 +111,7 @@ impl Scene {
             .collect();
         let mut book = book(&fold_attached_legs(&rows), self.max_loss.clone());
         book.adjusted_balance = self.balance;
+        book.reference_price = Some(self.last);
         book.positions = self.positions.iter().map(|p| p.position.clone()).collect();
         book.positions_loaded = self.positions_loaded;
         book.extra_entries = Some(self.sending.clone());
@@ -118,6 +132,9 @@ impl Scene {
             positions_loaded: self.positions_loaded,
             balance_loaded: self.balance_loaded,
             positions_complete: self.positions_complete,
+            positions_requested_at: self.positions_requested_at,
+            positions_undated: self.positions_undated,
+            private_live: self.private_live,
             orders_loaded: self.orders_loaded,
             orders_stale: self.orders_stale,
             account_orders_read_at: None,
@@ -195,6 +212,9 @@ impl Scene {
             let mut pass = SidePass::new(ACCOUNT, &symbol, PositionSide::Long, K, M);
             let mut step = self.step(|ctx| pass.begin(ctx));
             while let PassStep::Send(action) = step {
+                if let Action::PlaceStop { price, .. } = &action {
+                    self.placed.push(*price);
+                }
                 if let Action::Amend {
                     order,
                     price: Some(price),
@@ -264,6 +284,17 @@ impl Scene {
         self.state
             .frozen_max_loss_of(ACCOUNT, SYMBOL, &self.max_loss, include_resting)
             .long
+    }
+
+    /// TS `openThenClose`: a trade this host saw open, whose row is gone from the list since.
+    fn open_then_close(&mut self) {
+        let orders = std::mem::take(&mut self.orders);
+        self.positions = vec![long(0.01)];
+        self.note_open(100.0);
+        self.round();
+        assert_eq!(self.frozen(false), Some(100.0));
+        self.positions.clear();
+        self.orders = orders;
     }
 
     #[track_caller]
@@ -485,7 +516,7 @@ fn an_open_trades_record_outlives_a_position_that_does_not_show() {
 #[test]
 fn an_unread_add_takes_its_own_max_loss_not_the_closed_trades() {
     let mut scene = Scene::new();
-    scene.note_open(100.0);
+    scene.open_then_close();
     scene.balance = 5_000.0;
     scene.unread = true;
     let moves = scene.round();

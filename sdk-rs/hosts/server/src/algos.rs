@@ -1943,6 +1943,7 @@ pub(crate) async fn run_with_identity(
     let resident_auto_stop = auto_stop.map(|gate| {
         let (tx, rx) = mpsc::unbounded_channel();
         let (held, reach, last_word) = (port.clone(), port.clone(), port.clone());
+        let sockets = handle.clone();
         let resident = crate::resident_auto_stop::Resident::new(
             port.clone(),
             &name,
@@ -1955,6 +1956,11 @@ pub(crate) async fn run_with_identity(
                     writing: holding.client_writes_auto_stop,
                     maintaining_holds: holding.maintaining_holds,
                 }
+            }),
+            Box::new(move || {
+                let now = safe_cex_native::now_ms() as u64;
+                let health = sockets.socket_health().summary(now);
+                health.private_initialized && health.private_healthy
             }),
             Box::new(move |frame| {
                 (reach.broadcast)(Some(frame));
@@ -2790,6 +2796,7 @@ mod tests {
                         "A",
                         gate,
                         Box::new(crate::resident_auto_stop::Presence::default),
+                        Box::new(|| true),
                         Box::new(|_| {}),
                         Rc::new(Cell::new(false)),
                         resident_marker(&port),

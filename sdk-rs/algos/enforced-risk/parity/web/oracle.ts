@@ -216,6 +216,7 @@ let opening: Web;
 let exclusion: Web;
 let record: Web;
 let maintainer: Web;
+let closedTrade: Web;
 let owner: Web;
 let settingsAtom: unknown;
 let diagnosticLogAtom: unknown;
@@ -226,7 +227,7 @@ const clock = FakeTimers.install({
 });
 
 /** One case's settings, on a fresh store for the calls that take one and on the default store for those that do not. */
-const settle = (mode: unknown, owned: unknown, now: number) => {
+const settle = (mode: unknown, owned: unknown, now: number, frozen: unknown = {}) => {
   (maintainer.forgetAutoStopState as () => void)();
   spoken.clear();
   (state.setAutoStopOwnedReader as (reader: undefined) => void)(undefined);
@@ -236,7 +237,7 @@ const settle = (mode: unknown, owned: unknown, now: number) => {
   const trade = {
     enforcedRiskMode: mode,
     enforcedRiskAutoStopOwned: owned,
-    enforcedRiskAutoStopFrozen: {},
+    enforcedRiskAutoStopFrozen: frozen,
     enforcedRiskAutoStopExcluded: {},
   };
   const update = (settings: { trade?: object }) => ({ ...settings, trade: { ...settings.trade, ...trade } });
@@ -422,6 +423,7 @@ const FAMILIES: Record<string, Family> = {
     },
   },
   'web.maintainer': { cases: 400, run: (rng) => maintainerCase(rng) },
+  'web.closedTrade': { cases: 300, run: (rng) => closedTradeCase(rng) },
 };
 
 // --- the maintainer: seeded events on a clock ----------------------------------------------------------------
@@ -765,19 +767,334 @@ const maintainerCase = async (rng: Rng) => {
   };
 };
 
+// --- a closed trade's frozen max loss (TEAL-1071) ---------------------------------------------------------------
+
+const CLOSED_TRADE_KINDS = [
+  'frame',
+  'table',
+  'table',
+  'open',
+  'close',
+  'close',
+  'zeroRow',
+  'unreadableRow',
+  'entry',
+  'dropOrders',
+  'balance',
+  'balance',
+  'privateSocket',
+  'complete',
+  'complete',
+  'positionsLoaded',
+  'rebuild',
+];
+/**
+ * Only where the follower runs alone. A web pass polls through an out-of-date order list, a wait this crate leaves to
+ * its host, and on an unread balance `noteAutoStopTrade` still drops an open record there, which the crate never does.
+ */
+const FOLLOWER_ONLY_KINDS = ['balanceLoaded', 'balanceLoaded', 'ordersStale', 'ordersStale'];
+/**
+ * The rules scripted, from a record of twice the max loss set now. The next trade is placed before anything proved the
+ * last one closed: its stop stays, through an unread list and a new engine too. And the first complete list this page
+ * asked for ends the record at once, where one it did not ask for says nothing until another lands 2 s on. And a next
+ * trade with no stop gets its first one at the smaller max loss, also when a stop of its own is cancelled.
+ */
+const SCRIPTS = {
+  nextTrade: ['frame', 'openNear', 'frame', 'positionsLoaded', 'positionsLoaded', 'rebuild', 'positionsLoaded', 'table', 'frame'],
+  firstList: ['frame', 'positionsLoaded', 'frame', 'frame', 'table', 'openNear', 'frame'],
+  firstStop: ['frame', 'openBare', 'frame', 'table', 'openNear', 'openBare', 'frame'],
+};
+const CLOSED_TRADE_STEPS = [300, 1_000, 1_900, 2_100, 5_000, 15_500, 31_000, 61_000, 310_000];
+
+/**
+ * The follower on every frame and the maintainer's passes together, from a record another session synced or a trade
+ * seen open here: on lists never proven complete, across balance moves, and with `readPositions` answering late, flat,
+ * open, unlisted or not at all. Compared: each write, each question to the exchange, and the frozen record throughout.
+ */
+const closedTradeCase = async (rng: Rng) => {
+  const scene = genScene(rng);
+  const market = { ...scene.market, isSpot: undefined, takerFee: 0.0005 } as Market;
+  const side = rng.pick([PositionSide.Long, PositionSide.Short]);
+  const venue = rng.pick(['bybit', 'mexc', 'kraken', 'hyperliquid']);
+  const mode = { ...genMode(rng), enabled: true, autoStopLoss: true, accountOverrides: undefined };
+  const tick = market.precision.price;
+  const at = (pct: number) =>
+    Math.max(tick, Math.round((scene.center * (1 + (lossSign(side) * pct) / 100)) / tick) * tick);
+  const contractSize = market.contractSize ?? 1;
+  const base = rng.pick([1_000, 10_000, 50_000]) * (market.isInverse ? 1 / scene.center : 1);
+  const spec = {
+    ctx: { market, balanceInQuote: !market.isInverse && !market.info?.isQuanto, btcPrice: 60_000 },
+    policy: resolveEnforcedRiskAccount(withEnforcedRiskDefaults(mode), ACCOUNT),
+    adjustedBalance: base,
+    positionsLoaded: true,
+    referencePrice: scene.center,
+    lotStep: market.precision.amount,
+    farthestBrackets: {},
+    reduceOnlyMarket: false,
+    attachedStopOnResting: true,
+    hooks: { nativeRemaining: {} },
+  };
+  const size = () => rng.int(1, 40) * market.precision.amount;
+  const row = (size: number, fields: object = {}) =>
+    ({
+      id: `${SYMBOL}:${side}`,
+      symbol: SYMBOL,
+      side,
+      entryPrice: scene.center,
+      contracts: market.isInverse ? (size * contractSize) / scene.center : size * contractSize,
+      notional: market.isInverse ? size * contractSize : size * contractSize * scene.center,
+      leverage: 10,
+      positionMode: PositionMode.OneWay,
+      unrealizedPnl: 0,
+      realizedPnl: 0,
+      liquidationPrice: null,
+      lastUpdate: 0,
+      extra: { contractsNative: size },
+      ...fields,
+    }) as unknown as Position;
+  let seq = 0;
+  const order = (fields: Partial<Order>): Order => {
+    const id = `o${++seq}`;
+    return {
+      id,
+      status: OrderStatus.Open,
+      symbol: SYMBOL,
+      type: OrderType.StopLoss,
+      side: exitSide(side),
+      price: at(2),
+      amount: 0,
+      filled: 0,
+      remaining: 0,
+      reduceOnly: true,
+      lastUpdate: 0,
+      clientOrderId: tag(id),
+      ...fields,
+    } as Order;
+  };
+  const maxLoss = mode.maxLoss as { kind: string; value: number };
+  const now = maxLoss.kind === 'amount' ? maxLoss.value : (base * maxLoss.value) / 100;
+  const script = rng.chance(0.4) ? rng.pick(['nextTrade', 'firstList', 'firstStop'] as const) : undefined;
+  const synced = script !== undefined || rng.chance(0.75);
+  const passes = script !== undefined || rng.chance(0.6);
+  const kinds = passes ? CLOSED_TRADE_KINDS : [...CLOSED_TRADE_KINDS, ...FOLLOWER_ONLY_KINDS];
+  const frozen = synced
+    ? { [ACCOUNT]: { [SYMBOL]: { [sideName(side)]: { value: now * (script && script !== 'firstStop' ? 2 : rng.pick([0.5, 1, 2])), from: mode.maxLoss } } } }
+    : {};
+  settle(mode, undefined, T0, frozen);
+  const loaded = {
+    positions: script === 'firstList' ? false : script !== undefined || rng.chance(0.8),
+    positionsComplete: script === 'firstList' || (script === undefined && rng.chance(0.4)),
+    orders: true,
+    ordersStale: false,
+    balance: true,
+  };
+  let balance = base;
+  let table = 0;
+  let live = true;
+  const asks: number[] = [];
+  const reads: { answer: string; delay: number }[] = [];
+  const canRead = rng.chance(0.8);
+  let engine = {
+    name: venue,
+    store: { orders: [] as Order[], positions: [] as Position[], marketsBySymbol: { [SYMBOL]: market } },
+    callMethodInWorker: (method: string) => {
+      const read = {
+        answer: canRead && method === 'readPositions' ? rng.pick(['flat', 'open', 'unlisted', 'failed']) : 'failed',
+        // never on the same tick as a step
+        delay: rng.pick([1, 707, 4_007, 20_007]),
+      };
+      asks.push(Date.now() - T0);
+      reads.push(read);
+      const open = read.answer === 'open' ? [{ symbol: SYMBOL, side: sideName(side), contracts: 1 }] : [];
+      return new Promise((resolve, reject) => {
+        setTimeout(() => {
+          if (read.answer === 'failed') reject(new Error('no such read'));
+          else resolve({ skipped: read.answer === 'unlisted' ? [SYMBOL] : [], open });
+        }, read.delay);
+      });
+    },
+  };
+  const publish = () =>
+    Object.assign(engine.store, {
+      loaded: { ...loaded },
+      observationIds: { orders: 0, positions: table },
+      socketHealth: { privateInitialized: true, privateHealthy: live },
+    });
+  world.engine = engine;
+  world.book = () => ({
+    market,
+    bookAsRead: buildBook({
+      ...spec,
+      adjustedBalance: balance,
+      positionsLoaded: loaded.positions,
+      positions: engine.store.positions,
+      orders: engine.store.orders,
+    } as never),
+  });
+  world.current = true;
+  world.sends = [];
+  world.warnings = [];
+  world.infos = [];
+  world.answer = (kind: Send['kind']) => {
+    const sent = world.sends[world.sends.length - 1];
+    const { store } = engine;
+    if (kind === 'amend')
+      store.orders = store.orders.map((o) =>
+        o.id === sent.ids[0] ? ({ ...o, ...(sent.price !== undefined ? { price: sent.price } : {}) } as Order) : o,
+      );
+    if (kind === 'cancel') store.orders = store.orders.filter((o) => !sent.ids.includes(o.id));
+    return { ids: [] };
+  };
+  // the records held now are ones every list of this engine is newer than
+  let askedAt = -1;
+  const askFor = () => {
+    (closedTrade.noteListAskedFor as (account: string, engine: unknown) => void)(ACCOUNT, engine);
+    askedAt = Date.now() - T0 + 0.5;
+  };
+  const setRows = (positions: Position[]) => {
+    engine.store.positions = positions;
+    table += 1;
+  };
+  const mutate = (kind: string) => {
+    switch (kind) {
+      case 'table':
+        table += 1;
+        break;
+      case 'openNear':
+        setRows([row(size())]);
+        engine.store.orders = [order({ price: at(0.5) })];
+        break;
+      case 'openBare':
+        setRows([row(size())]);
+        engine.store.orders = [];
+        break;
+      case 'open':
+        setRows([row(size())]);
+        if (rng.chance(0.7)) engine.store.orders = [order({ price: at(rng.pick([0.5, 2, 5])) })];
+        break;
+      case 'close':
+        setRows([]);
+        if (rng.chance(0.6)) engine.store.orders = [];
+        break;
+      case 'zeroRow':
+        setRows([row(0, { contracts: 0, notional: 0 })]);
+        break;
+      case 'unreadableRow':
+        setRows([row(0, { contracts: 0, notional: 5 })]);
+        break;
+      case 'entry': {
+        const amount = size();
+        const entry = order({
+          type: OrderType.Limit,
+          side: entrySide(side),
+          price: at(0.5),
+          amount,
+          remaining: amount,
+          reduceOnly: false,
+        });
+        const leg = { id: `${entry.id}__stop_loss`, parentId: entry.id, clientOrderId: undefined, reduceOnly: false };
+        engine.store.orders = [entry, order({ ...leg, price: at(rng.pick([1, 3, 6])), amount, remaining: amount })];
+        break;
+      }
+      case 'dropOrders':
+        engine.store.orders = [];
+        break;
+      case 'balance':
+        balance = base * rng.pick([0.5, 1, 2]);
+        break;
+      case 'complete':
+        loaded.positionsComplete = !loaded.positionsComplete;
+        break;
+      case 'positionsLoaded':
+        loaded.positions = !loaded.positions;
+        break;
+      case 'balanceLoaded':
+        loaded.balance = !loaded.balance;
+        break;
+      case 'ordersStale':
+        loaded.ordersStale = !loaded.ordersStale;
+        break;
+      case 'privateSocket':
+        live = !live;
+        break;
+      case 'rebuild':
+        engine = { ...engine, store: { ...engine.store } };
+        world.engine = engine;
+        loaded.positions = false;
+        askFor();
+        break;
+      default:
+        break;
+    }
+  };
+  const schedule = () => {
+    if (passes) (maintainer.scheduleAutoStopMaintenance as (account: string) => void)(ACCOUNT);
+  };
+  // the maintainer's own `followClosed`, which only a frame reaches: that hook also elects a tab
+  const follow = () => {
+    const followed = closedTrade.followClosedTrades as (a: string, e: unknown, onAnswer: () => void) => boolean;
+    if (followed(ACCOUNT, engine, follow)) schedule();
+  };
+  const held: { at: number; frozen: unknown }[] = [];
+  const note = () => {
+    const settings = getDefaultStore().get(settingsAtom as never) as { trade: { enforcedRiskAutoStopFrozen: unknown } };
+    held.push({ at: Date.now() - T0, frozen: settings.trade.enforcedRiskAutoStopFrozen });
+  };
+  const events: object[] = [];
+  let previous = '';
+  if (synced && rng.chance(0.6)) askFor();
+  const steps = script ? SCRIPTS[script].length : rng.int(4, 12);
+  for (let i = 0; i < steps; i += 1) {
+    const first = synced ? rng.pick(['frame', 'entry']) : 'open';
+    // the follower sees a trade that opened before it can close, and a new engine reads its list
+    const next = previous === 'open' ? 'frame' : previous === 'rebuild' ? 'positionsLoaded' : rng.pick(kinds);
+    const kind = script ? SCRIPTS[script][i] : i === 0 ? first : next;
+    previous = kind;
+    mutate(kind);
+    publish();
+    const { orders, positions } = engine.store;
+    events.push({ at: Date.now() - T0, kind, orders, positions, store: { loaded: { ...loaded }, balance, askedAt, table, live } });
+    follow();
+    schedule();
+    await clock.tickAsync(rng.pick(CLOSED_TRADE_STEPS));
+    note();
+  }
+  return {
+    input: drawn({
+      mode,
+      frozen,
+      passes,
+      venue,
+      side,
+      echo: true,
+      spec: { ...spec, positions: [], orders: [] },
+      market,
+      owner: String((owner.captureAccountOwner as (o: object) => { owner: unknown })({ allowAnonymous: true }).owner),
+      lifetime: String((owner.getAccountOwnerLifetime as () => unknown)()),
+      events,
+      reads,
+      notes: held.map((note) => note.at),
+      end: Date.now() - T0,
+      answers: [],
+    }),
+    output: drawn({ sends: world.sends.map((s) => ({ ...s, at: s.at - T0 })), asks, held }),
+  };
+};
+
 // --- main ------------------------------------------------------------------------------------------------------
 
 const main = async () => {
   Object.defineProperty(globalThis.navigator, 'locks', { value: undefined, configurable: true });
   (i18nController as unknown as { getInstance: () => unknown }).getInstance = () => recorder;
   const load = (name: string) => import(join(ORDER_DIR, `${name}.ts`)) as Promise<Web>;
-  [state, opening, exclusion, record, maintainer, owner] = await Promise.all(
+  [state, opening, exclusion, record, maintainer, closedTrade, owner] = await Promise.all(
     [
       'enforcedRiskAutoStopState',
       'enforcedRiskOpening',
       'enforcedRiskAutoStopExclusion',
       'autoStopOwnedRecord',
       'enforcedRiskAutoStop',
+      'autoStopClosedTrade',
       'ownerBinding',
     ].map(load),
   );

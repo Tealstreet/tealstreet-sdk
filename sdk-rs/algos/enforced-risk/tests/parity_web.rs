@@ -11,6 +11,7 @@ mod parity {
 
 use parity::book;
 use parity::wire::{Wire, diff};
+use safe_cex_enforced_risk::host::closed_trade::{SideAsk, SidePosition, TradesView};
 use safe_cex_enforced_risk::host::maintainer::{
     Action, AmountLimits, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult,
     SidePass, StoreView, opening_on_its_way,
@@ -40,7 +41,7 @@ const ACCOUNT: &str = "main";
 const SYMBOL: &str = "SYM";
 const T0: f64 = 1_765_800_000_000.0;
 /// Every family the oracle prints; one printed by only one side fails.
-const FAMILIES: [&str; 8] = [
+const FAMILIES: [&str; 9] = [
     "web.ownedRecord",
     "web.ownership",
     "web.autoStopOptionsOf",
@@ -49,6 +50,7 @@ const FAMILIES: [&str; 8] = [
     "web.autoStopWorded",
     "web.pastMaxLossAlone",
     "web.maintainer",
+    "web.closedTrade",
 ];
 const MAX_REPORTED_PER_FAMILY: usize = 5;
 
@@ -82,7 +84,9 @@ fn state_of(input: &Wire) -> AutoStopState {
     AutoStopState::new(
         settings,
         &owned.map_or(serde_json::Value::Null, Wire::to_json),
-        &serde_json::json!({}),
+        &input
+            .opt("frozen")
+            .map_or(serde_json::json!({}), Wire::to_json),
         &serde_json::json!({}),
     )
 }
@@ -327,6 +331,7 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
             side_of(input.get("side")),
         )),
         "web.maintainer" => Replay::new(input).run(),
+        "web.closedTrade" => Replay::new(input).run_closed_trade(input.get("notes")),
         _ => return None,
     })
 }
@@ -342,6 +347,24 @@ enum Step {
 enum Timer {
     Debounce,
     Recheck(String),
+    /// The exchange's answer to a positions read.
+    Answer(SideAsk, SidePosition),
+    /// The oracle read the frozen record now.
+    Note,
+}
+
+/// The store beside its rows, as an event of `web.closedTrade` set it; `web.maintainer` never changes it.
+#[derive(Clone, Copy)]
+struct Loads {
+    positions: bool,
+    positions_complete: bool,
+    orders_stale: bool,
+    balance: bool,
+    /// When the positions list was asked for; None until one is known.
+    asked_at: Option<f64>,
+    /// The positions tables that landed, none of which the web can date.
+    tables: u64,
+    live: bool,
 }
 
 /// The web host's scheduling around `host/` as the oracle's fake clock runs it: a frame schedules the
@@ -357,6 +380,8 @@ struct Replay {
     orders: Vec<Rc<Order>>,
     positions: Wire,
     echo: bool,
+    /// False where a scene runs the follower alone.
+    passes: bool,
     answers: VecDeque<Wire>,
     owner: String,
     lifetime: String,
@@ -367,6 +392,10 @@ struct Replay {
     seq: u64,
     sends: Vec<Wire>,
     warnings: Vec<Wire>,
+    loads: Loads,
+    reads: VecDeque<Wire>,
+    asks: Vec<Wire>,
+    held: Vec<Wire>,
 }
 
 impl Replay {
@@ -383,6 +412,7 @@ impl Replay {
             orders: Vec::new(),
             positions: Wire::Arr(Vec::new()),
             echo: input.get("echo").is_true(),
+            passes: input.opt("passes").is_none_or(Wire::is_true),
             answers: input.get("answers").arr().iter().cloned().collect(),
             owner: input.get("owner").str().to_string(),
             lifetime: input.get("lifetime").str().to_string(),
@@ -393,10 +423,45 @@ impl Replay {
             seq: 0,
             sends: Vec::new(),
             warnings: Vec::new(),
+            loads: Loads {
+                positions: true,
+                positions_complete: true,
+                orders_stale: false,
+                balance: true,
+                asked_at: None,
+                tables: 0,
+                live: true,
+            },
+            reads: input
+                .opt("reads")
+                .map_or_else(VecDeque::new, |reads| reads.arr().iter().cloned().collect()),
+            asks: Vec::new(),
+            held: Vec::new(),
         }
     }
 
     fn run(mut self) -> Wire {
+        self.replay();
+        object(vec![
+            ("sends", Wire::Arr(self.sends)),
+            ("warnings", Wire::Arr(self.warnings)),
+        ])
+    }
+
+    /// `web.closedTrade`: the writes, the questions to the exchange and the frozen record at each note.
+    fn run_closed_trade(mut self, notes: &Wire) -> Wire {
+        for at in notes.arr() {
+            self.add_timer(at.num(), Timer::Note);
+        }
+        self.replay();
+        object(vec![
+            ("sends", Wire::Arr(self.sends)),
+            ("asks", Wire::Arr(self.asks)),
+            ("held", Wire::Arr(self.held)),
+        ])
+    }
+
+    fn replay(&mut self) {
         for event in std::mem::take(&mut self.events) {
             self.fire_until(event.get("at").num());
             // the gate's leg record for an own market entry, written as the oracle's event drew it
@@ -423,13 +488,77 @@ impl Replay {
             }
             self.orders = orders_of(event.get("orders"));
             self.positions = event.get("positions").clone();
+            if let Some(store) = event.opt("store") {
+                if event.get("kind").str() == "rebuild" {
+                    let known = self.state.trade_memory();
+                    self.state.take_on_trades(&known);
+                }
+                self.load(store);
+                // the records held when the web asked for its first list are here before any list
+                if event.get("at").num() == 0.0 && self.loads.asked_at > Some(T0) {
+                    let positions = std::mem::replace(&mut self.loads.positions, false);
+                    self.follow();
+                    self.loads.positions = positions;
+                }
+                self.follow();
+            }
             self.schedule();
         }
         self.fire_until(self.end);
-        object(vec![
-            ("sends", Wire::Arr(self.sends)),
-            ("warnings", Wire::Arr(self.warnings)),
-        ])
+    }
+
+    fn load(&mut self, store: &Wire) {
+        let loaded = store.get("loaded");
+        self.loads = Loads {
+            positions: loaded.get("positions").is_true(),
+            positions_complete: loaded.get("positionsComplete").is_true(),
+            orders_stale: loaded.get("ordersStale").is_true(),
+            balance: loaded.get("balance").is_true(),
+            asked_at: Some(T0 + store.get("askedAt").num()),
+            tables: store.get("table").num() as u64,
+            live: store.get("live").is_true(),
+        };
+        if let Wire::Obj(members) = &mut self.spec {
+            members.insert("adjustedBalance".into(), store.get("balance").clone());
+            members.insert("positionsLoaded".into(), loaded.get("positions").clone());
+        }
+    }
+
+    /// TS: followClosed, on a frame.
+    fn follow(&mut self) {
+        let positions = positions_of(&self.positions);
+        let view = TradesView {
+            positions: &positions,
+            positions_loaded: self.loads.positions,
+            positions_complete: self.loads.positions_complete,
+            balance_loaded: self.loads.balance,
+            live: self.loads.live && !self.loads.orders_stale,
+            positions_requested_at: self.loads.asked_at,
+            positions_undated: self.loads.tables,
+            has_market: &|symbol| symbol == SYMBOL,
+        };
+        let now = T0 + self.now;
+        if self.state.follow_closed_trades(ACCOUNT, None, &view, now) {
+            self.schedule();
+        }
+        self.ask();
+    }
+
+    fn ask(&mut self) {
+        for ask in self.state.take_side_asks(ACCOUNT, T0 + self.now) {
+            self.asks.push(Wire::Num(self.now));
+            let Some(read) = self.reads.pop_front() else {
+                continue;
+            };
+            let answer = match read.get("answer").str() {
+                "flat" => SidePosition::Flat,
+                "open" => SidePosition::Open,
+                "unlisted" => SidePosition::Unlisted,
+                _ => continue,
+            };
+            let due = self.now + read.get("delay").num();
+            self.add_timer(due, Timer::Answer(ask, answer));
+        }
     }
 
     fn add_timer(&mut self, due: f64, timer: Timer) {
@@ -439,10 +568,11 @@ impl Replay {
 
     /// TS: scheduleAutoStopMaintenance, with the account's round already scheduled or not.
     fn schedule(&mut self) {
-        if !self
-            .timers
-            .iter()
-            .any(|(_, _, timer)| *timer == Timer::Debounce)
+        if self.passes
+            && !self
+                .timers
+                .iter()
+                .any(|(_, _, timer)| *timer == Timer::Debounce)
         {
             self.add_timer(self.now + 250.0, Timer::Debounce);
         }
@@ -463,6 +593,15 @@ impl Replay {
             match timer {
                 Timer::Debounce => self.round(),
                 Timer::Recheck(_) => self.schedule(),
+                Timer::Answer(ask, answer) => {
+                    if self.state.note_side_answer(ACCOUNT, &ask, answer) {
+                        self.schedule();
+                    }
+                }
+                Timer::Note => self.held.push(object(vec![
+                    ("at", Wire::Num(self.now)),
+                    ("frozen", Wire::from_json(self.state.frozen().clone())),
+                ])),
             }
         }
         self.now = limit;
@@ -489,10 +628,10 @@ impl Replay {
             &self.exchange,
             &self.orders,
             &positions,
+            self.loads.positions,
+            self.loads.positions_complete,
             true,
-            true,
-            true,
-            false,
+            self.loads.orders_stale,
             &|symbol, side| opening_on_its_way(&live, symbol, side),
             T0 + self.now,
         );
@@ -534,11 +673,14 @@ impl Replay {
                 exchange_name: &self.exchange,
                 orders: &self.orders,
                 positions: &positions,
-                positions_loaded: true,
-                balance_loaded: true,
-                positions_complete: true,
+                positions_loaded: self.loads.positions,
+                balance_loaded: self.loads.balance,
+                positions_complete: self.loads.positions_complete,
+                positions_requested_at: self.loads.asked_at,
+                positions_undated: self.loads.tables,
+                private_live: self.loads.live,
                 orders_loaded: true,
-                orders_stale: false,
+                orders_stale: self.loads.orders_stale,
                 account_orders_read_at: None,
                 market: Some(&self.market),
                 amount_limits: AmountLimits::default(),
@@ -554,6 +696,7 @@ impl Replay {
             Step::Resolve(result) => Some(pass.resolve(&mut ctx, result)),
         };
         self.drain_events();
+        self.ask();
         step
     }
 
@@ -872,6 +1015,8 @@ web_family! {
     web_maintainer_1 => "web.maintainer", shard 1 of 4;
     web_maintainer_2 => "web.maintainer", shard 2 of 4;
     web_maintainer_3 => "web.maintainer", shard 3 of 4;
+    web_closed_trade_0 => "web.closedTrade", shard 0 of 2;
+    web_closed_trade_1 => "web.closedTrade", shard 1 of 2;
 }
 
 #[test]

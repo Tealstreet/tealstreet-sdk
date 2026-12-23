@@ -33,9 +33,7 @@ use safe_cex_enforced_risk::host::state::{
 use safe_cex_enforced_risk::host::telemetry::{
     AutoStopRecord, FailureFields, RecordBody, WindowEnd,
 };
-use safe_cex_enforced_risk::port::{
-    StoreExtras, market_of, order_of, position_of, read_trade, ticker_last,
-};
+use safe_cex_enforced_risk::port::{StoreExtras, order_of, position_of, read_trade, ticker_last};
 use safe_cex_enforced_risk::settings::{
     PlannedStops, resolve_enforced_risk_account, with_enforced_risk_defaults,
 };
@@ -278,6 +276,8 @@ struct Snapshot {
     positions_loaded: bool,
     balance_loaded: bool,
     positions_complete: bool,
+    positions_requested_at: Option<f64>,
+    positions_undated: u64,
     orders_loaded: bool,
     orders_stale: bool,
     account_orders_read_at: Option<f64>,
@@ -316,27 +316,23 @@ fn follow_closed_trades(
     state: &mut AutoStopState,
     store: &AlgoStore,
     account: &str,
-    may_ask: bool,
+    private_live: bool,
 ) -> bool {
     if !state.has_open_frozen_max_loss(account) {
         return false;
     }
-    let orders: Vec<Rc<Order>> = store.orders.iter().map(|o| Rc::new(order_of(o))).collect();
-    let native = native_of(store);
     let loaded = store.loaded.unwrap_or_default();
     let view = TradesView {
-        orders: &orders,
         positions: &positions_of(store),
         positions_loaded: loaded.positions,
         positions_complete: loaded.positions_complete,
-        orders_loaded: loaded.orders,
-        market_of: &|symbol| {
-            let option = store.option_symbols.contains(symbol);
-            Some(market_of(store.markets.get(symbol)?, option))
-        },
-        remaining_native: &|order| native.get(&order.id).copied(),
+        balance_loaded: loaded.balance,
+        live: private_live && !loaded.orders_stale,
+        positions_requested_at: store.positions_requested_at,
+        positions_undated: store.positions_undated,
+        has_market: &|symbol| store.markets.contains_key(symbol),
     };
-    state.follow_closed_trades(account, None, &view, may_ask, executor::now_ms())
+    state.follow_closed_trades(account, None, &view, executor::now_ms())
 }
 
 /// TS readSidePosition: one side of a `readPositions` answer. None where the venue has no such read, it
@@ -356,8 +352,15 @@ fn side_position(read: Option<&FreshRead>, ask: &SideAsk) -> Option<SidePosition
     })
 }
 
-/// The store's rows as counted by their changes, what it had loaded, and who wrote.
-type Followed = (engine::UpdateIds, Option<engine::Loaded>, Writer);
+/// The positions tables and row changes counted, what the store had loaded, and whether the private
+/// connection was up.
+type Followed = (
+    Option<f64>,
+    u64,
+    engine::UpdateIds,
+    Option<engine::Loaded>,
+    bool,
+);
 
 /// A positions read on its way, with the sides it was asked for.
 type SideRead = std::pin::Pin<Box<dyn Future<Output = (Vec<SideAsk>, Option<FreshRead>)>>>;
@@ -394,6 +397,8 @@ impl Snapshot {
             positions_loaded: loaded.positions,
             balance_loaded: loaded.balance,
             positions_complete: loaded.positions_complete,
+            positions_requested_at: store.positions_requested_at,
+            positions_undated: store.positions_undated,
             orders_loaded: loaded.orders,
             orders_stale: loaded.orders_stale,
             account_orders_read_at: store.account_orders_read_at,
@@ -505,6 +510,8 @@ pub(crate) struct Resident {
     gate: Gate,
     /// Who holds the account live.
     held_live: Box<dyn Fn() -> Presence>,
+    /// The account's private connection is up (TS `store.socketHealth`).
+    private_live: Box<dyn Fn() -> bool>,
     /// Sends a frame to every live holder.
     broadcast: Box<dyn Fn(String)>,
     /// Set by the algo host when the account's disposal begins.
@@ -844,6 +851,9 @@ impl Unresolved {
             positions_loaded: loaded.positions,
             balance_loaded: loaded.balance,
             positions_complete: loaded.positions_complete,
+            positions_requested_at: store.positions_requested_at,
+            positions_undated: store.positions_undated,
+            private_live: false,
             orders_loaded: loaded.orders,
             orders_stale: loaded.orders_stale,
             account_orders_read_at: store.account_orders_read_at,
@@ -990,6 +1000,7 @@ impl Resident {
         owner: &str,
         gate: Gate,
         held_live: Box<dyn Fn() -> Presence>,
+        private_live: Box<dyn Fn() -> bool>,
         broadcast: Box<dyn Fn(String)>,
         stopped: Rc<Cell<bool>>,
         mark: Box<dyn Fn(CommandId) -> Mark>,
@@ -1001,6 +1012,7 @@ impl Resident {
             owner: owner.to_owned(),
             gate,
             held_live,
+            private_live,
             broadcast,
             stopped,
             policy: None,
@@ -1059,6 +1071,7 @@ impl Resident {
             None => {
                 let mut policy = Policy::of(delivery);
                 self.take_on_confirmed(&mut policy.state);
+                policy.state.take_on_trades(self.held().trades());
                 self.policy = Some(policy);
             }
         }
@@ -1091,6 +1104,7 @@ impl Resident {
         let mut changes = self.port.subscribe();
         self.inputs = Some(inputs);
         loop {
+            self.ask_exchange();
             let now = executor::now_ms();
             let due = self
                 .rechecks
@@ -1108,7 +1122,6 @@ impl Resident {
                 self.advertise(Writer::Client);
                 return;
             };
-            self.ask_exchange();
             // the maintainer runs as the web's does: on rows, a delivery or a due recheck
             let mut woken = tokio::select! {
                 Some((asked, read)) = self.side_reads.next(), if !self.side_reads.is_empty() => {
@@ -1163,13 +1176,11 @@ impl Resident {
         }
     }
 
-    /// TEAL-1071: a position gone between two rounds closed, whoever writes. Follows only when the store's
-    /// rows or what it has loaded changed, a wait is over or `forced`; true when a max loss was dropped.
+    /// TEAL-1071: a position gone between two rounds closed, whoever writes. Follows only on a new positions
+    /// table, a change of rows, of what is loaded or of the connection, or when `forced`; true when a max loss
+    /// was dropped.
     fn follow_trades(&mut self, forced: bool) -> bool {
-        let due = self
-            .closed_trades_due()
-            .is_some_and(|due| due <= executor::now_ms());
-        if !self.trades_moved() && !forced && !due {
+        if !self.trades_moved() && !forced {
             return false;
         }
         let Some(mut policy) = self.policy.take() else {
@@ -1180,17 +1191,31 @@ impl Resident {
         dropped
     }
 
-    /// Whether the trades must be followed again for something other than time.
     fn trades_moved(&mut self) -> bool {
-        let writer = self.writer_now();
+        let live = (self.private_live)();
         let store = self.port.store();
-        let read = Some((store.update_ids, store.loaded, writer));
+        let read = Some((
+            store.positions_requested_at,
+            store.positions_undated,
+            store.update_ids,
+            store.loaded,
+            live,
+        ));
         std::mem::replace(&mut self.followed, read) != read
     }
 
     fn follow_trades_in(&self, state: &mut AutoStopState) -> bool {
-        let may_ask = self.writer_now() == Writer::Resident;
-        follow_closed_trades(state, &self.port.store(), &self.account, may_ask)
+        let live = (self.private_live)();
+        let dropped = follow_closed_trades(state, &self.port.store(), &self.account, live);
+        self.keep_trades(state);
+        dropped
+    }
+
+    /// Keeps what is known of the open trades beside the holds, for a rebuilt account's resident on this box
+    /// (TEAL-1071): a trade in doubt stays in doubt there, and one known to be over stays over.
+    fn keep_trades(&self, state: &AutoStopState) {
+        self.held()
+            .keep_trades(state.trade_memory(), executor::now_ms());
     }
 
     /// The round may have passed the side already, so one that lost its max loss is planned again.
@@ -1201,20 +1226,33 @@ impl Resident {
         }
     }
 
+    /// Only the writer asks, where the venue has such a read; elsewhere the record waits for another proof.
+    fn may_ask_exchange(&self) -> bool {
+        self.writer_now() == Writer::Resident && self.port.capabilities().fresh_positions
+    }
+
+    /// When the exchange is asked next.
     fn closed_trades_due(&self) -> Option<f64> {
-        self.policy.as_ref()?.state.closed_trades_due(&self.account)
+        let due = self
+            .policy
+            .as_ref()?
+            .state
+            .closed_trades_due(&self.account)?;
+        self.may_ask_exchange().then_some(due)
     }
 
     /// Asks the exchange for the positions of the sides that wait for it, all in one read and beside the
-    /// rounds. A venue without that read answers nothing: the time without a row decides there.
+    /// rounds.
     fn ask_exchange(&mut self) {
-        if self.writer_now() != Writer::Resident || !self.port.capabilities().fresh_positions {
+        if !self.may_ask_exchange() {
             return;
         }
         let Some(policy) = &mut self.policy else {
             return;
         };
-        let asks = policy.state.take_side_asks(&self.account);
+        let asks = policy
+            .state
+            .take_side_asks(&self.account, executor::now_ms());
         if asks.is_empty() {
             return;
         }
@@ -1250,6 +1288,9 @@ impl Resident {
             if let Some(answer) = side_position(read, ask) {
                 dropped |= policy.state.note_side_answer(&self.account, ask, answer);
             }
+        }
+        if let Some(policy) = &self.policy {
+            self.keep_trades(&policy.state);
         }
         dropped
     }
@@ -1544,6 +1585,9 @@ impl Resident {
             positions_loaded: loaded.positions,
             balance_loaded: loaded.balance,
             positions_complete: loaded.positions_complete,
+            positions_requested_at: store.positions_requested_at,
+            positions_undated: store.positions_undated,
+            private_live: false,
             orders_loaded: loaded.orders,
             orders_stale: loaded.orders_stale,
             account_orders_read_at: store.account_orders_read_at,
@@ -1645,6 +1689,7 @@ impl Resident {
     ) -> T {
         let now = executor::now_ms();
         let snapshot = self.snapshot(policy, Some(symbol), now);
+        let private_live = (self.private_live)();
         let remaining = |order: &Order| snapshot.native.get(&order.id).copied();
         let view = StoreView {
             exchange_name: &snapshot.venue,
@@ -1653,6 +1698,9 @@ impl Resident {
             positions_loaded: snapshot.positions_loaded,
             balance_loaded: snapshot.balance_loaded,
             positions_complete: snapshot.positions_complete,
+            positions_requested_at: snapshot.positions_requested_at,
+            positions_undated: snapshot.positions_undated,
+            private_live,
             orders_loaded: snapshot.orders_loaded,
             orders_stale: snapshot.orders_stale,
             account_orders_read_at: snapshot.account_orders_read_at,
