@@ -203,13 +203,13 @@ fn runtime_admission_requires_dispatch_and_complete_shared_policy() {
 }
 
 #[test]
-fn remote_wire_policy_rejects_unknown_codecs_labels_and_unbound_fixed_ids() {
+fn remote_wire_policy_rejects_unknown_codecs_labels_and_fixed_ids() {
     for wire in [
         r#"{"exchangeName":"bybit","extraData":"typo"}"#,
         r#"{"exchangeName":"bybit","requestId":"fixed"}"#,
         r#"{"exchangeName":"Bybit"}"#,
         r#"{"exchangeName":"bybit","typo":true}"#,
-        r#"{"exchangeName":"binancespot","extraData":"binanceSpot","requestId":""}"#,
+        r#"{"exchangeName":"binancespot","extraData":"binanceSpot","requestId":"fixed"}"#,
     ] {
         let json = format!(
             r#"{{"default":{{"canSign":[],"privateEligible":[]}},"venues":{{"v":{{"remoteSigning":{{"wire":{wire}}}}}}}}}"#
