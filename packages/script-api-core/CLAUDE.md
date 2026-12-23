@@ -883,8 +883,11 @@ entries } }` names every entry the trader can cancel (working rows and
   `exceedsMaxLoss`, `overRisked`) or snaps passes as asked where, in every
   world (the same entries kept, order of fills at once, scope and drop), the
   trade after it is bounded and, at every fill size, loses no more than the
-  max loss, or no more than that world before (some order before at least
-  every order after, at each configuration's corner); a stop moved closer at
+  max loss, or no more than that world before: each outcome after (one order
+  of the ties, over the fills it stands for) is matched by some outcome before
+  that loses at least as much at every one of those fills. Different outcomes
+  after may be matched by different ones before (TEAL-559: one outcome before
+  no longer has to cover them all); a stop moved closer at
   its size (or larger and not farther) may also leave a world unbounded that
   already was, where no kept entry may fill in part, leaving no lot more open and its stops realizing no more than the
   larger of the max loss and what they realized before. A stop resized

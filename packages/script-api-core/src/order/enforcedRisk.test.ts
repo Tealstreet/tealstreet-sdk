@@ -16458,6 +16458,52 @@ describe('TEAL-559: a Partial bracket survives beside a later Full bracket', () 
       expect(truthAt(1.5)).toBeGreaterThan(116);
     });
 
+    it(`${side}: a farther stop passes where each outcome after is matched by some outcome before, not all by one`, () => {
+      const [from, to] = [at(84), at(80)];
+      const entry = { id: 'entry', price: at(99), size: 2, bracket: at(85.25) };
+      const position = { extra: { stopScope: OrderStopScope.Position } };
+      const book = enforcedRiskBook({
+        market,
+        bufferBps: 0,
+        referencePrice: 100,
+        maxLoss: { kind: 'amount', value: 18 },
+        positions: [openPosition(side, 1, 100, market)],
+        orders: [
+          stopOrder(side, from, 0, { id: 'full', ...position }),
+          stopOrder(side, at(87.5), 2, { id: 'sized', ...position }),
+          limitEntry(side, entry.price, entry.size, { id: entry.id, stopLoss: entry.bracket }),
+        ],
+        farthestBrackets: record(side, entry.bracket),
+      });
+      const truthAt = (full: number) =>
+        Math.max(
+          ...([false, 'brackets', 'all'] as const).map(
+            (dropOnFlat) =>
+              walkVenue({
+                isLong,
+                fee: 0,
+                buffer: 0,
+                held: [{ size: 1, price: 100, id: 'held' }],
+                stops: [
+                  { price: full, exit: full, size: 'whole', position: true },
+                  { price: at(87.5), exit: at(87.5), size: 2, position: true },
+                ],
+                brackets: [],
+                entries: [entry],
+                mode: 'wholeStops',
+                mixed: true,
+                partial: 0.5,
+                cancellable: true,
+                dropOnFlat,
+              }).loss,
+          ),
+        );
+      expect(truthAt(from)).toBe(42.25);
+      expect(truthAt(to)).toBe(42.25);
+      const edit = { orderId: 'full', fromPrice: from, toPrice: to, reduceOnly: true };
+      expect(decideStopEdit(book, side, edit, 'refuse')).toEqual({ kind: 'allow' });
+    });
+
     it(`${side}: with a stop on every entry the gate's admission holds in every world, partial fills and cancels included`, () => {
       const book = enforcedRiskBook({
         market,

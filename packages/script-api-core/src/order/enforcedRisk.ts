@@ -6360,14 +6360,15 @@ export const listExactVenueWorlds = (
  * A stop edit the strict walk refuses passes where the venue's worlds can be listed (`exactVenueWorlds`) and none is
  * worse for it (TEAL-491). Each world after the edit is held to the same world before it (the same entries kept, order
  * of fills at once, scope and drop), at every fill size. Bounded, it loses no more than the max loss at any fill, or no
- * more than that world before at every fill: some order before loses at least as much as every order after, over
- * the same fills. Unbounded (only for a stop moved closer at its size, or made larger and not farther,
- * and only where no kept entry may fill in part), it was unbounded before, leaves no more of any lot open than that
- * world did, and its stops realize no more than the larger of the max loss and what they realized before. A stop
- * resized between sized and whole is the same world whichever way a bracket would have treated it, held to the less of
- * the two before. The strict walk over-reads where it assumes a bracket replaced the stops before any bracketed entry
- * filled; listing every world reads the venue itself. Where the book before cannot be listed, every world after must be
- * bounded within the max loss (TEAL-525: the budget reads the asked book so).
+ * more than that world before at any fill: each outcome after (`ExactLeaf`: one order of the ties over the fills it
+ * stands for) is matched by some outcome before that loses at least as much at every one of those fills. Different
+ * outcomes after may be matched by different ones before (TEAL-559). Unbounded (only for a stop moved closer at its size,
+ * or made larger and not farther, and only where no kept entry may fill in part), it was unbounded before, leaves no more
+ * of any lot open than that world did, and its stops realize no more than the larger of the max loss and what they
+ * realized before. A stop resized between sized and whole is the same world whichever way a bracket would have treated
+ * it, held to the less of the two before. The strict walk over-reads where it assumes a bracket replaced the stops before
+ * any bracketed entry filled; listing every world reads the venue itself. Where the book before cannot be listed, every
+ * world after must be bounded within the max loss (TEAL-525: the budget reads the asked book so).
  */
 const exactlyAdmits = (
   book: EnforcedRiskBook,

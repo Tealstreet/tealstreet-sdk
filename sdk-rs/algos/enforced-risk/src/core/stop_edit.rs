@@ -466,6 +466,8 @@ fn exact_key(world: &ExactWorld, common: &[String]) -> String {
     .to_string()
 }
 
+/// TS `exactlyAdmits`. A bounded world past the max loss passes where each outcome after is matched by some outcome of
+/// the same world before that loses at least as much over its own fills; different outcomes may match different ones.
 fn exactly_admits(book: &Book, side: PositionSide, edit: &StopEdit, budget: &ExactBudget) -> bool {
     let AccountPolicy::Enforced(policy) = &book.policy else {
         return false;
