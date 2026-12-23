@@ -1127,6 +1127,51 @@ fn blofin_duplicate_stop_waits_out_the_backoff_once_a_seen_free_slot_is_refuted(
     );
 }
 
+// TS retryOfflineRefusals and stopSlotHeld's `backingOff` (TEAL-1060): a refusal made with the connection
+// down is tried again once on the reconnect, though the slot's freeing was refuted, and refused again it backs
+// off from 10 s, still refuted. One made while connected waits its backoff out
+#[test]
+fn blofin_slot_refused_offline_is_tried_again_once_on_the_reconnect() {
+    for offline in [true, false] {
+        let mut world = blofin_refusing_duplicate_stops();
+        world.reconnect(!offline, false);
+        // the slot is shown taken, then free, inside each backoff: the second send refutes the list
+        let refuse_after_a_flicker = |world: &mut World, wait: f64| {
+            world.set_orders(vec![full("trader", 57_000.0)]);
+            world.pass();
+            world.set_orders(Vec::new());
+            world.pass();
+            world.advance(wait);
+            world.orders_read_at = Some(world.now);
+            world.pass();
+        };
+        refuse_after_a_flicker(&mut world, 11_000.0);
+        refuse_after_a_flicker(&mut world, 11_000.0);
+        refuse_after_a_flicker(&mut world, 11_000.0);
+        let refused = world.placed().len();
+        refuse_after_a_flicker(&mut world, 11_000.0);
+        assert_eq!(
+            world.placed().len(),
+            refused,
+            "refuted: it waits its backoff out"
+        );
+
+        assert_eq!(world.reconnect(true, false), offline);
+        world.pass();
+        assert_eq!(world.placed().len(), refused + usize::from(offline));
+        if offline {
+            assert_eq!(world.recheck(), Some(10_000.0), "from 10 s again");
+            refuse_after_a_flicker(&mut world, 9_000.0);
+            assert_eq!(world.placed().len(), refused + 1, "still refuted");
+            assert!(!world.reconnect(true, false), "once");
+            world.advance(1_000.0);
+            world.pass();
+            assert_eq!(world.placed().len(), refused + 2);
+            assert_eq!(world.recheck(), Some(20_000.0));
+        }
+    }
+}
+
 /// BloFin refusing whole stops alone, as it does while the trader's whole take profit fills the slot.
 fn refuse_whole_stops(world: &mut World) {
     world.venue = Box::new(|action, orders| match action {
@@ -2718,6 +2763,81 @@ fn never_consolidates_on_an_out_of_date_order_list() {
     settle(&mut world);
     settle(&mut world);
     assert!(world.sent.is_empty(), "{:?}", world.sent);
+}
+
+// TEAL-1060: the stop the engine placed again with the trader's take profit is still maintained;
+// OKX leaves ours in place under its id
+#[test]
+fn keeps_moving_its_whole_stop_once_a_take_profit_joins_it() {
+    for (venue, id, again) in [
+        ("woo", "slot", "89"),
+        ("blofin", "91__stop_loss", "92__stop_loss"),
+        ("okx", "slot", "slot"),
+    ] {
+        let own = slot_stop(id, 57_000.0);
+        let mut world = world_on(venue, 0.002, vec![own]);
+        world.state.remember_own_auto_stop(id, ACCOUNT, world.now);
+        let beside = world.state.own_stop_beside_new_take_profit(
+            ACCOUNT,
+            venue,
+            &world.orders,
+            SYMBOL,
+            PositionSide::Long,
+            (0.0, false),
+            world.now,
+        );
+        assert_eq!(beside.is_some(), venue != "okx");
+        world.set_orders(vec![whole_take_profit(), slot_stop(again, 57_000.0)]);
+        // before the answer names it, the row reads as the trader's
+        world.pass();
+        assert_eq!(world.sent.is_empty(), venue != "okx", "{venue}");
+        if let Some(own) = beside {
+            let answer = ["88".to_owned(), "89".to_owned(), "92".to_owned()];
+            world
+                .state
+                .note_own_stop_placed_again(ACCOUNT, venue, &own, &answer, world.now);
+            world.pass();
+        }
+        assert_eq!(world.amends(), [(again.to_owned(), Some(58_000.0), None)]);
+        assert!(world.placed().is_empty(), "{venue}");
+    }
+}
+
+// TS: "tries again at once on the reconnect after a long outage…" and "tries a growth part refused
+// offline again at once on the reconnect"
+#[test]
+fn tries_a_stop_refused_offline_again_at_once_on_the_reconnect() {
+    let first = || world_on("woo", 0.002, Vec::new());
+    let part = || woo_parts(0.007, &[("101", 0.002), ("102", 0.002), ("103", 0.002)]);
+    for (what, make) in [
+        ("first stop", &first as &dyn Fn() -> World),
+        ("growth part", &part),
+    ] {
+        for offline in [true, false] {
+            let mut world = make();
+            world.venue = Box::new(|_, _| fail("refused"));
+            assert!(!world.reconnect(!offline, false));
+            for _ in 0..4 {
+                world.pass();
+                world.advance(world.recheck().unwrap() + 100.0);
+            }
+            world.pass();
+            world.clear();
+            world.venue = Box::new(ok_venue);
+            world.advance(1_000.0);
+            world.pass();
+            assert!(world.sent.is_empty(), "{what}: backed off");
+
+            assert!(
+                !world.reconnect(true, true),
+                "{what}: the list is out of date"
+            );
+            assert_eq!(world.reconnect(true, false), offline, "{what}");
+            assert!(!world.reconnect(true, false), "{what}: once");
+            world.pass();
+            assert_eq!(world.placed().len(), usize::from(offline), "{what}");
+        }
+    }
 }
 
 /// A world whose max loss is 1% of a balance not read yet.

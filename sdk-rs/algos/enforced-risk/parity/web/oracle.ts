@@ -465,6 +465,11 @@ const FAMILIES: Record<string, Family> = {
         whole: (s.wholeStopOf(ACCOUNT, orders, SYMBOL, side) as Order | undefined)?.id ?? null,
         traderSlot:
           (s.traderFullSlotStop(ACCOUNT, orders, SYMBOL, side, input.exchangeName) as Order | undefined)?.id ?? null,
+        besideTakeProfit:
+          (
+            s.ownStopBesideNewTakeProfit(ACCOUNT, input.exchangeName, orders, SYMBOL, side, { amount: 0 }, store) as
+              Order | undefined
+          )?.id ?? null,
       });
       return {
         input,
@@ -589,7 +594,7 @@ const FAMILIES: Record<string, Family> = {
       };
     },
   },
-  'web.maintainer': { cases: 400, run: (rng) => maintainerCase(rng, MAINTAINER_VENUES) },
+  'web.maintainer': { cases: 600, run: (rng) => maintainerCase(rng, MAINTAINER_VENUES) },
   // the same maintainer, drawn around an entry that rests, fills in parts or goes, beside the side's own stop (TEAL-1076)
   'web.restingEntryStop': { cases: 160, run: (rng) => maintainerCase(rng, ENTRY_STOP_VENUES, ENTRY_KINDS) },
   // Coinbase's first stop beside one resting entry's: how the web moves or resizes a stop there is not ported (TEAL-1074)
@@ -609,7 +614,14 @@ const MAINTAINER_VENUES = [
   'bitunix',
   'woofi',
   'paper',
+  // the engine places a whole stop again, as a pair, when a whole take profit joins it (TEAL-939)
+  'woo',
+  'woo',
+  'blofin',
+  'blofin',
+  'okx',
 ];
+const PAIRED_VENUES = ['woo', 'blofin'];
 const STEPS = [300, 1_000, 2_500, 5_000, 9_000, 12_500, 14_000, 15_500, 16_000, 31_000];
 
 /** Where a pass leaves a resting entry's stop alone, and two where it moves one. */
@@ -628,14 +640,32 @@ const KINDS = [
   'flat',
   'reopen',
   'putBack',
+  'takeProfit',
+  'takeProfit',
+  'dropTakeProfit',
 ];
 const ENTRY_KINDS = ['frame', 'entry', 'entryStatus', 'partFill', 'fill', 'cancelEntry', 'move', 'resize'];
 const COINBASE_KINDS = ['frame', 'entryStatus'];
 
+/** A take profit sent from Tealstreet: the orders it found and the ids its answer named. */
+interface SentTakeProfit {
+  before: Order[];
+  amount: number;
+  close: boolean;
+  answered?: string[];
+}
+
 /** Seeded events of `kinds` on one of `venues`; the resting-entry family always starts with an entry. */
 const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readonly string[] = KINDS) => {
   const scene = genScene(rng);
-  const market = { ...scene.market, isSpot: undefined, takerFee: 0.0005 } as Market;
+  const step = scene.market.precision.amount;
+  const market = {
+    ...scene.market,
+    isSpot: undefined,
+    takerFee: 0.0005,
+    // an order size most positions here outgrow: WOO's own sized stops are then several parts of one (TEAL-961)
+    ...(rng.chance(0.6) ? { limits: { ...scene.market.limits, amount: { min: step * 2, max: step * 15 } } } : {}),
+  } as Market;
   const side = rng.pick([PositionSide.Long, PositionSide.Short]);
   const venue = rng.pick(venues);
   /** Bybit's API, the demo account's included: its slot rows carry `stopScope: 'position'`. */
@@ -785,7 +815,7 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
         ...orders,
         {
           ...stopOrder(sent.price ?? 0, true, sent.amount ?? 0),
-          id: answer.ids[0],
+          id: (state.stopRowId as (...a: unknown[]) => string)(venue, answer.ids[0]),
           clientOrderId: ownTag(venue, answer.ids[0]),
         },
       ];
@@ -797,7 +827,11 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
   for (let i = 0; i < first; i += 1) {
     const own = rng.chance(0.7);
     engine.store.orders.push(
-      stopOrder(at(price0, rng.pick([-0.4, -0.1, 0, 0, 0.1, 0.5, 2])), own, sized && rng.chance(0.7) ? size() : 0),
+      stopOrder(
+        at(price0, rng.pick([-0.4, -0.1, 0, 0, 0.1, 0.5, 2])),
+        own,
+        (sized || rng.chance(0.3)) && rng.chance(0.7) ? size() : 0,
+      ),
     );
   }
   const events: {
@@ -807,9 +841,12 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
     kind: string;
     leg?: { trigger: number; restless: boolean };
     entries?: string[];
+    takeProfit?: SentTakeProfit;
   }[] = [];
   let leg: { trigger: number; restless: boolean } | undefined;
   let entries: string[] | undefined;
+  let takeProfit: SentTakeProfit | undefined;
+  const besideTakeProfit: (string | null)[] = [];
   /** A Bitunix stop whose take profit alone was cancelled: the engine places it again under a new order. */
   let putBack: Order | undefined;
   const mutate = (kind: string) => {
@@ -932,6 +969,49 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
                 .map((o) => (o.parentId === entry.id ? { ...o, parentId: undefined, reduceOnly: true } : o));
         break;
       }
+      case 'takeProfit': {
+        // the trader's take profit sent from Tealstreet: on WOO and BloFin a whole one has the engine cancel the side's
+        // whole stop and place both as a pair, untagged, under the ids it answers (TEAL-939)
+        const before = store.orders;
+        const whole = rng.chance(0.85);
+        const amount = whole && rng.chance(0.8) ? 0 : size();
+        const close = whole && amount > 0;
+        const own = (state.ownStopBesideNewTakeProfit as (...a: unknown[]) => Order | undefined)(
+          ACCOUNT,
+          venue,
+          before,
+          SYMBOL,
+          sideName(side),
+          { amount, close },
+        );
+        const target = { ...stopOrder(at(scene.center, -3), false, amount), type: OrderType.TakeProfit };
+        const slot = stops.filter((o) => o.amount === 0);
+        const paired = PAIRED_VENUES.includes(venue) && whole && slot.length === 1 ? slot[0] : undefined;
+        const pair = `s${++seq}`;
+        const { clientOrderId: _clientOrderId, ...stop } = paired ?? target;
+        store.orders = [
+          ...before.filter((o) => o !== paired && o.type !== OrderType.TakeProfit),
+          venue === 'blofin' ? { ...target, id: `${target.id}__take_profit` } : target,
+          ...(paired
+            ? [
+                {
+                  ...stop,
+                  id: venue === 'blofin' ? `${target.id}__stop_loss` : pair,
+                  // the trader took the slot at another price meanwhile
+                  ...(rng.chance(0.15) ? { price: at(paired.price, rng.pick([-0.4, 0.4])) } : {}),
+                } as Order,
+              ]
+            : []),
+        ];
+        const answered = rng.chance(0.85) ? (venue === 'blofin' ? [target.id] : [target.id, pair]) : undefined;
+        if (own && answered) (state.noteOwnStopPlacedAgain as (...a: unknown[]) => void)(ACCOUNT, venue, own, answered);
+        besideTakeProfit.push(own?.id ?? null);
+        takeProfit = { before, amount, close, ...(answered ? { answered } : {}) };
+        break;
+      }
+      case 'dropTakeProfit':
+        store.orders = store.orders.filter((o) => o.type !== OrderType.TakeProfit);
+        break;
       case 'dropEntries':
         store.orders = store.orders.filter((o) => o.type !== OrderType.Limit && o.parentId === undefined);
         break;
@@ -954,6 +1034,7 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
     const kind = i > 0 ? rng.pick(kinds) : kinds === KINDS ? 'frame' : 'entry';
     leg = undefined;
     entries = undefined;
+    takeProfit = undefined;
     mutate(kind);
     events.push({
       at: Date.now() - T0,
@@ -962,6 +1043,7 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
       kind,
       ...(leg ? { leg } : {}),
       ...(entries ? { entries } : {}),
+      ...(takeProfit ? { takeProfit } : {}),
     });
     (maintainer.scheduleAutoStopMaintenance as (account: string) => void)(ACCOUNT);
     await clock.tickAsync(rng.pick(STEPS));
@@ -988,6 +1070,7 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
     output: drawn({
       sends: world.sends.map((s) => ({ ...s, at: s.at - T0 })),
       warnings: world.warnings.map((w) => ({ at: w.at - T0, message: decodeMessage(w.message) ?? w.message })),
+      besideTakeProfit,
     }),
   };
 };
