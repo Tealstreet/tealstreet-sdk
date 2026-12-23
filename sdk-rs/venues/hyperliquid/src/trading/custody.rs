@@ -21,6 +21,17 @@ pub(crate) const PACING: safe_cex_engine::request_context::Pacing =
         group: 1,
         minimum_gap_ms: 334.0,
     };
+/// A referral write gets its own short bound (`referrer::TIMEOUT_MS`), so a user write
+/// that arrives while it is out waits one short round trip at most.
+fn call_for(effect: &Effect) -> SerialCall {
+    match effect {
+        Effect::SetReferrer => SerialCall {
+            timeout_ms: super::referrer::TIMEOUT_MS,
+            ..call()
+        },
+        _ => call(),
+    }
+}
 fn call() -> SerialCall {
     SerialCall {
         auth: CallAuth::Preflight,
@@ -445,7 +456,7 @@ impl Hyperliquid {
                 let (plan, slot) = cx
                     .admit_serial_plan(
                         &custody.preflight,
-                        call(),
+                        call_for(&effect),
                         SerialPolicy {
                             credential: Some(authority),
                             pacing: None,
@@ -463,7 +474,7 @@ impl Hyperliquid {
                             plan,
                             custody.slot.as_ref().unwrap(),
                             &context,
-                            call(),
+                            call_for(&effect),
                         )
                         .map_err(|e| e.venue_error())?,
                     );

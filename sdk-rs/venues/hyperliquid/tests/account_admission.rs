@@ -22,11 +22,16 @@ impl Admission {
         Self::with_dex(false)
     }
     fn with_dex(hip: bool) -> Self {
-        let mut engine = safe_cex_engine::test_support::seeded_engine(Hyperliquid::new(Options {
-            key: Some(ACCOUNT.into()),
-            application_id: Some(ACCOUNT.into()),
-            ..Options::default()
-        }));
+        // A local signer, as a trading account has: only it reads the referral record.
+        let mut engine = support::private_engine(
+            Options {
+                key: Some(ACCOUNT.into()),
+                application_id: Some(ACCOUNT.into()),
+                ..Options::default()
+            },
+            SCALAR.into(),
+            false,
+        );
         engine.start(1000.0);
         let mut h = Self {
             engine,
@@ -131,6 +136,7 @@ impl Admission {
     }
 }
 
+const SCALAR: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
 const UNREFERRED: &str = r#"{"referredBy":null}"#;
 
 #[test]

@@ -1090,7 +1090,7 @@ impl Hyperliquid {
     /// a third would take the last background slot a fence's order read needs.
     /// `referrer_master` excludes vaults, so the read names the master account.
     fn read_referral(&mut self, cx: &mut Cx<'_, Pending>) {
-        if self.referrer_master().is_some() {
+        if self.referrer_eligible(cx) {
             self.account_read(cx, "referral", None, Request::Referral, false);
         }
     }
@@ -2312,7 +2312,7 @@ impl Hyperliquid {
             Request::Referral => {
                 self.account.referral = crate::trading::Referral::Unknown;
                 cx.event(
-                    Level::Debug,
+                    Level::Info,
                     code::REQUEST_FAILED,
                     error,
                     vec![("readKind", read_kind.into())],

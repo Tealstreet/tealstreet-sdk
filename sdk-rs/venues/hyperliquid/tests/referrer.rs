@@ -32,6 +32,8 @@ struct Account {
     referral_reads: Vec<String>,
     writes: Vec<HttpRequest>,
     actions: Vec<Action>,
+    /// What startup emitted, before `actions` is cleared for the test proper.
+    startup: Vec<Action>,
     now: f64,
 }
 
@@ -58,10 +60,11 @@ impl Account {
             referral_reads: Vec::new(),
             writes: Vec::new(),
             actions: Vec::new(),
+            startup: Vec::new(),
             now: 1000.0,
         };
         account.pump();
-        account.actions.clear();
+        account.startup = std::mem::take(&mut account.actions);
         account.reads.clear();
         account
     }
@@ -189,6 +192,18 @@ impl Account {
         })
     }
 
+    fn startup_events(&self) -> Vec<(String, String)> {
+        self.startup
+            .iter()
+            .filter_map(|action| match action {
+                Action::Notice(Notice::Event(event)) if event.level == Level::Info => {
+                    Some((event.code.to_owned(), format!("{:?}", event.fields)))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     fn logs(&self, code: &str) -> Vec<String> {
         self.actions
             .iter()
@@ -268,6 +283,8 @@ fn an_unreferred_account_gets_the_tealstreet_code_once_trading_is_quiet() {
     assert_eq!(account.done(7).as_deref(), Some(r#""set""#));
     account.assert_silent();
     assert!(account.logs("referrer.unset").is_empty());
+    // The one visible trace that the feature set a code, at Info.
+    assert_eq!(account.logs("referrer.set"), ["Hyperliquid referral code set"]);
     assert_eq!(account.ensure_quiet(8).as_deref(), Some(r#""alreadySet""#));
     assert_eq!(account.writes.len(), 1);
 }
@@ -371,13 +388,11 @@ fn a_referrer_set_elsewhere_after_the_read_is_refused_without_a_log() {
 /// order reconcile or Warn log, and never logged as a refusal.
 #[test]
 fn an_unproven_referral_write_is_silent_and_never_resent() {
-    let unlisted = r#"{"status":"err","response":"Something new"}"#;
-    let cases: [(Option<u16>, &str); 6] = [
+    let cases: [(Option<u16>, &str); 5] = [
         (None, ""),
         (Some(503), "unavailable"),
         (Some(500), r#"{"status":"err","response":"internal"}"#),
         (Some(429), "rate limited"),
-        (Some(200), unlisted),
         (Some(200), r#"{"status":"ok","response":{"type":"order"}}"#),
     ];
     for (status, body) in cases {
@@ -405,7 +420,7 @@ fn an_unproven_referral_write_is_silent_and_never_resent() {
         account.assert_silent();
         assert!(account.logs("order.outcome_unknown").is_empty());
         assert!(account.logs("referrer.unset").is_empty());
-        // Where the venue sees the reply at all, a Debug note; never a refusal.
+        // Where the venue sees the reply at all, one Info note; never a refusal.
         assert!(account.logs("referrer.unconfirmed").len() <= 1);
         assert!(
             !account
@@ -467,6 +482,7 @@ fn a_frame_fed_page_engine_never_reads_or_sends_it() {
         referral_reads: Vec::new(),
         writes: Vec::new(),
         actions: Vec::new(),
+        startup: Vec::new(),
         now: 1000.0,
     };
     account.pump();
@@ -478,4 +494,145 @@ fn a_frame_fed_page_engine_never_reads_or_sends_it() {
     );
     assert!(account.referral_reads.is_empty());
     assert!(account.writes.is_empty());
+}
+
+/// A refusal Hyperliquid words in a way we have not listed (a new eligibility rule, say)
+/// stays visible at Info with its own words, once per engine, and is never resent.
+#[test]
+fn an_unlisted_refusal_is_logged_once_with_the_venue_words() {
+    let mut account = Account::start(Account::main(), UNREFERRED);
+    account.ensure_quiet(7);
+    account.answer_write(200, r#"{"status":"err","response":"Something new"}"#);
+    assert!(account.failed(7).is_some());
+    assert_eq!(
+        account.logs("referrer.unset"),
+        ["Hyperliquid referral code not set: Something new"]
+    );
+    account.assert_silent();
+    assert_eq!(account.ensure_quiet(8).as_deref(), Some(r#""skipped""#));
+    assert_eq!(account.writes.len(), 1);
+    assert_eq!(account.logs("referrer.unset").len(), 1);
+}
+
+#[test]
+fn a_failed_referral_read_is_logged_at_info() {
+    let account = Account::start_with(
+        Account::main(),
+        Some((500, r#"{"referredBy":null}"#)),
+        r#"{"role":"user"}"#,
+    );
+    let failed: Vec<_> = account
+        .startup_events()
+        .into_iter()
+        .filter(|(code, fields)| code == "request.failed" && fields.contains("referral"))
+        .collect();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+}
+
+/// A signer that can sign but not inline: the box's COSIGNED browser link, or any device.
+/// It counts every signature it is asked for, as a person's device would see them.
+struct Device(
+    safe_cex_engine::signing::Provider,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+);
+impl safe_cex_engine::signing::Signer for Device {
+    fn sign(
+        &self,
+        request: safe_cex_engine::signing::SignRequest,
+    ) -> safe_cex_engine::signing::SignFuture {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.sign(request)
+    }
+    fn can_sign(
+        &self,
+        key: &safe_cex_engine::signing::KeyRef,
+        algorithm: safe_cex_engine::signing::Algorithm,
+    ) -> safe_cex_engine::signing::Capability {
+        self.0.can_sign(key, algorithm)
+    }
+    fn owned_public_address_capability(&self) -> safe_cex_engine::signing::Capability {
+        self.0.owned_public_address_capability()
+    }
+    fn create_public_address_setup(
+        &self,
+        request: safe_cex_engine::signing::SignRequest,
+    ) -> Option<Box<dyn safe_cex_engine::signing::OwnedSetupExecution>> {
+        self.0.create_public_address_setup(request)
+    }
+}
+
+fn remote_account(device: bool) -> (Account, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (provider, identities) = support::agent(&support::test_agent_secret(SCALAR));
+    let mut engine = safe_cex_engine::test_support::seeded_engine(Hyperliquid::new(Options {
+        credentials: identities.primary.clone(),
+        ..Account::main()
+    }));
+    if device {
+        engine
+            .set_signer(Some(std::sync::Arc::new(Device(provider, asked.clone()))))
+            .unwrap();
+    } else {
+        // The browser `remoteSigner`/`payloadSigner` shape: the host signs Action::Sign.
+        engine.set_signer(None).unwrap();
+        engine
+            .set_host_algorithms(Some(vec![safe_cex_engine::signing::Algorithm::Secp256k1Digest]))
+            .unwrap();
+    }
+    engine.set_identities(identities).unwrap();
+    let _ = engine.initialize_address_nonce(999.0);
+    engine.set_log_level(Level::Debug);
+    engine.start(1000.0);
+    let mut account = Account {
+        engine,
+        referral: Some((200, UNREFERRED)),
+        role: r#"{"role":"user"}"#,
+        reads: Vec::new(),
+        referral_reads: Vec::new(),
+        writes: Vec::new(),
+        actions: Vec::new(),
+        startup: Vec::new(),
+        now: 1000.0,
+    };
+    account.pump();
+    account.actions.clear();
+    (account, asked)
+}
+
+/// The one gate every host reaches (safe-cex, the server, any other): an engine whose
+/// signature a person's device would give never reads the record or asks for one.
+#[test]
+fn a_remote_signer_is_never_asked_to_sign_the_referral() {
+    for device in [true, false] {
+        let (mut account, asked) = remote_account(device);
+        assert!(account.referral_reads.is_empty(), "device={device}");
+        assert_eq!(
+            account.ensure_quiet(7).as_deref(),
+            Some(r#""skipped""#),
+            "device={device}"
+        );
+        assert!(account.writes.is_empty(), "device={device}");
+        assert!(
+            !account
+                .actions
+                .iter()
+                .any(|action| matches!(action, Action::Sign { .. })),
+            "device={device}: no signature was asked for"
+        );
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+    // The gate is about who signs, not a broken signer: the same device passes the user's
+    // order through signing admission to its identity receipt. (Its asynchronous signature
+    // is polled by the native host, outside this sans-I/O harness.)
+    let (mut account, _) = remote_account(true);
+    account.ensure_quiet(7);
+    account.place(1);
+    assert!(
+        account.actions.iter().any(|action| matches!(
+            action,
+            Action::Notice(Notice::CommandProgress { command: 1, receipts }) if !receipts.is_empty()
+        )),
+        "the device signer admits the user's own order"
+    );
+    assert!(account.failed(1).is_none());
 }

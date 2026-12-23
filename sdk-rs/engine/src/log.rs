@@ -232,7 +232,9 @@ pub mod code {
     pub const BALANCE_SUMMARY: &str = "balance.summary";
     /// Hyperliquid refused this start's referral code, logged at Info.
     pub const REFERRER_UNSET: &str = "referrer.unset";
-    /// This start's referral write has no proven outcome, logged at Debug.
+    /// An account's referral code was set, logged at Info.
+    pub const REFERRER_SET: &str = "referrer.set";
+    /// This start's referral write has no proven outcome, logged at Info.
     pub const REFERRER_UNCONFIRMED: &str = "referrer.unconfirmed";
 
     /// The code for a startup refusal, from the error's kind: only a

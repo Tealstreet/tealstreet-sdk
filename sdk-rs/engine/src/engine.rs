@@ -3000,6 +3000,17 @@ impl<P> Cx<'_, P> {
         Ok(())
     }
 
+    /// The installed provider holds its key in this process and signs inline (a
+    /// local or resident key). False for a host- or device-fulfilled signer, whose
+    /// signature a person's device would be asked for.
+    pub fn signs_locally(&self) -> bool {
+        self.io
+            .core
+            .signer
+            .as_ref()
+            .is_some_and(|signer| signer.immediate())
+    }
+
     /// Calibrated venue UTC for outbound timestamps, absolute expiry and
     /// time-based nonces. Timers, deadlines and emitted data retain `self.now`.
     pub fn protocol_now(&self) -> f64 {

@@ -11,9 +11,13 @@ use std::collections::VecDeque;
 /// The code `teal.link/hyperliquid` joins (`app.hyperliquid.xyz/join/TEALSTREET`).
 pub(super) const CODE: &str = "TEALSTREET";
 pub(super) const ALREADY_SET: &str = "Referrer already set";
-const NOT_REGISTERED: &str = "Referral code not registered";
+pub(super) const NOT_REGISTERED: &str = "Referral code not registered";
 /// How long the trade queue must have been idle, and the read settled, before sending.
 pub(super) const QUIET_MS: f64 = 5_000.0;
+/// The write's own bound: a user write arriving while it is out waits at most this
+/// (plus the domain's 334 ms write gap). Every outcome is silent and never resent,
+/// so a timeout costs only this engine's one try.
+pub(super) const TIMEOUT_MS: u32 = 2_000;
 /// Hyperliquid's proven `setReferrer` refusals (mainnet, 2026-12-22). A wallet it does
 /// not know is a refusal here, not a bad key: it has simply never deposited.
 pub(super) const REFUSALS: safe_cex_engine::classify::CodeTable =
@@ -80,12 +84,19 @@ impl Hyperliquid {
             .filter(|master| !master.is_empty())
     }
 
+    /// This engine may set the code itself: a master account of ours that it signs
+    /// for with its own key. A device-fulfilled signer (COSIGNED, a browser
+    /// `remoteSigner`) is never asked, on every host, since only this gate is shared.
+    pub(crate) fn referrer_eligible(&self, cx: &Cx<'_, Pending>) -> bool {
+        !cx.frame_fed() && cx.signs_locally() && self.referrer_master().is_some()
+    }
+
     /// `ensureReferrer`: `"set"` once Hyperliquid accepts the code; `"alreadySet"`;
     /// `"skipped"` when it is not this engine's to set, was already sent, or the read
     /// proved nothing; `"pending"` while the read is out or trading is not yet quiet,
     /// which hosts answer by asking again later.
     pub(crate) fn ensure_referrer(&mut self, cx: &mut Cx<'_, Pending>, command: CommandId) {
-        let answer = if cx.frame_fed() || self.referrer_master().is_none() {
+        let answer = if !self.referrer_eligible(cx) {
             "\"skipped\""
         } else {
             match self.account.referral {
@@ -144,8 +155,8 @@ impl Hyperliquid {
         );
     }
 
-    /// Records the venue's answer. Only a proven refusal is logged, at Info; an
-    /// unproven outcome is Debug, since the write may have landed.
+    /// Records the venue's answer, at Info: each path runs at most once per engine
+    /// (`referrer_sent`), so a log line cannot repeat, and none reaches the user.
     pub(super) fn referrer_answered(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -154,6 +165,12 @@ impl Hyperliquid {
         let refused = match outcome {
             Ok(()) => {
                 self.account.referral = Referral::Referred;
+                cx.event(
+                    Level::Info,
+                    code::REFERRER_SET,
+                    "Hyperliquid referral code set",
+                    vec![],
+                );
                 return;
             }
             Err(error) if error.outcome == Some(Outcome::Rejected) => {
@@ -166,17 +183,18 @@ impl Hyperliquid {
                 self.account.referral = Referral::Referred;
                 return;
             }
-            Some(NOT_REGISTERED) => NOT_REGISTERED,
             Some(reason)
                 if reason.starts_with("User or API Wallet")
                     && reason.ends_with("does not exist.") =>
             {
                 "the wallet has no Hyperliquid account yet"
             }
-            _ => {
+            // Any proven refusal, listed or not: an unlisted one must stay visible.
+            Some(reason) => reason,
+            None => {
                 let message = outcome.as_ref().err().map_or("", |error| &error.message);
                 cx.event(
-                    Level::Debug,
+                    Level::Info,
                     code::REFERRER_UNCONFIRMED,
                     format!("Hyperliquid referral code not confirmed: {message}"),
                     vec![],
