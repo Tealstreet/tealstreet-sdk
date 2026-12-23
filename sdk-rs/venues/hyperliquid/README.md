@@ -480,7 +480,7 @@ the reserved headroom; staging grants no candle priority over reconciliation.
 entry with a non-zero attached leg used to be placed without it; `preflight` now refuses the
 whole batch before any write with the engine's shared `stop_entry_legs_refusal` copy.
 
-A market entry dropped its legs too until AGT-117. It is a marketable Gtc limit at the
+A market entry dropped its legs too until AGT-117. It is a marketable Ioc limit at the
 slippage-capped price, so its legs now group with it exactly as a limit entry's do: market
 triggers at the entry's size (reduce-only on perps), each with the entry's `p` (the venue
 applies its own 10% slippage when a trigger fires). Verified live 2026-11-21 on a perp: a 220

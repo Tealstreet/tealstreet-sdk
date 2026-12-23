@@ -2084,3 +2084,32 @@ fn unknown_or_partial_write_refuses_queued_mutations_but_keeps_cancels() {
             if r.url.ends_with("AddOrder") || r.url.ends_with("AmendOrder"))));
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_write_refused_before_the_host_sends_it_names_its_command_and_reports_not_sent() {
+    let (mut e, _, _) = ready(false);
+    e.handle(
+        NOW,
+        Event::Command(Command::PlaceOrders {
+            command: 61,
+            orders: vec![opts("limit", 99.)],
+        }),
+    );
+    let write = requests(&mut e).pop().unwrap();
+    assert_eq!(e.http_write_commands(write.id), [61]);
+    e.legacy_http_not_sent(
+        NOW,
+        write.id,
+        safe_cex_engine::request_context::Error::Revoked,
+        safe_cex_engine::VenueError::new("The command ran out of time."),
+    );
+    let out: Vec<_> = e.drain_plain().collect();
+    assert!(
+        !out.iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("AddOrder")))
+    );
+    assert!(out.iter().any(|a| matches!(a,
+        Action::Notice(Notice::CommandFailed { command: 61, error })
+            if error.outcome == Some(safe_cex_engine::Outcome::NotSent))));
+}

@@ -1,6 +1,7 @@
 //! One info line per order-affecting command, so "who placed this order" is
 //! answerable from the journal. Every field comes from an allowlist: keys,
 //! signatures and proxy tokens can never reach a line.
+use safe_cex_enforced_risk::host::client_order_id::is_auto_stop_client_order_id;
 use safe_cex_engine::engine::Command;
 use safe_cex_engine::error::VenueError;
 use serde_json::{Map, Value, json};
@@ -151,6 +152,17 @@ fn pick(source: &Value, fields: &[&str]) -> Map<String, Value> {
         .collect()
 }
 
+/// An order's audited fields, with `autoStop: true` on one auto stop loss placed (TEAL-631), so a support engineer
+/// can tell its stops from the trader's in the journal.
+fn order_fields(order: &Value) -> Map<String, Value> {
+    let mut fields = pick(order, &COMMAND_FIELDS);
+    // the one matcher of Auto SL's tag (NX `autoStopClientOrderId.ts`, TEAL-547)
+    if is_auto_stop_client_order_id(order["clientOrderId"].as_str()) {
+        fields.insert("autoStop".into(), true.into());
+    }
+    fields
+}
+
 /// Refusals before handoff are journal-only and contain no client values.
 pub(crate) fn pre_dispatch_refused(venue: Option<&str>, op: &str, message: &str) {
     command_refused(venue, op, message, false);
@@ -266,7 +278,7 @@ pub fn command(command: &Value) -> Option<Map<String, Value>> {
     let op = command["op"]
         .as_str()
         .filter(|op| ENGINE_OPS.contains(op))?;
-    let mut fields = pick(command, &COMMAND_FIELDS);
+    let mut fields = order_fields(command);
     fields.insert("op".into(), op.into());
     if op == "setAccountTier"
         && let Some(tier) = command["tier"]
@@ -281,7 +293,7 @@ pub fn command(command: &Value) -> Option<Map<String, Value>> {
     if let Some(orders) = command["orders"].as_array() {
         let orders = orders
             .iter()
-            .map(|order| Value::Object(pick(order, &COMMAND_FIELDS)))
+            .map(|order| Value::Object(order_fields(order)))
             .collect();
         fields.insert("orders".into(), Value::Array(orders));
     }
@@ -295,12 +307,12 @@ pub fn refused_call(method: &str, args: &[Value]) -> Map<String, Value> {
             "orders".to_owned(),
             orders
                 .iter()
-                .map(|order| Value::Object(pick(order, &COMMAND_FIELDS)))
+                .map(|order| Value::Object(order_fields(order)))
                 .collect(),
         )]
         .into_iter()
         .collect(),
-        Some(first) => pick(first, &COMMAND_FIELDS),
+        Some(first) => order_fields(first),
         None => Map::new(),
     };
     fields.insert("op".into(), method.into());
@@ -804,6 +816,34 @@ mod tests {
         assert_eq!(order["clientOrderId"], "ts-abc");
         let text = line.to_string();
         assert!(!text.contains("pub-key") && !text.contains("secret"));
+    }
+
+    #[test]
+    fn an_auto_stop_loss_order_is_tagged_and_no_other_is() {
+        let fields = super::command(&json!({"op": "placeOrders", "orders": [
+            {"symbol": "BTC-PERP", "clientOrderId": "0x74736173aaaaaaaaaaaaaaaa0123456789"},
+            {"symbol": "BTC-PERP", "clientOrderId": "0x74736173aaaaaaaaaaaaaaaa01234567"},
+            {"symbol": "BTCUSDT", "clientOrderId": "tsaslAbc123def456"},
+            {"symbol": "BTCUSDT", "clientOrderId": "tsasl-not-ours"},
+            {"symbol": "BTCUSDT", "clientOrderId": "ts-abc"},
+            {"symbol": "BTCUSDT"},
+        ]}))
+        .unwrap();
+        let tags: Vec<_> = fields["orders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|order| order.get("autoStop").cloned())
+            .collect();
+        assert_eq!(
+            tags,
+            [None, Some(json!(true)), Some(json!(true)), None, None, None]
+        );
+        let single = super::refused_call(
+            "placeOrder",
+            &[json!({"clientOrderId": "tsaslAbc123def456"})],
+        );
+        assert_eq!(single["autoStop"], true);
     }
 
     #[test]

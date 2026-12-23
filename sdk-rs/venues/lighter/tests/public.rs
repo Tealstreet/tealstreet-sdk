@@ -791,3 +791,16 @@ fn candle_receipts_refresh_only_the_matching_interval_subscription() {
     }
     assert_eq!(candles, 2);
 }
+
+#[test]
+fn the_minimum_order_value_binds_resting_orders_only() {
+    let (e, _) = seeded();
+    let market = e.store().market("ETH").unwrap();
+    let value = |kind| e.order_minimum(market, kind).value;
+    assert_eq!(value(safe_cex_engine::model::OrderType::Limit), 10.0);
+    assert_eq!(
+        value(safe_cex_engine::model::OrderType::Market),
+        0.0,
+        "Lighter exempts market orders"
+    );
+}

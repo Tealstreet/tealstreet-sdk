@@ -93,6 +93,13 @@ impl ReadData {
     }
 }
 
+/// `/api/v1/orders` without a symbol lists every open order in one answer, triggers included.
+const ORDERS_READ: safe_cex_engine::order_read_cover::OrderReadScope<'static> =
+    safe_cex_engine::order_read_cover::OrderReadScope::Account {
+        key: "orders",
+        account: &["orders"],
+    };
+
 pub struct Account {
     pub credentials: Option<Credentials>,
     pub active: bool,
@@ -104,6 +111,8 @@ pub struct Account {
     balance_guard: StaleGuard,
     tick: Option<TimerId>,
     orders_timer: Option<TimerId>,
+    /// A refresh ask no accepted orders read has answered yet.
+    orders_owed: bool,
     fill_timer: Option<TimerId>,
     last_fill_read: f64,
     order_times: HashMap<String, f64>,
@@ -131,6 +140,7 @@ impl Default for Account {
             balance_guard: StaleGuard::default(),
             tick: None,
             orders_timer: None,
+            orders_owed: false,
             fill_timer: None,
             last_fill_read: f64::NEG_INFINITY,
             order_times: HashMap::new(),
@@ -399,6 +409,23 @@ impl Backpack {
         self.positions_read(cx, Next::None);
         self.balance_read(cx, false, Next::None);
     }
+    /// A refresh ask: read now, or once the startup read has loaded the account.
+    pub(crate) fn refresh_orders(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.account.orders_owed = true;
+        if cx.store.loaded().orders {
+            self.orders_read(cx, Next::None);
+        }
+    }
+    /// An overtaken read leaves its ask owed: read again soon, not at the next poll.
+    fn retry_owed_orders(&mut self, cx: &mut Cx<'_, Pending>) {
+        if !self.account.orders_owed {
+            return;
+        }
+        if let Some(timer) = self.account.orders_timer.take() {
+            cx.clear_timer(timer);
+        }
+        self.account.orders_timer = Some(cx.set_timer(1000.0));
+    }
     fn account_recover(&mut self, cx: &mut Cx<'_, Pending>) {
         if cx.now.is_finite() && self.account.tick.is_none() {
             self.account.tick = Some(cx.set_poll_timer(10000.0));
@@ -621,7 +648,11 @@ impl Backpack {
             } => {
                 observations.push(crate::repair::Observation::capture(item));
                 let observation = observations.last_mut().expect("captured order evidence");
-                let Ok(r) = serde_json::from_str::<OrderRow<'_>>(item) else {
+                // A row naming no market might belong to a carried one, so it proves nothing.
+                let Some(r) = serde_json::from_str::<OrderRow<'_>>(item)
+                    .ok()
+                    .filter(|r| !r.symbol.is_empty())
+                else {
                     observation.rejected();
                     self.reject_order(cx, rows, hold, item);
                     return;
@@ -848,32 +879,42 @@ impl Backpack {
                         return Err("Backpack invalid orders".into());
                     }
                     let complete = rows.rejected() == 0;
-                    let account = &mut self.account;
-                    let accepted =
-                        cx.commit_repair_snapshot(read.context(), [token], None, |current| {
-                            if rows.rejected() == 0 {
-                                account.order_skips.clear();
-                            }
-                            for (id, pending) in unpriced {
-                                if pending {
-                                    account.unpriced_triggers.insert(id);
-                                } else {
-                                    account.unpriced_triggers.remove(&id);
-                                }
-                            }
-                            rows.commit(current.iter().cloned(), |o| o.id.clone())
-                        });
-                    if let Some(receipt) = accepted {
-                        self.repair_snapshot(
-                            cx,
-                            &receipt,
-                            read.context().leg(),
-                            native_repairs,
-                            observations,
-                            complete,
-                        );
-                        repairs = true;
+                    let first = !cx.store.loaded().orders;
+                    // The cover commits first: a repair may wait as long as its order rests, and
+                    // uncertain-order holds must still lift meanwhile.
+                    let committed = self.commit_orders(cx, rows, unpriced, &token);
+                    let owed = std::mem::take(&mut self.account.orders_owed);
+                    if owed && (first || !committed) {
+                        self.account.orders_owed = true;
+                        self.retry_owed_orders(cx);
                     }
+                    if !committed || (native_repairs.is_empty() && self.repairs_is_empty()) {
+                        return Ok(());
+                    }
+                    // The rows are published; this commit only issues the repair receipt.
+                    let receipt = if self.repairs_need_receipt(cx, &native_repairs, complete) {
+                        let issued = cx.commit_repair_snapshot(
+                            read.context(),
+                            [token],
+                            None,
+                            <[Order]>::to_vec,
+                        );
+                        if issued.is_none() {
+                            return Ok(());
+                        }
+                        issued
+                    } else {
+                        None
+                    };
+                    self.repair_snapshot(
+                        cx,
+                        receipt.as_ref(),
+                        read.context().leg(),
+                        native_repairs,
+                        observations,
+                        complete,
+                    );
+                    repairs = true;
                 }
             }
             Ok::<(), String>(())
@@ -896,6 +937,38 @@ impl Backpack {
         if result.is_err() {
             self.account_recover(cx);
         }
+    }
+    /// Publishes a whole orders list with the cover it proves; false when an order changed
+    /// after the read went out, which leaves the stored rows as they are.
+    fn commit_orders(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        rows: SnapshotBuilder<String, Order>,
+        unpriced: Vec<(String, bool)>,
+        token: &OrderSnapshotToken,
+    ) -> bool {
+        if !cx.store.orders_snapshot_current(token)
+            || !cx
+                .orders_read_refusals(ORDERS_READ, |_| true, rows.rows())
+                .is_some_and(|refused| refused.is_empty())
+        {
+            return false;
+        }
+        if rows.rejected() == 0 {
+            self.account.order_skips.clear();
+        }
+        for (id, pending) in unpriced {
+            if pending {
+                self.account.unpriced_triggers.insert(id);
+            } else {
+                self.account.unpriced_triggers.remove(&id);
+            }
+        }
+        let unproven = rows.unproven().to_vec();
+        let rows = rows.commit(cx.store.orders().iter().cloned(), |o| o.id.clone());
+        let _ = cx.commit_orders_read(ORDERS_READ, |_| true, rows, &unproven);
+        cx.store.set_orders_loaded();
+        true
     }
     pub(crate) fn account_failed(
         &mut self,
