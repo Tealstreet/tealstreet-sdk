@@ -277,6 +277,12 @@ impl Store {
         self.changes.markets = true;
     }
 
+    /// A venue rule read by `Venue::order_minimum` changed while the markets did not.
+    /// Readers of `catalogue_changed_since` read again; no MARKETS frame is due.
+    pub fn order_minimums_changed(&mut self) {
+        self.catalogue_revision += 1;
+    }
+
     /// Every market's quantity convention, written into its MARKETS flags.
     pub fn set_quantity_units(&mut self, units: crate::QuantityUnits) {
         self.quantity_units = units as u32;

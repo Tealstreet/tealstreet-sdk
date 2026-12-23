@@ -237,8 +237,9 @@ only what changed since that copy's last read (`AlgoStore::engine_read`): the ti
 that moved, and the markets with their order minimums only when the catalogue changed. A
 replaced ticker table is read whole. Every Store change to a ticker or market must
 therefore advance its revision, and `Venue::order_minimum` may read venue state only if
-that state changes together with `set_markets`. Orders, positions and balances are still
-read whole. `cargo run --release -p safe-cex-algos --example projection_profile` times it.
+that state changes together with `set_markets`, or the venue calls
+`Store::order_minimums_changed` (Bybit's refresh, which skips unchanged rows). Orders,
+positions and balances are still read whole. `cargo run --release -p safe-cex-algos --example projection_profile` times it.
 
 ## Ticker reference seen-times across table replacement
 

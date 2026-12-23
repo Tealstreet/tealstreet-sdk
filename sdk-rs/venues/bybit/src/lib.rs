@@ -3892,7 +3892,7 @@ impl Venue for BybitLinear {
         }
         match &mut pending.then {
             Then::Candles(read) => Self::candles_item(cx, read, item),
-            Then::RefreshMarkets(page) => self.refresh_item(page, item),
+            Then::RefreshMarkets(page) => self.refresh_item(cx.store, page, item),
             Then::Account(request) => self.on_account_item(cx, request, item),
             Then::Options(request) => {
                 let context = request.context().clone();
