@@ -36,6 +36,7 @@ import {
 import { refusesCosignedInit } from './hostedVenues';
 import { hyperliquidSignerAddress } from './hyperliquidSigner';
 import { respondToJoinProof } from './joinProofTransport';
+import { createOwedRemovals } from './owedRemovals';
 import { forgetSigningAccount, isSignRequestFrame, registerSigningExchange } from './signingHost';
 import { createSignRequestResponder, type SignResponderAccount } from './signRequestResponder';
 
@@ -144,6 +145,7 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
     ws.send(JSON.stringify(message));
     return true;
   };
+  const removals = createOwedRemovals(send);
 
   const responder = createSignRequestResponder<Entry>({
     accounts,
@@ -151,12 +153,19 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
     generation: () => generation,
     isOpen,
     send,
+    removalOwed: removals.has,
     report: (report) => onSignIssue?.(report),
     forward(portId, payload) {
       const entry = [...accounts.values()].find((candidate) => candidate.portId === portId);
       if (!entry) return;
       const { instanceId } = entry;
-      // `isPage` leaves only admission proofs to hand on.
+      // `isPage` leaves only admission proofs to hand on; anything else is refused, never left waiting.
+      if (payload.op !== 'join_proof_request') {
+        const id = isRecord(payload.data) ? payload.data.id : undefined;
+        const data = { id, error: 'This page cannot sign this kind of request', reason: 'unsupported_type' };
+        responder.acceptReply(portId, { instanceId, data, signRoute: payload.signRoute });
+        return;
+      }
       const token = payload.joinProofToken as number;
       void respondToJoinProof(
         payload.data as string,
@@ -203,7 +212,7 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
         ws.reconnect();
         return;
       }
-      send({ t: 'ping', d: { accounts: [...accounts.keys()] } });
+      if (send({ t: 'ping', d: { accounts: [...accounts.keys()] } })) removals.pingSent();
       schedulePing();
     }, PING_INTERVAL_MS);
   }
@@ -221,6 +230,7 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
       }
       if (!snapshot) return;
       acceptFrameAccountSnapshot(entry.accountName, data);
+      removals.readmitted(entry.accountName);
       entry.attached = true;
       entry.resolve();
     } else if (op === 'frame:gap') {
@@ -244,6 +254,7 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
     lastInboundAt = Date.now();
     // Always the first frame of a resumed session.
     if (presentedProof) send({ t: 'resume', d: { resumeProof: presentedProof } });
+    removals.connectionOpened(resumeId !== null);
     for (const entry of accounts.values()) sendInit(entry);
     schedulePing();
     onConnection?.(true);
@@ -284,13 +295,17 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
     if (isSignRequestFrame(raw)) {
       responder.receive(raw, data);
     } else if (raw.startsWith(PONG_FRAME_PREFIX)) {
+      removals.pongReceived();
       if (!Array.isArray(data?.accounts)) return;
       const held = new Set<unknown>(data.accounts);
       for (const entry of accounts.values())
         if (!held.has(entry.accountName) && performance.now() - entry.initSentAt > REINIT_AFTER_MS) sendInit(entry);
     } else if (frame.t === 'msg' && data) {
       const entry = accounts.get(data.accountName as string);
-      if (!entry || (data.instanceId !== undefined && data.instanceId !== entry.instanceId)) return;
+      if (!entry) return;
+      // Until its removal is read, an unstamped frame may belong to the registration this one replaced.
+      if (data.instanceId !== entry.instanceId && (data.instanceId !== undefined || removals.has(entry.accountName)))
+        return;
       for (const payload of processFrame(data, entry.accountName, entry.instanceId)) deliver(entry, payload);
     }
   };
@@ -366,7 +381,7 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
       refuse,
       dispose() {
         if (accounts.get(accountName) !== entry) return;
-        send({ t: 'dispose', d: { accountName } });
+        removals.remove(accountName);
         accounts.delete(accountName);
         entry.stopNoticesRetired = true;
         forgetSigningAccount(accountName);

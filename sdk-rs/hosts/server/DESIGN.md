@@ -792,7 +792,14 @@ disposing an early queue returns its entire byte/name budget.
 Dispose uses the same socket-local admitted-label holder release as normal
 account teardown. A retained resident must first be rejoined through normal
 proof or valid resume before that socket can dispose it. NX's owning-facade
-dispose sends on its current account socket; late replaced-facade disposal is
+dispose sends on its current account socket. The packaged browser client
+(`safe-cex-web`) sends `dispose` for an account it removed while disconnected on the
+resumed socket, after `resume` and before any re-added `init`; releasing only that
+session's hold, it never stops an account another device holds, live or parked
+(TEAL-1098). When the resume took nothing back, because its session is still open or
+was already resumed by a socket that dropped, that `dispose` releases the COSIGNED
+label from the session the resume named, or the one it was resumed as, at once. It
+never reaches another user's session or a DELEGATED label. Late replaced-facade disposal is
 already withheld by the worker. The other-registration DELEGATED holder rules
 remain in force.
 
@@ -1602,7 +1609,7 @@ This has landed as the crate `safe-cex-remote-signer` (`sdk-rs/hosts/remote-sign
   - `on_fatal(cb)`, which fires once after 10 consecutive failures spanning at least 30s. A timeout is not a failure here: only an error or undecodable answer, or a socket that cannot take the request. It disposes the account, and the page re-inits when its pong no longer lists it.
 - **Input:** `engine_options_json` holds the options the server would otherwise build. That includes the public `key` and an optional `passphrase`, with no secret.
 - **Output:** `options_json` has those fields stripped and carries `signing` (opaque refs), `remoteSigning: true`, `payloadSigner: false` and `publicMode`.
-- **`sign-res`:** call `link.resolve(socket_id, d)` only on links of accounts this socket joined. A request resolves only from the socket it was sent on, and only once. An oversized field settles as an error.
+- **`sign-res`:** call `link.resolve(socket_id, d)` only on links of accounts this socket joined. A `sign-res` names only its request, and one socket carries every account's requests, so every `sign-req` has a fresh random id: a venue-wide fixed id let one account's reply settle another's request (TEAL-1098). A request resolves only from the socket it was sent on, and only once. An oversized field settles as an error.
 - **Resume:** on park, call `link.suspend()`. A sign already sent keeps waiting, and a sign requested while suspended (an algo order during the gap) waits for `attach`. Both wait within their one 15s `SIGN_TIMEOUT`, then fail as unavailable without counting toward the fatal streak. Neither is queued past the timeout, and the chase or TWAP reports the failed placement. On resume, call `link.attach(new_socket_id, new_outbox)`, which re-sends every pending sign over the new socket; only that socket's answer resolves it, and a sign it cannot take aborts. On dispose, call `link.mark_unavailable()`, which aborts everything. A resume naming a session that is still open for the same user (its socket dropped with no close frame, so the 30s idle check has not fired) takes it over: the old socket loop is told to close now, parks its accounts, and the new socket resumes them (`Registry::take_over`), so an abrupt blip is a resume, never a re-init. A sign that times out with nothing heard from its socket since it was sent is `Suspended` (no browser), not a signer failure, so the blip never counts toward the fatal streak.
 - **Echo:** `link.send_echo()` alternates bare and padded-to-last-sign-req probes, one outstanding at a time. Feed `echo-res` `d` to `link.echo_res(d)`, which returns `(rtt, EchoSize)`.
 - **Wire coverage:** the wire is the existing browser responder's ws-auth wire. That covers:
@@ -1616,9 +1623,9 @@ This has landed as the crate `safe-cex-remote-signer` (`sdk-rs/hosts/remote-sign
 ### Signing correlation in the journal
 
 `sign.timeout` records the SHA-256 `request_id_hash`, original `sent_socket_id`
-(or null before enqueue/after duplicate-ID waiting), current server `socket_id`,
+(or null before enqueue), current server `socket_id`,
 monotonic `request_age_ms`, `attachment_age_ms`, `last_heard_age_ms` and a closed
-`cause` (`unanswered`, `suspended`, `duplicate`, `held`). Attachment age is time on the
+`cause` (`unanswered`, `suspended`, `held`). Attachment age is time on the
 current link attachment, not the lifetime of the browser tab. The original
 15-second deadline and all response/ownership/fatal guards are unchanged.
 
@@ -1779,7 +1786,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   price is still chosen against last, so a stop within the mark/last spread may trigger at once. A journal
   line `resident auto stop <kind>` precedes each write's order audit line. Outcomes map as TS
   `mayHaveTakenEffect`: `notSent` and `rejected` with no kept order took no effect (the maintainer
-  backs off); anything else, an unreadable placement answer included, may rest. Hosted completion
+  backs off; a refusal made while the private connection was down is tried again once it is back
+  and the orders were read since, TEAL-1060); anything else, an unreadable placement answer included, may rest. Hosted completion
   retains the refusal kind and venue code. A definite BloFin whole-stop refusal with `102114`
   backs off like any first-stop refusal (10 s doubling to 3 min) and also holds the side until a
   loaded, non-stale order view shows the slot empty. A whole-position take profit on that side fills
@@ -1790,7 +1798,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   the order would draw a refused stop each time. The backoff lasts until an own whole stop is placed
   or kept, or the trade ends: it outlives a sized stop, which is kept until a refuted backoff ends. A complete post-refusal relist that lists no
   blocker explains nothing, so it releases only once the backoff has run out, and repeat refusals keep
-  growing it (TEAL-995; it used to resend at every relist). Keeping an own whole stop ends the hold.
+  growing it (TEAL-995; it used to resend at every relist).
+  One refused with the private connection down is tried again once on the reconnect, refuted or not, and
+  a refusal then backs off from 10 s again, as on the web (TEAL-1060). Keeping an own whole stop ends the hold.
   Each refusal keeps its warning, with BloFin's reason, up while the side is held. A new read cover
   wakes a held side even if the order rows are unchanged (TEAL-969).
   A placement that is or may be resting holds its side (`Unresolved`), reserved inside the admission step before
@@ -1950,7 +1960,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   settles again when a maintaining client was held since (2 s from the answer) and otherwise
   replans at once, on the newer revision when one was delivered (#4464 second review).
   A failed move is tried again without a frame, 2 s after the first failure and doubling to 60 s
-  (`Event::RetryAfter`, TEAL-1049), unless the side already has a recheck due.
+  (`Event::RetryAfter`, TEAL-1049), whatever other recheck the side has due. A trade that closes ends
+  the wait.
   A request already claimed may still reach the wire. On a venue whose command writes the engine
   cannot fence (`Venue::fences_command_writes` false: coinbase, grvt, kraken, kucoin, mexc,
   orderly, paradex, phemex, polymarket, woo) every resident write is refused `notSent`, so the
@@ -2021,8 +2032,20 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     `<id>__stop_loss`, the id its row has. Like the web on every frame, the resident notes those
     stops on every round woken by rows, writer or not, so taking over mid-put-back still waits; a
     stop shared and unshared within one round's sends is missed. No host decides openings
-    with the crate yet, so the put-back wait of one is not ported, and nor is the web's 20-30 s look for an answered stop no
-    list shows (`stopMayStillShow`), which the resident's own hold on that side covers.
+    with the crate yet, so the put-back wait of one is not ported. The web's look for an answered stop no list shows
+    (`stopMayStillShow`) is a plain 30 s wait in the crate, with no orders read; the resident's
+    own hold on that side covers it (TEAL-1060).
+    Whole orders sent on the account by anyone but the resident (a client, a script, another algo)
+    are told to it before they go out, with the orders it shows then, and once answered
+    (`watch_whole_orders`, TEAL-1060), as the web's `sendTraderFullStops` does. The trader's own
+    whole stop takes the side's slot: the stop resting there is no longer the resident's, unless
+    the send is proven to have done nothing. An Auto SL stop a page sends without its tag reads as
+    the trader's here. On WOO and BloFin the engine puts the resident's whole stop back under a new
+    id beside a whole take profit; once the answer names that id, the resident keeps the row as its
+    own while the price is the same. A take profit set in the venue's app, one whose answer never
+    came, BloFin's stop put back after a take profit's cancel, or a stop already put back before the
+    note reads as the trader's, so the resident stands aside. Before the first policy arrives no
+    stop is known as the resident's, so what it is told is dropped.
     Orderly, WOO, BloFin and Bitunix never adopt a whole stop as an older build's
     (`NO_LEGACY_ADOPTION_VENUES`). Orderly and Bitunix add a price-based path: a slot stop owned by
     the trigger Auto SL last kept there (`keep_own_slot_trigger_recorded`,
@@ -2220,9 +2243,20 @@ command behind each one, so a write queued behind a session refresh (Paradex's
 JWT) or later in the same job is refused as `notSent` once that command expires.
 Shared prerequisites such as the refresh itself name no command. A venue that
 adds an unmanaged write must name its owner there. A managed write refused after
-the engine's release claim, between that claim and the transport's own recheck,
-never reaches the venue but is reported as unconfirmed, because the claim has
-already recorded it as released.
+the engine's release claim, at the handoff or by the transport's own recheck, is
+also `notSent` with its reason (`HostEvent::HttpNotSent`): the engine withdraws
+the release and settles it like a refusal before the claim, and a venue that
+recorded the release undoes that in `Venue::on_release_withdrawn`. Everything
+else stays unconfirmed and is never resent: a connection failure, a send that
+began, a timeout while a request waits in the tunnel's queue, a panic, and a
+member of a claimed mutation group, whose siblings may have been sent.
+A `notSent` error may still carry a batch's counts (Bybit names the row that
+stopped it); without an accepted order ID, an effect or an unsettled row they are
+not partial evidence (`order_frames::partial_effects`), for EXEC and typed receipts.
+An EXEC command that reaches its time limit keeps `notSent` as its own outcome only when
+its first step was the only one begun, that step's one reply proves nothing was sent, and
+no earlier request in it was answered or failed. Anything else is `unknown`, always
+including a later step, an `@` step, a swarm and a nuke (`safe_cex_exec` `deadline.rs`).
 
 This deadline guard is separate from a resident write's send authority (TEAL-872):
 the authority is a revocable signing lease that only venues with fenced writes

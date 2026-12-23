@@ -592,6 +592,8 @@ impl Exec {
                     order_ids: ids,
                     error: first_error,
                     completed: failures == 0,
+                    // `error` is only the first slice's.
+                    nothing_sent: false,
                 },
                 host,
             );

@@ -21,7 +21,8 @@ Usage is in [`README.md`](README.md).
   `connectionChanged()` on every open and close. Admission proofs have their own single-use route
   and never fall back to ordinary signing.
 - A plain page sets the responder's `isPage`: it signs for every account it holds, so a request that
-  names no account or an unknown kind is refused at once. A worker host forwards those instead.
+  names no account or an unknown kind is refused at once, touching no request that shares its id. A
+  worker host forwards those instead.
 - Only a registered account signs. Signing state left without its registration is refused.
 - `registerSigningExchange` makes the engine that sends manual orders also answer the server, so
   one engine issues every nonce. `registerSigningAccount` builds a separate engine from options.
@@ -29,6 +30,11 @@ Usage is in [`README.md`](README.md).
   previous credentials are dropped, so a refusal never leaves an old key signing.
 - `buildHostedInitPayload` is an allowlist. The secret never leaves the page, and
   `refusesCosignedInit` is asked before anything is sent because an init carries the API key.
+- A removed account's `dispose` is owed until the server is known to have read it (a later pong, or
+  the re-added account's own snapshot). It goes again on each resume, before any `init`. Never close
+  the socket instead: that parks the account, and its algos, for 60 seconds. `owedRemovals.ts` keeps
+  this for every host; pass its `has` to the responder as `removalOwed`, and drop frames for an owed
+  name that carry no `instanceId`.
 - On a resumed socket the `resume` proof is the first frame. A `4100` close released the session,
   so the next connection starts a new one.
 - A Hyperliquid account needs `applicationId`, the wallet holding the funds. With only the API wallet
