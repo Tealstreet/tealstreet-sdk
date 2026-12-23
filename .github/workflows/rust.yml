@@ -410,6 +410,8 @@ jobs:
               cargo test --locked --no-fail-fast -p safe-cex-num --lib
               # Keep the restored types isolated while executing their live TS oracles.
               SAFE_CEX_TYPESCRIPT_PATH="$GITHUB_WORKSPACE/node_modules/typescript" cargo test --locked --no-fail-fast -p safe-cex-types --tests
+              # num's TS/lodash parity oracles fail, never skip, without this install (TEAL-744).
+              SAFE_CEX_TYPESCRIPT_PATH="$GITHUB_WORKSPACE/node_modules/typescript" cargo test --locked --no-fail-fast -p safe-cex-num --test get_key --test get_key_unknown --test lodash_case --test lodash_random --test order_policy --test order_policy_market -- --include-ignored
               python3 scripts/check-serde-json-features.py
           - check: mutation-barriers
             command: |

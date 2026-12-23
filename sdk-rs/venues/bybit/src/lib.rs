@@ -3430,6 +3430,12 @@ impl Venue for BybitLinear {
         !self.variant.is_hyro()
     }
 
+    fn refresh_uncovered_orders(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.variant.is_hyro() {
+            self.refresh_hyro_snapshot(cx);
+        }
+    }
+
     fn refreshes_orders_symbol(&self, symbol: &str) -> bool {
         if self.variant.is_spot() {
             self.spot_orders_symbol(symbol)
