@@ -7,6 +7,34 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-24 — #4573 raises fifteen family ceilings
+
+Commands that send several requests now report all of them, and a chain keeps what its earlier steps
+sent (TEAL-1108). That adds about 9.9 KB over master to most families, #4568's 4.8 KB included, and
+13.5 KB to KuCoin spot and WOO. Sizes are from
+[the PR's run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51441736051) at `d27e3f056e`
+and [master's](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51437531246) at `a42e6305fc`.
+Each cap is rule 17 on the PR's size: plus the 10240 B reserve, rounded up to a KiB. The five caps #4568
+raises already hold this PR, and the other caps are unchanged.
+
+| module | master B | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| apexomni | 2402366 | [2412271](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51441736051/job/158962357366) | 2410496 | 2422784 |
+| asterdex | 2607182 | [2617081](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51441736051/job/158962357301) | 2615296 | 2627584 |
+| backpack | 2432414 | [2442275](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51441736051/job/158962357415) | 2440192 | 2453504 |
+| bitrue | 2203463 | [2213370](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51441736051/job/158962357388) | 2211840 | 2224128 |
+| blofin | 2430426 | [2440318](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51441736051/job/158962357249) | 2438144 | 2451456 |
+| coinbase | 2617960 | [2627745](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51441736051/job/158962357335) | 2627584 | 2638848 |
+| cryptocom | 2103857 | [2113767](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51441736051/job/158962357597) | 2112512 | 2124800 |
+| kraken | 2560442 | [2570365](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51441736051/job/158962357634) | 2567168 | 2581504 |
+| kucoinspot | 2881781 | [2895256](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51441736051/job/158962357469) | 2891776 | 2906112 |
+| orderly | 2038384 | [2048303](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51441736051/job/158962357397) | 2046976 | 2059264 |
+| paradex | 2597654 | [2607561](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51441736051/job/158962357616) | 2607104 | 2618368 |
+| phemex | 2432436 | [2442318](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51441736051/job/158962358022) | 2438144 | 2453504 |
+| polymarket | 1908245 | [1918143](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51441736051/job/158962357843) | 1917952 | 1929216 |
+| weex | 2303205 | [2313119](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51441736051/job/158962357852) | 2309120 | 2323456 |
+| woo | 3151376 | [3164906](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51441736051/job/158962358016) | 3161088 | 3175424 |
+
 ## 2026-12-24 — #4568 raises five family ceilings
 
 The swarm's combined result (TEAL-1082) first added about 7.4 KB to every family. Writing it with
