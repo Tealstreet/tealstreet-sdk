@@ -1700,6 +1700,94 @@ async fn review_a_mexc_gate_counts_the_step_in_contracts() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_start_gate_holds_slices_to_the_minimum_order_value() {
+    // TEAL-121: Bybit's `minNotionalValue` is $5. At $100, two 0.04 slices are worth $4
+    // each: the venue refuses every one although each clears the 0.001 amount minimum.
+    LocalSet::new()
+        .run_until(async {
+            let port = port_with_minimums(
+                |_| {},
+                |market, _| OrderMinimum {
+                    value: 5.0,
+                    ..OrderMinimum::of_market(market)
+                },
+            );
+            let ticker = safe_cex_engine::model::Ticker {
+                symbol: "BTCUSDT".into(),
+                last: 100.0,
+                ..Default::default()
+            };
+            let cx = AlgoCx::new(port.clone(), Scope::new());
+            let factory = TwapFactory::new("a", cx, Rc::new(Chasers::default()));
+            let plan = |extra: Value| serde_json::from_str(&twap_options(extra)).unwrap();
+            let set_price = |last: f64| {
+                port.store.borrow_mut().tickers.insert(
+                    "BTCUSDT".to_owned(),
+                    safe_cex_engine::model::Ticker {
+                        last,
+                        ..ticker.clone()
+                    },
+                );
+            };
+            set_price(100.0);
+            for extra in [json!({}), json!({ "useLimitOrders": true })] {
+                let mut below = extra;
+                below["size"] = json!(0.08);
+                assert_eq!(
+                    factory.start(plan(below)).unwrap_err().message,
+                    BELOW_MINIMUM
+                );
+            }
+            assert!(port.commands.borrow().is_empty(), "nothing was sent");
+            // $5 a slice is enough, a small position may still close, and no price is no gate.
+            factory.start(plan(json!({ "size": 0.1 }))).unwrap();
+            factory
+                .start(plan(json!({ "size": 0.08, "reduceOnly": true })))
+                .unwrap();
+            set_price(0.0);
+            factory.start(plan(json!({ "size": 0.08 }))).unwrap();
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reduce_plan_is_held_to_the_value_only_where_the_venue_holds_partial_reduces() {
+    // Hyperliquid, live: three $8 reduce-only slices were each refused; one $8 whole close filled.
+    LocalSet::new()
+        .run_until(async {
+            let port = port_with_minimums(
+                |_| {},
+                |market, _| OrderMinimum {
+                    value: 10.0,
+                    value_binds_reduces: true,
+                    ..OrderMinimum::of_market(market)
+                },
+            );
+            port.store.borrow_mut().tickers.insert(
+                "BTCUSDT".to_owned(),
+                safe_cex_engine::model::Ticker {
+                    symbol: "BTCUSDT".into(),
+                    last: 100.0,
+                    ..Default::default()
+                },
+            );
+            let cx = AlgoCx::new(port.clone(), Scope::new());
+            let factory = TwapFactory::new("a", cx, Rc::new(Chasers::default()));
+            let reduce = |size: f64, count: u32| {
+                let extra = json!({ "size": size, "ordersCount": count, "reduceOnly": true });
+                serde_json::from_str(&twap_options(extra)).unwrap()
+            };
+            assert_eq!(
+                factory.start(reduce(0.24, 3)).unwrap_err().message,
+                BELOW_MINIMUM
+            );
+            factory.start(reduce(0.08, 1)).unwrap();
+            factory.start(reduce(0.3, 3)).unwrap();
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn market_slices_are_gated_on_the_market_order_minimum() {
     // Binance futures: limit orders hold to LOT_SIZE (0.001), market orders to the
     // merged MARKET_LOT_SIZE minimum (0.01). 0.005-BTC slices pass only as limits.
