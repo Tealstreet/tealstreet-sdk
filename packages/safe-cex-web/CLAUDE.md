@@ -32,6 +32,8 @@ Usage is in [`README.md`](README.md).
   `refusesCosignedInit` is asked before anything is sent because an init carries the API key.
 - A removed account's `dispose` is owed until the server is known to have read it (a later pong, or
   the re-added account's own snapshot). It goes again on each resume, before any `init`. Never close
-  the socket instead: that parks the account, and its algos, for 60 seconds.
+  the socket instead: that parks the account, and its algos, for 60 seconds. `owedRemovals.ts` keeps
+  this for every host; pass its `has` to the responder as `removalOwed`, and drop frames for an owed
+  name that carry no `instanceId`.
 - On a resumed socket the `resume` proof is the first frame. A `4100` close released the session,
   so the next connection starts a new one.

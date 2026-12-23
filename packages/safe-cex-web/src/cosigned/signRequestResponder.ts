@@ -53,6 +53,11 @@ export interface SignRequestHost<Account extends SignResponderAccount> {
   send(message: object): void;
   /** Hand a request to the account's owner, which answers through `acceptReply` / `acceptJoinProof`. */
   forward(portId: number, payload: Record<string, unknown>): void;
+  /**
+   * Whether the server may still run an account of this name that was removed here
+   * (`createOwedRemovals().has`). A host that can re-add an account under the same name must pass it.
+   */
+  removalOwed?(accountName: string): boolean;
   report(report: HostSignRefusalReport): void;
   /** An addressed request left for the account's owner. */
   onForwarded?(account: Account, request: Record<string, unknown>, receivedMonotonicAt: number): void;
@@ -278,6 +283,13 @@ export function createSignRequestResponder<Account extends SignResponderAccount>
       host.report(reportFor(request, 'no_account'));
       return;
     }
+    if (accountName && request?.instanceId === undefined && host.removalOwed?.(accountName)) {
+      // Only a stamped request names a registration; one that shares the id is left alone.
+      const error = `The signing request names no registration of ${accountName}`;
+      respond({ id: request?.id, error, reason: 'no_account' });
+      host.report(reportFor(request, 'no_account'));
+      return;
+    }
     if (entry?.delegated || entry?.stopNoticesRetired) return;
     // A stamped request may already be in the socket queue when its registration ends.
     // Leave newer copies of its id untouched and preserve the legacy unstamped route.
@@ -328,7 +340,7 @@ export function createSignRequestResponder<Account extends SignResponderAccount>
     // No accountName on the request: broadcast to every account that could sign it.
     const recipients: Recipient[] = [];
     for (const [name, candidate] of accounts) {
-      if (candidate.delegated || candidate.stopNoticesRetired) continue;
+      if (candidate.delegated || candidate.stopNoticesRetired || host.removalOwed?.(name)) continue;
       recipients.push({ accountName: name, entry: candidate, admission: candidate.admissionRevision });
     }
     const signRoute = routeFor(id, true, recipients);

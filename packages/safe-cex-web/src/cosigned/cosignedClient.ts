@@ -36,6 +36,7 @@ import {
 import { refusesCosignedInit } from './hostedVenues';
 import { hyperliquidSignerAddress } from './hyperliquidSigner';
 import { respondToJoinProof } from './joinProofTransport';
+import { createOwedRemovals } from './owedRemovals';
 import { forgetSigningAccount, isSignRequestFrame, registerSigningExchange } from './signingHost';
 import { createSignRequestResponder, type SignResponderAccount } from './signRequestResponder';
 
@@ -126,13 +127,6 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
   let resumeProof: string | null = null;
   let lastInboundAt = 0;
   let pingTimer: ReturnType<typeof setTimeout> | undefined;
-  let pingsSent = 0;
-  let pongsReceived = 0;
-  /**
-   * Removed accounts the server may still run, each with the pong that will show it has read the
-   * `dispose`. One sent while offline, or into a dead socket, goes again when the session resumes.
-   */
-  const removals = new Map<string, number>();
 
   const ws = new ReconnectingWebSocket(
     async () => withResumeParams(appendQueryParam(url, 'proxyToken', await getToken()), resumeId),
@@ -151,6 +145,7 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
     ws.send(JSON.stringify(message));
     return true;
   };
+  const removals = createOwedRemovals(send);
 
   const responder = createSignRequestResponder<Entry>({
     accounts,
@@ -158,6 +153,7 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
     generation: () => generation,
     isOpen,
     send,
+    removalOwed: removals.has,
     report: (report) => onSignIssue?.(report),
     forward(portId, payload) {
       const entry = [...accounts.values()].find((candidate) => candidate.portId === portId);
@@ -193,15 +189,6 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
     if (send({ t: 'init', d: entry.initPayload })) entry.initSentAt = performance.now();
   }
 
-  /**
-   * Releases only this session's hold, so an account another device or tab holds keeps running.
-   * Always sent before a re-added account's init, which would otherwise adopt what was removed.
-   */
-  function sendRemoval(accountName: string): void {
-    removals.set(accountName, pingsSent + 1);
-    send({ t: 'dispose', d: { accountName } });
-  }
-
   /** Nothing sent, signed or decoded on one connection carries over to another. */
   function connectionChanged(): void {
     generation++;
@@ -225,7 +212,7 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
         ws.reconnect();
         return;
       }
-      if (send({ t: 'ping', d: { accounts: [...accounts.keys()] } })) pingsSent++;
+      if (send({ t: 'ping', d: { accounts: [...accounts.keys()] } })) removals.pingSent();
       schedulePing();
     }, PING_INTERVAL_MS);
   }
@@ -243,7 +230,7 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
       }
       if (!snapshot) return;
       acceptFrameAccountSnapshot(entry.accountName, data);
-      removals.delete(entry.accountName);
+      removals.readmitted(entry.accountName);
       entry.attached = true;
       entry.resolve();
     } else if (op === 'frame:gap') {
@@ -265,13 +252,9 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
     connectionChanged();
     connected = true;
     lastInboundAt = Date.now();
-    pingsSent = 0;
-    pongsReceived = 0;
     // Always the first frame of a resumed session.
     if (presentedProof) send({ t: 'resume', d: { resumeProof: presentedProof } });
-    // Without a session to resume, the server has nothing of this page's left to stop.
-    if (resumeId === null) removals.clear();
-    for (const accountName of removals.keys()) sendRemoval(accountName);
+    removals.connectionOpened(resumeId !== null);
     for (const entry of accounts.values()) sendInit(entry);
     schedulePing();
     onConnection?.(true);
@@ -312,8 +295,7 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
     if (isSignRequestFrame(raw)) {
       responder.receive(raw, data);
     } else if (raw.startsWith(PONG_FRAME_PREFIX)) {
-      pongsReceived++;
-      for (const [accountName, pong] of removals) if (pong <= pongsReceived) removals.delete(accountName);
+      removals.pongReceived();
       if (!Array.isArray(data?.accounts)) return;
       const held = new Set<unknown>(data.accounts);
       for (const entry of accounts.values())
@@ -396,7 +378,7 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
       refuse,
       dispose() {
         if (accounts.get(accountName) !== entry) return;
-        sendRemoval(accountName);
+        removals.remove(accountName);
         accounts.delete(accountName);
         entry.stopNoticesRetired = true;
         forgetSigningAccount(accountName);
