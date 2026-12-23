@@ -1779,11 +1779,12 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   retains the refusal kind and venue code. A definite BloFin whole-stop refusal with `102114`
   backs off like any first-stop refusal (10 s doubling to 3 min) and also holds the side until a
   loaded, non-stale order view shows the slot empty. A whole-position take profit on that side fills
-  the slot too. The observed stop gone, or a same-side whole-stop cancellation dated after the
+  the slot too, but there the resident's stop is sized to the position, as on WOO, which ends the hold; beside
+  the trader's whole stop it places none (TEAL-939, TEAL-1041). The observed stop gone, or a same-side whole-stop cancellation dated after the
   refusal, releases it at once. The observed stop gone does so only until it is refuted: once a stop sent
   before its backoff ended is refused again, later ones wait the backoff out, or a view that keeps dropping
-  the order would draw a refused stop each time. The backoff lasts until a stop is placed, an own whole stop
-  is kept or the trade ends. A complete post-refusal relist that lists no
+  the order would draw a refused stop each time. The backoff lasts until an own whole stop is placed
+  or kept, or the trade ends: it outlives a sized stop, which is kept until a refuted backoff ends. A complete post-refusal relist that lists no
   blocker explains nothing, so it releases only once the backoff has run out, and repeat refusals keep
   growing it (TEAL-995; it used to resend at every relist). Keeping an own whole stop ends the hold.
   Each refusal keeps its warning, with BloFin's reason, up while the side is held. A new read cover
@@ -2003,12 +2004,15 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     a second time; confirmed ownership is not recorded at all, so after a restart an untagged
     resident stop reads as the trader's;
   - the rest of the web's one-whole-stop rules (TEAL-959). The crate keeps NX master's: the
-    single slot on Bybit, HyroTrader, Orderly venues, Bitunix and paper, and Bitunix's 5 s wait
-    for a stop it puts back. Like the web on every frame, the resident notes Bitunix's shared
+    single slot on Bybit, HyroTrader, Orderly venues, Bitunix, WOO and paper, a whole stop of the
+    trader's left alone on OKX and BloFin too, a sized stop split over WOO's max lot counted as
+    one, and the 5 s wait on Bitunix, WOO and BloFin for a stop the engine puts back. BloFin
+    answers a placement with its pair's id, so the resident records and holds it as
+    `<id>__stop_loss`, the id its row has. Like the web on every frame, the resident notes those
     stops on every round woken by rows, writer or not, so taking over mid-put-back still waits; a
     stop shared and unshared within one round's sends is missed. The opening tighten's pieces
-    (`takesWholeStopAlone`, its put-back wait) are not ported: no host runs the tighten yet. WOO, BloFin and OKX follow NX #12009 once it
-    merges; until then the resident could place its own whole stop over the trader's there.
+    (`takesWholeStopAlone`, its put-back wait) are not ported: no host runs the tighten yet, and nor is the web's 20-30 s look for an answered stop no
+    list shows (`stopMayStillShow`), which the resident's own hold on that side covers.
     Orderly, WOO, BloFin and Bitunix never adopt a whole stop as an older build's
     (`NO_LEGACY_ADOPTION_VENUES`). Orderly and Bitunix add a price-based path: a slot stop owned by
     the trigger Auto SL last kept there (`keep_own_slot_trigger_recorded`,

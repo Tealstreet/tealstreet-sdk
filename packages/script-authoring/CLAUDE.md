@@ -191,6 +191,9 @@ Consequences to preserve:
   `corepack yarn check:script-types` explicitly before general checks,
   independently of Turbo caching. The check never writes output. Regenerate
   and commit alongside source changes using the command above.
+  Both generators bundle with `scripts/bundle.tsconfig.json`, whose `types` stays
+  empty: with `@types/node` loaded the bundler searches all its ambient modules
+  for uses, which took the check past 100 s in CI (TEAL-1045).
   Its bundler's TypeScript dependency is pinned to the repository's JS compiler
   API version; the native TS7 package does not expose that API.
 - **A package must not depend on an app.** If something here needs a value from
