@@ -18,7 +18,8 @@ import { generateDtsBundle } from 'dts-bundle-generator';
 
 const PACKAGE_ROOT = path.resolve(__dirname, '..');
 const ENTRY = path.join(PACKAGE_ROOT, 'src', 'index.ts');
-const TSCONFIG = path.join(PACKAGE_ROOT, 'tsconfig.json');
+// The package config without `@types/node`; see the core generator for why.
+const TSCONFIG = path.join(__dirname, 'bundle.tsconfig.json');
 
 export function generateWebMonacoTypes(): string {
   const [output] = generateDtsBundle(
