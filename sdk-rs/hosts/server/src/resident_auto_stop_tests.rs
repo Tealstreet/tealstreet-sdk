@@ -4738,7 +4738,8 @@ async fn an_unconfirmed_stop_found_resting_arms_its_side_again() {
 
 // TEAL-984 review A 1: only an authoritative read shows a side flat. A positions read still
 // loading, or an incomplete one without the row, arms nothing, so a retried refusal sends one
-// event; a complete read without it does arm the side (the control).
+// event. A complete read without it does arm the side
+// (`a_refused_stop_sends_one_auto_stop_failed_until_its_side_goes_flat`).
 #[tokio::test]
 async fn an_unproven_flat_read_does_not_arm_a_failed_side_again() {
     use safe_cex_algos::executor::set_current;
@@ -4777,5 +4778,70 @@ async fn an_unproven_flat_read_does_not_arm_a_failed_side_again() {
         world.placed().len() >= 3,
         "the control: each retry was refused"
     );
+    set_current(previous);
+}
+
+/// A client holds the account (it maintains Auto SL), the resident yields, and the client goes.
+async fn client_comes_and_goes(world: &mut World, while_held: impl FnOnce(&World)) {
+    world.held.set(true);
+    world.resident.take_input(Input::Joined);
+    world.resident.round(false).await;
+    while_held(world);
+    world.resident.round(true).await;
+    world.held.set(false);
+    world.resident.take_input(Input::Left);
+    world.resident.round(true).await;
+}
+
+// TEAL-984 re-review A: the alert brings the trader back; their page takes the account over and
+// places the Auto SL stop, so the side holds its maintained stop again, whoever placed it. When
+// that stop later goes and the resident's re-place is refused, the trader hears again.
+#[tokio::test]
+async fn a_stop_a_page_placed_after_the_alert_arms_the_side_again() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    *world.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Rejected), &[]))));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert_eq!(auto_stop_failures(&world).len(), 1);
+    client_comes_and_goes(&mut world, |world| {
+        let mut stop = full_stop_at("page-1", 59_000.0);
+        stop.client_order_id = Some("tsaslaaaaaaaaaaaaaaaaaaa".into());
+        world.venue.store.borrow_mut().orders = vec![stop];
+    })
+    .await;
+    world.venue.store.borrow_mut().orders.clear();
+    clock.0.set(1_400_000.0);
+    world.resident.round(true).await;
+    assert!(world.placed().len() >= 2, "the control: it placed again");
+    assert_eq!(
+        auto_stop_failures(&world).len(),
+        2,
+        "the side held its stop again in between"
+    );
+    set_current(previous);
+}
+
+// TEAL-984 re-review A: a handover that fixed nothing (the page placed no stop, or the only stop
+// is the trader's own, which Auto SL does not own) leaves the side alerted: no repeat alert.
+#[tokio::test]
+async fn a_handover_that_placed_no_owned_stop_sends_no_repeat_alert() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    *world.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Rejected), &[]))));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    assert_eq!(auto_stop_failures(&world).len(), 1);
+    client_comes_and_goes(&mut world, |_| {}).await;
+    clock.0.set(1_400_000.0);
+    world.resident.round(true).await;
+    assert!(world.placed().len() >= 2, "the control: it placed again");
+    assert_eq!(auto_stop_failures(&world).len(), 1, "nothing was fixed");
     set_current(previous);
 }

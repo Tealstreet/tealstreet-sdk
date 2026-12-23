@@ -1760,9 +1760,12 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   `unconfirmed` (no answer, an unreadable one, or one that may have rested: its side is held); the
   set is closed in the events crate (`AUTO_STOP_FAILED_REASONS`, enforced by `validate`). Once per
   position side, so a retry loop never pushes each attempt. The side is armed again when it holds
-  its stop again (a placement the venue acknowledges, or a held placement found resting) or when an
-  authoritative positions read shows it flat (`side_open`: a read still loading, or incomplete
-  without the row, proves nothing) (REALTIME_EVENTS_v1 §6.4). The set is in memory: a rebuilt
+  its maintained stop again, whoever placed it: a placement the venue acknowledges, a held placement
+  found resting, or an authoritative orders read (loaded, not stale) showing a working loss stop of
+  that side the policy owns (a page that took the account over placed it; a handover that placed
+  none leaves the side alerted). It is also armed again when an authoritative positions read shows
+  it flat (`side_open`: a read still loading, or incomplete without the row, proves nothing)
+  (REALTIME_EVENTS_v1 §6.4). The set is in memory: a rebuilt
   resident or a box restart may send a side's event again, under a new id. A side skipped because
   an earlier stop may rest sends nothing more, nor does a write its authority fenced after
   admission: a maintaining page joined, the key went back to a client, or a newer revision arrived

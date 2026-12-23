@@ -1203,6 +1203,7 @@ impl Resident {
             // also when not the writer: a predecessor not yet disposed may end a shared hold
             self.take_on_confirmed(&mut policy.state);
             self.keep_confirmed(&policy.state);
+            self.rearm_protected_sides(&policy.state);
             self.policy = Some(policy);
         }
         let held = self.held().keys().cloned().collect::<BTreeSet<_>>();
@@ -2050,6 +2051,35 @@ impl Resident {
             t1: T1::Present(RiskAutoStopFailedT1 {
                 stop_price: positive(price),
             }),
+        });
+    }
+
+    /// A failed side holding its maintained stop again is armed again, whoever placed it (a page
+    /// that took the account over, a successor's confirmed stop): an authoritative orders read (not
+    /// stale) shows a working loss stop of that side the policy owns. An unproven read arms nothing,
+    /// and a handover that fixed nothing leaves the side alerted.
+    fn rearm_protected_sides(&mut self, state: &AutoStopState) {
+        if self.failed.is_empty() {
+            return;
+        }
+        let store = self.port.store();
+        let loaded = store.loaded.unwrap_or_default();
+        if !loaded.orders || loaded.orders_stale {
+            return;
+        }
+        let orders: Vec<Rc<Order>> = store.orders.iter().map(|o| Rc::new(order_of(o))).collect();
+        let now = executor::now_ms();
+        self.failed.retain(|(symbol, long)| {
+            let side = if *long {
+                PositionSide::Long
+            } else {
+                PositionSide::Short
+            };
+            !store.orders.iter().zip(&orders).any(|(row, order)| {
+                row.status == engine::OrderStatus::Open
+                    && is_loss_stop_for(order, symbol, side)
+                    && state.owns_auto_stop(order, &orders, &self.account, now)
+            })
         });
     }
 
