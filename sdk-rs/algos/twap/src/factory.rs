@@ -180,7 +180,14 @@ impl TwapFactory {
     /// spawned. Chase slices are the chaser book's: await `ChaserBook::shutdown`
     /// before disposing the account scope.
     pub fn terminate_all(&self) {
-        let window = Rc::new(ShutdownWindow::default());
+        self.terminate_all_with_port(None);
+    }
+
+    fn terminate_all_with_port(&self, port: Option<Rc<dyn safe_cex_algos::AccountPort>>) {
+        let window = Rc::new(ShutdownWindow {
+            port,
+            ..ShutdownWindow::default()
+        });
         let closes = safe_cex_algos::executor::sleep_from_now(crate::CANCEL_BOUND_MS);
         self.inner.cx.spawn({
             let window = window.clone();
@@ -206,8 +213,15 @@ impl TwapFactory {
     /// slice, and return the ids it stopped. Its chase slices stop with the
     /// chaser book's `stop_for_nuke`; then await [`Self::placements_settled`].
     pub fn stop_for_nuke(&self) -> Vec<String> {
+        self.stop_for_nuke_with_port(None)
+    }
+
+    pub fn stop_for_nuke_with_port(
+        &self,
+        port: Option<Rc<dyn safe_cex_algos::AccountPort>>,
+    ) -> Vec<String> {
         let stopped = self.inner.book.borrow().running_ids();
-        self.terminate_all();
+        self.terminate_all_with_port(port);
         stopped
     }
 
@@ -711,7 +725,12 @@ impl Inner {
                 safe_cex_algos::cancel_command(&capabilities, command, orders)
             };
             let shutdown = inner.shutdown.borrow().get(twap_id).cloned();
-            let answer = before_closing(shutdown, cx.port.command(command));
+            let port = shutdown
+                .as_ref()
+                .and_then(|window| window.port.as_ref())
+                .unwrap_or(&cx.port);
+            let cancel = port.command(command);
+            let answer = before_closing(shutdown, cancel);
             Self::send_cancel(inner, cx, symbol, side, sent, answer, is_lost);
         }
     }
@@ -1016,6 +1035,7 @@ async fn before_closing<T>(
 /// Disposal's or a nuke's window for slice cancels to answer before the host disposes.
 #[derive(Default)]
 struct ShutdownWindow {
+    port: Option<Rc<dyn safe_cex_algos::AccountPort>>,
     closed: Cell<bool>,
     closing: Notify,
 }

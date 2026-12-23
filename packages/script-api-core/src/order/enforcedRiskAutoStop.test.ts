@@ -106,7 +106,7 @@ describe('autoStopOpening', () => {
     for (const side of [Long, Short]) {
       const book = enforcedRiskBook({ ...kept(side, 0.1, 60_000) });
       const legs = [{ price: 60_000, nativeSize: 1_000, marketFilled: true }];
-      expect(autoStopPrice(book, side, { candidateLegs: legs })).toEqual({ kind: 'none', reason: 'noFit' });
+      expect(autoStopPrice(book, side, { candidateLegs: legs })).toMatchObject({ kind: 'none', reason: 'noFit' });
       const result = autoStopOpening(book, side, legs);
       if (result.kind !== 'price') throw new Error(`expected a size-down for ${side}`);
       expect(result.requestedSize).toBe(1_000);
@@ -116,7 +116,7 @@ describe('autoStopOpening', () => {
       expect(result.price).toBe(side === Long ? 59_700 : 60_300);
       expect(result.minStopDistancePct).toBe(0.5);
       const more = [{ ...legs[0], nativeSize: result.sentSize + (book.lotStep ?? 1) }];
-      expect(autoStopPrice(book, side, { candidateLegs: more })).toEqual({ kind: 'none', reason: 'noFit' });
+      expect(autoStopPrice(book, side, { candidateLegs: more })).toMatchObject({ kind: 'none', reason: 'noFit' });
       expect(withinAt(book, side, result.price, result.legs)).toBe(true);
     }
   });
@@ -127,7 +127,7 @@ describe('autoStopOpening', () => {
       { price: 59_900, nativeSize: 0.003, marketFilled: false },
       { price: 59_900, nativeSize: 2.332, marketFilled: false },
     ];
-    expect(autoStopPrice(book, Long, { candidateLegs: legs })).toEqual({ kind: 'none', reason: 'noFit' });
+    expect(autoStopPrice(book, Long, { candidateLegs: legs })).toMatchObject({ kind: 'none', reason: 'noFit' });
     const result = autoStopOpening(book, Long, legs);
     if (result.kind !== 'price') throw new Error('expected a size-down');
     expect(result.legs[0].nativeSize).toBeGreaterThanOrEqual(book.lotStep ?? 1);
@@ -166,7 +166,7 @@ describe('autoStopOpening', () => {
     const huge = enforcedRiskBook({ ...kept(Long, 1_000, 60_000) });
     const legs = [{ price: 60_000, nativeSize: 1, marketFilled: true }];
     // the position alone already uses all of the max loss, so no size of the order is tried (TEAL-608)
-    expect(autoStopOpening(huge, Long, legs)).toEqual({ kind: 'none', reason: 'pastMaxLoss' });
+    expect(autoStopOpening(huge, Long, legs)).toMatchObject({ kind: 'none', reason: 'pastMaxLoss' });
     // a trade with room left whose every lot is still too much is the order's own refusal
     const full = enforcedRiskBook({ ...kept(Long, 0.1, 60_000) });
     const fullLegs = [{ price: 60_000, nativeSize: full.lotStep ?? 1, marketFilled: true }];
@@ -287,7 +287,7 @@ describe('autoStopPrice', () => {
   it('is flat with nothing to protect, and refuses where no stop past the entries keeps the max loss', () => {
     expect(autoStopPrice(enforcedRiskBook(), Long)).toEqual({ kind: 'none', reason: 'flat' });
     const huge = enforcedRiskBook({ ...kept(Long, 1_000, 60_000) });
-    expect(autoStopPrice(huge, Long)).toEqual({ kind: 'none', reason: 'pastMaxLoss' });
+    expect(autoStopPrice(huge, Long)).toMatchObject({ kind: 'none', reason: 'pastMaxLoss' });
     expect(autoStopPrice(enforcedRiskBook({ positionsLoaded: false }), Long)).toEqual({
       kind: 'none',
       reason: 'unknown',
@@ -670,7 +670,7 @@ describe('autoStopPrice with stop ownership', () => {
       const moved = priceOf(autoStopPrice(book, side, { stopOrderId: 'auto-whole', ownsStop }));
       expect(withinOwned(book, side, moved)).toBe(true);
       // kept, no auto stop price can hold that entry within the max loss: the venue would not be either
-      expect(autoStopPrice(book, side, { stopOrderId: 'auto-whole', ownsStop, ownsEntryBracket })).toEqual({
+      expect(autoStopPrice(book, side, { stopOrderId: 'auto-whole', ownsStop, ownsEntryBracket })).toMatchObject({
         kind: 'none',
         reason: 'pastMaxLoss',
       });
@@ -754,25 +754,28 @@ describe('autoStopPrice tells a trade past its max loss from an order too big', 
 
   it('names a position already past its max loss, with or without an order', () => {
     const book = underwater();
-    expect(autoStopPrice(book, Long)).toEqual({ kind: 'none', reason: 'pastMaxLoss' });
-    expect(autoStopPrice(book, Long, { candidateLegs: oneLot(book) })).toEqual({ kind: 'none', reason: 'pastMaxLoss' });
-    expect(autoStopOpening(book, Long, oneLot(book))).toEqual({ kind: 'none', reason: 'pastMaxLoss' });
+    expect(autoStopPrice(book, Long)).toMatchObject({ kind: 'none', reason: 'pastMaxLoss' });
+    expect(autoStopPrice(book, Long, { candidateLegs: oneLot(book) })).toMatchObject({
+      kind: 'none',
+      reason: 'pastMaxLoss',
+    });
+    expect(autoStopOpening(book, Long, oneLot(book))).toMatchObject({ kind: 'none', reason: 'pastMaxLoss' });
   });
 
   it('names resting entries that alone use all of the max loss the same way', () => {
     // the entry carries its stop, as one sent under auto stop loss does; one with none is the gate's to name
     const book = enforcedRiskBook({ maxLoss: amount, orders: [limitEntry(Long, 59_900, 100, { stopLoss: 59_000 })] });
-    expect(autoStopPrice(book, Long)).toEqual({ kind: 'none', reason: 'pastMaxLoss' });
+    expect(autoStopPrice(book, Long)).toMatchObject({ kind: 'none', reason: 'pastMaxLoss' });
     expect(
       autoStopPrice(book, Long, { candidateLegs: [{ price: 60_000, nativeSize: 0.001, marketFilled: true }] }),
-    ).toEqual({ kind: 'none', reason: 'pastMaxLoss' });
+    ).toEqual({ kind: 'none', reason: 'pastMaxLoss', blockedBy: { kind: 'entry', price: 59_900 } });
   });
 
   it('keeps noFit for an order too big on a trade that still has room', () => {
     const book = enforcedRiskBook({ maxLoss: amount, ...kept(Long, 0.1, 60_000) });
     expect(autoStopPrice(book, Long).kind).toBe('price');
     const huge = [{ price: 60_000, nativeSize: 1_000, marketFilled: true }];
-    expect(autoStopPrice(book, Long, { candidateLegs: huge })).toEqual({ kind: 'none', reason: 'noFit' });
+    expect(autoStopPrice(book, Long, { candidateLegs: huge })).toMatchObject({ kind: 'none', reason: 'noFit' });
     expect(autoStopOpening(book, Long, huge).kind).toBe('price');
   });
 
