@@ -689,6 +689,152 @@ async fn action_fix_nuke_expiry_is_checked_between_each_native_leg() {
     }).await;
 }
 
+/// Answers every held write as the venue accepting it; returns the held writes' paths and
+/// bodies. Held writes are the newest mutation rows, in order, because each one is held.
+fn answer_held(tape: &Tape, next_order: &mut usize) -> Vec<Value> {
+    let held: Vec<_> = tape.waiting.lock().unwrap().drain(..).collect();
+    let rows = tape.requests.lock().unwrap().clone();
+    let rows = rows[rows.len() - held.len()..].to_vec();
+    for ((id, events), row) in held.into_iter().zip(&rows) {
+        let mut accept = |body: &Value| {
+            let order_id = match body["orderId"].as_str() {
+                Some(cancelled) => cancelled.to_owned(),
+                None => {
+                    *next_order += 1;
+                    format!("held-order-{next_order}")
+                }
+            };
+            json!({"orderId":order_id,"orderLinkId":body["orderLinkId"],"symbol":body["symbol"]})
+        };
+        let result = match row["body"]["request"].as_array() {
+            Some(batch) => {
+                let list: Vec<Value> = batch.iter().map(&mut accept).collect();
+                let codes: Vec<Value> = list.iter().map(|_| json!({"code":0,"msg":"OK"})).collect();
+                json!({"retCode":0,"retMsg":"OK","result":{"list":list},"retExtInfo":{"list":codes}})
+            }
+            None => json!({"retCode":0,"retMsg":"OK","result":accept(&row["body"])}),
+        };
+        answer(&events, id, result.to_string());
+    }
+    rows
+}
+
+/// The order ids every native cancel so far named, single or batched.
+fn cancelled_order_ids(tape: &Tape) -> Vec<String> {
+    native_request_rows(tape, "cancel")
+        .iter()
+        .filter_map(|row| row["orderId"].as_str().map(str::to_owned))
+        .collect()
+}
+
+// TEAL-1034: a nuke stops its chasers and TWAPs first, and on a slow venue their cleanup cancels
+// can only go out once their own placements land, after the nuke's ten seconds. Those cancels only
+// remove risk, so they still go out; the nuke's own new writes (its close) still do not.
+#[tokio::test]
+async fn a_nuke_past_its_limit_still_cancels_its_chaser_and_twap_orders() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let tape = Tape {
+                hold: true,
+                ..Default::default()
+            };
+            let account = delegated_account_with_algos(&registry, "A", "bybit", tape.clone(), true);
+            let (mut session, mut sent) = joined(registry.clone(), "A", account.clone()).await;
+            let mut twap = j6b_options("twap");
+            twap["useLimitOrders"] = true.into();
+            for payload in [
+                json!({"kind":"algo","op":"chaser:start","data":j6b_options("chaser")}),
+                json!({"kind":"algo","op":"twap:start","data":twap}),
+            ] {
+                action(&mut session, payload, 1, false).await;
+                action_frame(&mut sent, "order.actionOutcome").await;
+            }
+            // The slow venue: both placements are on the wire, unanswered.
+            j6b_wait_writes(&tape, 2).await;
+            assert_eq!(account.running.counts(), (1, 1));
+            // 600 ms of the nuke's ten seconds are left when it arrives.
+            j6b_raw_action(&mut session, json!({"kind":"nuke"}), 9_400).await;
+            assert_eq!(
+                action_frame(&mut sent, "order.actionAck").await["d"]["received"],
+                true
+            );
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            // Both placements land after the limit; each algo's cleanup cancels what landed.
+            let mut next_order = 0;
+            let landed = answer_held(&tape, &mut next_order);
+            assert_eq!(landed.len(), 2, "{landed:?}");
+            // The venue answers each cancel as it comes: one account's writes go out one at a time.
+            let cancelled = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    // A chase's racing supervisor may cancel its order a second time.
+                    let cancelled: std::collections::BTreeSet<_> =
+                        cancelled_order_ids(&tape).into_iter().collect();
+                    if cancelled.len() >= 2 {
+                        return cancelled;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    answer_held(&tape, &mut next_order);
+                }
+            })
+            .await;
+            let cancels = native_request_rows(&tape, "cancel");
+            let cancelled = cancelled.unwrap_or_else(|_| {
+                panic!("cleanup cancels were not sent after the limit: {cancels:?}")
+            });
+            assert_eq!(
+                cancelled.iter().map(String::as_str).collect::<Vec<_>>(),
+                ["held-order-1", "held-order-2"],
+                "{cancels:?}"
+            );
+            // The venue answers every cancel, including a supervisor's repeat, until the nuke settles.
+            let result = tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    answer_held(&tape, &mut next_order);
+                    let outcome = action_frame(&mut sent, "order.actionOutcome");
+                    if let Ok(frame) =
+                        tokio::time::timeout(Duration::from_millis(100), outcome).await
+                    {
+                        return frame;
+                    }
+                }
+            })
+            .await
+            .expect("the nuke settles");
+            assert!(
+                result["d"]["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("expired")),
+                "{result}"
+            );
+            tokio::task::yield_now().await;
+            // Nothing new after the limit: only the two algo placements were ever created.
+            assert_eq!(
+                native_request_rows(&tape, "create").len(),
+                2,
+                "{:?}",
+                tape.writes.lock().unwrap()
+            );
+            // Only the cleanup cancels: the nuke's own account-wide cancel takes stops too, so it
+            // stays fenced at the limit.
+            assert!(
+                cancelled_order_ids(&tape)
+                    .iter()
+                    .all(|id| cancelled.contains(id)),
+                "{:?}",
+                native_request_rows(&tape, "cancel")
+            );
+            assert!(
+                native_request_rows(&tape, "cancel-all").is_empty(),
+                "{:?}",
+                tape.writes.lock().unwrap()
+            );
+            session.close();
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn action_fix_cancel_all_expires_during_its_symbol_store_read() {
     tokio::task::LocalSet::new()
@@ -1336,6 +1482,7 @@ async fn grouped_cancel_all_receipt_keeps_only_an_unambiguous_unknown_cause() {
                 group: Some(group.clone()),
                 incomplete: None,
                 audit: None,
+                whole_orders: None,
             };
             settle(&out, "main", pending, outcome);
             if index + 1 < count {
@@ -1379,6 +1526,7 @@ async fn full_write_leverage_fanout_cannot_refuse_after_another_leg_completed() 
             .unwrap(),
             stages: crate::audit::Stages::default(),
         }),
+        whole_orders: None,
     };
     let capture = crate::state::log_capture::capture();
     settle(&out, "main", pending(), Ok(Value::Null));
@@ -1540,6 +1688,7 @@ async fn full_write_keeps_local_unit_reply_semantics_after_native_completion() {
         group: None,
         incomplete: None,
         audit: None,
+        whole_orders: None,
     };
     // Bybit's complete trading plan returns an empty ID array for a setting.
     // The existing method translator maps that native completion to unit.

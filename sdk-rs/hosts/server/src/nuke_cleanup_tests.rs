@@ -34,22 +34,26 @@ impl Transport for Quiet {
 
 type Answer = (f64, Result<(), Outcome>);
 
-/// The scripted answers, by order ID; an order's ID is `order-<its size>`.
+/// The scripted answers, by order ID; an order's ID is `order-<its size>`, then
+/// `order-<its size>-2` for the next one of that size.
 #[derive(Default)]
 struct Script {
     place_ms: HashMap<String, f64>,
+    /// How long a market order takes to answer, always with an unknown outcome.
+    market_ms: f64,
     /// Successive answers to an order's cancels; the last one repeats.
     cancels: HashMap<String, Vec<Answer>>,
     /// The long position the account holds, and whether it closes before the late orders land.
     position: bool,
     position_closes: bool,
     log: Vec<(Instant, String)>,
+    placed: Vec<String>,
 }
 
 struct SlowVenue {
     book: Book,
     script: Arc<Mutex<Script>>,
-    waiting: HashMap<TimerId, (CommandId, Command, Result<(), Outcome>)>,
+    waiting: HashMap<TimerId, (String, Command, Result<(), Outcome>)>,
 }
 
 fn order(id: &str, kind: OrderType, amount: f64, reduce_only: bool) -> Order {
@@ -87,7 +91,14 @@ fn cancelled_ids(command: &Command) -> Vec<String> {
 }
 
 impl SlowVenue {
-    fn settle(&mut self, cx: &mut Cx<'_, ()>, command: Command, answer: Result<(), Outcome>) {
+    /// `placed` is the ID a placement gets.
+    fn settle(
+        &mut self,
+        cx: &mut Cx<'_, ()>,
+        placed: String,
+        command: Command,
+        answer: Result<(), Outcome>,
+    ) {
         let id = command.completion_id().unwrap();
         if let Err(outcome) = answer {
             cx.fail(id, VenueError::new("synthetic refusal").outcome(outcome));
@@ -98,15 +109,14 @@ impl SlowVenue {
                 cx.store.set_positions(Vec::new());
                 cx.store.reconcile_positions(true);
             }
-            let mut ids = Vec::new();
-            for opts in orders {
-                let id = format!("order-{}", opts.amount);
-                let reduce_only = opts.reduce_only == Some(true);
-                cx.store
-                    .upsert_order(order(&id, OrderType::Limit, opts.amount, reduce_only));
-                ids.push(id);
-            }
-            cx.done(id, json!(ids).to_string());
+            let reduce_only = orders[0].reduce_only == Some(true);
+            cx.store.upsert_order(order(
+                &placed,
+                OrderType::Limit,
+                orders[0].amount,
+                reduce_only,
+            ));
+            cx.done(id, json!([placed]).to_string());
             return;
         }
         for cancelled in cancelled_ids(&command) {
@@ -215,21 +225,31 @@ impl Venue for SlowVenue {
     fn on_response(&mut self, _: &mut Cx<'_, ()>, _: (), _: Response<'_>) {}
     fn on_request_failed(&mut self, _: &mut Cx<'_, ()>, _: (), _: &str) {}
     fn on_timer(&mut self, cx: &mut Cx<'_, ()>, timer: TimerId) {
-        if let Some((_, command, answer)) = self.waiting.remove(&timer) {
-            self.settle(cx, command, answer);
+        if let Some((placed, command, answer)) = self.waiting.remove(&timer) {
+            self.settle(cx, placed, command, answer);
         }
     }
     fn on_command(&mut self, cx: &mut Cx<'_, ()>, command: Command) {
-        let Some(id) = command.completion_id() else {
+        if command.completion_id().is_none() {
             return;
-        };
+        }
+        let mut placed = String::new();
         let (delay, answer) = {
             let mut script = self.script.lock().unwrap();
             let (text, planned) = match &command {
+                Command::PlaceOrders { orders, .. } if orders[0].kind == OrderType::Market => (
+                    format!("place market-{}", orders[0].amount),
+                    (script.market_ms, Err(Outcome::Unknown)),
+                ),
                 Command::PlaceOrders { orders, .. } => {
-                    let id = format!("order-{}", orders[0].amount);
+                    let mut id = format!("order-{}", orders[0].amount);
+                    if script.placed.contains(&id) {
+                        id += "-2";
+                    }
+                    script.placed.push(id.clone());
+                    placed.clone_from(&id);
                     let delay = script.place_ms.get(&id).copied().unwrap_or(0.);
-                    (format!("place {id}"), (delay, Ok(())))
+                    (format!("place order-{}", orders[0].amount), (delay, Ok(())))
                 }
                 Command::Query { .. } => ("query".into(), (0., Ok(()))),
                 command => match cancelled_ids(command).first() {
@@ -254,9 +274,9 @@ impl Venue for SlowVenue {
         };
         if delay > 0. {
             self.waiting
-                .insert(cx.set_timer(delay), (id, command, answer));
+                .insert(cx.set_timer(delay), (placed, command, answer));
         } else {
-            self.settle(cx, command, answer);
+            self.settle(cx, placed, command, answer);
         }
     }
     fn book(&self, _: &str) -> Option<&Book> {
@@ -275,6 +295,8 @@ struct Ended {
     receipt: Value,
     /// Every error and warning shown to the user.
     told: String,
+    /// What the nuke's audit line recorded as its result.
+    audited: Value,
 }
 
 impl Ended {
@@ -314,6 +336,17 @@ async fn nuke(script: Script, algos: Vec<(&'static str, Value)>) -> Ended {
 }
 
 async fn nuke_mode(mode: &'static str, script: Script, algos: Vec<(&'static str, Value)>) -> Ended {
+    nuke_after(300, true, mode, script, algos).await
+}
+
+/// `typed` is a delegated action's nuke; otherwise the older browser call, with no limit.
+async fn nuke_after(
+    wait_ms: u64,
+    typed: bool,
+    mode: &'static str,
+    script: Script,
+    algos: Vec<(&'static str, Value)>,
+) -> Ended {
     let script = Arc::new(Mutex::new(script));
     let engine = safe_cex_engine::test_support::seeded_engine(SlowVenue {
         book: Book::default(),
@@ -329,6 +362,7 @@ async fn nuke_mode(mode: &'static str, script: Script, algos: Vec<(&'static str,
     let owner = Arc::new(crate::twap_owner::Binding::new("u"));
     let told: Arc<Mutex<String>> = Arc::default();
     let heard = told.clone();
+    let (replies, mut replied) = mpsc::unbounded_channel();
     tokio::task::spawn_local(run(
         handle,
         1,
@@ -337,7 +371,9 @@ async fn nuke_mode(mode: &'static str, script: Script, algos: Vec<(&'static str,
             account: "acct".into(),
             venue: "bybit".into(),
         },
-        Box::new(|_| {}),
+        Box::new(move |text| {
+            let _ = replies.send(text);
+        }),
         Box::new(move |text| {
             if let Some(text) = text {
                 let frame: Value = serde_json::from_str(&text).unwrap();
@@ -371,31 +407,51 @@ async fn nuke_mode(mode: &'static str, script: Script, algos: Vec<(&'static str,
             })
             .unwrap_or_else(|_| panic!("algo host alive"));
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
     let (out, mut receipts, _) = crate::out::Out::channel(64);
     let hex = format!("{:012x}", crate::accounts::now_ms());
     let id = format!("{}-{}-7101-8101-010101010101", &hex[..8], &hex[8..]);
     let started = Instant::now();
     let deadline = ActionDeadline::new(&id, 10_000. - LIMIT_MS as f64, started).unwrap();
+    crate::audit::CAPTURED.with(|lines| {
+        lines.borrow_mut().get_or_insert_default();
+    });
     inbox
         .send(AlgoInput::Nuke {
             mode,
             request_id: "r-nuke".into(),
-            action: Some(Box::new(NukeReceipt::new(
-                out,
-                "acct".into(),
-                json!(id),
-                1,
-                deadline,
-                None,
-            ))),
+            action: typed.then(|| {
+                let id = json!(id);
+                Box::new(NukeReceipt::new(out, "acct".into(), id, 1, deadline, None))
+            }),
         })
         .unwrap_or_else(|_| panic!("algo host alive"));
-    let receipt = tokio::time::timeout(Duration::from_secs(40), receipts.recv())
-        .await
-        .expect("a nuke always ends")
-        .unwrap();
-    let receipt = serde_json::from_str::<Value>(&receipt).unwrap()["d"].clone();
+    let receipt = tokio::time::timeout(Duration::from_secs(40), async {
+        if typed {
+            return receipts.recv().await.unwrap();
+        }
+        loop {
+            let reply = replied.recv().await.unwrap();
+            if reply.contains("callMethod:done") {
+                return reply;
+            }
+        }
+    })
+    .await
+    .expect("a nuke always ends");
+    let audited = crate::audit::CAPTURED.with(|lines| {
+        let lines = lines.borrow();
+        let lines = lines.as_ref().unwrap().iter().rev();
+        lines
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|line| line["op"] == "nuke")
+            .unwrap()["result"]
+            .clone()
+    });
+    let mut receipt = serde_json::from_str::<Value>(&receipt).unwrap()["d"].take();
+    if !typed {
+        receipt = receipt["data"].take();
+    }
     // Anything still sent after the answer counts too.
     tokio::time::sleep(Duration::from_millis(700)).await;
     let limit = started + Duration::from_millis(LIMIT_MS);
@@ -418,6 +474,7 @@ async fn nuke_mode(mode: &'static str, script: Script, algos: Vec<(&'static str,
         late: texts(late),
         receipt,
         told,
+        audited,
     }
 }
 
@@ -641,4 +698,90 @@ fn only_a_cancel_that_removes_risk_may_be_late() {
         symbol: "BTCUSDT".into(),
     };
     assert!(!cancel_removes_risk(&store, &symbol_wide, None));
+}
+
+/// A TWAP of two 1 s chase slices, the first closed at market halfway through its slice.
+fn chasing_twap() -> (&'static str, Value) {
+    (
+        "twap:start",
+        json!({"accountName":"acct","activeMarket":{"symbol":"BTCUSDT"},"size":0.1,
+            "duration":2. / 60.,"ordersCount":2,"side":"sell","chaserDelay":500,
+            "reduceOnly":false,"randomnessPercentage":0,"useLimitOrders":false,
+            "useChaserOrders":true,"timeoutPct":50,"timeoutAction":"market"}),
+    )
+}
+
+#[tokio::test]
+async fn a_chase_slice_released_by_an_unknown_outcome_is_still_cancelled_when_it_lands() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            // The market order for the first slice answers with an unknown outcome, so the
+            // TWAP lets its chases go while the second one's order is still on its way:
+            // during the nuke, or shortly before it.
+            let run = |mode, market_ms| {
+                let script = Script {
+                    place_ms: HashMap::from([("order-0.05-2".to_owned(), LATE_MS)]),
+                    market_ms,
+                    ..Script::default()
+                };
+                nuke_after(1_600, true, mode, script, vec![chasing_twap()])
+            };
+            let (during, during_stop, before, before_stop) = tokio::join!(
+                run("all", 1_800.),
+                run("algos", 1_800.),
+                run("all", 600.),
+                run("algos", 600.),
+            );
+            for (name, ended) in [
+                ("during", during),
+                ("during, algos only", during_stop),
+                ("before", before),
+                ("before, algos only", before_stop),
+            ] {
+                assert_eq!(ended.sends("place market-0.05"), 1, "{name}");
+                assert_eq!(ended.sends("place order-0.05"), 2, "{name}");
+                assert_eq!(ended.late, ["cancel order-0.05-2"], "{name}");
+                assert!(!ended.message().contains("may still be open"), "{name}");
+                if name.ends_with("algos only") {
+                    assert_eq!(ended.receipt["outcome"], "applied", "{}", ended.receipt);
+                }
+            }
+        })
+        .await;
+}
+
+#[test]
+fn a_nukes_audit_text_is_scrubbed_on_every_path() {
+    let text = "These automated orders may still be open: BTCUSDT o1, token=synthetic-secret";
+    for outcome in [
+        Ok(json!({"warning": text})),
+        Err(json!({"message": text, "outcome": "unknown"})),
+    ] {
+        let audited = nuke_audit("algos", &outcome);
+        let audited = audited.as_str().unwrap();
+        assert!(audited.contains("may still be open"), "{audited}");
+        assert!(!audited.contains("synthetic-secret"), "{audited}");
+    }
+    assert_eq!(nuke_audit("all", &Ok(json!({}))), "ok");
+}
+
+#[tokio::test]
+async fn an_unconfirmed_stop_through_the_browser_call_is_audited_as_unconfirmed() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let run = |answer| {
+                let script = resting(vec![(0., answer)]);
+                nuke_after(300, false, "algos", script, vec![chase(0.02, false)])
+            };
+            let left = run(Err(Outcome::Unknown)).await;
+            // The browser goes on to cancel, so its reply stays a success with a warning.
+            assert_eq!(left.receipt["success"], true, "{}", left.receipt);
+            let warning = &left.receipt["result"]["warning"];
+            assert!(warning.as_str().unwrap().contains("order-0.02"));
+            assert_eq!(&left.audited, warning);
+            let clean = run(Ok(())).await;
+            assert_eq!(clean.receipt["success"], true, "{}", clean.receipt);
+            assert_eq!(clean.audited, "ok");
+        })
+        .await;
 }
