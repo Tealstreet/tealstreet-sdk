@@ -11,7 +11,7 @@ async function prove(options, { cases, signal, attempts = 3, onPlace } = {}) {
   const sent = new Map(), connectedAtFill = [];
   const reads = createReads({ origin: 'https://venue.invalid', user: PROOF_USER, sleep: async () => {},
     request: async ({ url, body }) => ({ status: 200, body: JSON.stringify(venue.answer(new URL(url).pathname, JSON.parse(body))) }) });
-  const kinds = { market: (o) => ({ limit: { tif: 'Gtc' } }), limit: (o) => ({ limit: { tif: o.timeInForce === 'PostOnly' ? 'Alo' : 'Gtc' } }),
+  const kinds = { market: (o) => ({ limit: { tif: 'Ioc' } }), limit: (o) => ({ limit: { tif: o.timeInForce === 'PostOnly' ? 'Alo' : 'Gtc' } }),
     stop_market: (o) => ({ trigger: { isMarket: true, triggerPx: String(o.price), tpsl: 'sl' } }) };
   const port = {
     sent, dropNext() { dropped = true; }, get connected() { return connected; },

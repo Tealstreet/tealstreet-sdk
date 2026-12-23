@@ -39,11 +39,15 @@ impl ResidentLimits {
     }
 }
 
-/// Accounts Flowstack's users may hold on this box at once, together and per app.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Accounts Flowstack's users may hold on this box at once, together, per app and per user,
+/// and the exchanges they may hold them on.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowstackLimits {
     pub(crate) per_box: usize,
     pub(crate) per_app: usize,
+    pub(crate) per_user: usize,
+    /// Venue ids as an init names them; a testnet is the same id with a flag.
+    pub(crate) exchanges: Vec<String>,
 }
 
 impl Default for FlowstackLimits {
@@ -51,11 +55,36 @@ impl Default for FlowstackLimits {
         Self {
             per_box: 20,
             per_app: 5,
+            per_user: 2,
+            exchanges: vec!["hyperliquid".into(), "hyperliquidspot".into()],
         }
     }
 }
 
 impl FlowstackLimits {
+    /// Why these users may not open an account on this venue, if they may not.
+    pub(crate) fn exchange_refusal(&self, venue: &str) -> Option<String> {
+        if self.exchanges.iter().any(|allowed| allowed == venue) {
+            return None;
+        }
+        let mut names: Vec<&str> = vec![];
+        for id in &self.exchanges {
+            let name = match id.as_str() {
+                "hyperliquid" | "hyperliquidspot" => "Hyperliquid",
+                id => id,
+            };
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        Some(format!("This app supports {} only", names.join(", ")))
+    }
+
+    /// Below the app share, so its other users keep a slot; an app share of 1 has none to keep.
+    pub(crate) fn user_share(&self) -> usize {
+        self.per_user.min(self.per_app.saturating_sub(1)).max(1)
+    }
+
     pub fn from_env() -> Result<Self, String> {
         Self::from_vars(|name| std::env::var(name).ok())
     }
@@ -73,8 +102,39 @@ impl FlowstackLimits {
                 "TEALSTREET_FLOWSTACK_ACCOUNTS_PER_APP",
                 defaults.per_app,
             )?,
+            per_user: positive(
+                &var,
+                "TEALSTREET_FLOWSTACK_ACCOUNTS_PER_USER",
+                defaults.per_user,
+            )?,
+            exchanges: hosted_exchanges(
+                &var,
+                "TEALSTREET_FLOWSTACK_EXCHANGES",
+                defaults.exchanges,
+            )?,
         })
     }
+}
+
+/// Comma-separated venue ids, each one this server hosts.
+fn hosted_exchanges(
+    var: impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let Some(value) = var(name).filter(|value| !value.is_empty()) else {
+        return Ok(default);
+    };
+    value
+        .split(',')
+        .map(|id| {
+            let id = id.trim();
+            safe_cex_venues::ConstructionContext::Hosted
+                .validate_venue(id)
+                .map(|_| id.to_owned())
+                .map_err(|_| format!("{name}: {id:?} is not a hosted exchange"))
+        })
+        .collect()
 }
 
 fn positive(
@@ -258,16 +318,72 @@ mod tests {
 
     #[test]
     fn flowstack_limits_use_defaults_or_strict_positive_overrides() {
-        let limits = |per_box, per_app| Ok(FlowstackLimits { per_box, per_app });
-        assert_eq!(FlowstackLimits::from_vars(|_| None), limits(20, 5));
+        let limits = |per_box, per_app, per_user| {
+            Ok(FlowstackLimits {
+                per_box,
+                per_app,
+                per_user,
+                ..Default::default()
+            })
+        };
+        assert_eq!(FlowstackLimits::from_vars(|_| None), limits(20, 5, 2));
         assert_eq!(
             FlowstackLimits::from_vars(|_| Some(String::new())),
-            limits(20, 5)
+            limits(20, 5, 2)
         );
-        let configured = |name: &str| Some(if name.ends_with("BOX") { "50" } else { "7" }.into());
-        assert_eq!(FlowstackLimits::from_vars(configured), limits(50, 7));
+        let configured = |name: &str| {
+            let value = match name.rsplit('_').next() {
+                Some("BOX") => "50",
+                Some("APP") => "7",
+                Some("USER") => "3",
+                _ => return None,
+            };
+            Some(value.into())
+        };
+        assert_eq!(FlowstackLimits::from_vars(configured), limits(50, 7, 3));
+        for (per_app, per_user, share) in [(5, 2, 2), (5, 5, 4), (5, 9, 4), (2, 2, 1), (1, 2, 1)] {
+            let limits = FlowstackLimits {
+                per_box: 20,
+                per_app,
+                per_user,
+                ..Default::default()
+            };
+            assert_eq!(limits.user_share(), share);
+        }
         for value in ["0", "-1", "1.5", " 2", "off"] {
             assert!(FlowstackLimits::from_vars(|_| Some(value.into())).is_err());
+        }
+    }
+
+    #[test]
+    fn flowstack_exchanges_default_to_hyperliquid_and_extend_by_config() {
+        let parsed = |value: Option<&str>| {
+            FlowstackLimits::from_vars(|name| {
+                (name == "TEALSTREET_FLOWSTACK_EXCHANGES")
+                    .then(|| value.map(str::to_owned))
+                    .flatten()
+            })
+        };
+        for unset in [None, Some("")] {
+            let limits = parsed(unset).unwrap();
+            for allowed in ["hyperliquid", "hyperliquidspot"] {
+                assert_eq!(limits.exchange_refusal(allowed), None);
+            }
+            for refused in ["bybit", "okx", "Hyperliquid", ""] {
+                assert_eq!(
+                    limits.exchange_refusal(refused).as_deref(),
+                    Some("This app supports Hyperliquid only")
+                );
+            }
+        }
+        let limits = parsed(Some("hyperliquid, bybit")).unwrap();
+        assert_eq!(limits.exchange_refusal("bybit"), None);
+        assert_eq!(
+            limits.exchange_refusal("okx").as_deref(),
+            Some("This app supports Hyperliquid, bybit only")
+        );
+        for invalid in ["hyperliquid,", "nowhere", ","] {
+            assert!(parsed(Some(invalid)).is_err(), "{invalid}");
         }
     }
 

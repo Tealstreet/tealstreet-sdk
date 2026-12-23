@@ -74,6 +74,12 @@ export function fakeHyperliquid({ coin = 'ETH', szDecimals = 4, bid = 2000, ask 
       market.bid = order.price;
       market.ask = order.price * 1.001;
     }
+    if (order.tif === 'Ioc') {
+      const filled = order.size - order.left;
+      end(order, filled ? 'filled' : 'iocCancelRejected');
+      return filled ? { filled: { oid: order.oid, totalSz: String(filled), avgPx: String(order.price) } }
+        : { error: 'Order could not immediately match against any resting orders.' };
+    }
     return { resting: { oid: order.oid } };
   };
   const cancel = (oid) => {
