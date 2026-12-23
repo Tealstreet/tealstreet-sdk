@@ -183,8 +183,6 @@ yarn test           # Vitest
   weak single-flight map, so one bad-token episode emits one `rpc.auth` frame.
   Each waits 500 ms before refreshing and then re-checks that the state is still
   `Bad`: a renewal that finished during that wait must not be sent again.
-  When a session's token expires the tunnel may push `rpc.auth` with `ExpiredSignature`
-  to start exactly this renewal on the open socket.
   The single-flight is cleared on both success and failure. Each caller still
   waits under its own complete-request deadline; if it joined an attempt owned
   by a shorter-deadline request, it may elect a new attempt rather than inherit
@@ -193,6 +191,14 @@ yarn test           # Vitest
   adapter's typed `TradeTunnelDisposedError` is also owner-scoped: surviving
   adapters sharing the default HOW connection elect another refresh instead
   of inheriting that disposal.
+- **The tunnel may ask for a new token before the current one ends**, by pushing
+  `rpc.auth` with `ExpiredSignature` on a signed-in socket. While `acceptedToken` is
+  unexpired that is a request to renew (`renewal: 'due'`), not a Bad state: the next
+  requests wait while `renewBeforeExpiry` renews once, and requests already sent are
+  untouched. If the fetch fails or takes 5 s, or the new token is refused (a refusal ends
+  the session, so the old token is sent again), the old token keeps serving. Once it
+  ends, the next request takes the Bad path above. `RelayWebSocket` and the native relay
+  ignore such a push once signed in, because a relay cannot renew.
 - TradeTunnel can auto-authenticate backend-whitelisted client IPs by sending an
   unsolicited successful `rpc.auth` frame after connect. The Axios adapter must
   honor an already-`Good` socket before fetching a JWT; otherwise trusted

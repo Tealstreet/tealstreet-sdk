@@ -25,6 +25,8 @@ type ServerMode = {
   neverOpen?: boolean;
   /** The session's token has ended: rpc.http is refused, unsent, until the next rpc.auth. */
   expired?: boolean;
+  /** Tokens this tunnel refuses; a refused one ends the session, as `expired` does. */
+  refusedTokens?: string[];
   /** rpc.http replies arrive this long after the request (a large body on a slow link). */
   replyAfterMs?: number;
 };
@@ -78,7 +80,12 @@ class FakeTunnelSocket {
     if (frame.type === 'rpc.ping') this.serverSendLater({ type: 'rpc.ping', status: 'success', nonce: frame.nonce });
     if (frame.type === 'rpc.auth') {
       this.authFramesSeen++;
-      this.mode = { ...this.mode, expired: false };
+      const refused = Boolean(this.mode.refusedTokens?.includes(frame.token));
+      this.mode = { ...this.mode, expired: refused };
+      if (refused) {
+        this.serverSendLater({ type: 'rpc.auth', error: 'InvalidSignature' });
+        return;
+      }
       if (this.authFramesSeen > (this.mode.ignoreAuthFrames ?? 0))
         this.serverSendLater({ type: 'rpc.auth', status: 'success' });
     }
@@ -470,24 +477,86 @@ describe('HOWWebSocket reconnect recovery (real socket stack, fake tunnel)', () 
     expect(badAuth.state(), String(badAuth.error()?.stack)).toBe('resolved');
   });
 
-  // The tunnel's half is infra/tradetunnel: at a token's exp it pushes this frame, refuses requests
-  // unsent until a renewal, and closes with 1008 when none arrives.
+  // The tunnel's half is infra/tradetunnel: 30 s before a token's exp it pushes this frame. From
+  // exp it refuses requests unsent until a renewal, and closes with 1008 when none arrives.
   const order = (): any => ({ ...instrumentsInfo(), method: 'POST', url: 'https://api.bybit.com/v5/order/create' });
   const framesOf = (type: string) =>
     FakeTunnelSocket.instances.flatMap((socket) => socket.sent).filter((frame) => frame.type === type);
 
-  it('an expired session renews once on the same socket, and a request it refused is never resent', async () => {
+  const prompt = { type: 'rpc.auth', error: 'ExpiredSignature' };
+
+  it('renews once when asked early: nothing sent or waiting around the prompt is lost', async () => {
     let tokens = 0;
     configureHOW({ getProxyToken: async () => `jwt-${++tokens}`, isTokenExpired: () => false });
     await expectOk(track(adapter(instrumentsInfo())));
     const socket = FakeTunnelSocket.latest();
     const authenticated = framesOf('rpc.auth').length;
 
-    // This order crosses exp on the wire: the tunnel's push is still on its way to the client.
-    socket.mode = { expired: true };
     const crossing = track(adapter(order()));
     await advance(1);
-    socket.serverSend({ type: 'rpc.auth', error: 'ExpiredSignature' });
+    socket.serverSend(prompt);
+    const held = [1, 2, 3].map(() => track(adapter(order())));
+    await advance(1);
+    expect(framesOf('rpc.http'), 'the next requests wait for the renewal').toHaveLength(2);
+    for (const request of [crossing, ...held]) await expectOk(request);
+
+    expect(FakeTunnelSocket.instances).toHaveLength(1);
+    expect(framesOf('rpc.auth')).toHaveLength(authenticated + 1);
+    expect(framesOf('rpc.http')).toHaveLength(5);
+    await expectOk(track(adapter(order())));
+    expect(framesOf('rpc.auth'), 'one renewal per prompt').toHaveLength(authenticated + 1);
+  });
+
+  it.each([
+    ['the token fetch fails', async () => Promise.reject(new Error('backend down')), 0],
+    ['the token fetch hangs', () => new Promise<string>(() => {}), 0],
+    ['there is no newer token', async () => 'old', 0],
+    // A refused token ends the session on the tunnel, so the old one is sent again.
+    ['the tunnel refuses the new token', async () => 'refused', 2],
+  ])('keeps using the current token until it ends when %s', async (_, fetchNext, authFrames) => {
+    let fetchToken: () => Promise<string> = async () => 'old';
+    let ended = false;
+    configureHOW({ getProxyToken: () => fetchToken(), isTokenExpired: (token) => ended && token === 'old' });
+    await expectOk(track(adapter(instrumentsInfo())));
+    const socket = FakeTunnelSocket.latest();
+    socket.mode = { refusedTokens: ['refused'] };
+    const authenticated = framesOf('rpc.auth').length;
+
+    fetchToken = fetchNext;
+    socket.serverSend(prompt);
+    const held = [1, 2].map(() => track(adapter(order())));
+    for (const request of held) await expectOk(request, 6_000);
+    await expectOk(track(adapter(order())), 100);
+    expect(framesOf('rpc.auth')).toHaveLength(authenticated + authFrames);
+
+    // Once it ends, the next request renews first, on the same socket.
+    ended = true;
+    socket.mode = { expired: true };
+    fetchToken = async () => 'new';
+    await expectOk(track(adapter(order())));
+    expect(
+      framesOf('rpc.auth')
+        .map((frame) => frame.token)
+        .at(-1),
+    ).toBe('new');
+    expect(framesOf('rpc.auth')).toHaveLength(authenticated + authFrames + 1);
+    expect(FakeTunnelSocket.instances).toHaveLength(1);
+  });
+
+  it('an expired session renews once on the same socket, and a request it refused is never resent', async () => {
+    let tokens = 0;
+    let ended = '';
+    configureHOW({ getProxyToken: async () => `jwt-${++tokens}`, isTokenExpired: (token) => token === ended });
+    await expectOk(track(adapter(instrumentsInfo())));
+    const socket = FakeTunnelSocket.latest();
+    const authenticated = framesOf('rpc.auth').length;
+
+    // This order crosses exp on the wire, on a session the client was not asked to renew earlier.
+    socket.mode = { expired: true };
+    ended = framesOf('rpc.auth').at(-1).token;
+    const crossing = track(adapter(order()));
+    await advance(1);
+    socket.serverSend(prompt);
     await advance(10);
     expect(crossing.state()).toBe('rejected');
     expect(crossing.error()).toMatchObject({
@@ -517,7 +586,7 @@ describe('HOWWebSocket reconnect recovery (real socket stack, fake tunnel)', () 
     const bound = prepared.bind(config);
     const inFlight = track(bound.dispatch());
     await advance(50);
-    socket.serverSend({ type: 'rpc.auth', error: 'ExpiredSignature' });
+    socket.serverSend(prompt);
     await advance(10_000);
     expect(inFlight.state(), 'the push alone never settles a sent order').toBe('pending');
     socket.serverDrop(1008, 'token expired');

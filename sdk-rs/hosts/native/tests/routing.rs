@@ -443,6 +443,12 @@ async fn relay_hides_auth_and_delays_open_until_the_upstream_is_ready() {
             relay.upstream.as_deref(),
             Some("wss://venue.invalid/v5/private")
         );
+        // A token about to end is accepted, then the tunnel asks for the next one.
+        ws.send(Message::text(
+            r#"{"type":"rpc.auth","error":"ExpiredSignature"}"#,
+        ))
+        .await
+        .unwrap();
         seen.send(()).unwrap();
         proceed.await.unwrap();
         ws.send(Message::text(r#"{"type":"rpc.relay","status":"open"}"#))

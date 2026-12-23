@@ -773,7 +773,8 @@ pub(crate) async fn authenticate_relay(
                 .await?;
                 relay_sent = true;
             }
-            "rpc.auth" if message.status.as_deref() != Some("success") => {
+            // Once signed in, an auth error only asks for a renewal.
+            "rpc.auth" if message.status.as_deref() != Some("success") && !relay_sent => {
                 return Err("tunnel authentication rejected".into());
             }
             "rpc.relay" if relay_sent && message.status.as_deref() == Some("open") => return Ok(()),
