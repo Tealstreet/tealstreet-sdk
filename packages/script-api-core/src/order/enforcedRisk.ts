@@ -239,8 +239,8 @@ export interface EnforcedRiskBook {
   readonly autoStopMaxAdverseMoveBps?: { readonly long?: number; readonly short?: number };
   /**
    * Auto stop loss manages the side this book is read for. It only words messages (TEAL-615): none asks the trader to
-   * add a stop, and no advice offers one (`addStopAt`). No decision, size or price reads it. A host that sets it must
-   * read `autoStop` in `messageInfo` before translating.
+   * add a stop, and no advice offers one (`addStopAt`). Nothing else in a decision, size or price reads it. A host that
+   * sets it must read `autoStop` in `messageInfo` before translating.
    */
   readonly autoStopLoss?: true;
 }
@@ -2384,7 +2384,7 @@ const decideWithBracket = (
   const strict = outcome.decision;
   // Add advice only at the public boundary; repair and cancel probes run the same decision without re-entering advice.
   const decision =
-    strict.unknownBracketEntries && book.entryStopReplacementOf
+    strict.unknownBracketEntries && book.entryStopReplacementOf && !book.autoStopLoss
       ? {
           ...strict,
           unknownBracketEntries: entryStopAdvice(
@@ -2415,6 +2415,9 @@ const decideWithBracket = (
   const single = blockerAdvice?.cancel?.length || advice?.entries?.length || waiting;
   const warned = single ? withoutWarning : checkAdds ? checkedWarning(book, candidate, published) : published;
   if (blockerAdvice && !advice?.entries && !waiting) {
+    // auto stop loss offers no repair: a checked cancel words the refusal instead, and the decision stays the same
+    const cancel = blockerAdvice.repair && book.autoStopLoss && checkedOpeningAdvice(book, candidate, decision);
+    if (cancel && cancel.entries) return { ...outcome, refusalAdvice: cancel.message, decision: warned };
     return { ...outcome, decision: warned, blockerAdvice: blockerAdvice.message };
   }
   return advice ? { ...outcome, refusalAdvice: advice.message, decision: warned } : { ...outcome, decision: warned };
@@ -2816,10 +2819,11 @@ const REFUSAL_TEXT: Record<EnforcedRiskRefusal, string> = {
 
 /** What replaces `REFUSAL_TEXT` where auto stop loss places the stops, for each reason that reads as asking for one. */
 const AUTO_STOP_REFUSAL_TEXT: Partial<Record<EnforcedRiskRefusal, string>> = {
-  noStop: "Auto stop loss hasn't placed this trade's stop yet. Try again in a moment.",
-  notFullyStopped: 'Auto stop loss is still covering the rest of the position. Try again in a moment.',
-  needsAttachedStop: "Every stop is sized, and auto stop loss can't give new size its own stop here.",
-  restingNeedsStop: "Auto stop loss can't attach its stop to this resting order yet.",
+  noStop: 'Auto stop loss hasn’t placed this trade’s stop yet. Try again once it’s placed.',
+  notFullyStopped: 'Auto stop loss is still covering the rest of the position. Try again once it’s covered.',
+  needsAttachedStop:
+    'Every stop is sized, and this order can’t carry auto stop loss’s stop. Turn auto stop loss off to manage this order’s stop yourself.',
+  restingNeedsStop: 'Auto stop loss can’t attach its stop to this resting order yet.',
 };
 
 const describeEntry = ({ side, nativeSize, price }: EnforcedRiskUnknownBracketEntry) =>
@@ -3442,10 +3446,13 @@ const openingBlockerAdvice = (
   });
   if (toCancel.length > 0) {
     const projected = withoutCancelledRemainders(book, toCancel);
-    if (admits(projected)) return { message: refusalMessage('beyondLastStop', repairs), cancel: repairs };
+    if (admits(projected)) {
+      const cancel = book.autoStopLoss ? named : repairs;
+      return { message: refusalMessage('beyondLastStop', cancel), cancel };
+    }
   }
   const repair = repairs.find((entry) => validPrice(entry.addStopAt));
-  if (repair) {
+  if (repair && !book.autoStopLoss) {
     return {
       message: riskMessage(
         { kind: 'openingEntryStopRepair', params: { entry: repair, stopPrice: repair.addStopAt as number } },
@@ -3460,6 +3467,7 @@ const openingBlockerAdvice = (
       { kind: 'openingUnreadBlockers', params: { entries: blockers.map((cause) => cause.named) } },
       `${REFUSAL_TEXT.beyondLastStop} Blocking entries with no readable stop loss: ${entries}.`,
     ),
+    ...(repair && { repair: true as const }),
   };
 };
 
@@ -7084,7 +7092,7 @@ const entryStopAdvice = (
   candidate: EnforcedRiskCandidate,
 ): readonly EnforcedRiskUnknownBracketEntry[] => {
   const tick = book.ctx.market.precision.price;
-  if (book.autoStopLoss || !validPrice(tick)) return entries;
+  if (!validPrice(tick)) return entries;
   return entries.map((entry) => {
     if (entry.filled || entry.orderId === undefined) return entry;
     const row = book.orders.find((order) => order.id === entry.orderId);

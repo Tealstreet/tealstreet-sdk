@@ -62,35 +62,35 @@ describe('auto stop loss wording (TEAL-615)', () => {
       enforcedRiskBook({ positions: [openPosition(LONG, 0.01, 60_000)] }),
       marketBuy(60_000, 0.001),
       'Not sent. The trade has no stop loss.',
-      "Not sent. Auto stop loss hasn't placed this trade's stop yet. Try again in a moment.",
+      'Not sent. Auto stop loss hasn’t placed this trade’s stop yet. Try again once it’s placed.',
     ],
     [
       'notFullyStopped',
       enforcedRiskBook({ positions: [openPosition(LONG, 0.02, 60_000)], orders: [stopOrder(LONG, 59_500, 0.01)] }),
       marketBuy(60_000, 0.001),
       'Not sent. Part of the position has no stop loss.',
-      'Not sent. Auto stop loss is still covering the rest of the position. Try again in a moment.',
+      'Not sent. Auto stop loss is still covering the rest of the position. Try again once it’s covered.',
     ],
     [
       'needsAttachedStop',
       sizedStops,
       marketBuy(60_000, 0.02),
       'Not sent. Every stop is sized, so new size needs its own stop loss.',
-      "Not sent. Every stop is sized, and auto stop loss can't give new size its own stop here.",
+      'Not sent. Every stop is sized, and this order can’t carry auto stop loss’s stop. Turn auto stop loss off to manage this order’s stop yourself.',
     ],
     [
       'restingNeedsStop with a market order that fits',
       { ...workedExamples.linearAddMore(), attachedStopOnResting: false },
       limitBuy(59_900, 0.001),
       "Not sent. This venue can't attach a stop loss to a resting order of this type. Send it as a market order instead.",
-      "Not sent. Auto stop loss can't attach its stop to this resting order yet. Send it as a market order instead.",
+      'Not sent. Auto stop loss can’t attach its stop to this resting order yet. Send it as a market order instead.',
     ],
     [
       'restingNeedsStop with no market order that goes',
       sizedStops,
       limitBuy(59_900, 0.02),
       "Not sent. This venue can't attach a stop loss to a resting order of this type. A market order needs a stop loss for the whole position: add one at 59300, then send it as a market order.",
-      "Not sent. Auto stop loss can't attach its stop to this resting order yet. A market order would not be sent either. Every stop is sized, and auto stop loss can't give new size its own stop here.",
+      'Not sent. Auto stop loss can’t attach its stop to this resting order yet. A market order would not be sent either. Every stop is sized, and this order can’t carry auto stop loss’s stop. Turn auto stop loss off to manage this order’s stop yourself.',
     ],
   ])('%s', (_name, book, candidate, without, withAuto) => {
     const off = refusal(book, candidate);
@@ -145,6 +145,35 @@ describe('auto stop loss wording (TEAL-615)', () => {
     expect(on.decision).toMatchObject({ reason: 'unknownBracket' });
     expect(on.message).toContain('Cancel it.');
     expect(on.message).not.toMatch(ASKS_FOR_STOP);
+    expect(JSON.stringify(on)).not.toContain('addStopAt');
+  });
+
+  it('words an entry-stop repair as a checked cancel, and keeps the decision', () => {
+    // cancelling `bare` alone does not admit the order, and adding its stop does
+    const book: EnforcedRiskBook = {
+      ...enforcedRiskBook({
+        maxLoss: { kind: 'amount', value: 1000 },
+        referencePrice: 60_000,
+        orders: [
+          limitEntry(LONG, 60_100, 0.01, { id: 'read' }),
+          limitEntry(LONG, 59_500, 0.01, { id: 'bare' }),
+          stopOrder(LONG, 58_600, 0, { id: 'stop' }),
+        ],
+        farthestBrackets: { long: 57_600 },
+      }),
+      worstFillOf: (order) => (order.id === 'bare' ? { price: 54_000, marketFilled: false } : undefined),
+      entryStopReplacementOf: () => ({ scope: 'order', replacesPrevious: true }),
+    };
+    const off = refusal(book, marketBuy(60_000, 0.01));
+    const on = refusal(auto(book), marketBuy(60_000, 0.01));
+    expect(JSON.stringify(off.messageInfo)).toContain('openingEntryStopRepair');
+    const { warning: offWarning, ...offDecision } = off.decision as Extract<typeof off.decision, { kind: 'refuse' }>;
+    const { warning: onWarning, ...onDecision } = on.decision as Extract<typeof on.decision, { kind: 'refuse' }>;
+    expect(onDecision).toEqual(offDecision);
+    expect(onWarning?.entries).toEqual(offWarning?.entries.map(({ addStopAt: _offered, ...named }) => named));
+    expect(on.message).toBe(
+      'Not sent. Cancel the resting entry buy 0.01 at 60100, then retry this order. The resting entry buy 0.01 at 59500 may fill without a stop loss. Cancel it, or wait: auto stop loss covers it once it fills.',
+    );
     expect(JSON.stringify(on)).not.toContain('addStopAt');
   });
 

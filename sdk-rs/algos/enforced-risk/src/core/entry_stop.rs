@@ -1231,7 +1231,7 @@ pub(crate) fn entry_stop_advice(
     candidate: &Candidate,
 ) -> Vec<UnknownBracketEntry> {
     let tick = book.ctx.market.precision.price;
-    if book.auto_stop_loss || !valid_price(Some(tick)) {
+    if !valid_price(Some(tick)) {
         return entries.to_vec();
     }
     entries

@@ -2080,7 +2080,8 @@ alone: `stopNotFound`, for example, describes several distinct stop-limit messag
 same decisions, worded so no message asks the trader for a stop and no advice carries `addStopAt`. Hosts set
 it per side, never on a side excluded from auto stop loss. Those messages carry `autoStop: true` in their
 params, which a translating host must read before picking its text. Any new text that asks for a stop needs an
-auto variant; `enforcedRisk.autoStopWording.test.ts` fails on one that asks.
+auto variant; `enforcedRisk.autoStopWording.test.ts` fails on one that asks. The parity oracle reruns every case
+drawn with the flag without it (`parity/autoStopInvariance.ts`) and fails if more than the wording differs.
 `autoStopUnavailableMessageInfo` provides the same contract for known venue
 availability reasons; custom support records retain their existing English.
 An `openingRefused` with `closing: 'none'` and an `overRisked` reason ends with
