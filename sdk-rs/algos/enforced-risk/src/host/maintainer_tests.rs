@@ -366,6 +366,116 @@ fn a_filled_entry_never_waits_out_the_moves_that_failed_while_it_rested() {
     assert_eq!(retries(&mut world), vec![2_000.0]);
 }
 
+// TS (autoStopAsyncAdds): "retries a failed move in seconds while a first stop refused waits minutes"
+#[test]
+fn a_landed_move_leaves_the_refused_first_stops_warning() {
+    let mut world = World::new();
+    world.positions = vec![long(0.1)];
+    world.set_orders(vec![]);
+    world.venue = Box::new(|_, _| fail("stop refused"));
+    world.pass();
+    world.set_orders(vec![
+        entry("e1", Some("tsaslentryaaaaaaaaaaaa")),
+        leg("e1__stop_loss", "e1", 57_000.0),
+    ]);
+    world.venue = Box::new(|_, _| fail("amend refused"));
+    world.pass();
+    world.venue = Box::new(ok_venue);
+    world.pass();
+    let said: Vec<String> = world.warnings().into_iter().map(|w| w.text).collect();
+    assert_eq!(said.len(), 3);
+    assert!(said[1].contains("amend refused"));
+    assert_eq!(said[2], said[0]);
+}
+
+// TS (autoStopAsyncAdds): "keeps a refused first stop warned about once the failed move lands". The refusal comes
+// while the failed move is unresolved: another session moved that stop, so the pass leaves it
+#[test]
+fn a_refusal_beside_an_unresolved_move_keeps_its_warning_once_that_lands() {
+    let mut world = World::new();
+    world.exchange = "woo".into();
+    world.positions = vec![long(0.1)];
+    world
+        .state
+        .set_stored_owned(&json!({ "ids": { ACCOUNT: { "x": T0 } }, "fresh": true }));
+    let moved = |price: f64| untagged(sized("x", 0.05, price));
+    world.set_orders(vec![moved(57_000.0)]);
+    world.venue = Box::new(|action, _| match action {
+        Action::Amend { .. } => fail("amend refused"),
+        _ => fail("no room"),
+    });
+    world.pass();
+    assert!(world.warnings()[0].text.contains("amend refused"));
+    world.set_orders(vec![moved(57_500.0)]);
+    world.pass();
+    assert_eq!(world.amends().len(), 1);
+    assert_eq!(world.placed().len(), 1);
+    assert!(world.warnings().last().unwrap().text.contains("no room"));
+    // that stop is right now, but WOO's whole one is still missing
+    world.clear();
+    world.set_orders(vec![sized("y", 0.05, 58_000.0)]);
+    world.pass();
+    assert!(world.sent.is_empty());
+    assert!(
+        !world
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::ClearWarning { .. }))
+    );
+}
+
+// TS (autoStopAsyncAdds): "starts over from 2 s when auto stop loss is turned off and on again before any frame"
+#[test]
+fn a_turn_off_no_pass_ran_in_forgets_the_wait() {
+    let mut world = after_failed_moves(vec![stop("a", 57_000.0)], Some(0.1));
+    world
+        .maintainer
+        .follow_move_retry_settings(&world.state, ACCOUNT);
+    world.pass();
+    assert_eq!(retries(&mut world), vec![60_000.0]); // still on: nothing to forget
+    let mut off = mode();
+    off.auto_stop_loss = false;
+    let turned_off = AutoStopState::new(off, &Value::Null, &json!({}), &json!({}));
+    world
+        .maintainer
+        .follow_move_retry_settings(&turned_off, ACCOUNT);
+    world.pass();
+    assert!(cancels_retry(&world));
+    assert_eq!(retries(&mut world), vec![2_000.0]);
+}
+
+// TS (autoStopAsyncAdds): "drops the wait and the retry when auto stop loss is turned off"
+#[test]
+fn a_host_that_stops_maintaining_forgets_the_wait() {
+    let mut world = after_failed_moves(vec![stop("a", 57_000.0)], Some(0.1));
+    world
+        .maintainer
+        .end_unprotected_windows(ACCOUNT, WindowEnd::HandedOver, world.now);
+    world.pass();
+    assert!(cancels_retry(&world));
+    assert_eq!(retries(&mut world), vec![2_000.0]);
+}
+
+// TS (autoStopAsyncAdds): "keeps the wait over a failure while the positions are not fully read"
+#[test]
+fn a_failure_with_positions_unread_keeps_the_wait() {
+    let mut world = World::new();
+    world.positions = vec![];
+    world.set_orders(vec![
+        entry("e1", Some("tsaslentryaaaaaaaaaaaa")),
+        leg("e1__stop_loss", "e1", 57_000.0),
+    ]);
+    world.venue = Box::new(|_, _| fail("amend refused"));
+    for complete in [true, true, false, true] {
+        world.positions_complete = complete;
+        world.pass();
+    }
+    assert_eq!(
+        retries(&mut world),
+        vec![2_000.0, 4_000.0, 8_000.0, 16_000.0]
+    );
+}
+
 // TEAL-1049: BloFin refused the side's whole stop for its slot, then the stop of an own entry cannot be moved
 #[test]
 fn a_move_that_fails_beside_a_held_blofin_slot_is_still_retried() {
