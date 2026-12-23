@@ -1200,3 +1200,55 @@ fn keeps_only_the_own_slot_trigger_and_a_pending_send() {
     );
     assert!(legs_of(&state).is_empty());
 }
+
+// TS: "never adopts the trader's trailing stop on OKX as an older build's" (TEAL-939)
+#[test]
+fn okx_never_adopts_a_trailing_stop() {
+    let trailing = Rc::new(Order {
+        order_type: OrderType::TrailingStopLoss,
+        ..untagged(stop("7_tsl", 59_000.0))
+    });
+    for venue in ["okx", "okxdemo", "okxeu", "okxeudemo"] {
+        assert!(!is_full_slot_stop(&trailing, venue));
+        let mut state = state();
+        let orders = std::slice::from_ref(&trailing);
+        state.adopt_legacy_auto_stops(ACCOUNT, venue, orders, true, T0);
+        assert!(!state.owns_auto_stop(&trailing, orders, ACCOUNT, T0));
+    }
+}
+
+// TEAL-939: on WOO a sent entry's price names its whole stop only within the send's wait, never one
+// beside a stop of ours, and never for a resident
+#[test]
+fn woo_takes_only_a_just_sent_entrys_stop_by_price() {
+    let shown = Rc::new(untagged(stop("77", 58_000.0)));
+    let own = Rc::new(stop("own", 58_500.0));
+    let adopted = |mut state: AutoStopState, beside_own: bool, wait: f64| {
+        state.remember_own_auto_stop_leg(
+            ACCOUNT,
+            "woo",
+            SYMBOL,
+            PositionSide::Long,
+            58_000.0,
+            false,
+            T0,
+        );
+        let mut orders = vec![Rc::clone(&shown)];
+        if beside_own {
+            orders.push(Rc::clone(&own));
+        }
+        state.adopt_own_legs_after_fill(ACCOUNT, "woo", &orders, T0 + wait);
+        state.owns_auto_stop(&shown, &orders, ACCOUNT, T0 + wait)
+    };
+    assert!(adopted(state(), false, 1_000.0));
+    assert!(!adopted(state(), true, 1_000.0));
+    assert!(!adopted(state(), false, 10.0 * 60_000.0));
+    assert!(!adopted(state().resident(), false, 1_000.0));
+}
+
+#[test]
+fn blofin_lists_a_stop_under_its_pairs_id() {
+    assert_eq!(stop_row_id("blofin", "92"), "92__stop_loss");
+    assert_eq!(stop_row_id("blofin", "92__stop_loss"), "92__stop_loss");
+    assert_eq!(stop_row_id("woo", "92"), "92");
+}
