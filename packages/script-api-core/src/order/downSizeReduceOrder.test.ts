@@ -560,7 +560,7 @@ describe('a remainder that rounds to zero', () => {
   it('keeps the placed order when the reducible remainder is below half a lot', () => {
     const order = createOrder({ type: OrderType.Market, side: OrderSide.Buy, amount: 200, price: undefined });
     const position = createPosition({ side: PositionSide.Short, contracts: 0.00004 });
-    const result = downSizeReduceOrder(mexcMarket, order, [position], [], 50000);
+    const result = downSizeReduceOrder(mexcMarket, order, [position], [], 50000, { exchangeName: 'mexc' });
     expect(result.amount).toBe(200);
   });
 });

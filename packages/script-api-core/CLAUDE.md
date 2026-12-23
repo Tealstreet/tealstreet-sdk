@@ -36,6 +36,13 @@ host obeys, and that had already happened: the CLI adapter applied none of it.
 `downSizeReduceOrder` took a web `OpenOrder` (`Order & { account }`) and reads
 none of the extra field, so it takes `readonly Order[]` here.
 
+**A reduce is compared with the position in coin and rounded in native lots**
+(TEAL-1114). `position.contracts` and resting order rows are coin, order amounts
+and the lot step are native contracts, and MEXC alone publishes its step in coin
+(`nativeAmountRules`). Rounding coin to a contract step turned a 60-contract close
+of a 0.01 BTC future into 100. It relies on `contractSize` being what one unit of
+an order amount is worth, so a venue ordering in coin must publish 1.
+
 **Held size is the larger of the TP side and the SL side, never their sum**
 (`locksPositionSize`, Bitget). Reduce-only limits and take profits fill on a
 favourable move, stops and trailing stops on an adverse one; a close order of
