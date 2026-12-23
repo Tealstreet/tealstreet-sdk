@@ -3750,7 +3750,6 @@ impl SidePass {
                 }
                 // the position's own stop is right, a resting entry's is not and cannot be (TEAL-1076)
                 if self.held_entry_stop_past(ctx, price, &initial.market) {
-                    ctx.maintainer.move_warnings.remove(&m); // the side's own move landed
                     let reason = Param::reason(messages::auto_attached_move_unsupported().into());
                     let message = messages::auto_move_failed(&self.symbol, side, price, reason);
                     return ctx.maintainer.warn_once(&m, message, now);
