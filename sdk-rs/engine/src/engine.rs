@@ -79,7 +79,19 @@ pub type AuthorityGuard = Box<dyn std::any::Any + Send>;
 /// (`Engine::take_signing_authority`): held until the work itself ends.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
-pub struct SigningLease(#[allow(dead_code)] Vec<AuthorityGuard>);
+pub struct SigningLease(Vec<AuthorityGuard>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SigningLease {
+    pub fn new(guards: Vec<AuthorityGuard>) -> Self {
+        Self(guards)
+    }
+
+    /// Whether one of the signing command's authorities issued a `T` guard.
+    pub fn holds<T: std::any::Any>(&self) -> bool {
+        self.0.iter().any(|guard| (**guard).is::<T>())
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 impl std::fmt::Debug for SigningLease {

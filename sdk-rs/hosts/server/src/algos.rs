@@ -180,6 +180,8 @@ pub struct Running {
     lease_parked: AtomicBool,
     restores: OnceLock<crate::interruption::RestoreGuard>,
     released: OnceLock<crate::accounts::ReleasedTwapGuard>,
+    /// The page whose removal stops the account, waiting to hear how the stop ended.
+    leaving: Mutex<Option<LeavingPage>>,
     /// Set by an explicit Cosigned choice, with its deadline, before it queues `Dispose`.
     release_marked: Mutex<Option<tokio::time::Instant>>,
     unheard_budget: &'static UnheardBudget,
@@ -203,6 +205,7 @@ impl Running {
             lease_parked: AtomicBool::new(false),
             restores: OnceLock::new(),
             released: OnceLock::new(),
+            leaving: Mutex::new(None),
             release_marked: Mutex::new(None),
             unheard_budget: &UNHEARD,
             risk_revision: std::sync::atomic::AtomicU64::new(0),
@@ -247,6 +250,17 @@ impl Running {
     }
     pub(crate) fn attach_released(&self, guard: crate::accounts::ReleasedTwapGuard) {
         let _ = self.released.set(guard);
+    }
+    pub(crate) fn page_leaves(&self, page: LeavingPage) {
+        *self.leaving.lock().unwrap() = Some(page);
+    }
+    pub(crate) fn sign_stop_through(&self, link: &safe_cex_remote_signer::SignerLink) {
+        if let Some(page) = &*self.leaving.lock().unwrap() {
+            link.begin_stop(page.socket, page.outbox.clone(), SHUTDOWN_DEADLINE);
+        }
+    }
+    pub(crate) fn take_leaving(&self) -> Option<LeavingPage> {
+        self.leaving.lock().unwrap().take()
     }
     pub(crate) fn mark_released(&self, until: tokio::time::Instant) {
         *self.release_marked.lock().unwrap() = Some(until);
@@ -905,10 +919,18 @@ struct Port {
     devices: RefCell<Devices>,
     /// Errors raised so far, to tell whether a shutdown raised any.
     errors: Cell<u64>,
+    /// The account has a browser signer link (COSIGNED).
+    page_signs: bool,
     running: Arc<Running>,
     /// AGT-37 host notifications; `None` when the lane is off.
     tap: Option<Rc<crate::algo_notify::Tap>>,
+    /// The algos' own orders a stop has yet to see cancelled.
+    own_orders: stop::OwnOrders,
 }
+
+#[path = "algo_stop.rs"]
+mod stop;
+pub(crate) use stop::LeavingPage;
 
 struct PendingAlgoCommand {
     sender: oneshot::Sender<Result<String, VenueError>>,
@@ -970,7 +992,14 @@ impl AccountPort for Port {
         id
     }
     fn command(&self, command: Command) -> CommandFuture {
-        self.dispatch_command(command, false, None, None)
+        let settle = self.own_orders.watch(&command);
+        let authority = self.stop_cancel_authority(&command);
+        let sent = self.dispatch_command(command, false, authority, None);
+        Box::pin(async move {
+            let result = sent.await;
+            settle.settled(&result);
+            result
+        })
     }
     fn command_with_authority(
         &self,
@@ -1014,6 +1043,20 @@ impl AccountPort for Port {
 }
 
 impl Port {
+    /// Marks an algo's cancel of its own order, the only work a released page still signs.
+    fn stop_cancel_authority(
+        &self,
+        command: &Command,
+    ) -> Option<safe_cex_engine::CommandAuthority> {
+        (stop::cancels_own_orders(command) && self.page_signs && self.handle.fences_commands())
+            .then(|| {
+                Arc::new(|| {
+                    Some(Box::new(safe_cex_remote_signer::StopCancel)
+                        as safe_cex_engine::AuthorityGuard)
+                }) as safe_cex_engine::CommandAuthority
+            })
+    }
+
     /// A command over the account handle; `authority` fences every request it owns (TEAL-872)
     /// and `fence` stops its unsent writes at the caller's deadline (TEAL-930).
     fn dispatch_command(
@@ -1787,8 +1830,10 @@ pub(crate) async fn run_with_identity(
         unheard: RefCell::default(),
         devices: RefCell::default(),
         errors: Cell::new(0),
+        page_signs: link_signer.is_some(),
         running: running.clone(),
         tap: tap.clone(),
+        own_orders: stop::OwnOrders::default(),
     });
     let scope = Scope::new();
     let cx = AlgoCx::new(port.clone(), scope.clone());
@@ -2390,6 +2435,10 @@ pub(crate) async fn run_with_identity(
     let reason = reason.as_str();
     let (chasers, twaps) = (book.active_chasers(), twap.active_twaps(&name));
     running.record_released_twaps(&twaps);
+    let leaving = disposing.then(|| running.take_leaving()).flatten();
+    if leaving.is_some() {
+        port.own_orders.begin_stop(&chasers, &twaps, &port.store());
+    }
     if let Some(queued) = server_stopped {
         if let Some(tap) = &tap {
             tap.server_stopped(&chasers, &twaps);
@@ -2521,6 +2570,9 @@ pub(crate) async fn run_with_identity(
     handle.dispose();
     if let Some(signer) = &link_signer {
         signer.mark_unavailable();
+    }
+    if let Some(page) = leaving {
+        page.stopped(port.own_orders.left(&port.store()));
     }
 }
 
@@ -2663,6 +2715,8 @@ mod tests {
     /// The algo host's port on `account`, as `run` builds it, with no tab attached.
     fn test_port(account: &crate::accounts::Account) -> Port {
         Port {
+            own_orders: stop::OwnOrders::default(),
+            page_signs: false,
             handle: account.handle.clone(),
             client: Cell::new(5),
             store: RefCell::default(),
@@ -2931,8 +2985,10 @@ mod tests {
                     unheard: RefCell::default(),
                     devices: RefCell::default(),
                     errors: Cell::new(0),
+                    page_signs: false,
                     running: account.running.clone(),
                     tap: None,
+                    own_orders: stop::OwnOrders::default(),
                 };
                 let place = |command| Command::PlaceOrders {
                     command,

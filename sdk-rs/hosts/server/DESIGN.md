@@ -730,7 +730,7 @@ All application messages are JSON text frames of the form `{"t": <type>, "d": <d
 | `sign-res`       | `{id, config?, wsAuthSignature?, error?}`, with `ts` as a sidecar | Goes to the signer (4yjlw0)                                                                                                                                                                                                                                                                                                |
 | `echo-res`       | `{id}`                                                            | Echo RTT sample                                                                                                                                                                                                                                                                                                            |
 | `ping`           | `{accounts?: string[], link?}`                                    | Replies with `pong`. Then reconciles: when `accounts` is nonempty, any server account not in that list is released like a `dispose`                                                                                                                                                                                        |
-| `dispose`        | `{accountName}`                                                   | Requires this socket's admitted label and releases its hold. A DELEGATED account keeps running only for a live DELEGATED holder of another client registration (AGT-79, `DELEGATED_RETENTION.md`). An unadmitted label receives a typed refusal; pending verification and early topics for that label are canceled locally |
+| `dispose`        | `{accountName, signStop?}`                                        | Requires this socket's admitted label and releases its hold. A DELEGATED account keeps running only for a live DELEGATED holder of another client registration (AGT-79, `DELEGATED_RETENTION.md`). An unadmitted label receives a typed refusal; pending verification and early topics for that label are canceled locally |
 | `perf`           | `{level}`                                                         | Legacy compatibility message; use `publishIntervalMs` for connection-local output pacing                                                                                                                                                                                                                                   |
 | `verbose`        | `{enabled}`                                                       | Authenticated sockets only. Diagnostics                                                                                                                                                                                                                                                                                    |
 
@@ -794,6 +794,25 @@ re-added `init`; releasing only that session's hold, it never stops an account
 another live device holds (TEAL-1098). Late replaced-facade disposal is
 already withheld by the worker. The other-registration DELEGATED holder rules
 remain in force.
+
+A COSIGNED page that removes an account may keep its signer for the stop: `dispose`
+with `signStop: true` (TEAL-1102). It gets exactly one answer,
+`msg {op: 'account:stopped', accountName, instanceId, data: {outcome, open}}`:
+
+- `held`: another holder keeps the account, and its algos keep running.
+- `stopped`: the last holder left and the algos have stopped. `open` lists their orders
+  with no confirmed cancel as `{symbol, side, orderId?}`; without `orderId` the
+  placement itself was never confirmed.
+- `unknown`: the stop ended without a result.
+
+Between the two, for at most the algo shutdown deadline (10 s), `SignerLink::begin_stop`
+signs only over that socket and only a cancel an algo sends for its own order. The algo
+port marks such a command with a `StopCancel` authority, which `sign_under` reads from
+the engine's signing lease; its `sign-req` carries `stopCancel: true`. Everything else
+the account asks for fails as suspended and is never sent. A venue that does not fence
+command writes, or a write signed outside the lease, therefore gets no signature and is
+reported in `open`. Orders the user placed are never cancelled. Without `signStop`
+nothing is answered or signed, as before.
 
 ### Connection-local publication interval
 

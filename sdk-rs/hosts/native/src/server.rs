@@ -435,6 +435,7 @@ pub struct AccountHandle {
     disposal: Arc<OnceLock<DisposalCause>>,
     config: ServerConfig,
     capabilities: safe_cex_engine::Capabilities,
+    fences_commands: bool,
     events: crate::Events,
     sockets: Arc<std::sync::Mutex<crate::SocketHealth>>,
     store_inputs: Arc<std::sync::Mutex<safe_cex_store_frames::Inputs>>,
@@ -514,6 +515,7 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
         disposal,
         config,
         capabilities,
+        fences_commands: V::fences_command_writes(),
         events,
         sockets,
         store_inputs,
@@ -631,6 +633,11 @@ impl AccountHandle {
     /// The venue's engine capabilities, fixed at construction.
     pub fn capabilities(&self) -> &safe_cex_engine::Capabilities {
         &self.capabilities
+    }
+
+    /// Whether the venue's commands accept a send authority (`command_with_authority`).
+    pub fn fences_commands(&self) -> bool {
+        self.fences_commands
     }
 
     /// Per-channel socket state the host has observed, for `store.socketHealth`.
