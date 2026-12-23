@@ -160,6 +160,41 @@ test('types suite rejects a skipped audit, library-only selection or missing com
   ]) assert.throws(() => checkIsolatedTypes(changed));
 });
 
+// The workspace test excludes safe-cex-num and its lib run reaches no oracle, so this one line
+// is the only CI execution of these TypeScript/lodash parity targets (TEAL-744).
+const NUM_PARITY_TARGETS = ['get_key', 'get_key_unknown', 'lodash_case', 'lodash_random', 'order_policy', 'order_policy_market'];
+
+function checkNumParity(text) {
+  const native = job(text, 'native');
+  const candle = /- check: candle-cache\n([\s\S]*?)(?=          - check:)/.exec(native)?.[1];
+  assert(candle, 'missing isolated candle-cache lane');
+  const command = candle.split('\n')
+    .find(line => !line.trim().startsWith('#') && /cargo test .* -p safe-cex-num .*--test /.test(line));
+  assert(command, 'missing num parity test command');
+  assert.match(command, /SAFE_CEX_TYPESCRIPT_PATH="\$GITHUB_WORKSPACE\/node_modules\/typescript" cargo test/);
+  const targets = [...command.matchAll(/--test (\S+)/g)].map(match => match[1]);
+  assert.deepEqual(targets, NUM_PARITY_TARGETS, 'num parity targets');
+  assert.match(command, / -- --include-ignored\s*$/);
+  assert.doesNotMatch(command, /--skip|--lib|--exact|--ignored(?!\S)/);
+  for (const target of NUM_PARITY_TARGETS) {
+    readFileSync(new URL(`../safe-cex-num/tests/${target}.rs`, import.meta.url));
+  }
+}
+
+test('safe-cex-num TypeScript parity oracles run with the compiler install', () => checkNumParity(source));
+
+test('num parity guard rejects a dropped target, missing compiler, filter or ignored opt-out', () => {
+  const line = /^.*-p safe-cex-num --test .*$/m.exec(source)[0];
+  for (const changed of [
+    line.replace(' --test order_policy_market', ''),
+    line.replace(' --test get_key ', ' '),
+    line.replace('SAFE_CEX_TYPESCRIPT_PATH="$GITHUB_WORKSPACE/node_modules/typescript" ', ''),
+    line.replace(' -- --include-ignored', ''),
+    line.replace('--include-ignored', '--include-ignored --skip market_order_policy'),
+    `              # ${line.trim()}`,
+  ]) assert.throws(() => checkNumParity(source.replace(line, changed)), changed);
+});
+
 function checkFailComplete(text) {
   const native = job(text, 'native');
   const tests = native.split('\n').filter((line) => /\bcargo test\b/.test(line) && !line.trim().startsWith('#'));

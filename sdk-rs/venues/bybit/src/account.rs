@@ -29,6 +29,9 @@ const ACCOUNT_INFO_RETRY_MAX_MS: f64 = 60_000.0;
 /// Positions and the wallet are re-read this often; the stream carries
 /// changes in between, so this only repairs what a dropped frame missed.
 const RECONCILE_INTERVAL_MS: f64 = 5_000.0;
+/// HyroTrader publishes no rate limit: snapshots that outside asks start stay this far
+/// from the previous one, so any number of asks costs at most one (three reads) a second.
+const HYRO_REFRESH_SPACING_MS: f64 = 1_000.0;
 /// While the private topics are live and no position is open, positions and the
 /// wallet come from them; REST re-reads them only this often as a safety
 /// reconcile (TS polled every tick). An open position keeps both per-tick reads.
@@ -186,6 +189,13 @@ pub enum Request {
         cursor: Option<String>,
         filled: f64,
         pages: u8,
+    },
+    /// The parent of an attached leg whose clear Bybit answered "order not modified".
+    AttachedLeg {
+        command: safe_cex_engine::CommandId,
+        parent: String,
+        symbol: String,
+        stop_loss: bool,
     },
 }
 
@@ -347,6 +357,10 @@ pub struct AccountState {
     /// Admits the third read in a row that the private stream overtook.
     snapshot_guard: safe_cex_engine::fence::StaleGuard,
     snapshot: Option<HyroSnapshot>,
+    snapshot_started_at: Option<f64>,
+    /// A refresh ask no snapshot started since has answered, and its spaced start.
+    hyro_refresh_owed: bool,
+    hyro_refresh_timer: Option<TimerId>,
     pub margin_type: Option<MarginType>,
     /// `unifiedMarginStatus` 1 is a classic account: USDT only, CONTRACT wallet.
     classic: bool,
@@ -378,9 +392,9 @@ pub struct AccountState {
     /// Stale only because the last read rejected rows, on these markets: it is
     /// retried, but it still proves absence everywhere else.
     orders_stale_unproven: Option<Vec<String>>,
-    /// The last read left out a market that changed meanwhile. Retried like a stale read, but
-    /// what the read did admit stands, so it never withholds an answer.
-    orders_refused: bool,
+    /// Markets the last read left out because they changed meanwhile (`""`: all of them).
+    /// Retried like a stale read, and their fences stay up; what the read did admit stands.
+    orders_refused: Vec<String>,
     last_orders_retry_at: f64,
     wallet_in_flight: bool,
     wallet_follow_up: bool,
@@ -1491,6 +1505,11 @@ impl BybitLinear {
 
     /// A fresh order read after the venue changed orders no row of ours names.
     pub(crate) fn refresh_order_source(&mut self, cx: &mut Cx<'_, Pending>) {
+        // The data source owns the rows: a read made here would be undone by its next frame.
+        if cx.frame_fed() {
+            cx.ask_source_orders("A Bybit write needs a fresh source orders read");
+            return;
+        }
         if self.variant.is_hyro() {
             if self.account.authed && self.account.handshake.is_none() {
                 if self.account.snapshot.is_some() {
@@ -1502,6 +1521,42 @@ impl BybitLinear {
         } else {
             self.account.orders_follow_up |= self.account.orders.is_some();
             self.fetch_orders(cx);
+        }
+    }
+
+    /// Answer an outside refresh ask with a snapshot started after it: a running one
+    /// predates the ask, so one successor follows it. Asks waiting together share it.
+    pub(crate) fn refresh_hyro_snapshot(&mut self, cx: &mut Cx<'_, Pending>) {
+        // Before the subscribe ack, its own snapshot follows and answers.
+        if !self.account.authed || self.account.handshake.is_some() {
+            return;
+        }
+        self.account.hyro_refresh_owed = true;
+        self.start_owed_hyro_snapshot(cx);
+    }
+
+    fn start_owed_hyro_snapshot(&mut self, cx: &mut Cx<'_, Pending>) {
+        if !self.account.hyro_refresh_owed
+            || self.account.snapshot.is_some()
+            || self.account.hyro_refresh_timer.is_some()
+        {
+            return;
+        }
+        let wait = self
+            .account
+            .snapshot_started_at
+            .map_or(0.0, |at| at + HYRO_REFRESH_SPACING_MS - cx.now);
+        if wait > 0.0 {
+            self.account.hyro_refresh_timer = Some(cx.set_timer(wait));
+        } else {
+            self.start_hyro_snapshot(cx);
+        }
+    }
+
+    fn clear_hyro_refresh(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.account.hyro_refresh_owed = false;
+        if let Some(timer) = self.account.hyro_refresh_timer.take() {
+            cx.clear_timer(timer);
         }
     }
 
@@ -1644,6 +1699,7 @@ impl BybitLinear {
         self.account.ready = false;
         self.account.handshake = None;
         self.account.snapshot = None;
+        self.clear_hyro_refresh(cx);
         self.drop_account_reads(cx);
         self.account.wallet_in_flight = false;
         if let Some(timer) = self.account.tick_timer.take() {
@@ -1690,6 +1746,8 @@ impl BybitLinear {
             self.account.positions_generation += 1;
             self.account.wallet_in_flight = false;
             self.account.wallet_epoch = self.account.wallet_epoch.wrapping_add(1);
+            // An ask this failed snapshot kept waiting still gets its own.
+            self.start_owed_hyro_snapshot(cx);
             return;
         }
         self.fail_hyro(cx, message);
@@ -1789,6 +1847,8 @@ impl BybitLinear {
     }
 
     fn start_hyro_snapshot(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.clear_hyro_refresh(cx);
+        self.account.snapshot_started_at = Some(cx.now);
         self.account.hyro_local_refusal = false;
         self.account.snapshot = Some(HyroSnapshot {
             revision: self.account.revision,
@@ -1920,6 +1980,7 @@ impl BybitLinear {
         let key = category_code(self.category);
         self.fresh_positions
             .committed(cx, key, snapshot.generation, &snapshot.unlisted);
+        self.start_owed_hyro_snapshot(cx);
     }
 
     fn settle_coins(&self) -> &'static [&'static str] {
@@ -2399,6 +2460,11 @@ impl BybitLinear {
             self.refresh_order_source(cx);
             return;
         }
+        if self.account.hyro_refresh_timer == Some(timer) {
+            self.account.hyro_refresh_timer = None;
+            self.start_owed_hyro_snapshot(cx);
+            return;
+        }
         if self.account.handshake_timer == Some(timer) {
             self.account.handshake_timer = None;
             self.fail_hyro(cx, "private handshake acknowledgement timed out");
@@ -2425,7 +2491,7 @@ impl BybitLinear {
             }
             return;
         }
-        if (self.account.orders_stale || self.account.orders_refused)
+        if (self.account.orders_stale || !self.account.orders_refused.is_empty())
             && now - self.account.last_orders_retry_at >= ORDERS_RETRY_MS
         {
             self.account.last_orders_retry_at = now;
@@ -3447,6 +3513,18 @@ impl BybitLinear {
             }
         }
         match request {
+            Request::AttachedLeg {
+                command,
+                parent,
+                symbol,
+                stop_loss,
+            } => {
+                use crate::trading::ordinary::{LegState, attached_leg_state};
+                let state = outcome.map_or(LegState::Unproven, |body| {
+                    attached_leg_state(body, &parent, &symbol, stop_loss)
+                });
+                self.attached_leg_read(cx, command, &parent, stop_loss, state);
+            }
             Request::FillRepair {
                 order_id,
                 symbol,
@@ -3927,9 +4005,9 @@ impl BybitLinear {
             merged,
             &unproven,
         );
+        // Nothing else would list the dropped rows again.
+        self.account.orders_refused = committed.clone().unwrap_or_else(|| vec![String::new()]);
         if let Some(refused) = committed {
-            // Nothing else would list the dropped rows again.
-            self.account.orders_refused = !refused.is_empty();
             let refused_id = |id: &String| {
                 route_symbols
                     .get(id)
@@ -3968,8 +4046,9 @@ impl BybitLinear {
                 .iter()
                 .all(|state| state.account.orders.is_none() && state.account.orders_read_proves())
         {
-            // Only the markets of rejected rows stay fenced.
+            // Only the markets of rejected rows, and those a read left out, stay fenced.
             let mut unproven = join.rejected.unproven().to_vec();
+            unproven.extend(self.account.orders_refused.iter().cloned());
             for state in &self.products {
                 unproven.extend(
                     state
@@ -3977,6 +4056,7 @@ impl BybitLinear {
                         .orders_stale_unproven
                         .iter()
                         .flatten()
+                        .chain(&state.account.orders_refused)
                         .cloned(),
                 );
             }

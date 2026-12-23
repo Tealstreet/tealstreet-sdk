@@ -49,6 +49,20 @@ ingestion re-asks the same window every hour, so a strict check against a field 
 loses the account's order history for good. Unknown values (other directions, statuses, peg types) still
 fail closed.
 
+The 32-job trading cap refuses new writes before any position-mode read or mutation is admitted.
+It returns `rateLimited` / `notSent` with `PHEMEX_TRADING_CAPACITY`. A chaser stops on this
+placement refusal. Once a slot frees, a new explicit request can proceed.
+If a repricing cancel hits the cap, the chaser stops and warns that the refused
+orders may still be open. Each leg records its refusal as soon as it answers.
+Cleanup waits for an in-flight Phemex cancel before checking which IDs to send.
+After a capacity refusal, a sibling whose cancel answered is reported possibly open only if its
+row has not ended within `ROW_CLOSE_WAIT_MS`: the answer outruns the frame that ends it.
+A TWAP halt after capacity refusal keeps chaser cleanup responsible for sibling
+orders. Chaser completion waits for shutdown's outstanding cancels and reports
+the orders whose cancellation is still unconfirmed.
+DELEGATED receipts preserve the classification on a proven whole-command refusal.
+The Rust chaser's capacity handling links into the Phemex WASM family.
+
 A refused private `user.auth` (id 999) keeps Phemex's numeric error code as `venueCode` and claims no
 auth kind, so it stays an unclassified `error` (TEAL-806, TEALSTREET-NEXT-ETN). Phemex documents no auth
 failure, and live (2026-12-16) `6012 invalid login token` answered a wrong key, a wrong secret AND an

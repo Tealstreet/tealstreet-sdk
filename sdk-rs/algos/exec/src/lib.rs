@@ -8,6 +8,8 @@ mod algo_commands;
 mod capabilities;
 mod chart;
 mod configuration;
+#[cfg(not(target_arch = "wasm32"))]
+mod deadline;
 mod display;
 pub use algo_commands::{AlgoReply, AlgoRequest};
 pub mod native;
@@ -26,6 +28,10 @@ pub const MAX_PARALLEL: usize = 32;
 pub trait Host {
     #[cfg(not(target_arch = "wasm32"))]
     fn activity(&mut self, _state: Value) {}
+    #[cfg(not(target_arch = "wasm32"))]
+    fn deadline_expired(&self) -> bool {
+        false
+    }
     fn snapshot(&self) -> Value;
     fn call(&mut self, token: u64, method: &str, args: Value) -> Result<(), Value>;
     fn emit(&mut self, op: &str, data: Value);
@@ -87,6 +93,27 @@ struct Pending {
     failure_context: Option<String>,
     unconfirmed_cancel: Option<UnconfirmedCancel>,
 }
+impl Pending {
+    fn success_message(&self) -> String {
+        let summary = if self.failed > 0 {
+            self.failure_summary.as_ref().unwrap_or(&self.success)
+        } else {
+            &self.success
+        };
+        summary
+            .replace(
+                "{ids}",
+                &self
+                    .order_ids
+                    .as_ref()
+                    .map(|ids| ids.join(","))
+                    .unwrap_or_default(),
+            )
+            .replace("{ok}", &self.succeeded.to_string())
+            .replace("{failed}", &self.failed.to_string())
+    }
+}
+
 /// Old stops whose cancel failed or went unanswered; their replacement is still placed.
 struct UnconfirmedCancel {
     error: Value,
@@ -370,6 +397,11 @@ impl Exec {
             self.complete_swarm(group, index, result, host);
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if host.deadline_expired() {
+            self.complete_expired(pending, result, host);
+            return;
+        }
         if result.is_ok() {
             pending.succeeded += 1;
         } else {
@@ -448,22 +480,7 @@ impl Exec {
         }
         let result = match result {
             Ok(_) => {
-                let summary = if pending.failed > 0 {
-                    pending.failure_summary.as_ref().unwrap_or(&pending.success)
-                } else {
-                    &pending.success
-                };
-                let message = summary
-                    .replace(
-                        "{ids}",
-                        &pending
-                            .order_ids
-                            .as_ref()
-                            .map(|ids| ids.join(","))
-                            .unwrap_or_default(),
-                    )
-                    .replace("{ok}", &pending.succeeded.to_string())
-                    .replace("{failed}", &pending.failed.to_string());
+                let message = pending.success_message();
                 if pending.native_summary {
                     log(host, &pending.req_id, &message);
                 } else {
@@ -563,6 +580,24 @@ impl Exec {
                     }
                 }
             }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if host.deadline_expired() {
+            self.finish_expired(
+                group.activity,
+                group.chain,
+                &group.req_id,
+                deadline::ExpiredOutcome {
+                    message: format!("The exchange confirmed {successes} swarm order(s). {failures} order(s) were not confirmed."),
+                    order_ids: ids,
+                    error: first_error,
+                    completed: failures == 0,
+                    // `error` is only the first slice's.
+                    nothing_sent: false,
+                },
+                host,
+            );
+            return;
         }
         let result = if successes > 0 {
             log(
