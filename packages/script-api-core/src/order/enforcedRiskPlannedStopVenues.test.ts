@@ -50,6 +50,7 @@ describe("auto stop loss moves a resting entry's attached stop only where that i
     expect(Object.fromEntries(held)).toEqual({
       hyperliquid: 'attachedStop',
       bitrue: 'attachedStop',
+      coinbase: 'attachedStop',
       lighter: 'attachedStop',
       mexc: 'attachedStopUnread',
       bitunix: 'attachedStopUnread',
