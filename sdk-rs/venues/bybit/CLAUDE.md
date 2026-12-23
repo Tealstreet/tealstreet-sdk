@@ -32,7 +32,9 @@ are easy to break:
   rows nothing streams whose last price is over 5 s old, and `VenueAction::ReadTicker` reads
   one into the store and streams it for 30 s (`AlgoCx::fresh_price`). Any new algo code that
   prices or sizes from a ticker must await it and refuse on its error.
-  Ending a chase is the exception: it still runs on the last known price when a read fails.
+  Two exceptions: ending a chase still runs on the last known price when a read fails, and a
+  TWAP start checks its slices against the minimum order value at the stored price, up to
+  30 s old. That check sizes nothing, and every slice still reads before it is sent.
 - A symbol wanted again while its unsubscribe is still queued is resubscribed: without a
   new snapshot its unchanged prices could never count as fresh.
 - Hyro keeps its own capped set and ignores the interest.
