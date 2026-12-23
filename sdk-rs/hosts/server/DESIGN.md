@@ -1758,6 +1758,17 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   starts again from the refusal, with a recheck when it ends (#4464 review J2).
 - **Holds.** The maintainer keeps the web's 15 s loosening hold, 30 s own-write hold and its skip
   of attached legs, against writers it cannot see (a LOCAL page).
+- **Telemetry (TEAL-631).** Every Auto SL record the crate emits (`Event::Record`: decisions,
+  writes with the venue's code, lifecycle, unprotected windows, gate refusals; see the crate's
+  README) is one journal line, `resident auto-sl <type> key=value ...`. A window and a failed write
+  log at warn level, the rest at info. The run loop also wakes for the next window due
+  (`next_unprotected_overdue`). A window still open after 20 s logs at error level and sends one
+  `resident_auto_stop.unprotected` Sentry event per episode, carrying only the verified user, user
+  tag, venue, the closed reason (`target`; not `cause`, which would make it a transport warning),
+  error kind and a venue code only when short and plain: never the account name, a symbol or an
+  order id. Telling live clients `client`, or a round ending with a client writing, ends the
+  resident's open windows (`handedOver`), since their pages watch those sides from then on. A
+  symbol left with nothing ends its windows (`flat`) and its telemetry memory goes with it.
 - **Writes.** Stops are reduce-only `stop_market`, triggered at the price, good till cancelled,
   amount 0 for a Full stop, carrying the auto stop tag where the venue keeps it (below) and no
   caller id elsewhere; the resident remembers the ids it placed. They trigger
@@ -2142,6 +2153,32 @@ returns unknown with an expired message, without inventing a notSent proof.
 Retirement fences new legs and drops stale outcomes; already handed-off work
 remains uncertain. An aborted/abandoned nuke settles unknown on
 its captured output, never another owner's registration.
+
+Hosted typed EXEC uses the same 10-second dispatch deadline. It can still
+report the venue's reply to a request handed off before expiry while the
+initiating registration and token are valid. The outcome notice and correlated
+EXEC reply describe the known effects and any skipped steps. Partial order IDs
+are retained as reconciliation evidence. Break-even warns
+of missing protection if the old stops may have been removed and the new stop
+was unsent or unconfirmed. The initiating guard follows queued commands to
+the final native send, including sequential batches and nuke cleanup cancels.
+Direct HTTP and HOW recheck the guard when the send begins. Exchange replies
+can still settle released work, and reads that settle it are never fenced. The
+typed action receipt still reports admission separately.
+
+Unmanaged venue writes keep the same guard: `Venue::http_write_command` names the
+command behind each one, so a write queued behind a session refresh (Paradex's
+JWT) or later in the same job is refused as `notSent` once that command expires.
+Shared prerequisites such as the refresh itself name no command. A venue that
+adds an unmanaged write must name its owner there. A managed write refused after
+the engine's release claim, between that claim and the transport's own recheck,
+never reaches the venue but is reported as unconfirmed, because the claim has
+already recorded it as released.
+
+This deadline guard is separate from a resident write's send authority (TEAL-872):
+the authority is a revocable signing lease that only venues with fenced writes
+accept, while the deadline covers every venue. A command can carry either or both
+(`AccountHandle::command_guarded`).
 
 Typed action outcomes are `applied`, `refused` with a proven `notSent`, or
 `unknown`. Multi-leg failures and errors lacking no-dispatch proof are unknown.

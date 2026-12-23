@@ -5379,6 +5379,12 @@ pub trait Venue {
     fn http_budget_write_owned(&self, _pending: &Self::Pending) -> Option<bool> {
         None
     }
+    /// The command whose venue change an unmanaged request carries, so a host can keep
+    /// that command's send authority. `None` for reads and shared prerequisites.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_write_command(&self, _pending: &Self::Pending) -> Option<CommandId> {
+        None
+    }
     /// Observe typed final authentication evidence without changing retry or state.
     /// Unknown, malformed, stale and intermediate retry responses return `None`.
     fn account_auth_outcome(
