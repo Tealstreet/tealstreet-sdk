@@ -4079,6 +4079,8 @@ fn notice_to_msg(
             let _ = out.send(envelope::msg(name, "engine-event", notice.clone()));
             if notice["code"] == "order.rejected" && notice["level"] == "error" {
                 let _ = out.send(envelope::msg(name, "error", json!([notice["message"]])));
+            } else if notice["code"] == "order.partially_filled" {
+                let _ = out.send(envelope::msg(name, "warning", json!([notice["message"]])));
             }
         }
         ("deactivate", _) => {
@@ -7566,7 +7568,16 @@ mod tests {
         assert_eq!(error["d"]["op"], "error");
         assert_eq!(error["d"]["data"], json!(["EC_PostOnlyWillTakeLiquidity"]));
 
-        // A warning, and any other code, stays on `engine-event` only.
+        // A partial market fill is a warning the user must see (TEAL-1057).
+        let partial =
+            json!({"type":"event","level":"warn","code":"order.partially_filled","message":"m"});
+        notice_to_msg(&out, "acct", &partial, &pending);
+        sent.try_recv().unwrap();
+        let warning: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(warning["d"]["op"], "warning");
+        assert_eq!(warning["d"]["data"], json!(["m"]));
+
+        // Any other warning or code stays on `engine-event` only.
         for event in [
             json!({"type":"event","level":"warn","code":"order.rejected","message":"m"}),
             json!({"type":"event","level":"error","code":"ws.closed","message":"m"}),

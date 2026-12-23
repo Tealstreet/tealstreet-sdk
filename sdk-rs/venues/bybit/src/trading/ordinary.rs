@@ -2455,6 +2455,23 @@ impl BybitLinear {
                 Decision::Lost
             };
         }
+        // The parent holds no such leg, so the clear is done. The answer moves no row:
+        // only the order census may remove the leg, and it keeps one still listed (TEAL-1054).
+        if code == 10001
+            && matches!(planned.call, Call::ClearAttachedLeg)
+            && message == "order not modified"
+            && http_ok
+            && fields(&planned.body)
+                .order_id
+                .is_some_and(|own| ack::clean_amend_refusal(result, ext, &own).is_ok())
+        {
+            return if Self::accepted(cx, context, Vec::new()) {
+                self.schedule_amend_census(cx);
+                Decision::Next(Vec::new())
+            } else {
+                Decision::Lost
+            };
+        }
         // A trigger amend is done only when the whole answer is provably clean (a 2xx
         // naming nothing but its own order, strictly decoded) and every value it carries
         // already equals the stored stop's: compared directly, never masking a refusal.
@@ -2572,6 +2589,12 @@ impl BybitLinear {
         ) else {
             return Decision::Lost;
         };
+        // The parent or its leg is not as our rows show: a read, never this answer, moves them.
+        if matches!(planned.call, Call::ClearAttachedLeg)
+            && matches!(code, 10001 | 34040 | 110001 | 170213)
+        {
+            self.schedule_amend_census(cx);
+        }
         if weaken {
             return Decision::Failed(error);
         }

@@ -237,6 +237,16 @@ keep anything written after the census went out. Frames keep master's rule: they
 update rows and never remove a leg, since a delayed frame could otherwise remove a
 newer one. A cleared leg goes when the census lands.
 
+The census belongs to the engine that owns the rows. A frame-fed page engine reads
+nothing itself: it emits `orders.refresh`, and its data source (the LOCAL worker or the
+hosted server) makes the read. A page-side read removed a cleared stop only until the
+source's next frame, such as the parent's own amend, put it back (TEAL-1054).
+
+Clearing a leg its parent no longer has answers `10001` "order not modified". A clean
+2xx answer of exactly that completes the cancel; it moves no row. The same censuses then
+remove the leg, or keep it if Bybit still lists it. A clear refused because the parent is
+gone stays an error and asks for the censuses too.
+
 On Linear the amended price usually shows from its private frame. Demo,
 HyroTrader and Brazil have no reliable private order stream, so they show it one
 REST round trip after the ack, when the census lands, instead of at the ack.

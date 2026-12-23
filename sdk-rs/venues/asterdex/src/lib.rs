@@ -974,6 +974,21 @@ impl Venue for AsterDex {
         true
     }
 
+    /// The market's MIN_NOTIONAL filter.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum {
+            value: self
+                .market_rules
+                .get(&market.symbol)
+                .map_or(0.0, |rule| rule.min_notional),
+            ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        }
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("AsterDEX")
     }
