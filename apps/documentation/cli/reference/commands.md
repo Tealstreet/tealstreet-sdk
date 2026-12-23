@@ -755,6 +755,13 @@ used by web. Exchange-specific fields include `--passphrase`,
 `--grvt-signer-address`, `--grvt-trading-account-id`, `--vault`,
 `--tealstreet-tunnel`, and `--tealstreet-ws-route`.
 
+`tealstreet account demo` adds Tealstreet's built-in demo account, which trades
+demo money at live Bybit prices. It needs `tealstreet login` first and no
+exchange key, and saves the account as `DEMO` (`DEMO 2` if you already use that
+name). Each login has one demo account, so running it again only refreshes the
+saved key. `--default` also makes it the default account. Orders, `close`,
+`chase` and the rest work on it as on any other account.
+
 `tealstreet account list` shows the first and last four characters of each
 API key. Paradex and Polymarket store a private key there, so for them it shows
 the account's public address when it has one, and `******` otherwise — never
@@ -952,7 +959,7 @@ REPL. With a subcommand, it runs one-shot.
 | `exec <command…>`                                                                     | —                     | One-shot. `-a <account>`, `-s <symbol>` for context scoping                          |
 | `buy` / `sell` / `close` / `cancel` / `scale` / `chase` / `nuke` / `balance` / `stop` | —                     | Shorthand wrappers around `exec <verb> …`. All accept `-a` / `-s`                    |
 | `login` / `logout` / `auth`                                                           | `whoami` (for `auth`) | Sign in through the browser, sign out, show who is signed in                         |
-| `account` (group)                                                                     | `accounts`            | `list` / `add` / `remove` / `default` / `symbol` / `exchanges` / `import` / `export` |
+| `account` (group)                                                                     | `accounts`            | `list` / `add` / `demo` / `remove` / `default` / `symbol` / `exchanges` / `import` / `export` |
 | `cross-trade` (group)                                                                 | `crosstrade`          | Manage and run the cross-trade engine (configs at `~/.tealstreet/cross-trade.json`)  |
 | `tasks list` / `tasks clear`                                                          | —                     | Persisted tasks from `~/.tealstreet/tasks.json` _(see warning below)_                |
 | `record` (group)                                                                      | —                     | `start` / `stop` / `list` / `stats`                                                  |
@@ -963,6 +970,9 @@ REPL. With a subcommand, it runs one-shot.
 > **`tealstreet tasks` is different from REPL `tasks`.** Top-level reads
 > persisted task records from `~/.tealstreet/tasks.json`. REPL `tasks` lists
 > live chasers + TWAPs from memory. Don't conflate them.
+
+One-shot trading commands wait up to 10 seconds for the exchange's first prices
+before they run, so an order right after connecting can be sized.
 
 One-shot `exec` commands that start TWAPs keep the process alive until those
 TWAPs finish, then disconnect the exchange session.

@@ -79,6 +79,15 @@ prompt, `clients` lists approved browsers and `clients revoke <id>` removes one.
 Once paired, that browser keeps connecting automatically. Details:
 [Listener](./operations/listener.md).
 
+### Or start with the demo account
+
+No exchange account needed: once signed in (step 2), this adds an account named
+`DEMO` that trades demo money at live prices.
+
+```bash
+tealstreet account demo --default
+```
+
 ### Or add a key directly
 
 ```bash

@@ -201,6 +201,10 @@ because every REPL exit path already calls `process.exit`. Shipped 0.10.5 hung
 on every `tealstreet <command>` that touched an exchange; a user had to Ctrl-C
 out of `balance`. `src/one-shot-teardown.test.ts` pins the wiring.
 
+Private startup resolves before the public ticker seed, so both one-shot paths call `waitForFirstPrices`
+(`src/oneShotPrices.ts`, 10 s cap) before a command that needs the venue. Without it `buy $100` and `chase`
+were refused with "Price data is not available yet".
+
 A rejected API key is TERMINAL on this path (exit 1) for any command whose
 `requiresConnection` is not `false` — `start()` has no auth gate, so a venue
 that rejected the key still "starts", and running the command anyway is what
@@ -312,6 +316,13 @@ that. Any future account-creation surface must expose the same fields.
 
 Note the proxy/tunnel path then requires `login` — an account can be added
 non-interactively but not _used_ through the proxy until the OAuth flow has run.
+
+### `account demo` opens the built-in demo account (TEAL-593)
+
+`src/demo-account.ts` mints with safe-cex `accounts/demoAccount.ts` (`mintDemoKey`, shared with the web app;
+never add a second copy) and the CLI login, then saves venue `paper` as `DEMO`. A live `paper` account keeps its
+name and gets the fresh key; a real account holding the name is never replaced (`freeDemoAccountName`). A login
+change while the request is out saves nothing.
 
 ### `account list` never prints signing material
 

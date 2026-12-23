@@ -19,6 +19,7 @@ import chalk from 'chalk';
 import type { CLISession, PromptConfig } from '../../../packages/cli-core/src/index';
 import { accountsToStart } from './accountsToStart';
 import { watchOneShotChases } from './chaseAbandoned';
+import { waitForFirstPrices } from './oneShotPrices';
 import type { CommandContext } from '../../../packages/cli-core/src/commands/Command';
 import {
   executeCommand as cliExecuteCommand,
@@ -2815,6 +2816,7 @@ export async function runSingleCommand(
     await teardownOneShot(session.currentExchange, 1);
   }
 
+  if (requestedCommand?.requiresConnection !== false) await waitForFirstPrices(session.currentExchange);
   const twapsBeforeCommand = new Set(twapManager.runningTwaps.keys());
   const settleChases = watchOneShotChases(session.currentExchange);
   const chainSucceeded = await processCommandSucceeded(commandString, { drainFinalInFlight: true });
@@ -2890,6 +2892,7 @@ async function runSingleCommandJson(commandString: string, accountName?: string,
           return teardownOneShot(session.currentExchange, 1);
         }
 
+        if (needsKey) await waitForFirstPrices(session.currentExchange);
         let threw: unknown;
         // Connect-time lines (a key warning a local command does not need) are not the command's result.
         const commandStart = output.length;
