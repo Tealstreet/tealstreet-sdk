@@ -3957,6 +3957,7 @@ fn hosted_budget_trade_refusal_keeps_write_reserve_and_typed_reason() {
         h.engine.legacy_http_budget_class(request.id, &request.url),
         safe_cex_engine::request_budget::RequestClass::OrderWrite
     );
+    assert_eq!(h.engine.http_write_commands(request.id), [91]);
     h.engine
         .legacy_http_budget_refused(h.now, request.id, "Allowance reached. Try again shortly.");
     h.engine.drain_actions().for_each(|action| {

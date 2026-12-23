@@ -4864,6 +4864,12 @@ fn atomic_replace_with_late_unknown_keeps_accepted_identity_and_warns_about_prot
         .1;
     assert!(error.message.starts_with("Order replaced."), "{error:?}");
     assert!(
+        error
+            .message
+            .contains("because an update during the change could not show its TP/SL;"),
+        "{error:?}"
+    );
+    assert!(
         error.message.contains("protection") && error.message.contains("TP/SL"),
         "{error:?}"
     );
@@ -5110,6 +5116,12 @@ fn complete_source_link_after_sent_cancel(after_bind: bool) {
             .expect("accepted replacement must retain its attachment warning")
             .1;
         assert!(error.message.starts_with("Order replaced."), "{error:?}");
+        assert!(
+            error
+                .message
+                .contains("because TP/SL was seen on the order during the change;"),
+            "{error:?}"
+        );
         assert!(
             error.message.contains("protection") && error.message.contains("TP/SL"),
             "{error:?}"
@@ -5835,6 +5847,9 @@ fn frame_fed_omitted_source_reread_settles_replacement_warning() {
             r#"{"code":0,"data":{"order":{"orderId":1,"symbol":"BTC-USDT"}}}"#,
         ),
         Read::Other(500, "{}"),
+        Read::Other(503, "{}"),
+        Read::Other(429, "{}"),
+        Read::Other(404, "{}"),
         Read::Lost,
         Read::Late,
     ] {
@@ -5903,6 +5918,26 @@ fn frame_fed_omitted_source_reread_settles_replacement_warning() {
                 error.message.starts_with("Order replaced.") && error.message.contains("TP/SL"),
                 "{error:?}"
             );
+            let cause = match read {
+                Read::Linked(_) => "the BingX re-read did not show the order free of TP/SL",
+                Read::Other(429, _) => "BingX asked the re-read to slow down",
+                Read::Other(500 | 503, _) => "BingX failed the re-read on its side",
+                Read::Other(404, _) => "BingX rejected the re-read",
+                Read::Other(_, body) if body.contains("80016") => {
+                    "BingX refused the re-read with code 80016"
+                }
+                Read::Other(..) => "the BingX re-read did not show the order free of TP/SL",
+                Read::Lost => "the BingX re-read failed",
+                Read::Late => "the BingX re-read did not answer in time",
+                Read::Clean(_) => unreachable!(),
+            };
+            // F94: the warning names its cause before its action.
+            assert!(
+                error
+                    .message
+                    .ends_with(&format!(" because {cause}; check TP/SL.")),
+                "{error:?}"
+            );
         }
         assert!(
             page.requests.is_empty(),
@@ -5918,12 +5953,19 @@ fn frame_fed_omitted_source_reread_settles_replacement_warning() {
 fn frame_fed_cancel_then_place_omitted_source_reread_settles_replacement_warning() {
     let closing = r#""type":"LIMIT","side":"SELL","origQty":"0.1","executedQty":"0","price":"61000","positionSide":"BOTH","timeInForce":"GTC","clientOrderId":"client","reduceOnly":true"#;
     let stop = r#""type":"STOP_MARKET","side":"SELL","origQty":"0.1","executedQty":"0","price":"0","stopPrice":"59000","positionSide":"BOTH","workingType":"MARK_PRICE","reduceOnly":true"#;
+    // TEALSTREET-NEXT-F94: BingX sends `positionID` and `stopGuaranteed` on every
+    // stop row, and the re-read row is CANCELLED, sized or full-position (quantity 0).
+    let live_stop = r#""type":"STOP_MARKET","side":"SELL","origQty":"0.1","executedQty":"0","price":"0","stopPrice":"59000","positionSide":"BOTH","workingType":"MARK_PRICE","reduceOnly":true,"positionID":0,"stopGuaranteed":"false","takeProfit":{"type":"","quantity":0,"stopPrice":0,"price":0,"workingType":""},"stopLoss":{"type":"","quantity":0,"stopPrice":0,"price":0,"workingType":""}"#;
+    let full_stop = r#""type":"STOP_MARKET","side":"SELL","origQty":"0","executedQty":"0","price":"0","stopPrice":"59000","positionSide":"BOTH","workingType":"MARK_PRICE","closePosition":true,"reduceOnly":false,"positionID":0,"stopGuaranteed":"false","takeProfit":{"type":"","quantity":0,"stopPrice":0,"price":0,"workingType":""},"stopLoss":{"type":"","quantity":0,"stopPrice":0,"price":0,"workingType":""}"#;
     let linked = r#""stopLoss":{"type":"STOP_MARKET","quantity":0.1,"stopPrice":57000,"price":0,"workingType":"MARK_PRICE"}"#;
+    let stop_stream = r#""o":"STOP_MARKET","p":"0","sp":"59000","wt":"MARK_PRICE""#;
     for (fields, stream, price) in [
         (closing, r#""o":"LIMIT","p":"61000","f":"GTC""#, 61500.0),
+        (stop, stop_stream, 58500.0),
+        (live_stop, stop_stream, 58500.0),
         (
-            stop,
-            r#""o":"STOP_MARKET","p":"0","sp":"59000","wt":"MARK_PRICE""#,
+            full_stop,
+            r#""o":"STOP_MARKET","p":"0","sp":"59000","wt":"MARK_PRICE","cp":true"#,
             58500.0,
         ),
     ] {
@@ -5956,7 +5998,7 @@ fn frame_fed_cancel_then_place_omitted_source_reread_settles_replacement_warning
                 price: Some(price),
                 amount: None,
             }));
-            if fields == stop {
+            if fields != closing {
                 page.respond("/quote/premiumIndex", 200, PREMIUM);
             }
             finish_protection_price_reads(&mut page);

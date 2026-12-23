@@ -94,7 +94,7 @@ fn after_failure_writes(actions: &[Action]) -> Vec<&safe_cex_engine::HttpRequest
 }
 
 // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at packages/safe-cex/src/__tests__/reference/bitunix/bitunix.exchange.ts:2570-2608
-fn unknown_chunk_stops(failure: &str) {
+fn unknown_chunk_stops(failure: &str, placed: &[&str]) {
     let (mut e, _) = startup();
     e.handle(
         1.0,
@@ -128,8 +128,15 @@ fn unknown_chunk_stops(failure: &str) {
     }
     let actions = after_failure_actions(&mut e);
     assert!(after_failure_writes(&actions).is_empty());
-    assert_unknown_notice(&actions, 990, &[]);
-    if failure != "transport" {
+    assert_unknown_notice(&actions, 990, placed);
+    if !placed.is_empty() {
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            Action::Notice(Notice::CommandFailed { command: 990, error })
+                if error.cause_code == Some(safe_cex_engine::ErrorCause::WriteDecodeUnproven)
+        )));
+    }
+    if failure != "transport" && placed.is_empty() {
         assert_unknown_inventory(
             &actions,
             990,
@@ -147,17 +154,23 @@ fn unknown_chunk_stops(failure: &str) {
 
 #[test]
 fn unknown_whole_batch_native_error_stops_without_resending() {
-    unknown_chunk_stops(r#"{"code":20003,"msg":"Insufficient balance"}"#);
+    unknown_chunk_stops(r#"{"code":20003,"msg":"Insufficient balance"}"#, &[]);
 }
 
 #[test]
 fn unknown_batch_transport_loss_stops_without_resending() {
-    unknown_chunk_stops("transport");
+    unknown_chunk_stops("transport", &[]);
 }
 
 #[test]
 fn unknown_batch_malformed_ack_stops_without_resending() {
-    unknown_chunk_stops(r#"{"code":0,"data":{"successList":[{}]}}"#);
+    unknown_chunk_stops(r#"{"code":0,"data":{"successList":[{}]}}"#, &[]);
+    for body in [
+        r#"{"code":0,"data":{"successList":[{"orderId":"known"},{}]}}"#,
+        r#"{"code":0,"data":{"successList":[{"orderId":"known"}]}}"#,
+    ] {
+        unknown_chunk_stops(body, &["known"]);
+    }
 }
 
 #[test]
@@ -281,7 +294,7 @@ fn after_failure_cancel_request_loss_stops_kept_parent_rebuild() {
 }
 
 #[test]
-fn after_failure_resolved_cancel_refusal_still_rebuilds_parent_like_ts() {
+fn after_failure_resolved_cancel_refusal_does_not_rebuild_parent() {
     let (mut e, _) = startup();
     e.handle(
         1.0,
@@ -299,23 +312,11 @@ fn after_failure_resolved_cancel_refusal_still_rebuilds_parent_like_ts() {
         r#"{"code":20003,"msg":"cancellation refused"}"#,
     );
     let actions = after_failure_actions(&mut e);
-    let writes = after_failure_writes(&actions);
-    assert_eq!(
-        writes.len(),
-        1,
-        "TS rebuilds after a resolved cancellation response"
-    );
-    assert!(writes[0].url.ends_with("/place_order"));
-    reply(
-        &mut e,
-        writes[0].id,
-        r#"{"code":0,"data":{"orderId":"rebuilt"}}"#,
-    );
-    let actions = after_failure_actions(&mut e);
     assert!(after_failure_writes(&actions).is_empty());
-    assert!(actions.iter().any(|a| matches!(
-        a,
-        Action::Notice(Notice::CommandFailed { command: 997, .. })
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        Action::Notice(Notice::CommandFailed { command: 997, error })
+            if error.outcome == Some(safe_cex_engine::Outcome::Rejected)
     )));
 }
 
@@ -1284,7 +1285,7 @@ fn app_stop_payload_with_trigger_equal_to_price_places_protection() {
 }
 #[test]
 fn a_stale_tpsl_does_not_abort_cancel_all() {
-    let (mut e, _) = startup();
+    let (mut e, socket) = startup();
     e.handle(
         1.0,
         Event::Command(Command::CancelSymbolOrders {
@@ -1330,6 +1331,331 @@ fn a_stale_tpsl_does_not_abort_cancel_all() {
     assert!(stale_answered);
     assert!(swept, "the by-symbol cancel follows the row cancels");
     assert!(!failed);
+    let stop = "protect__position-1__sl";
+    assert_eq!(e.store().order(stop).unwrap().status, OrderStatus::Open);
+    event(
+        &mut e,
+        socket,
+        r#"{"ch":"tpsl","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"protect","positionId":"position-1","status":"NEW","slPrice":"102000"}}"#,
+    );
+    assert_eq!(e.store().order(stop).unwrap().price, 102000.0);
+}
+
+#[test]
+fn skipped_stale_protection_does_not_make_final_sweep_refusal_partial() {
+    const REFUSED: &str = r#"{"code":20003,"msg":"Sweep refused"}"#;
+    for (earlier_cancel, sweep_reply, status) in [
+        (false, REFUSED, 200),
+        (true, REFUSED, 200),
+        (true, r#"{"code":503,"msg":"Temporarily unavailable"}"#, 503),
+        (
+            true,
+            r#"{"code":0,"data":{"successList":[{"orderId":"protect"}],"failureList":[{"orderId":"protect","errorCode":20003}]}}"#,
+            200,
+        ),
+        (
+            true,
+            r#"{"code":0,"data":{"failureList":[{"orderId":"protect","errorCode":20003},{"orderId":"protect","errorCode":20007}]}}"#,
+            200,
+        ),
+        (
+            true,
+            r#"{"code":0,"data":{"orderId":"protect","errorCode":20003}}"#,
+            200,
+        ),
+        (
+            true,
+            r#"[0,"Success",{"successList":[{"orderId":"protect"}]}]"#,
+            200,
+        ),
+    ] {
+        let (mut e, _) = startup();
+        if !earlier_cancel {
+            let rows = e
+                .store()
+                .orders()
+                .iter()
+                .filter(|row| row.id.starts_with("protect"))
+                .cloned()
+                .collect();
+            e.store_mut().set_orders(rows);
+        }
+        let stop_index = e
+            .store()
+            .orders()
+            .iter()
+            .filter(|row| row.symbol == "BTCUSDT" && row.status == OrderStatus::Open)
+            .position(|row| row.id == "protect__position-1__sl")
+            .unwrap();
+        e.handle(
+            1.0,
+            Event::Command(Command::CancelSymbolOrders {
+                command: 81,
+                symbol: "BTCUSDT".into(),
+            }),
+        );
+        let mut regular_accepted = false;
+        let mut failure = None;
+        let mut sent = requests(&mut e);
+        while let Some(request) = sent.pop() {
+            let response = if request.url.ends_with("/tpsl/cancel_order") {
+                r#"{"code":20007,"msg":"Order not found"}"#
+            } else if request.url.ends_with("/trade/cancel_all_orders") {
+                sweep_reply
+            } else {
+                assert!(request.url.ends_with("/trade/cancel_orders"));
+                regular_accepted = true;
+                r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#
+            };
+            if status == 503 && request.url.ends_with("/trade/cancel_all_orders") {
+                e.handle(
+                    2.0,
+                    Event::HttpResponse {
+                        request: request.id,
+                        response: safe_cex_engine::Response {
+                            status,
+                            headers: "",
+                            body: response,
+                        },
+                    },
+                );
+            } else {
+                reply(&mut e, request.id, response);
+            }
+            for action in safe_cex_engine::test_support::prepared_now(&mut e) {
+                match action {
+                    Action::Notice(Notice::CommandFailed { command: 81, error }) => {
+                        failure = Some(error)
+                    }
+                    Action::Http(next) if next.method != safe_cex_engine::Method::Get => {
+                        sent.push(next)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(regular_accepted, earlier_cancel);
+        let error = failure.expect("refused final sweep");
+        if sweep_reply != REFUSED {
+            assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+            assert!(
+                error
+                    .partial
+                    .iter()
+                    .flat_map(|partial| &partial.order_ids)
+                    .all(|id| !id.starts_with("protect"))
+            );
+            let elements = error.elements.expect("cancel outcomes");
+            assert!(
+                status == 503
+                    || elements.iter().any(|row| row.element.index == stop_index
+                        && matches!(
+                            row.result,
+                            safe_cex_engine::write_plan::ElementResult::Unknown { .. }
+                        ))
+            );
+            let applied: Vec<_> = elements
+                .iter()
+                .filter_map(|row| match &row.result {
+                    safe_cex_engine::write_plan::ElementResult::Applied {
+                        target_order_id, ..
+                    } => target_order_id.as_deref(),
+                    _ => None,
+                })
+                .collect();
+            assert!(applied.contains(&"one"), "{applied:?}");
+            assert!(
+                applied.iter().all(|id| !id.starts_with("protect")),
+                "{applied:?}"
+            );
+            assert_eq!(
+                e.store().order("protect__position-1__sl").unwrap().status,
+                OrderStatus::Open
+            );
+            continue;
+        }
+        assert_eq!(error.venue_code.as_deref(), Some("20003"));
+        assert_eq!(
+            error.venue_message.as_ref().map(AsRef::as_ref),
+            Some("Sweep refused")
+        );
+        assert_eq!(error.message, "Sweep refused");
+        if earlier_cancel {
+            assert_eq!(error.outcome, None, "{error:?}");
+            assert_eq!(
+                e.store().order("one").unwrap().status,
+                OrderStatus::Canceled
+            );
+            assert!(
+                error
+                    .partial
+                    .iter()
+                    .all(|partial| partial.order_ids.is_empty())
+            );
+            assert!(error.elements.as_ref().unwrap().iter().any(|row| matches!(
+                &row.result,
+                safe_cex_engine::write_plan::ElementResult::Applied { target_order_id: Some(id), .. }
+                    if id == "one"
+            )));
+        } else {
+            assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+            assert!(error.partial.is_none(), "{error:?}");
+        }
+    }
+}
+
+#[test]
+fn ordinary_cancel_refusal_stops_symbol_sweep() {
+    let (mut e, _) = startup();
+    let rows = e
+        .store()
+        .orders()
+        .iter()
+        .filter(|row| !row.id.starts_with("protect"))
+        .cloned()
+        .collect();
+    e.store_mut().set_orders(rows);
+    e.handle(
+        1.0,
+        Event::Command(Command::CancelSymbolOrders {
+            command: 84,
+            symbol: "BTCUSDT".into(),
+        }),
+    );
+    let cancel = requests(&mut e).remove(0);
+    assert!(cancel.url.ends_with("/trade/cancel_orders"));
+    reply(
+        &mut e,
+        cancel.id,
+        r#"{"code":20003,"msg":"cancellation refused"}"#,
+    );
+    let actions = after_failure_actions(&mut e);
+    assert!(after_failure_writes(&actions).is_empty());
+    assert!(actions.iter().any(|action| matches!(action,
+        Action::Notice(Notice::CommandFailed { command: 84, error })
+            if error.outcome == Some(safe_cex_engine::Outcome::Rejected)
+    )));
+    assert_eq!(e.store().order("one").unwrap().status, OrderStatus::Open);
+}
+
+#[test]
+fn symbol_sweep_does_not_treat_no_data_error_text_as_an_ack() {
+    for (status, body, outcome) in [
+        (
+            200,
+            r#"{"code":20003,"msg":"Bitunix response has no data"}"#,
+            safe_cex_engine::Outcome::Rejected,
+        ),
+        (
+            503,
+            r#"{"code":20003,"msg":"Bitunix response has no data"}"#,
+            safe_cex_engine::Outcome::Unknown,
+        ),
+    ] {
+        let (mut e, _) = startup();
+        e.store_mut().set_orders(Vec::new());
+        e.handle(
+            1.0,
+            Event::Command(Command::CancelSymbolOrders {
+                command: 83,
+                symbol: "BTCUSDT".into(),
+            }),
+        );
+        let sweep = requests(&mut e).remove(0);
+        assert!(sweep.url.ends_with("/trade/cancel_all_orders"));
+        e.handle(
+            2.0,
+            Event::HttpResponse {
+                request: sweep.id,
+                response: safe_cex_engine::Response {
+                    status,
+                    headers: "",
+                    body,
+                },
+            },
+        );
+        let actions = after_failure_actions(&mut e);
+        assert!(actions.iter().any(|action| matches!(action,
+            Action::Notice(Notice::CommandFailed { command: 83, error }) if error.outcome == Some(outcome)
+        )));
+        assert!(after_failure_writes(&actions).is_empty());
+    }
+}
+
+#[test]
+fn unattributed_ordinary_cancel_echo_does_not_advance_symbol_sweep() {
+    for symbol_sweep in [false, true] {
+        for body in [
+            r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[{"errorCode":20003}]}}"#,
+            r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[{"orderId":"one","errorCode":20003}]}}"#,
+            r#"{"code":0,"data":{"successList":[{"orderId":"one","errorCode":20003}],"failureList":[{"orderId":"unanswered","errorCode":20003}]}}"#,
+        ] {
+            let (mut e, socket) = startup();
+            event(
+                &mut e,
+                socket,
+                r#"{"ch":"order","data":{"event":"CREATE","symbol":"BTCUSDT","orderId":"unanswered","side":"Buy","orderType":"LIMIT","qty":"1","price":"100","status":"NEW"}}"#,
+            );
+            e.handle(
+                1.0,
+                Event::Command(if symbol_sweep {
+                    Command::CancelSymbolOrders {
+                        command: 82,
+                        symbol: "BTCUSDT".into(),
+                    }
+                } else {
+                    Command::CancelOrders {
+                        command: 82,
+                        ids: vec!["one".into(), "unanswered".into()],
+                    }
+                }),
+            );
+            let mut sent = requests(&mut e);
+            while let Some(request) = sent.pop() {
+                if request.url.ends_with("/tpsl/cancel_order") {
+                    reply(
+                        &mut e,
+                        request.id,
+                        r#"{"code":20007,"msg":"Order not found"}"#,
+                    );
+                    sent.extend(requests(&mut e));
+                    continue;
+                }
+                assert!(request.url.ends_with("/trade/cancel_orders"));
+                let payload = request.body.as_deref().unwrap();
+                assert!(payload.contains(r#""orderId":"one""#), "{payload}");
+                assert!(payload.contains(r#""orderId":"unanswered""#), "{payload}");
+                reply(&mut e, request.id, body);
+                let actions = safe_cex_engine::test_support::prepared_now(&mut e);
+                assert!(actions.iter().any(|action| matches!(
+                    action,
+                    Action::Notice(Notice::CommandFailed { command: 82, error })
+                        if error.outcome == Some(safe_cex_engine::Outcome::Unknown)
+                            && error.partial.is_none()
+                        && (symbol_sweep || error.elements.as_ref().is_some_and(|elements|
+                            elements.iter().all(|row| matches!(row.result,
+                                safe_cex_engine::write_plan::ElementResult::Unknown { .. }))))
+                )));
+                assert!(!actions.iter().any(|action| matches!(
+                    action,
+                    Action::Http(next) if next.method != safe_cex_engine::Method::Get
+                )));
+                assert_eq!(
+                    e.store().order("one").unwrap().status,
+                    OrderStatus::Canceled
+                );
+                break;
+            }
+            assert_eq!(
+                e.store().order("one").unwrap().status,
+                OrderStatus::Canceled
+            );
+            assert_eq!(
+                e.store().order("unanswered").unwrap().status,
+                OrderStatus::Open
+            );
+        }
+    }
 }
 
 #[test]
@@ -1458,6 +1784,11 @@ fn failed_without_write(e: &mut TestEngine, command: u32) -> (String, bool) {
     (error, wrote)
 }
 fn fallback_to_replacement(e: &mut TestEngine, command: u32) -> safe_cex_engine::HttpRequest {
+    let actions = fallback_to_replacement_actions(e, command);
+    after_failure_writes(&actions)[0].clone()
+}
+
+fn fallback_to_replacement_actions(e: &mut TestEngine, command: u32) -> Vec<Action> {
     e.handle(
         1.0,
         Event::Command(Command::AmendOrder {
@@ -1479,7 +1810,7 @@ fn fallback_to_replacement(e: &mut TestEngine, command: u32) -> safe_cex_engine:
         cancel.id,
         r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#,
     );
-    requests(e).remove(0)
+    safe_cex_engine::test_support::prepared_actions(e, 100.0)
 }
 
 #[test]
@@ -1489,6 +1820,7 @@ fn unknown_fallback_cancel_without_proof_stops_before_replacement() {
         r#"{"code":0}"#,
         r#"{"code":0,"data":{"successList":[],"failureList":[]}}"#,
         r#"{"code":0,"data":{"successList":[],"failureList":[{"orderId":"one","errorCode":20003,"errorMsg":"row refused"}]}}"#,
+        r#"{"code":0,"data":{"successList":[{"orderId":"one","errorCode":20003}]}}"#,
     ] {
         let (mut e, _) = startup();
         e.handle(
@@ -1509,7 +1841,7 @@ fn unknown_fallback_cancel_without_proof_stops_before_replacement() {
         let cancel = requests(&mut e).remove(0);
         reply(&mut e, cancel.id, cancel_body);
         let actions = after_failure_actions(&mut e);
-        assert!(after_failure_writes(&actions).is_empty());
+        assert!(after_failure_writes(&actions).is_empty(), "{cancel_body}");
         assert_unknown_notice(&actions, 13, &[]);
     }
 }
@@ -1822,6 +2154,76 @@ fn unknown_fallback_replacement_http503_keeps_engine_sealed_wording() {
     assert_eq!(
         failures[0].message,
         "Bitunix couldn’t confirm this change.\nContext: This order change wasn’t confirmed because a later request didn’t complete. Check your open orders before trying again."
+    );
+}
+
+#[test]
+fn replacement_reply_retains_its_cause_after_earlier_amend_refusal() {
+    use safe_cex_engine::{ErrorCause, ErrorKind, Outcome, Response};
+    for (status, body, cause) in [
+        (
+            200,
+            r#"{"code":0,"data":true}"#,
+            ErrorCause::WriteDecodeUnproven,
+        ),
+        (404, "{}", ErrorCause::WriteHttp4xx),
+    ] {
+        let (mut e, _) = startup();
+        let replacement = fallback_to_replacement(&mut e, 1109);
+        e.handle(
+            0.,
+            Event::HttpResponse {
+                request: replacement.id,
+                response: Response {
+                    status,
+                    headers: "",
+                    body,
+                },
+            },
+        );
+        let actions = after_failure_actions(&mut e);
+        assert!(after_failure_writes(&actions).is_empty());
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Notice(Notice::CommandFailed { command: 1109, error })
+                    if error.outcome == Some(Outcome::Unknown)
+                        && error.kind == Some(ErrorKind::Rejected)
+                        && error.cause_code == Some(cause)
+            )),
+            "{actions:?}"
+        );
+    }
+}
+
+#[test]
+fn replacement_timeout_retains_original_refusal_kind_but_uses_attempt_cause() {
+    let (mut e, _) = startup();
+    let actions = fallback_to_replacement_actions(&mut e, 1108);
+    assert_eq!(after_failure_writes(&actions).len(), 1);
+    for action in actions {
+        if let Action::SetTimer { timer, at_ms } = action
+            && (20_000.0..=20_100.0).contains(&at_ms)
+        {
+            e.handle(at_ms, Event::TimerFired { timer });
+        }
+    }
+    let actions = after_failure_actions(&mut e);
+    let error = actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Notice(Notice::CommandFailed {
+                command: 1108,
+                error,
+            }) => Some(error),
+            _ => None,
+        })
+        .expect("released replacement timed out");
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Rejected));
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::ErrorCause::WriteTimeout)
     );
 }
 

@@ -156,6 +156,7 @@ fn opts(id: &str) -> PlaceOrderOpts {
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
         implied_volatility: None,
+        attached_stop_scope: None,
     }
 }
 
@@ -290,6 +291,71 @@ fn history(row: Value, streamed: bool) -> Result<Vec<Value>, String> {
         raw(&mut e, &request, &body)
     };
     done(&actions).map(|body| serde_json::from_str(&body).unwrap())
+}
+
+#[test]
+fn tokenized_orders_refresh_requires_an_explicit_symbol_scope() {
+    use safe_cex_engine::{
+        VenueAction,
+        wire::{section, sections},
+    };
+    let (mut e, _) = authenticated("OneWay");
+    let refresh = |command, symbols| Command::Venue {
+        command,
+        action: VenueAction::RefreshOrdersWithToken {
+            symbols,
+            token: format!("01234567-89ab-4def-8123-456789abcdef-{command:012x}"),
+        },
+    };
+    let account = command(&mut e, refresh(1, None));
+    assert!(requests(&account).is_empty());
+    assert!(account.iter().any(|action| matches!(
+        action,
+        Action::Notice(Notice::CommandFailed { command: 1, .. })
+    )));
+
+    let legacy = command(
+        &mut e,
+        Command::Venue {
+            command: 3,
+            action: VenueAction::RefreshOrders { symbols: None },
+        },
+    );
+    assert!(legacy.iter().any(|action| matches!(
+        action,
+        Action::Notice(Notice::CommandDone { command: 3, .. })
+    )));
+    assert!(requests(&legacy).is_empty());
+    for symbols in [vec![], vec![String::new()]] {
+        let legacy = command(
+            &mut e,
+            Command::Venue {
+                command: 4,
+                action: VenueAction::RefreshOrders {
+                    symbols: Some(symbols.clone()),
+                },
+            },
+        );
+        assert!(requests(&legacy).is_empty());
+        assert!(legacy.iter().any(|action| matches!(
+            action,
+            Action::Notice(Notice::CommandDone { command: 4, .. })
+        )));
+        let tokenized = command(&mut e, refresh(5, Some(symbols)));
+        assert!(requests(&tokenized).is_empty());
+        assert!(tokenized.iter().any(|action| matches!(
+            action,
+            Action::Notice(Notice::CommandFailed { command: 5, .. })
+        )));
+    }
+    let symbol = command(&mut e, refresh(2, Some(vec!["BTCUSDT".into()])));
+    let read = requests(&symbol)
+        .into_iter()
+        .find(|request| request.url.contains("/g-orders/activeList"))
+        .expect("symbol census");
+    respond(&mut e, &read, json!({"code":0,"data":{"rows":[]}}));
+    let frame = e.snapshot_frame(3_000.);
+    assert!(sections(frame).any(|(kind, _)| kind == section::ORDERS_READ_TOKEN));
 }
 
 // https://phemex-docs.github.io/#common-order-fields: RPI remains a restricted TIF.

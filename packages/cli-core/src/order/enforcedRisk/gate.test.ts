@@ -5,7 +5,7 @@ import type { CliEnforcedRiskSettingsRead } from './host';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { OrderSide, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderStopTriggerType, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { enforceOpeningRisk } from '@tealstreet/script-api-core/src/order/enforcedRisk';
 import {
   enforcedRiskBook,
@@ -14,6 +14,7 @@ import {
   openPosition,
   stopOrder,
 } from '@tealstreet/script-api-core/src/order/enforcedRisk.fixtures';
+import { attachedStopHeldBy } from '@tealstreet/script-api-core/src/order/enforcedRiskPlannedStopVenues';
 import { DEFAULT_ENFORCED_RISK_MODE } from '@tealstreet/script-api-core/src/order/enforcedRiskSettings';
 import { prepareCliOrder, prepareCliOrders } from '../prepareCliOrder';
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
@@ -128,7 +129,7 @@ describe('the CLI reads the setting before it gates', () => {
 
 describe('openings cap through the shared core (Sam, 2026-12-11)', () => {
   it('sizes an oversized market buy down to what the core admits, with the planned stop attached, and says so', () => {
-    const sent = prepareCliOrder(exchangeWith(), marketBuy(1));
+    const sent = prepareCliOrder(exchangeWith(), marketBuy(1, { slTriggerType: OrderStopTriggerType.LastPrice }));
     // the core's own answer for the same book: one policy, not a CLI copy of it
     const core = enforceOpeningRisk(
       enforcedRiskBook({ market: MARKET, plannedStops: { long: 59_000 }, attachedStopOnResting: false }),
@@ -140,9 +141,135 @@ describe('openings cap through the shared core (Sam, 2026-12-11)', () => {
     expect(sent.amount).toBeGreaterThan(0);
     expect(sent.amount).toBeLessThan(1);
     expect(sent.stopLoss).toBe(59_000);
+    expect(sent.slTriggerType).toBe(OrderStopTriggerType.MarkPrice);
     expect(report).toHaveBeenCalledWith(
       expect.stringMatching(/^Sized down from 1 to 0\.\d+ to fit the max loss of 100 USDT\.$/),
     );
+  });
+
+  it.each([
+    ['uta', OrderStopTriggerType.MarkPrice],
+    ['classic', OrderStopTriggerType.LastPrice],
+    [undefined, OrderStopTriggerType.LastPrice],
+  ] as const)('selects the supported Bitget %s entry stop trigger', (bitgetAccountMode, expected) => {
+    const exchange = {
+      ...exchangeWith(),
+      name: 'bitget',
+      bitgetAccountMode,
+      readPositions: vi.fn(),
+      capabilities: { freshPositions: true },
+    };
+    const sent = prepareCliOrder(exchange, marketBuy(0.01, { slTriggerType: OrderStopTriggerType.LastPrice }));
+    expect(sent.stopLoss).toBe(59_000);
+    expect(sent.slTriggerType).toBe(expected);
+  });
+
+  it.each([
+    [undefined, undefined],
+    [OrderStopTriggerType.LastPrice, OrderStopTriggerType.LastPrice],
+  ])("leaves a governed KuCoin bracket on the caller's TP/SL sources (%s, %s)", (slTriggerType, tpTriggerType) => {
+    const exchange = { ...exchangeWith(), name: 'kucoin' };
+    const sent = prepareCliOrder(exchange, marketBuy(0.01, { takeProfit: 62_000, slTriggerType, tpTriggerType }));
+    expect(sent).toMatchObject({ stopLoss: 59_000, takeProfit: 62_000 });
+    expect(sent.slTriggerType).toBe(slTriggerType);
+    expect(sent.tpTriggerType).toBe(tpTriggerType);
+  });
+
+  it('uses Mark for a governed KuCoin stop without a TP', () => {
+    const exchange = { ...exchangeWith(), name: 'kucoin' };
+    const sent = prepareCliOrder(exchange, marketBuy(0.01, { slTriggerType: OrderStopTriggerType.LastPrice }));
+    expect(sent.slTriggerType).toBe(OrderStopTriggerType.MarkPrice);
+  });
+
+  it('drops a stray TP source from a governed KuCoin stop without a TP', () => {
+    // KuCoin sends one shared source, the TP's when one is set, so a stray TP source would override Mark.
+    const exchange = { ...exchangeWith(), name: 'kucoin' };
+    const sent = prepareCliOrder(exchange, marketBuy(0.01, { tpTriggerType: OrderStopTriggerType.LastPrice }));
+    expect(sent.slTriggerType).toBe(OrderStopTriggerType.MarkPrice);
+    expect(sent.tpTriggerType).toBeUndefined();
+  });
+
+  it.each([['bitget', { slTriggerType: OrderStopTriggerType.IndexPrice }, /cannot trigger from Index price/]] as const)(
+    'refuses conflicting %s trigger preferences before sending or reserving',
+    (name, extra, message) => {
+      const exchange = {
+        ...exchangeWith(),
+        name,
+        ...(name === 'bitget'
+          ? { bitgetAccountMode: 'uta' as const, readPositions: vi.fn(), capabilities: { freshPositions: true } }
+          : {}),
+      };
+      const order = marketBuy(0.01, extra);
+
+      expect(() => exchange.placeOrder(prepareCliOrder(exchange, order))).toThrow(message);
+      expect(exchange.placeOrder).not.toHaveBeenCalled();
+      expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+      expect(prepareCliOrder(exchange, marketBuy(0.01)).slTriggerType).toBe(OrderStopTriggerType.MarkPrice);
+    },
+  );
+
+  it.each([
+    ['bitget', 'uta'],
+    ['bitget', 'classic'],
+    ['bitgetusdc', 'uta'],
+    ['bitgetusdc', 'classic'],
+    ['bitgetinverse', undefined],
+  ] as const)('refuses an Index stop on %s (%s) instead of sending it as Mark', (name, bitgetAccountMode) => {
+    const exchange = {
+      ...exchangeWith(),
+      name,
+      bitgetAccountMode,
+      readPositions: vi.fn(),
+      capabilities: { freshPositions: true },
+    };
+    const order = marketBuy(0.01, { slTriggerType: OrderStopTriggerType.IndexPrice });
+
+    expect(() => exchange.placeOrder(prepareCliOrder(exchange, order))).toThrow(/cannot trigger from Index price/);
+    expect(exchange.placeOrder).not.toHaveBeenCalled();
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+  });
+
+  it('keeps the attached sources of a KuCoin buy that only reduces a short', () => {
+    const exchange = {
+      ...exchangeWith({ positions: [openPosition(PositionSide.Short, 0.05, 60_000)] }),
+      name: 'kucoin',
+    };
+    const sent = prepareCliOrder(
+      exchange,
+      marketBuy(0.01, {
+        stopLoss: 59_000,
+        slTriggerType: OrderStopTriggerType.LastPrice,
+        takeProfit: 62_000,
+        tpTriggerType: OrderStopTriggerType.LastPrice,
+      }),
+    );
+
+    expect(sent).toMatchObject({
+      reduceOnly: true,
+      slTriggerType: OrderStopTriggerType.LastPrice,
+      tpTriggerType: OrderStopTriggerType.LastPrice,
+    });
+  });
+
+  it.each([undefined, 62_000])(
+    'keeps the caller stop source of a Binance buy that only reduces a short (TP %s)',
+    (takeProfit) => {
+      const exchange = exchangeWith({ positions: [openPosition(PositionSide.Short, 0.05, 60_000)] });
+      const sent = prepareCliOrder(
+        exchange,
+        marketBuy(0.01, { stopLoss: 59_000, slTriggerType: OrderStopTriggerType.LastPrice, takeProfit }),
+      );
+
+      expect(sent).toMatchObject({ reduceOnly: true, slTriggerType: OrderStopTriggerType.LastPrice });
+    },
+  );
+
+  it('overrides an explicit Last stop for a governed opening and preserves it outside enforced risk', () => {
+    const order = marketBuy(0.01, { stopLoss: 59_000, slTriggerType: OrderStopTriggerType.LastPrice });
+    expect(prepareCliOrder(exchangeWith(), order).slTriggerType).toBe(OrderStopTriggerType.MarkPrice);
+
+    setCliEnforcedRiskHost(undefined);
+    expect(prepareCliOrder(exchangeWith(), order).slTriggerType).toBe(OrderStopTriggerType.LastPrice);
   });
 
   it('sends a fitting order as it is, without a warning', () => {
@@ -466,5 +593,66 @@ describe('scripts are gated through the host binding', () => {
       EnforcedRiskRefusalError,
     );
     expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+  });
+});
+
+/**
+ * TEAL-1004: the web sends an add first and lets auto stop loss move the stops after it, so it must refuse where an
+ * entry's attached stop cannot follow. The CLI moves no stop: it judges an add with every stop where it rests, so the
+ * same add is refused on every venue, before anything is sent.
+ */
+describe("an add that needs a resting entry's attached stop moved", () => {
+  // 0.1 long from 60,000 and 0.05 resting at 59,500, both stopped at 59,166.7: $100 of max loss, all of it used
+  const tag = 'tsasl0123456789abcdef';
+  const AT = 59_166.7;
+  const book = () => ({
+    positions: [openPosition(PositionSide.Long, 0.1, 60_000)],
+    orders: [
+      stopOrder(PositionSide.Long, AT, 0, { id: 'auto', clientOrderId: tag, close: true }),
+      limitEntry(PositionSide.Long, 59_500, 0.05, { id: 'entry', clientOrderId: tag, stopLoss: AT }),
+    ],
+  });
+  const VENUES = ['hyperliquid', 'bitrue', 'lighter', 'mexc', 'bitunix', 'blofin', 'kucoin', 'bybit'];
+
+  it('covers every held venue, and one that is not', () => {
+    expect(VENUES.filter((venue) => attachedStopHeldBy(venue) === undefined)).toEqual(['bybit']);
+  });
+
+  it.each(VENUES)('is refused on %s with nothing sent, whatever the auto stop loss switch says', (name) => {
+    for (const autoStopLoss of [true, false]) {
+      settings = {
+        status: 'known',
+        settings: { ...ENABLED, autoStopLoss } as EnforcedRiskModeSettings,
+        plannedStops: {},
+      };
+      const placeOrder = vi.fn(async () => ['venue-1']);
+      const exchange = Object.assign(exchangeWith({ ...book(), placeOrder }), {
+        name,
+        capabilities: { freshPositions: true },
+        readPositions: vi.fn(async () => []),
+      }) as unknown as ExchangeLike;
+      const orders = [marketBuy(0.05)];
+      expect(() => prepareCliOrders(exchange, orders)).toThrow(EnforcedRiskRefusalError);
+      expect(() => admitCliOpeningOrders(exchange, orders)).toThrow(/max loss/);
+      expect(() =>
+        gateCliAlgoStart(exchange, {
+          symbol: MARKET.symbol,
+          side: OrderSide.Buy,
+          nativeSize: 0.05,
+          reduceOnly: false,
+          kind: 'chase',
+        }),
+      ).toThrow(/max loss/);
+      expect(placeOrder).not.toHaveBeenCalled();
+      resetCliEnforcedRiskLedgers();
+    }
+  });
+
+  it('sends the same add once the entry is gone and there is room for it', () => {
+    settings = { status: 'known', settings: ENABLED, plannedStops: {} };
+    const { positions, orders } = book();
+    const near = { ...orders[0], price: 59_500 };
+    const exchange = exchangeWith({ positions, orders: [near] });
+    expect(prepareCliOrder(exchange, marketBuy(0.05)).amount).toBe(0.05);
   });
 });

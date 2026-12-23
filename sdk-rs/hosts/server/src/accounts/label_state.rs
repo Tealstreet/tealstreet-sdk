@@ -37,6 +37,15 @@ impl<T> LabelState<T> {
             .map_err(|_| ())
     }
 
+    /// Whether another holder has the lock now (a test of what runs under it).
+    #[cfg(test)]
+    pub(super) fn is_locked(&self) -> bool {
+        matches!(
+            self.value.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
+    }
+
     #[cfg(test)]
     pub(super) fn clear_poison(&self) {
         self.value.clear_poison();

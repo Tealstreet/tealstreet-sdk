@@ -88,7 +88,6 @@ enum SignatureEncoding {
 struct RemoteSigningWire {
     exchange_name: String,
     extra_data: Option<RemoteExtraData>,
-    request_id: Option<String>,
     seconds_suffix: Option<SecondsSuffix>,
 }
 #[derive(Deserialize)]
@@ -258,6 +257,9 @@ enum DemoRule {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Rules {
+    // The fee decision table is validated by the builder-fee renderer.
+    #[serde(default, rename = "builderFee")]
+    _builder_fee: Option<serde::de::IgnoredAny>,
     default: Rule,
     #[serde(deserialize_with = "unique_venues")]
     venues: BTreeMap<String, Rule>,
@@ -525,13 +527,6 @@ fn render(rules: Rules) -> Result<String, String> {
                     .exchange_name
                     .bytes()
                     .all(|byte| byte.is_ascii_lowercase())
-                || wire.request_id.as_ref().is_some_and(|id| {
-                    id.is_empty()
-                        || id.len() > 256
-                        || id.bytes().any(|byte| byte.is_ascii_control())
-                })
-                || (wire.request_id.is_some()
-                    && !matches!(wire.extra_data, Some(RemoteExtraData::BinanceSpot)))
                 || matches!(wire.extra_data, Some(RemoteExtraData::SecondsTimestamp))
                     != wire.seconds_suffix.is_some()
                 || wire

@@ -514,6 +514,10 @@ impl Venue for PhemexPerpetuals {
         true
     }
 
+    fn refreshes_account_orders(&self) -> bool {
+        false
+    }
+
     fn guard_pending_placements(&self) -> bool {
         true
     }
@@ -1062,6 +1066,12 @@ impl Venue for PhemexPerpetuals {
                 }
                 _ => {}
             }
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn on_release_withdrawn(&mut self, request: safe_cex_engine::RequestId, pending: &mut Pending) {
+        if let Pending::PlannedTrade(read) = pending {
+            self.trade_release_withdrawn(request, &mut read.native);
         }
     }
     fn on_sign_error(

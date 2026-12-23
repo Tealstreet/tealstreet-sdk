@@ -7,6 +7,14 @@ on:
     branches: [master]
   pull_request:
   workflow_dispatch: # manual re-run (e.g. validation after a sync)
+    inputs:
+      entry_stop_sweep:
+        description: 'Also run the full enforced-risk entry-stop sweep (ENTRY_STOP_RUNS=40000)'
+        type: boolean
+        default: false
+  # Nightly full sweeps that PR runs sample (TEAL-724). Never a required check.
+  schedule:
+    - cron: '23 7 * * *'
 
 # Read-only GITHUB_TOKEN — this CI can never push, tag, or release.
 permissions:
@@ -63,6 +71,33 @@ jobs:
           name: test-durations
           path: .cache/test-durations/*.json
           if-no-files-found: error
+  # The full sweep behind ENTRY_STOP_RUNS; PR and push runs keep a seeded sample.
+  # Outside `ci`'s needs and branch protection, so it can never gate a PR (TEAL-724).
+  entry-stop-sweep:
+    name: Enforced-risk entry-stop full sweep
+    if: ${{ github.event_name == 'schedule' || inputs.entry_stop_sweep }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: ./.github/actions/prepare-yarn
+        id: yarn
+      - uses: ./.github/actions/install-yarn
+        with:
+          cache-dir: ${{ steps.yarn.outputs.cache-dir }}
+          cache-key: ${{ steps.yarn.outputs.cache-key }}
+          cache-hit: ${{ steps.yarn.outputs.cache-hit }}
+      - name: Run the 40k-run sweep for both seeds
+        working-directory: packages/script-api-core
+        env:
+          ENTRY_STOP_RUNS: '40000'
+        run: >-
+          corepack yarn -s vitest run src/order/enforcedRisk.test.ts --reporter=verbose
+          -t 'unread entry-stop amends count venue truth'
+
   ci:
     name: ci
     needs: [checks, nx-integration]

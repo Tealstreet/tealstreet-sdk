@@ -1,4 +1,14 @@
 {
+  "AttachedStopScope": [
+    {
+      "name": "Position",
+      "value": "position"
+    },
+    {
+      "name": "Order",
+      "value": "order"
+    }
+  ],
   "DataProvenance": [
     {
       "name": "Venue",

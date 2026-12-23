@@ -36,6 +36,12 @@ pub struct Trading {
     active: Option<Job>,
     waiting: bool,
 }
+impl Trading {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn command(&self) -> Option<CommandId> {
+        self.active.as_ref().map(|job| job.command)
+    }
+}
 struct Job {
     command: CommandId,
     steps: VecDeque<Step>,

@@ -1,0 +1,61 @@
+# @tealstreet/safe-cex-web
+
+Browser pieces for `@tealstreet/safe-cex`:
+
+- `src/candleCache/IndexedDBCandleCacheBackend`: keeps chart candles in IndexedDB.
+- `src/cosigned/cosignedClient`: runs accounts COSIGNED from any web page.
+
+## COSIGNED
+
+The hosted exchange server runs an account's streams and algos. The page keeps the API secret,
+answers the server's signing requests, and signs and sends manual orders itself.
+
+```ts
+import { createCosignedClient } from '@tealstreet/safe-cex-web/src/cosigned/cosignedClient';
+
+const client = createCosignedClient({
+  url: 'wss://host/account',
+  getToken: () => fetchAccessToken(), // asked for on every connection attempt
+});
+const { exchange, ready, dispose } = await client.addAccount({
+  accountName: 'Main',
+  exchangeName: 'bybit',
+  options: { key, secret },
+});
+await ready; // the server's first snapshot is in exchange.store
+await exchange.placeOrder(order);
+```
+
+- `exchange` is an ordinary safe-cex exchange. Read `exchange.store`, call its order methods, and
+  listen to its events. Never call `start()`: the server owns the streams.
+- For a Hyperliquid account, `key` is the wallet and `secret` is the agent key. The client works out
+  the agent's address, which the server requires, and sends that. The agent key stays in the page.
+- `ready` rejects if the server refuses the account. The same message arrives as an `error` event.
+- One client per page. Add every account to it; `close()` ends their sessions on the server.
+- A dropped connection resumes the same session if it returns within 60 seconds of the server
+  noticing the drop, which can itself take about 30 seconds. After that the server disposes of the
+  account and stops its algos; the client registers it again on reconnect.
+- An account removed while disconnected is stopped on the server as soon as the session resumes. An
+  account another device or tab still runs keeps running. `close()` while disconnected cannot reach
+  the server, which then stops the accounts itself when those 60 seconds run out.
+- The newest client to register an account signs for it. An unanswered signing request fails on
+  the server after 15 seconds.
+- A command for the server made while disconnected is reported as not sent, never queued.
+
+Not included: orderbook and candle subscriptions over the hosted socket, and restoring TWAPs
+saved by an earlier page.
+
+## Example
+
+[`examples/cosigned-vite`](examples/cosigned-vite) is a plain Vite page that connects a Bybit
+account and places a limit order. It places real orders with the key you enter.
+
+```bash
+yarn install
+cd packages/safe-cex-web
+node examples/cosigned-vite/fetch-wasm.mjs <release-tag> # a `rust-beta-wasm-*` GitHub release
+yarn example
+```
+
+To use locally built wasm instead of a release, run `yarn rust:build-wasm --families` at the root.
+You need the URL of an exchange server and an access token it accepts.

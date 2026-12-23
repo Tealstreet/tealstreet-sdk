@@ -238,6 +238,8 @@ silently and must be checked explicitly when adding support.
 `WORKER_READ_METHODS` classifies venue effects, including reads that refresh worker
 state. Keep `refreshAccountSettings` and `refreshAccountOrders` there so derived
 DELEGATED catalogs bypass write admission; `stopAccountAlgos` remains a write.
+`stopAcceptingNewOrders` is there too: it sends nothing to the venue. A mirror closes its own
+admission and forwards it, so the worker's engine refuses placements and amends as well.
 
 Key methods exchanges typically override:
 

@@ -1111,6 +1111,20 @@ fn write_failures_preserve_definitive_refusals_and_explain_ambiguity() {
             rejected(ErrorKind::Rejected),
             "Kraken placement rejected or incomplete: insufficientAvailableFunds",
         ),
+        // TEALSTREET-NEXT-F9W: Kraken's cancel-only mode refuses the order, as the
+        // envelope error and as the send status; both are definite, never Unknown.
+        (
+            200,
+            r#"{"result":"error","error":"cancelOnly"}"#.to_owned(),
+            rejected(ErrorKind::Rejected),
+            "Kraken is in cancel-only mode; new orders are paused",
+        ),
+        (
+            200,
+            send("marketIsCancelOnly"),
+            rejected(ErrorKind::Rejected),
+            "Kraken is in cancel-only mode; new orders are paused",
+        ),
         (
             200,
             send("partiallyFilled"),
@@ -1209,6 +1223,8 @@ fn edit_and_cancel_statuses_never_claim_a_refusal_after_an_effect() {
         // These cancel the resting order, possibly after fills.
         ("postWouldExecute", Some(Outcome::Unknown)),
         ("iocWouldNotExecute", Some(Outcome::Unknown)),
+        // A cancel-only refusal of an edit leaves the resting order as it was.
+        ("marketIsCancelOnly", Some(Outcome::Rejected)),
     ] {
         let (mut e, _) = ready();
         inject(&mut e, "old", OrderType::Limit, None);
@@ -2696,4 +2712,28 @@ fn postmerge_documented_server_error_is_actionable_in_batch_and_cancel_all() {
                     .contains("Check Open Orders")),
         "{errors:?}"
     );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_write_refused_before_the_host_sends_it_names_its_command_and_reports_not_sent() {
+    // The unmanaged lane, also when this file runs against a signing provider.
+    let (mut e, _) = support::ready();
+    place(&mut e, vec![limit()]);
+    let write = http(&mut e, "/sendorder");
+    assert_eq!(e.http_write_commands(write.id), [7]);
+    e.legacy_http_not_sent(
+        NOW,
+        write.id,
+        safe_cex_engine::request_context::Error::Revoked,
+        safe_cex_engine::VenueError::new("The command ran out of time."),
+    );
+    let out: Vec<_> = e.drain_plain().collect();
+    assert!(
+        !out.iter()
+            .any(|a| matches!(a, Action::Http(r) if r.method != Method::Get))
+    );
+    assert!(out.iter().any(|a| matches!(a,
+        Action::Notice(Notice::CommandFailed { command: 7, error })
+            if error.outcome == Some(safe_cex_engine::Outcome::NotSent))));
 }

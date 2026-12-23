@@ -8,6 +8,8 @@ mod algo_commands;
 mod capabilities;
 mod chart;
 mod configuration;
+#[cfg(not(target_arch = "wasm32"))]
+mod deadline;
 mod display;
 pub use algo_commands::{AlgoReply, AlgoRequest};
 pub mod native;
@@ -26,6 +28,10 @@ pub const MAX_PARALLEL: usize = 32;
 pub trait Host {
     #[cfg(not(target_arch = "wasm32"))]
     fn activity(&mut self, _state: Value) {}
+    #[cfg(not(target_arch = "wasm32"))]
+    fn deadline_expired(&self) -> bool {
+        false
+    }
     fn snapshot(&self) -> Value;
     fn call(&mut self, token: u64, method: &str, args: Value) -> Result<(), Value>;
     fn emit(&mut self, op: &str, data: Value);
@@ -85,6 +91,87 @@ struct Pending {
     current_place: bool,
     native_summary: bool,
     failure_context: Option<String>,
+    unconfirmed_cancel: Option<UnconfirmedCancel>,
+}
+impl Pending {
+    fn success_message(&self) -> String {
+        let summary = if self.failed > 0 {
+            self.failure_summary.as_ref().unwrap_or(&self.success)
+        } else {
+            &self.success
+        };
+        summary
+            .replace(
+                "{ids}",
+                &self
+                    .order_ids
+                    .as_ref()
+                    .map(|ids| ids.join(","))
+                    .unwrap_or_default(),
+            )
+            .replace("{ok}", &self.succeeded.to_string())
+            .replace("{failed}", &self.failed.to_string())
+    }
+}
+
+/// Old stops whose cancel failed or went unanswered; their replacement is still placed.
+struct UnconfirmedCancel {
+    error: Value,
+    order: Value,
+    stops: Vec<Value>,
+}
+impl UnconfirmedCancel {
+    fn context(&self, placed: bool, store: &Value) -> String {
+        let symbol = self.order["symbol"].as_str().unwrap_or("unknown symbol");
+        let open: Vec<_> = self
+            .stops
+            .iter()
+            .filter(|stop| rows(store, "orders").iter().any(|o| o["id"] == stop["id"]))
+            .map(|stop| {
+                format!(
+                    "{} ({})",
+                    placement::n(stop, "price"),
+                    stop["id"].as_str().unwrap_or("?")
+                )
+            })
+            .collect();
+        let open = if open.is_empty() {
+            "No old stop is listed as open now, check your open orders".into()
+        } else {
+            format!("Old stops still listed as open: {}", open.join(", "))
+        };
+        let kind = if self.order["type"] == "take_profit_market" {
+            "take-profit"
+        } else {
+            "stop"
+        };
+        if placed {
+            format!(
+                "{symbol}: new {kind} placed at {}, but cancelling the old stops was not confirmed. {open}",
+                placement::n(&self.order, "price")
+            )
+        } else {
+            format!(
+                "{symbol}: cancelling the old stops was not confirmed, and neither was the new {kind}. {open}"
+            )
+        }
+    }
+}
+/// Definite only when neither call can still take effect, so a caller may retry.
+fn combined_outcome(errors: &[&Value]) -> &'static str {
+    if errors.iter().all(|e| e["outcome"] == "notSent") {
+        "notSent"
+    } else if errors
+        .iter()
+        .all(|e| e["outcome"] == "notSent" || e["outcome"] == "rejected")
+    {
+        "rejected"
+    } else {
+        "unknown"
+    }
+}
+fn message_of(error: &Value) -> &str {
+    error["message"].as_str().unwrap_or("Command failed")
 }
 enum Evaluation {
     Done(Value),
@@ -118,7 +205,10 @@ enum Evaluation {
 enum Action {
     Buy(placement::Placement),
     Order(Value),
-    Replacement(Value),
+    Replacement {
+        order: Value,
+        stops: Vec<Value>,
+    },
     Amend {
         order: Value,
         price: f64,
@@ -129,11 +219,17 @@ enum Action {
     },
     Call(&'static str, Value),
 }
+/// `placeOrder` for a stop whose predecessor was just cancelled: the host waits out the
+/// block an "order not found" cancel leaves on the symbol (TEAL-929).
+pub(crate) const PLACE_REPLACEMENT: &str = "placeReplacement";
+const UNPROTECTED: &str = "position unprotected; no stop is in place";
+const MAYBE_UNPROTECTED: &str =
+    "the position may be unprotected, check your open orders for a new stop";
 impl Action {
     fn failure_context(&self) -> Option<String> {
-        if let Self::Replacement(order) = self {
+        if let Self::Replacement { order, .. } = self {
             Some(format!(
-                "{}: stop-loss removed, replacement not confirmed — position unprotected; no stop is in place",
+                "{}: stop-loss removed, replacement not confirmed — {UNPROTECTED}",
                 order["symbol"].as_str().unwrap_or("unknown symbol")
             ))
         } else {
@@ -143,8 +239,12 @@ impl Action {
     fn prepare(self, store: &Value) -> Result<(&'static str, Value), String> {
         match self {
             Self::Buy(spec) => Ok(("placeOrder", json!([spec.prepare(store)?]))),
-            Self::Order(order) | Self::Replacement(order) => Ok((
+            Self::Order(order) => Ok((
                 "placeOrder",
+                json!([placement::prepare_order(order, store)?]),
+            )),
+            Self::Replacement { order, .. } => Ok((
+                PLACE_REPLACEMENT,
                 json!([placement::prepare_order(order, store)?]),
             )),
             Self::Call(method, args) => Ok((method, args)),
@@ -297,10 +397,26 @@ impl Exec {
             self.complete_swarm(group, index, result, host);
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if host.deadline_expired() {
+            self.complete_expired(pending, result, host);
+            return;
+        }
         if result.is_ok() {
             pending.succeeded += 1;
         } else {
             pending.failed += 1;
+        }
+        // A failed cancel may have removed some stops, so the replacement still goes out.
+        if let (Err(error), Some(Action::Replacement { order, stops })) =
+            (&result, pending.actions.front())
+        {
+            pending.unconfirmed_cancel = Some(UnconfirmedCancel {
+                error: error.clone(),
+                order: order.clone(),
+                stops: stops.clone(),
+            });
+            result = Ok(Value::Null);
         }
         if result.is_ok() || pending.attempt_all {
             if let Err(error) = &result {
@@ -317,6 +433,10 @@ impl Exec {
                 pending.failure_context = action.failure_context();
                 match action.prepare(&host.snapshot()) {
                     Ok((method, args)) => {
+                        // Report the rounded order that is sent, not the raw one.
+                        if let Some(cancel) = pending.unconfirmed_cancel.as_mut() {
+                            cancel.order = args[0].clone();
+                        }
                         self.issue(pending, method, args, host);
                         return;
                     }
@@ -334,24 +454,33 @@ impl Exec {
                 result = Ok(Value::Null);
             }
         }
+        // An unknown replacement may be resting, so its absence is not claimed.
+        if let (Err(error), Some(context)) = (&result, pending.failure_context.as_mut())
+            && combined_outcome(&[error]) == "unknown"
+        {
+            *context = context.replace(UNPROTECTED, MAYBE_UNPROTECTED);
+        }
+        if let Some(cancel) = pending.unconfirmed_cancel.take() {
+            pending.failure_context = Some(cancel.context(result.is_ok(), &host.snapshot()));
+            let mut message = message_of(&cancel.error).to_string();
+            let mut outcome = "unknown";
+            // Keeps one error's venue details, the placement's when it failed.
+            let mut details = cancel.error.clone();
+            if let Err(error) = result {
+                message = format!("{message}; {}", message_of(&error));
+                outcome = combined_outcome(&[&cancel.error, &error]);
+                details = error;
+            }
+            if !details.is_object() {
+                details = json!({});
+            }
+            details["message"] = json!(message);
+            details["outcome"] = json!(outcome);
+            result = Err(details);
+        }
         let result = match result {
             Ok(_) => {
-                let summary = if pending.failed > 0 {
-                    pending.failure_summary.as_ref().unwrap_or(&pending.success)
-                } else {
-                    &pending.success
-                };
-                let message = summary
-                    .replace(
-                        "{ids}",
-                        &pending
-                            .order_ids
-                            .as_ref()
-                            .map(|ids| ids.join(","))
-                            .unwrap_or_default(),
-                    )
-                    .replace("{ok}", &pending.succeeded.to_string())
-                    .replace("{failed}", &pending.failed.to_string());
+                let message = pending.success_message();
                 if pending.native_summary {
                     log(host, &pending.req_id, &message);
                 } else {
@@ -409,7 +538,7 @@ impl Exec {
         self.activities.context(pending.activity, &args, true, host);
         let token = self.id();
         let parallel = pending.parallel;
-        pending.current_place = matches!(method, "placeOrder" | "placeOrders");
+        pending.current_place = matches!(method, "placeOrder" | "placeOrders" | PLACE_REPLACEMENT);
         self.pending.insert(token, pending);
         if let Err(error) = host.call_scoped(token, method, args, parallel) {
             self.complete(token, Err(error), host);
@@ -451,6 +580,24 @@ impl Exec {
                     }
                 }
             }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if host.deadline_expired() {
+            self.finish_expired(
+                group.activity,
+                group.chain,
+                &group.req_id,
+                deadline::ExpiredOutcome {
+                    message: format!("The exchange confirmed {successes} swarm order(s). {failures} order(s) were not confirmed."),
+                    order_ids: ids,
+                    error: first_error,
+                    completed: failures == 0,
+                    // `error` is only the first slice's.
+                    nothing_sent: false,
+                },
+                host,
+            );
+            return;
         }
         let result = if successes > 0 {
             log(
@@ -590,6 +737,7 @@ impl Exec {
                         current_place: false,
                         native_summary: false,
                         failure_context: None,
+                        unconfirmed_cancel: None,
                     };
                     self.chains.insert(id, chain);
                     match order {
@@ -663,6 +811,7 @@ impl Exec {
                             current_place: false,
                             native_summary: false,
                             failure_context: None,
+                            unconfirmed_cancel: None,
                         };
                         self.issue(pending, "placeOrder", json!([order]), host);
                     }
@@ -688,6 +837,7 @@ impl Exec {
                         current_place: false,
                         native_summary: false,
                         failure_context: None,
+                        unconfirmed_cancel: None,
                     };
                     self.chains.insert(id, chain);
                     self.issue(pending, "placeOrders", json!([orders]), host);
@@ -728,6 +878,7 @@ impl Exec {
                         current_place: false,
                         native_summary: false,
                         failure_context: None,
+                        unconfirmed_cancel: None,
                     };
                     self.chains.insert(id, chain);
                     let mut pending = pending;
@@ -773,6 +924,7 @@ impl Exec {
                             current_place: false,
                             native_summary: matches!(method, "nuke" | "fetchOHLCV"),
                             failure_context: None,
+                            unconfirmed_cancel: None,
                         },
                     );
                     self.chains.insert(id, chain);

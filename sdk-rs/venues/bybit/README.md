@@ -237,6 +237,26 @@ keep anything written after the census went out. Frames keep master's rule: they
 update rows and never remove a leg, since a delayed frame could otherwise remove a
 newer one. A cleared leg goes when the census lands.
 
+Those times are when the ask goes out. An engine that owns its rows, which HyroTrader's
+always does (it has no frame-fed page), reads then. A HyroTrader source asked from
+outside (`RefreshOrders`) also reads at once, but starts such a snapshot no sooner than
+1 s after its previous one: HyroTrader publishes no rate limit, and a snapshot is three
+reads. Asks waiting together share one snapshot, always one started after them
+(TEAL-1061; it used to answer without reading, leaving the change to the 5 s poll).
+
+The census belongs to the engine that owns the rows. A frame-fed page engine makes no
+census itself: it emits `orders.refresh`, and its data source (the LOCAL worker or the
+hosted server) makes the read. A page-side read removed a cleared stop only until the
+source's next frame, such as the parent's own amend, put it back (TEAL-1054).
+
+Clearing a leg its parent no longer has answers `10001` "order not modified". A clean
+2xx answer of exactly that is not yet a cancel: the command waits for one read of the
+parent by id (`/v5/order/realtime`). It is done only if that shows the open parent
+without the leg. A leg still shown, a parent not open or not returned, or a failed read
+ends it `unknown`, never done (TEAL-1061). That read moves no row, on a page or a source: the same
+censuses then remove the leg, or keep it if Bybit still lists it. A clear refused because the parent is
+gone stays an error and asks for the censuses too.
+
 On Linear the amended price usually shows from its private frame. Demo,
 HyroTrader and Brazil have no reliable private order stream, so they show it one
 REST round trip after the ack, when the census lands, instead of at the ack.
@@ -368,19 +388,34 @@ do not change requests, deadlines, retry policy, pacing or writes.
 
 ## Private auth refusal without a code
 
-Bybit refuses a private-WS `auth` whose `expires` has lapsed with
-`success:false` and no code (`ret_msg` "Params Error"). An auth signed before a
-frozen page or a stalled relay arrives that way (TEALSTREET-NEXT-ERM: an iOS
-freeze held it ~20 s against a 10 s expiry). A code-less refusal is therefore
-`stream.unavailable` at warn while the existing clock read and reconnect re-auth.
-It becomes `auth.rejected` only when the read after the previous refusal answered
-with Bybit's time (each refusal consumes that read, whichever product's traffic
-was selected when it settled), or on the third code-less refusal in a row whatever
-the reads did: a failed read re-auths on the same clock, which is no evidence
-against the key, but a private stream must never go silent. An accepted auth
-resets both.
-A refusal carrying a code stays `auth.rejected` at once, with its `venueCode`.
-HyroTrader keeps its own handshake rules below.
+Bybit refuses every private-WS `auth` with `success:false` and no code, live and
+Demo alike, so its words decide (probed 2026-12-16):
+
+- "Params Error" means the `expires` lapsed. Bybit checks it before reading the
+  key, so it says nothing about the key, even on a re-auth signed on Bybit's own
+  clock. An auth signed before a frozen page or a stalled relay arrives that way
+  (TEALSTREET-NEXT-ERM: an iOS freeze held it ~20 s against a 10 s expiry;
+  TEALSTREET-NEXT-ERT: Demo pages waking from sleep). It is
+  `stream.unavailable` at warn while the clock read and reconnect re-auth. The
+  third refusal in a row is reported once at error, still as
+  `stream.unavailable`, so a stream that stays down is never silent. A key that
+  is truly bad is still refused by REST with its code (10003).
+- "API key is invalid." is `auth.rejected` at once, with kind `authInvalid` and
+  no `venueCode`.
+- Any other code-less refusal is `stream.unavailable` at warn until it becomes
+  `auth.rejected`. That happens when the read after the previous refusal answered
+  with Bybit's time (each refusal consumes that read, whichever product's traffic
+  was selected when it settled), or on the third such refusal in a row whatever
+  the reads did: a failed read re-auths on the same clock, which is no evidence
+  against the key.
+
+Each code-less refusal's event carries `authRefusal` (`lapsed`, `keyInvalid` or
+`unrecognised`), never the key or account. safe-cex tags it `auth_refusal`, so
+Sentry tells the cases apart without reading the venue's words.
+
+An accepted auth resets the count. A refusal carrying a code stays
+`auth.rejected` at once, with its `venueCode`. HyroTrader keeps its own
+handshake rules below.
 
 ## HyroTrader auth refusal during admission
 
@@ -435,6 +470,11 @@ stop path (`plan_partial_stop_amend`; TEAL-159).
 Spot keeps its own attached-leg fields, and HyroTrader keeps first-and-remainder Full legs:
 the Hyro simulator ignores `tpslMode` and still replaced the first stop with a 300 one at 0.046.
 
+A caller can ask for the opposite with `attachedStopScope: 'position'` (TEAL-644, Auto stop
+loss): the legs then go without `tpslMode`, so Bybit applies them Full and each fill replaces the
+side's one whole-position stop, and a split brackets only the first lot and the remainder, as
+HyroTrader does. Absent or `'order'` keeps the Partial legs above; spot and HyroTrader ignore it.
+
 ## Normalized stop scope (TEAL-528)
 
 Protective derivatives orders carry `extra.stopScope` as their lifetime: both
@@ -457,3 +497,22 @@ larger than the position flattened it, and in the same millisecond Bybit deactiv
 became, a Partial stop set through trading-stop and the Full `StopLoss`. A standalone
 reduce-only `Stop` survived, as did both resting limit buys, one of them still carrying its
 attached Partial stop: an unfilled entry's stop is an order attribute until it fills.
+
+## No stop-loss on an order (TEAL-963)
+
+Bybit sends an order's `stopLoss` as `""` or `"0"` when it has none. The mapper marks
+that row `OrderExtra::stop_loss_absent` (ORDERS trigger-word bit 19), and the frame
+reader publishes it as an own `stopLoss: undefined`, which Max loss per trade's venue
+read takes as "this entry has no stop" rather than "not reported". An absent field, a
+priced stop (which becomes the `__stop_loss` leg) and every HyroTrader row stay unmarked.
+The writer never sends the bit beside a stop price or a working `__stop_loss` leg: a
+clearing frame may be an older one, and only a census removes the leg. It covers Bybit linear, inverse, spot, Demo and
+the `paper` venue, which share this mapper. Web's `orderWithStopEvidence` read the same
+fact from `info.stopLoss`, which Rust rows do not carry.
+
+## HyroTrader: no causal open-orders read (TEAL-1006)
+
+`refreshes_orders` stays false for HyroTrader. It publishes no API documentation, so nothing says
+its `/v5/order/realtime` lists every conditional and position stop, or how far a read may lag a
+write. Bybit's own documentation does not speak for Hyro's simulator, which already differs from it
+in the rows above. Its snapshots keep publishing rows as before.

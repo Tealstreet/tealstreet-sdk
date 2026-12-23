@@ -1,5 +1,12 @@
 # BloFin agent notes
 
+`Options.broker_id` (TEAL-634, `extra.blofinBrokerId` through the registry) is the account's
+affiliate BrokerID. It replaces `BROKER` in the payload `brokerId` only, under the same
+`broker_attribution` gate, and only when it is 1-32 ASCII alphanumerics (`payload_broker`).
+`minted()` keeps `BROKER` as every account's client order ID prefix, and the merge guard
+reads that prefix, so never derive the prefix from `broker_id`. Pinned by
+`tests/trading.rs` and `registry/tests/blofin_broker_override.rs`.
+
 A caller client order ID on one standalone stop-loss or take-profit goes out as its `order-tpsl`
 `clientOrderId` (TEAL-550, live 2026-12-13: `orders-tpsl-pending` and the `orders-algo` channel echo
 it). A full leg that would merge with the held opposite full leg is refused `NotSent` when either carries a
@@ -11,3 +18,16 @@ offers none for a whole-position stop, which must stay free to merge. Brackets s
 The tickers channel writes `last` as last, mark and index, and records all three as observed on every
 row (`observe_ticker_fields`). Without that, a flat but live price aged past `FRESH_TICKER_MS` and
 the protective-edit guard refused the edit for want of a fresh price (the #4220 pattern).
+
+An accepted amend-tpsl is read back from `orders-tpsl-pending`; a tpsl order missing there after
+the re-reads is read once from `orders-tpsl-history` (Sentry F97). Triggered (`effective`) with the
+edit is proven; `canceled`/`order_failed` reads "no longer open"; still missing keeps "is not listed".
+BloFin's docs show amend-tpsl returning the same `tpslId`, so the read keeps the planned id.
+
+A limit move that races a fill is acked code 0, then failed on the orders channel (`amendResult` -1);
+order-detail reads `filled` at the old price (live 2026-12-16, Sentry ETG). That read ends the edit as
+"filled before BloFin applied the edit" only when the edited price/size alone differs and every
+protection field reads as stored, and never for a leg edit (it reads its entry). See README.
+
+BloFin sizes whole-position protection `-1`. Every row, TP/SL and trigger alike, lists it at amount 0, the
+amount it is placed with (TEAL-939); web knows a whole stop by that. `remaining_native` still carries the `-1`.

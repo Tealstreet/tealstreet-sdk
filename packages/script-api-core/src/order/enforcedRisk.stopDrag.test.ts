@@ -157,9 +157,8 @@ describe("stop drags in enforced risk mode: Sam's rules A and B", () => {
         expectSnapsToMaxLoss(book([whole(59_500), entry(59_800, 0.02, 59_300, 'entry')]), side, 'stop', at(58_000));
       });
 
-      // Three bracketed entries: TEAL-559's surviving-Partial scopes and TEAL-587's flat that drops every bracket list
-      // more worlds than one search budget walks, so the snap stops 0.4 short (a closer stop); a larger budget lands on
-      // master's tick. The farther-tick refusal stopped holding at the TEAL-559 merge of #4302.
+      // Three bracketed entries: with a surviving Partial (TEAL-559) the search's budget runs out one tick short, at
+      // 59,206.1 long and 60,791.8 short rather than 59,206 and 60,791.9: a closer stop.
       it('a whole stop beside scaled entries', () => {
         expectSnapsToMaxLoss(book([whole(59_500), ...scaled(59_400)]), side, 'stop', at(58_000), true, false);
       });
