@@ -59,8 +59,8 @@ function buildProject(): string {
     'src/main.ts',
     `import { connect } from './trading';
 const report = (result: object) => fetch('/result', { method: 'POST', body: JSON.stringify(result) });
-const { url, token, wallet, agentKey } = await (await fetch('/account')).json();
-connect({ url, getToken: async () => token, wallet, agentKey }).then(
+const { url, token, ...keys } = await (await fetch('/account')).json();
+connect({ url, getToken: async () => token, ...keys }).then(
   ({ exchange }) => report({ markets: exchange.store.markets.map((market) => market.symbol) }),
   (error: unknown) => report({ error: String(error) }),
 );
@@ -125,7 +125,8 @@ function answerJoin(socket: WebSocket, received: string[]): Promise<void> {
       const { t, d } = JSON.parse(raw);
       if (t === 'init') {
         assert.equal(d.exchangeName, 'hyperliquid');
-        assert.equal(d.key, wallet);
+        assert.equal(d.applicationId, wallet);
+        assert.equal(d.key, agent.address);
         assert.equal(d.hyperliquidSignerAddress, agent.address, 'the client did not send its signer address');
         const { accountName, instanceId } = d;
         const sign = (id: string, toSign: string, outputFormat: string) =>
@@ -133,7 +134,7 @@ function answerJoin(socket: WebSocket, received: string[]): Promise<void> {
             ...{ type: 'ws-auth', exchangeName: 'hyperliquid', accountName, instanceId, id },
             wsAuth: { toSign, outputFormat },
           });
-        sign('address', wallet, 'hyperliquid-address');
+        sign('address', agent.address, 'hyperliquid-address');
         sign('cancel', JSON.stringify(statement), 'hyperliquid-l1');
         const markets: Market[] = [{ ...createMockMarket(), id: 'BTC', symbol: 'BTC' }];
         const data = Buffer.from(consumerFrame({ markets })).toString('base64');
@@ -171,7 +172,7 @@ async function runInChrome(site: string): Promise<void> {
       response.end();
     } else if (name === '/account') {
       const url = `ws://127.0.0.1:${(http.address() as AddressInfo).port}/account`;
-      response.end(JSON.stringify({ url, token, wallet, agentKey: agent.privateKey }));
+      response.end(JSON.stringify({ url, token, wallet, apiWallet: agent.address, apiWalletKey: agent.privateKey }));
     } else {
       const file = path.join(site, name === '/' ? 'index.html' : path.normalize(name));
       const found = existsSync(file);
@@ -204,7 +205,7 @@ async function runInChrome(site: string): Promise<void> {
   try {
     const [outcome] = await Promise.race([Promise.all([result, joined]), failed]);
     assert.deepEqual(outcome, { markets: ['BTC'] });
-    assert(!received.join().includes(agent.privateKey.slice(2)), 'the agent key left the page');
+    assert(!received.join().includes(agent.privateKey.slice(2)), 'the private key left the page');
   } catch (error) {
     console.error(log.split('\n').filter((line) => line.includes('CONSOLE')).join('\n'));
     throw error;

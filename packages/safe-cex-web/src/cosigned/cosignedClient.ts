@@ -313,6 +313,9 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
     if (refusesCosignedInit(exchangeName)) throw new Error(`${exchangeName} cannot run COSIGNED`);
     if (options.signingMode === 'delegated') throw new Error('A DELEGATED account does not sign in this page');
     if (!options.key || !options.secret) throw new Error('A COSIGNED account needs its key and secret in this page');
+    // The server would join, and orders would go out, but it could not say whose balance and orders to send back.
+    if (/^hyperliquid(spot)?$/.test(exchangeName) && !options.applicationId && !options.vault)
+      throw new Error('A Hyperliquid account needs the wallet that holds its funds in `applicationId`');
     if (accounts.has(accountName) || adding.has(accountName)) throw new Error(`${accountName} is already added`);
     adding.add(accountName);
     let exchange: BaseExchange;
