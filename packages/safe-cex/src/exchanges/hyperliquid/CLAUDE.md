@@ -725,7 +725,7 @@ Private diagnostics should include outbound user/order subscription frames and i
 | ------------------ | ----------------------------------------------------------- | --------------------------------------------------------- |
 | `Limit`            | `{ limit: { tif: "Gtc" } }`                                 | `na`                                                      |
 | `Limit` (PostOnly) | `{ limit: { tif: "Alo" } }`                                 | `na`                                                      |
-| `Market`           | `{ limit: { tif: "Gtc" } }` with 5% slippage price          | `na`                                                      |
+| `Market`           | `{ limit: { tif: "Ioc" } }` with 5% slippage price          | `na`                                                      |
 | `TakeProfit`       | `{ trigger: { isMarket: true, tpsl: "tp", triggerPx: X } }` | `positionTpsl` (full close, sz=0) or `na` (partial, sz>0) |
 | `StopLoss`         | `{ trigger: { isMarket: true, tpsl: "sl", triggerPx: X } }` | `positionTpsl` (full close, sz=0) or `na` (partial, sz>0) |
 | Limit/Market+TP/SL | Combined wires (market entries too since AGT-117)           | `normalTpsl`                                              |
@@ -931,7 +931,7 @@ instead of waiting until REST actually stops returning the order.
 
 ### Market Order Implementation
 
-Market orders are sent as `Gtc` limit orders at 5% above/below mark price (or last price if mark unavailable). Mark price is preferred over last price to avoid "price too far from oracle" errors, especially for HIP-3 markets with thin liquidity. Reference: `HyperliquidExchange.placeOrder`.
+Market orders are sent as `Ioc` limit orders at 5% above/below mark price (or last price if mark unavailable). The venue cancels whatever does not fill, so nothing rests (TEAL-1057); a partial fill emits a `'warning'`. Mark price is preferred over last price to avoid "price too far from oracle" errors, especially for HIP-3 markets with thin liquidity. Reference: `HyperliquidExchange.placeOrder`.
 
 ### Order Wire Format
 
@@ -1115,7 +1115,15 @@ the standalone `spot` mode is unchanged. Every per-order decision reads
   tracked (`tracks_spot_holdings`: unified/portfolio or spot enabled).
 - **Balance**: standard accounts keep perp-only totals; holdings publish as
   coin balances valued by the TS `getSpotCollateralMarkPrice` ladder, written
-  only when the valuation changes.
+  only when the valuation changes. Each coin's `total/used/free` publishes, in both
+  account modes, at `balance.info.spotCollateralCurrencies`, keyed by venue token name
+  (`UBTC`), and is what sizes spot orders (TEAL-1013). `free` is `total - hold`. In
+  unified/portfolio mode collateral also backs perps, so there it is the lower of that and the coin's
+  `tokenToAvailableAfterMaintenance`; a coin the venue does not list keeps `total - hold`. Without
+  token 0 (USDC) the list was not reported, as on the bootstrap REST read, and every coin's `free` is
+  absent (unknown). The venue figure alone ignores USDC held by resting spot buys, so it must never be
+  used by itself. Never publish it as
+  `balance.currencies`: `getBalanceSlice` would size perps from the spot USDC row.
 - **Orders and fills**: spot rows from `frontendOpenOrders`/`orderUpdates` are
   kept. Cancels use the spot asset id (10000 + index). A spot fill emits a fill
   event and refreshes holdings, never a position.
@@ -1412,7 +1420,7 @@ Entries expire after 60 seconds.
 3. **Balance scoping depends on account abstraction mode**: `clearinghouseState` with `dex` returns dex-specific margin only. In `unifiedAccount`/`portfolioMargin`, all collateral and holds are in spot state: use the current `spotState` WS channel, not the rejected `spotClearinghouseState` WS channel. Token 0 `tokenToAvailableAfterMaintenance` is authoritative free USDC; only responses without it fall back to core margin plus spot-hold reconstruction. Keep `currencies.USDC` as the aggregate margin slice for sizing; raw spot slices belong under `balance.info.spotCollateralCurrencies`.
 4. **`activeAssetData` not available for HIP-3**: Only subscribes for core perp markets (channel limit concern). HIP-3 leverage defaults until WS delivers.
 5. **Case-insensitive coin names**: HIP-3 API may return coin names with inconsistent casing. All lookups fall back to `marketsLowerCaseMap`.
-6. **Market orders have no IOC**: Sent as GTC limit at 5% slippage from mark price.
+6. **Market orders are IOC limits**: The venue has no market type; they go at 5% slippage from mark price and never rest.
 7. **TP/SL update is cancel+replace**: No in-place modification supported. Dead order tracking (`_deadOrders` Set) prevents the cancelled order from reappearing via stale WS messages.
 8. **120s periodic position REST**: Safety net for HIP-3 positions; likely redundant with WS but kept for reliability.
 9. **TP/SL type re-evaluation on update**: When dragging a TP/SL order past the current market price, the order type switches (TP to SL or vice versa) to prevent accidental position closure.

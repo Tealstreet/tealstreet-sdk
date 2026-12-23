@@ -204,6 +204,9 @@ Cancelling one leg of a TP/SL order puts its other leg back as a new order. When
 definitely refuses that order's cancel row, even under envelope `0`, the order still rests,
 so its put-back is dropped, settled `NotSent`, and the command fails (TEAL-892). Put-backs
 for confirmed rows still go. An unknown row is not a refusal: it halts the job as unknown.
+A reply that misses, repeats or misnames a row proves none of its refusals, so those rows
+settle Unknown too (TEAL-994). In a cancel, a put-back that never left reads "The other TP/SL
+orders for X were not placed again", since "the orders" would read as the cancelled ones.
 Two cases keep master's put-back even after a refusal, since a duplicate beats no stop: an
 accepted `amend-tpsl` whose read-back does not show the kept leg, and a `PlaceOrders` merge,
 whose one row also carries the caller's new leg.
@@ -226,7 +229,13 @@ batches stop on a non-success row message; TP/SL children and normal/TP-SL
 cancels continue after definite row refusals under envelope `0`. Trigger row
 failures and failing envelopes stop. A TP/SL row refused under envelope `0` (code
 `102014`, `tpslId:"0"`) still lets the rest go, then fails the command with BloFin's
-reason instead of an empty success (TEAL-954). A put-back definitely refused (a row under
+reason instead of an empty success (TEAL-954). On `order-tpsl`, an exact
+`102114` in an HTTP success reply to a size `-1` placement proves a duplicate
+refusal only when there is no acceptance evidence or conflicting row identity
+(TEAL-969). A TP/SL placement acknowledgement requires the exact submitted
+`clientOrderId`. A partial-success batch retains each confirmed, correlated
+placement in the journal, even if another row has no usable order ID.
+A put-back definitely refused (a row under
 envelope `0`, an error envelope or HTTP refusal, or refused before release) after BloFin
 cancelled its held leg leaves that leg gone unless another accepted put-back carried it.
 Every definite terminal then keeps its account, adds the gone note once and marks the error
@@ -294,6 +303,11 @@ any row. Internal, blank, unlisted and rate-limit error envelopes make every row
 Unknown, even a matching refusal, acceptance or already-gone row. They apply no
 row acknowledgement to the Store and cannot authorize put-back or replacement.
 Success code `0` and aggregate status codes `1`/`2` retain their row semantics.
+Normal placement batches attribute rows by exact `clientOrderId`. Confirmed
+rows survive shortened or reordered replies, and unmatched requests stay Unknown.
+Repeated acknowledgements for one placement keep its ID once. Conflicting rows
+for one client ID leave that placement Unknown. Unattributed rows make the batch
+Unknown and stop serial dispatch while keeping confirmed placements.
 An uncertain error envelope emits one `order.outcome_unknown` event alongside
 the existing logical child-failure report and its per-element journal.
 

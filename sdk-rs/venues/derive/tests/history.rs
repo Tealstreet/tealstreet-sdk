@@ -49,12 +49,12 @@ impl Harness {
             r#"{"result":{"tickers":{"ETH-PERP":{"t":1796221963877,"b":"2999","a":"3001","M":"3000","I":"3000","f":"0.0000125","minp":"2940","maxp":"3060","stats":{"p":"0.01"}}}}}"#,
         );
         h.reply(
-            "/private/get_subaccount",
-            r#"{"result":{"subaccount_id":9,"subaccount_value":"10000","initial_margin":"8000","positions":[],"open_orders":[]}}"#,
-        );
-        h.reply(
             "/private/get_trigger_orders",
             r#"{"result":{"subaccount_id":9,"orders":[]}}"#,
+        );
+        h.reply(
+            "/private/get_subaccount",
+            r#"{"result":{"subaccount_id":9,"subaccount_value":"10000","initial_margin":"8000","positions":[],"open_orders":[]}}"#,
         );
         h
     }

@@ -560,41 +560,60 @@ describe('a public read waiting on a tunnel that is failing', () => {
     }
   });
 
-  it('fails a public read whose only fallback is a direct route, sending nothing', async () => {
-    vi.useFakeTimers();
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    try {
-      tunnelSocket.open = false;
-      const { raw, dispatched } = rawTransport();
-      const route = createEngineTransport(
-        'binance',
-        { key: 'fixture-key', secret: 'fixture-secret', transport: tealstreetTransport, tealstreetTunnel: true },
-        raw,
-      );
-      const preparing = Promise.resolve(
-        route.prepareHttp!({
-          ...instruments(17),
-          url: 'https://fapi.binance.com/fapi/v1/exchangeInfo',
-          timeoutMs: 90_000,
-        }),
-      );
-      const outcome = preparing.then(
-        () => 'prepared',
-        (reason: Error) => reason.message,
-      );
-      await vi.advanceTimersByTimeAsync(31_000);
-      expect(await outcome).toMatch(/timed out/);
-      expect(raw.prepareHttp, 'Binance Futures public reads resolve direct, not to the proxy').not.toHaveBeenCalled();
-      expect(dispatched).toHaveLength(0);
-      expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('moves to the HTTP proxy'));
-      route.dispose!();
-    } finally {
-      warn.mockRestore();
-      error.mockRestore();
-      vi.useRealTimers();
-    }
-  });
+  // TEAL-982 (TEALSTREET-NEXT-F2S, F3A): Binance public reads resolve direct (Futures) or to the
+  // public CORS proxy (Spot) on every other path, so the reroute found no fleet route and the market
+  // list failed at the cap with about 59 s of its 90 s left. The tunnel egresses from the same fleet.
+  // These replace TEAL-819's pinned Binance Futures "only fallback is a direct route" and Binance
+  // Spot "public CORS proxy, not the fleet" refusals; non-GET and orderWrite refusals stay below.
+  it.each([
+    { exchange: 'binance', url: 'https://fapi.binance.com/fapi/v1/exchangeInfo', stage: 'authReply', open: true },
+    { exchange: 'binance', url: 'https://fapi.binance.com/fapi/v1/exchangeInfo', stage: 'connect', open: false },
+    { exchange: 'binanceinverse', url: 'https://dapi.binance.com/dapi/v1/exchangeInfo', stage: 'connect', open: false },
+    { exchange: 'binancespot', url: 'https://api.binance.com/api/v3/exchangeInfo', stage: 'connect', open: false },
+  ] as const)(
+    'moves the $exchange market list to the HTTP proxy when readiness runs out at $stage',
+    async ({ exchange, url, open }) => {
+      vi.useFakeTimers();
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+      try {
+        tunnelSocket.open = open;
+        tunnelSocket.auth = 'Unknown';
+        const { raw, dispatched } = rawTransport();
+        const failures: string[] = [];
+        const route = createEngineTransport(
+          exchange,
+          { key: 'fixture-key', secret: 'fixture-secret', transport: tealstreetTransport, tealstreetTunnel: true },
+          raw,
+          undefined,
+          (message) => failures.push(message),
+        );
+        const original = { ...instruments(17), url, timeoutMs: 90_000 };
+        const preparing = Promise.resolve(route.prepareHttp!(original));
+        const state = settled(preparing);
+        await vi.advanceTimersByTimeAsync(29_000);
+        expect(state.done, 'readiness keeps its 30 s cap').toBe(false);
+        await vi.advanceTimersByTimeAsync(1_100);
+        const prepared = await preparing;
+        await prepared.bind(original).dispatch();
+        expect(tunnelSent()).toHaveLength(0);
+        expect(dispatched.map((request) => request.url)).toEqual([`${PROXY}${url}`]);
+        expect(dispatched[0].headers['Tealstreet-Authorization'] ?? dispatched[0].headers.Authorization).toBe(
+          'Bearer proxy-fixture',
+        );
+        expect(vi.mocked(raw.prepareHttp!).mock.calls[0][0].timeoutMs).toBeLessThanOrEqual(60_000);
+        expect(failures, 'a recovered read is not a relay failure').toEqual([]);
+        expect(warn).toHaveBeenCalledWith(expect.stringMatching(/moves to the HTTP proxy$/));
+        route.dispose!();
+      } finally {
+        warn.mockRestore();
+        error.mockRestore();
+        log.mockRestore();
+        vi.useRealTimers();
+      }
+    },
+  );
 
   /** Runs `body` with fake timers and quiet consoles; a readiness-stuck tunnel socket by default. */
   const stuckTunnel = async (body: (warn: ReturnType<typeof vi.spyOn>) => Promise<void>) => {
@@ -611,7 +630,7 @@ describe('a public read waiting on a tunnel that is failing', () => {
     }
   };
   const expectRefusedAtCap = async (
-    exchange: 'bybitdemo' | 'binancespot',
+    exchange: 'bybitdemo',
     packet: ReturnType<typeof demoInstruments> & { requestClass?: string },
   ) => {
     const { raw, dispatched } = rawTransport();
@@ -630,15 +649,6 @@ describe('a public read waiting on a tunnel that is failing', () => {
     expect(dispatched).toHaveLength(0);
     route.dispose!();
   };
-
-  it('fails a Binance Spot public read whose proxy route is the public CORS proxy, not the fleet', () =>
-    stuckTunnel(async (warn) => {
-      await expectRefusedAtCap('binancespot', {
-        ...demoInstruments(18),
-        url: 'https://api.binance.com/api/v3/exchangeInfo',
-      });
-      expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('moves to the HTTP proxy'));
-    }));
 
   it.each([
     { label: 'a POST', method: 'POST', requestClass: undefined },

@@ -475,6 +475,8 @@ impl BybitLinear {
         }
         page.classifications
             .insert(market.symbol.clone(), classification_from_wire(&row));
+        self.min_order_value
+            .insert(market.symbol.clone(), min_order_value(&row));
         if !self.variant.is_spot()
             && let Some(caps) = OrderCaps::from_wire(&row)
         {

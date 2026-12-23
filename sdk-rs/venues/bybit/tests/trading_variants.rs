@@ -8772,3 +8772,31 @@ fn a_clearing_frame_leaves_the_leg_for_the_census() {
     answer_order_census(&mut h, &resting_o1("100", r#","stopLoss":"""#));
     assert!(h.engine.store().order("o1__stop_loss").is_none());
 }
+
+/// TEAL-1015: a released cancel the host refused before its send is not sent, though its
+/// error still names the row that stopped it.
+#[test]
+fn a_released_cancel_that_never_left_the_host_is_not_sent() {
+    let mut h = ready(Variant::Linear);
+    h.message(
+        "/v5/private",
+        r#"{"topic":"order","data":[{"category":"linear","symbol":"BTCUSDT","orderId":"old","positionIdx":0,"orderType":"Market","stopOrderType":"StopLoss","tpslMode":"Full","createType":"CreateByStopLoss","side":"Sell","orderStatus":"Untriggered","price":"0","qty":"0","cumExecQty":"0","leavesQty":"0","triggerPrice":"90","triggerBy":"MarkPrice","reduceOnly":true,"closeOnTrigger":true}]}"#,
+    );
+    h.command(Command::CancelOrders {
+        command: 91,
+        ids: vec!["old".into()],
+    });
+    let cancel = h.take("/v5/order/cancel");
+    h.engine.http_not_sent(
+        h.now,
+        cancel.id,
+        safe_cex_engine::request_context::Error::Revoked,
+        safe_cex_engine::VenueError::new("refused before send"),
+    );
+    h.advance(1.);
+    assert_eq!(outcome(&h, 91), Some(safe_cex_engine::Outcome::NotSent));
+    let partial = applied_failure(&h, 91).partial.as_ref().expect("counts");
+    assert!(partial.order_ids.is_empty(), "no order is claimed");
+    assert_eq!((partial.total, partial.failed_index), (Some(1), Some(0)));
+    assert!(!h.has_request("/v5/order/cancel"), "never sent again");
+}

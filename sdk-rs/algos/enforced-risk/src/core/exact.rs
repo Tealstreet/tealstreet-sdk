@@ -650,14 +650,6 @@ pub(crate) fn exact_venue_worlds(
             {
                 return None;
             }
-            if book
-                .known_stops_of
-                .as_ref()
-                .and_then(|of| of(order))
-                .is_some_and(|known| !known.is_empty())
-            {
-                return None;
-            }
             let reserved = book.bracket_stop_of.as_ref().and_then(|of| of(order));
             let row_stop = valid_or_undefined(order.stop_loss);
             // the venue holds one bracket the gate can name, or surely none
@@ -679,6 +671,15 @@ pub(crate) fn exact_venue_worlds(
                     Some(reserved)
                 }
             };
+            // Identical bracket evidence is not an alternate stop.
+            if book
+                .known_stops_of
+                .as_ref()
+                .and_then(|of| of(order))
+                .is_some_and(|known| known.iter().any(|stop| Some(*stop) != bracket))
+            {
+                return None;
+            }
             if bracket.is_some_and(|bracket| !after(bracket, order.price)) {
                 return None;
             }
