@@ -32,8 +32,12 @@ await exchange.placeOrder(order);
   the agent's address, which the server requires, and sends that. The agent key stays in the page.
 - `ready` rejects if the server refuses the account. The same message arrives as an `error` event.
 - One client per page. Add every account to it; `close()` ends their sessions on the server.
-- A dropped connection resumes the same session if it returns within 60 seconds. After that the
-  server disposes of the account and stops its algos; the client registers it again on reconnect.
+- A dropped connection resumes the same session if it returns within 60 seconds of the server
+  noticing the drop, which can itself take about 30 seconds. After that the server disposes of the
+  account and stops its algos; the client registers it again on reconnect.
+- An account removed while disconnected is stopped on the server as soon as the session resumes. An
+  account another device or tab still runs keeps running. `close()` while disconnected cannot reach
+  the server, which then stops the accounts itself when those 60 seconds run out.
 - The newest client to register an account signs for it. An unanswered signing request fails on
   the server after 15 seconds.
 - A command for the server made while disconnected is reported as not sent, never queued.
