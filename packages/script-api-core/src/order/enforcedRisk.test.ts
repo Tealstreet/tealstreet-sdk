@@ -16506,6 +16506,72 @@ describe('TEAL-801: sends landing late, after price crossed their level', () => 
     });
   }
 
+  // Landing fixtures from #4396, replayed on this oracle: long 1 @ 100, whole stop 70 -> 85, a send for 0.5 in flight.
+  for (const side of [LONG, SHORT]) {
+    const isLong = side === LONG;
+    const at = (price: number) => (isLong ? price : 200 - price);
+    for (const { name, price, marketFilled, own, fallback, losses } of [
+      // losses are [before, after] the edit, landing in time, between the two triggers, and past both
+      { name: 'limit', price: 90, marketFilled: false, losses: [[40, 17.5], [40, Infinity], [Infinity, Infinity]] },
+      { name: 'limit', price: 90, marketFilled: false, fallback: 20, losses: [[40, 17.5], [40, 50], [65, 50]] },
+      { name: 'limit', price: 90, marketFilled: false, own: 60, losses: [[40, 17.5], [40, 30], [45, 30]] },
+      { name: 'market', price: 100, marketFilled: true, losses: [[45, 22.5], [45, Infinity], [Infinity, Infinity]] },
+      { name: 'market', price: 100, marketFilled: true, fallback: 20, losses: [[45, 22.5], [45, 55], [70, 55]] },
+      { name: 'market', price: 100, marketFilled: true, own: 60, losses: [[45, 22.5], [45, 35], [50, 35]] },
+    ] as { name: string; price: number; marketFilled: boolean; own?: number; fallback?: number; losses: number[][] }[]) {
+      const protection = own ? 'its own stop' : fallback ? 'a standing fallback stop' : 'no other stop';
+      it(`${side}: a ${name} send with ${protection} can miss the closer stop, never raising the worst landing`, () => {
+        const loss = (stop: number, landing: number) =>
+          walkVenue({
+            isLong,
+            fee: 0,
+            buffer: 0,
+            held: [{ id: 'held', size: 1, price: 100 }],
+            stops: [stop, ...(fallback ? [fallback] : [])].map((trigger) => ({
+              price: at(trigger),
+              exit: at(trigger),
+              size: 'whole',
+            })),
+            entries: [
+              { id: 'send', size: 0.5, price: at(price), at: at(landing), ...(own ? { bracket: at(own) } : {}) },
+            ],
+            mode: 'perOrder',
+            partial: 0.5,
+          }).loss;
+        const landed = [price, 80, 60].map((landing) => [loss(70, landing), loss(85, landing)]);
+        expect(landed).toEqual(losses);
+        // stopless, the landing between the triggers loses more after the edit; with its own stop none does
+        expect(landed[1][1] > landed[1][0]).toBe(own === undefined);
+        const worst = (i: number) => Math.max(...landed.map((pair) => pair[i]));
+        expect(worst(1)).toBeLessThanOrEqual(worst(0));
+
+        const book = enforcedRiskBook({
+          market,
+          bufferBps: 0,
+          referencePrice: 100,
+          maxLoss: { kind: 'amount', value: 100 },
+          positions: [openPosition(side, 1, 100, market)],
+          orders: [
+            stopOrder(side, at(70), 0, { id: 'edit' }),
+            ...(fallback ? [stopOrder(side, at(fallback), 0, { id: 'fallback' })] : []),
+          ],
+          extraEntries: [
+            {
+              id: 'send',
+              side: isLong ? OrderSide.Buy : OrderSide.Sell,
+              price: at(price),
+              nativeSize: 0.5,
+              marketFilled,
+              stop: own ? at(own) : null,
+            },
+          ],
+        });
+        const edit = { orderId: 'edit', fromPrice: at(70), toPrice: at(85), reduceOnly: true };
+        for (const mode of ['refuse', 'snap'] as const) expect(decideStopEdit(book, side, edit, mode).kind).toBe('allow');
+      });
+    }
+  }
+
   // Long-space books mirrored by `at`; every size is one indivisible lot or two.
   const generate = (run: number, seed: number) => {
     const random = seededRandom(run + seed);
