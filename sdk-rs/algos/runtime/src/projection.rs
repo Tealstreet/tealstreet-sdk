@@ -35,6 +35,14 @@ pub struct Snapshot {
     pub mark: ReadMark,
 }
 
+/// How far an algo store has read the engine's, opaque to the algos.
+#[derive(Clone, Copy, Debug)]
+pub struct EngineRead {
+    mark: ReadMark,
+    /// Held tickers with a NaN, which never compare equal.
+    unequal_tickers: usize,
+}
+
 /// The markets and what is derived from them.
 pub struct Catalogue {
     pub markets: Vec<Market>,
@@ -52,9 +60,9 @@ pub struct Catalogue {
 pub fn project(
     store: &safe_cex_engine::Store,
     minimum: &dyn Fn(&Market, OrderType) -> OrderMinimum,
-    since: Option<ReadMark>,
+    since: Option<EngineRead>,
 ) -> Snapshot {
-    let (all_tickers, tickers) = store.tickers_since(since);
+    let (all_tickers, tickers) = store.tickers_since(since.map(|read| read.mark));
     Snapshot {
         orders: store.orders().to_vec(),
         #[cfg(not(target_arch = "wasm32"))]
@@ -63,7 +71,7 @@ pub fn project(
         tickers,
         all_tickers,
         catalogue: since
-            .is_none_or(|mark| store.catalogue_changed_since(mark))
+            .is_none_or(|read| store.catalogue_changed_since(read.mark))
             .then(|| Catalogue {
                 markets: store.markets().to_vec(),
                 #[cfg(feature = "product-semantics")]
@@ -110,7 +118,13 @@ pub fn apply(
     let orders = store.orders != snapshot.orders;
     let orders_read = store.account_orders_read_at != snapshot.account_orders_read_at;
     let positions = store.positions != snapshot.positions;
-    let tickers = apply_tickers(store, snapshot.tickers, snapshot.all_tickers);
+    let mut unequal_tickers = store.engine_read.map_or(0, |read| read.unequal_tickers);
+    let tickers = apply_tickers(
+        store,
+        snapshot.tickers,
+        snapshot.all_tickers,
+        &mut unequal_tickers,
+    );
     if orders {
         store.update_ids.orders += 1;
     }
@@ -128,7 +142,10 @@ pub fn apply(
         apply_catalogue(store, catalogue);
     }
     store.coins = snapshot.coins;
-    store.engine_read = Some(snapshot.mark);
+    store.engine_read = Some(EngineRead {
+        mark: snapshot.mark,
+        unequal_tickers,
+    });
     store.loaded = Some(snapshot.loaded);
     if snapshot.loaded.balance {
         store.balance = Some(snapshot.balance);
@@ -148,29 +165,34 @@ pub fn apply(
 }
 
 /// Whether any ticker differs from the last read. `all`: `rows` are the whole table.
-fn apply_tickers(store: &mut AlgoStore, rows: Vec<Ticker>, all: bool) -> bool {
+fn apply_tickers(
+    store: &mut AlgoStore,
+    rows: Vec<Ticker>,
+    all: bool,
+    unequal_tickers: &mut usize,
+) -> bool {
     // A row holding NaN equals nothing, itself included, so it counts as a
     // change on every read, as comparing the whole tables would find.
     let unequal = |ticker: &Ticker| usize::from(PartialEq::ne(ticker, ticker));
     let mut replaced = HashMap::new();
     if all {
         replaced = std::mem::take(&mut store.tickers);
-        store.unequal_tickers = 0;
+        *unequal_tickers = 0;
     }
     let mut changed = false;
     for row in rows {
-        store.unequal_tickers += unequal(&row);
+        *unequal_tickers += unequal(&row);
         let held = if all {
             replaced.remove(&row.symbol)
         } else {
             let held = store.tickers.remove(&row.symbol);
-            store.unequal_tickers -= held.as_ref().map_or(0, unequal);
+            *unequal_tickers -= held.as_ref().map_or(0, unequal);
             held
         };
         changed |= held.as_ref() != Some(&row);
         store.tickers.insert(row.symbol.clone(), row);
     }
-    changed || !replaced.is_empty() || store.unequal_tickers > 0
+    changed || !replaced.is_empty() || *unequal_tickers > 0
 }
 
 fn apply_catalogue(store: &mut AlgoStore, catalogue: Catalogue) {
@@ -235,7 +257,8 @@ mod tests {
         );
         #[cfg(feature = "product-semantics")]
         assert_eq!(store.option_symbols, whole.option_symbols);
-        assert_eq!(store.unequal_tickers, whole.unequal_tickers);
+        let unequal = |store: &AlgoStore| store.engine_read.unwrap().unequal_tickers;
+        assert_eq!(unequal(store), unequal(&whole));
         change
     }
 
