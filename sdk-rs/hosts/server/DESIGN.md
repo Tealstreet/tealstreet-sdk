@@ -1939,7 +1939,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   settles again when a maintaining client was held since (2 s from the answer) and otherwise
   replans at once, on the newer revision when one was delivered (#4464 second review).
   A failed move is tried again without a frame, 2 s after the first failure and doubling to 60 s
-  (`Event::RetryAfter`, TEAL-1049), unless the side already has a recheck due.
+  (`Event::RetryAfter`, TEAL-1049), whatever other recheck the side has due. A trade that closes ends
+  the wait.
   A request already claimed may still reach the wire. On a venue whose command writes the engine
   cannot fence (`Venue::fences_command_writes` false: coinbase, grvt, kraken, kucoin, mexc,
   orderly, paradex, phemex, polymarket, woo) every resident write is refused `notSent`, so the

@@ -342,6 +342,7 @@ enum Step {
 enum Timer {
     Debounce,
     Recheck(String),
+    Retry(String),
 }
 
 /// The web host's scheduling around `host/` as the oracle's fake clock runs it: a frame schedules the
@@ -462,7 +463,7 @@ impl Replay {
             self.now = due;
             match timer {
                 Timer::Debounce => self.round(),
-                Timer::Recheck(_) => self.schedule(),
+                Timer::Recheck(_) | Timer::Retry(_) => self.schedule(),
             }
         }
         self.now = limit;
@@ -566,15 +567,17 @@ impl Replay {
                     self.add_timer(self.now + delay_ms + 100.0, Timer::Recheck(k));
                 }
                 Event::RetryAfter { k, delay_ms } => {
-                    let timer = Timer::Recheck(k);
-                    if !self.timers.iter().any(|(_, _, set)| *set == timer) {
-                        self.add_timer(self.now + delay_ms + 100.0, timer);
+                    let retry = Timer::Retry(k);
+                    if !self.timers.iter().any(|(_, _, timer)| *timer == retry) {
+                        self.add_timer(self.now + delay_ms + 100.0, retry);
                     }
                 }
-                Event::CancelRecheck { k } => {
-                    self.timers
-                        .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone()));
-                }
+                Event::CancelRetry { k } => self
+                    .timers
+                    .retain(|(_, _, timer)| *timer != Timer::Retry(k.clone())),
+                Event::CancelRecheck { k } => self
+                    .timers
+                    .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone())),
                 Event::ClearWarning { .. } | Event::NearLiquidation { .. } | Event::Record(_) => {}
             }
         }

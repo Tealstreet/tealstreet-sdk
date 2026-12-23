@@ -1077,7 +1077,7 @@ fn with_two_own_stops(world: &World) {
     }
 }
 
-// TEAL-1049: a refused move is due again on its own; a recheck the side already has is kept
+// TEAL-1049: a refused move is due again on its own, and a retry already due stays when it was
 #[tokio::test]
 async fn a_refused_move_is_retried_without_a_frame() {
     let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
@@ -1099,7 +1099,54 @@ async fn a_refused_move_is_retried_without_a_frame() {
     assert_eq!(due(&world), vec![1_002_100.0]);
     world.resident.round(true).await;
     assert_eq!(due(&world), vec![1_002_100.0]);
+    // the trade closes: its retry goes with it
+    {
+        let mut store = world.venue.store.borrow_mut();
+        store.orders.clear();
+        store.positions.clear();
+    }
+    world.resident.round(true).await;
+    assert!(due(&world).is_empty());
     executor::set_current(previous);
+}
+
+// TEAL-1049: the side's other recheck (a refused first stop's, up to 180 s) neither delays a retry nor is lost
+#[tokio::test]
+async fn a_long_recheck_never_holds_back_a_moves_retry() {
+    let mut world = world();
+    let after = |event: Event, world: &mut World| world.resident.on_event(event, 0.0);
+    let k = || "k".to_owned();
+    let mut due = Vec::new();
+    for retry_first in [false, true] {
+        world.resident.rechecks.clear();
+        let mut events = vec![
+            Event::RecheckAfter {
+                k: k(),
+                delay_ms: 180_000.0,
+            },
+            Event::RetryAfter {
+                k: k(),
+                delay_ms: 2_000.0,
+            },
+        ];
+        if retry_first {
+            events.reverse();
+        }
+        for event in events {
+            after(event, &mut world);
+        }
+        due.push(
+            world
+                .resident
+                .rechecks
+                .values()
+                .copied()
+                .fold(f64::INFINITY, f64::min),
+        );
+        after(Event::CancelRetry { k: k() }, &mut world);
+        assert_eq!(world.resident.rechecks.get("k"), Some(&180_100.0));
+    }
+    assert_eq!(due, vec![2_100.0, 2_100.0]);
 }
 
 #[tokio::test]
