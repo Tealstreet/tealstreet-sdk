@@ -1077,6 +1077,31 @@ fn with_two_own_stops(world: &World) {
     }
 }
 
+// TEAL-1049: a refused move is due again on its own; a recheck the side already has is kept
+#[tokio::test]
+async fn a_refused_move_is_retried_without_a_frame() {
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = executor::set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    with_two_own_stops(&world);
+    *world.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Rejected), &[]))));
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    let due = |world: &World| {
+        world
+            .resident
+            .rechecks
+            .values()
+            .copied()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(due(&world), vec![1_002_100.0]);
+    world.resident.round(true).await;
+    assert_eq!(due(&world), vec![1_002_100.0]);
+    executor::set_current(previous);
+}
+
 #[tokio::test]
 async fn a_client_attaching_mid_round_stops_the_rest_of_it() {
     let mut control = world();

@@ -263,18 +263,17 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
             ))
         }
         "web.decideOpening" => {
-            let state = seeded_state();
+            let mut state = seeded_state();
             let name = exchange();
             let candidate: Candidate = input.get("candidate").read();
             let mode: GateMode = input.get("gateMode").read();
             let options = OpeningOptions {
-                preview: input.get("preview").is_true(),
                 account: ACCOUNT,
                 exchange_name: input.get("withExchange").is_true().then_some(name.as_str()),
             };
             let positions = positions_of(input.get("book").get("positions"));
             match decide_enforced_risk_opening(
-                &state,
+                &mut state,
                 &book::build_for_legacy_auto_stop(input.get("book")),
                 &candidate,
                 mode,
@@ -566,6 +565,12 @@ impl Replay {
                     self.timers
                         .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone()));
                     self.add_timer(self.now + delay_ms + 100.0, Timer::Recheck(k));
+                }
+                Event::RetryAfter { k, delay_ms } => {
+                    let timer = Timer::Recheck(k);
+                    if !self.timers.iter().any(|(_, _, set)| *set == timer) {
+                        self.add_timer(self.now + delay_ms + 100.0, timer);
+                    }
                 }
                 Event::CancelRecheck { k } => {
                     self.timers

@@ -1941,6 +1941,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   so it never enters the maintainer's first-stop refusal backoff (10 s doubling to 180 s). It
   settles again when a maintaining client was held since (2 s from the answer) and otherwise
   replans at once, on the newer revision when one was delivered (#4464 second review).
+  A failed move is tried again without a frame, 2 s after the first failure and doubling to 60 s
+  (`Event::RetryAfter`, TEAL-1049), unless the side already has a recheck due.
   A request already claimed may still reach the wire. On a venue whose command writes the engine
   cannot fence (`Venue::fences_command_writes` false: coinbase, grvt, kraken, kucoin, mexc,
   orderly, paradex, phemex, polymarket, woo) every resident write is refused `notSent`, so the
@@ -2006,8 +2008,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     answers a placement with its pair's id, so the resident records and holds it as
     `<id>__stop_loss`, the id its row has. Like the web on every frame, the resident notes those
     stops on every round woken by rows, writer or not, so taking over mid-put-back still waits; a
-    stop shared and unshared within one round's sends is missed. The opening tighten's pieces
-    (`takesWholeStopAlone`, its put-back wait) are not ported: no host runs the tighten yet, and nor is the web's 20-30 s look for an answered stop no
+    stop shared and unshared within one round's sends is missed. No host decides openings
+    with the crate yet, so the put-back wait of one is not ported, and nor is the web's 20-30 s look for an answered stop no
     list shows (`stopMayStillShow`), which the resident's own hold on that side covers.
     Orderly, WOO, BloFin and Bitunix never adopt a whole stop as an older build's
     (`NO_LEGACY_ADOPTION_VENUES`). Orderly and Bitunix add a price-based path: a slot stop owned by
