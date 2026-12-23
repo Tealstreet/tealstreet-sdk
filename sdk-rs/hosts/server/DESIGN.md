@@ -2030,8 +2030,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   keeps the marks it saw flat and drops them again from each delivery that still carries them, until one does
   not or Auto SL is off. That memory goes with a box roll or an account rebuild. The new resident then forgets a mark
   again if it sees the side flat; a trade already open on it by then reads as the marked one and is left alone
-  until a page judges it or it closes. A loaded balance of no positive, finite amount does not wait: as in NX, it is
-  a max loss of 0.
+  until a page judges it or it closes. A loaded balance of 0 or below is a reading: as in NX, a max loss of 0.
+  **NaN or infinity is none (TEAL-1058):** it waits as an unread one does and is reported once per spell as
+  `resident_auto_stop.balance_not_finite`, an error line and a Sentry event with the venue only.
 - **Not yet.** `risk.*` events (warnings go to the journal), sizing automated openings, running
   chases/TWAPs in the book, and the store extras the CLI reads (`currency_balances`,
   `balance_info`, `contracts_native`): a percent max loss on a coin-margined or unified account can

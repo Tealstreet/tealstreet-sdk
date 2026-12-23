@@ -4791,11 +4791,10 @@ async fn a_rebuilt_resident_forgets_a_pending_mark_only_where_it_sees_the_side_f
     assert!(open.placed().is_empty());
 }
 
-// As NX #12235: only an unread balance waits. A loaded one with no positive, finite amount is a max
-// loss of 0: at entry the trade is past it, and in profit the stop goes about breakeven.
+// A loaded balance of 0 or below is a reading, as in NX #12235: a max loss of 0. At entry the trade is past it, and in profit the stop goes about breakeven.
 #[tokio::test]
-async fn a_loaded_balance_of_no_amount_is_a_max_loss_of_zero() {
-    for total in [0.0, -50.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+async fn a_loaded_balance_of_zero_or_less_is_a_max_loss_of_zero() {
+    for total in [0.0, -50.0] {
         for (last, stops) in [(60_000.0, 0), (62_000.0, 1)] {
             let mut world = world();
             {
@@ -4816,4 +4815,91 @@ async fn a_loaded_balance_of_no_amount_is_a_max_loss_of_zero() {
             }
         }
     }
+}
+
+// TEAL-1058: NaN or infinity is no reading: at a max loss of 0 the trade in profit got a stop at
+// about breakeven. It waits, is reported once with its venue, and a real number resumes it.
+#[tokio::test]
+async fn a_balance_that_is_no_finite_number_waits_and_is_reported_once() {
+    let set = |world: &World, total: f64, upnl: f64| {
+        let mut store = world.venue.store.borrow_mut();
+        let balance = store.balance.as_mut().unwrap();
+        (balance.total, balance.upnl) = (total, upnl);
+    };
+    for (total, upnl) in [
+        (f64::NAN, 0.0),
+        (f64::INFINITY, 0.0),
+        (f64::NEG_INFINITY, 0.0),
+        (10_000.0, f64::NAN),
+    ] {
+        let mut world = world();
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.loaded.as_mut().unwrap().balance = false;
+            store.tickers.get_mut(SYMBOL).unwrap().last = 62_000.0;
+        }
+        world.resident.deliver(&percent_delivery(1, json!({})));
+        world.rounds().await;
+        let log = crate::state::log_capture::capture();
+        set(&world, total, upnl);
+        world
+            .venue
+            .store
+            .borrow_mut()
+            .loaded
+            .as_mut()
+            .unwrap()
+            .balance = true;
+        assert!(
+            world.resident.wakes(&Change::default()),
+            "so it is reported"
+        );
+        world.rounds().await;
+        world.rounds().await;
+        assert!(
+            !world.resident.wakes(&Change::default()),
+            "still no reading"
+        );
+        assert!(world.placed().is_empty(), "{total}: {:?}", world.placed());
+        let reports = log.reports();
+        assert_eq!(reports.len(), 1, "{reports:#?}");
+        assert!(
+            reports[0].contains("kind=resident_auto_stop.balance_not_finite")
+                && reports[0].contains(r#"venue=Some("bybit")"#)
+                && !reports[0].contains(ACCOUNT)
+                && !reports[0].contains("user-1"),
+            "{reports:#?}"
+        );
+        drop(log);
+        set(&world, 10_000.0, 0.0);
+        assert!(world.resident.wakes(&Change::default()));
+        world.rounds().await;
+        let placed = world.placed();
+        assert_eq!(placed.len(), 1);
+        let trigger = placed[0].trigger_price.unwrap();
+        assert!(trigger < 59_500.0, "1% of 10,000: {trigger}");
+    }
+}
+
+// TEAL-1058: a stop already there stays where it is
+#[tokio::test]
+async fn a_balance_that_is_no_finite_number_moves_no_stop() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    world.resident.deliver(&percent_delivery(1, json!({})));
+    world.rounds().await;
+    let trigger = world.placed()[0].trigger_price.unwrap();
+    {
+        let mut store = world.venue.store.borrow_mut();
+        store.orders.push(full_stop_at("auto-1", trigger));
+        store.balance.as_mut().unwrap().total = f64::NAN;
+        store.tickers.get_mut(SYMBOL).unwrap().last = 62_000.0;
+    }
+    // a newer setting, so nothing frozen at the first one prices the side
+    let mut newer = percent_delivery(2, json!({}));
+    newer.mode["maxLoss"]["value"] = json!(2);
+    world.resident.deliver(&newer);
+    clock.set(1_060_000.0);
+    world.rounds().await;
+    assert_eq!(world.writes(), vec!["place"]);
 }
