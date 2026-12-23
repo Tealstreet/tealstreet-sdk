@@ -590,6 +590,14 @@ describe('SwarmCommand reports every order (TEAL-1082)', () => {
     expect(result.errorDetails).toMatchObject({ outcome: 'unknown', partialOrderIds: ['kept'] });
   });
 
+  it('is unknown when a refused order only counts an accepted one', async () => {
+    const { result } = await swarm(
+      failed('a', 'notSent'),
+      failed('stopped part way', 'notSent', { partialOrderCount: 1 }),
+    );
+    expect(result.errorDetails?.outcome).toBe('unknown');
+  });
+
   it('keeps an accepted order beside refused ones', async () => {
     const { result, context } = await swarm(failed('a', 'notSent'), ['placed'], failed('b', 'notSent'));
     expect(result).toMatchObject({ success: true, data: { orderIds: ['placed'] } });

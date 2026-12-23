@@ -163,6 +163,7 @@ fn call_outcome(error: &Value) -> &'static str {
     let effects = error["partialOrderIds"]
         .as_array()
         .is_some_and(|ids| !ids.is_empty())
+        || error["partialOrderCount"].as_u64().is_some_and(|n| n > 0)
         || error["protection"].is_string()
         || error["elements"]
             .as_array()
@@ -613,6 +614,9 @@ impl Exec {
         } else {
             json!({"handled":true,"success":false,"error":summary})
         };
+        if unconfirmed {
+            result["errorReported"] = json!(true);
+        }
         if settled.placed > 0 {
             result["data"] = json!({"orderIds":settled.ids});
         }

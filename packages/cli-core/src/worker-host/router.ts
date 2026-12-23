@@ -32,8 +32,8 @@ export const commandRouter = async (
     adapter,
   );
 
-  // A macro button reads neither the reply nor the CLI lines, so an order that may be live is an `error` event too.
-  if (result.success === false && result.errorDetails?.outcome === 'unknown') {
+  // A macro button reads neither the reply nor the CLI lines, so a swarm order that may be live is an `error` event too.
+  if (/^\s*swarm\b/i.test(command) && result.success === false && result.errorDetails?.outcome === 'unknown') {
     exchange.emitter.emit('error', result.error ?? result.errorDetails.message);
   }
 

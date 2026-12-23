@@ -83,6 +83,12 @@ describe('normal CLI worker command failure attribution', () => {
     expect(result.errorDetails).not.toHaveProperty('clientOrderIds');
   });
 
+  it('raises no error event for a lost order outside a swarm', async () => {
+    const { exchange, emit } = fixture(Object.assign(new Error('lost'), { outcome: 'unknown' }));
+    await routeCommands(exchange, 'BTCUSDT', 'buy 100$');
+    expect(emit.mock.calls.some(([event]) => event === 'error')).toBe(false);
+  });
+
   it.each([
     ['one accepted and one lost', [['a'], { outcome: 'unknown' }], 1],
     ['one accepted and one refused', [['a'], { outcome: 'rejected' }], 0],
