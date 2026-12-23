@@ -52,6 +52,15 @@ for(const contractSize of [0.0001,1,1000,0,-1,NaN])for(const isInverse of [false
   capture('clampReduceOnlyOrder',{order,context},()=>prep.clampReduceOnlyOrder(order,context));
  }
 }
+// Coinbase dated futures (TEAL-1114): the step is one contract, positions and resting orders are coin.
+for(const contractSize of [0.01,0.1,1,5])for(const [amount,held,front] of [[5,14,0],[7,14,0],[14,14,0],[50,60,0],[60,60,0],[60,500,0],[140,500,0],[20,14,0],[14,14,5],[60,500,10]]){
+ const market={...base,contractSize,precision:{amount:1,price:0.01}};
+ const order={symbol:'BTC',type:'market',side:'sell',amount,reduceOnly:true};
+ const positions=[{...p,side:'long',positionMode:'oneway',contracts:held*contractSize}];
+ const restingOrders=front?[{...o,side:'sell',price:99,amount:front*contractSize,remaining:front*contractSize}]:[];
+ const context={market,exchangeName:'coinbase',positions,restingOrders,ticker:{id:'t',symbol:'BTC',bid:99,ask:101,last:100,mark:100,index:100,percentage:0,openInterest:0,fundingRate:0,fundingTime:0,volume:0,quoteVolume:0}};
+ capture('clampReduceOnlyOrder',{order,context},()=>prep.clampReduceOnlyOrder(order,context));
+}
 const fallbackCases=[
  [undefined,undefined,undefined],[0,2,3],[NaN,0,3],[-0,NaN,0],
  [0,NaN,Infinity],[0,-2,3],[0,0,NaN],[1,0,0],

@@ -121,9 +121,12 @@ pub fn venue_auto_downsizes_reduce_orders(exchange_name: &str) -> bool {
         .is_some_and(|(_, _, downsize)| *downsize)
 }
 
-pub fn needs_fractional_lot_base_conversion(market: &Market) -> bool {
-    let contract_size = market.contract_size.filter(|n| truthy(*n)).unwrap_or(1.0);
-    market.is_inverse != Some(true) && contract_size > 0.0 && contract_size < 1.0
+/// Base units in one native order unit. Inverse amounts and positions already share the quote unit.
+fn base_units_per_contract(market: &Market) -> f64 {
+    market
+        .contract_size
+        .filter(|size| market.is_inverse != Some(true) && *size > 0.0)
+        .unwrap_or(1.0)
 }
 
 pub fn down_size_reduce_order<T: Borrow<PlaceOrderOpts> + BorrowMut<PlaceOrderOpts>>(
@@ -153,14 +156,8 @@ pub fn down_size_reduce_order<T: Borrow<PlaceOrderOpts> + BorrowMut<PlaceOrderOp
     if found.len() > 1 {
         log("autoDownSizeReduceOrders: found multiple positions, using first");
     }
-    let fractional = needs_fractional_lot_base_conversion(market);
-    let contract_size = market.contract_size.filter(|n| truthy(*n)).unwrap_or(1.0);
-    let order_amount_base = if fractional {
-        order.amount * contract_size
-    } else {
-        order.amount
-    };
-    let mut reduced_size = math_min(order_amount_base, position.contracts);
+    let contract_size = base_units_per_contract(market);
+    let mut reduced_size = math_min(order.amount * contract_size, position.contracts);
     for ahead in orders.iter().filter(|o| {
         o.symbol == order.symbol
             && o.side == order.side
@@ -178,12 +175,13 @@ pub fn down_size_reduce_order<T: Borrow<PlaceOrderOpts> + BorrowMut<PlaceOrderOp
     if reduced_size <= 0.0 {
         return input;
     }
-    let rounded = nearest(reduced_size, amount_step(market));
-    input.borrow_mut().amount = if fractional && contract_size > 0.0 {
-        rounded / contract_size
-    } else {
-        rounded
-    };
+    // The venue's lot is a native step, so a base quantity is rounded in native units (TEAL-1114).
+    let native_amount = nearest(reduced_size / contract_size, amount_step(market));
+    // A remainder that rounds to nothing is never an order: keep the order as placed.
+    if native_amount.is_nan() || native_amount <= 0.0 {
+        return input;
+    }
+    input.borrow_mut().amount = native_amount;
     input
 }
 
