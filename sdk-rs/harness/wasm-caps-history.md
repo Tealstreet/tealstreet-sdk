@@ -5715,3 +5715,18 @@ local build is therefore no guide to this family's cap.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | derive | 2241681 | 2249728 | 2252800 | 11119 | `4dd4a5f941f3ce07717fef308722f2c6e2208c685243c151b50239c27e3f0f97` |
+
+## 2026-12-23 — TEAL-943 combined cap, with room for the next PRs (#4507)
+
+Bybit ticker interest and the algos' own price reads put the combined module 22,012 B over its cap.
+Measured by CI on `dccdec2413a` merged with master `a42e6305fc0`
+([run 51439489898](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51439489898/job/158954728607));
+that master alone measured 19934912 B, so #4507 adds 40,764 B.
+
+Rule 17 alone would give 19986432 B. The lead asked for about 100 KB of room instead, so the next PR does
+not fail on this cap: 19975676 + 102400 B, rounded up to a KiB. The reserve target stays 10,240 B, and
+every family cap is unchanged (Bybit measured 3022088 B on the same run, against 3033088 B).
+
+| module | measured B | cap before | cap after | room B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | 19975676 | 19953664 | 20078592 | 102916 | `9b6fb0fd80bd1255998aa901eb39684c256e436a0c816f984c4ff30ee50ea5d6` |
