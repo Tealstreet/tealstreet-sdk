@@ -175,14 +175,14 @@ fn single_subaccount_snapshot_and_signed_reads() {
         Some(r#"{"wallet":"0x1111111111111111111111111111111111111111"}"#)
     );
     assert_login_headers(&request);
-    let request = h.reply("/private/get_subaccount", &snapshot(ORDER, POSITION));
-    assert_eq!(request.body.as_deref(), Some(r#"{"subaccount_id":9}"#));
-    assert_login_headers(&request);
     let trigger = h.reply(
         "/private/get_trigger_orders",
         r#"{"result":{"subaccount_id":9,"orders":[]}}"#,
     );
     assert_eq!(trigger.body.as_deref(), Some(r#"{"subaccount_id":9}"#));
+    let request = h.reply("/private/get_subaccount", &snapshot(ORDER, POSITION));
+    assert_eq!(request.body.as_deref(), Some(r#"{"subaccount_id":9}"#));
+    assert_login_headers(&request);
     let store = h.e.store();
     assert!(store.loaded().balance && store.loaded().orders && store.loaded().positions);
     let balance = store.balance();
@@ -260,7 +260,7 @@ fn a_session_key_address_must_name_the_signing_key() {
         assert_eq!(
             h.requests
                 .iter()
-                .any(|r| r.url.ends_with("/private/get_subaccount")),
+                .any(|r| r.url.ends_with("/private/get_trigger_orders")),
             starts,
             "{claimed} verified: {verify}"
         );
@@ -276,11 +276,11 @@ fn login_frame_then_stream_orders_and_fills() {
             .iter()
             .all(|r| !r.url.ends_with("/private/get_subaccounts"))
     );
-    h.reply("/private/get_subaccount", &snapshot("", ""));
     h.reply(
         "/private/get_trigger_orders",
         r#"{"result":{"subaccount_id":9,"orders":[]}}"#,
     );
+    h.reply("/private/get_subaccount", &snapshot("", ""));
     let sockets: Vec<_> = h.sockets().into_iter().map(|(s, _)| s).collect();
     assert_eq!(sockets.len(), 2, "public and private sockets");
     let private = sockets[1];
@@ -320,7 +320,7 @@ fn login_frame_then_stream_orders_and_fills() {
     assert!(
         h.requests
             .iter()
-            .any(|r| r.url.ends_with("/private/get_subaccount"))
+            .any(|r| r.url.ends_with("/private/get_trigger_orders"))
     );
 }
 
@@ -335,8 +335,8 @@ fn covered(h: &mut Harness) -> bool {
 fn asked() -> Harness {
     let mut h = Harness::new(Some(9));
     h.seed_public();
-    h.reply("/private/get_subaccount", &snapshot("", ""));
     h.reply("/private/get_trigger_orders", NO_STOPS);
+    h.reply("/private/get_subaccount", &snapshot("", ""));
     assert!(!covered(&mut h));
     h.e.handle(
         NOW,
@@ -354,12 +354,61 @@ fn asked() -> Harness {
 #[test]
 fn book_and_trigger_orders_together_answer_a_causal_ask() {
     let mut h = asked();
-    h.reply("/private/get_subaccount", &snapshot(ORDER, ""));
-    assert!(!covered(&mut h), "the trigger orders are still out");
     h.reply("/private/get_trigger_orders", STOP);
+    assert!(!covered(&mut h), "the book orders are still out");
+    h.reply("/private/get_subaccount", &snapshot(ORDER, ""));
     assert!(h.e.store().order("o-1").is_some());
     assert_eq!(h.e.store().order("t-1").unwrap().kind, OrderType::StopLoss);
     assert!(covered(&mut h));
+}
+/// `STOP`'s row as a stop-limit, with the given status.
+fn stop_limit(status: &str) -> String {
+    let start = STOP.find("[{").unwrap() + 1;
+    STOP[start..STOP.len() - "]}}".len()]
+        .replace(r#""order_type":"market""#, r#""order_type":"limit""#)
+        .replace("untriggered", status)
+}
+/// No frame reports the fire, as in a stream gap. A trigger only ever moves to the book, so
+/// reading the trigger list first finds it in at least one of the two.
+#[test]
+fn a_stop_limit_that_fires_between_the_two_reads_is_never_missed() {
+    let mut h = asked();
+    let trigger_list = STOP.replace(r#""order_type":"market""#, r#""order_type":"limit""#);
+    h.reply("/private/get_trigger_orders", &trigger_list);
+    let fired = stop_limit("open").replace(
+        r#""last_update_timestamp":1796221963000"#,
+        r#""last_update_timestamp":1796221963500"#,
+    );
+    h.reply("/private/get_subaccount", &snapshot(&fired, ""));
+    assert!(covered(&mut h));
+    let rows: Vec<_> =
+        h.e.store()
+            .orders()
+            .iter()
+            .filter(|o| o.id == "t-1")
+            .collect();
+    assert_eq!(rows.len(), 1, "listed twice, kept once");
+    assert_eq!(rows[0].last_update, 1_796_221_963_500., "the book row wins");
+
+    // It fired before the trigger list went out: only the book has it.
+    let mut h = asked();
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    h.reply(
+        "/private/get_subaccount",
+        &snapshot(&stop_limit("open"), ""),
+    );
+    assert!(covered(&mut h));
+    assert!(h.e.store().order("t-1").is_some());
+}
+/// The order of release is the whole guarantee, so it is pinned.
+#[test]
+fn the_book_is_read_only_after_the_trigger_list_answers() {
+    let mut h = asked();
+    let out = |h: &Harness, path: &str| h.requests.iter().any(|r| r.url.ends_with(path));
+    assert!(out(&h, "/private/get_trigger_orders"));
+    assert!(!out(&h, "/private/get_subaccount"));
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    assert!(out(&h, "/private/get_subaccount"));
 }
 #[test]
 fn a_failed_or_partly_unreadable_list_never_covers() {
@@ -367,20 +416,42 @@ fn a_failed_or_partly_unreadable_list_never_covers() {
     let odd = STOP.replace("untriggered", "unheard_of");
     for body in [refused, "{}", odd.as_str()] {
         let mut h = asked();
-        h.reply("/private/get_subaccount", &snapshot(ORDER, ""));
         h.reply("/private/get_trigger_orders", body);
+        h.reply("/private/get_subaccount", &snapshot(ORDER, POSITION));
         assert!(!covered(&mut h), "{body}");
+        assert_eq!(h.e.store().positions().len(), 1, "positions still land");
     }
     let mut h = asked();
+    h.reply("/private/get_trigger_orders", STOP);
     h.reply("/private/get_subaccount", refused);
     assert!(!covered(&mut h));
+}
+/// Without the trigger list the book alone would drop every resting stop.
+#[test]
+fn a_failed_trigger_list_keeps_the_stored_orders() {
+    let mut h = asked();
+    h.reply("/private/get_trigger_orders", STOP);
+    h.reply("/private/get_subaccount", &snapshot("", ""));
+    assert!(h.e.store().order("t-1").is_some());
+    h.e.handle(
+        NOW,
+        Event::Command(safe_cex_engine::Command::Venue {
+            command: 901,
+            action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+        }),
+    );
+    h.collect();
+    h.reply("/private/get_trigger_orders", "{}");
+    h.reply("/private/get_subaccount", &snapshot(ORDER, ""));
+    assert!(h.e.store().order("t-1").is_some());
+    assert!(h.e.store().order("o-1").is_none());
 }
 #[test]
 fn an_order_placed_after_the_pair_went_out_is_covered_only_by_the_next_pair() {
     let mut h = Harness::new(Some(9));
     h.seed_public();
-    h.reply("/private/get_subaccount", &snapshot("", ""));
     h.reply("/private/get_trigger_orders", NO_STOPS);
+    h.reply("/private/get_subaccount", &snapshot("", ""));
     let socket = h
         .sockets()
         .into_iter()
@@ -398,16 +469,16 @@ fn an_order_placed_after_the_pair_went_out_is_covered_only_by_the_next_pair() {
         }),
     );
     h.collect();
-    h.reply("/private/get_subaccount", &snapshot("", ""));
+    h.reply("/private/get_trigger_orders", NO_STOPS);
     let update = format!(
         r#"{{"method":"subscription","params":{{"channel":"9.orders","data":[{ORDER}]}}}}"#
     );
     socket.iter().for_each(|socket| h.ws(*socket, &update));
-    h.reply("/private/get_trigger_orders", NO_STOPS);
+    h.reply("/private/get_subaccount", &snapshot("", ""));
     assert!(h.e.store().order("o-1").is_some());
     assert!(!covered(&mut h));
-    h.reply("/private/get_subaccount", &snapshot(ORDER, ""));
     h.reply("/private/get_trigger_orders", NO_STOPS);
+    h.reply("/private/get_subaccount", &snapshot(ORDER, ""));
     assert!(covered(&mut h));
 }
 /// The cover speaks only for carried markets; a row naming none might be on a carried one.
@@ -419,11 +490,11 @@ fn an_uncarried_market_leaves_the_carried_ones_covered_and_an_unnamed_one_does_n
         ("", false),
     ] {
         let mut h = asked();
-        h.reply("/private/get_subaccount", &snapshot(ORDER, ""));
         h.reply(
             "/private/get_trigger_orders",
             &STOP.replace("ETH-PERP", name),
         );
+        h.reply("/private/get_subaccount", &snapshot(ORDER, ""));
         assert_eq!(covered(&mut h), proves, "{name}");
         assert!(h.e.store().order("o-1").is_some());
         assert!(h.e.store().order("t-1").is_none(), "never claimed");

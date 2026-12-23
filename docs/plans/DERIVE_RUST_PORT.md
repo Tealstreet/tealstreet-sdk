@@ -164,9 +164,9 @@ fails construction.
   one id is used; none refuses startup ("deposit on Derive first"); several refuse
   startup ("choose one in the account settings"). Error codes 14xxx are
   authentication refusals and fail startup before the first snapshot.
-- **Snapshot.** `private/get_subaccount {subaccount_id}` at startup, on a
-  `balances` or `trades` frame, and every 10 s. It carries positions, open orders
-  and margin:
+- **Snapshot.** `private/get_trigger_orders {subaccount_id}` and then
+  `private/get_subaccount {subaccount_id}` at startup, on a `balances` or `trades`
+  frame, and every 10 s. The second carries positions, open orders and margin:
   - balance total = `subaccount_value`, free = `max(initial_margin, 0)`,
     used = `max(total − free, 0)`, upnl = sum of position PnL;
   - positions are perps only, id = symbol, cross margin, one-way, leverage from the
@@ -228,12 +228,17 @@ Writes run one at a time through an engine serial plan, in `src/trading.rs`.
     `trigger × maxp / mark` for a buy and `trigger × minp / mark` for a sell,
     rounded inward. Derive refuses a trigger whose limit is unfillable (11055).
   - The signature lasts 60 days; Derive requires 30 to 90.
-  - Untriggered orders are not in `open_orders`, so each snapshot also reads
-    `private/get_trigger_orders`; both lists commit together.
-    The pair commits one account read cover, dated from `get_subaccount`'s release
-    (TEAL-1006). A failed list, a carried row that does not map, a row naming no market, or an
-    order change or write answered while the pair was out proves none. An order on a market the
-    client does not carry, such as an option, is skipped and never claimed as absent; an overtaken pair is read again at once.
+  - Untriggered orders are not in `open_orders`, so each snapshot reads
+    `private/get_trigger_orders` first; both lists commit together. The order matters: a
+    trigger that fires moves from that list to the book, never back, so one that fires
+    between the reads is still in the book. If it is in both, the book row is kept. After a
+    failed trigger read, positions and balance still refresh and orders do not.
+    The pair commits one account read cover, dated from `get_trigger_orders`' release
+    (TEAL-1006). It does not see TWAP orders: they are only in `private/get_algo_orders`,
+    which this read does not fetch, and this adapter places none. A failed list, a carried row
+    that does not map, a row naming no market, or an order change or write answered while the
+    pair was out proves none. An order on a market the client does not carry, such as an option,
+    is skipped and never claimed as absent; an overtaken pair is read again at once.
   - They cancel through `private/cancel_trigger_order {order_id, subaccount_id}`.
     Cancel-by-symbol also cancels each stored trigger on that symbol after
     `cancel_by_instrument`, because one left behind can still fire.
