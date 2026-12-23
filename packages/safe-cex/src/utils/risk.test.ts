@@ -641,6 +641,27 @@ describe('calculateRiskAtPrice', () => {
         unrealizedPnl: 5,
       });
     });
+
+    it.each([
+      ['long', PositionSide.Long, OrderSide.Sell, 110],
+      ['short', PositionSide.Short, OrderSide.Buy, 90],
+    ])('counts it for a %s with the cursor exactly on Last', (_, side, orderSide, last) => {
+      const position = createPosition({ side, contracts: 1, entryPrice: 100 });
+      const takeProfit = createOrder({
+        id: 'tp',
+        type: OrderType.TakeProfit,
+        side: orderSide,
+        price: last,
+        remaining: 1,
+        reduceOnly: true,
+      });
+
+      const ordersRisk = riskFor(position, takeProfit, last);
+      expect(calculateRiskAtPrice(last, 'BTCUSDT', ordersRisk, [position], [takeProfit], last)).toMatchObject({
+        positionSize: 0,
+        realizedPnl: 10,
+        unrealizedPnl: 0,
+      });
+    });
   });
 });
-
