@@ -20,11 +20,15 @@ use safe_cex_enforced_risk::auto_stop_trigger;
 use safe_cex_enforced_risk::cli_gate::read_store_book;
 use safe_cex_enforced_risk::host::client_order_id::tag_auto_stop_client_order_id;
 use safe_cex_enforced_risk::host::maintainer::{
-    Action, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult, SidePass,
-    StoreView, side_open,
+    Action, AmountLimits, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult,
+    SidePass, StoreView, side_open,
 };
 use safe_cex_enforced_risk::host::state::{
     AutoStopState, HostPosition, ScopedStop, is_loss_stop_for, puts_stops_back, shared_order_id_of,
+    stop_row_id,
+};
+use safe_cex_enforced_risk::host::telemetry::{
+    AutoStopRecord, FailureFields, RecordBody, WindowEnd,
 };
 use safe_cex_enforced_risk::port::{StoreExtras, order_of, position_of, read_trade, ticker_last};
 use safe_cex_enforced_risk::settings::{
@@ -178,6 +182,27 @@ pub fn enabled() -> bool {
     *ENABLED.get_or_init(|| crate::config::resident_auto_stop_from_env().unwrap_or(false))
 }
 
+/// A venue error's typed fields for Auto SL telemetry (TEAL-631): closed values and the venue's code.
+fn failure_fields(error: &VenueError) -> FailureFields {
+    let closed = |value: serde_json::Result<Value>| {
+        value
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+    };
+    FailureFields {
+        outcome: error
+            .outcome
+            .and_then(|outcome| closed(serde_json::to_value(outcome))),
+        kind: error.kind.map(|kind| kind.as_str().to_owned()),
+        code: error
+            .cause_code
+            .and_then(|cause| closed(serde_json::to_value(cause))),
+        // as the venue sent it: the BloFin hold compares it, and the crate's `WriteError::of`
+        // keeps only a short, plain one in a record
+        venue_code: error.venue_code.clone(),
+    }
+}
+
 /// TS mayHaveTakenEffect: a refusal the venue or the engine proved, with no order it kept, did
 /// nothing; anything else may rest.
 fn may_have_taken_effect(error: &VenueError) -> bool {
@@ -245,6 +270,7 @@ struct Snapshot {
     orders_stale: bool,
     account_orders_read_at: Option<f64>,
     market: Option<Market>,
+    amount_limits: AmountLimits,
     book: Option<Book>,
 }
 
@@ -297,6 +323,12 @@ impl Snapshot {
             orders_loaded: loaded.orders,
             orders_stale: loaded.orders_stale,
             account_orders_read_at: store.account_orders_read_at,
+            amount_limits: symbol
+                .and_then(|symbol| store.markets.get(symbol))
+                .map_or_else(AmountLimits::default, |market| AmountLimits {
+                    min: market.limits.amount.min,
+                    max: market.limits.amount.max,
+                }),
             market: trade.map(|trade| trade.market),
             book,
         }
@@ -735,6 +767,7 @@ impl Unresolved {
             orders_stale: loaded.orders_stale,
             account_orders_read_at: store.account_orders_read_at,
             market: None,
+            amount_limits: AmountLimits::default(),
             live_book: None,
             remaining_native: &remaining_native,
         };
@@ -955,6 +988,8 @@ impl Resident {
             // and a live page may be writing by then
             self.acting = Writer::Client;
             self.client_may_write |= (self.held_live)().live;
+            // a client watches the sides now: windows this resident opened end here (TEAL-631)
+            self.check_unprotected(true);
         }
         if writer == self.writer && !std::mem::take(&mut self.readvertise) {
             return;
@@ -977,6 +1012,7 @@ impl Resident {
                 .rechecks
                 .values()
                 .copied()
+                .chain(self.maintainer.next_unprotected_overdue())
                 .fold(f64::INFINITY, f64::min);
             let wait = if due.is_finite() {
                 Duration::from_millis((due - now).clamp(0.0, IDLE_CHECK.as_millis() as f64) as u64)
@@ -1012,6 +1048,7 @@ impl Resident {
                 }
             };
             self.inputs = Some(inputs);
+            self.check_unprotected(false);
             // one round for everything already queued: it reads the store as it is now
             while let Ok(change) = changes.try_recv() {
                 self.settle_filled(&change.fills);
@@ -1167,6 +1204,10 @@ impl Resident {
         self.round_revision = policy.revision;
         self.maintain(&mut policy).await;
         self.keep_confirmed(&policy.state);
+        // a client took over mid-round: a pass that finished after it opened no window of ours
+        if self.writer_now() != Writer::Resident {
+            self.check_unprotected(true);
+        }
         // the resident has no server record yet: its ownership stays in its own memory
         policy.state.take_owned_changes();
         policy.state.take_ownership_reads();
@@ -1314,6 +1355,7 @@ impl Resident {
             orders_stale: loaded.orders_stale,
             account_orders_read_at: store.account_orders_read_at,
             market: None,
+            amount_limits: AmountLimits::default(),
             live_book: None,
             remaining_native: &remaining,
         };
@@ -1406,6 +1448,7 @@ impl Resident {
             orders_stale: snapshot.orders_stale,
             account_orders_read_at: snapshot.account_orders_read_at,
             market: snapshot.market.as_ref(),
+            amount_limits: snapshot.amount_limits,
             live_book: snapshot.book.as_ref(),
             remaining_native: &remaining,
         };
@@ -1436,7 +1479,57 @@ impl Resident {
                 "{}: resident auto stop: {}",
                 self.account, message.key
             )),
+            Event::Record(record) => self.on_record(&record),
             Event::ClearWarning { .. } | Event::NearLiquidation { .. } => {}
+        }
+    }
+
+    /// TEAL-631: each Auto SL record is one journal line; a window open past
+    /// `UNPROTECTED_REPORT_AFTER_MS` is also one Sentry event per episode, from closed fields only.
+    fn on_record(&self, record: &AutoStopRecord) {
+        let line = format!("resident {}", record.diagnostic_line());
+        let RecordBody::Unprotected {
+            reason, last_error, ..
+        } = &record.body
+        else {
+            return if record.warns() {
+                crate::state::Log::warn(&line)
+            } else {
+                crate::state::Log::info(&line)
+            };
+        };
+        if !record.is_overdue() {
+            return crate::state::Log::warn(&line);
+        }
+        let fields = last_error.as_ref().map(|error| &error.fields);
+        crate::state::Log::error(
+            &line,
+            &crate::telemetry::Report {
+                kind: "resident_auto_stop.unprotected",
+                summary: "resident auto stop: a position has had no stop past the report delay",
+                user_id: Some(&self.owner),
+                user_tag: Some(crate::accounts::user_tag(&self.owner)),
+                venue: Some(&record.side.exchange),
+                error_kind: fields.and_then(|fields| fields.kind.as_deref()),
+                venue_code: fields.and_then(|fields| fields.venue_code.as_deref()),
+                target: Some(reason.as_str()),
+                ..Default::default()
+            },
+        );
+    }
+
+    /// Records each window open past the report delay, and every window's end once the resident
+    /// stops writing (a client took over, or it is going away).
+    fn check_unprotected(&mut self, handed_over: bool) {
+        let now = executor::now_ms();
+        if handed_over {
+            self.maintainer
+                .end_unprotected_windows(&self.account, WindowEnd::HandedOver, now);
+        } else {
+            self.maintainer.check_unprotected(now);
+        }
+        for event in self.maintainer.take_events() {
+            self.on_event(event, now);
         }
     }
 
@@ -1582,7 +1675,7 @@ impl Resident {
                     return SendResult::Failed {
                         message: "an earlier stop on this side may rest".into(),
                         may_have_taken_effect: true,
-                        venue_code: None,
+                        fields: FailureFields::default(),
                     };
                 }
                 if self.placement_unsettled(symbol, engine_side(*side)) {
@@ -1752,17 +1845,20 @@ impl Resident {
             return SendResult::Failed {
                 message: "no answer; the write may still complete".into(),
                 may_have_taken_effect: true,
-                venue_code: None,
+                fields: FailureFields::default(),
             };
         };
         let result = match answer {
             Ok(reply) if placement.is_some() => match serde_json::from_str::<Vec<String>>(&reply) {
-                Ok(ids) => SendResult::Done { ids },
+                // held under the id its row will have (BloFin, TEAL-959)
+                Ok(ids) => SendResult::Done {
+                    ids: ids.iter().map(|id| stop_row_id(&venue, id)).collect(),
+                },
                 // a placement whose ids cannot be read may rest
                 Err(_) => SendResult::Failed {
                     message: "the placement's answer could not be read".into(),
                     may_have_taken_effect: true,
-                    venue_code: None,
+                    fields: FailureFields::default(),
                 },
             },
             Ok(reply) => {
@@ -1770,14 +1866,17 @@ impl Resident {
                 SendResult::Done { ids: Vec::new() }
             }
             Err(error) => {
-                placed_ids = error
-                    .partial
-                    .as_ref()
-                    .map(|partial| partial.order_ids.iter().cloned().collect());
+                placed_ids = error.partial.as_ref().map(|partial| {
+                    partial
+                        .order_ids
+                        .iter()
+                        .map(|id| stop_row_id(&venue, id))
+                        .collect()
+                });
                 SendResult::Failed {
                     may_have_taken_effect: may_have_taken_effect(&error),
+                    fields: failure_fields(&error),
                     message: error.message,
-                    venue_code: error.venue_code,
                 }
             }
         };

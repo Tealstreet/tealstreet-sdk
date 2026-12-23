@@ -690,15 +690,16 @@ async fn a_rejected_stop_backs_off_instead_of_retrying_every_round() {
 
 #[tokio::test]
 async fn blofin_duplicate_whole_stop_waits_for_the_slot_to_be_seen_free() {
+    use safe_cex_enforced_risk::host::maintainer::PUT_BACK_MS;
     let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
     let previous = executor::set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
-    for visible_at_refusal in [true, false] {
+    for visible_before_refusal in [true, false] {
         let mut world = world();
         let trader_stop = full_stop_at("91", 57_000.0);
         {
             let mut store = world.venue.store.borrow_mut();
             store.venue = "blofin".into();
-            if visible_at_refusal {
+            if visible_before_refusal {
                 store.orders = vec![trader_stop.clone()];
             }
         }
@@ -707,12 +708,18 @@ async fn blofin_duplicate_whole_stop_waits_for_the_slot_to_be_seen_free() {
         }));
         world.resident.deliver(&delivery(1, true));
         world.resident.round(true).await;
-        if visible_at_refusal {
-            assert!(world.venue.sent.borrow().is_empty());
+        if visible_before_refusal {
+            // nothing is sent beside the trader's own whole stop (TEAL-939)
             clock.0.set(
                 clock.0.get() + safe_cex_enforced_risk::host::state::OWNERSHIP_GIVE_UP_MS + 1.0,
             );
-            world.resident.rechecks.retain(|_, at| *at > clock.0.get());
+            world.resident.round(true).await;
+            assert!(world.venue.sent.borrow().is_empty());
+            // it leaves the list while it still rests at the venue
+            world.venue.store.borrow_mut().orders.clear();
+            world.resident.round(true).await;
+            clock.0.set(clock.0.get() + PUT_BACK_MS + 200.0);
+            world.resident.rechecks.clear();
             world.resident.round(true).await;
         }
         assert_eq!(world.placed().len(), 1);
@@ -744,6 +751,8 @@ async fn blofin_duplicate_whole_stop_waits_for_the_slot_to_be_seen_free() {
             .unwrap()
             .orders_stale = false;
         *world.venue.answer.borrow_mut() = None;
+        world.resident.round(true).await;
+        clock.0.set(clock.0.get() + PUT_BACK_MS + 200.0);
         world.resident.round(true).await;
         assert_eq!(world.placed().len(), 2, "resume once the slot is free");
     }
@@ -844,7 +853,7 @@ async fn replay_blofin_reconnect_relist(clock: &Clock, refused_at: f64, canceled
 }
 
 #[tokio::test]
-async fn blofin_whole_take_profit_holds_the_duplicate_stop_across_relists() {
+async fn blofin_places_a_sized_stop_beside_a_whole_take_profit() {
     let start = 1_000_000.0;
     let clock = Rc::new(Clock(Cell::new(start)));
     let previous = executor::set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
@@ -857,10 +866,19 @@ async fn blofin_whole_take_profit_holds_the_duplicate_stop_across_relists() {
         store.account_orders_read_at = Some(start - 20.0);
         store.orders = vec![take_profit];
     }
-    *world.venue.answer.borrow_mut() = Some(Box::new(hosted_blofin_refusal));
     world.resident.deliver(&delivery(1, true));
     world.resident.round(true).await;
-    assert_eq!(world.placed().len(), 1);
+    let amounts = |world: &World| -> Vec<f64> { world.placed().iter().map(|o| o.amount).collect() };
+    assert_eq!(amounts(&world), vec![0.1], "BloFin refuses a whole one");
+    {
+        // the stop shows under its pair's row id
+        let placed = world.placed().remove(0);
+        let mut store = world.venue.store.borrow_mut();
+        let mut own = full_stop_at("auto-1__stop_loss", 0.0);
+        (own.price, own.amount, own.remaining) =
+            (placed.trigger_price.unwrap(), placed.amount, placed.amount);
+        store.orders.push(own);
+    }
 
     // BloFin relists pending orders every 10 s; the take profit still fills the slot.
     let change = Change {
@@ -873,20 +891,23 @@ async fn blofin_whole_take_profit_holds_the_duplicate_stop_across_relists() {
         world.resident.round(world.resident.wakes(&change)).await;
     }
     assert_eq!(
-        world.placed().len(),
+        world.venue.sent.borrow().len(),
         1,
-        "a whole take profit fills the slot"
+        "its own sized stop is kept"
     );
 
     clock.0.set(clock.0.get() + 10_000.0);
     {
         let mut store = world.venue.store.borrow_mut();
-        store.orders.clear();
+        store.orders.remove(0);
         store.account_orders_read_at = Some(clock.0.get());
     }
-    *world.venue.answer.borrow_mut() = None;
-    world.resident.round(world.resident.wakes(&change)).await;
-    assert_eq!(world.placed().len(), 2, "resume once the slot is free");
+    world.resident.round(true).await;
+    assert_eq!(
+        amounts(&world),
+        vec![0.1, 0.0],
+        "a whole stop once the slot is free"
+    );
     executor::set_current(previous);
 }
 
@@ -898,12 +919,15 @@ fn hosted_blofin_refusal(command: &Command) -> Result<String, VenueError> {
         .kind(safe_cex_engine::ErrorKind::Rejected)
         .outcome(Outcome::Rejected)
         .venue_code("102114");
-    crate::algos::resident_completion(&serde_json::json!({
-        "type": "done",
-        "command": command,
-        "error": detail.legacy_text(),
-        "detail": detail,
-    }))
+    crate::algos::completion_with_partial_effects(
+        &serde_json::json!({
+            "type": "done",
+            "command": command,
+            "error": detail.legacy_text(),
+            "detail": detail,
+        }),
+        false,
+    )
 }
 
 #[tokio::test]
@@ -4404,6 +4428,106 @@ async fn a_maintaining_client_gone_before_the_first_read_still_costs_the_settle(
     world.resident.round(true).await;
     assert_eq!(world.placed().len(), 1);
     set_current(previous);
+}
+
+// TEAL-631: the resident journals every Auto SL record, reports a window still open past the
+// report delay to Sentry once, from closed fields, and ends its windows when a client takes over.
+#[tokio::test]
+async fn journals_auto_sl_records_and_reports_an_overdue_window_once() {
+    use safe_cex_algos::executor::set_current;
+    use safe_cex_enforced_risk::host::telemetry::UNPROTECTED_REPORT_AFTER_MS;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    // built at run time: no key-shaped literal for the commit scan to flag
+    let key: String = "aK0zbL1ycM2x".chars().cycle().take(36).collect();
+    let sent = key.clone();
+    let mut world = world();
+    *world.venue.answer.borrow_mut() = Some(Box::new(move |_| {
+        let mut error = refusal(Some(Outcome::Rejected), &[]);
+        error.message = format!("TriggerPrice too far from mark price apiKey: {sent}");
+        error.kind = Some(safe_cex_engine::error::ErrorKind::Rejected);
+        error.venue_code = Some("110092".into());
+        Err(error)
+    }));
+    world.resident.deliver(&delivery(1, true));
+    let log = crate::state::log_capture::capture();
+    world.resident.round(true).await;
+    for tick in 1..=4 {
+        clock
+            .0
+            .set(1_000_000.0 + f64::from(tick) * UNPROTECTED_REPORT_AFTER_MS);
+        world.resident.check_unprotected(false);
+    }
+    let reports = log.reports();
+    world.held.set(true);
+    world.resident.take_input(Input::Joined);
+    world.resident.round(false).await;
+    let lines = log.finish();
+    let auto_sl: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("resident auto-sl "))
+        .collect();
+    let has = |needle: &str| auto_sl.iter().any(|line| line.contains(needle));
+    assert!(has("auto-sl decision account=main"), "{auto_sl:#?}");
+    assert!(has("phase=rejected"), "{auto_sl:#?}");
+    assert!(has("error.venueCode=110092"), "{auto_sl:#?}");
+    assert!(has("phase=retryScheduled"), "{auto_sl:#?}");
+    assert!(has("auto-sl unprotected") && has("reason=placementRejected"));
+    assert!(has("endReason=handedOver"), "{auto_sl:#?}");
+    for line in &lines {
+        assert!(!line.contains(&key), "{line}");
+    }
+    let overdue: Vec<&&String> = auto_sl
+        .iter()
+        .filter(|line| line.contains("phase=overdue"))
+        .collect();
+    assert_eq!(overdue.len(), 1, "{auto_sl:#?}");
+    assert!(overdue[0].contains(r#""level":"error""#), "{overdue:?}");
+    assert!(overdue[0].contains(r#""kind":"resident_auto_stop.unprotected""#));
+    assert_eq!(reports.len(), 1, "{reports:#?}");
+    let report = &reports[0];
+    assert!(
+        report.contains("kind=resident_auto_stop.unprotected"),
+        "{report}"
+    );
+    assert!(
+        report.contains(r#"target=Some("placementRejected")"#) && report.contains("cause=None"),
+        "{report}"
+    );
+    assert!(report.contains(r#"venue_code=Some("110092")"#), "{report}");
+    assert!(
+        report.contains(r#"error_kind=Some("rejected")"#),
+        "{report}"
+    );
+    assert!(report.contains(r#"user_id=Some("user-1")"#), "{report}");
+    assert!(
+        !report.contains(ACCOUNT) && !report.contains("BTC"),
+        "{report}"
+    );
+    set_current(previous);
+}
+
+// TEAL-631 review: a venue's code reaches telemetry only when it is short and plain. The filter
+// is the crate's `WriteError::of` (#4311 review B #2); the maintainer still reads the raw code.
+#[test]
+fn a_failure_keeps_only_a_plain_venue_code() {
+    use safe_cex_enforced_risk::host::telemetry::WriteError;
+    let mut error = refusal(Some(Outcome::Rejected), &[]);
+    error.kind = Some(safe_cex_engine::error::ErrorKind::Rejected);
+    error.venue_code = Some("110092".into());
+    let fields = failure_fields(&error);
+    assert_eq!(fields.outcome.as_deref(), Some("rejected"));
+    assert_eq!(fields.kind.as_deref(), Some("rejected"));
+    assert_eq!(fields.venue_code.as_deref(), Some("110092"));
+    let recorded = WriteError::of(&fields, "refused").fields;
+    assert_eq!(recorded.venue_code.as_deref(), Some("110092"));
+    for odd in ["", "code=secret value", &"x".repeat(33)] {
+        error.venue_code = Some(odd.to_owned());
+        let fields = failure_fields(&error);
+        assert_eq!(fields.venue_code.as_deref(), Some(odd), "{odd}");
+        let recorded = WriteError::of(&fields, "refused").fields;
+        assert_eq!(recorded.venue_code, None, "{odd}");
+    }
 }
 
 // #4464 second review: a maintaining page that joins and leaves after admission, before the

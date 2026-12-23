@@ -179,6 +179,10 @@ fn standalone(row: &NativeRow) -> bool {
         )
 }
 impl Original {
+    /// A whole-position stop: it can only be moved by a native modify that keeps amount 0.
+    pub(super) fn position_tied(&self) -> bool {
+        self.native.amount == 0
+    }
     pub(super) fn market_slippage_pct(&self) -> Option<f64> {
         let native = &self.native;
         if !matches!(native.order_type, 2 | 4) || native.trigger_price == 0 {
@@ -197,9 +201,15 @@ impl Original {
 
     fn from_row(store: &Store, row: &NativeRow, observed: &Order) -> Option<Self> {
         let native_kind = kind(row)?;
+        // Native amount 0 is Lighter's position-tied stop: it closes the whole position,
+        // as a filled bracket's legs and Lighter's own position TP/SL do (TEAL-942).
+        let tied = number(row, "initial_base_amount")? == 0.0;
+        if tied && !(matches!(native_kind, 2..=5) && observed.reduce_only) {
+            return None;
+        }
         if observed.status != OrderStatus::Open
             || observed.filled != 0.0
-            || observed.remaining != observed.amount
+            || (!tied && observed.remaining != observed.amount)
         {
             return None;
         }
@@ -268,7 +278,7 @@ impl Original {
             reduce_only: observed.reduce_only,
             order_expiry: Some(integer(row, "order_expiry")?),
         };
-        if native.amount == 0
+        if (native.amount == 0) != tied
             || native.amount > MAX_CLIENT_INDEX
             || native.price == 0
             || native.market_id == 255

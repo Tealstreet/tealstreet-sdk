@@ -67,6 +67,16 @@ ENFORCED_RISK_PARITY_SEED=1                               # another draw (defaul
 When a divergence comes from an input no host can produce, fix the generator
 and say why in a comment there. Never loosen the comparison.
 
+`autoStopOpening` also draws scaled TEAL-736 books with trader brackets or partly
+filled entries and large, sometimes multi-leg adds. A no-fit refusal names its
+bound only if even one lot per leg fails there with every bracket tightened;
+blaming the full request would misidentify a stuck bracket as an entry bound.
+Diagnostic books project reserved entry brackets too and retain reservation identity;
+admission never moves those reservations. Exact worlds accept repeated evidence of
+one resolved bracket and reject distinct alternatives. An entry shown
+only by a child stop row, or with two distinct known stops, keeps its own terms, as the
+hosts' sends price it.
+
 **The web host's oracle lives in the monorepo.** Its TypeScript (`apps/web/src/order/`) is not on this
 mirror, so `tests/parity_web.rs` runs `parity/web/oracle.ts` from an NX checkout named by
 `ENFORCED_RISK_NX_ROOT` and holds `host/` to the real web modules the same way: the opening decision,
@@ -99,6 +109,47 @@ needs this crate imported there first, so it lands after the import (TEAL-657).
 Host messages are `host::messages::RuntimeMessage`: the web's `trade.enforced-risk-runtime-*` key, its
 params, and the English default, so a host translates them as the web does today.
 
+### Auto SL telemetry (TEAL-631)
+
+`host::telemetry` records every Auto SL decision, write, lifecycle event, unprotected window and gate
+refusal, so a support engineer can say why a position had no stop or why an add was refused. It only
+records: nothing in it changes what the maintainer does. The maintainer emits each record as
+`Event::Record`, beside its other events, so every host reports the same records through its own
+existing diagnostic path. No host builds them.
+
+- **Shape.** An `AutoStopRecord` serializes to NX `autoStopTelemetry.ts`'s `AutoStopRecord` JSON
+  (`account`, `exchange`, `symbol`, `side`, `at`, `type`, ...). `diagnostic_line()` is the one
+  `auto-sl <type> key=value` text with dotted keys and no braces. A host logs that line.
+- **Decision.** The plan's core answer, how its price was reached (`maxLoss`, `liquidation`,
+  `venueBand`), position size and entry, max loss, committed loss (left out when unbounded), stop
+  state, buffer and stop count. A decision is recorded only when it changes: a mark tick, a
+  balance-driven max loss or a moving liquidation clamp is not a change.
+- **Writes.** Each place, replace, amend, resize and cancel is recorded as `sent`, then `acked`
+  (with ids), `rejected` or `unknown` (with `SendResult::Failed`'s `fields`: outcome, kind, SDK
+  cause code, venue code), or `accountChanged`. A refusal's backoff is recorded as `retryScheduled`.
+- **Lifecycle.** `tightened` and `loosened` (from and to), `resized`, `adopted` (a stop the
+  maintainer did not place, once, even when it leaves the maintainer's stops and comes back),
+  `stopGone` (gone without the maintainer's cancel: the venue cancelled it, it triggered or it
+  filled) and `warning`. Stops are observed only on a loaded, current order list: one still
+  loading or stale records nothing.
+- **Unprotected windows.** An open side with no working standalone loss stop starts a window with
+  its reason: the core's, `placementRejected`, `moveFailed`, `awaitingConfirmation` or `placing`.
+  It ends with `stopLive`, `flat`, `inactive`, `excluded` or `handedOver`. A window still open after
+  `UNPROTECTED_REPORT_AFTER_MS` (20 s) is recorded `overdue` once per episode, carrying its decision
+  and the last venue error. The crate has no clock: the host calls
+  `MaintainerState::check_unprotected` from its timer (`next_unprotected_overdue`), and
+  `end_unprotected_windows` when it stops maintaining an account.
+- **Gate refusals.** A failed pre-entry tighten records the refusal with its candidate decision.
+  A host's own gate records its refusals with `record_gate_refusal`.
+- **No secrets.** Venue and warning text passes `safe_cex_engine::diagnostic::scrub` and is cut to
+  300 characters before it enters a record. The account in a record is the host's label, never a
+  credential. A host's Sentry event carries closed fields only.
+
+The server's resident (`hosts/server/src/resident_auto_stop.rs`) journals every record and sends
+one `resident_auto_stop.unprotected` Sentry event per overdue window. The web keeps its own
+`autoStopTelemetry.ts` until it runs this crate's maintainer (TEAL-657), and then forwards these
+records instead.
+
 ### Auto SL add sizing
 
 For an add to an open position, Auto SL caps size using a stop at least
@@ -120,6 +171,9 @@ refuses there. A floor `noFit` is final and worded the same; without the field,
 one lot fits on the real book with its stop one tick past every entry the search walks
 past (`auto_stop_entry_prices`: working entries, extra entries and the order's legs),
 so a resting entry deeper than the order cannot hide the floor (TEAL-858).
+Where one lot fails without the floor too, `noFit` carries `blockedBy` instead (TEAL-736): the
+market or the deepest entry binds, and the two fields never appear together. The host words the
+floor first, then `blockedBy`.
 
 The seeded Auto SL parity cases explicitly use the legacy tick bound. Both
 harnesses supply a positive distance small enough to leave that bound in force.

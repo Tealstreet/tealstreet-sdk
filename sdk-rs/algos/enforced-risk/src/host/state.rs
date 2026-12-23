@@ -50,15 +50,20 @@ pub const LEGACY_ADOPTION_WINDOW_MS: f64 = 10.0 * 60_000.0;
 const LEGS_FLAT: &str = "flat";
 /// TS: LEGS_PARTIAL. The `legs` key prefix of a Bybit market entry's Partial (TEAL-692).
 const LEGS_PARTIAL: &str = "partial";
-/// TS: LEGS_SENT and LEGS_SHOWN. Markers beside a sent Orderly entry's price (TEAL-940).
+/// TS: LEGS_SENT and LEGS_SHOWN. Markers beside a sent Orderly or WOO entry's price (TEAL-940).
 const LEGS_SENT: &str = "sent";
 const LEGS_SHOWN: &str = "shown";
+/// TS: LEGS_REPLACED. The `legs` key prefix on WOO, where a trader's whole stop may rest beside
+/// ours at the same price: read only by `adopt_own_legs_after_fill` (TEAL-939).
+const LEGS_REPLACED: &str = "replaced|";
+/// TS: REPLACEMENT_OVERLAP_MS.
+const REPLACEMENT_OVERLAP_MS: f64 = 5_000.0;
 const SEEN_MAP_CAP: usize = 512;
 /// TS: CORE_CREDITS_TRADER_STOPS. The pinned core cannot tell the trader's stops apart (SDK #4329).
 pub const CORE_CREDITS_TRADER_STOPS: bool = false;
 
 /// TS: FULL_STOP_VENUES. One Full stop per side, moved on an add (TEAL-644/645, TEAL-936, TEAL-939).
-const FULL_STOP_VENUES: [&str; 10] = [
+const FULL_STOP_VENUES: [&str; 11] = [
     "bybit",
     "bybitinverse",
     "bybitdemo",
@@ -69,6 +74,7 @@ const FULL_STOP_VENUES: [&str; 10] = [
     "what",
     "bitunix",
     "paper",
+    "woo",
 ];
 /// TS: ORDERLY_VENUES. One stop and take profit pair per position, replaced whole by any new stop,
 /// whoever set it (TEAL-936).
@@ -76,9 +82,12 @@ const ORDERLY_VENUES: [&str; 4] = ["woofi", "kodiakfi", "mode", "what"];
 /// TS: SLOT_VENUES. Bybit's API, the demo account's included: Full slot rows carry
 /// `stopScope: position`.
 const SLOT_VENUES: [&str; 4] = ["bybit", "bybitinverse", "bybitdemo", "paper"];
-/// TS: UNMARKED_SLOT_VENUES. One whole stop per position, listed at size 0 with no `stopScope`
-/// (TEAL-939).
-const UNMARKED_SLOT_VENUES: [&str; 1] = ["bitunix"];
+/// TS: TRADER_WHOLE_STOP_VENUES. Auto stop loss keeps its own stops there as before, but never
+/// sends a whole one beside the trader's: both venues refuse a second (TEAL-939).
+const TRADER_WHOLE_STOP_VENUES: [&str; 5] = ["okx", "okxdemo", "okxeu", "okxeudemo", "blofin"];
+/// TS: PAIRED_BY_REPLACEMENT_VENUES. The engine cancels a whole stop or take profit to send it
+/// again as a pair with the other one just placed.
+const PAIRED_BY_REPLACEMENT_VENUES: [&str; 2] = ["woo", "blofin"];
 /// TS: NO_LEGACY_ADOPTION_VENUES. Their list cannot tell an older build's whole stop from the
 /// trader's, so it is taken as the trader's (TEAL-939).
 const NO_LEGACY_ADOPTION_VENUES: [&str; 7] = [
@@ -140,7 +149,8 @@ struct OwnLeg {
     key: String,
     price: f64,
     seen_at: f64,
-    full: bool,
+    /// `LEGS_PARTIAL`, or [`full_leg_kind`].
+    kind: &'static str,
 }
 
 /// The store the web host keeps in jotai settings and module memory, as one value.
@@ -154,6 +164,9 @@ pub struct AutoStopState {
     frozen: Value,
     excluded: AutoStopExcluded,
     own_leg_triggers: BTreeMap<String, OwnLeg>,
+    /// TS: besideOwnSince. When a whole stop not known as ours was first seen on WOO beside a
+    /// working one of ours.
+    beside_own_since: BTreeMap<String, f64>,
     first_seen: BTreeMap<String, f64>,
     moved_by_other: BTreeMap<String, f64>,
     has_reader: bool,
@@ -256,15 +269,90 @@ pub fn keeps_full_stop_on(exchange_name: &str) -> bool {
         )
 }
 
-/// TS: entryStopTakesFullSlot. HyroTrader on the fill, Orderly as soon as it is sent.
+/// TS: holdsOneWholeStop. Whether a whole stop the trader set holds the side, so auto stop loss
+/// leaves it to that stop.
+pub fn holds_one_whole_stop(exchange_name: &str) -> bool {
+    keeps_full_stop_on(exchange_name) || TRADER_WHOLE_STOP_VENUES.contains(&exchange_name)
+}
+
+/// TS: UNMARKED_SLOT_VENUES. One whole stop per position, listed at size 0 with no `stopScope`
+/// (TEAL-939).
+fn is_unmarked_slot_venue(exchange_name: &str) -> bool {
+    exchange_name == "bitunix" || TRADER_WHOLE_STOP_VENUES.contains(&exchange_name)
+}
+
+/// TS: PAIRED_BY_REPLACEMENT_VENUES.has.
+pub fn pairs_by_replacement(exchange_name: &str) -> bool {
+    PAIRED_BY_REPLACEMENT_VENUES.contains(&exchange_name)
+}
+
+/// TS: entryStopTakesFullSlot. HyroTrader on the fill, Orderly and WOO as soon as it is sent.
 pub fn entry_stop_takes_full_slot(exchange_name: &str) -> bool {
-    exchange_name == "hyrotrader" || ORDERLY_VENUES.contains(&exchange_name)
+    matches!(exchange_name, "hyrotrader" | "woo") || ORDERLY_VENUES.contains(&exchange_name)
 }
 
 /// TS: REBUILT_SLOT_VENUES. A take profit joining or leaving can place the side's stop again
-/// under a new id: Orderly on either, Bitunix when the take profit alone is cancelled.
+/// under a new id: Orderly on either, Bitunix when the take profit alone is cancelled, WOO when
+/// one joins. On WOO the price names only a just-sent entry's stop (`is_stop_of_sent_entry`).
 fn rebuilds_slot_stop(exchange_name: &str) -> bool {
-    ORDERLY_VENUES.contains(&exchange_name) || UNMARKED_SLOT_VENUES.contains(&exchange_name)
+    matches!(exchange_name, "bitunix" | "woo") || ORDERLY_VENUES.contains(&exchange_name)
+}
+
+/// TS: stopRowId. The id a stop's row is listed under: BloFin answers a placement with the pair's
+/// `tpslId` and lists its stop as `<tpslId>__stop_loss` (TEAL-939).
+pub fn stop_row_id(exchange_name: &str, id: &str) -> String {
+    if exchange_name == "blofin" && !id.contains("__") {
+        format!("{id}__stop_loss")
+    } else {
+        id.to_owned()
+    }
+}
+
+/// TS: splitsSizedStops. WOO's engine splits a sized stop over the max lot into several orders and
+/// refuses an amend past it, so its own sized stops on a side count as one stop (TEAL-961).
+pub fn splits_sized_stops(exchange_name: &str) -> bool {
+    exchange_name == "woo"
+}
+
+/// TS: replacesSizedStop. A whole stop takes the place of a sized one of ours there: it is placed
+/// first, then consolidation cancels the sized one (TEAL-939).
+pub fn replaces_sized_stop(exchange_name: &str) -> bool {
+    keeps_full_stop_on(exchange_name) || pairs_by_replacement(exchange_name)
+}
+
+/// TS: wholeStopReplacesTakeProfit. A whole stop sent now would cancel the trader's whole take
+/// profit to place both as a pair, losing it if that fails (TEAL-939).
+pub fn whole_stop_replaces_take_profit(
+    orders: &[Rc<Order>],
+    symbol: &str,
+    side: PositionSide,
+    exchange_name: &str,
+) -> bool {
+    pairs_by_replacement(exchange_name)
+        && orders.iter().any(|o| {
+            o.symbol == symbol
+                && o.order_type == OrderType::TakeProfit
+                && !matches!(o.status, OrderStatus::Canceled | OrderStatus::Closed)
+                && stop_guards_side(o) == side
+                && is_full_stop(o)
+        })
+}
+
+/// TS: fullLegKind.
+fn full_leg_kind(exchange_name: &str) -> &'static str {
+    if pairs_by_replacement(exchange_name) {
+        LEGS_REPLACED
+    } else {
+        ""
+    }
+}
+
+/// TS: WORKING_LEG.
+fn is_working_leg(order: &Order) -> bool {
+    matches!(
+        order.status,
+        OrderStatus::Open | OrderStatus::Creating | OrderStatus::Updating
+    )
 }
 
 /// JS `.` matches anything but a line terminator.
@@ -296,23 +384,26 @@ fn recorded_ids_of(id: &str) -> Vec<String> {
     }
 }
 
-/// Where a stop sharing its order with a take profit may be put back by the venue's engine
-/// (`UNMARKED_SLOT_VENUES`): a host notes those stops on every orders change (TS `noteSharedStops`).
+/// Where a whole stop may be put back by the venue's engine (`may_be_placed_again`): a host notes
+/// those stops on every orders change (TS `noteSharedStops`).
 pub fn puts_stops_back(exchange_name: &str) -> bool {
-    UNMARKED_SLOT_VENUES.contains(&exchange_name)
+    exchange_name == "bitunix" || pairs_by_replacement(exchange_name)
 }
 
-/// TS: sharesOrderWithTakeProfit. Cancelling only the take profit cancels that order, and the
-/// engine then places the stop again under a new one (TEAL-939).
-pub fn shares_order_with_take_profit(order: &Order, exchange_name: &str) -> bool {
+/// TS: mayBePlacedAgain. A whole stop the engine may cancel and place again by itself: on Bitunix
+/// one sharing its order with a take profit, when only that take profit is cancelled; on WOO and
+/// BloFin any, when a take profit joins it (TEAL-939).
+pub fn may_be_placed_again(order: &Order, exchange_name: &str) -> bool {
     // TS `/__.+__sl$/`: only what follows the first mark is `.`
-    let named = order
-        .id
-        .strip_suffix("__sl")
-        .is_some_and(|rest| pair_marks(rest).any(|at| js_dot_all(&rest[at + 2..])));
-    UNMARKED_SLOT_VENUES.contains(&exchange_name)
+    let named = || {
+        order
+            .id
+            .strip_suffix("__sl")
+            .is_some_and(|rest| pair_marks(rest).any(|at| js_dot_all(&rest[at + 2..])))
+    };
+    is_protective_stop(order)
         && is_full_slot_stop(order, exchange_name)
-        && named
+        && (pairs_by_replacement(exchange_name) || (exchange_name == "bitunix" && named()))
 }
 
 /// TS: isPositionFullStop.
@@ -328,9 +419,15 @@ pub fn is_position_partial_stop(order: &Order) -> bool {
         && !order.is_attached()
 }
 
-/// TS: isFullSlotStop.
+/// TS: isFullSlotStop. OKX lists every trailing stop at size 0 whatever it covers, and takes a
+/// whole stop beside it, so there one never is the slot (TEAL-939).
 pub fn is_full_slot_stop(order: &Order, exchange_name: &str) -> bool {
-    if entry_stop_takes_full_slot(exchange_name) || UNMARKED_SLOT_VENUES.contains(&exchange_name) {
+    if TRADER_WHOLE_STOP_VENUES.contains(&exchange_name)
+        && order.order_type == OrderType::TrailingStopLoss
+    {
+        return false;
+    }
+    if entry_stop_takes_full_slot(exchange_name) || is_unmarked_slot_venue(exchange_name) {
         !order.is_attached() && is_full_stop(order)
     } else {
         is_position_full_stop(order)
@@ -367,7 +464,7 @@ pub fn liquidation_price_of(positions: &[HostPosition], side: PositionSide) -> O
 }
 
 /// TS: byVenueId. Numeric ids by value, else by text.
-fn by_venue_id(a: &Order, b: &Order) -> Ordering {
+pub fn by_venue_id(a: &Order, b: &Order) -> Ordering {
     let digits = |id: &str| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit());
     let (x, y) = (a.id.as_str(), b.id.as_str());
     if digits(x) && digits(y) && x.len() != y.len() {
@@ -389,7 +486,10 @@ fn may_be_unrecorded_auto_stop(order: &Order, exchange_name: &str) -> bool {
     if !is_loss_stop_for(order, &order.symbol, stop_guards_side(order)) {
         return false;
     }
-    if SLOT_VENUES.contains(&exchange_name) || entry_stop_takes_full_slot(exchange_name) {
+    // WOO's sized stops too: auto stop loss places its own there untagged (TEAL-939)
+    if SLOT_VENUES.contains(&exchange_name)
+        || (entry_stop_takes_full_slot(exchange_name) && !splits_sized_stops(exchange_name))
+    {
         return is_full_slot_stop(order, exchange_name);
     }
     if exchange_name.starts_with("hyperliquid") {
@@ -439,6 +539,7 @@ impl AutoStopState {
             frozen,
             excluded: read_auto_stop_excluded(excluded),
             own_leg_triggers: BTreeMap::new(),
+            beside_own_since: BTreeMap::new(),
             first_seen: BTreeMap::new(),
             moved_by_other: BTreeMap::new(),
             has_reader: false,
@@ -718,9 +819,10 @@ impl AutoStopState {
         let flat_at = self.leg_at(account, &format!("{prefix}{LEGS_FLAT}"));
         let at = math_max(now, flat_at + 1.0);
         if entry_stop_takes_full_slot(exchange_name) {
-            self.record_ids(OwnedMap::Legs, account, &[format!("{prefix}{trigger}")], at);
-            // read only where a rebuild hides the stop's id; this clock's own time (TEAL-940)
-            if ORDERLY_VENUES.contains(&exchange_name) {
+            let leg = format!("{prefix}{}{trigger}", full_leg_kind(exchange_name));
+            self.record_ids(OwnedMap::Legs, account, &[leg], at);
+            // read only where the stop's id is not known from the send; this clock's own time (TEAL-940)
+            if ORDERLY_VENUES.contains(&exchange_name) || pairs_by_replacement(exchange_name) {
                 let sent = format!("{prefix}{LEGS_SENT}|{trigger}");
                 self.record_ids(OwnedMap::Legs, account, &[sent], now);
             }
@@ -817,7 +919,11 @@ impl AutoStopState {
                     key,
                     price,
                     seen_at: now,
-                    full: entry_stop_takes_full_slot(exchange_name),
+                    kind: if entry_stop_takes_full_slot(exchange_name) {
+                        full_leg_kind(exchange_name)
+                    } else {
+                        LEGS_PARTIAL
+                    },
                 },
             );
         }
@@ -847,10 +953,11 @@ impl AutoStopState {
         };
         let side = stop_guards_side(order);
         let key = slot_key(account, &order.symbol, side);
+        let leg_kind = if partial { LEGS_PARTIAL } else { "" };
         if self
             .own_leg_triggers
             .values()
-            .any(|leg| leg.key == key && leg.full != partial && same_price_loose(leg.price, price))
+            .any(|leg| leg.key == key && leg.kind == leg_kind && same_price_loose(leg.price, price))
         {
             return true;
         }
@@ -883,6 +990,58 @@ impl AutoStopState {
             };
             since.is_none_or(|since| within_send_wait(since, now))
                 && same_price_loose(js_number(trigger), price)
+        })
+    }
+
+    /// TS: isStopOfSentEntry. The whole stop an own WOO entry was just sent with, whose id no
+    /// answer names: at the sent price, within the send's wait, and only until a stop of ours was
+    /// seen there. Any other stop at that price is the trader's (TEAL-645, TEAL-939).
+    fn is_stop_of_sent_entry(
+        &mut self,
+        order: &Order,
+        account: &str,
+        orders: &[Rc<Order>],
+        now: f64,
+    ) -> bool {
+        let tagged = order
+            .client_order_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty());
+        let Some(price) = stop_trigger_of(order).filter(|_| !tagged && !self.resident) else {
+            return false;
+        };
+        let id = format!("{account}|{}", order.id);
+        let side = stop_guards_side(order);
+        let beside_own = orders.iter().any(|o| {
+            o.id != order.id
+                && is_working_leg(o)
+                && !o.is_attached()
+                && is_loss_stop_for(o, &order.symbol, side)
+                && self.owns_auto_stop(o, orders, account, now)
+        });
+        if beside_own {
+            self.beside_own_since.entry(id).or_insert(now);
+            return false;
+        }
+        if self
+            .beside_own_since
+            .get(&id)
+            .is_some_and(|since| now - since > REPLACEMENT_OVERLAP_MS)
+        {
+            return false;
+        }
+        let prefix = format!("{}|{}|", order.symbol, side_name(side));
+        let replaced = format!("{prefix}{LEGS_REPLACED}");
+        let legs = self.legs_of(account);
+        let flat_at = self.leg_at(account, &format!("{prefix}{LEGS_FLAT}"));
+        legs.iter().any(|(leg, at)| {
+            let Some(sent) = leg.strip_prefix(&replaced) else {
+                return false;
+            };
+            *at > flat_at
+                && unshown_since(&legs, &prefix, sent)
+                    .is_some_and(|sent_at| within_send_wait(sent_at, now))
+                && same_price_loose(js_number(sent), price)
         })
     }
 
@@ -923,6 +1082,8 @@ impl AutoStopState {
     }
 
     /// TS: adoptOwnLegsAfterFill. TS's `Date.now()` reads are `now`.
+    // ports JS `!(a > b)`, which NaN satisfies
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
     pub fn adopt_own_legs_after_fill(
         &mut self,
         account: &str,
@@ -935,8 +1096,15 @@ impl AutoStopState {
         if !entry_slot && !SLOT_VENUES.contains(&exchange_name) {
             return;
         }
+        let replaces = pairs_by_replacement(exchange_name);
+        self.beside_own_since
+            .retain(|_, since| !(now - *since > OWN_LEG_MEMORY_MS));
         for order in orders {
             if !is_stop_type(order) || self.recorded_ownership(account, order).is_some() {
+                continue;
+            }
+            // one the engine has cancelled is not adopted: it would stand for the stop that replaces it
+            if replaces && !is_working_leg(order) {
                 continue;
             }
             let slot = if entry_slot {
@@ -944,7 +1112,15 @@ impl AutoStopState {
             } else {
                 is_position_partial_stop(order)
             };
-            if slot && self.is_own_leg_after_fill(order, account, now) {
+            if !slot {
+                continue;
+            }
+            let own = if replaces {
+                self.is_stop_of_sent_entry(order, account, orders, now)
+            } else {
+                self.is_own_leg_after_fill(order, account, now)
+            };
+            if own {
                 self.remember_own_auto_stop(&order.id.clone(), account, now);
             }
         }
@@ -990,7 +1166,8 @@ impl AutoStopState {
         }
         let prefix = format!("{symbol}|{}|", side_name(side));
         let flat = format!("{prefix}{LEGS_FLAT}");
-        let current = format!("{prefix}{}", js_number_string(trigger));
+        let full_kind = full_leg_kind(exchange_name);
+        let current = format!("{prefix}{full_kind}{}", js_number_string(trigger));
         let legs = self.legs_of(account);
         let flat_at = legs.get(&flat).copied().unwrap_or(f64::NEG_INFINITY);
         let at = legs.get(&current).copied().unwrap_or(f64::NEG_INFINITY);
@@ -1003,6 +1180,17 @@ impl AutoStopState {
             })
             .map(|(leg, time)| (leg, *time))
             .collect();
+        // on a paired venue a newer sent price first reaches its slot before the one held is retired
+        if !full_kind.is_empty()
+            && at > flat_at
+            && prices.iter().any(|(leg, time)| {
+                leg[prefix.len()..].starts_with(full_kind)
+                    && *time > at
+                    && now - time < OWNERSHIP_GIVE_UP_MS
+            })
+        {
+            return;
+        }
         // a price an entry was sent with whose stop has not shown yet: kept from its send for
         // OWNERSHIP_GIVE_UP_MS, never renewed, and dropped once the own stop was seen there and moved off it
         let unshown: Vec<(&String, f64)> = prices
@@ -1116,14 +1304,8 @@ impl AutoStopState {
             PositionSide::Long => OrderSide::Buy,
             PositionSide::Short => OrderSide::Sell,
         };
-        let working_leg = |status: OrderStatus| {
-            matches!(
-                status,
-                OrderStatus::Open | OrderStatus::Creating | OrderStatus::Updating
-            )
-        };
         orders.iter().any(|entry| {
-            if entry.symbol != symbol || !is_working_opening_row(entry, opening, orders) {
+            if entry.symbol != symbol || !is_working_opening_row(entry, opening, orders, None) {
                 return false;
             }
             let legs: Vec<&Rc<Order>> = orders
@@ -1132,7 +1314,7 @@ impl AutoStopState {
                     o.parent_id.as_deref() == Some(entry.id.as_str())
                         && o.id != entry.id
                         && is_loss_stop_for(o, symbol, side)
-                        && working_leg(o.status)
+                        && is_working_leg(o)
                 })
                 .collect();
             let bracketed = entry.stop_loss.is_some_and(|stop| stop > 0.0) || !legs.is_empty();
@@ -1209,7 +1391,15 @@ impl AutoStopState {
                     }
                 }
             } else if !NO_LEGACY_ADOPTION_VENUES.contains(&exchange_name) {
-                for o in standalone.iter().filter(|o| is_full_stop(o)) {
+                // OKX lists the trader's sized trailing stops at size 0 too (TEAL-939)
+                let whole = |o: &Order| {
+                    if TRADER_WHOLE_STOP_VENUES.contains(&exchange_name) {
+                        is_full_slot_stop(o, exchange_name)
+                    } else {
+                        is_full_stop(o)
+                    }
+                };
+                for o in standalone.iter().filter(|o| whole(o)) {
                     adopt(&o.id);
                 }
             }
@@ -1474,6 +1664,7 @@ impl AutoStopState {
         self.page = AutoStopOwned::default();
         self.owned = self.stored.clone();
         self.own_leg_triggers.clear();
+        self.beside_own_since.clear();
         self.forget_ownership_reads();
     }
 
@@ -1544,7 +1735,7 @@ impl AutoStopState {
         }
         let orders = &book.orders;
         let slot = exchange_name
-            .filter(|name| keeps_full_stop_on(name))
+            .filter(|name| holds_one_whole_stop(name))
             .and_then(|name| self.trader_full_slot_stop(account, orders, symbol, side, name, now));
         let traders = |o: &Rc<Order>| {
             !slot.as_ref().is_some_and(|slot| Rc::ptr_eq(slot, o))

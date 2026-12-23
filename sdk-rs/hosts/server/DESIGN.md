@@ -1755,6 +1755,17 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   starts again from the refusal, with a recheck when it ends (#4464 review J2).
 - **Holds.** The maintainer keeps the web's 15 s loosening hold, 30 s own-write hold and its skip
   of attached legs, against writers it cannot see (a LOCAL page).
+- **Telemetry (TEAL-631).** Every Auto SL record the crate emits (`Event::Record`: decisions,
+  writes with the venue's code, lifecycle, unprotected windows, gate refusals; see the crate's
+  README) is one journal line, `resident auto-sl <type> key=value ...`. A window and a failed write
+  log at warn level, the rest at info. The run loop also wakes for the next window due
+  (`next_unprotected_overdue`). A window still open after 20 s logs at error level and sends one
+  `resident_auto_stop.unprotected` Sentry event per episode, carrying only the verified user, user
+  tag, venue, the closed reason (`target`; not `cause`, which would make it a transport warning),
+  error kind and a venue code only when short and plain: never the account name, a symbol or an
+  order id. Telling live clients `client`, or a round ending with a client writing, ends the
+  resident's open windows (`handedOver`), since their pages watch those sides from then on. A
+  symbol left with nothing ends its windows (`flat`) and its telemetry memory goes with it.
 - **Writes.** Stops are reduce-only `stop_market`, triggered at the price, good till cancelled,
   amount 0 for a Full stop, carrying the auto stop tag where the venue keeps it (below) and no
   caller id elsewhere; the resident remembers the ids it placed. They trigger
@@ -1768,7 +1779,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   retains the refusal kind and venue code. After a definite BloFin whole-stop refusal with
   `102114`, a current order view showing the observed stop gone, a complete post-refusal relist,
   or a same-side whole-stop cancellation dated after the refusal can release the hold once the slot
-  is empty. A whole-position take profit on that side fills the slot too. A new read cover wakes a held side even if the order rows are unchanged (TEAL-969).
+  is empty, or the side then takes a sized stop: beside the trader's whole take profit on BloFin or
+  WOO the resident's stop is sized to the position, and beside the trader's whole stop it places
+  none (TEAL-939, TEAL-1041). A new read cover wakes a held side even if the order rows are unchanged (TEAL-969).
   A placement that is or may be resting holds its side (`Unresolved`), reserved inside the admission step before
   the command is queued, so a task cut short mid-write leaves it held; only a proven no-effect
   answer frees it. Nothing on a held side is maintained (no placement, amend or cancel), past the
@@ -1984,12 +1997,15 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     a second time; confirmed ownership is not recorded at all, so after a restart an untagged
     resident stop reads as the trader's;
   - the rest of the web's one-whole-stop rules (TEAL-959). The crate keeps NX master's: the
-    single slot on Bybit, HyroTrader, Orderly venues, Bitunix and paper, and Bitunix's 5 s wait
-    for a stop it puts back. Like the web on every frame, the resident notes Bitunix's shared
+    single slot on Bybit, HyroTrader, Orderly venues, Bitunix, WOO and paper, a whole stop of the
+    trader's left alone on OKX and BloFin too, a sized stop split over WOO's max lot counted as
+    one, and the 5 s wait on Bitunix, WOO and BloFin for a stop the engine puts back. BloFin
+    answers a placement with its pair's id, so the resident records and holds it as
+    `<id>__stop_loss`, the id its row has. Like the web on every frame, the resident notes those
     stops on every round woken by rows, writer or not, so taking over mid-put-back still waits; a
     stop shared and unshared within one round's sends is missed. The opening tighten's pieces
-    (`takesWholeStopAlone`, its put-back wait) are not ported: no host runs the tighten yet. WOO, BloFin and OKX follow NX #12009 once it
-    merges; until then the resident could place its own whole stop over the trader's there.
+    (`takesWholeStopAlone`, its put-back wait) are not ported: no host runs the tighten yet, and nor is the web's 20-30 s look for an answered stop no
+    list shows (`stopMayStillShow`), which the resident's own hold on that side covers.
     Orderly, WOO, BloFin and Bitunix never adopt a whole stop as an older build's
     (`NO_LEGACY_ADOPTION_VENUES`). Orderly and Bitunix add a price-based path: a slot stop owned by
     the trigger Auto SL last kept there (`keep_own_slot_trigger_recorded`,
@@ -2132,13 +2148,56 @@ unknown. Actor-queued nuke work carries the original registration and rechecks
 its liveness, account holder and IO authority after load waits and after the
 actor's store read. A server-owned account-port adapter also rechecks that
 registration and both captured expiry bounds before every native command,
-including close legs after an awaited cancel. Nuke receipts carry the original
+including close legs after an awaited cancel (the one exception is below). Nuke receipts carry the original
 monotonic age deadline and UUID expiry through startup and actor store waits;
 neither wait resets the budget. Expiry blocks every remaining native leg and
 returns unknown with an expired message, without inventing a notSent proof.
 Retirement fences new legs and drops stale outcomes; already handed-off work
 remains uncertain. An aborted/abandoned nuke settles unknown on
 its captured output, never another owner's registration.
+
+**Cleanup after a nuke's limit (TEAL-1034).** A nuke stops the account's chases and TWAPs
+first, and one of their orders can land, or need its cancel, after the 10 seconds. Those
+cancels go through `AccountPort::cancel_own_orders`, whose fence (`ActionGuard::check_cleanup`)
+gives 15 more seconds, but only for a cancel by order ID that only removes risk
+(`cancel_removes_risk`). Cancelling a reduce-only order, stop, take-profit or trailing stop
+does not, unless the account's complete position list shows that symbol closed; that order
+is left in place and named. Token expiry and a replaced registration still refuse
+everything, and placements, closes, amends and symbol-wide cancels keep the 10-second limit.
+Each cancel is sent at most three times, and again only when the last try provably did
+nothing (never sent, or rate limited): an unanswered or unknown one is never resent. All
+chases are settled at once, so a slow cancel does not use up another's time.
+When it ends, the nuke names each algo order it could not prove ended ("These automated
+orders may still be open: …") first in its unknown receipt, up to five, and each algo's own
+notice names its orders too. An accepted symbol cancel afterwards counts as proof, except
+where it misses unseen orders. `stopAlgos` settles unknown with the same words; the legacy
+reply, whose browser goes on to cancel, carries them as `warning`.
+
+Hosted typed EXEC uses the same 10-second dispatch deadline. It can still
+report the venue's reply to a request handed off before expiry while the
+initiating registration and token are valid. The outcome notice and correlated
+EXEC reply describe the known effects and any skipped steps. Partial order IDs
+are retained as reconciliation evidence. Break-even warns
+of missing protection if the old stops may have been removed and the new stop
+was unsent or unconfirmed. The initiating guard follows queued commands to
+the final native send, including sequential batches and nuke cleanup cancels.
+Direct HTTP and HOW recheck the guard when the send begins. Exchange replies
+can still settle released work, and reads that settle it are never fenced. The
+typed action receipt still reports admission separately.
+
+Unmanaged venue writes keep the same guard: `Venue::http_write_command` names the
+command behind each one, so a write queued behind a session refresh (Paradex's
+JWT) or later in the same job is refused as `notSent` once that command expires.
+Shared prerequisites such as the refresh itself name no command. A venue that
+adds an unmanaged write must name its owner there. A managed write refused after
+the engine's release claim, between that claim and the transport's own recheck,
+never reaches the venue but is reported as unconfirmed, because the claim has
+already recorded it as released.
+
+This deadline guard is separate from a resident write's send authority (TEAL-872):
+the authority is a revocable signing lease that only venues with fenced writes
+accept, while the deadline covers every venue. A command can carry either or both
+(`AccountHandle::command_guarded`).
 
 Typed action outcomes are `applied`, `refused` with a proven `notSent`, or
 `unknown`. Multi-leg failures and errors lacking no-dispatch proof are unknown.
