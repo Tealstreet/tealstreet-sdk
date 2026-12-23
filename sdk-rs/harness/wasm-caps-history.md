@@ -5633,3 +5633,17 @@ only Bybit builds decode the command. Rule 17 adds the 10,240 B reserve and roun
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | bybit | 2996174 | 2967552 | 3006464 | 10290 | `61cc6f534ac77eb6d2aa4000b1dc4bf49fd7c438587d5d664cd2f1e401fda381` |
+
+## 2026-12-23 — TEAL-943 price reads in Bybit algos (#4507)
+
+Commit `5d453ce61be`, measured by its own CI family job (run 51223167496, job 158218926137), 5,112 B over the
+cap and 13,656 B above the PR's previous head `8d2395757ff` (2,997,920 B). `exec`, chasers and TWAP limit slices
+now read a price nothing streams before they size or price an order, instead of using one up to 30 s old. That
+code is spread over the algos, the engine command and Bybit's read; no single part is large. Trimmed first: the
+reads are compiled only into builds with a ticker interest (other families grow about 1.2 KB over master and stay
+under their caps), and `exec` reads once per step instead of once per order. Rule 17 adds the 10,240 B reserve
+and rounds up to a KiB.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bybit | 3011576 | 3006464 | 3021824 | 10248 | `372c5782f861c621df6f1ad3415c5e4314366fa8ac49eaa41604d9c37a360084` |
