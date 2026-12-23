@@ -69,6 +69,8 @@ struct Pending {
     incomplete: Option<Box<HistoryCompleteness>>,
     /// Order-affecting commands are logged with their result when they settle.
     audit: Option<Audit>,
+    /// Tells the account's resident Auto SL how the whole orders this placed ended.
+    whole_orders: Option<crate::resident_auto_stop::WholeOrdersWatch>,
 }
 
 struct Audit {
@@ -1133,9 +1135,9 @@ impl Session {
             return;
         }
         if let Some(user) = &self.identity.user {
-            self.taken_over = self
-                .registry
-                .open_session(&self.resume_id, user, &self.resume_proof);
+            self.taken_over =
+                self.registry
+                    .open_session(&self.resume_id, user, &self.resume_proof, self.socket);
         }
         if self.identity.user.is_some() && self.identity.resume_from.is_some() {
             // The resume id rides the URL; resuming waits for the first frame's in-band proof.
@@ -1621,7 +1623,9 @@ impl Session {
                     return Ok(());
                 }
                 self.forget_disposed();
-                if !self.joined.contains_key(&account_name) {
+                if !self.joined.contains_key(&account_name)
+                    && !self.dispose_unresumed(&account_name)
+                {
                     self.refuse_session(&account_name, envelope::SessionRefusal::NotAdmitted);
                 }
                 self.drop_early(&account_name);
@@ -1674,6 +1678,27 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// A `dispose` for a label the session this socket named still holds, because the
+    /// resume found that session already resumed, or still open. False when it holds none.
+    fn dispose_unresumed(&self, name: &str) -> bool {
+        let Some(from) = self.identity.resume_from.as_deref() else {
+            return false;
+        };
+        let released = self.identity.resumable
+            && self.identity.user.is_some()
+            && self
+                .registry
+                .release_unresumed_label(from, self.user(), self.socket, name);
+        if released {
+            Log::info(&format!(
+                "dispose label {name} of the session socket {} could not resume",
+                self.socket
+            ));
+            self.metrics.note_dispose();
+        }
+        released
     }
 
     fn refuse_delegated_not_offered(&mut self, name: &str) {
@@ -3254,6 +3279,7 @@ impl Session {
             group: group.clone(),
             incomplete: None,
             audit: None,
+            whole_orders: None,
         };
         if !self.joined[name].account.running.io_allowed() {
             self.command_failure(
@@ -3322,6 +3348,7 @@ impl Session {
             },
         });
         completion.audit = audit;
+        completion.whole_orders = joined.account.watch_whole_orders(&command);
         joined.client.pending.lock().unwrap().insert(id, completion);
         let (client, handle) = (joined.client.id, joined.account.handle.clone());
         let (pending, out, name) = (joined.client.pending.clone(), out, name.to_owned());
@@ -3629,7 +3656,27 @@ fn after_load_pool<'a>(
     }
 }
 
+/// TS: not mayHaveTakenEffect.
+fn proven_no_effect(error: &Value) -> bool {
+    error["outcome"] == "notSent"
+        || (error["outcome"] == "rejected"
+            && !error["partial"].is_object()
+            && error["partialOrderIds"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+            && error["partialOrderCount"]
+                .as_u64()
+                .is_none_or(|kept| kept == 0))
+}
+
 fn settle(out: &Out, name: &str, mut pending: Pending, outcome: Result<Value, Value>) {
+    if let Some(watch) = pending.whole_orders.take() {
+        match &outcome {
+            Ok(ids) => watch.answered(ids),
+            Err(error) if proven_no_effect(error) => watch.had_no_effect(),
+            Err(_) => {}
+        }
+    }
     let audit = pending.audit.take().map(|mut audit| {
         if let Err(error) = &outcome
             && error["outcome"] == "notSent"
@@ -4551,6 +4598,7 @@ mod tests {
     mod delegated_instance_id;
     mod delegated_venue_admission;
     mod instance_id;
+    mod offline_removal;
 
     const WEB_CHASE: &str = r#"{"symbol":"BTCUSDT","size":0.01,"side":"buy","maxAttempts":1000,"reduceOnly":false,"delay":500,"origin":"web"}"#;
     const WEB_TWAP: &str = r#"{"accountName":"acct","activeMarket":{"id":"BTCUSDT","symbol":"BTCUSDT","base":"BTC","quote":"USDT","active":true,"precision":{"amount":0.001,"price":0.1},"limits":{"amount":{"min":0.001,"max":1000},"leverage":{"min":1,"max":100}},"isPerpetual":true},"size":0.1,"duration":600,"ordersCount":10,"side":"buy","chaserDelay":500,"reduceOnly":false,"randomnessPercentage":0,"useLimitOrders":false,"useChaserOrders":false,"origin":"web"}"#;
@@ -7687,6 +7735,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 audit: None,
+                whole_orders: None,
             },
         );
         notice_to_msg(&out, "acct", &json!({"type":"event","command":1}), &pending);
@@ -7724,6 +7773,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 audit: None,
+                whole_orders: None,
             },
         );
         let event = json!({"type":"event","level":"info","code":"history.incomplete","message":"partial","fields":{"command":3}});
@@ -7797,6 +7847,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 audit: None,
+                whole_orders: None,
             },
         );
         let notice =
@@ -7824,6 +7875,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 audit: None,
+                whole_orders: None,
             },
         );
         let message = "Your BTCUSDT edit was sent before the old stop’s cancellation was confirmed ({}). Check your open orders for a second stop.";
@@ -7833,6 +7885,78 @@ mod tests {
         let reply: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert_eq!(reply["d"]["data"]["success"], false);
         assert_eq!(reply["d"]["data"]["result"]["message"], message);
+    }
+
+    /// TEAL-1060: the resident hears the ids a client's take profit was answered with, or
+    /// whether its failure proves nothing rests; a client that left before the answer proves nothing.
+    #[test]
+    fn a_clients_take_profit_tells_the_resident_its_answer() {
+        use crate::resident_auto_stop::{Input, WholeOrdersAnswer, watch_whole_orders};
+        let take_profit: safe_cex_engine::model::PlaceOrderOpts = serde_json::from_value(json!({
+            "symbol": "BTCUSDT", "type": "take_profit_market", "side": "sell", "amount": 0.0,
+            "price": 70_000.0}))
+        .unwrap();
+        let (out, _sent, _) = Out::channel(16);
+        for (notice, expected) in [
+            (
+                Some(json!({"type":"done","command":3,"result":"[\"88\",\"89\"]"})),
+                WholeOrdersAnswer::Placed(vec!["88".to_owned(), "89".to_owned()]),
+            ),
+            (
+                Some(
+                    json!({"type":"done","command":3,"error":"refused","detail":{"outcome":"notSent"}}),
+                ),
+                WholeOrdersAnswer::NoEffect,
+            ),
+            (
+                Some(
+                    json!({"type":"done","command":3,"error":"refused","detail":{"outcome":"rejected"}}),
+                ),
+                WholeOrdersAnswer::NoEffect,
+            ),
+            (
+                Some(
+                    json!({"type":"done","command":3,"error":"refused","detail":{
+                    "outcome":"rejected","partialOrderIds":["88"]}}),
+                ),
+                WholeOrdersAnswer::Unknown,
+            ),
+            (
+                Some(json!({"type":"done","command":3,"error":"no answer"})),
+                WholeOrdersAnswer::Unknown,
+            ),
+            (None, WholeOrdersAnswer::Unknown),
+        ] {
+            let (tell, told) = std::sync::mpsc::channel();
+            let watch =
+                watch_whole_orders("woo", std::slice::from_ref(&take_profit), move |input| {
+                    tell.send(input).unwrap();
+                });
+            let pending = Arc::new(Mutex::new(HashMap::from([(
+                3,
+                Pending {
+                    request_id: json!(9),
+                    method: "placeOrder".into(),
+                    reply: methods::Reply::Result,
+                    group: None,
+                    incomplete: None,
+                    audit: None,
+                    whole_orders: watch,
+                },
+            )])));
+            assert!(matches!(
+                told.try_recv().unwrap(),
+                Input::WholeOrdersSent(..)
+            ));
+            match notice {
+                Some(notice) => notice_to_msg(&out, "acct", &notice, &pending),
+                None => drop(pending),
+            }
+            let Input::WholeOrdersAnswered(_, answer) = told.try_recv().unwrap() else {
+                panic!("told of the answer");
+            };
+            assert_eq!(answer, expected);
+        }
     }
 
     #[test]
@@ -7850,6 +7974,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 audit: None,
+                whole_orders: None,
             },
         );
         let notice = json!({"type":"done","command":3,"result":"[\"o1\"]"});

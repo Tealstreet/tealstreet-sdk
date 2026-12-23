@@ -944,12 +944,8 @@ impl ResidentRefusal {
     }
 
     /// Capacity that frees up without a new choice by the user, so retrying later can succeed.
-    /// A Flowstack user's own closed accounts leave their share when their resume window ends.
     pub(crate) fn transient(self) -> bool {
-        matches!(
-            self,
-            Self::Box | Self::FlowstackBox | Self::FlowstackApp | Self::FlowstackUser
-        )
+        matches!(self, Self::Box | Self::FlowstackBox | Self::FlowstackApp)
     }
 
     pub(crate) fn from_message(message: &str) -> Option<Self> {
