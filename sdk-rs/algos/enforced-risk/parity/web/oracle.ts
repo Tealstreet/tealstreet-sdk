@@ -624,6 +624,8 @@ const maintainerCase = async (rng: Rng, moving?: 'books' | 'slot') => {
   let entries: string[] | undefined;
   /** A Bitunix stop whose take profit alone was cancelled: the engine places it again under a new order. */
   let putBack: Order | undefined;
+  /** The positions an incomplete list left out. */
+  let missing: Position[] | undefined;
   const mutate = (kind: string) => {
     const store = engine.store;
     if (putBack && rng.chance(0.8)) {
@@ -761,6 +763,10 @@ const maintainerCase = async (rng: Rng, moving?: 'books' | 'slot') => {
         break;
       case 'incomplete':
         store.loaded = { ...store.loaded, positionsComplete: !store.loaded.positionsComplete };
+        // a list that is not whole can miss the side's position, which is no proof that the side is flat
+        if (store.loaded.positionsComplete) store.positions = missing ?? store.positions;
+        missing = store.loaded.positionsComplete || rng.chance(0.3) ? undefined : store.positions;
+        if (missing) store.positions = [];
         break;
       case 'dropEntries':
         store.orders = store.orders.filter((o) => o.type !== OrderType.Limit && o.parentId === undefined);
