@@ -34,6 +34,11 @@ export const commandRouter = async (
     adapter,
   );
 
+  // A macro button reads neither the reply nor the CLI lines, so an order that may be live is an `error` event too.
+  if (result.success === false && result.errorDetails?.outcome === 'unknown') {
+    exchange.emitter.emit('error', result.error ?? result.errorDetails.message);
+  }
+
   // If command wasn't handled by cli-core, it's unknown
   if (!result.handled) {
     exchange.emitter.emit('exec-log', {

@@ -753,8 +753,11 @@ result semantics; the outer executor cannot recover metadata it has discarded.
 Swarm, multi-symbol `buy`/`sell`, `close` and `bump` return `errorDetails` for all their
 requests (`order/orderOutcome.ts`, TEAL-1082 and TEAL-1108), the twin of
 `sdk-rs/algos/exec/src/outcome.rs`: `notSent` only when every request is proven not sent,
-`unknown` when any may be live. Change both together. All but swarm fail when any request
-did, and the error names what was accepted, what was not and what is unconfirmed.
+`unknown` when any may be live. Change both together. All of them fail when any
+request is `unknown`, and all but swarm when any was refused; the error names what was accepted,
+what was not and what is unconfirmed, and `data.orderIds` keeps a swarm's accepted IDs.
+`commandRouter` also emits an `unknown` failure as an `error` event, because a macro button reads
+no reply.
 
 `BaseCommand.error()` is for a refusal BEFORE anything was sent: it carries `notSent`, which
 lets `retry` repeat the command. After sending began, return `failure()`, which keeps the

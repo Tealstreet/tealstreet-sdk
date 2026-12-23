@@ -308,11 +308,11 @@ describe('SwarmCommand — failure modes', () => {
     let n = 0;
     (ex.placeOrder as ReturnType<typeof vi.fn>).mockImplementation(async () => {
       n++;
-      if (n === 1) throw new Error('boom');
+      if (n === 1) throw Object.assign(new Error('boom'), { outcome: 'rejected' });
       return ['ok'];
     });
     const r = await cmd.execute(ctx(['swarm', 'buy', '$1000', 'into', '5'], ex));
-    expect(r.success).toBe(true); // partial is still success() per implementation
+    expect(r.success).toBe(true); // a definite refusal leaves nothing to check
   });
 
   it('reports failure when ALL orders fail', async () => {
@@ -415,9 +415,9 @@ describe('SwarmCommand — suffix-USD size regression', () => {
       const placeOrder = ex.placeOrder as ReturnType<typeof vi.fn>;
       placeOrder
         .mockResolvedValueOnce(['s1'])
-        .mockRejectedValueOnce(new Error('slice 2 failed'))
+        .mockRejectedValueOnce(Object.assign(new Error('slice 2 failed'), { outcome: 'rejected' }))
         .mockResolvedValueOnce(['s3'])
-        .mockRejectedValueOnce(new Error('slice 4 failed'))
+        .mockRejectedValueOnce(Object.assign(new Error('slice 4 failed'), { outcome: 'rejected' }))
         .mockResolvedValueOnce(['s5']);
       const r = await cmd.execute(ctx(['swarm', 'buy', '1000$', 'into', '5'], ex));
       // Partial warning fires but the command still reports success
@@ -597,12 +597,12 @@ describe('SwarmCommand reports every order (TEAL-1082)', () => {
     expect(context.adapter.printWarning).toHaveBeenCalledWith('Swarm partial: 1 placed, 2 failed');
   });
 
-  it('keeps an accepted order and warns about a lost one', async () => {
-    const { result, context } = await swarm(['placed'], failed('lost', 'unknown'));
-    expect(result).toMatchObject({ success: true, data: { orderIds: ['placed'] } });
+  it('fails when an order beside an accepted one is lost, and names the accepted one', async () => {
+    const { result } = await swarm(['placed'], failed('lost', 'unknown'));
+    expect(result).toMatchObject({ success: false, data: { orderIds: ['placed'] } });
     expect(result.errorDetails).toMatchObject({ outcome: 'unknown', partialOrderIds: ['placed'] });
-    expect(context.adapter.printWarning).toHaveBeenCalledWith(
-      `Swarm partial: 1 placed, 1 BTCUSDT buy order(s) not confirmed. ${UNCONFIRMED}`,
+    expect(result.error).toBe(
+      `Swarm partial: 1 placed (order IDs placed), 1 BTCUSDT buy order(s) not confirmed. ${UNCONFIRMED}`,
     );
   });
 

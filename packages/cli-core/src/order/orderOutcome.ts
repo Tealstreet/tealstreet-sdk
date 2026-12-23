@@ -2,7 +2,7 @@ import type { CommandOutcome, SerializedCommandError } from '@tealstreet/safe-ce
 
 import { deserializeCommandError, serializeCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
 
-/** The engine's `bracket_link::UNCONFIRMED_ORDER`. Hosts match this exact text, so keep it unchanged. */
+/** The engine's `error::UNCONFIRMED_ORDER`. Hosts match this exact text, so keep it unchanged. */
 const UNCONFIRMED_ORDER = 'We couldn’t confirm this order. Check Open Orders and Positions before trying again.';
 
 type Elements = NonNullable<SerializedCommandError['elements']>;
@@ -120,19 +120,20 @@ export const settleOrders = (
   };
 };
 
+const idList = (ids: readonly string[]) => (ids.length > 0 ? ` (order IDs ${ids.join(', ')})` : '');
+
 export const swarmSummary = (
-  { named, placed, refused, unconfirmed }: SettledOrders,
+  { orderIds, named, placed, refused, unconfirmed }: SettledOrders,
   symbol: string,
   side: string,
 ): string => {
   if (unconfirmed > 0) {
     const counts = [
-      ...(placed > 0 ? [`${placed} placed`] : []),
+      ...(placed > 0 ? [`${placed} placed${idList(orderIds)}`] : []),
       ...(refused > 0 ? [`${refused} failed`] : []),
       `${unconfirmed} ${symbol} ${side} order(s) not confirmed`,
     ].join(', ');
-    const ids = named.length > 0 ? ` (order IDs ${named.join(', ')})` : '';
-    return `Swarm${placed > 0 ? ' partial' : ''}: ${counts}${ids}. ${UNCONFIRMED_ORDER}`;
+    return `Swarm${placed > 0 ? ' partial' : ''}: ${counts}${idList(named)}. ${UNCONFIRMED_ORDER}`;
   }
   if (refused === 0) return `Swarm placed: ${placed} ${symbol} ${side} order(s)`;
   return placed > 0 ? `Swarm partial: ${placed} placed, ${refused} failed` : 'Swarm: all orders failed to place';

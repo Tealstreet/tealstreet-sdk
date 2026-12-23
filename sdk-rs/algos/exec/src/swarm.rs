@@ -110,6 +110,15 @@ pub(crate) fn prepare(
     Ok((orders, target, side.into()))
 }
 
+#[inline(never)]
+fn order_ids(ids: &[Value]) -> String {
+    let ids: Vec<_> = ids.iter().filter_map(Value::as_str).collect();
+    if ids.is_empty() {
+        return String::new();
+    }
+    format!(" (order IDs {})", ids.join(", "))
+}
+
 impl Settled {
     pub fn summary(&self, symbol: &str, side: &str) -> String {
         let Self {
@@ -126,7 +135,7 @@ impl Settled {
             };
         }
         let head = if *placed > 0 {
-            format!("Swarm partial: {placed} placed, ")
+            format!("Swarm partial: {placed} placed{}, ", order_ids(&self.ids))
         } else {
             "Swarm: ".into()
         };
@@ -135,12 +144,7 @@ impl Settled {
         } else {
             String::new()
         };
-        let named: Vec<_> = self.named.iter().filter_map(Value::as_str).collect();
-        let named = if named.is_empty() {
-            String::new()
-        } else {
-            format!(" (order IDs {})", named.join(", "))
-        };
+        let named = order_ids(&self.named);
         format!(
             "{head}{refused}{unconfirmed} {symbol} {side} order(s) not confirmed{named}. {UNCONFIRMED_ORDER}"
         )

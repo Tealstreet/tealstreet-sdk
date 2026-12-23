@@ -613,11 +613,19 @@ impl Exec {
         log(host, &group.req_id, &summary);
         #[cfg(not(target_arch = "wasm32"))]
         let failed = settled.error.is_some();
-        let mut result = if settled.placed > 0 {
-            json!({"handled":true,"success":true,"data":{"orderIds":settled.ids}})
+        // A macro button reads no reply, so an order that may be live is also an `error` event.
+        let unconfirmed = settled.unconfirmed > 0;
+        if unconfirmed {
+            host.emit("error", json!(summary));
+        }
+        let mut result = if settled.placed > 0 && !unconfirmed {
+            json!({"handled":true,"success":true})
         } else {
             json!({"handled":true,"success":false,"error":summary})
         };
+        if settled.placed > 0 {
+            result["data"] = json!({"orderIds":settled.ids});
+        }
         if let Some(error) = settled.error {
             result["errorDetails"] = error;
         }
