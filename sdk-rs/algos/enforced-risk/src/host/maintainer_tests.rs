@@ -1126,6 +1126,7 @@ fn view_of<'a>(
         orders: &[],
         positions: &[],
         positions_loaded: true,
+        balance_loaded: true,
         positions_complete: true,
         orders_loaded: true,
         orders_stale: false,
@@ -1226,6 +1227,7 @@ fn a_tighten_moves_only_looser_own_stops() {
         orders: &world.orders,
         positions: &world.positions,
         positions_loaded: true,
+        balance_loaded: true,
         positions_complete: true,
         orders_loaded: true,
         orders_stale: false,
@@ -1636,6 +1638,7 @@ fn a_failed_pre_entry_tighten_records_the_gate_refusal_behind_it() {
             orders: &world.orders,
             positions: &world.positions,
             positions_loaded: true,
+            balance_loaded: true,
             positions_complete: true,
             orders_loaded: true,
             orders_stale: false,
@@ -2085,4 +2088,188 @@ fn never_consolidates_on_an_out_of_date_order_list() {
     settle(&mut world);
     settle(&mut world);
     assert!(world.sent.is_empty(), "{:?}", world.sent);
+}
+
+/// A world whose max loss is 1% of a balance not read yet.
+fn unread_balance() -> World {
+    let mut world = World::new();
+    world.state.mode.max_loss = MaxLoss::PercentOfAdjustedBalance { value: 1.0 };
+    world.balance_loaded = false;
+    world
+}
+
+// TEAL-1039: an unread balance prices a percentage max loss as 0
+#[test]
+fn an_unread_balance_prices_places_and_moves_nothing_until_it_loads() {
+    for orders in [Vec::new(), vec![stop("a", 57_000.0)]] {
+        let mut world = unread_balance();
+        let places = orders.is_empty();
+        world.set_orders(orders);
+        world.pricing.committed_loss.set(Some(0.0));
+        let frozen = world.state.frozen().clone();
+        world.pass();
+        world.pass();
+        assert!(world.sent.is_empty(), "{:?}", world.sent);
+        assert_eq!(
+            world.state.frozen(),
+            &frozen,
+            "no max loss is frozen from it"
+        );
+        world.balance_loaded = true;
+        world.pass();
+        if places {
+            assert_eq!(world.placed().len(), 1, "{:?}", world.sent);
+        } else {
+            assert_eq!(world.amends().len(), 1, "{:?}", world.sent);
+        }
+    }
+}
+
+#[test]
+fn a_fixed_or_frozen_max_loss_needs_no_balance() {
+    let mut world = unread_balance();
+    world.state.mode.max_loss = MaxLoss::Amount { value: 100.0 };
+    world.pass();
+    assert!(!world.amends().is_empty(), "a fixed amount");
+
+    let mut world = unread_balance();
+    world.balance_loaded = true;
+    world.pricing.committed_loss.set(Some(0.0));
+    world.set_orders(vec![stop("a", 58_000.0)]);
+    world.pass();
+    assert!(world.sent.is_empty(), "already in place: {:?}", world.sent);
+    world.balance_loaded = false;
+    world.pricing.price.set(58_500.0);
+    world.pass();
+    assert_eq!(world.amends().len(), 1, "the open trade's frozen max loss");
+}
+
+#[test]
+fn a_balance_lost_mid_pass_ends_it() {
+    let mut world = unread_balance();
+    world.balance_loaded = true;
+    let mut pass = SidePass::new(ACCOUNT, SYMBOL, PositionSide::Long, K, M);
+    assert!(
+        world.plan(&mut pass).is_none(),
+        "the side has a stop to keep"
+    );
+    world.balance_loaded = false;
+    let step = world.step(|pass, ctx| pass.next(ctx), &mut pass);
+    assert!(matches!(step, PassStep::Finished), "{step:?}");
+}
+
+// TEAL-1039: a side open at turn-on with its balance unread is nobody's until it is judged
+#[test]
+fn a_pending_side_is_untouched_until_judged_or_flat() {
+    let pending = serde_json::json!({ACCOUNT: {SYMBOL: {"long": "pending"}}});
+    let mut world = World::new();
+    world.state.set_auto_stop_excluded(&pending);
+    world.pass();
+    assert!(world.sent.is_empty(), "loaded, but not judged");
+    // judged within its max loss: the settings drop the mark
+    world.state.set_auto_stop_excluded(&serde_json::json!({}));
+    world.pass();
+    assert!(!world.amends().is_empty());
+
+    let mut world = World::new();
+    world.state.set_auto_stop_excluded(&pending);
+    world.positions = Vec::new();
+    world.positions_complete = false;
+    world.pass();
+    assert!(
+        world
+            .state
+            .is_auto_stop_exclusion_pending(ACCOUNT, SYMBOL, PositionSide::Long),
+        "not proven flat"
+    );
+    world.positions_complete = true;
+    world.pass();
+    world.positions = vec![long(1.0)];
+    world.pass();
+    assert!(
+        !world.amends().is_empty(),
+        "the next trade is auto stop loss's"
+    );
+}
+
+/// Every write, or warning, the one-whole-stop venues' rules lead to (TEAL-959), as a world about
+/// to make it at 1% of a loaded balance.
+fn one_whole_stop_worlds() -> Vec<(&'static str, World)> {
+    let own = Order {
+        id: "own__stop_loss".into(),
+        ..sized("own", 0.002, 58_000.0)
+    };
+    let full = [("101", 0.002), ("102", 0.002), ("103", 0.002)];
+    let mut worlds = vec![
+        ("okx whole", world_on("okx", 0.002, Vec::new())),
+        ("blofin whole", world_on("blofin", 0.002, Vec::new())),
+        ("woo whole", world_on("woo", 0.002, Vec::new())),
+        (
+            "blofin sized",
+            world_on("blofin", 0.002, vec![whole_take_profit()]),
+        ),
+        (
+            "woo sized",
+            world_on("woo", 0.002, vec![whole_take_profit()]),
+        ),
+        (
+            "blofin resize",
+            world_on("blofin", 0.003, vec![own, slot_stop("theirs", 57_000.0)]),
+        ),
+        ("woo grow", woo_parts(0.005, &full[..2])),
+        ("woo new part", woo_parts(0.007, &full)),
+        ("woo shrink", woo_parts(0.005, &full)),
+        ("woo cancel", woo_parts(0.004, &full)),
+        (
+            "okx trader stop",
+            world_on("okx", 0.002, vec![slot_stop("theirs", 55_000.0)]),
+        ),
+    ];
+    for (_, world) in &mut worlds {
+        world.state.mode.max_loss = MaxLoss::PercentOfAdjustedBalance { value: 1.0 };
+    }
+    worlds
+}
+
+/// Long enough for every wait, a trader's stop proven not auto stop loss's own included.
+fn look(world: &mut World) {
+    for _ in 0..4 {
+        world.pass();
+        world.advance(15_000.0);
+    }
+}
+
+fn acted(world: &World) -> bool {
+    !world.sent.is_empty() || !world.warnings().is_empty()
+}
+
+// TEAL-1039 on the paths TEAL-959 added: nothing is sent, resized, cancelled or warned of
+#[test]
+fn one_whole_stop_venues_wait_for_the_balance_and_the_judgement() {
+    for (case, mut world) in one_whole_stop_worlds() {
+        world.balance_loaded = false;
+        look(&mut world);
+        assert!(!acted(&world), "{case}: {:?}", world.sent);
+        world.balance_loaded = true;
+        look(&mut world);
+        assert!(acted(&world), "{case}: once loaded");
+    }
+    for (case, mut world) in one_whole_stop_worlds() {
+        world
+            .state
+            .set_auto_stop_excluded(&json!({ACCOUNT: {SYMBOL: {"long": "pending"}}}));
+        look(&mut world);
+        assert!(!acted(&world), "{case}: {:?}", world.sent);
+        world.state.set_auto_stop_excluded(&json!({}));
+        look(&mut world);
+        assert!(acted(&world), "{case}: once judged");
+    }
+    // lost once the side was planned, before its first write
+    for (case, mut world) in one_whole_stop_worlds() {
+        let mut pass = SidePass::new(ACCOUNT, SYMBOL, PositionSide::Long, K, M);
+        assert!(world.plan(&mut pass).is_none(), "{case}");
+        world.balance_loaded = false;
+        let step = world.step(|pass, ctx| pass.next(ctx), &mut pass);
+        assert!(matches!(step, PassStep::Finished), "{case}: {step:?}");
+    }
 }

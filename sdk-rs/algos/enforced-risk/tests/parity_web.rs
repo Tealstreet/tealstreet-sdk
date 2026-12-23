@@ -536,6 +536,7 @@ impl Replay {
                 orders: &self.orders,
                 positions: &positions,
                 positions_loaded: true,
+                balance_loaded: true,
                 positions_complete: true,
                 orders_loaded: true,
                 orders_stale: false,

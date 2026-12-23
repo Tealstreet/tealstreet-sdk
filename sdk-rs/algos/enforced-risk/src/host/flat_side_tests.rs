@@ -105,6 +105,7 @@ impl Scene {
             orders: &orders,
             positions: &positions,
             positions_loaded: self.positions_loaded,
+            balance_loaded: true,
             positions_complete: self.positions_complete,
             orders_loaded: self.orders_loaded,
             orders_stale: self.orders_stale,
