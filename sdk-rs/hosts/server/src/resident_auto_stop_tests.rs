@@ -5043,3 +5043,142 @@ async fn a_balance_that_is_no_finite_number_moves_no_stop() {
     world.rounds().await;
     assert_eq!(world.writes(), vec!["place"]);
 }
+
+/// The account's total, and what the venue lists per currency.
+fn set_balances(world: &World, total: f64, currencies: &[(&str, f64)]) {
+    let balance = |total: f64| engine::Balance {
+        used: 0.0,
+        free: total,
+        total,
+        upnl: 0.0,
+    };
+    let mut store = world.venue.store.borrow_mut();
+    store.balance = Some(balance(total));
+    store.currency_balances = Some(
+        currencies
+            .iter()
+            .map(|(currency, total)| engine::CurrencyBalance {
+                currency: (*currency).into(),
+                balance: balance(*total),
+            })
+            .collect(),
+    );
+}
+
+/// The BTC long is margined in USDT, an ETH one beside it in USDC.
+fn world_in_two_currencies() -> World {
+    let world = world();
+    with_eth(&world);
+    let mut store = world.venue.store.borrow_mut();
+    store.markets.get_mut("ETHUSDT").unwrap().quote = "USDC".into();
+    drop(store);
+    world
+}
+
+impl World {
+    fn placed_on(&self) -> Vec<String> {
+        self.placed().into_iter().map(|opts| opts.symbol).collect()
+    }
+}
+
+// TEAL-1091: one bad currency holds back its own markets only, is reported once with the venue, and
+// wakes the resident when it reads again
+#[tokio::test]
+async fn one_bad_margin_currency_holds_back_only_its_own_markets() {
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut world = world_in_two_currencies();
+        set_balances(&world, 10_000.0, &[("USDT", 10_000.0), ("USDC", bad)]);
+        world.resident.deliver(&percent_delivery(1, json!({})));
+        let log = crate::state::log_capture::capture();
+        world.rounds().await;
+        world.rounds().await;
+        assert_eq!(world.placed_on(), [SYMBOL], "{bad}");
+        assert!(!world.resident.wakes(&Change::default()), "still bad");
+        let reports = log.reports();
+        assert_eq!(reports.len(), 1, "{reports:#?}");
+        assert!(
+            reports[0].contains("kind=resident_auto_stop.balance_not_finite")
+                && reports[0].contains(r#"venue=Some("bybit")"#)
+                && !reports[0].contains("USDC")
+                && !reports[0].contains(ACCOUNT)
+                && !reports[0].contains("user-1"),
+            "{reports:#?}"
+        );
+        drop(log);
+        set_balances(&world, 10_000.0, &[("USDT", 10_000.0), ("USDC", 10_000.0)]);
+        assert!(world.resident.wakes(&Change::default()), "USDC reads again");
+        world.rounds().await;
+        assert_eq!(world.placed_on(), [SYMBOL, "ETHUSDT"]);
+        assert!(!world.resident.wakes(&Change::default()), "woken once");
+    }
+}
+
+// TEAL-1091: each currency has its own spell, so a second one going bad is reported and the first
+// recovering is not held back by it
+#[tokio::test]
+async fn each_margin_currency_is_reported_and_resumes_on_its_own() {
+    let mut world = world_in_two_currencies();
+    set_balances(&world, 10_000.0, &[("USDT", 10_000.0), ("USDC", f64::NAN)]);
+    let log = crate::state::log_capture::capture();
+    world.resident.deliver(&percent_delivery(1, json!({})));
+    world.resident.note_balance();
+    assert_eq!(log.reports().len(), 1);
+    set_balances(&world, 10_000.0, &[("USDT", f64::NAN), ("USDC", f64::NAN)]);
+    assert!(world.resident.wakes(&Change::default()));
+    world.rounds().await;
+    assert_eq!(log.reports().len(), 2, "USDT is a new one");
+    assert!(world.placed().is_empty());
+    set_balances(&world, 10_000.0, &[("USDT", 10_000.0), ("USDC", f64::NAN)]);
+    assert!(world.resident.wakes(&Change::default()));
+    world.rounds().await;
+    assert_eq!(world.placed_on(), [SYMBOL]);
+    assert_eq!(log.reports().len(), 2);
+}
+
+// TEAL-1091: as the page prices it, from the market's own currency where the venue lists one
+#[tokio::test]
+async fn a_market_is_priced_from_its_own_margin_currency() {
+    // the long is 0.1 BTC at 60,000, so 1% of 5,000 is a stop about 500 away
+    let near = 59_400.0..59_700.0;
+    for (currencies, own) in [
+        (&[("USDT", 5_000.0)][..], true),
+        (&[("USDC", 5_000.0)][..], false),
+        (&[][..], false),
+    ] {
+        let mut world = world();
+        set_balances(&world, 20_000.0, currencies);
+        world.resident.deliver(&percent_delivery(1, json!({})));
+        world.rounds().await;
+        let trigger = world.placed()[0].trigger_price.unwrap();
+        assert_eq!(near.contains(&trigger), own, "{currencies:?}: {trigger}");
+    }
+}
+
+// TEAL-1091: the resident's verdict on a pending side is the page's: past 1% of its own currency,
+// though within 1% of the account's total
+#[tokio::test]
+async fn a_pending_side_is_judged_by_its_own_margin_currency() {
+    for (usdt, stops) in [(5_000.0, 0), (50_000.0, 1)] {
+        let mut world = world();
+        set_balances(&world, 50_000.0, &[("USDT", usdt)]);
+        set_last(&world, 59_000.0);
+        world.resident.deliver(&percent_delivery(1, pending_long()));
+        world.rounds().await;
+        assert!(!world.long_is_pending());
+        assert_eq!(world.placed().len(), stops, "{usdt}");
+    }
+}
+
+// TEAL-1058's accepted difference from NX: with no finite account total every market waits
+#[tokio::test]
+async fn a_bad_account_total_holds_back_a_market_whose_currency_is_fine() {
+    let mut world = world();
+    set_balances(&world, f64::NAN, &[("USDT", 10_000.0)]);
+    world.resident.deliver(&percent_delivery(1, json!({})));
+    world.rounds().await;
+    assert!(world.placed().is_empty());
+    set_balances(&world, 10_000.0, &[("USDT", 10_000.0)]);
+    assert!(world.resident.wakes(&Change::default()));
+    world.rounds().await;
+    assert_eq!(world.placed().len(), 1);
+}

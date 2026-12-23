@@ -27,6 +27,8 @@ pub struct Snapshot {
     pub account_orders_read_at: Option<f64>,
     pub classifications: Option<Vec<InstrumentClassification>>,
     pub coins: Option<Vec<CoinBalance>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub currency_balances: Option<Vec<safe_cex_engine::model::CurrencyBalance>>,
     /// The venue's minimum per market, as the engine refuses commands below it.
     pub order_minimums: Vec<OrderMinimums>,
     /// The option markets' symbols, read from the engine's derivative products.
@@ -56,6 +58,8 @@ pub fn project(
         #[cfg(not(feature = "product-semantics"))]
         classifications: None,
         coins: store.coin_balances().map(<[_]>::to_vec),
+        #[cfg(not(target_arch = "wasm32"))]
+        currency_balances: store.currency_balances().map(<[_]>::to_vec),
         #[cfg(feature = "product-semantics")]
         option_symbols: option_symbols(store),
     }
@@ -124,6 +128,10 @@ pub fn apply(
         .map(|market| (market.symbol.clone(), market))
         .collect();
     store.coins = snapshot.coins;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        store.currency_balances = snapshot.currency_balances;
+    }
     #[cfg(feature = "product-semantics")]
     {
         store.option_symbols = snapshot.option_symbols.into_iter().collect();
@@ -208,6 +216,8 @@ mod tests {
                 orders_stale: false,
             },
             coins: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            currency_balances: None,
             order_minimums: Vec::new(),
             account_orders_read_at: None,
             #[cfg(feature = "product-semantics")]
@@ -412,6 +422,29 @@ mod review_b {
         assert!(store.is_option("BTC-27DEC26-100000-C"));
         assert!(store.is_option("BTC-27DEC26-90000-P"));
         assert!(!store.is_option("BTC-27DEC26") && !store.is_option("BTCUSDT"));
+    }
+
+    #[test]
+    fn currency_balances_reach_the_algo_store_and_a_reset_clears_them() {
+        use safe_cex_engine::model::CurrencyBalance;
+        let mut engine = safe_cex_engine::Store::default();
+        let mut store = AlgoStore::default();
+        let raw = |market: &Market, _| OrderMinimum::of_market(market);
+        apply(&mut store, project(&engine, &raw), Vec::new(), false);
+        assert_eq!(store.currency_balances, None, "never reported");
+        let usdc = vec![CurrencyBalance {
+            currency: "USDC".into(),
+            balance: Balance {
+                total: 5.,
+                ..Balance::default()
+            },
+        }];
+        engine.set_currency_balances(usdc.clone());
+        apply(&mut store, project(&engine, &raw), Vec::new(), false);
+        assert_eq!(store.currency_balances, Some(usdc));
+        engine.set_currency_balances(vec![]);
+        apply(&mut store, project(&engine, &raw), Vec::new(), false);
+        assert_eq!(store.currency_balances, Some(vec![]));
     }
 
     #[test]

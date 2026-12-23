@@ -2050,10 +2050,16 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
 - **Balance readings (TEAL-1058).** A loaded balance of 0 or below is a reading: as in NX, a max loss of 0.
   **NaN or infinity is none (TEAL-1058):** it waits as an unread one does and is reported once per spell as
   `resident_auto_stop.balance_not_finite`, an error line and a Sentry event with the venue only.
+  **Each market is priced from its own margin currency (TEAL-1091),** as in NX (`balance_slice`, NX's
+  `getBalanceSlice`): that currency's total plus unrealised PnL where the venue reports one
+  (`AlgoStore::currency_balances`), else the account's. A currency that is no finite number holds back only its
+  own markets, is reported once per spell of its own (the journal line names it, Sentry never does) and wakes a
+  round when it reads again. An account total that is no finite number holds back every market, though, where NX
+  goes on for one whose currency is fine: stricter on purpose.
 - **Not yet.** `risk.*` events (warnings go to the journal), sizing automated openings, running
-  chases/TWAPs in the book, and the store extras the CLI reads (`currency_balances`,
-  `balance_info`, `contracts_native`): a percent max loss on a coin-margined or unified account can
-  read the wrong balance slice. Each step re-reads the store and rebuilds the book on the engine
+  chases/TWAPs in the book, and two store extras the CLI reads (`balance_info`, `contracts_native`).
+  Without `balance_info`, a coin-margined market whose coin the venue lists no row for reads the account
+  total, where NX reads 0. Each step re-reads the store and rebuilds the book on the engine
   thread, and every DELEGATED account runs a task that wakes every 5 s, before any policy
   arrives too. Measured idle (1000 residents, debug build): about 0.08 ms CPU per resident per
   minute.

@@ -455,8 +455,9 @@ pub fn side_open(view: &StoreView<'_>, symbol: &str, side: PositionSide) -> Opti
         .then_some(false)
 }
 
-/// TS: waitsForBalance (TEAL-1035). The side's max loss is a share of a balance not read yet, which
-/// (or read as no finite number), which prices as 0. Only the open trade's own frozen max loss needs none; a flat side has nothing to price.
+/// TS: waitsForBalance (TEAL-1035). The side's max loss is a share of a balance not read yet
+/// (or read as no finite number), which prices as 0. Only the open trade's own frozen max loss needs
+/// none; a flat side has nothing to price.
 pub fn waits_for_balance(
     state: &AutoStopState,
     account: &str,

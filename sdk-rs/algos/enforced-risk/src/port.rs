@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use safe_cex_algos::AlgoStore;
 use safe_cex_engine::model as engine;
-use safe_cex_num::sizing::get_margin_currency;
+pub use safe_cex_num::sizing::get_margin_currency;
 use serde_json::Value;
 
 use crate::types::{
@@ -17,8 +17,8 @@ use crate::types::{
 /// safe-cex `DEFAULT_AMOUNT_PRECISION`: the lot step of a market that publishes none.
 const DEFAULT_AMOUNT_PRECISION: f64 = 0.000_000_01;
 
-/// What a book reads that the [`AlgoStore`] does not project yet; the host reads it from the engine
-/// store (the TS frame store carries all four).
+/// What a book reads beside the [`AlgoStore`]'s own rows, given by the host (the TS frame store
+/// carries all four). A native [`AlgoStore`] projects the currency balances and option symbols.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StoreExtras {
     /// `Store::currency_balances` (TS `balance.currencies`); `None` until a frame carries them.

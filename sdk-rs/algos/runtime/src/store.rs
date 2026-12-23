@@ -27,6 +27,10 @@ pub struct AlgoStore {
     pub private_socket: PrivateSocketHealth,
     /// Per-coin holdings (TS `balance.coins`); `None` until a frame carries them.
     pub coins: Option<Vec<CoinBalance>>,
+    /// Per-currency balances (TS `balance.currencies`); `None` until the venue reports them. Only
+    /// the native server's Auto SL resident reads them here (TEAL-1091).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub currency_balances: Option<Vec<safe_cex_engine::model::CurrencyBalance>>,
     /// The frame status section's loaded flags; `None` until one arrives.
     pub loaded: Option<Loaded>,
     /// Account-wide order read coverage, on the engine's wall clock.
