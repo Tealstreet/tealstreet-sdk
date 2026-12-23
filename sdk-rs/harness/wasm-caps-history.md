@@ -7,6 +7,41 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-23 — thirteen family ceilings with under 4 KiB of room on master `95ec9b300`
+
+Master's own [Rust SDK run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541)
+at `95ec9b30053a` left these families under 4 KiB below their caps, so unrelated PRs failed the
+size check and each would have raised its own cap here. The room went to that day's merges:
+
+- #4530 (TWAP minimum order value): about 1.4 to 2.0 KB on each of the five families traced run by run
+  (Bitrue, Bybit, Coinbase, Hyperliquid, KuCoin spot).
+- #4528 (late cancels in a nuke): 673 B on KuCoin spot.
+- #4529 (Hyperliquid market orders): 1934 B on Hyperliquid.
+- #4525 and #4532 (Bybit attached-stop cancels): 824 B and 4159 B on Bybit.
+
+Each cap is rule 17 on master's measurement: plus the 10240 B reserve, rounded up to a KiB.
+Bybit's is rule 17 on #4507 (TEAL-943) instead, whose algo price reads and ticker interest
+exceed master's reserve. #4507's sizes are from
+[its run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268848102) at `434a35053ff8`
+merged with this master. The replay jobs read the same caps. The combined cap is unchanged:
+master measured 19906753 B and #4507 19948746 B, against 19953664 B.
+
+| module | master B | room before | #4507 B | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bingx | [2617808](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369525718) | 2608 |  | 2620416 | 2628608 |
+| bitget | [3168334](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369525790) | 1970 |  | 3170304 | 3179520 |
+| bitrue | [2187590](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369525825) | 698 | 2189207 | 2188288 | 2198528 |
+| bitunix | [2333023](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369525723) | 1697 |  | 2334720 | 2343936 |
+| bybit | [2967359](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369525735) | 193 | 3021860 | 2967552 | 3033088 |
+| coinbase | [2617120](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369525777) | 2272 |  | 2619392 | 2627584 |
+| grvt | [2404714](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369526094) | 2710 |  | 2407424 | 2415616 |
+| hyperliquid | [2667670](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369526145) | 874 | 2669224 | 2668544 | 2678784 |
+| kucoinspot | [2880720](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369525988) | 816 | 2882451 | 2881536 | 2891776 |
+| okx | [2412837](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369526169) | 2779 |  | 2415616 | 2423808 |
+| paradex | [2596804](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369526221) | 3132 |  | 2599936 | 2607104 |
+| polymarket | [1907406](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369525978) | 3378 |  | 1910784 | 1917952 |
+| woo | [3150315](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369526095) | 1557 | 3152084 | 3151872 | 3161088 |
+
 ## 2026-12-18 — #4391 raises the combined ceiling after merging master `b8a3960`
 
 At merge head `d4f81da631c98b59539af8f63e699d364a461ab8`, both optimized targets in
@@ -5632,30 +5667,3 @@ families passed their caps and are unchanged.
 | --- | ---: | ---: | ---: | ---: | --- |
 | apexomni | 2399888 | 2392064 | 2410496 | 10608 | `fb25d0449d0f608c6125be6bc2f75ba7c1266c30d5d26c77aa38fe4b38be2876` |
 | asterdex | 2604406 | 2593792 | 2615296 | 10890 | `a5197d775827cdfcc9ceb4c7ae08438d56b466aa686f6915cfa29463785e0013` |
-
-## 2026-12-22 — TEAL-943 Bybit ticker interest (#4507)
-
-Commit `53a1cf727af`, measured by its own CI family job (run 51195956621, job 158127807641), 28,622 B over
-the cap and 35,675 B above master `145407dcb32` (2,960,499 B, run 51189392323). Only part of that is this
-change: built on one machine with the same tools, master is 2,982,054 B and `53a1cf727af` is 2,988,976 B,
-+6,922 B. The rest is unexplained: the same master source already differs by 21,555 B between CI and that
-machine. The later review fixes add 1,746 B locally and use the reserve. Other families stay under their caps:
-only Bybit builds decode the command. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
-
-| module | measured B | cap before | cap after | reserve B | SHA-256 |
-| --- | ---: | ---: | ---: | ---: | --- |
-| bybit | 2996174 | 2967552 | 3006464 | 10290 | `61cc6f534ac77eb6d2aa4000b1dc4bf49fd7c438587d5d664cd2f1e401fda381` |
-
-## 2026-12-23 — TEAL-943 price reads in Bybit algos (#4507)
-
-Commit `5d453ce61be`, measured by its own CI family job (run 51223167496, job 158218926137), 5,112 B over the
-cap and 13,656 B above the PR's previous head `8d2395757ff` (2,997,920 B). `exec`, chasers and TWAP limit slices
-now read a price nothing streams before they size or price an order, instead of using one up to 30 s old. That
-code is spread over the algos, the engine command and Bybit's read; no single part is large. Trimmed first: the
-reads are compiled only into builds with a ticker interest (other families grow about 1.2 KB over master and stay
-under their caps), and `exec` reads once per step instead of once per order. Rule 17 adds the 10,240 B reserve
-and rounds up to a KiB.
-
-| module | measured B | cap before | cap after | reserve B | SHA-256 |
-| --- | ---: | ---: | ---: | ---: | --- |
-| bybit | 3011576 | 3006464 | 3021824 | 10248 | `372c5782f861c621df6f1ad3415c5e4314366fa8ac49eaa41604d9c37a360084` |
