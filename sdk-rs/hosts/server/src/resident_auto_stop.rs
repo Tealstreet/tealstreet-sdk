@@ -992,6 +992,12 @@ impl Resident {
                 self.policy = Some(policy);
             }
         }
+        // a turn-off and the turn-on after it can be taken together, with no round between them
+        if let Some(policy) = &self.policy {
+            self.maintainer
+                .follow_move_retry_settings(&policy.state, &self.account);
+        }
+        self.drain_events(executor::now_ms());
     }
 
     /// Tells live holders when the writer changes (`auto-stop-writer`, §15.1), and again after a

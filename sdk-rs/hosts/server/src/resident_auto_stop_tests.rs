@@ -1145,6 +1145,37 @@ async fn a_refused_move_is_retried_without_a_frame() {
     executor::set_current(previous);
 }
 
+// TEAL-1049: Auto SL turned off and on again before the resident's next round still ends the wait
+#[tokio::test]
+async fn a_turn_off_taken_with_its_turn_on_forgets_the_moves_wait() {
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = executor::set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    with_two_own_stops(&world);
+    *world.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Rejected), &[]))));
+    world.resident.deliver(&delivery(1, true));
+    let wait = |world: &World| {
+        let due = world.resident.rechecks.values().copied();
+        due.fold(f64::INFINITY, f64::min) - clock.0.get()
+    };
+    for expected in [2_100.0, 4_100.0, 8_100.0] {
+        world.resident.rechecks.clear();
+        world.resident.round(true).await;
+        assert_eq!(wait(&world), expected);
+    }
+    for (revision, on) in [(2, false), (3, true)] {
+        world
+            .resident
+            .take_input(Input::Deliver(Box::new(delivery(revision, on))));
+    }
+    assert!(world.resident.apply_queued());
+    assert!(world.resident.rechecks.is_empty());
+    world.resident.round(true).await;
+    assert_eq!(wait(&world), 2_100.0);
+    executor::set_current(previous);
+}
+
 // TEAL-1049: the side's other recheck (a refused first stop's, up to 180 s) neither delays a retry nor is lost
 #[tokio::test]
 async fn a_long_recheck_never_holds_back_a_moves_retry() {
