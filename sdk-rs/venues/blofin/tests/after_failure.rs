@@ -2,6 +2,7 @@
 #[allow(dead_code)]
 mod support;
 
+use safe_cex_engine::write_plan::ElementResult;
 use safe_cex_engine::{Action, Command, Event, Method, Outcome};
 use serde_json::{Value, json};
 use support::*;
@@ -420,7 +421,7 @@ fn a_skipped_put_back_is_named_unsent_when_a_later_chunk_is_refused() {
     );
     let message = &h.failures.last().unwrap().message;
     assert!(
-        message.contains("were not sent: BloFin didn’t cancel TP/SL order 100"),
+        message.contains("were not placed again: BloFin didn’t cancel TP/SL order 100"),
         "{message}"
     );
     assert!(!message.contains("BloFin refused the orders"), "{message}");
@@ -560,6 +561,20 @@ fn a_contradictory_cancel_reply_never_says_the_order_is_still_open() {
     assert_eq!(error.outcome, Some(Outcome::Unknown));
     let told = format!("{} {:?}", error.message, error.elements);
     assert!(!told.contains("still open"), "{told}");
+    // TEAL-994: nor does the refused row's own entry read as a definite refusal.
+    let mut cancels = error.elements.as_ref().unwrap().iter().take(2);
+    assert!(
+        cancels.all(|row| matches!(row.result, ElementResult::Unknown { .. })),
+        "{told}"
+    );
+    assert!(!error.message.contains("rejected"), "{told}");
+    // The put-back of each order's other leg is named as what it is, not as "the orders".
+    assert!(
+        error
+            .message
+            .contains("The other TP/SL orders for BTCUSDT were not placed again"),
+        "{told}"
+    );
 }
 
 fn seed_trigger(h: &mut Harness, reference: &str) {

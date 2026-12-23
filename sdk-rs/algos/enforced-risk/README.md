@@ -121,7 +121,11 @@ A move that fails is the maintainer's to finish: it warns and emits `Event::Retr
 failure and doubling to 60 s, which a host keeps on a timer of its own: the side's other recheck can be 180 s away, and must neither hold a
 retry back nor be lost to it. A refused first stop asks for one too, as
 on the web: that pass sends nothing, since the refusal has its own backoff. The wait ends with the trade: a side seen to open or close, or a symbol with
-nothing left on it, starts over from 2 s and emits `Event::CancelRetry`. A replacement with
+nothing left on it, starts over from 2 s and emits `Event::CancelRetry`; so does turning Auto SL off, which a
+host reports as it lands (`follow_move_retry_settings`). A trade
+closed and reopened too fast to be seen flat still keeps the old wait (TEAL-1063 is that gap for a refused first
+stop). Once a move lands its warning goes, and a stop still refused is warned about in its own words,
+kept on its backoff. A replacement with
 no answer warns `auto_move_unanswered` and keeps the warning until the stop rests or the side is flat.
 
 An add that needs a resting entry's attached stop moved is refused where no pass can move it (TEAL-1004), since the
@@ -237,9 +241,10 @@ without the walk when the walk cannot price the entries, and an opening the live
 `host/flat_side_tests.rs` holds the cases; the web parity never moves the balance or drops
 `positionsComplete`, so it does not.
 
-One bound differs. The web waits 15 s for an out-of-date order list and starts that wait over when the
-private socket reconnects; `begin_account_round` sees no socket health, so it waits 15 s from the first
-round that saw the list stale. A host that runs no round on every frame runs one when that wait ends
+The wait on an out-of-date order list is the web's (`staleOrdersWaited`): 15 s, counted apart while the
+private connection is up and down, and started over once by an outage that long or by a drop after a
+steady minute. The host tells the connection with `note_connection`; without it the wait runs on the
+clock alone. A host that runs no round on every frame runs one when the wait ends
 (`stale_orders_wait_ends`).
 
 ### A closed trade's max loss

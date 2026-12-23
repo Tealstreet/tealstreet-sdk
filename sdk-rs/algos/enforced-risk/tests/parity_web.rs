@@ -23,7 +23,8 @@ use safe_cex_enforced_risk::host::opening::{
 };
 use safe_cex_enforced_risk::host::owned_record::{merge_auto_stop_owned, read_auto_stop_owned};
 use safe_cex_enforced_risk::host::state::{
-    AutoStopState, HostPosition, is_full_slot_stop, is_full_stop, is_loss_stop_for, stop_trigger_of,
+    AutoStopState, HostPosition, is_full_slot_stop, is_full_stop, is_loss_stop_for, stop_row_id,
+    stop_trigger_of,
 };
 use safe_cex_enforced_risk::host::telemetry::FailureFields;
 use safe_cex_enforced_risk::settings::with_enforced_risk_defaults;
@@ -197,6 +198,18 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
                             SYMBOL,
                             side,
                             &name,
+                            now(),
+                        )),
+                    ),
+                    (
+                        "besideTakeProfit",
+                        id_or_null(state.own_stop_beside_new_take_profit(
+                            ACCOUNT,
+                            &name,
+                            &orders,
+                            SYMBOL,
+                            side,
+                            (0.0, false),
                             now(),
                         )),
                     ),
@@ -395,6 +408,7 @@ struct Replay {
     exchange: String,
     side: PositionSide,
     market: Market,
+    amount_limits: AmountLimits,
     spec: Wire,
     orders: Vec<Rc<Order>>,
     positions: Wire,
@@ -411,6 +425,7 @@ struct Replay {
     seq: u64,
     sends: Vec<Wire>,
     warnings: Vec<Wire>,
+    beside_take_profit: Vec<Wire>,
     loads: Loads,
     reads: VecDeque<Wire>,
     asks: Vec<Wire>,
@@ -421,12 +436,17 @@ impl Replay {
     fn new(input: &Wire) -> Self {
         let mut state = state_of(input);
         state.set_auto_stop_owned_reader(false);
+        let limits = input.get("market").get("limits").get("amount");
         Replay {
             state,
             maintainer: MaintainerState::default(),
             exchange: input.get("venue").str().to_string(),
             side: side_of(input.get("side")),
             market: input.get("market").read(),
+            amount_limits: AmountLimits {
+                min: limits.get("min").num(),
+                max: limits.get("max").num(),
+            },
             spec: input.get("spec").clone(),
             orders: Vec::new(),
             positions: Wire::Arr(Vec::new()),
@@ -442,6 +462,7 @@ impl Replay {
             seq: 0,
             sends: Vec::new(),
             warnings: Vec::new(),
+            beside_take_profit: Vec::new(),
             loads: Loads {
                 positions: true,
                 positions_complete: true,
@@ -464,6 +485,7 @@ impl Replay {
         object(vec![
             ("sends", Wire::Arr(self.sends)),
             ("warnings", Wire::Arr(self.warnings)),
+            ("besideTakeProfit", Wire::Arr(self.beside_take_profit)),
         ])
     }
 
@@ -504,6 +526,10 @@ impl Replay {
                     .collect();
                 self.state
                     .remember_own_auto_stop_entries(&ids, ACCOUNT, T0 + self.now);
+            }
+            if let Some(sent) = event.opt("takeProfit") {
+                let own = self.take_profit_sent(sent);
+                self.beside_take_profit.push(own);
             }
             self.orders = orders_of(event.get("orders"));
             self.positions = event.get("positions").clone();
@@ -578,6 +604,30 @@ impl Replay {
             let due = self.now + read.get("delay").num();
             self.add_timer(due, Timer::Answer(ask, answer));
         }
+    }
+
+    /// A whole take profit sent from Tealstreet, as the web's order entry notes it before and after.
+    fn take_profit_sent(&mut self, sent: &Wire) -> Wire {
+        let now = T0 + self.now;
+        let own = self.state.own_stop_beside_new_take_profit(
+            ACCOUNT,
+            &self.exchange,
+            &orders_of(sent.get("before")),
+            SYMBOL,
+            self.side,
+            (sent.get("amount").num(), sent.get("close").is_true()),
+            now,
+        );
+        if let (Some(own), Some(answered)) = (&own, sent.opt("answered")) {
+            let ids: Vec<String> = answered
+                .arr()
+                .iter()
+                .map(|id| id.str().to_owned())
+                .collect();
+            self.state
+                .note_own_stop_placed_again(ACCOUNT, &self.exchange, own, &ids, now);
+        }
+        id_or_null(own)
     }
 
     fn add_timer(&mut self, due: f64, timer: Timer) {
@@ -702,7 +752,7 @@ impl Replay {
                 orders_stale: self.loads.orders_stale,
                 account_orders_read_at: None,
                 market: Some(&self.market),
-                amount_limits: AmountLimits::default(),
+                amount_limits: self.amount_limits,
                 live_book: Some(&book),
                 remaining_native: &remaining_native,
             },
@@ -837,7 +887,7 @@ impl Replay {
             } => {
                 if let Some(id) = placed.first() {
                     let mut stop: Order = Wire::from_json(serde_json::json!({
-                        "id": id, "status": "open", "symbol": SYMBOL, "type": "stop_market",
+                        "id": stop_row_id(&self.exchange, id), "status": "open", "symbol": SYMBOL, "type": "stop_market",
                         "side": side, "price": price, "amount": amount, "filled": 0, "remaining": amount,
                         "reduceOnly": true, "lastUpdate": 0,
                     }))

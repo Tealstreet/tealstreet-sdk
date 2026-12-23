@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use safe_cex_enforced_risk::host::closed_trade::TradeMemory;
 
-use super::{ScopedStop, Unresolved, engine, side_key};
+use super::{PositionSide, ScopedStop, Unresolved, engine, side_key};
 
 /// Sides kept per account. Only released ones are ever dropped to keep to it.
 const MAX_SIDES: usize = 200;
@@ -334,6 +334,13 @@ impl HeldSides {
             self.kept_at = now;
         }
         self.trades = trades;
+    }
+
+    /// Drops a confirmed stop the trader's own replaced: a venue may list theirs under its id.
+    pub(crate) fn forget_confirmed(&mut self, id: &str, symbol: &str, side: PositionSide) {
+        self.confirmed.retain(|_, stop| {
+            (stop.id.as_str(), stop.symbol.as_str(), stop.side) != (id, symbol, side)
+        });
     }
 
     /// Whether the entry carries nothing a later account needs: no hold, and no confirmed stop

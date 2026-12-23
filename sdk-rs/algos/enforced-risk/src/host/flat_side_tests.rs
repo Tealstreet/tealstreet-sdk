@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use super::fixtures::*;
 use super::maintainer::{
-    Action, AmountLimits, CorePricing, MaintainerState, ORDERS_WAIT_MS, PassContext, PassStep,
-    SendResult, SidePass, StoreView, opening_on_its_way, plan_side,
+    Action, AmountLimits, Connection, CorePricing, MaintainerState, ORDERS_WAIT_MS, PassContext,
+    PassStep, SendResult, SidePass, StoreView, opening_on_its_way, plan_side,
 };
 use super::state::{AutoStopState, AutoStopTradeState, HostPosition};
 use crate::attached_legs::fold_attached_legs;
@@ -472,6 +472,72 @@ fn a_stale_order_list_drops_a_resting_record_only_after_the_wait() {
         scene.now += 1.0;
         scene.begin_round();
         assert_eq!(scene.frozen(true), None);
+    }
+}
+
+// TS staleOrdersWaited: an outage is counted apart, and a long one, or a drop after a steady minute,
+// starts the wait over once, whether the drop was seen or only its close was counted
+#[test]
+fn a_reconnect_starts_the_wait_on_a_stale_order_list_over() {
+    let (up, down) = (true, false);
+    for (what, looks, left) in [
+        ("never dropped", vec![(5_000.0, up, 0)], 10_000.0),
+        (
+            "still down",
+            vec![(5_000.0, down, 1), (6_000.0, down, 1)],
+            9_000.0,
+        ),
+        (
+            "a short outage",
+            vec![(5_000.0, down, 1), (6_000.0, up, 1)],
+            10_000.0,
+        ),
+        (
+            "a long outage",
+            vec![(5_000.0, down, 1), (20_000.0, up, 1)],
+            15_000.0,
+        ),
+        ("one between two looks", vec![(20_000.0, up, 1)], 15_000.0),
+        (
+            "a steady connection",
+            vec![(60_000.0, down, 1), (1_000.0, up, 1)],
+            15_000.0,
+        ),
+        (
+            "a second long outage",
+            vec![
+                (5_000.0, down, 1),
+                (20_000.0, up, 1),
+                (5_000.0, down, 2),
+                (20_000.0, up, 2),
+            ],
+            10_000.0,
+        ),
+    ] {
+        let mut scene = Scene::new();
+        scene.round();
+        scene.orders.clear();
+        scene.orders_stale = true;
+        let look = |scene: &mut Scene, connected, closes| {
+            let connection = Connection { connected, closes };
+            let retry = scene
+                .maintainer
+                .note_connection(ACCOUNT, connection, true, true, scene.now);
+            assert!(!retry, "{what}: the list is out of date");
+        };
+        look(&mut scene, up, 0);
+        for (after, connected, closes) in looks {
+            scene.now += after;
+            look(&mut scene, connected, closes);
+        }
+        let ends = scene.maintainer.stale_orders_wait_ends(ACCOUNT, scene.now);
+        assert_eq!(ends, Some(scene.now + left), "{what}");
+        scene.now += left - 1.0;
+        scene.begin_round();
+        assert_eq!(scene.frozen(true), Some(100.0), "{what}");
+        scene.now += 1.0;
+        scene.begin_round();
+        assert_eq!(scene.frozen(true), None, "{what}");
     }
 }
 
