@@ -479,8 +479,7 @@ const PaperMetadata: ExchangeMetadata = {
   supportsTrailingStopLoss: false,
   supportsPositionMargin: false,
   supportsClosedPnLEndpoint: false,
-  // Algos are not verified against the paper venue yet (TEAL-592).
-  supportsChaser: false,
+  supportsChaser: true,
   forbidCors: false,
   enforceWsTunnel: false,
   supportsTunnel: false,
