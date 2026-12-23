@@ -22,6 +22,7 @@
     "enforced-risk-min-stop-distance-help": "Auto stop loss caps added size if the stop would move closer to price than this percentage.",
     "enforced-risk-min-stop-distance-range-error": "Enter a percentage greater than 0 and less than {{max}}.",
     "enforced-risk-runtime-auto-no-fit-distance": "Not sent. Even the smallest size of this order would put the stop closer than {{percent}}% from price.",
+    "enforced-risk-runtime-auto-stop-past": "{{symbol}} {{side}}: the stop is past your max loss and has not moved to {{price}}.",
     "enforced-risk-runtime-below-minimum-distance": "Not sent. Sized down to keep the stop at least {{percent}}% from price, this order would be {{sentOpening}}, below the market's minimum of {{minimum}}.",
     "enforced-risk-runtime-ladder-below-minimum-distance": "Not sent. Sized down to keep the stop at least {{percent}}% from price, this ladder's smallest order would be {{smallest}}, below the market's minimum of {{minimum}}. Use fewer orders.",
     "enforced-risk-auto-stop-loss-description": "Places and keeps the stop loss at your max loss on every trade, moving it as you add or cancel entries. Your own stops on those trades are replaced. Turning it off leaves the stop as an ordinary stop.",
