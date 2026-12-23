@@ -30,7 +30,7 @@ something proves it sized:
 - the position's fills. The list keeps the size the position had when the TP/SL was placed; adds,
   partial closes and edits leave it. When the row's size is not the position's size now, one
   `/trade/get_history_trades?positionId=` read rebuilds every size it has had, and a row at none of
-  them is sized..
+  them is sized.
 
 The fills prove nothing when they do not add up to the position now (read again with the next order
 list), when the read fails (backed off and retried), or when the position has over 100 of them.
