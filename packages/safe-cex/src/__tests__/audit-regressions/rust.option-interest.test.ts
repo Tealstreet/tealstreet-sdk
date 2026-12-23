@@ -167,50 +167,37 @@ describe('setTickerInterest', () => {
   });
 
   it('narrows, opens to every market and closes again, sending each change once', async () => {
-    const { exchange, named, sent } = await started();
+    const { exchange, named, tickerSymbols } = await started();
     exchange.setTickerInterest([ETH, BTC, BTC, '']);
     exchange.setTickerInterest([BTC, ETH]);
     expect(await named()).toEqual([[BTC, ETH]]);
-    expect(await sent(), 'venues reading setTickerSymbols follow').toEqual([BTC, ETH]);
     exchange.setTickerInterest('all');
     exchange.setTickerInterest('all');
     expect(await named()).toEqual([null]);
-    expect(await sent(), 'there, empty means every ticker').toEqual([]);
     exchange.setTickerInterest([]);
     expect(await named(), 'nothing on screen is not every market').toEqual([[]]);
+    expect(tickerSymbols, 'the active set belongs to options, which this never touches').toEqual([]);
   });
 
-  it('sends only `setTickerSymbols` to a venue that does not declare the command', async () => {
-    const { exchange, named, sent } = await started(undefined, 'kraken');
-    exchange.setTickerInterest([BTC]);
-    expect(await sent()).toEqual([BTC]);
-    expect(await named()).toEqual([]);
-  });
-
-  it('keeps an active option streaming whatever the interest names, once markets say it is one', async () => {
-    const { exchange, store, sent } = await started();
-    const optionMarket = {
-      id: CALL,
-      symbol: CALL,
-      base: 'BTC',
-      quote: 'USDT',
-      active: true,
-      precision: { amount: 0.01, price: 5 },
-      limits: { amount: { min: 0.01, max: 100 }, leverage: { min: 1, max: 1 } },
-      contractSize: 1,
-      reduceOnlyMarket: false,
-      option: { underlying: 'BTC', strike: 100_000, expiry: 1_798_156_800_000, right: 'call', style: 'european' },
-    } as unknown as Market;
-    exchange.setActiveTickerSymbols([CALL, ETH]);
-    exchange.setTickerInterest([BTC]);
-    expect(await sent()).toEqual([BTC]);
-    // The test frame encoder drops option terms, so the row is given back its own.
-    Object.defineProperty(store, 'marketsBySymbol', { get: () => ({ [CALL]: optionMarket }), set: () => {} });
-    store.apply(nativeFixture({ markets: [optionMarket] }));
-    expect(await sent()).toEqual([BTC, CALL]);
-    exchange.setTickerInterest('all');
-    expect(await sent()).toEqual([CALL]);
-  });
+  // None of these reads an old price again before trading on it, so none may be narrowed.
+  it.each(['kraken', 'mexc', 'weex', 'bingxspot'] as const)(
+    'leaves the tickers %s streams exactly as they were, whatever is named',
+    async (venue) => {
+      const { exchange, store, named, sent, tickerSymbols } = await started(
+        (starting) => starting.setTickerInterest([SOL]),
+        venue,
+      );
+      expect(tickerSymbols, 'nothing sent by naming one before startup').toEqual([]);
+      exchange.setActiveTickerSymbols([BTC, ETH]);
+      expect(await sent()).toEqual([BTC, ETH]);
+      for (const interest of [[SOL], [], 'all', [BTC]] as const) exchange.setTickerInterest(interest);
+      store.apply(nativeFixture({ activeTWAPs: [{ id: 't', symbol: SOL, status: 'running' }] as never }));
+      await sent();
+      expect(tickerSymbols, 'no interest reaches the engine as a ticker set').toEqual([[BTC, ETH]]);
+      expect(await named(), 'nor as the command it cannot decode').toEqual([]);
+      expect(exchange.getTickerInterest()).toEqual([BTC]);
+    },
+  );
 
   it('keeps the symbol of a running TWAP until it ends, whatever the page names', async () => {
     const { exchange, store, named } = await started();

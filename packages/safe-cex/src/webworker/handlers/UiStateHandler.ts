@@ -27,8 +27,9 @@ export class UiStateHandler extends BaseHandler {
     }
 
     const activeSymbols = data.activeSymbols.filter((symbol: unknown) => typeof symbol === 'string' && symbol.trim());
-    // An empty set would stream every market, and a page with nothing on screen never asks for that.
-    if (activeSymbols.length) this._exchange.setActiveTickerSymbols([...new Set<string>(activeSymbols)]);
+    const existingSymbols = this._exchange.getActiveTickerSymbols?.() || [];
+    const mergedSymbols = [...new Set([...existingSymbols, ...activeSymbols])];
+    this._exchange.setActiveTickerSymbols(mergedSymbols);
   }
 
   /** `{ tickerInterest }`: every symbol the page reads, or 'all' while it lists all markets. */
@@ -53,8 +54,7 @@ export class UiStateHandler extends BaseHandler {
     if (!symbol || this._exchange.store.fetchedLeverage[symbol] || this.fetchingLeverage.has(symbol)) return;
     this.fetchingLeverage.add(symbol);
     // The native read publishes SETTINGS. Pending UI requests do not fabricate state.
-    void this._exchange
-      .fetchLeverageForSymbol(symbol)
+    void this._exchange.fetchLeverageForSymbol(symbol)
       .catch(() => undefined)
       .finally(() => this.fetchingLeverage.delete(symbol));
   }

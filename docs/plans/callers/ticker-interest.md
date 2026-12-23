@@ -26,12 +26,18 @@ anything read them. `setTickerInterest` lets a host say what it reads.
   out. A row the stream has already delivered keeps its streamed price.
 - **An undeclared symbol is not frozen.** Its row is read over REST every 30 s. That is a
   display price: it never counts as a fresh reference for a protective order.
-- **Bybit linear, inverse and spot** read this: they declare `helpers.tickerInterest` in
-  `construction-rules.json`, and only their builds decode the command. Venues that honour
-  `setTickerSymbols` (Kraken, MEXC, WEEX, BingX spot) get the same set there, where an empty
-  set still means every ticker. Every other venue ignores it, and so does HyroTrader.
-- **Options** keep their own interest (`option-tickers.md`). Naming a ticker interest never
-  drops an option the host has active or in a chain view. An option named only in the ticker
-  interest streams until the next call leaves it out.
+- **Only Bybit linear, inverse and spot read this**: they declare `helpers.tickerInterest`
+  in `construction-rules.json`, and only their builds decode the command. Every other venue,
+  HyroTrader included, streams exactly what it did before whatever is named, `'all'`
+  included. Kraken, MEXC, WEEX and BingX spot still follow `setActiveTickerSymbols` alone:
+  they have neither the 30 s read nor the price read below, so a narrower set would let an
+  order be priced from an old row.
+- **An order is never priced from an old row.** Once an interest was named, a conditional
+  order, an `exec` command, a chaser and a TWAP limit slice read a price nothing streams
+  before using it. An `exec wait` on a price does too, and the symbol then streams for 30 s
+  at a time. If the read fails the order is refused as not sent, with the reason, and a
+  chaser's resting order stays where it is.
+- **Options** are not named here. They stream for `setActiveTickerSymbols` and
+  `setOptionInterest`, as before (`option-tickers.md`).
 - **Hosted and shared-feed accounts** are not narrowed: a hosted client sending the command
   is told it is unsupported, because one engine serves several clients.

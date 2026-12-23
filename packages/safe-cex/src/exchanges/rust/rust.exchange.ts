@@ -1463,8 +1463,9 @@ export class RustEngineExchange extends BaseExchange {
   /**
    * Streams tickers only for these symbols, beside whatever the account holds, works or
    * runs an algo on; `'all'` streams every market, for a host with a list of them open
-   * (TEAL-943). Never called, every ticker streams. Bybit reads it through its own
-   * command; venues that honour `setTickerSymbols` get the same set there.
+   * (TEAL-943). Never called, every ticker streams. Only an engine that reads an old price
+   * again before trading on it is told (`helpers.tickerInterest`: Bybit); every other venue
+   * streams what it did before, and options follow `setOptionInterest` and active symbols.
    */
   setTickerInterest = (interest: readonly string[] | 'all') => {
     const next =
@@ -1476,6 +1477,7 @@ export class RustEngineExchange extends BaseExchange {
     const previous = this.declaredTickers;
     if (previous === next || (Array.isArray(previous) && next !== 'all' && sameSymbols(previous, next))) return;
     this.declaredTickers = next;
+    if (this.helperCapabilities.tickerInterest !== true) return;
     this.watchAccountTickers();
     this.sendTickerInterest();
   };
@@ -1484,27 +1486,17 @@ export class RustEngineExchange extends BaseExchange {
   getTickerInterest = (): readonly string[] | 'all' | undefined => this.declaredTickers;
 
   private sendTickerInterest() {
-    if (this.declaredTickers === undefined) return;
+    if (this.declaredTickers === undefined || this.helperCapabilities.tickerInterest !== true) return;
     const symbols =
       this.declaredTickers === 'all' ? null : [...new Set([...this.declaredTickers, ...this.accountTickers])];
-    // Only these engines decode it; the rest stay smaller without the command.
-    if (this.helperCapabilities.tickerInterest === true)
-      this.subscriptionCommand({ op: 'setTickerInterest', symbols });
-    // A mirror's page engine has no streams to narrow; it only learns which prices are live.
-    if (!this.isWorkerMirror) this.updateTickerSymbols();
+    this.subscriptionCommand({ op: 'setTickerInterest', symbols });
   }
 
   /** Algos live in the host, not the venue, so a TWAP between slices is known only here. */
   private watchAccountTickers() {
     if (this.stopAccountTickers || this.isDisposed) return;
     let seen: readonly unknown[] = [];
-    let { markets } = this.store;
     const sync = () => {
-      // Which active symbols are options is known only once markets arrive.
-      if (markets !== this.store.markets) {
-        markets = this.store.markets;
-        if (!this.isWorkerMirror) this.updateTickerSymbols();
-      }
       const { positions, orders, activeChasers, activeTWAPs } = this.store;
       const slices = [positions, orders, activeChasers, activeTWAPs];
       if (slices.every((slice, index) => slice === seen[index])) return;
@@ -1521,20 +1513,9 @@ export class RustEngineExchange extends BaseExchange {
     sync();
   }
 
-  /** The declared or active symbols plus every view's option window; empty still means every ticker. */
-  private tickerInterest(): string[] {
-    const declared = this.declaredTickers;
-    const symbols = new Set(
-      declared === undefined
-        ? this.getActiveTickerSymbols()
-        : declared === 'all'
-          ? []
-          : [...declared, ...this.accountTickers],
-    );
-    // An interest never drops an option the host has active; perps follow the interest alone.
-    if (declared !== undefined)
-      for (const symbol of this.getActiveTickerSymbols())
-        if (this.store.marketsBySymbol[symbol]?.option) symbols.add(symbol);
+  /** The active ticker symbols plus every view's option window; empty still means every ticker. */
+  private activeTickers(): string[] {
+    const symbols = new Set(this.getActiveTickerSymbols());
     for (const window of this.optionViews.values()) for (const symbol of window) symbols.add(symbol);
     return [...symbols];
   }
@@ -1555,7 +1536,7 @@ export class RustEngineExchange extends BaseExchange {
   }
 
   private updateTickerSymbols = () => {
-    const symbols = this.tickerInterest();
+    const symbols = this.activeTickers();
     this.sharedPublicFeed?.send({
       op: 'tickerSymbols',
       symbols: [...new Set([...symbols, ...this.sharedHeldOptions])],
