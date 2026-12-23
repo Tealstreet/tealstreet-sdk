@@ -395,6 +395,7 @@
     "hosted-server-status-error": "disconnected",
     "hosted-server-status-neutral": "status unknown",
     "hosted-server-status-local": "LOCAL: this venue runs on this device",
+    "hosted-server-cosigned-description": "Server runs streams and algos; your browser signs, so keep this tab in the foreground.",
     "hosted-server-cosigned-foreground": "Cosigned only works while this tab is in the foreground, because browsers pause signing in background tabs. Use Delegated to trade in the background.",
     "dismiss-banner": "Dismiss",
     "cli-local-server": "Local Server (Desktop)",
