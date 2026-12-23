@@ -5632,19 +5632,3 @@ families passed their caps and are unchanged.
 | --- | ---: | ---: | ---: | ---: | --- |
 | apexomni | 2399888 | 2392064 | 2410496 | 10608 | `fb25d0449d0f608c6125be6bc2f75ba7c1266c30d5d26c77aa38fe4b38be2876` |
 | asterdex | 2604406 | 2593792 | 2615296 | 10890 | `a5197d775827cdfcc9ceb4c7ae08438d56b466aa686f6915cfa29463785e0013` |
-
-## 2026-12-23 — TEAL-1066 orders of a halted chase during a nuke, Bitrue, Hyperliquid and KuCoin Spot (#4536)
-
-Commit `ec57e9f19f2`, built by CI as merge `c8be905`, measured by its own CI replay artifacts (run
-51268262868). Bitrue is 152 B, Hyperliquid 37 B and KuCoin Spot 245 B over its cap. Against its merge
-base, master `fb589f8734a`, this change adds 850 B, 851 B and 1,061 B: the shared chaser's take-over of a
-halted chase and the notice for an order that lands afterwards, which LOCAL runs too. It fitted at
-`be7c0867242` (856 B, 858 B and 1,071 B over master `424b233866c`); master's TWAP minimums (#4530) then
-used 1,466 B, 1,559 B and 1,398 B of the reserve. The nuke's list of let-go orders is native-only. Rule 17
-adds the 10,240 B reserve and rounds up to a KiB. Other families passed their caps and are unchanged.
-
-| module | measured B | cap before | cap after | reserve B | SHA-256 |
-| --- | ---: | ---: | ---: | ---: | --- |
-| bitrue | 2188440 | 2188288 | 2199552 | 11112 | `cc2adb804ee2be8eab7dac2035bff1afc4518140113bd94ac78281ff5cc9c28c` |
-| hyperliquid | 2668581 | 2668544 | 2679808 | 11227 | `266547f7f0aca7255264348e399c78d0198473ba418d2d9e3e386b57f19ef1d0` |
-| kucoinspot | 2881781 | 2881536 | 2892800 | 11019 | `d2870dc32fdd64637881d736cbb8adde4fdf01b07f8e4e58ac2ce1f7e1f5d130` |
