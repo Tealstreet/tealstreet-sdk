@@ -4102,6 +4102,7 @@ dependencies = [
  "safe-cex-algos",
  "safe-cex-engine",
  "safe-cex-num",
+ "safe-cex-types",
  "serde",
  "serde_json",
 ]
@@ -4138,6 +4139,7 @@ dependencies = [
  "safe-cex-algos",
  "safe-cex-chaser",
  "safe-cex-crypto",
+ "safe-cex-enforced-risk",
  "safe-cex-engine",
  "safe-cex-exchange-server",
  "safe-cex-exec",

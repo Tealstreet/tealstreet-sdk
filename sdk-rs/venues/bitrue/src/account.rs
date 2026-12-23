@@ -706,6 +706,7 @@ impl Bitrue {
         // A failed symbol retains its snapshot and retries on its own backoff.
         self.account.initial_orders.remove(&symbol);
         let superseded = matches!(read, OrderRead::Superseded);
+        let reconciled = matches!(read, OrderRead::Reconciled);
         match read {
             OrderRead::Reconciled => {
                 if let Some(backoff) = self.account.order_backoff.remove(&symbol) {
@@ -748,7 +749,20 @@ impl Bitrue {
             }
         }
         if self.account.initial_orders.is_empty() {
-            cx.store.set_orders(cx.store.orders().to_vec());
+            let names: Vec<String> = match reconciled && cx.store.loaded().orders_stale {
+                true => cx
+                    .store
+                    .markets()
+                    .iter()
+                    .map(|m| m.symbol.clone())
+                    .collect(),
+                false => Vec::new(),
+            };
+            let account: Vec<&str> = names.iter().map(String::as_str).collect();
+            cx.store.set_orders_part(
+                cx.store.orders().to_vec(),
+                reconciled.then_some((&symbol, &account)),
+            );
         }
         if !self.account.order_queue.is_empty() && self.account.order_timer.is_none() {
             self.account.order_timer = Some(cx.set_timer(if superseded { 500.0 } else { 200.0 }));
@@ -895,7 +909,21 @@ impl Bitrue {
         }
         self.account.supervisor.opened(cx);
         self.refresh_account(cx);
-        self.refresh_orders(cx, vec![]);
+        // One market per read, so a whole pass is slow: markets with a position come first.
+        let held = |symbol: &str| {
+            cx.store
+                .positions()
+                .iter()
+                .any(|p| p.symbol == symbol && p.contracts != 0.0)
+        };
+        let mut symbols: Vec<String> = cx
+            .store
+            .markets()
+            .iter()
+            .map(|m| m.symbol.clone())
+            .collect();
+        symbols.sort_by_key(|symbol| !held(symbol));
+        self.refresh_orders(cx, symbols);
         true
     }
     pub(crate) fn account_close(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId) -> bool {

@@ -12,8 +12,8 @@ mod parity {
 use parity::book;
 use parity::wire::{Wire, diff};
 use safe_cex_enforced_risk::host::maintainer::{
-    Action, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult, SidePass,
-    StoreView,
+    Action, AmountLimits, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult,
+    SidePass, StoreView,
 };
 use safe_cex_enforced_risk::host::messages::RuntimeMessage;
 use safe_cex_enforced_risk::host::opening::{
@@ -24,6 +24,7 @@ use safe_cex_enforced_risk::host::owned_record::{merge_auto_stop_owned, read_aut
 use safe_cex_enforced_risk::host::state::{
     AutoStopState, HostPosition, is_full_slot_stop, is_full_stop, is_loss_stop_for, stop_trigger_of,
 };
+use safe_cex_enforced_risk::host::telemetry::FailureFields;
 use safe_cex_enforced_risk::settings::with_enforced_risk_defaults;
 use safe_cex_enforced_risk::types::{
     AutoStopOpening, BracketEntry, Candidate, GateMode, Market, Order, Position, PositionSide,
@@ -75,9 +76,11 @@ fn state_of(input: &Wire) -> AutoStopState {
     let mode = input
         .opt("mode")
         .map_or(serde_json::Value::Null, Wire::to_json);
+    let mut settings = with_enforced_risk_defaults(&mode);
+    settings.min_stop_distance_percent = Some(book::LEGACY_STOP_DISTANCE_PERCENT);
     let owned = input.opt("record").or(input.opt("owned"));
     AutoStopState::new(
-        with_enforced_risk_defaults(&mode),
+        settings,
         &owned.map_or(serde_json::Value::Null, Wire::to_json),
         &serde_json::json!({}),
         &serde_json::json!({}),
@@ -260,19 +263,18 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
             ))
         }
         "web.decideOpening" => {
-            let state = seeded_state();
+            let mut state = seeded_state();
             let name = exchange();
             let candidate: Candidate = input.get("candidate").read();
             let mode: GateMode = input.get("gateMode").read();
             let options = OpeningOptions {
-                preview: input.get("preview").is_true(),
                 account: ACCOUNT,
                 exchange_name: input.get("withExchange").is_true().then_some(name.as_str()),
             };
             let positions = positions_of(input.get("book").get("positions"));
             match decide_enforced_risk_opening(
-                &state,
-                &book::build(input.get("book")),
+                &mut state,
+                &book::build_for_legacy_auto_stop(input.get("book")),
                 &candidate,
                 mode,
                 input.get("autoStopLoss").is_true(),
@@ -409,6 +411,16 @@ impl Replay {
                     T0 + self.now,
                 );
             }
+            // the group an own Orderly entry's send answered with, recorded as the gate records it
+            if let Some(entries) = event.opt("entries") {
+                let ids: Vec<String> = entries
+                    .arr()
+                    .iter()
+                    .map(|id| id.str().to_string())
+                    .collect();
+                self.state
+                    .remember_own_auto_stop_entries(&ids, ACCOUNT, T0 + self.now);
+            }
             self.orders = orders_of(event.get("orders"));
             self.positions = event.get("positions").clone();
             self.schedule();
@@ -520,9 +532,13 @@ impl Replay {
                 orders: &self.orders,
                 positions: &positions,
                 positions_loaded: true,
+                balance_loaded: true,
                 positions_complete: true,
                 orders_loaded: true,
+                orders_stale: false,
+                account_orders_read_at: None,
                 market: Some(&self.market),
+                amount_limits: AmountLimits::default(),
                 live_book: Some(&book),
                 remaining_native: &remaining_native,
             },
@@ -550,11 +566,17 @@ impl Replay {
                         .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone()));
                     self.add_timer(self.now + delay_ms + 100.0, Timer::Recheck(k));
                 }
+                Event::RetryAfter { k, delay_ms } => {
+                    let timer = Timer::Recheck(k);
+                    if !self.timers.iter().any(|(_, _, set)| *set == timer) {
+                        self.add_timer(self.now + delay_ms + 100.0, timer);
+                    }
+                }
                 Event::CancelRecheck { k } => {
                     self.timers
                         .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone()));
                 }
-                Event::ClearWarning { .. } | Event::NearLiquidation { .. } => {}
+                Event::ClearWarning { .. } | Event::NearLiquidation { .. } | Event::Record(_) => {}
             }
         }
     }
@@ -600,6 +622,10 @@ impl Replay {
             return SendResult::Failed {
                 message: error.str().to_string(),
                 may_have_taken_effect: answer.get("outcome").str() == "unknown",
+                fields: FailureFields {
+                    venue_code: answer.opt("venueCode").map(|code| code.str().to_owned()),
+                    ..Default::default()
+                },
             };
         }
         let placed: Vec<String> = answer

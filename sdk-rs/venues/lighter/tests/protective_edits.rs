@@ -387,10 +387,17 @@ fn putback_unknown_never_claims_restored_or_both_refused() {
     ] {
         let (mut e, _, mut t) = boot();
         let r = begin_restore(&mut e, &mut t);
+        let putback = tx(&r)["ClientOrderIndex"].to_string();
         reply_at(&mut e, NOW + 100.0, &r, status, body);
         let out = advance(&mut e, &mut t, NOW + 1500.0);
         assert!(!out.iter().any(|a|matches!(a,Action::Http(r) if r.url.contains("sendTx")||r.url.contains("nextNonce"))),"{out:?}");
         assert!(out.iter().any(|a|matches!(a,Action::Notice(Notice::CommandFailed{error,..}) if error.outcome==Some(Outcome::Unknown)&&error.protection.is_none()&&error.message.contains("Check your open orders"))),"{out:?}");
+        // Decoder-path Unknowns end in the venue's journal: the put-back that may
+        // have landed is listed unknown, never dropped with the replacement's refusal.
+        if status == 200 {
+            let unknown = format!("unknown order indexes: [\"{putback}\"]");
+            assert!(out.iter().any(|a|matches!(a,Action::Notice(Notice::CommandFailed{error,..}) if error.message.contains(&unknown))),"{status} {body}: {out:?}");
+        }
     }
 }
 #[test]
@@ -1320,4 +1327,247 @@ fn only_the_references_a_row_carries_are_observed() {
         &json!({"channel":"ticker/1","ticker":{"index_price":"99"}}).to_string(),
     );
     assert_eq!(seen(&e), [NOW + 1.0, NOW + 4.0, NOW + 4.0]);
+}
+
+/// TEAL-942: a whole-position TP (native amount 0, standalone links), as Lighter's own site
+/// sets on a position and a filled bracket leg becomes, beside a sized TP. Both move by tx17.
+/// `tied_left` is the whole-position leg's `remaining_base_amount`: '0', or the size it closes.
+fn whole_and_sized_tp(trigger_status: &str, tied_left: &str) -> (Engine<Lighter>, Feeds, Timers) {
+    let (mut e, feeds, timers) = boot();
+    let tp = |id: &str, client: &str, amount: &str, left: &str| {
+        let mut row = original();
+        row["order_index"] = json!(id);
+        row["client_order_index"] = json!(client);
+        row["type"] = json!(4);
+        row["trigger_status"] = json!(trigger_status);
+        row["trigger_price"] = json!("120");
+        row["price"] = json!("118.8");
+        row["initial_base_amount"] = json!(amount);
+        row["remaining_base_amount"] = json!(left);
+        row
+    };
+    message(
+        &mut e,
+        feeds.private,
+        NOW,
+        &json!({"channel":"account_all_orders","orders":[tp("50","124","0",tied_left),tp("51","125","2","2")]})
+            .to_string(),
+    );
+    drain_at(&mut e, &mut vec![], NOW);
+    (e, feeds, timers)
+}
+fn amend_tp(e: &mut Engine<Lighter>, id: &str, amount: Option<f64>) -> Vec<Action> {
+    e.handle(
+        NOW,
+        Event::Command(Command::AmendOrder {
+            command: 8,
+            id: id.into(),
+            price: Some(110.),
+            amount,
+        }),
+    );
+    safe_cex_engine::test_support::prepared_actions(e, NOW)
+}
+#[test]
+fn a_whole_position_tp_and_a_sized_tp_both_move_by_native_modify() {
+    for (id, amount, base, tied_left) in [
+        ("50", None, 0, "0"),
+        ("50", None, 0, "2"),
+        ("50", Some(0.), 0, "2"),
+        ("51", None, 2000, "0"),
+    ] {
+        let (mut e, _, mut t) = whole_and_sized_tp("mark-price", tied_left);
+        let out = amend_tp(&mut e, id, amount);
+        let n = out
+            .iter()
+            .find_map(|a| match a {
+                Action::Http(r) if r.url.contains("nextNonce") => Some(r.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{id}/{amount:?}/{tied_left}: {:?}", failures(&out)));
+        reply_at(&mut e, NOW, &n, 200, r#"{"code":200,"nonce":10}"#);
+        let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+        let r = out
+            .iter()
+            .find_map(|a| match a {
+                Action::Http(r) if r.url.contains("sendTx") => Some(r.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{id}/{amount:?}/{tied_left}: {:?}", failures(&out)));
+        assert_eq!(new_type(&r), 17, "{id}");
+        let wire = tx(&r);
+        assert_eq!(wire["Index"], id.parse::<u64>().unwrap());
+        assert_eq!(
+            wire["BaseAmount"], base,
+            "{id}: a whole-position TP stays whole"
+        );
+        assert_eq!(wire["TriggerPrice"], 11_000);
+        assert_eq!(wire["Price"], 10_890);
+        ack(&mut e, &r, NOW);
+        let out = advance(&mut e, &mut t, NOW + 1000.);
+        assert!(
+            out.iter()
+                .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 8, .. }))),
+            "{id}: {out:?}"
+        );
+    }
+}
+/// TEALSTREET-NEXT-FC4: a whole-position take-profit-limit, as Lighter's own site sets, had no
+/// original, so its drag refused as an unsupported stop-limit. It keeps its limit and amount 0.
+#[test]
+fn a_whole_position_take_profit_limit_moves_by_native_modify_keeping_its_limit() {
+    let (mut e, feeds, _) = boot();
+    let mut row = original();
+    row["order_index"] = json!("50");
+    row["client_order_index"] = json!("124");
+    row["type"] = json!("take-profit-limit");
+    row["time_in_force"] = json!("immediate-or-cancel");
+    row["trigger_status"] = json!("mark-price");
+    row["trigger_price"] = json!("120");
+    row["price"] = json!("119");
+    row["initial_base_amount"] = json!("0");
+    row["remaining_base_amount"] = json!("0");
+    message(
+        &mut e,
+        feeds.private,
+        NOW,
+        &json!({"channel":"account_all_orders","orders":[row]}).to_string(),
+    );
+    drain_at(&mut e, &mut vec![], NOW);
+    e.handle(
+        NOW,
+        Event::Command(Command::AmendOrder {
+            command: 8,
+            id: "50".into(),
+            price: Some(119.),
+            amount: None,
+        }),
+    );
+    let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+    let n = out
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.contains("nextNonce") => Some(r.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{:?}", failures(&out)));
+    reply_at(&mut e, NOW, &n, 200, r#"{"code":200,"nonce":10}"#);
+    let r = request(&mut e, NOW, "sendTx");
+    assert_eq!(new_type(&r), 17);
+    let wire = tx(&r);
+    assert_eq!(
+        (
+            wire["Index"].clone(),
+            wire["BaseAmount"].clone(),
+            wire["Price"].clone(),
+            wire["TriggerPrice"].clone()
+        ),
+        (json!(50), json!(0), json!(11_900), json!(11_900))
+    );
+}
+#[test]
+fn a_whole_position_tp_refuses_a_size_change_or_a_replacement_before_any_write() {
+    for (status, amount, words) in [
+        ("mark-price", Some(1.), "only its price can change"),
+        ("untriggered", None, "waits on the mark price"),
+    ] {
+        let (mut e, _, _) = whole_and_sized_tp(status, "2");
+        let out = amend_tp(&mut e, "50", amount);
+        assert!(
+            !out.iter().any(|a| matches!(a, Action::Http(_))),
+            "{status}: {out:?}"
+        );
+        assert!(
+            out.iter().any(
+                |a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+                if error.outcome == Some(Outcome::NotSent) && error.message.contains(words))
+            ),
+            "{status}: {out:?}"
+        );
+        assert!(e.store().order("50").is_some());
+    }
+}
+fn failures(out: &[Action]) -> Vec<String> {
+    out.iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { error, .. }) => Some(error.message.clone()),
+            _ => None,
+        })
+        .collect()
+}
+/// TEAL-942 as reported: a TP placed on its own after the entry from Tealstreet. Until a
+/// census, its optimistic copy under the client index is listed beside the streamed row;
+/// dragging that copy refused, as it has no original. It now edits the named row.
+#[test]
+fn a_tp_placed_after_the_entry_moves_when_its_returned_id_is_dragged() {
+    let (mut e, feeds, mut t) = boot();
+    let tp: safe_cex_engine::model::PlaceOrderOpts = serde_json::from_value(json!(
+        {"symbol":"ETH","type":"take_profit_market","side":"sell","amount":2,"price":120,"reduceOnly":true}
+    ))
+    .unwrap();
+    e.handle(
+        NOW,
+        Event::Command(Command::PlaceOrders {
+            command: 7,
+            orders: vec![tp],
+        }),
+    );
+    let n = request(&mut e, NOW, "nextNonce");
+    reply_at(&mut e, NOW, &n, 200, r#"{"code":200,"nonce":10}"#);
+    let send = request(&mut e, NOW, "sendTx");
+    let placed = tx(&send);
+    let client = placed["ClientOrderIndex"].to_string();
+    ack(&mut e, &send, NOW);
+    let proof = request(&mut e, NOW, "accountOrders");
+    let mut row = original();
+    row["order_index"] = json!("900");
+    row["client_order_index"] = json!(client);
+    row["type"] = json!("take-profit");
+    row["time_in_force"] = json!("immediate-or-cancel");
+    row["trigger_status"] = json!("mark-price");
+    row["trigger_price"] = json!("120");
+    row["price"] = json!(format!("{:.2}", placed["Price"].as_f64().unwrap() / 100.));
+    message(
+        &mut e,
+        feeds.private,
+        NOW,
+        &json!({"channel":"account_all_orders","orders":[row.clone()]}).to_string(),
+    );
+    reply_at(
+        &mut e,
+        NOW,
+        &proof,
+        200,
+        &json!({"code":200,"orders":[row]}).to_string(),
+    );
+    let out = advance(&mut e, &mut t, NOW + 200.);
+    assert!(
+        out.iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 7, .. }))),
+        "{:?}",
+        failures(&out)
+    );
+    assert!(e.store().order(&client).is_some() && e.store().order("900").is_some());
+    mark(&mut e, &feeds, NOW + 200., json!({"mark_price":"100"}));
+    e.handle(
+        NOW + 200.,
+        Event::Command(Command::AmendOrder {
+            command: 8,
+            id: client,
+            price: Some(110.),
+            amount: None,
+        }),
+    );
+    // The placement's nonce is cached, so the modify goes straight out.
+    let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 200.);
+    let r = out
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.contains("sendTx") => Some(r.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{:?}", failures(&out)));
+    assert_eq!(new_type(&r), 17);
+    assert_eq!(tx(&r)["Index"], 900);
+    assert_eq!(tx(&r)["BaseAmount"], 2000);
 }
