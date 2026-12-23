@@ -6,8 +6,12 @@ The one implementation of enforced risk mode and the Auto SL maintainer's policy
 the engine only through `safe-cex-algos`' account port (`port.rs` builds the
 policy book from an `AlgoStore`). The hosted server links it for the DELEGATED
 resident's Auto SL maintainer (TEAL-835, off by default; `hosts/server/DESIGN.md`
-"Resident Auto SL"). Wiring it into the venue wasm and deleting the TypeScript
-happen in later TEAL-657 rows.
+"Resident Auto SL"). The web's planned-stop host uses `WasmPlannedStops` from the
+standalone `planned_stop_policy` wasm for hold decisions, resting-entry capabilities
+and page state; the browser loads it independently of venue engines, and its files are
+carried and hash-pinned with the Bybit family. The host applies effects to settings and
+notifications. Wiring the full risk gate into the venue wasm and deleting the remaining
+TypeScript happen in later TEAL-657 rows.
 
 | Module                                                                                  | TypeScript it ports                                                                                      |
 | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
@@ -16,6 +20,7 @@ happen in later TEAL-657 rows.
 | `settings.rs`, `currency.rs`, `walk.rs`, `messages.rs`, `attached_legs.rs`, `venues.rs` | the matching `enforcedRisk*.ts` / `riskCurrency.ts` leaves                                               |
 | `cli_gate.rs`, `port.rs`                                                                | `packages/cli-core/src/order/enforcedRisk/` (`gateCliAlgoStart` and its book)                            |
 | `host/`                                                                                 | the web host's `apps/web/src/order/enforcedRisk{Opening,AutoStop,AutoStopState,AutoStopExclusion}.ts`    |
+| `host/planned_stops.rs`                                                                 | the web host's `enforcedRiskPlannedStops.ts` and `holdStopAsPlanned` (TEAL-465)                          |
 
 `stop_trigger::auto_stop_trigger` is the one choice of an Auto SL stop's trigger source (TEAL-755):
 mark wherever the venue's exchange metadata lists it, else none, keeping the venue's default

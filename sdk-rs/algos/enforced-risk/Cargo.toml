@@ -7,7 +7,17 @@ publish.workspace = true
 [lib]
 name = "safe_cex_enforced_risk"
 
+[features]
+wasm-host = ["dep:wasm-bindgen"]
+
+[[example]]
+name = "planned_stop_policy"
+crate-type = ["cdylib"]
+required-features = ["wasm-host"]
+test = true
+
 [dependencies]
+wasm-bindgen = { workspace = true, optional = true }
 # the account-port interface (`AlgoStore`) and the engine model it holds, as chaser reaches them
 safe-cex-algos = { path = "../runtime", default-features = false }
 safe-cex-engine.workspace = true

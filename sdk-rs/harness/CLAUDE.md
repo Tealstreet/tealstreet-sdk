@@ -1,5 +1,13 @@
 # Rust harness: replay evidence and WASM budgets
 
+TEAL-465 builds planned-stop policy as a standalone wasm from the enforced-risk
+crate. The existing Bybit release bundle carries its files, and the browser
+loads only the policy module for this path. Venue and combined engines exclude
+the policy, so their byte caps and replay inputs retain the engine-only scope.
+The default combined build emits the standalone files for the web loader and
+combined consumer checks. `build.sh --planned-stop-policy` builds and checks
+just the policy module.
+
 AGT-97 shared chaser/TWAP amendments change LOCAL and hosted algo inputs.
 Fresh optimized family/combined artifacts and executed native/SDK consumers
 must cover future-only edits, immutable quantities and retained issued outcomes.

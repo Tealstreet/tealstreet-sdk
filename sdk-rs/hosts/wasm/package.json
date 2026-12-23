@@ -32,11 +32,11 @@
       "default": "./js/engine.web.mjs"
     },
     "./engine/web": {
-      "types": "./js/loader.d.mts",
+      "types": "./js/loader.web.d.mts",
       "default": "./js/engine.web.mjs"
     },
     "./engine/beta-web": {
-      "types": "./js/loader.d.mts",
+      "types": "./js/loader.web.d.mts",
       "default": "./js/engine.beta.web.mjs"
     },
     "./beta-venues": {
