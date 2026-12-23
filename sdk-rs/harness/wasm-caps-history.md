@@ -7,6 +7,19 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-24 — #4573 raises the Derive ceiling
+
+Merging #4568's last fix (a shown swarm failure is marked as reported, and accepted orders without IDs are
+counted) adds 87 B to Derive, which had 3 B of room. Sizes are from
+[the PR's run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51459599533) at `1b51af3a34`
+and [master's](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51437531246) at `a42e6305fc`.
+The cap is rule 17 on the PR's size: plus the 10240 B reserve, rounded up to a KiB. The other caps are
+unchanged.
+
+| module | master B | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| derive | 2242531 | [2252884](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51459599533/job/159022447769) | 2252800 | 2264064 |
+
 ## 2026-12-24 — #4573 raises five more family ceilings
 
 Showing every unconfirmed order to a macro button (TEAL-1108) adds about 360 B more, which passes the
