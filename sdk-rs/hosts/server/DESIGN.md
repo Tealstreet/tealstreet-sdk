@@ -2197,6 +2197,9 @@ recorded the release undoes that in `Venue::on_release_withdrawn`. Everything
 else stays unconfirmed and is never resent: a connection failure, a send that
 began, a timeout while a request waits in the tunnel's queue, a panic, and a
 member of a claimed mutation group, whose siblings may have been sent.
+A `notSent` error may still carry a batch's counts (Bybit names the row that
+stopped it); without an accepted order ID, an effect or an unsettled row they are
+not partial evidence (`order_frames::partial_effects`), for EXEC and typed receipts.
 
 This deadline guard is separate from a resident write's send authority (TEAL-872):
 the authority is a revocable signing lease that only venues with fenced writes

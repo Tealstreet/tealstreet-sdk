@@ -1782,7 +1782,12 @@ async fn break_even_expiry(during_placement: bool, end: WriteEnd) {
                         "{result}"
                     );
                     assert!(message.contains("synthetic refusal"), "{result}");
+                    assert!(!message.contains('{'), "a reason, not JSON: {result}");
                     assert!(!message.contains("unprotected"), "{result}");
+                    assert_eq!(
+                        result["errorDetails"]["elements"][0]["status"], "notSent",
+                        "{result}"
+                    );
                     assert_eq!(tape.writes.lock().unwrap().as_slice(), ["cancel"]);
                 }
                 (true, WriteEnd::Refused) => {
