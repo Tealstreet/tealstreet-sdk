@@ -626,6 +626,9 @@ impl Exec {
         } else {
             json!({"handled":true,"success":false,"error":summary})
         };
+        if unconfirmed {
+            result["errorReported"] = json!(true);
+        }
         if settled.placed > 0 {
             result["data"] = json!({"orderIds":settled.ids});
         }

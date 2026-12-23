@@ -120,9 +120,10 @@ collects fulfilled native IDs in declaration order, and reports partial versus
 all-failed results without retrying a failed/Unknown slice. `errorDetails`
 speaks for every slice (TEAL-1082): `notSent` only when each one is proven not
 sent, `unknown` when any is, otherwise `rejected`; `elements` lists each slice
-and `partialOrderIds` the accepted ones. With any slice unknown the swarm is
+and `partialOrderIds` the accepted ones. `failedOrderIndex` is the least certain
+failure (the first of equals), not whichever slice failed first. With any slice unknown the swarm is
 `success: false`, keeps `data.orderIds`, names them in its text and is also an
-`error` event, because a macro button reads no reply. A partial swarm whose other
+`error` event (so `errorReported: true`), because a macro button reads no reply. A partial swarm whose other
 slices were all refused stays `success: true` with the same fields. Every slice shares
 the account credit pool. Native bounds (8x approved): 1–32 slices and enough
 free account credits for the entire swarm before any slice is dispatched;

@@ -283,7 +283,11 @@ fn a_swarm_is_not_sent_only_when_every_order_was_not_sent() {
     assert_eq!(all["errorDetails"]["partialOrderCount"], 0);
     let mixed = swarm_result(vec![failed("a", "notSent"), failed("b", "rejected")], false);
     assert_eq!(mixed["errorDetails"]["outcome"], "rejected");
-    // A refusal that still names an order proves nothing about it.
+    // A refusal that still counts or names an order proves nothing about it.
+    let mut counted = failed("part way", "notSent").unwrap_err();
+    counted["partialOrderCount"] = json!(1);
+    let counted = swarm_result(vec![failed("a", "notSent"), Err(counted)], false);
+    assert_eq!(counted["errorDetails"]["outcome"], "unknown");
     let mut kept = failed("part way", "notSent").unwrap_err();
     kept["partialOrderIds"] = json!(["kept"]);
     let named = swarm_result(vec![failed("a", "notSent"), Err(kept)], false);
@@ -326,6 +330,8 @@ fn an_accepted_order_survives_refused_and_lost_ones() {
     assert_eq!(lost["data"]["orderIds"], json!(["placed"]));
     assert_eq!(lost["errorDetails"]["partialOrderIds"], json!(["placed"]));
     assert_eq!(lost["errorDetails"]["outcome"], "unknown");
+    assert_eq!(lost["errorReported"], true, "it was already shown");
+    assert!(refused.get("errorReported").is_none());
     // An accepted order without an ID cannot be a `placed` row, but it still counts.
     let nameless = swarm_result(vec![Ok(json!([])), failed("a", "notSent")], false);
     assert_eq!(nameless["errorDetails"]["outcome"], "rejected");
