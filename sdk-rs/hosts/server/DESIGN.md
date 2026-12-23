@@ -1730,6 +1730,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   what it was), and any other mode clears it. The algo host reads whether any live holder
   maintains, and a count of maintaining holds ever recorded (a held socket that stops standing
   down counts too); any other live holder makes the account the client's. It never takes the TEAL-648 lease.
+- **Not on Coinbase (TEAL-1074, `refuses_stop_amends`).** Its engine refuses every stop amend and US futures do not
+  enforce reduce-only, while the maintainer resizes by amending. So the client stays the writer there: the resident
+  sends nothing, tells a joiner `client`, and logs why once per account host. With no client open nothing maintains the
+  stop. The guard goes when the maintainer resizes by placing and cancelling, as the web's does.
 - **Advertisement.** When the writer changes it broadcasts `msg` op `auto-stop-writer` with
   `{autoStopWriter: "resident" | "client"}` to live holders, and sends it again to each joiner
   even when it did not change: a joiner is answered as its join is taken, also while a write waits

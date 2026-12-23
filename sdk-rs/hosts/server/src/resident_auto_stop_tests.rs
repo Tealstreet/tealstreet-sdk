@@ -3259,6 +3259,56 @@ fn world_on(venue: &str, answer: Answer) -> World {
     world
 }
 
+/// TEAL-1074: what the resident sends on `venue` over the changes its maintainer would act on: a
+/// long with no stop, then its own stop beside a grown, a shrunk and a closed position. Also the
+/// writer a joiner hears, and what is logged.
+async fn over_size_changes(venue: &str) -> (Vec<&'static str>, Vec<Value>, Vec<String>) {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    world.venue.store.borrow_mut().venue = venue.into();
+    world.resident.deliver(&delivery(1, true));
+    let mut logged = Vec::new();
+    let mut at = 1_000_000.0;
+    for size in [0.1, 0.3, 0.05, 0.0] {
+        world.venue.store.borrow_mut().positions[0].contracts = size;
+        for _ in 0..3 {
+            at += TAKEOVER_SETTLE.as_millis() as f64 + 15_000.0;
+            clock.set(at);
+            logged.extend(world.resident.venue_refusal());
+            world.resident.round(true).await;
+        }
+        if size == 0.1 {
+            let mut stop = full_stop_at("auto-1", 58_000.0);
+            stop.amount = 0.1;
+            stop.remaining = 0.1;
+            world.venue.store.borrow_mut().orders = vec![stop];
+        }
+    }
+    // a newer policy does not log again
+    world.resident.deliver(&delivery(2, true));
+    logged.extend(world.resident.venue_refusal());
+    world.held.set(true);
+    world.stands_down.set(true);
+    world.resident.take_input(Input::Joined);
+    (world.writes(), world.writers(), logged)
+}
+
+#[tokio::test]
+async fn the_resident_writes_nothing_on_coinbase_and_says_why_once() {
+    let (writes, writers, logged) = over_size_changes("coinbase").await;
+    assert_eq!(writes, Vec::<&str>::new());
+    // a page that offered to stand down hears that it maintains
+    assert_eq!(writers, [json!("client")]);
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(logged[0].contains("coinbase refuses stop amends"));
+
+    // the control: another venue with sized stops
+    let (writes, writers, logged) = over_size_changes("kraken").await;
+    assert!(writes.contains(&"place"), "{writes:?}");
+    assert_eq!(writers.last(), Some(&json!("resident")));
+    assert_eq!(logged, Vec::<String>::new());
+}
+
 fn unknown_answer() -> Answer {
     Box::new(|_| Err(refusal(Some(Outcome::Unknown), &[])))
 }
