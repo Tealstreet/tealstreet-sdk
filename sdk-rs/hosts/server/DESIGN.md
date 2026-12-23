@@ -1790,6 +1790,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   or kept, or the trade ends: it outlives a sized stop, which is kept until a refuted backoff ends. A complete post-refusal relist that lists no
   blocker explains nothing, so it releases only once the backoff has run out, and repeat refusals keep
   growing it (TEAL-995; it used to resend at every relist). Keeping an own whole stop ends the hold.
+  A trade closed and reopened between two views is never seen flat, so its position tells the two apart: an entry
+  that moved on a position that did not grow starts the slot clean, and a position that grew, which may be an add,
+  waits until 10 s after the last refusal at most. One reopened at the same entry and no larger still waits the
+  backoff out (TEAL-1063).
   Each refusal keeps its warning, with BloFin's reason, up while the side is held. A new read cover
   wakes a held side even if the order rows are unchanged (TEAL-969).
   A placement that is or may be resting holds its side (`Unresolved`), reserved inside the admission step before

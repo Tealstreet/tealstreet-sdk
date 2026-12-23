@@ -276,6 +276,26 @@ struct BlofinStopSlotRetry {
     retry_at: f64,
     /// A stop sent before the backoff ended, because the slot looked free, was refused too.
     refuted: bool,
+    refused_at: f64,
+    /// The side's position when last seen: how a trade reopened between two views is told from this one.
+    position: Option<SeenPosition>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SeenPosition {
+    entry_price: f64,
+    contracts: f64,
+}
+
+fn seen_position(view: StoreView<'_>, symbol: &str, side: PositionSide) -> Option<SeenPosition> {
+    view.positions
+        .iter()
+        .map(|row| &row.position)
+        .find(|p| p.symbol == symbol && p.side == side && p.contracts != 0.0)
+        .map(|p| SeenPosition {
+            entry_price: p.entry_price,
+            contracts: p.contracts.abs(),
+        })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1001,6 +1021,45 @@ impl MaintainerState {
     fn forget_blofin_stop_slot(&mut self, m: &str) {
         self.blofin_stop_slot_holds.remove(m);
         self.blofin_stop_slot_retries.remove(m);
+    }
+
+    /// TEAL-1063: a trade closed and reopened between two views is never seen flat, and must not wait out the last
+    /// one's refusal. An entry that moved on a position that did not grow is a new trade. One that grew may be an
+    /// add, so it only stops waiting 10 s after the refusal: fills cannot make it send faster than that.
+    fn note_blofin_position(
+        &mut self,
+        k: &str,
+        m: &str,
+        view: StoreView<'_>,
+        symbol: &str,
+        side: PositionSide,
+        now: f64,
+    ) {
+        let Some(retry) = self.blofin_stop_slot_retries.get_mut(m) else {
+            return;
+        };
+        let Some(seen) = seen_position(view, symbol, side) else {
+            return;
+        };
+        let Some(last) = retry.position.replace(seen) else {
+            return;
+        };
+        if seen.contracts > last.contracts * (1.0 + 1e-9) {
+            let retry_at = retry.refused_at + WHOLE_PENDING_MS;
+            if retry.retry_at <= retry_at {
+                return;
+            }
+            retry.retry_at = retry_at;
+            if let Some(refusal) = self.first_stop_refusals.get_mut(m) {
+                refusal.retry_at = math_min(refusal.retry_at, retry_at);
+            }
+            if retry_at > now {
+                self.recheck_after(k, retry_at - now);
+            }
+        } else if (seen.entry_price - last.entry_price).abs() > 1e-9 * last.entry_price.abs() {
+            self.forget_blofin_stop_slot(m);
+            self.clear_first_stop_refusal(k, m);
+        }
     }
 
     /// TS: stopSlotRetryLeft. Ms before a slot whose freeing was refuted is tried again, however free it looks.
@@ -1875,6 +1934,8 @@ impl SidePass {
         if let Some(hold) = ctx.maintainer.blofin_stop_slot_holds.get_mut(&m) {
             hold.seen_occupied |= has_whole_position_tpsl(view, &symbol, side);
         }
+        ctx.maintainer
+            .note_blofin_position(&k, &m, view, &symbol, side, now);
         // TEAL-1039: a side not judged yet is left alone until it is, or is seen flat
         if side_open(&view, &symbol, side) == Some(false) {
             ctx.state
@@ -2453,6 +2514,8 @@ impl SidePass {
                                     retry_at: now + delay,
                                     refuted: slot_retry
                                         .is_some_and(|retry| retry.refuted || retry.retry_at > now),
+                                    refused_at: now,
+                                    position: seen_position(ctx.view, &self.symbol, self.side),
                                 },
                             );
                             ctx.maintainer.blofin_stop_slot_holds.insert(

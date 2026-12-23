@@ -1052,6 +1052,113 @@ fn blofin_slot_backoff_ends_with_a_whole_stop_kept_and_not_a_sized_one() {
     }
 }
 
+/// A side whose slot was refuted: the next whole stop waits out a backoff of 40 s or more.
+fn blofin_refuted_world() -> World {
+    let mut world = world_on("blofin", 0.002, Vec::new());
+    refuse_whole_stops(&mut world);
+    for _ in 0..3 {
+        world.pass();
+        world.set_orders(vec![slot_stop("theirs", 57_000.0)]);
+        world.advance(1_000.0);
+        world.pass();
+        world.set_orders(Vec::new());
+        world.pass();
+        world.advance(PUT_BACK_MS);
+        world.pass();
+        world.advance(4_000.0);
+    }
+    let sent = world.placed().len();
+    world.events.clear();
+    world.pass();
+    assert_eq!(world.placed().len(), sent, "held");
+    assert!(world.recheck().is_some_and(|wait| wait > 20_000.0));
+    world.events.clear();
+    world
+}
+
+// TEAL-1063: closed and reopened between two views, so never seen flat. Its entry moved and it did not grow, which no
+// add or partial close does: the new trade does not wait out the old one's refusal.
+#[test]
+fn blofin_a_reopened_position_does_not_wait_out_the_last_trades_refusal() {
+    for contracts in [0.002, 0.001] {
+        let mut world = blofin_refuted_world();
+        let sent = world.placed().len();
+        let mut reopened = long(contracts);
+        reopened.position.entry_price = 59_900.0;
+        world.positions = vec![reopened];
+        world.pass();
+        assert_eq!(world.placed().len(), sent + 1, "{contracts}");
+        assert_eq!(
+            world.recheck(),
+            Some(WHOLE_PENDING_MS),
+            "and a refusal of its own starts at 10 s"
+        );
+    }
+}
+
+// TEAL-1063: a position that grew may be an add or a larger one reopened, so it waits 10 s from the last refusal at
+// most, however many fills grow it.
+#[test]
+fn blofin_a_position_that_grew_waits_ten_seconds_at_most() {
+    let mut world = blofin_refuted_world();
+    let start = world.now;
+    let mut sent_at = Vec::new();
+    for fill in 1..=60 {
+        let mut grown = long(0.002 + 0.001 * f64::from(fill));
+        grown.position.entry_price = 60_000.0 - f64::from(fill);
+        world.positions = vec![grown];
+        world.orders_read_at = Some(world.now);
+        let before = world.placed().len();
+        world.pass();
+        if world.placed().len() > before {
+            sent_at.push(world.now - start);
+        }
+        world.advance(1_000.0);
+    }
+    assert!(sent_at[0] <= WHOLE_PENDING_MS, "{sent_at:?}");
+    assert!(
+        sent_at
+            .windows(2)
+            .all(|sent| sent[1] - sent[0] >= WHOLE_PENDING_MS),
+        "{sent_at:?}"
+    );
+    assert!(sent_at.len() >= 4, "{sent_at:?}");
+}
+
+// TEAL-1063: a partial close leaves the entry where it was, so it is still the trade BloFin refused.
+#[test]
+fn blofin_a_partial_close_keeps_the_backoff() {
+    let mut world = blofin_refuted_world();
+    let sent = world.placed().len();
+    world.positions = vec![long(0.001)];
+    world.pass();
+    assert_eq!(world.placed().len(), sent);
+}
+
+// TEAL-995: the slot's backoff wakes the side by itself, held or with a sized stop kept: no frame need come.
+#[test]
+fn blofin_slot_backoff_wakes_the_side_when_it_ends() {
+    for kept in [false, true] {
+        let mut world = blofin_refuted_world();
+        if kept {
+            world.set_orders(vec![sized("own", 0.002, 58_000.0)]);
+        }
+        let sent = world.placed().len();
+        world.pass();
+        let wait = world.recheck().expect("a recheck is asked for");
+        assert!(wait <= FIRST_STOP_MAX_BACKOFF_MS);
+        world.orders_read_at = Some(world.now);
+        world.advance(wait - 1.0);
+        world.pass();
+        assert_eq!(world.placed().len(), sent, "kept {kept}: not before");
+        world.advance(1.0);
+        world.pass();
+        assert_eq!(world.placed().len(), sent + 1, "kept {kept}: then it is");
+        assert_eq!(world.placed().last(), Some(&(58_000.0, 0.0)));
+        assert!(world.cancelled().is_empty());
+    }
+}
+
 // TEAL-995: a cancellation dated after the refusal still releases at once, refuted or not.
 #[test]
 fn blofin_duplicate_stop_cancellation_skips_a_refuted_backoff() {
