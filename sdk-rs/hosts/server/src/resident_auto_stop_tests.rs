@@ -930,12 +930,15 @@ fn hosted_blofin_refusal(command: &Command) -> Result<String, VenueError> {
         .kind(safe_cex_engine::ErrorKind::Rejected)
         .outcome(Outcome::Rejected)
         .venue_code("102114");
-    crate::algos::resident_completion(&serde_json::json!({
-        "type": "done",
-        "command": command,
-        "error": detail.legacy_text(),
-        "detail": detail,
-    }))
+    crate::algos::completion_with_partial_effects(
+        &serde_json::json!({
+            "type": "done",
+            "command": command,
+            "error": detail.legacy_text(),
+            "detail": detail,
+        }),
+        false,
+    )
 }
 
 #[tokio::test]
@@ -4435,6 +4438,106 @@ async fn a_maintaining_client_gone_before_the_first_read_still_costs_the_settle(
     world.resident.round(true).await;
     assert_eq!(world.placed().len(), 1);
     set_current(previous);
+}
+
+// TEAL-631: the resident journals every Auto SL record, reports a window still open past the
+// report delay to Sentry once, from closed fields, and ends its windows when a client takes over.
+#[tokio::test]
+async fn journals_auto_sl_records_and_reports_an_overdue_window_once() {
+    use safe_cex_algos::executor::set_current;
+    use safe_cex_enforced_risk::host::telemetry::UNPROTECTED_REPORT_AFTER_MS;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    // built at run time: no key-shaped literal for the commit scan to flag
+    let key: String = "aK0zbL1ycM2x".chars().cycle().take(36).collect();
+    let sent = key.clone();
+    let mut world = world();
+    *world.venue.answer.borrow_mut() = Some(Box::new(move |_| {
+        let mut error = refusal(Some(Outcome::Rejected), &[]);
+        error.message = format!("TriggerPrice too far from mark price apiKey: {sent}");
+        error.kind = Some(safe_cex_engine::error::ErrorKind::Rejected);
+        error.venue_code = Some("110092".into());
+        Err(error)
+    }));
+    world.resident.deliver(&delivery(1, true));
+    let log = crate::state::log_capture::capture();
+    world.resident.round(true).await;
+    for tick in 1..=4 {
+        clock
+            .0
+            .set(1_000_000.0 + f64::from(tick) * UNPROTECTED_REPORT_AFTER_MS);
+        world.resident.check_unprotected(false);
+    }
+    let reports = log.reports();
+    world.held.set(true);
+    world.resident.take_input(Input::Joined);
+    world.resident.round(false).await;
+    let lines = log.finish();
+    let auto_sl: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("resident auto-sl "))
+        .collect();
+    let has = |needle: &str| auto_sl.iter().any(|line| line.contains(needle));
+    assert!(has("auto-sl decision account=main"), "{auto_sl:#?}");
+    assert!(has("phase=rejected"), "{auto_sl:#?}");
+    assert!(has("error.venueCode=110092"), "{auto_sl:#?}");
+    assert!(has("phase=retryScheduled"), "{auto_sl:#?}");
+    assert!(has("auto-sl unprotected") && has("reason=placementRejected"));
+    assert!(has("endReason=handedOver"), "{auto_sl:#?}");
+    for line in &lines {
+        assert!(!line.contains(&key), "{line}");
+    }
+    let overdue: Vec<&&String> = auto_sl
+        .iter()
+        .filter(|line| line.contains("phase=overdue"))
+        .collect();
+    assert_eq!(overdue.len(), 1, "{auto_sl:#?}");
+    assert!(overdue[0].contains(r#""level":"error""#), "{overdue:?}");
+    assert!(overdue[0].contains(r#""kind":"resident_auto_stop.unprotected""#));
+    assert_eq!(reports.len(), 1, "{reports:#?}");
+    let report = &reports[0];
+    assert!(
+        report.contains("kind=resident_auto_stop.unprotected"),
+        "{report}"
+    );
+    assert!(
+        report.contains(r#"target=Some("placementRejected")"#) && report.contains("cause=None"),
+        "{report}"
+    );
+    assert!(report.contains(r#"venue_code=Some("110092")"#), "{report}");
+    assert!(
+        report.contains(r#"error_kind=Some("rejected")"#),
+        "{report}"
+    );
+    assert!(report.contains(r#"user_id=Some("user-1")"#), "{report}");
+    assert!(
+        !report.contains(ACCOUNT) && !report.contains("BTC"),
+        "{report}"
+    );
+    set_current(previous);
+}
+
+// TEAL-631 review: a venue's code reaches telemetry only when it is short and plain. The filter
+// is the crate's `WriteError::of` (#4311 review B #2); the maintainer still reads the raw code.
+#[test]
+fn a_failure_keeps_only_a_plain_venue_code() {
+    use safe_cex_enforced_risk::host::telemetry::WriteError;
+    let mut error = refusal(Some(Outcome::Rejected), &[]);
+    error.kind = Some(safe_cex_engine::error::ErrorKind::Rejected);
+    error.venue_code = Some("110092".into());
+    let fields = failure_fields(&error);
+    assert_eq!(fields.outcome.as_deref(), Some("rejected"));
+    assert_eq!(fields.kind.as_deref(), Some("rejected"));
+    assert_eq!(fields.venue_code.as_deref(), Some("110092"));
+    let recorded = WriteError::of(&fields, "refused").fields;
+    assert_eq!(recorded.venue_code.as_deref(), Some("110092"));
+    for odd in ["", "code=secret value", &"x".repeat(33)] {
+        error.venue_code = Some(odd.to_owned());
+        let fields = failure_fields(&error);
+        assert_eq!(fields.venue_code.as_deref(), Some(odd), "{odd}");
+        let recorded = WriteError::of(&fields, "refused").fields;
+        assert_eq!(recorded.venue_code, None, "{odd}");
+    }
 }
 
 // #4464 second review: a maintaining page that joins and leaves after admission, before the

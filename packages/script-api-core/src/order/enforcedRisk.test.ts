@@ -1951,7 +1951,7 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
   }
 });
 
-describe('TEAL-479: hosts without replacement capability retain baseline decisions', () => {
+describe('TEAL-479: hosts without replacement capability use the current decision baseline', () => {
   // Project decision data explicitly; messages and messageInfo are presentation metadata.
   // unknownBracketEntries is advice metadata #4244 adds on purpose; it does not change admission.
   // Keep every real decision field here and in the master baseline.
@@ -2041,11 +2041,12 @@ describe('TEAL-479: hosts without replacement capability retain baseline decisio
           })),
         }
       : { send: value.send, decision: decision(value.decision) };
-  // TEAL-512 baseline: known brackets cover resting fills before the first flat, including absent-capability hosts.
-  // Decision projections on the same seeds as the open-position sweep; only legacy ack fields are sent.
+  // TEAL-479/512 baseline includes TEAL-736's exact-world correction for duplicate known-bracket evidence.
+  // Both old digests were reproduced; all 80k books match a control containing only that exact-walk fix.
+  // Newly admitted sizes were checked against the independent venue walk before refreshing this baseline.
   const baselineDigests = [
-    '9a401306a16065490b034969618d707263ee431df648a109ad0a7f8fbbc4811d',
-    '98aa6cbb981d4b4f74fa651c1646f912422b53ab44cedebad131fdd96d40adfc',
+    '49d0c7dab97c45da6b11fe6813f9c80514acd0f0aeab5119a395b54eef75c165',
+    'c21ee171520d7cf87b2084fe0979e3e37a81d917c1bc66dada85d6a61ed53f8f',
   ];
   it.each([1_400_001, 21_400_001])(
     'matches the baseline across 40k absent-capability books (seed %i)',
