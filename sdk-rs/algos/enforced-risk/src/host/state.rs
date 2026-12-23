@@ -162,6 +162,9 @@ pub struct AutoStopState {
     owned: AutoStopOwned,
     frozen: Value,
     excluded: AutoStopExcluded,
+    /// Rust only (TEAL-1039): the marks a resident forgot at flat, which the settings still carry
+    /// until a page saves them. Memory only.
+    seen_flat: AutoStopExcluded,
     own_leg_triggers: BTreeMap<String, OwnLeg>,
     first_seen: BTreeMap<String, f64>,
     moved_by_other: BTreeMap<String, f64>,
@@ -451,6 +454,7 @@ impl AutoStopState {
             page: AutoStopOwned::default(),
             frozen,
             excluded: read_auto_stop_excluded(excluded),
+            seen_flat: AutoStopExcluded::new(),
             own_leg_triggers: BTreeMap::new(),
             first_seen: BTreeMap::new(),
             moved_by_other: BTreeMap::new(),
@@ -486,9 +490,26 @@ impl AutoStopState {
         };
     }
 
-    /// The stored exclusions changed (`trade.enforcedRiskAutoStopExcluded`, TEAL-600): replaced whole.
+    /// The stored exclusions changed (`trade.enforcedRiskAutoStopExcluded`, TEAL-600): replaced whole,
+    /// but for a resident's marks seen flat since, which these settings only still carry (TEAL-1039).
+    /// Set `mode` first: off ends every mark, so one that follows is a new turn-on's.
     pub fn set_auto_stop_excluded(&mut self, excluded: &Value) {
         self.excluded = read_auto_stop_excluded(excluded);
+        let seen_flat = std::mem::take(&mut self.seen_flat);
+        if !self.mode.enabled || !self.mode.auto_stop_loss {
+            return;
+        }
+        for (account, symbols) in seen_flat {
+            for (symbol, sides) in symbols {
+                for side in [PositionSide::Long, PositionSide::Short] {
+                    let seen = sides.get(side);
+                    // another mark there, or none, is the settings' newer word
+                    if seen.is_some() && self.exclusion_mark(&account, &symbol, side) == seen {
+                        self.forget_auto_stop_exclusion(&account, &symbol, side);
+                    }
+                }
+            }
+        }
     }
 
     /// The settings' ownership record changed (a profile load): page memory still merges over it.
@@ -1851,8 +1872,17 @@ impl AutoStopState {
 
     /// TS: forgetAutoStopExclusion, for either mark.
     pub fn forget_auto_stop_exclusion(&mut self, account: &str, symbol: &str, side: PositionSide) {
-        if self.exclusion_mark(account, symbol, side).is_none() {
+        let mark = self.exclusion_mark(account, symbol, side);
+        if mark.is_none() {
             return;
+        }
+        if self.resident {
+            self.seen_flat
+                .entry(account.to_owned())
+                .or_default()
+                .entry(symbol.to_owned())
+                .or_default()
+                .set(side, mark);
         }
         let Some(row) = self.excluded.get_mut(account) else {
             return;

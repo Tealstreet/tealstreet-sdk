@@ -1780,6 +1780,7 @@ impl SidePass {
         if !ctx
             .state
             .auto_stop_active(&self.account, view.market, view.exchange_name)
+            // stricter than TS, which refuses only an excluded side here: a pending one is nobody's
             || ctx
                 .state
                 .exclusion_mark(&self.account, &self.symbol, self.side)

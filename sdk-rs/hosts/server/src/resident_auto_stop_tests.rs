@@ -4710,3 +4710,80 @@ async fn a_pending_side_is_never_taken_over_until_it_is_judged() {
     world.rounds().await;
     assert_eq!(world.placed().len(), 1);
 }
+
+/// Auto SL turned on with the long's balance unread, which has loaded since.
+fn pending_long() -> Value {
+    json!({ACCOUNT: {SYMBOL: {"long": "pending"}}})
+}
+
+impl World {
+    /// The long closes, and the resident sees the side flat; it returns the row to open again.
+    async fn close_long(&mut self) -> engine::Position {
+        let long = self.venue.store.borrow_mut().positions.remove(0);
+        self.rounds().await;
+        long
+    }
+}
+
+// TEAL-1039 (#4521 review A 1): the settings carry a mark until a page saves its end
+#[tokio::test]
+async fn a_new_trade_after_a_pending_side_closed_gets_its_stop_despite_a_redelivery() {
+    let mut world = world();
+    world.resident.deliver(&percent_delivery(1, pending_long()));
+    world.rounds().await;
+    assert!(world.placed().is_empty(), "not judged");
+    let long = world.close_long().await;
+    // another setting changed, twice, with no page to save that the side was flat
+    world.resident.deliver(&percent_delivery(2, pending_long()));
+    world.rounds().await;
+    world.resident.deliver(&percent_delivery(3, pending_long()));
+    world.venue.store.borrow_mut().positions.push(long);
+    world.rounds().await;
+    assert_eq!(world.placed().len(), 1, "{:?}", world.venue.sent.borrow());
+}
+
+// A box roll or an account rebuild keeps no memory of a side seen flat: it reads the settings anew.
+#[tokio::test]
+async fn a_rebuilt_resident_forgets_a_pending_mark_only_where_it_sees_the_side_flat() {
+    // the side is flat when it starts: seen flat again, so the next trade gets its stop
+    let mut flat = world();
+    let long = flat.venue.store.borrow_mut().positions.remove(0);
+    flat.resident.deliver(&percent_delivery(1, pending_long()));
+    flat.rounds().await;
+    flat.venue.store.borrow_mut().positions.push(long);
+    flat.rounds().await;
+    assert_eq!(flat.placed().len(), 1);
+
+    // the next trade is already open: nothing tells it from the one marked, so it is left alone
+    let mut open = world();
+    open.resident.deliver(&percent_delivery(1, pending_long()));
+    open.rounds().await;
+    assert!(open.placed().is_empty());
+}
+
+// As NX #12235: only an unread balance waits. A loaded one with no positive, finite amount is a max
+// loss of 0: at entry the trade is past it, and in profit the stop goes about breakeven.
+#[tokio::test]
+async fn a_loaded_balance_of_no_amount_is_a_max_loss_of_zero() {
+    for total in [0.0, -50.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for (last, stops) in [(60_000.0, 0), (62_000.0, 1)] {
+            let mut world = world();
+            {
+                let mut store = world.venue.store.borrow_mut();
+                store.balance.as_mut().unwrap().total = total;
+                store.tickers.get_mut(SYMBOL).unwrap().last = last;
+            }
+            world.resident.deliver(&percent_delivery(1, json!({})));
+            world.rounds().await;
+            let placed = world.placed();
+            assert_eq!(placed.len(), stops, "{total} at {last}: {placed:?}");
+            for stop in placed {
+                let trigger = stop.trigger_price.unwrap();
+                assert!(
+                    (60_000.0..60_200.0).contains(&trigger),
+                    "{total}: {trigger}"
+                );
+            }
+        }
+    }
+}

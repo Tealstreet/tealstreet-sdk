@@ -1227,3 +1227,41 @@ fn a_pending_side_is_marked_but_not_excluded() {
     state.forget_auto_stop_exclusion(ACCOUNT, SYMBOL, long);
     assert!(state.excluded().is_empty());
 }
+
+// TEAL-1039: only a page saves a mark's end, so a resident drops one it saw flat from each delivery
+#[test]
+fn a_resident_drops_a_mark_seen_flat_from_later_settings() {
+    let long = PositionSide::Long;
+    let marked = |mark: Value| json!({ACCOUNT: {SYMBOL: {"long": mark}}});
+    let (pending, excluded) = (marked(json!("pending")), marked(json!(true)));
+    let seen_flat = |stored: &Value| {
+        let mut state = state().resident();
+        state.set_auto_stop_excluded(stored);
+        state.forget_auto_stop_exclusion(ACCOUNT, SYMBOL, long);
+        state
+    };
+    let mark = |state: &AutoStopState| state.exclusion_mark(ACCOUNT, SYMBOL, long);
+    for stored in [&pending, &excluded] {
+        let mut state = seen_flat(stored);
+        for _ in 0..3 {
+            state.set_auto_stop_excluded(stored);
+            assert_eq!(mark(&state), None, "{stored}");
+        }
+        // the settings dropped it: the same mark later is a new one
+        state.set_auto_stop_excluded(&json!({}));
+        state.set_auto_stop_excluded(stored);
+        assert!(mark(&state).is_some(), "{stored}");
+
+        // so is one after auto stop loss was off
+        let mut state = seen_flat(stored);
+        state.mode.auto_stop_loss = false;
+        state.set_auto_stop_excluded(stored);
+        state.mode.auto_stop_loss = true;
+        state.set_auto_stop_excluded(stored);
+        assert!(mark(&state).is_some(), "{stored}");
+    }
+    // a page judged the next trade past its max loss
+    let mut state = seen_flat(&pending);
+    state.set_auto_stop_excluded(&excluded);
+    assert_eq!(mark(&state), Some(ExclusionMark::Excluded));
+}
