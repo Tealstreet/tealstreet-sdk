@@ -1737,8 +1737,16 @@ impl BitunixFutures {
             return;
         };
         let has = |kind| listed.iter().any(|(_, k)| *k == kind);
-        let tp = o.tp_price.map(|n| n.0).or(known.tp);
-        let sl = o.sl_price.map(|n| n.0).or(known.sl);
+        // Only a listed leg is carried over: one being cancelled is absent on purpose (TEAL-1104).
+        let kept = |kind, price: Option<f64>| price.filter(|_| has(kind));
+        let tp = o
+            .tp_price
+            .map(|n| n.0)
+            .or(kept(OrderType::TakeProfit, known.tp));
+        let sl = o
+            .sl_price
+            .map(|n| n.0)
+            .or(kept(OrderType::StopLoss, known.sl));
         if (tp.is_none() || has(OrderType::TakeProfit))
             && (sl.is_none() || has(OrderType::StopLoss))
         {

@@ -299,8 +299,8 @@ fn a_rowless_id_with_no_copy_is_refused_unsent_and_says_so_plainly() {
     );
 }
 
-/// One position TP/SL order carries both legs under one id; a cancel takes both and
-/// re-places the kept leg from native metadata the copy does not hold. A dropped
+/// One position TP/SL order carries both legs under one id; dropping one
+/// names the leg that stays from native metadata the copy does not hold. A dropped
 /// leg's copy cannot prove that route, so it stays refused unsent (AGT-71).
 #[test]
 fn a_dropped_protection_leg_stays_refused_unsent() {

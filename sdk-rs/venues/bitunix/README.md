@@ -47,12 +47,35 @@ say a successful reply does not mean the cancel succeeded. A receipt for the
 exact target ID, with `clientId` null or absent and no other field, is held
 open in the engine (`Cx::http_pending_cancel`). The command then reads
 [TP/SL history](https://www.bitunix.com/api-docs/futures/tp_sl/get_history_tp_sl_order.html)
-once for the symbol (`limit=100`) on Primary, with a five-second timeout. The
+for the symbol (`limit=100`) on Primary, with a five-second timeout. The
 cancel is Applied only when exactly one row has that ID and symbol and status
-`CANCELED`. Absence, any other status, duplicates or an unreadable or lost
-read leave it Unknown. A kept sibling leg is placed only after that proof. Any
-other receipt stays Unknown without a read. The read never resends the cancel.
+`CANCELED`. History can list the order late: live on 2026-12-23 one first read
+in about forty did not have it yet. So any other answer is read again, at most three
+times and 500 ms apart. After that, absence, any other status, duplicates or an
+unreadable reply leave it Unknown, as a lost read does at once. Any
+other receipt stays Unknown without a read. The reads never resend the cancel.
 Ordinary order history never lists TP/SL IDs, so it cannot serve as this proof.
+
+## Cancelling one leg of a TP/SL (TEAL-1104)
+
+One order holds both legs, and `/tpsl/cancel_order` ends both. Cancelling one leg used
+to cancel the order and then place the other leg again, so a late history read lost the stop. Now
+one leg is removed by an edit that names only the leg that stays, and the stop never leaves the
+venue. Live on 2026-12-23, both directions and both kinds:
+
+- a whole TP/SL uses `/tpsl/position/modify_order` with its position. It answers null IDs. An
+  edit by order ID also works, but then the order lists like a sized one after a reload;
+- a sized TP/SL uses `/tpsl/modify_order` with its order ID, and the size, type and limit price
+  of the leg that stays. Without a size Bitunix refuses it (30006).
+
+The removal is Applied only when the pending list shows that exact order with the kept leg priced
+and the other leg's price null, or when the order's own cancellation was proven meanwhile. It is
+read with the same limits as above, and an order missing from the list proves nothing. An Unknown
+removal says which leg the request kept. The edit restates the kept price, so it is refused
+NotSent while an edit of the same position's TP/SL is still in flight.
+
+An edited sized TP/SL that is still listed whole (above) goes to the position endpoint, which
+changes nothing: its removal ends Unknown with both legs in place.
 
 ## Cancelling a dropped row (TEAL-289)
 
@@ -62,7 +85,7 @@ or a page engine's later source snapshot) is cancelled from that kept copy in
 copy's own symbol. Only a placed plain limit or market copy is routed this way, because
 its row id is its native id; a placement still creating has only a placeholder id. A TP/SL
 copy asked for on its own (a position TP/SL, or an attached leg without its entry) is still
-refused NotSent. Bitunix keeps both legs under one native order and re-places the kept leg from
+refused NotSent. Bitunix keeps both legs under one native order, and naming the leg that stays needs
 metadata that the copy doesn't have (AGT-71).
 
 Bitunix carries an entry's attached legs under the entry's native order, so the one

@@ -1,4 +1,4 @@
-//! Bitunix audit findings: a two-leg position TP/SL and full-position merges.
+//! Bitunix audit findings: a full-position TP/SL merges.
 mod support;
 use safe_cex_engine::model::*;
 use safe_cex_engine::test_support::prepared_now;
@@ -27,91 +27,6 @@ fn outcome(actions: &[Action], command: u32) -> Option<Result<String, String>> {
 }
 fn body(r: &HttpRequest) -> serde_json::Value {
     serde_json::from_str(r.body.as_deref().unwrap()).unwrap()
-}
-
-/// Cancels the TP leg, acks the cancel, and returns the follow-up writes and actions.
-fn cancel_tp_leg(sized: bool) -> (TestEngine, Vec<HttpRequest>, Vec<Action>) {
-    let (mut e, socket) = startup();
-    if sized {
-        event(&mut e, socket, TPSL_SIZED);
-    }
-    prepared_now(&mut e);
-    e.handle(
-        1.0,
-        Event::Command(Command::CancelOrders {
-            command: 1,
-            ids: vec!["protect__position-1__tp".into()],
-        }),
-    );
-    let sent = writes(&prepared_now(&mut e));
-    assert!(
-        sent[0].url.contains("/tpsl/cancel_order"),
-        "{}",
-        sent[0].url
-    );
-    reply(
-        &mut e,
-        sent[0].id,
-        r#"{"code":0,"data":{"successList":[{"orderId":"protect"}],"failureList":[]}}"#,
-    );
-    let after = prepared_now(&mut e);
-    (e, writes(&after), after)
-}
-
-#[test]
-fn cancelling_one_leg_of_a_position_tpsl_replaces_the_other() {
-    let (mut e, follow, after) = cancel_tp_leg(true);
-    let place = follow
-        .iter()
-        .find(|r| r.url.ends_with("/tpsl/place_order"))
-        .unwrap_or_else(|| {
-            panic!(
-                "the kept stop goes back: {:?} {:?}",
-                follow.iter().map(|r| &r.url).collect::<Vec<_>>(),
-                outcome(&after, 1)
-            )
-        });
-    let p = body(place);
-    assert_eq!(p["slPrice"], "100000");
-    assert_eq!(p["slStopType"], "MARK_PRICE");
-    assert_eq!(p["slQty"], "0.01");
-    assert!(p.get("tpPrice").is_none_or(|v| v.is_null()), "{p}");
-    reply(&mut e, place.id, r#"{"code":0,"data":{"orderId":"kept"}}"#);
-    assert!(matches!(outcome(&prepared_now(&mut e), 1), Some(Ok(_))));
-}
-
-/// After a reload the kept stop of a whole position TP/SL goes back whole, never sized (TEAL-972).
-#[test]
-fn cancelling_one_leg_after_a_reload_puts_the_whole_stop_back_whole() {
-    let (_, follow, _) = cancel_tp_leg(false);
-    let place = &follow[0];
-    assert!(
-        place.url.ends_with("/tpsl/position/place_order"),
-        "{}",
-        place.url
-    );
-    let p = body(place);
-    assert_eq!(
-        (&p["slPrice"], &p["positionId"]),
-        (&"100000".into(), &"position-1".into())
-    );
-    assert!(
-        p.get("slQty").is_none() && p.get("tpPrice").is_none(),
-        "{p}"
-    );
-}
-
-#[test]
-fn a_refused_kept_leg_says_the_position_has_no_stop() {
-    let (mut e, follow, _) = cancel_tp_leg(true);
-    let place = follow
-        .iter()
-        .find(|r| r.url.ends_with("/tpsl/place_order"))
-        .expect("the kept stop goes back");
-    reply(&mut e, place.id, r#"{"code":30001,"msg":"refused"}"#);
-    let result = outcome(&prepared_now(&mut e), 1).expect("an outcome");
-    let error = result.expect_err("never success with both legs gone");
-    assert!(error.contains("no stop"), "{error}");
 }
 
 const HALF: &str = r#"{"code":0,"data":[{"symbol":"BTCUSDT","id":"half","positionId":"position-1","tpPrice":null,"slPrice":"99000","tpQty":null,"slQty":"0.005","slStopType":"MARK_PRICE","slOrderType":"MARKET"}]}"#;

@@ -11,3 +11,6 @@ sizes a leg it does not hold (a positive `tpQty` with a null `tpPrice`, or the S
 TEAL-960). Bitunix nulls that size on every sized TP/SL, even one sent with it or left by clearing a leg.
 A row with both legs priced at one size is either kind (an edit can give a sized TP/SL a second leg), so it is
 listed whole until something proves it sized; see [`README.md`](README.md#two-leg-tpsl-after-a-reload-teal-972).
+
+Never cancel a TP/SL order to drop one leg: edit it to name only the leg that stays, and prove it from the
+pending list; see [`README.md`](README.md#cancelling-one-leg-of-a-tpsl-teal-1104).
