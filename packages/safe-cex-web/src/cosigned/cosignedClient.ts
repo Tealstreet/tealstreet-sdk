@@ -255,6 +255,7 @@ export function createCosignedClient({
       } finally {
         entry.publishing = false;
       }
+      entry.algoStarts.frameApplied();
       if (!snapshot) return;
       acceptFrameAccountSnapshot(entry.accountName, data);
       removals.readmitted(entry.accountName);
@@ -411,7 +412,7 @@ export function createCosignedClient({
       refuse,
       dispose() {
         if (accounts.get(accountName) !== entry) return;
-        const running = algosRunning(exchange.store, entry.algoStarts.recent());
+        const running = algosRunning(exchange.store, entry.algoStarts.unconfirmed());
         const stopping = removals.remove(accountName, running.length > 0) && running.length > 0;
         accounts.delete(accountName);
         entry.stopNoticesRetired = true;

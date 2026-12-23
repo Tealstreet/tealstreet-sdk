@@ -22,7 +22,7 @@ export interface AlgoStopReport {
   open: AlgoOrderLeft[];
 }
 
-/** By then the server lists a started algo, or has refused it. */
+/** An account frame this long after a start lists the algo, unless the server refused it. */
 const START_UNLISTED_MS = 10_000;
 
 interface AlgoStore {
@@ -46,7 +46,6 @@ export function algosRunning(
  */
 export function createSentAlgoStarts() {
   let sent: Array<{ start: AlgoOrderLeft; at: number }> = [];
-  const recent = () => sent.filter(({ at }) => performance.now() - at < START_UNLISTED_MS);
 
   function startOf(op: string, data: unknown, { activeTWAPs = [] }: AlgoStore): unknown {
     if (op === 'chaser:start') return data;
@@ -60,9 +59,13 @@ export function createSentAlgoStarts() {
     noteSent(op: string, data: unknown, store: AlgoStore): void {
       const start = startOf(op, data, store);
       if (!isRecord(start) || typeof start.symbol !== 'string' || typeof start.side !== 'string') return;
-      sent = [...recent(), { start: { symbol: start.symbol, side: start.side }, at: performance.now() }];
+      sent = [...sent, { start: { symbol: start.symbol, side: start.side }, at: performance.now() }];
     },
-    recent: (): AlgoOrderLeft[] => recent().map(({ start }) => start),
+    /** Call after each account frame. Without one, however long, a start stays unconfirmed. */
+    frameApplied(): void {
+      sent = sent.filter(({ at }) => performance.now() - at < START_UNLISTED_MS);
+    },
+    unconfirmed: (): AlgoOrderLeft[] => sent.map(({ start }) => start),
   };
 }
 

@@ -408,18 +408,27 @@ describe('removing an account while an algo runs', () => {
     );
   });
 
-  it.each([
-    ['was never sent', false, 0],
-    ['the server has had time to list', true, 10_000],
-  ])('ignores a start that %s', async (_, attached, wait) => {
+  it('forgets a start that was never sent', async () => {
     const account = await connected();
-    if (attached) snapshot();
     engine.emitter.on('error', () => undefined);
     engine.emitter.emit('chaser:start', chase);
-    await vi.advanceTimersByTimeAsync(wait);
     account.dispose();
     expect(latest().of('dispose')).toEqual([{ accountName: 'Main' }]);
     expect(onRemovedAlgos).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['keeps', 'no account frame has arrived since', 9_999, true],
+    ['forgets', 'a later account frame does not list it', 10_000, false],
+  ])('%s a start when %s', async (_, __, frameAt, kept) => {
+    const account = await connected();
+    snapshot();
+    engine.emitter.emit('chaser:start', chase);
+    await vi.advanceTimersByTimeAsync(frameAt);
+    snapshot({ seq: 2 });
+    await vi.advanceTimersByTimeAsync(5_000);
+    account.dispose();
+    expect(latest().of('dispose')).toEqual([{ accountName: 'Main', ...(kept ? { signStop: true } : {}) }]);
   });
 
   it('finishes the removal and the close when the host handler throws', async () => {
