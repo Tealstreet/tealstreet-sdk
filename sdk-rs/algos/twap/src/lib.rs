@@ -89,7 +89,7 @@ pub trait TwapMarketView {
     }
     /// What a native start refusal says the amounts are worth; without it, amounts only.
     #[cfg(not(target_arch = "wasm32"))]
-    fn refusal_market(&self, _symbol: &str) -> Option<RefusalMarket> {
+    fn refusal_market(&self, _symbol: &str, _kind: OrderKind) -> Option<RefusalMarket> {
         None
     }
     /// The symbol is an option market (`AlgoStore::is_option`): a TWAP neither

@@ -86,6 +86,9 @@ rejected: ` and, on a native host, the web preflight's sentence with its numbers
 In wasm it stays `a slice is below the market minimum; use fewer slices or a larger size`.
 `packages/safe-cex/src/__tests__/fixtures/twap-slice-refusals.json` runs through both
 sentence builders, so change them together.
+Amounts are scaled by `contract_size` only where `OrderMinimum::contracts` says slices
+count contracts (`sliceMinimum` returns the same flag): Bitrue, WEEX and Coinbase's INTX
+and DRB perps publish a multiplier although their amounts are already in coin.
 The step and minimum are the venue's own for the slice kind
 (`AlgoStore::order_minimums`), in order units. OKX and BloFin keep
 `limits.amount.min` as `minSz * ctVal` in base, and MEXC scales its step to base,

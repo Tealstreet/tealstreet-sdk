@@ -76,7 +76,7 @@ pub fn slice_minimum(options: &TwapOptions, view: &dyn TwapMarketView) -> Result
             options,
             step,
             minimum,
-            view.refusal_market(options.symbol()),
+            view.refusal_market(options.symbol(), options.slice_kind()),
         ));
         #[cfg(target_arch = "wasm32")]
         return Err(

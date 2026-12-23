@@ -438,7 +438,7 @@ describe('TwapCommand — options (TEAL-426)', () => {
 describe('TwapCommand — slices the venue would refuse (TEAL-121)', () => {
   // $5 minimum order value at $50,000: 0.0001 BTC.
   const limited = (minimum = 0.0001) => {
-    const sliceMinimum = vi.fn().mockReturnValue({ step: 0.00001, minimum });
+    const sliceMinimum = vi.fn().mockReturnValue({ step: 0.00001, minimum, contracts: false });
     return { exchange: { ...makeExchange(), sliceMinimum } as ExchangeLike, sliceMinimum };
   };
 

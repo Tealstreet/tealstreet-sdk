@@ -12,6 +12,8 @@ type TwapSlicePlan = {
   /** The amount step and the smallest order the venue takes, in the unit of `size`. */
   step: number;
   minimum: number;
+  /** Those amounts count contracts. Off where they are in coin whatever `contractSize` says (WEEX). */
+  contracts?: boolean;
   /** Names linear contract sizes in coin and, with `price` (the last one), what they are worth. */
   market?: Pick<Market, 'contractSize' | 'isInverse' | 'quote'>;
   price?: number;
@@ -31,14 +33,14 @@ const displayWorth = (value: number, quote: string) => {
  * Why a new TWAP plan cannot place its slices, with what to change, or null (AGT-286,
  * TEAL-121). The same rule as the Rust start gate (`sdk-rs/algos/twap`
  * `validate::slice_minimum`), whose text is static in wasm to spare every venue's budget: the
- * numbers come from here. Callers read `step` and `minimum` from the engine's `sliceMinimum`.
+ * numbers come from here. Callers read `step`, `minimum` and `contracts` from the engine's `sliceMinimum`.
  * A hosted server cannot run this, so `sdk-rs/algos/twap/src/refusal.rs` writes the same
  * sentence; `fixtures/twap-slice-refusals.json` holds both to it. Change all three together.
  */
 export const twapSliceMinimumError = (plan: TwapSlicePlan): string | null => {
   const { symbol, size, ordersCount, randomnessPercentage, market, price = 0 } = plan;
+  const contract = (plan.contracts && positive(market?.contractSize ?? 1)) || 1;
   // Inverse sizes count quote-valued contracts, so they stay contracts.
-  const contract = positive(market?.contractSize ?? 1) || 1;
   const coins = market && !market.isInverse ? contract : 1;
   const display = (amount: number) => displayAmount(amount * coins);
   const step = positive(plan.step);
@@ -70,6 +72,5 @@ export const twapSliceMinimumError = (plan: TwapSlicePlan): string | null => {
   const refusal = `TWAP ${symbol} rejected: ${slice} ${display(smallest)}, below the minimum ${display(minimum)}; ${advice}`;
   if (!market || !(positive(price) > 0)) return refusal;
   const worth = (amount: number) => displayWorth(amount * contract * (market.isInverse ? 1 : price), market.quote);
-  // The venue's own minimum, not the step multiple above it: that is the $5 the venue names.
-  return `${refusal}. Slices average ${worth(size / ordersCount)}; the minimum is ${worth(venueMinimum)}`;
+  return `${refusal}. Slices average ${worth(size / ordersCount)}; the minimum is ${worth(minimum)}`;
 };

@@ -8,6 +8,9 @@ use crate::types::TwapOptions;
 #[derive(Clone, Debug, PartialEq)]
 pub struct RefusalMarket {
     pub contract: Option<f64>,
+    /// `OrderMinimum::contracts`: amounts count contracts. False on Bitrue, WEEX and Coinbase
+    /// perps, whose amounts are in coin whatever `contract` says.
+    pub contracts: bool,
     pub inverse: bool,
     pub quote: String,
     /// The last price; 0 when there is none.
@@ -40,18 +43,26 @@ fn grouped(value: f64, digits: usize) -> String {
 }
 
 fn worth(value: f64, quote: &str) -> String {
-    // `isUsdLikeCurrency` and `getCurrencySigDigits`.
-    match quote {
-        "USD" | "USDT" | "BUSD" | "USDC" | "FDUSD" | "USDY" | "USDD" | "USDP" => {
-            if value < 0.01 {
-                "less than $0.01".to_owned()
-            } else {
-                format!("about ${}", grouped(value, 2))
-            }
-        }
-        "BTC" | "XBT" => format!("about {} {quote}", grouped(value, 6)),
-        _ => format!("about {} {quote}", grouped(value, 4)),
+    // `isUsdLikeCurrency` is case-sensitive; `getCurrencySigDigits` is not.
+    let usd = |quote: &str| {
+        matches!(
+            quote,
+            "USD" | "USDT" | "BUSD" | "USDC" | "FDUSD" | "USDY" | "USDD" | "USDP"
+        )
+    };
+    if usd(quote) {
+        return if value < 0.01 {
+            "less than $0.01".to_owned()
+        } else {
+            format!("about ${}", grouped(value, 2))
+        };
     }
+    let digits = match quote.to_uppercase().as_str() {
+        "BTC" | "XBT" => 6,
+        upper if usd(upper) => 2,
+        _ => 4,
+    };
+    format!("about {} {quote}", grouped(value, digits))
 }
 
 /// Why the plan cannot place, after `TWAP <symbol> rejected: `. `minimum` already covers `step`.
@@ -65,6 +76,7 @@ pub fn slice_minimum(
     let split = count >= 2;
     let contract = market
         .as_ref()
+        .filter(|market| market.contracts)
         .and_then(|market| positive(market.contract?))
         .unwrap_or(1.0);
     let coins = match &market {
@@ -124,11 +136,10 @@ pub fn slice_minimum(
     else {
         return refusal;
     };
-    // The venue's own minimum, not the step multiple above it: that is the $5 the venue names.
     let value = |size: f64| size * contract * if market.inverse { 1.0 } else { price };
     format!(
         "{refusal}. Slices average {}; the minimum is {}",
         worth(value(average), &market.quote),
-        worth(value(minimum), &market.quote)
+        worth(value(sendable), &market.quote)
     )
 }

@@ -6,13 +6,14 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use safe_cex_algos::{AlgoCx, AlgoFactory};
+use safe_cex_algos::{AlgoCx, AlgoFactory, AlgoStore};
 use safe_cex_chaser::{ChaserBook, ChaserOptions, ClientIdMinter, cancels_lost_rows_by_symbol};
 use safe_cex_engine::engine::Command;
 use safe_cex_engine::error::{Outcome, VenueError};
 use safe_cex_engine::model::{
-    CancelOrderRef, OrderSide as EngineSide, OrderStatus, OrderType, PlaceOrderOpts,
+    CancelOrderRef, Market, OrderSide as EngineSide, OrderStatus, OrderType, PlaceOrderOpts,
 };
+use safe_cex_engine::order_minimum::OrderMinimum;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
@@ -963,6 +964,19 @@ struct CxView<'a> {
     chaser_dispatched: Cell<bool>,
 }
 
+/// The venue's own minimum, in order units: OKX, BloFin and MEXC count
+/// contracts, and Binance holds market orders to MARKET_LOT_SIZE.
+fn order_minimum(store: &AlgoStore, market: &Market, kind: OrderKind) -> OrderMinimum {
+    let kind = match kind {
+        OrderKind::Limit => OrderType::Limit,
+        OrderKind::Market => OrderType::Market,
+    };
+    store.order_minimums.get(&market.symbol).map_or_else(
+        || OrderMinimum::of_market(market),
+        |minimums| minimums.of_kind(kind),
+    )
+}
+
 impl TwapMarketView for CxView<'_> {
     fn ticker(&self, symbol: &str) -> Option<TickerQuote> {
         self.cx
@@ -1001,16 +1015,7 @@ impl TwapMarketView for CxView<'_> {
     ) -> Option<(f64, f64)> {
         let store = self.cx.port.store();
         let market = store.markets.get(symbol)?;
-        // The venue's own minimum, in order units: OKX, BloFin and MEXC count
-        // contracts, and Binance holds market orders to MARKET_LOT_SIZE.
-        let kind = match kind {
-            OrderKind::Limit => OrderType::Limit,
-            OrderKind::Market => OrderType::Market,
-        };
-        let minimum = store.order_minimums.get(symbol).map_or_else(
-            || safe_cex_engine::order_minimum::OrderMinimum::of_market(market),
-            |minimums| minimums.of_kind(kind),
-        );
+        let minimum = order_minimum(&store, market, kind);
         let price = store.tickers.get(symbol).map_or(0.0, |ticker| ticker.last);
         Some((
             minimum.step,
@@ -1019,11 +1024,12 @@ impl TwapMarketView for CxView<'_> {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn refusal_market(&self, symbol: &str) -> Option<crate::RefusalMarket> {
+    fn refusal_market(&self, symbol: &str, kind: OrderKind) -> Option<crate::RefusalMarket> {
         let store = self.cx.port.store();
         let market = store.markets.get(symbol)?;
         Some(crate::RefusalMarket {
             contract: market.contract_size,
+            contracts: order_minimum(&store, market, kind).contracts,
             inverse: market.is_inverse == Some(true),
             quote: market.quote.clone(),
             price: store.tickers.get(symbol).map_or(0.0, |ticker| ticker.last),

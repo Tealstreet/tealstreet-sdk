@@ -102,7 +102,11 @@ impl TwapMarketView for View {
         (step.is_some() || self.min_amount.is_some())
             .then(|| (step.unwrap_or(0.0), self.min_amount.unwrap_or(0.0)))
     }
-    fn refusal_market(&self, _symbol: &str) -> Option<safe_cex_algo_twap::RefusalMarket> {
+    fn refusal_market(
+        &self,
+        _symbol: &str,
+        _kind: safe_cex_algo_twap::OrderKind,
+    ) -> Option<safe_cex_algo_twap::RefusalMarket> {
         self.market.clone()
     }
     fn start_chaser(&self, request: &safe_cex_algo_twap::ChaserRequest) -> Result<(), String> {
@@ -2315,6 +2319,7 @@ fn start_refusals_match_the_web_preflight() {
                 .as_object()
                 .map(|market| safe_cex_algo_twap::RefusalMarket {
                     contract: market.get("contractSize").and_then(Value::as_f64),
+                    contracts: plan.get("contracts") == Some(&Value::Bool(true)),
                     inverse: market.get("isInverse") == Some(&Value::Bool(true)),
                     quote: market["quote"].as_str().unwrap().to_owned(),
                     price: plan["price"].as_f64().unwrap_or(0.0),

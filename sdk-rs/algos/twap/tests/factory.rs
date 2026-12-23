@@ -1676,6 +1676,23 @@ async fn the_start_gate_reads_the_venues_minimum_in_contracts() {
                 "TWAP BTCUSDT rejected: each slice would be 500, below the minimum 1000; use 1 slice or a larger size",
                 "half a contract per slice is still below one contract"
             );
+
+            // Bitrue: `contract_size` is the multiplier, but amounts are already in coin.
+            let port = port_with_minimums(
+                |market| {
+                    market.contract_size = Some(0.0001);
+                    market.precision.amount = 0.0001;
+                    market.limits.amount.min = 0.0001;
+                },
+                |market, _| OrderMinimum::of_market(market),
+            );
+            let cx = AlgoCx::new(port, Scope::new());
+            let factory = TwapFactory::new("a", cx, Rc::new(Chasers::default()));
+            let below = serde_json::from_str(&twap_options(json!({ "size": 0.0001 }))).unwrap();
+            assert_eq!(
+                factory.start(below).unwrap_err().message,
+                "TWAP BTCUSDT rejected: each slice would be 0.00005, below the minimum 0.0001; use 1 slice or a larger size"
+            );
         })
         .await;
 }
