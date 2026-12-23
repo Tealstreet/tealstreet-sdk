@@ -1015,6 +1015,11 @@ impl Venue for AsterDex {
         self.reconcile_orders(cx);
     }
 
+    // Every accepted open-orders read commits its cover (`ORDERS_READ`).
+    fn refreshes_orders(&self) -> bool {
+        true
+    }
+
     type Pending = Pending;
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
         use safe_cex_engine::startup::Sections as S;
@@ -1038,6 +1043,7 @@ impl Venue for AsterDex {
             cancel_with_symbols: true,
             order_book_query: true,
             fresh_positions: true,
+            order_read_covers: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
