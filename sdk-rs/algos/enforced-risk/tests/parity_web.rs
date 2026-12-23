@@ -13,7 +13,7 @@ use parity::book;
 use parity::wire::{Wire, diff};
 use safe_cex_enforced_risk::host::maintainer::{
     Action, AmountLimits, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult,
-    SidePass, StoreView,
+    SidePass, StoreView, opening_on_its_way,
 };
 use safe_cex_enforced_risk::host::messages::RuntimeMessage;
 use safe_cex_enforced_risk::host::opening::{
@@ -482,6 +482,7 @@ impl Replay {
     /// its first send, so every side plans before any sends; after that they alternate at each send.
     fn round(&mut self) {
         let positions = positions_of(&self.positions);
+        let live = self.view_book();
         let symbols = self.maintainer.begin_account_round(
             &mut self.state,
             ACCOUNT,
@@ -491,6 +492,8 @@ impl Replay {
             true,
             true,
             true,
+            false,
+            &|symbol, side| opening_on_its_way(&live, symbol, side),
             T0 + self.now,
         );
         self.drain_events();

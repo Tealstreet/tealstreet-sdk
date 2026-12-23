@@ -40,6 +40,8 @@ use crate::{auto_stop_opening, auto_stop_price, read_enforced_risk_budget};
 
 /// TS: LOOSEN_HOLD_MS.
 pub const LOOSEN_HOLD_MS: f64 = 15_000.0;
+/// TS: ORDERS_WAIT_MS. How long an out-of-date order list is waited for before it is all there is.
+pub const ORDERS_WAIT_MS: f64 = 15_000.0;
 /// TS: OWN_WRITE_MS.
 pub const OWN_WRITE_MS: f64 = 30_000.0;
 /// TS: WHOLE_PENDING_MS.
@@ -334,6 +336,8 @@ pub struct MaintainerState {
     warned: BTreeMap<String, String>,
     /// Sides whose stop the venue's engine may place again (Bitunix, WOO, BloFin, TEAL-939).
     shared_stops: BTreeMap<String, SharedStop>,
+    /// Since when each account's order list has been seen out of date (TS `staleOrders`).
+    orders_stale_since: BTreeMap<String, f64>,
     events: Vec<Event>,
     /// TEAL-631: what has been recorded of each side.
     telemetry: AutoStopTelemetry,
@@ -528,6 +532,47 @@ fn price_of_opening(opening: AutoStopOpening) -> AutoStopOrRefused {
     }
 }
 
+/// TS: openingOnItsWay. An opening on the side the venue's list may not show yet, as the live book holds
+/// it: a send with no row (an algo's rest too), or a page's optimistic row, which stands in for its send
+/// once answered.
+pub fn opening_on_its_way(book: &Book, symbol: &str, side: PositionSide) -> bool {
+    let rows = &book.orders;
+    rows.iter()
+        .any(|o| o.symbol == symbol && is_working_opening_row(o, entry_side(side), rows, None))
+        || book.extra_entries.iter().flatten().any(|entry| {
+            entry.side == entry_side(side)
+                && !entry.close_only
+                && !entry.filled
+                && entry.native_size != 0.0
+        })
+}
+
+/// TS: currentMaxLossOf. The side's max loss at the balance now, never the frozen one. A percentage needs
+/// no walk, so a side with only entries still reads it when the walk cannot price them (an unread
+/// bracket): left unfrozen it would move their stops with every balance tick (TEAL-633).
+fn current_max_loss_of(
+    pricing: &dyn Pricing,
+    live: &Book,
+    side: PositionSide,
+    open: bool,
+    max_loss: &MaxLoss,
+) -> Option<f64> {
+    let mut current = live.clone();
+    current.frozen_max_loss = None;
+    let read = |book: &Book| {
+        pricing
+            .read_budget(book, side)
+            .map(|budget| budget.max_loss)
+    };
+    let resolved = read(&current);
+    if resolved.is_some() || open || !matches!(max_loss, MaxLoss::PercentOfAdjustedBalance { .. }) {
+        return resolved;
+    }
+    current.orders = Vec::new();
+    current.extra_entries = None;
+    read(&current)
+}
+
 /// TS: planSide. The side's auto stop as the core prices it, after freezing or forgetting the
 /// trade's max loss. `candidate_legs` prices an opening order as the gate sends it.
 #[allow(clippy::too_many_arguments)]
@@ -553,23 +598,25 @@ pub fn plan_side(
     let entry_working = orders
         .iter()
         .any(|o| o.symbol == symbol && is_working_opening_row(o, entry_side(side), orders, None));
-    let opening = candidate_legs.is_some() && open == Some(false);
+    let opening = candidate_legs.is_some() && open != Some(true);
+    // a sent entry holds the max loss it was placed at until its row shows
+    let entering = entry_working || opening_on_its_way(live, symbol, side) || opening;
+    // some accounts never prove a side flat (a Bybit position in an unlisted market), so their entries
+    // freeze too; an unread order list proves no entry gone
     let trade = match open {
         Some(true) => Some(AutoStopTradeState::Open),
-        Some(false) if entry_working || opening => Some(AutoStopTradeState::Resting),
+        Some(false) if entering => Some(AutoStopTradeState::Resting),
         Some(false) => Some(AutoStopTradeState::Flat),
-        None => None,
+        None if entering => Some(AutoStopTradeState::RestingUnproven),
+        None => {
+            (view.orders_loaded && !view.orders_stale).then_some(AutoStopTradeState::IdleUnproven)
+        }
     };
     // always the current max loss: a close must not hand the frozen value on to an add
-    let resolved = match trade {
-        Some(AutoStopTradeState::Open | AutoStopTradeState::Resting) => {
-            let mut current = live.clone();
-            current.frozen_max_loss = None;
-            pricing
-                .read_budget(&current, side)
-                .map(|budget| budget.max_loss)
-        }
-        _ => None,
+    let resolved = if open == Some(true) || entering {
+        current_max_loss_of(pricing, live, side, open == Some(true), &policy.max_loss)
+    } else {
+        None
     };
     state.note_auto_stop_trade(
         account,
@@ -1259,7 +1306,8 @@ impl MaintainerState {
     /// TS: the account round `scheduleAutoStopMaintenance` runs before its passes: the symbols to
     /// visit (both sides each, in order), and the memory of sides no symbol holds any more forgotten.
     /// Keys must be TS-shaped: `k` is `owner\0account\0symbol\0side`, `m` is `lifetime\0k`.
-    /// `orders_loaded` is `store.loaded.orders === true`.
+    /// `orders_loaded` is `store.loaded.orders === true`; `on_its_way` is [`opening_on_its_way`] on a
+    /// symbol's live book.
     #[allow(clippy::too_many_arguments)]
     pub fn begin_account_round(
         &mut self,
@@ -1271,6 +1319,8 @@ impl MaintainerState {
         positions_loaded: bool,
         positions_complete: bool,
         orders_loaded: bool,
+        orders_stale: bool,
+        on_its_way: &dyn Fn(&str, PositionSide) -> bool,
         now: f64,
     ) -> Vec<String> {
         let mut symbols: Vec<String> = Vec::new();
@@ -1295,11 +1345,16 @@ impl MaintainerState {
             parts.get(at).map(String::as_str) == Some(account)
                 && parts.get(at + 1).is_some_and(|symbol| !held(symbol))
         };
-        if positions_loaded && positions_complete && orders_loaded {
+        // an out-of-date list can miss an order on the symbol; past the wait it is all there is
+        let orders_read = self.stale_orders_settled(account, orders_stale, now) && orders_loaded;
+        let positions_proven = positions_loaded && positions_complete;
+        if orders_read {
+            let live: BTreeSet<String> = symbols.iter().cloned().collect();
+            state.forget_frozen_max_loss_beyond(account, &live, positions_proven, on_its_way);
+        }
+        if orders_read && positions_proven {
             self.blofin_stop_slot_holds.retain(|m, _| !gone(m, 2));
             self.blofin_stop_slot_retries.retain(|m, _| !gone(m, 2));
-            let live: BTreeSet<String> = symbols.iter().cloned().collect();
-            state.forget_frozen_max_loss_beyond(account, &live);
             // a side seen open whose symbol now holds nothing: its trade ended
             let ended: Vec<String> = self
                 .sides_seen_open
@@ -1362,6 +1417,27 @@ impl MaintainerState {
             self.telemetry.forget_sides_beyond(account, &kept);
         }
         symbols
+    }
+
+    /// TS: staleOrdersWaited, on the clock alone: the crate sees no socket health, so a reconnect does
+    /// not start the wait over.
+    fn stale_orders_settled(&mut self, account: &str, stale: bool, now: f64) -> bool {
+        if !stale {
+            self.orders_stale_since.remove(account);
+            return true;
+        }
+        let since = *self
+            .orders_stale_since
+            .entry(account.to_owned())
+            .or_insert(now);
+        now - since >= ORDERS_WAIT_MS
+    }
+
+    /// When the wait on `account`'s out-of-date order list ends, while it still runs. The web runs a
+    /// round on every frame; a host that wakes only on rows runs one more round then.
+    pub fn stale_orders_wait_ends(&self, account: &str, now: f64) -> Option<f64> {
+        let ends = self.orders_stale_since.get(account)? + ORDERS_WAIT_MS;
+        (ends > now).then_some(ends)
     }
 
     /// TS: noteSharedStops. Keeps `shared_stops` (Bitunix, WOO, BloFin) from the list as it is now, on
