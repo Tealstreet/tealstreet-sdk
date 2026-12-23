@@ -7,6 +7,23 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-24 — #4573 raises five more family ceilings
+
+Showing every unconfirmed order to a macro button (TEAL-1108) adds about 360 B more, which passes the
+cap on the five families the earlier #4573 entry left with under 300 B of room. Sizes are from
+[the PR's run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51449066780) at `78ff65973a`
+and [master's](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51437531246) at `a42e6305fc`;
+Bitunix's is from its replay job. Each cap is rule 17 on the PR's size: plus the 10240 B reserve,
+rounded up to a KiB. The other caps are unchanged.
+
+| module | master B | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| bingx | 2618647 | [2628843](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51449066780/job/158987308420) | 2628608 | 2639872 |
+| bitunix | 2333873 | [2344121](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51449066780/job/158987308930) | 2343936 | 2355200 |
+| grvt | 2405564 | [2415794](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51449066780/job/158987308015) | 2415616 | 2426880 |
+| hyperliquid | 2668521 | [2678883](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51449066780/job/158987308467) | 2678784 | 2690048 |
+| okx | 2413677 | [2423949](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51449066780/job/158987308488) | 2423808 | 2435072 |
+
 ## 2026-12-24 — #4573 raises fifteen family ceilings
 
 Commands that send several requests now report all of them, and a chain keeps what its earlier steps
