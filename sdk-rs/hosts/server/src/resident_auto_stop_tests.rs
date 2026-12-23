@@ -1419,6 +1419,8 @@ async fn a_newer_delivery_replaces_the_frozen_max_loss() {
 
 // CodeRabbit (#4495): the web runs a round on every frame, the resident only on rows. A gone entry's
 // record waits 15 s on an out-of-date order list, so the resident wakes itself when that wait ends.
+// That wait is the crate's on a venue whose resident plans on a stale list (`OrderCoverage::Loaded`);
+// one that tells its unreadable orders waits for a current list instead (TEAL-935).
 #[tokio::test]
 async fn a_stale_order_list_wakes_the_resident_when_its_wait_ends() {
     use safe_cex_algos::executor::set_current;
@@ -1427,6 +1429,8 @@ async fn a_stale_order_list_wakes_the_resident_when_its_wait_ends() {
     for stale in [true, false] {
         clock.0.set(1_000_000.0);
         let mut world = world();
+        world.resident.coverage = OrderCoverage::Loaded;
+        world.resident.check_order_view = None;
         {
             let mut store = world.venue.store.borrow_mut();
             store.positions.clear();
