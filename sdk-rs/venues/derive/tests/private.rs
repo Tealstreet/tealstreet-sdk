@@ -323,3 +323,90 @@ fn login_frame_then_stream_orders_and_fills() {
             .any(|r| r.url.ends_with("/private/get_subaccount"))
     );
 }
+
+const STOP: &str = r#"{"result":{"subaccount_id":9,"orders":[{"order_id":"t-1","instrument_name":"ETH-PERP","direction":"sell","order_type":"market","order_status":"untriggered","time_in_force":"gtc","amount":"1","filled_amount":"0","limit_price":"1500","trigger_price":"1550","trigger_type":"stoploss","last_update_timestamp":1796221963000}]}}"#;
+const NO_STOPS: &str = r#"{"result":{"subaccount_id":9,"orders":[]}}"#;
+
+fn covered(h: &mut Harness) -> bool {
+    use safe_cex_engine::wire::{section, sections};
+    sections(h.e.snapshot_frame(NOW)).any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+}
+/// A loaded account with a causal ask out; only a pair released after it can answer.
+fn asked() -> Harness {
+    let mut h = Harness::new(Some(9));
+    h.seed_public();
+    h.reply("/private/get_subaccount", &snapshot("", ""));
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    assert!(!covered(&mut h));
+    h.e.handle(
+        NOW,
+        Event::Command(safe_cex_engine::Command::Venue {
+            command: 900,
+            action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+                symbols: Some(vec!["ETHUSDC".into()]),
+                token: "01234567-89ab-4def-8123-456789abcdef-000000000001".into(),
+            },
+        }),
+    );
+    h.collect();
+    h
+}
+#[test]
+fn book_and_trigger_orders_together_answer_a_causal_ask() {
+    let mut h = asked();
+    h.reply("/private/get_subaccount", &snapshot(ORDER, ""));
+    assert!(!covered(&mut h), "the trigger orders are still out");
+    h.reply("/private/get_trigger_orders", STOP);
+    assert!(h.e.store().order("o-1").is_some());
+    assert_eq!(h.e.store().order("t-1").unwrap().kind, OrderType::StopLoss);
+    assert!(covered(&mut h));
+}
+#[test]
+fn a_failed_or_partly_unreadable_list_never_covers() {
+    let refused = r#"{"error":{"code":-32000,"message":"unavailable"}}"#;
+    let odd = STOP.replace("untriggered", "unheard_of");
+    for body in [refused, "{}", odd.as_str()] {
+        let mut h = asked();
+        h.reply("/private/get_subaccount", &snapshot(ORDER, ""));
+        h.reply("/private/get_trigger_orders", body);
+        assert!(!covered(&mut h), "{body}");
+    }
+    let mut h = asked();
+    h.reply("/private/get_subaccount", refused);
+    assert!(!covered(&mut h));
+}
+#[test]
+fn an_order_placed_after_the_pair_went_out_is_covered_only_by_the_next_pair() {
+    let mut h = Harness::new(Some(9));
+    h.seed_public();
+    h.reply("/private/get_subaccount", &snapshot("", ""));
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    let socket = h
+        .sockets()
+        .into_iter()
+        .map(|(socket, _)| socket)
+        .collect::<Vec<_>>();
+    socket.iter().for_each(|socket| h.open(*socket));
+    h.e.handle(
+        NOW,
+        Event::Command(safe_cex_engine::Command::Venue {
+            command: 900,
+            action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+                symbols: Some(vec!["ETHUSDC".into()]),
+                token: "01234567-89ab-4def-8123-456789abcdef-000000000001".into(),
+            },
+        }),
+    );
+    h.collect();
+    h.reply("/private/get_subaccount", &snapshot("", ""));
+    let update = format!(
+        r#"{{"method":"subscription","params":{{"channel":"9.orders","data":[{ORDER}]}}}}"#
+    );
+    socket.iter().for_each(|socket| h.ws(*socket, &update));
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    assert!(h.e.store().order("o-1").is_some());
+    assert!(!covered(&mut h));
+    h.reply("/private/get_subaccount", &snapshot(ORDER, ""));
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    assert!(covered(&mut h));
+}

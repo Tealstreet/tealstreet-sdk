@@ -230,6 +230,9 @@ Writes run one at a time through an engine serial plan, in `src/trading.rs`.
   - The signature lasts 60 days; Derive requires 30 to 90.
   - Untriggered orders are not in `open_orders`, so each snapshot also reads
     `private/get_trigger_orders`; both lists commit together.
+    The pair commits one account read cover, dated from `get_subaccount`'s release
+    (TEAL-1006). A failed list, a perp row that does not map, or an order change or write
+    answered while the pair was out proves none; an overtaken pair is read again at once.
   - They cancel through `private/cancel_trigger_order {order_id, subaccount_id}`.
     Cancel-by-symbol also cancels each stored trigger on that symbol after
     `cancel_by_instrument`, because one left behind can still fire.

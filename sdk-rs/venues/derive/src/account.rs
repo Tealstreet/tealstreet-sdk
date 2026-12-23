@@ -7,6 +7,7 @@ use safe_cex_engine::credential_selection::{SlotPolicy, Slots};
 use safe_cex_engine::de::Number as N;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
+use safe_cex_engine::order_read_cover::{OrderReadMark, OrderReadScope};
 use safe_cex_engine::request_context::{RetryPolicy, Scope};
 use safe_cex_engine::selected_read::{
     AdmittedRead, ReadPolicy, ReadRequest, ReadRole, SelectedRead,
@@ -27,6 +28,20 @@ use std::collections::{HashSet, VecDeque};
 
 const REFRESH_MS: f64 = 10_000.;
 const SEEN_TRADES: usize = 4096;
+/// `get_subaccount`'s open orders and `get_trigger_orders` together are the whole account.
+const ORDERS_READ: OrderReadScope<'static> = OrderReadScope::Account {
+    key: "orders",
+    account: &["orders"],
+};
+
+/// The snapshot's first list, waiting for the trigger orders.
+pub struct BookOrders {
+    rows: Vec<Order>,
+    /// Markets whose absences this list does not prove.
+    unproven: Vec<String>,
+    /// This list's release: the pair is as old as its first read.
+    mark: Option<OrderReadMark>,
+}
 
 #[derive(Default)]
 pub(crate) struct Account {
@@ -59,7 +74,7 @@ pub enum Request {
         read: AdmittedRead,
         orders_revision: u64,
         startup: bool,
-        orders: Vec<Order>,
+        orders: BookOrders,
     },
 }
 
@@ -834,14 +849,30 @@ impl Derive {
                         && Some(row.subaccount_id) == self.account.subaccount =>
                     {
                         if cx.store.orders_revision() == orders_revision {
-                            let mut orders = orders;
-                            orders.extend(
-                                row.orders
-                                    .iter()
-                                    .filter_map(|o| self.order_row(cx, o))
-                                    .filter(|o| o.status == OrderStatus::Open),
-                            );
-                            cx.store.set_orders(orders);
+                            let BookOrders {
+                                mut rows,
+                                mut unproven,
+                                mark,
+                            } = orders;
+                            rows.extend(self.open_rows(cx, &row.orders, &mut unproven));
+                            // A write answered while the pair was out may have added an order
+                            // neither lists; it asked for the read that follows.
+                            if self.account.snapshot_due {
+                                unproven.push(String::new());
+                            }
+                            let clean = mark
+                                .and_then(|mark| {
+                                    cx.commit_orders_read_from(
+                                        mark,
+                                        ORDERS_READ,
+                                        |_| true,
+                                        rows,
+                                        &unproven,
+                                    )
+                                })
+                                .is_some_and(|refused| refused.is_empty());
+                            self.account.snapshot_due |= !clean;
+                            cx.store.set_orders_loaded();
                         } else {
                             // A streamed row is newer than this read; read again for a clean list.
                             self.account.snapshot_due = true;
@@ -873,7 +904,7 @@ impl Derive {
 
     /// Commits positions, balance and settings; returns the book orders for the
     /// trigger read to complete.
-    fn commit_snapshot(&mut self, cx: &mut Cx<'_, Pending>, row: Subaccount) -> Vec<Order> {
+    fn commit_snapshot(&mut self, cx: &mut Cx<'_, Pending>, row: Subaccount) -> BookOrders {
         let positions: Vec<Position> = row
             .positions
             .iter()
@@ -915,10 +946,36 @@ impl Derive {
             total,
             upnl,
         });
-        row.open_orders
-            .iter()
-            .filter_map(|o| self.order_row(cx, o))
-            .filter(|o| o.status == OrderStatus::Open)
+        let mut unproven = vec![];
+        BookOrders {
+            rows: self.open_rows(cx, &row.open_orders, &mut unproven),
+            unproven,
+            mark: cx.order_read_mark(),
+        }
+    }
+
+    /// The open orders of one list; a perp row that is not one leaves its market unproven.
+    fn open_rows(
+        &self,
+        cx: &Cx<'_, Pending>,
+        rows: &[WireOrder],
+        unproven: &mut Vec<String>,
+    ) -> Vec<Order> {
+        rows.iter()
+            .filter_map(|row| {
+                let order = self
+                    .order_row(cx, row)
+                    .filter(|order| order.status == OrderStatus::Open);
+                // Options are not ported, so an option order says nothing about a perp.
+                if order.is_none() && row.instrument_name.ends_with("-PERP") {
+                    unproven.push(
+                        cx.store
+                            .market_by_id(&row.instrument_name)
+                            .map_or_else(String::new, |market| market.symbol.clone()),
+                    );
+                }
+                order
+            })
             .collect()
     }
 
@@ -936,6 +993,10 @@ impl Derive {
             self.account.snapshot_inflight = false;
         }
         self.account_read_failed(cx, &format!("Derive account read failed: {error}"), None);
+        // A read asked for meanwhile is still owed; asking clears it, so this cannot repeat.
+        if self.account.snapshot_due {
+            self.request_snapshot(cx);
+        }
     }
 
     fn account_read_failed(
@@ -982,7 +1043,7 @@ enum Kind {
     Subaccounts,
     Snapshot,
     Triggers {
-        orders: Vec<Order>,
+        orders: BookOrders,
         orders_revision: u64,
     },
 }

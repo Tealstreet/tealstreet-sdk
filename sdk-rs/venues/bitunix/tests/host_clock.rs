@@ -13,6 +13,7 @@ fn bitunix_uses_the_shared_engine_clock_without_a_capability_opt_in() {
             position_history: safe_cex_engine::PositionHistory::Bitunix,
             closed_position_format: safe_cex_engine::ClosedPositionFormat::Bitunix,
             fresh_positions: true,
+            order_read_covers: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     );

@@ -1644,3 +1644,57 @@ fn a_reopened_stream_lists_orders_of_held_markets_first() {
     let first = h.take("/openOrders");
     assert!(first.url.contains("BTC"), "{}", first.url);
 }
+
+const CONDITIONAL: &str = r#"{"code":"0","data":[{"orderId":"stop","clientOrderId":"stop-client","type":"MARKET","conditionOrder":true,"triggerType":1,"triggerPrice":90,"side":"SELL","status":"NEW","action":"CLOSE","price":0,"origQty":100,"executedQty":0}]}"#;
+const NONE: &str = r#"{"code":"0","data":[]}"#;
+
+fn covered(h: &mut Harness) -> bool {
+    sections(h.e.snapshot_frame(h.now)).any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+}
+/// A loaded account with a causal ask out for its market.
+fn asked() -> Harness {
+    let mut h = Harness::new();
+    h.reply("/account", EMPTY);
+    h.reply("/openOrders", NONE);
+    assert!(!covered(&mut h));
+    h.e.handle(
+        h.now,
+        Event::Command(safe_cex_engine::Command::Venue {
+            command: 900,
+            action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+                symbols: Some(vec!["E-BTC-USDT".into()]),
+                token: "01234567-89ab-4def-8123-456789abcdef-000000000001".into(),
+            },
+        }),
+    );
+    h.collect();
+    h
+}
+#[test]
+fn a_markets_open_orders_with_its_conditionals_answer_a_causal_ask() {
+    let mut h = asked();
+    assert!(!covered(&mut h));
+    h.reply("/openOrders", CONDITIONAL);
+    assert_eq!(h.e.store().order("stop").unwrap().kind, OrderType::StopLoss);
+    assert!(covered(&mut h));
+}
+#[test]
+fn a_failed_or_partly_unreadable_order_read_never_covers() {
+    let bad = CONDITIONAL.replace(r#""origQty":100"#, r#""origQty":{}"#);
+    for body in [r#"{"code":"-1","msg":"unavailable"}"#, "{}", bad.as_str()] {
+        let mut h = asked();
+        h.reply("/openOrders", body);
+        assert!(!covered(&mut h), "{body}");
+    }
+}
+#[test]
+fn an_order_placed_after_the_read_went_out_is_covered_only_by_the_next_read() {
+    let mut h = asked();
+    h.order(0, "NEW", "LIMIT", 100);
+    h.reply("/openOrders", NONE);
+    assert!(!covered(&mut h));
+    assert_eq!(h.e.store().orders().len(), 1);
+    h.fire_at(h.now + 500.0);
+    h.reply("/openOrders", ORDER);
+    assert!(covered(&mut h));
+}

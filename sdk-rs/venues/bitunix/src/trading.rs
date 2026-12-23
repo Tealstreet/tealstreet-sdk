@@ -2160,7 +2160,14 @@ impl BitunixFutures {
         // The engine re-asks while fenced and no write has turned uncertain
         // since; with a debt still owed, keep paid slots and the owed census.
         // Nothing owed is a new request, so the census can never stall.
-        let reask = cx.reconcile_reask() && self.account.owed.iter().any(Option::is_some);
+        // A refresh ask needs two reads newer than itself, so it joins none already out; the
+        // first load has its own pair.
+        let covering = cx.orders_refresh_pending()
+            && cx.store.loaded().orders
+            && !(cx.reconcile_reask() && self.account.cover.is_some());
+        let reask =
+            !covering && cx.reconcile_reask() && self.account.owed.iter().any(Option::is_some);
+        self.account.covering = covering;
         self.account.reconcile = true;
         self.account.reask = reask;
         if !reask {
@@ -2174,6 +2181,9 @@ impl BitunixFutures {
         }
         self.account.reask = false;
         self.account.reconcile = false;
+        if std::mem::take(&mut self.account.covering) {
+            self.begin_cover();
+        }
     }
     pub(crate) fn capture_cancel_prefix(
         &self,
