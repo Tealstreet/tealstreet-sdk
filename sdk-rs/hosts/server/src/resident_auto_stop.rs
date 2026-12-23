@@ -516,9 +516,13 @@ pub(crate) struct Resident {
     risk: Box<dyn Fn(AccountBody)>,
     /// Sides whose `risk.autoStop.failed` went out: once per side until a stop of it rests or it
     /// goes flat (`REALTIME_EVENTS_v1` §6.4), so a retrying side never pushes every attempt.
-    /// By symbol and whether the side is long.
-    failed: BTreeSet<(String, bool)>,
+    failed: Alerted,
 }
+
+/// Alerted sides, by symbol and whether the side is long, each with the ids of the owned stops
+/// already working on it when it failed: only a stop not among them re-arms it, so a refused move
+/// or top-up placed beside a resting stop never repeats the alert.
+type Alerted = BTreeMap<(String, bool), BTreeSet<String>>;
 
 /// A write that is or may be in effect but the store has not shown (TEAL-898: amends and cancels
 /// as well as placements). A placement is held by the ids its answer returned, an unknown one (or
@@ -857,7 +861,7 @@ fn settle_shown(
     store: &AlgoStore,
     account: &str,
     state: &mut AutoStopState,
-    alerted: &mut BTreeSet<(String, bool)>,
+    alerted: &mut Alerted,
 ) -> bool {
     let mut held = holds
         .lock()
@@ -997,7 +1001,7 @@ impl Resident {
             taken_on: BTreeSet::new(),
             published: None,
             risk,
-            failed: BTreeSet::new(),
+            failed: Alerted::new(),
         }
     }
 
@@ -1921,7 +1925,7 @@ impl Resident {
             ));
             match placement {
                 Some((key, symbol, side, tag)) => {
-                    self.auto_stop_failed(&symbol, side, placed_price, UNCONFIRMED);
+                    self.auto_stop_failed(state, &symbol, side, placed_price, UNCONFIRMED);
                     let token = ours[&key];
                     self.hold(
                         key,
@@ -1999,7 +2003,7 @@ impl Resident {
                 // fenced after admission (a maintaining page joined, the key went back to a client,
                 // or a newer revision arrived and the resident replans): not the stop failing
                 _ if fenced => {}
-                Some(reason) => self.auto_stop_failed(&symbol, side, placed_price, reason),
+                Some(reason) => self.auto_stop_failed(state, &symbol, side, placed_price, reason),
                 // its side holds its maintained stop again: a later failure is news
                 None => {
                     self.failed.remove(&(
@@ -2068,18 +2072,19 @@ impl Resident {
     /// holds a stop again or goes flat (`rearm_flat_sides`).
     fn auto_stop_failed(
         &mut self,
+        state: &AutoStopState,
         symbol: &str,
         stop_side: engine::OrderSide,
         price: f64,
         reason: &str,
     ) {
         let side = position_side(stop_side);
-        if !self
-            .failed
-            .insert((symbol.to_owned(), side == EventPositionSide::Long))
-        {
+        let key = (symbol.to_owned(), side == EventPositionSide::Long);
+        if self.failed.contains_key(&key) {
             return;
         }
+        let resting = self.owned_working_stops(state, symbol, guarded(stop_side));
+        self.failed.insert(key, resting);
         crate::state::Log::warn(&format!(
             "{}: resident auto stop: {symbol} {} stop failed: {reason}",
             self.account,
@@ -2108,25 +2113,48 @@ impl Resident {
         if self.failed.is_empty() {
             return;
         }
-        let store = self.port.store();
-        let loaded = store.loaded.unwrap_or_default();
-        if !loaded.orders || loaded.orders_stale {
-            return;
+        {
+            let store = self.port.store();
+            let loaded = store.loaded.unwrap_or_default();
+            if !loaded.orders || loaded.orders_stale {
+                return;
+            }
         }
-        let orders: Vec<Rc<Order>> = store.orders.iter().map(|o| Rc::new(order_of(o))).collect();
-        let now = executor::now_ms();
-        self.failed.retain(|(symbol, long)| {
-            let side = if *long {
+        let alerted: Vec<_> = self.failed.keys().cloned().collect();
+        for key in alerted {
+            let side = if key.1 {
                 PositionSide::Long
             } else {
                 PositionSide::Short
             };
-            !store.orders.iter().zip(&orders).any(|(row, order)| {
+            let working = self.owned_working_stops(state, &key.0, side);
+            if working.iter().any(|id| !self.failed[&key].contains(id)) {
+                self.failed.remove(&key);
+            }
+        }
+    }
+
+    /// The ids of the working loss stops of `symbol`'s `side` the policy owns, in the store now.
+    fn owned_working_stops(
+        &self,
+        state: &AutoStopState,
+        symbol: &str,
+        side: PositionSide,
+    ) -> BTreeSet<String> {
+        let store = self.port.store();
+        let orders: Vec<Rc<Order>> = store.orders.iter().map(|o| Rc::new(order_of(o))).collect();
+        let now = executor::now_ms();
+        store
+            .orders
+            .iter()
+            .zip(&orders)
+            .filter(|(row, order)| {
                 row.status == engine::OrderStatus::Open
                     && is_loss_stop_for(order, symbol, side)
                     && state.owns_auto_stop(order, &orders, &self.account, now)
             })
-        });
+            .map(|(row, _)| row.id.clone())
+            .collect()
     }
 
     /// A failed side an authoritative read shows flat is armed again: its next position is a new
@@ -2136,7 +2164,7 @@ impl Resident {
             return;
         }
         let store = self.port.store();
-        self.failed.retain(|(symbol, long)| {
+        self.failed.retain(|(symbol, long), _| {
             let side = if *long {
                 PositionSide::Long
             } else {

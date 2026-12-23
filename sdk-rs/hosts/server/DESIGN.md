@@ -1765,8 +1765,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   position side, so a retry loop never pushes each attempt. The side is armed again when it holds
   its maintained stop again, whoever placed it: a placement the venue acknowledges, a held placement
   found resting, or an authoritative orders read (loaded, not stale) showing a working loss stop of
-  that side the policy owns (a page that took the account over placed it; a handover that placed
-  none leaves the side alerted). It is also armed again when an authoritative positions read shows
+  that side the policy owns whose id was not resting when the side alerted (a page that took the
+  account over placed it; a handover that placed none leaves the side alerted). The ids resting at
+  the alert are recorded with it, so the stop a refused move or WOO growth part leaves behind never
+  arms the side, and neither does a page's amend that keeps its id. It is also armed again when an authoritative positions read shows
   it flat (`side_open`: a read still loading, or incomplete without the row, proves nothing)
   (REALTIME_EVENTS_v1 §6.4). The set is in memory: a rebuilt
   resident or a box restart may send a side's event again, under a new id. A side skipped because
