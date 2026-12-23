@@ -1665,17 +1665,34 @@ async fn exec_review_result(sent: &mut crate::out::Receiver, id: &str) -> Value 
 
 #[tokio::test]
 async fn typed_exec_break_even_expiry_during_cancel_reports_missing_stop() {
-    break_even_expiry(false, true).await;
-    break_even_expiry(false, false).await;
+    break_even_expiry(false, WriteEnd::Confirmed).await;
+    break_even_expiry(false, WriteEnd::Lost).await;
 }
 
 #[tokio::test]
 async fn typed_exec_break_even_expiry_after_placement_reports_venue_outcome() {
-    break_even_expiry(true, true).await;
-    break_even_expiry(true, false).await;
+    break_even_expiry(true, WriteEnd::Confirmed).await;
+    break_even_expiry(true, WriteEnd::Lost).await;
 }
 
-async fn break_even_expiry(during_placement: bool, confirmed: bool) {
+/// TEAL-1015: a step refused after its release claim never left the server, so an unsent
+/// cancel keeps the old stops, and only a replacement refused after it can lose them.
+#[tokio::test]
+async fn typed_exec_break_even_step_refused_after_its_claim_is_reported_not_sent() {
+    break_even_expiry(false, WriteEnd::Refused).await;
+    break_even_expiry(true, WriteEnd::Refused).await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum WriteEnd {
+    Confirmed,
+    /// The connection failed after the handoff.
+    Lost,
+    /// The transport refused the claimed write before its send.
+    Refused,
+}
+
+async fn break_even_expiry(during_placement: bool, end: WriteEnd) {
     tokio::task::LocalSet::new()
         .run_until(async {
             let registry = crate::accounts::tests::registry();
@@ -1733,13 +1750,21 @@ async fn break_even_expiry(during_placement: bool, confirmed: bool) {
             }
             assert!(start.elapsed() < Duration::from_secs(2));
             tokio::time::sleep(Duration::from_secs(2)).await;
-            match (during_placement, confirmed) {
-                (false, true) => answer(&events, id, cancel()),
-                (true, true) => answer(&events, id, json!({"retCode":0,"result":{}}).to_string()),
-                (_, false) => events
+            match (during_placement, end) {
+                (false, WriteEnd::Confirmed) => answer(&events, id, cancel()),
+                (true, WriteEnd::Confirmed) => {
+                    answer(&events, id, json!({"retCode":0,"result":{}}).to_string())
+                }
+                (_, WriteEnd::Lost) => events
                     .send(HostEvent::HttpFailed(
                         id,
                         "synthetic disconnected after handoff".into(),
+                    ))
+                    .unwrap(),
+                (_, WriteEnd::Refused) => events
+                    .send(HostEvent::HttpNotSent(
+                        id,
+                        safe_cex_native::SendRefusal::Authority("synthetic refusal"),
                     ))
                     .unwrap(),
             }
@@ -1748,9 +1773,31 @@ async fn break_even_expiry(during_placement: bool, confirmed: bool) {
             let message = result["error"].as_str().unwrap();
             assert_eq!(notice["d"]["data"][0], message);
             assert_eq!(result["success"], false, "{result}");
-            match (during_placement, confirmed) {
-                (false, confirmed) => {
-                    let cancel_status = if confirmed {
+            match (during_placement, end) {
+                (false, WriteEnd::Refused) => {
+                    assert!(
+                        message.contains(
+                            "The old-stop cancellation and replacement stop were not sent."
+                        ),
+                        "{result}"
+                    );
+                    assert!(message.contains("synthetic refusal"), "{result}");
+                    assert!(!message.contains("unprotected"), "{result}");
+                    assert_eq!(tape.writes.lock().unwrap().as_slice(), ["cancel"]);
+                }
+                (true, WriteEnd::Refused) => {
+                    assert!(
+                        message.contains("The replacement stop was not sent."),
+                        "{result}"
+                    );
+                    assert!(message.contains("position may be unprotected"), "{result}");
+                    assert_eq!(
+                        tape.writes.lock().unwrap().as_slice(),
+                        ["cancel", "trading"]
+                    );
+                }
+                (false, end) => {
+                    let cancel_status = if end == WriteEnd::Confirmed {
                         "acknowledged cancelling the old stops"
                     } else {
                         "Cancelling the old stops was not confirmed"
@@ -1763,7 +1810,7 @@ async fn break_even_expiry(during_placement: bool, confirmed: bool) {
                     assert!(message.contains("position may be unprotected"), "{result}");
                     assert_eq!(tape.writes.lock().unwrap().as_slice(), ["cancel"]);
                 }
-                (true, true) => {
+                (true, WriteEnd::Confirmed) => {
                     assert!(message.contains("Stop moved to"), "{result}");
                     assert!(!message.contains("unprotected"), "{result}");
                     assert_eq!(
@@ -1771,7 +1818,7 @@ async fn break_even_expiry(during_placement: bool, confirmed: bool) {
                         ["cancel", "trading"]
                     );
                 }
-                (true, false) => {
+                (true, WriteEnd::Lost) => {
                     assert!(message.contains("replacement not confirmed"), "{result}");
                     assert!(message.contains("position may be unprotected"), "{result}");
                     assert_eq!(

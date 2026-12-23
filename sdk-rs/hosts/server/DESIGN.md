@@ -2190,9 +2190,13 @@ command behind each one, so a write queued behind a session refresh (Paradex's
 JWT) or later in the same job is refused as `notSent` once that command expires.
 Shared prerequisites such as the refresh itself name no command. A venue that
 adds an unmanaged write must name its owner there. A managed write refused after
-the engine's release claim, between that claim and the transport's own recheck,
-never reaches the venue but is reported as unconfirmed, because the claim has
-already recorded it as released.
+the engine's release claim, at the handoff or by the transport's own recheck, is
+also `notSent` with its reason (`HostEvent::HttpNotSent`): the engine withdraws
+the release and settles it like a refusal before the claim, and a venue that
+recorded the release undoes that in `Venue::on_release_withdrawn`. Everything
+else stays unconfirmed and is never resent: a connection failure, a send that
+began, a timeout while a request waits in the tunnel's queue, a panic, and a
+member of a claimed mutation group, whose siblings may have been sent.
 
 This deadline guard is separate from a resident write's send authority (TEAL-872):
 the authority is a revocable signing lease that only venues with fenced writes
