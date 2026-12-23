@@ -92,6 +92,20 @@ Minimum-size and positive-quantity checks retain their existing behavior.
 Recording tests in `tests/trading/allocation.rs` pin the single payload, its
 size and sum, and the surfaced native refusal.
 
+## Reduce-only market closes larger than the position (TEAL-1092)
+
+KuCoin accepts a reduce-only market order larger than the open position, then cancels all of it.
+Nothing fills and the position stays open. The placement reply is a plain success, and the
+`tradeOrders` event says `canceled` with `filledSize` 0 but no reason and no reduce-only flag
+(captured live 2026-12-23; it arrived before the HTTP reply). The app sends such an order when its
+position is stale or shrank meanwhile.
+
+So the engine remembers the client order ID of each reduce-only market placement until its terminal
+event. An unfilled cancel of one is reported once as `ORDER_REJECTED`. Fills, limit orders, stops
+and orders placed elsewhere stay silent. The size is not trimmed: KuCoin decides against the live
+position, which the engine's copy may trail. A cancel missed while the private socket is down is
+not reported.
+
 ## Futures account reads refusing the key
 
 A private account read KuCoin refuses for the key itself is the account's auth failure, reported

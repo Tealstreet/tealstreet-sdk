@@ -2036,3 +2036,94 @@ fn review_lost_resend_is_unknown_without_a_kucoin_event() {
         "{events:?}"
     );
 }
+
+/// The live event of 2026-12-23 with a synthetic ID and size: no reason, no reduce-only flag.
+fn market_order_event(event: &str, filled: u32) -> String {
+    format!(
+        r#"{{"symbol":"XBTUSDTM","orderType":"market","orderId":"own","marginMode":"CROSS","type":"{event}","price":"0","allCanceledSize":"{0}","tradeType":"trade","side":"sell","canceledSize":"{0}","positionSide":"BOTH","size":"6","filledSize":"{filled}","remainSize":"0","clientOid":"caller-id","status":"done","ts":1610000000001000000}}"#,
+        6 - filled
+    )
+}
+
+fn order_rejections(actions: &[Action]) -> Vec<String> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Notice(safe_cex_engine::Notice::Event(event))
+                if event.code == safe_cex_engine::log::code::ORDER_REJECTED =>
+            {
+                Some(event.message.to_string())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn market_close_notices(order: &str, event: &str, stream_first: bool) -> Vec<String> {
+    let mut h = Harness::new();
+    h.ready();
+    h.event(Event::Command(Command::PlaceOrders {
+        command: 1,
+        orders: vec![serde_json::from_str(order).unwrap()],
+    }));
+    let placement = h.http("/api/v1/orders");
+    let reply = r#"{"code":"200000","data":{"orderId":"own"}}"#;
+    if stream_first {
+        h.ws("/contractMarket/tradeOrders", event);
+        h.respond(&placement, 200, reply);
+    } else {
+        h.respond(&placement, 200, reply);
+        h.ws("/contractMarket/tradeOrders", event);
+    }
+    // A replayed terminal event must not repeat the message.
+    h.ws("/contractMarket/tradeOrders", event);
+    h.pace();
+    assert!(h.engine.store().order("own").is_none());
+    order_rejections(&h.actions)
+}
+
+const MARKET_CLOSE: &str = r#"{"symbol":"BTCUSDT","type":"market","side":"sell","amount":6,"reduceOnly":true,"clientOrderId":"caller-id"}"#;
+
+#[test]
+fn an_unfilled_cancel_of_a_reduce_only_market_close_is_reported_once() {
+    for stream_first in [false, true] {
+        let notices = market_close_notices(
+            MARKET_CLOSE,
+            &market_order_event("canceled", 0),
+            stream_first,
+        );
+        assert_eq!(
+            notices,
+            [
+                "KuCoin cancelled your BTCUSDT reduce-only market sell without filling it, so it did not close anything. KuCoin does this when the order is larger than the open position. Check the position size and try again."
+            ]
+        );
+    }
+}
+
+#[test]
+fn other_order_endings_do_not_report_a_cancelled_close() {
+    let opening = MARKET_CLOSE.replace("\"reduceOnly\":true", "\"reduceOnly\":false");
+    let limit = MARKET_CLOSE.replace("\"type\":\"market\"", "\"type\":\"limit\",\"price\":100");
+    for (order, event) in [
+        (MARKET_CLOSE, market_order_event("filled", 6)),
+        (MARKET_CLOSE, market_order_event("canceled", 2)),
+        (
+            MARKET_CLOSE,
+            market_order_event("canceled", 0).replace("caller-id", "placed-elsewhere"),
+        ),
+        (opening.as_str(), market_order_event("canceled", 0)),
+        (
+            limit.as_str(),
+            market_order_event("canceled", 0).replace("\"market\"", "\"limit\""),
+        ),
+    ] {
+        for stream_first in [false, true] {
+            assert_eq!(
+                market_close_notices(order, &event, stream_first),
+                Vec::<String>::new(),
+                "{order} {event}"
+            );
+        }
+    }
+}
