@@ -42,6 +42,12 @@ every brand; `brand.flags` only decides which spelling help shows.
   stopped-with-remaining gets `failAction`, stopped-and-filled is a
   no-op. `terminate()` cancels pending slice timers.
 
+- **TWAP slices below the venue minimum** — `TwapCommand.handleBuySell` refuses the plan
+  before it starts (TEAL-121). The CLI runs the TypeScript `TwapInstance`, which has no
+  start gate and no five-refusal pause, so this is its only guard. The limits (amount step,
+  minimum amount, minimum order value at the last price) come from the engine's
+  `sliceMinimum`, never from raw `market.limits`, whose unit differs per venue; the sentence
+  is safe-cex's shared `twapSliceMinimumError`.
 - **Options** — `scale`, `swarm`, `chase` and `twap` refuse an option market
   (`src/order/optionMarket.ts`: `market.option` or `info.instrumentKind`
   CALL/PUT, never symbol text) with the same words as the Rust algos'

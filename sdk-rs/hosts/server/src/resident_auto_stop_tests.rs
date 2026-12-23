@@ -699,15 +699,16 @@ async fn a_rejected_stop_backs_off_instead_of_retrying_every_round() {
 
 #[tokio::test]
 async fn blofin_duplicate_whole_stop_waits_for_the_slot_to_be_seen_free() {
+    use safe_cex_enforced_risk::host::maintainer::PUT_BACK_MS;
     let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
     let previous = executor::set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
-    for visible_at_refusal in [true, false] {
+    for visible_before_refusal in [true, false] {
         let mut world = world();
         let trader_stop = full_stop_at("91", 57_000.0);
         {
             let mut store = world.venue.store.borrow_mut();
             store.venue = "blofin".into();
-            if visible_at_refusal {
+            if visible_before_refusal {
                 store.orders = vec![trader_stop.clone()];
             }
         }
@@ -716,12 +717,18 @@ async fn blofin_duplicate_whole_stop_waits_for_the_slot_to_be_seen_free() {
         }));
         world.resident.deliver(&delivery(1, true));
         world.resident.round(true).await;
-        if visible_at_refusal {
-            assert!(world.venue.sent.borrow().is_empty());
+        if visible_before_refusal {
+            // nothing is sent beside the trader's own whole stop (TEAL-939)
             clock.0.set(
                 clock.0.get() + safe_cex_enforced_risk::host::state::OWNERSHIP_GIVE_UP_MS + 1.0,
             );
-            world.resident.rechecks.retain(|_, at| *at > clock.0.get());
+            world.resident.round(true).await;
+            assert!(world.venue.sent.borrow().is_empty());
+            // it leaves the list while it still rests at the venue
+            world.venue.store.borrow_mut().orders.clear();
+            world.resident.round(true).await;
+            clock.0.set(clock.0.get() + PUT_BACK_MS + 200.0);
+            world.resident.rechecks.clear();
             world.resident.round(true).await;
         }
         assert_eq!(world.placed().len(), 1);
@@ -753,6 +760,8 @@ async fn blofin_duplicate_whole_stop_waits_for_the_slot_to_be_seen_free() {
             .unwrap()
             .orders_stale = false;
         *world.venue.answer.borrow_mut() = None;
+        world.resident.round(true).await;
+        clock.0.set(clock.0.get() + PUT_BACK_MS + 200.0);
         world.resident.round(true).await;
         assert_eq!(world.placed().len(), 2, "resume once the slot is free");
     }
@@ -853,7 +862,7 @@ async fn replay_blofin_reconnect_relist(clock: &Clock, refused_at: f64, canceled
 }
 
 #[tokio::test]
-async fn blofin_whole_take_profit_holds_the_duplicate_stop_across_relists() {
+async fn blofin_places_a_sized_stop_beside_a_whole_take_profit() {
     let start = 1_000_000.0;
     let clock = Rc::new(Clock(Cell::new(start)));
     let previous = executor::set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
@@ -866,10 +875,19 @@ async fn blofin_whole_take_profit_holds_the_duplicate_stop_across_relists() {
         store.account_orders_read_at = Some(start - 20.0);
         store.orders = vec![take_profit];
     }
-    *world.venue.answer.borrow_mut() = Some(Box::new(hosted_blofin_refusal));
     world.resident.deliver(&delivery(1, true));
     world.resident.round(true).await;
-    assert_eq!(world.placed().len(), 1);
+    let amounts = |world: &World| -> Vec<f64> { world.placed().iter().map(|o| o.amount).collect() };
+    assert_eq!(amounts(&world), vec![0.1], "BloFin refuses a whole one");
+    {
+        // the stop shows under its pair's row id
+        let placed = world.placed().remove(0);
+        let mut store = world.venue.store.borrow_mut();
+        let mut own = full_stop_at("auto-1__stop_loss", 0.0);
+        (own.price, own.amount, own.remaining) =
+            (placed.trigger_price.unwrap(), placed.amount, placed.amount);
+        store.orders.push(own);
+    }
 
     // BloFin relists pending orders every 10 s; the take profit still fills the slot.
     let change = Change {
@@ -882,20 +900,23 @@ async fn blofin_whole_take_profit_holds_the_duplicate_stop_across_relists() {
         world.resident.round(world.resident.wakes(&change)).await;
     }
     assert_eq!(
-        world.placed().len(),
+        world.venue.sent.borrow().len(),
         1,
-        "a whole take profit fills the slot"
+        "its own sized stop is kept"
     );
 
     clock.0.set(clock.0.get() + 10_000.0);
     {
         let mut store = world.venue.store.borrow_mut();
-        store.orders.clear();
+        store.orders.remove(0);
         store.account_orders_read_at = Some(clock.0.get());
     }
-    *world.venue.answer.borrow_mut() = None;
-    world.resident.round(world.resident.wakes(&change)).await;
-    assert_eq!(world.placed().len(), 2, "resume once the slot is free");
+    world.resident.round(true).await;
+    assert_eq!(
+        amounts(&world),
+        vec![0.1, 0.0],
+        "a whole stop once the slot is free"
+    );
     executor::set_current(previous);
 }
 
@@ -4844,4 +4865,213 @@ async fn a_handover_that_placed_no_owned_stop_sends_no_repeat_alert() {
     assert!(world.placed().len() >= 2, "the control: it placed again");
     assert_eq!(auto_stop_failures(&world).len(), 1, "nothing was fixed");
     set_current(previous);
+}
+
+/// Auto SL at 1% of the balance, with `excluded` as the settings carry it.
+fn percent_delivery(revision: u64, excluded: Value) -> Delivery {
+    let mut delivery = delivery(revision, true);
+    delivery.mode["maxLoss"] = json!({"kind": "percentOfAdjustedBalance", "value": 1});
+    delivery.excluded = excluded;
+    delivery
+}
+
+impl World {
+    /// A round, and the next one: a held side is written once, however many rounds see it.
+    async fn rounds(&mut self) {
+        self.resident.round(true).await;
+        self.resident.round(true).await;
+    }
+
+    /// The balance's first frame, as the projection applies it: no row changes.
+    async fn load_balance(&mut self) {
+        {
+            let mut store = self.venue.store.borrow_mut();
+            store.balance = Some(engine::Balance {
+                used: 0.0,
+                free: 10_000.0,
+                total: 10_000.0,
+                upnl: 0.0,
+            });
+            store.loaded.as_mut().unwrap().balance = true;
+        }
+        let woken = self.resident.wakes(&Change::default());
+        assert!(woken, "the balance's first read wakes the maintainer");
+        self.rounds().await;
+    }
+}
+
+// TEAL-1039: a percentage of an unread balance is a max loss of 0, a stop at breakeven
+#[tokio::test]
+async fn an_unread_balance_places_nothing_until_it_loads() {
+    // never read, and one kept from before a reset
+    for stale in [None, Some(5_000.0)] {
+        let mut world = world();
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.balance = stale.map(|total| engine::Balance {
+                used: 0.0,
+                free: total,
+                total,
+                upnl: 0.0,
+            });
+            store.loaded.as_mut().unwrap().balance = false;
+        }
+        world.resident.deliver(&percent_delivery(1, json!({})));
+        world.rounds().await;
+        assert!(world.placed().is_empty(), "{:?}", world.placed());
+        assert!(!world.resident.wakes(&Change::default()), "still unread");
+        world.load_balance().await;
+        let placed = world.placed();
+        assert_eq!(placed.len(), 1, "{:?}", world.venue.sent.borrow());
+        let trigger = placed[0].trigger_price.unwrap();
+        assert!(
+            trigger < 59_500.0 && trigger > 58_000.0,
+            "1% of 10,000: {trigger}"
+        );
+        assert!(!world.resident.wakes(&Change::default()), "woken once");
+    }
+}
+
+#[tokio::test]
+async fn an_unread_balance_moves_nothing_and_a_fixed_max_loss_needs_none() {
+    let mut world = world();
+    world
+        .venue
+        .store
+        .borrow_mut()
+        .loaded
+        .as_mut()
+        .unwrap()
+        .balance = false;
+    world.venue.store.borrow_mut().balance = None;
+    world.resident.deliver(&delivery(1, true));
+    world.rounds().await;
+    assert_eq!(world.placed().len(), 1, "a fixed amount needs no balance");
+    let trigger = world.placed()[0].trigger_price.unwrap();
+    world
+        .venue
+        .store
+        .borrow_mut()
+        .orders
+        .push(full_stop_at("auto-1", trigger));
+    // in profit, where a max loss of 0 has a price to move the stop to
+    world
+        .venue
+        .store
+        .borrow_mut()
+        .tickers
+        .get_mut(SYMBOL)
+        .unwrap()
+        .last = 62_000.0;
+    world.resident.deliver(&percent_delivery(2, json!({})));
+    let clock = ClockGuard::at(executor::now_ms() + 60_000.0);
+    world.rounds().await;
+    assert_eq!(world.writes(), vec!["place"], "the stop stays where it is");
+    drop(clock);
+}
+
+#[tokio::test]
+async fn a_pending_side_is_never_taken_over_until_it_is_judged() {
+    let pending = serde_json::json!({ACCOUNT: {SYMBOL: {"long": "pending"}}});
+    let mut world = world();
+    world
+        .venue
+        .store
+        .borrow_mut()
+        .loaded
+        .as_mut()
+        .unwrap()
+        .balance = false;
+    world.venue.store.borrow_mut().balance = None;
+    world.resident.deliver(&percent_delivery(1, pending));
+    world.rounds().await;
+    world.load_balance().await;
+    assert!(world.placed().is_empty(), "loaded, but not judged");
+    // the page judged it within its max loss, or past it
+    world.resident.deliver(&percent_delivery(
+        2,
+        serde_json::json!({ACCOUNT: {SYMBOL: {"long": true}}}),
+    ));
+    world.rounds().await;
+    assert!(world.placed().is_empty(), "excluded");
+    world.resident.deliver(&percent_delivery(3, json!({})));
+    world.rounds().await;
+    assert_eq!(world.placed().len(), 1);
+}
+
+/// Auto SL turned on with the long's balance unread, which has loaded since.
+fn pending_long() -> Value {
+    json!({ACCOUNT: {SYMBOL: {"long": "pending"}}})
+}
+
+impl World {
+    /// The long closes, and the resident sees the side flat; it returns the row to open again.
+    async fn close_long(&mut self) -> engine::Position {
+        let long = self.venue.store.borrow_mut().positions.remove(0);
+        self.rounds().await;
+        long
+    }
+}
+
+// TEAL-1039 (#4521 review A 1): the settings carry a mark until a page saves its end
+#[tokio::test]
+async fn a_new_trade_after_a_pending_side_closed_gets_its_stop_despite_a_redelivery() {
+    let mut world = world();
+    world.resident.deliver(&percent_delivery(1, pending_long()));
+    world.rounds().await;
+    assert!(world.placed().is_empty(), "not judged");
+    let long = world.close_long().await;
+    // another setting changed, twice, with no page to save that the side was flat
+    world.resident.deliver(&percent_delivery(2, pending_long()));
+    world.rounds().await;
+    world.resident.deliver(&percent_delivery(3, pending_long()));
+    world.venue.store.borrow_mut().positions.push(long);
+    world.rounds().await;
+    assert_eq!(world.placed().len(), 1, "{:?}", world.venue.sent.borrow());
+}
+
+// A box roll or an account rebuild keeps no memory of a side seen flat: it reads the settings anew.
+#[tokio::test]
+async fn a_rebuilt_resident_forgets_a_pending_mark_only_where_it_sees_the_side_flat() {
+    // the side is flat when it starts: seen flat again, so the next trade gets its stop
+    let mut flat = world();
+    let long = flat.venue.store.borrow_mut().positions.remove(0);
+    flat.resident.deliver(&percent_delivery(1, pending_long()));
+    flat.rounds().await;
+    flat.venue.store.borrow_mut().positions.push(long);
+    flat.rounds().await;
+    assert_eq!(flat.placed().len(), 1);
+
+    // the next trade is already open: nothing tells it from the one marked, so it is left alone
+    let mut open = world();
+    open.resident.deliver(&percent_delivery(1, pending_long()));
+    open.rounds().await;
+    assert!(open.placed().is_empty());
+}
+
+// As NX #12235: only an unread balance waits. A loaded one with no positive, finite amount is a max
+// loss of 0: at entry the trade is past it, and in profit the stop goes about breakeven.
+#[tokio::test]
+async fn a_loaded_balance_of_no_amount_is_a_max_loss_of_zero() {
+    for total in [0.0, -50.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for (last, stops) in [(60_000.0, 0), (62_000.0, 1)] {
+            let mut world = world();
+            {
+                let mut store = world.venue.store.borrow_mut();
+                store.balance.as_mut().unwrap().total = total;
+                store.tickers.get_mut(SYMBOL).unwrap().last = last;
+            }
+            world.resident.deliver(&percent_delivery(1, json!({})));
+            world.rounds().await;
+            let placed = world.placed();
+            assert_eq!(placed.len(), stops, "{total} at {last}: {placed:?}");
+            for stop in placed {
+                let trigger = stop.trigger_price.unwrap();
+                assert!(
+                    (60_000.0..60_200.0).contains(&trigger),
+                    "{total}: {trigger}"
+                );
+            }
+        }
+    }
 }

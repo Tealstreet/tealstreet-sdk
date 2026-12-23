@@ -12,8 +12,8 @@ mod parity {
 use parity::book;
 use parity::wire::{Wire, diff};
 use safe_cex_enforced_risk::host::maintainer::{
-    Action, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult, SidePass,
-    StoreView,
+    Action, AmountLimits, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult,
+    SidePass, StoreView,
 };
 use safe_cex_enforced_risk::host::messages::RuntimeMessage;
 use safe_cex_enforced_risk::host::opening::{
@@ -533,11 +533,13 @@ impl Replay {
                 orders: &self.orders,
                 positions: &positions,
                 positions_loaded: true,
+                balance_loaded: true,
                 positions_complete: true,
                 orders_loaded: true,
                 orders_stale: false,
                 account_orders_read_at: None,
                 market: Some(&self.market),
+                amount_limits: AmountLimits::default(),
                 live_book: Some(&book),
                 remaining_native: &remaining_native,
             },

@@ -7,7 +7,8 @@ use std::rc::Rc;
 use serde_json::{Value, json};
 
 use super::maintainer::{
-    Action, Event, MaintainerState, PassContext, PassStep, Pricing, SendResult, SidePass, StoreView,
+    Action, AmountLimits, Event, MaintainerState, PassContext, PassStep, Pricing, SendResult,
+    SidePass, StoreView,
 };
 use super::state::{AutoStopState, HostPosition};
 use crate::currency::RiskCurrencyContext;
@@ -276,7 +277,10 @@ pub struct World {
     pub orders: Vec<Rc<Order>>,
     pub positions: Vec<HostPosition>,
     pub positions_complete: bool,
+    pub balance_loaded: bool,
     pub market: Market,
+    pub amount_limits: AmountLimits,
+    pub orders_stale: bool,
     pub pricing: FixedPrice,
     pub settings_current: bool,
     pub now: f64,
@@ -305,7 +309,10 @@ impl World {
             orders: vec![Rc::new(stop("a", 57_000.0)), Rc::new(stop("b", 57_000.0))],
             positions: vec![long(1.0)],
             positions_complete: true,
+            balance_loaded: true,
             market: market(),
+            amount_limits: AmountLimits::default(),
+            orders_stale: false,
             pricing: FixedPrice {
                 price: Cell::new(58_000.0),
                 clamped: Cell::new(false),
@@ -352,11 +359,13 @@ impl World {
             orders: &self.orders,
             positions: &self.positions,
             positions_loaded: true,
+            balance_loaded: self.balance_loaded,
             positions_complete: self.positions_complete,
             orders_loaded: true,
-            orders_stale: false,
+            orders_stale: self.orders_stale,
             account_orders_read_at: None,
             market: Some(&self.market),
+            amount_limits: self.amount_limits,
             live_book: Some(&book),
             remaining_native: &remaining_native,
         };
@@ -371,6 +380,19 @@ impl World {
         let step = run(pass, &mut ctx);
         self.events.extend(self.maintainer.take_events());
         step
+    }
+
+    /// The pass's plan alone, before any write.
+    pub fn plan(&mut self, pass: &mut SidePass) -> Option<PassStep> {
+        let mut out = None;
+        self.step(
+            |pass, ctx| {
+                out = pass.plan(ctx);
+                PassStep::Finished
+            },
+            pass,
+        );
+        out
     }
 
     pub fn amends(&self) -> Vec<(String, Option<f64>, Option<f64>)> {

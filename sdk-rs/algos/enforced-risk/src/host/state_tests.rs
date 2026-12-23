@@ -1200,3 +1200,120 @@ fn keeps_only_the_own_slot_trigger_and_a_pending_send() {
     );
     assert!(legs_of(&state).is_empty());
 }
+
+// TS: "never adopts the trader's trailing stop on OKX as an older build's" (TEAL-939)
+#[test]
+fn okx_never_adopts_a_trailing_stop() {
+    let trailing = Rc::new(Order {
+        order_type: OrderType::TrailingStopLoss,
+        ..untagged(stop("7_tsl", 59_000.0))
+    });
+    for venue in ["okx", "okxdemo", "okxeu", "okxeudemo"] {
+        assert!(!is_full_slot_stop(&trailing, venue));
+        let mut state = state();
+        let orders = std::slice::from_ref(&trailing);
+        state.adopt_legacy_auto_stops(ACCOUNT, venue, orders, true, T0);
+        assert!(!state.owns_auto_stop(&trailing, orders, ACCOUNT, T0));
+    }
+}
+
+// TEAL-939: on WOO a sent entry's price names its whole stop only within the send's wait, never one
+// beside a stop of ours, and never for a resident
+#[test]
+fn woo_takes_only_a_just_sent_entrys_stop_by_price() {
+    let shown = Rc::new(untagged(stop("77", 58_000.0)));
+    let own = Rc::new(stop("own", 58_500.0));
+    let adopted = |mut state: AutoStopState, beside_own: bool, wait: f64| {
+        state.remember_own_auto_stop_leg(
+            ACCOUNT,
+            "woo",
+            SYMBOL,
+            PositionSide::Long,
+            58_000.0,
+            false,
+            T0,
+        );
+        let mut orders = vec![Rc::clone(&shown)];
+        if beside_own {
+            orders.push(Rc::clone(&own));
+        }
+        state.adopt_own_legs_after_fill(ACCOUNT, "woo", &orders, T0 + wait);
+        state.owns_auto_stop(&shown, &orders, ACCOUNT, T0 + wait)
+    };
+    assert!(adopted(state(), false, 1_000.0));
+    assert!(!adopted(state(), true, 1_000.0));
+    assert!(!adopted(state(), false, 10.0 * 60_000.0));
+    assert!(!adopted(state().resident(), false, 1_000.0));
+}
+
+#[test]
+fn blofin_lists_a_stop_under_its_pairs_id() {
+    assert_eq!(stop_row_id("blofin", "92"), "92__stop_loss");
+    assert_eq!(stop_row_id("blofin", "92__stop_loss"), "92__stop_loss");
+    assert_eq!(stop_row_id("woo", "92"), "92");
+}
+
+// TS (TEAL-1035): `'pending'` is no exclusion, and any reader sees which mark a side has
+#[test]
+fn a_pending_side_is_marked_but_not_excluded() {
+    let mut state = state();
+    state.set_auto_stop_excluded(
+        &serde_json::json!({ACCOUNT: {SYMBOL: {"long": "pending", "short": "later"}}}),
+    );
+    let (long, short) = (PositionSide::Long, PositionSide::Short);
+    assert!(state.is_auto_stop_exclusion_pending(ACCOUNT, SYMBOL, long));
+    assert!(!state.is_auto_stop_excluded(ACCOUNT, SYMBOL, long));
+    assert_eq!(state.exclusion_mark(ACCOUNT, SYMBOL, short), None);
+    // an exclusion replaces the pending mark and is told as new
+    let side = SideRef {
+        account: ACCOUNT.into(),
+        symbol: SYMBOL.into(),
+        side: long,
+    };
+    assert_eq!(
+        state.set_auto_stop_exclusions(std::slice::from_ref(&side)),
+        vec![side]
+    );
+    assert!(state.is_auto_stop_excluded(ACCOUNT, SYMBOL, long));
+    state.set_auto_stop_excluded(&serde_json::json!({ACCOUNT: {SYMBOL: {"long": "pending"}}}));
+    state.forget_auto_stop_exclusion(ACCOUNT, SYMBOL, long);
+    assert!(state.excluded().is_empty());
+}
+
+// TEAL-1039: only a page saves a mark's end, so a resident drops one it saw flat from each delivery
+#[test]
+fn a_resident_drops_a_mark_seen_flat_from_later_settings() {
+    let long = PositionSide::Long;
+    let marked = |mark: Value| json!({ACCOUNT: {SYMBOL: {"long": mark}}});
+    let (pending, excluded) = (marked(json!("pending")), marked(json!(true)));
+    let seen_flat = |stored: &Value| {
+        let mut state = state().resident();
+        state.set_auto_stop_excluded(stored);
+        state.forget_auto_stop_exclusion(ACCOUNT, SYMBOL, long);
+        state
+    };
+    let mark = |state: &AutoStopState| state.exclusion_mark(ACCOUNT, SYMBOL, long);
+    for stored in [&pending, &excluded] {
+        let mut state = seen_flat(stored);
+        for _ in 0..3 {
+            state.set_auto_stop_excluded(stored);
+            assert_eq!(mark(&state), None, "{stored}");
+        }
+        // the settings dropped it: the same mark later is a new one
+        state.set_auto_stop_excluded(&json!({}));
+        state.set_auto_stop_excluded(stored);
+        assert!(mark(&state).is_some(), "{stored}");
+
+        // so is one after auto stop loss was off
+        let mut state = seen_flat(stored);
+        state.mode.auto_stop_loss = false;
+        state.set_auto_stop_excluded(stored);
+        state.mode.auto_stop_loss = true;
+        state.set_auto_stop_excluded(stored);
+        assert!(mark(&state).is_some(), "{stored}");
+    }
+    // a page judged the next trade past its max loss
+    let mut state = seen_flat(&pending);
+    state.set_auto_stop_excluded(&excluded);
+    assert_eq!(mark(&state), Some(ExclusionMark::Excluded));
+}
