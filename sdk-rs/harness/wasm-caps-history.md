@@ -5668,16 +5668,15 @@ WEEX and Bitrue; the builds carry no names, so the rest is not split between eng
 
 ## 2026-12-23 — TEAL-1006 Derive read order and rate-limit wait (#4522)
 
-Derive's own CI artifact at `a9a8fec7ed9` (run 51275488371) was 2262809 B, 13,081 B over its cap. It was
-2238974 B at `8de7143608a` (run 51240993343). Sharing the trading reply type took off 4,115 B, which did
-not bring it back under. This row measures merge `373d49bd576` with the pinned rustc, wasm-bindgen 0.2.129
-and Binaryen 132 on macOS, not in CI.
+Commit `b841d492a3b`, measured by its own CI family artifact (run 51281263311). Derive was 2262809 B at
+`a9a8fec7ed9` (run 51275488371), 13,081 B over its cap. Sharing the trading reply type instead of adding a
+second one brought it to 2241681 B, 2,707 B above `8de7143608a` (run 51240993343). That is under the old
+cap, but leaves less than the reserve. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other
+families are unchanged.
 
-Source changes explain only part of the growth. Built on one machine and one `master`, Derive's sources at
-`8de7143608a` measure 2259185 B, 1,409 B below this row. The same sources measured about 19 KB less in CI,
-and `a9a8fec7ed9` about 2 KB less, so the link result also depends on where it is built. Rule 17 adds the
-10,240 B reserve and rounds up to a KiB. Other families are unchanged.
+The CI drop is 21,128 B; the same change measured 4,115 B on macOS, where this code links to 2260594 B. A
+local build is therefore no guide to this family's cap.
 
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| derive | 2260594 | 2249728 | 2271232 | 10638 | `c4289ff132dd96010f6af185613c564503d90dbf03c53aa21c331a6f2e7be87f` |
+| derive | 2241681 | 2249728 | 2252800 | 11119 | `4dd4a5f941f3ce07717fef308722f2c6e2208c685243c151b50239c27e3f0f97` |
