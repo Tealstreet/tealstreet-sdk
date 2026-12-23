@@ -1779,12 +1779,19 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   line `resident auto stop <kind>` precedes each write's order audit line. Outcomes map as TS
   `mayHaveTakenEffect`: `notSent` and `rejected` with no kept order took no effect (the maintainer
   backs off); anything else, an unreadable placement answer included, may rest. Hosted completion
-  retains the refusal kind and venue code. After a definite BloFin whole-stop refusal with
-  `102114`, a current order view showing the observed stop gone, a complete post-refusal relist,
-  or a same-side whole-stop cancellation dated after the refusal can release the hold once the slot
-  is empty, or the side then takes a sized stop: beside the trader's whole take profit on BloFin or
-  WOO the resident's stop is sized to the position, and beside the trader's whole stop it places
-  none (TEAL-939, TEAL-1041). A new read cover wakes a held side even if the order rows are unchanged (TEAL-969).
+  retains the refusal kind and venue code. A definite BloFin whole-stop refusal with `102114`
+  backs off like any first-stop refusal (10 s doubling to 3 min) and also holds the side until a
+  loaded, non-stale order view shows the slot empty. A whole-position take profit on that side fills
+  the slot too, but there the resident's stop is sized to the position, as on WOO, which ends the hold; beside
+  the trader's whole stop it places none (TEAL-939, TEAL-1041). The observed stop gone, or a same-side whole-stop cancellation dated after the
+  refusal, releases it at once. The observed stop gone does so only until it is refuted: once a stop sent
+  before its backoff ended is refused again, later ones wait the backoff out, or a view that keeps dropping
+  the order would draw a refused stop each time. The backoff lasts until an own whole stop is placed
+  or kept, or the trade ends: it outlives a sized stop, which is kept until a refuted backoff ends. A complete post-refusal relist that lists no
+  blocker explains nothing, so it releases only once the backoff has run out, and repeat refusals keep
+  growing it (TEAL-995; it used to resend at every relist). Keeping an own whole stop ends the hold.
+  Each refusal keeps its warning, with BloFin's reason, up while the side is held. A new read cover
+  wakes a held side even if the order rows are unchanged (TEAL-969).
   A placement that is or may be resting holds its side (`Unresolved`), reserved inside the admission step before
   the command is queued, so a task cut short mid-write leaves it held; only a proven no-effect
   answer frees it. Nothing on a held side is maintained (no placement, amend or cancel), past the
