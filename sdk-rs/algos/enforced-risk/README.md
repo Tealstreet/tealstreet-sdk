@@ -133,7 +133,8 @@ existing diagnostic path. No host builds them.
   filled) and `warning`. Stops are observed only on a loaded, current order list: one still
   loading or stale records nothing.
 - **Unprotected windows.** An open side with no working standalone loss stop starts a window with
-  its reason: the core's, `placementRejected`, `moveFailed`, `awaitingConfirmation` or `placing`.
+  its reason: the core's, `placementRejected`, `moveFailed`, `awaitingConfirmation`, `placing` or
+  `balanceUnread`.
   It ends with `stopLive`, `flat`, `inactive`, `excluded` or `handedOver`. A window still open after
   `UNPROTECTED_REPORT_AFTER_MS` (20 s) is recorded `overdue` once per episode, carrying its decision
   and the last venue error. The crate has no clock: the host calls
