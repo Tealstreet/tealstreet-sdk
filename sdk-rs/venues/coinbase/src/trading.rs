@@ -11,6 +11,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 const ROOT: &str = "/api/v3/brokerage/orders";
+/// Advanced Trade takes no reduce-only flag and reports none, so the client ID we mint carries
+/// it through updates and reloads (TEAL-955). Only derivative reduce-only and close orders get it.
+pub(crate) const REDUCE_ONLY_ID_PREFIX: &str = "tealstreet-ro-";
+/// Every Coinbase row names its client ID as parent; a reduce-only stop is still the position's own.
+pub(crate) fn standalone_stop(kind: OrderType, reduce_only: bool) -> Option<StopScope> {
+    (kind == OrderType::StopLoss && reduce_only).then_some(StopScope::Standalone)
+}
 const MAX_JOBS: usize = 100;
 const UNKNOWN_TEXT: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
@@ -324,6 +331,9 @@ impl Coinbase {
             }
             num::adjust(raw, market.precision.price)
         };
+        // Spot has no position to reduce, so reduce-only spot is a plain order.
+        let reduce_only = (opts.reduce_only == Some(true) || opts.close == Some(true))
+            && market.is_spot != Some(true);
         let client = if let Some(id) = &opts.client_order_id {
             if !valid_id(id)
                 || id.chars().count() > 128
@@ -334,10 +344,21 @@ impl Coinbase {
                     "Coinbase caller ID requires one ordinary order and 1..128 non-whitespace characters".into(),
                 );
             }
+            // The SDK mints this prefix from the caller's intent; a spot market reads it as plain.
+            if id.starts_with(REDUCE_ONLY_ID_PREFIX) && opts.reduce_only != Some(true) {
+                return Err(format!(
+                    "Coinbase caller IDs starting {REDUCE_ONLY_ID_PREFIX} are kept for reduce-only orders"
+                ));
+            }
             id.clone()
         } else {
             format!(
-                "tealstreet-{}",
+                "{}{}",
+                if reduce_only {
+                    REDUCE_ONLY_ID_PREFIX
+                } else {
+                    "tealstreet-"
+                },
                 safe_cex_crypto::uuid::uuid_with_entropy(|bytes| cx.fill_entropy(bytes))?
             )
         };
@@ -397,9 +418,7 @@ impl Coinbase {
                 amount: displayed,
                 filled: 0.0,
                 remaining: displayed,
-                // Spot has no position to reduce, so reduce-only spot is a plain order.
-                reduce_only: (opts.reduce_only == Some(true) || opts.close == Some(true))
-                    && market.is_spot != Some(true),
+                reduce_only,
                 close: None,
                 time_in_force: Some(tif),
                 last_update: cx.now,
@@ -407,6 +426,7 @@ impl Coinbase {
                 take_profit: None,
                 stop_loss: None,
                 extra: Some(OrderExtra {
+                    stop_scope: standalone_stop(opts.kind, reduce_only),
                     remaining_native: Some(amount),
                     filled_in_placement_units: Some(0.0),
                     ..Default::default()

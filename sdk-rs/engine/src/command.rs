@@ -140,6 +140,7 @@ enum CommandIn {
     RefreshOrders {
         command: u32,
         symbols: Option<Vec<String>>,
+        read_token: Option<String>,
     },
     #[cfg(feature = "command-bitget")]
     RegisterCancelChecks {
@@ -509,6 +510,16 @@ struct RefreshOrdersIn {
     symbols: Option<Vec<String>>,
 }
 
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::RefreshOrders with 2 elements")]
+struct RefreshOrdersNamedIn {
+    command: u32,
+    #[serde(default)]
+    symbols: Option<Vec<String>>,
+    #[serde(default, rename = "readToken")]
+    read_token: Option<String>,
+}
+
 #[cfg(feature = "command-bitget")]
 #[derive(Deserialize)]
 #[serde(expecting = "struct variant CommandIn::RegisterCancelChecks with 2 elements")]
@@ -841,9 +852,25 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             let RefreshSettingsIn { command, symbol } = payload(json)?;
             CommandIn::RefreshSettings { command, symbol }
         }
-        Op::RefreshOrders => {
+        Op::RefreshOrders if json.trim_start().starts_with('[') => {
             let RefreshOrdersIn { command, symbols } = payload(json)?;
-            CommandIn::RefreshOrders { command, symbols }
+            CommandIn::RefreshOrders {
+                command,
+                symbols,
+                read_token: None,
+            }
+        }
+        Op::RefreshOrders => {
+            let RefreshOrdersNamedIn {
+                command,
+                symbols,
+                read_token,
+            } = payload(json)?;
+            CommandIn::RefreshOrders {
+                command,
+                symbols,
+                read_token,
+            }
         }
         #[cfg(feature = "command-bitget")]
         Op::RegisterCancelChecks => {
@@ -1119,9 +1146,16 @@ impl From<CommandIn> for Command {
                 command,
                 action: crate::VenueAction::RefreshSettings { symbol },
             },
-            CommandIn::RefreshOrders { command, symbols } => Self::Venue {
+            CommandIn::RefreshOrders {
                 command,
-                action: crate::VenueAction::RefreshOrders { symbols },
+                symbols,
+                read_token,
+            } => Self::Venue {
+                command,
+                action: match read_token {
+                    Some(token) => crate::VenueAction::RefreshOrdersWithToken { symbols, token },
+                    None => crate::VenueAction::RefreshOrders { symbols },
+                },
             },
             #[cfg(feature = "command-bitget")]
             CommandIn::RegisterCancelChecks { command, orders } => Self::Venue {
@@ -1866,6 +1900,31 @@ mod tests {
         assert_eq!(command, 41);
         assert_eq!(orders[0].implied_volatility, None);
         assert_eq!(orders[1].implied_volatility, Some(0.5));
+    }
+
+    #[test]
+    fn attached_stop_scope_survives_the_command_boundary() {
+        use crate::model::AttachedStopScope;
+        let command = decode_command(r#"{"op":"placeOrders","command":42,"orders":[{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":100,"stopLoss":90},{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":100,"stopLoss":90,"attachedStopScope":"position"},{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":100,"stopLoss":90,"attachedStopScope":"order"}]}"#).unwrap();
+        let Command::PlaceOrders { orders, .. } = command else {
+            panic!("place orders")
+        };
+        let scopes: Vec<_> = orders.iter().map(|o| o.attached_stop_scope).collect();
+        assert_eq!(
+            scopes,
+            [
+                None,
+                Some(AttachedStopScope::Position),
+                Some(AttachedStopScope::Order)
+            ]
+        );
+        // Like every optional engine enum, null reads as absent; the DELEGATED schema refuses it.
+        for scope in [r#""full""#, r#""Position""#, "1"] {
+            let json = format!(
+                r#"{{"op":"placeOrders","command":43,"orders":[{{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"attachedStopScope":{scope}}}]}}"#
+            );
+            assert!(decode_command(&json).is_err(), "{scope}");
+        }
     }
 
     #[test]

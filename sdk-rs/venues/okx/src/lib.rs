@@ -933,6 +933,11 @@ impl Okx {
 }
 
 impl Venue for Okx {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(unknown_telemetry::project)
     }
@@ -955,6 +960,10 @@ impl Venue for Okx {
         release: &safe_cex_engine::request_context::HttpRelease,
     ) -> Result<(), safe_cex_engine::VenueError> {
         self.trailing_release_veto(store, pending, release)
+    }
+    /// `orders-algo` and `algo-advance`, its stop orders, are Business channels.
+    fn business_carries_orders() -> bool {
+        true
     }
     fn managed_sockets() -> bool {
         true

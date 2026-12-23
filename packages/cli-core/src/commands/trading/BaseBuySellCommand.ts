@@ -3,6 +3,7 @@ import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { releaseUnsentCliOrders } from '../../order/enforcedRisk/gate';
 import { prepareCliOrders } from '../../order/prepareCliOrder';
+import { BUY_SELL_MODIFIERS } from '../../order/orderTokens';
 import { OrderSide, OrderTimeInForce, OrderType, PlaceOrderOpts, PositionSide } from '@tealstreet/safe-cex/src/types';
 
 /** The Rust engine's `REDUCE_ONLY_LEGS_REFUSAL` (sdk-rs/engine/src/model.rs), word for word. */
@@ -32,7 +33,7 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
       return this.error('Exchange does not support placing orders');
     }
 
-    this.assertUnambiguousOrderModifiers(ctx, 1, ['reduce', 'po', 'best', 'at', 'stop', 'tp'], {
+    this.assertUnambiguousOrderModifiers(ctx, 1, BUY_SELL_MODIFIERS, {
       at: 1,
       stop: 1,
       tp: 1,
@@ -126,7 +127,7 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
     const exchange = ctx.exchange;
     if (!exchange) return undefined;
     const args = this.getRawArgs(ctx);
-    const KEYWORDS = new Set(['reduce', 'po', 'best', 'at', 'stop', 'tp']);
+    const KEYWORDS = new Set<string>(BUY_SELL_MODIFIERS);
     for (let i = 1; i < args.length; i++) {
       const tok = args[i];
       if (!tok) continue;

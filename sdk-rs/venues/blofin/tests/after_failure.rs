@@ -133,7 +133,7 @@ fn ordinary_batches_stop_on_a_failure_message_even_with_accepted_native_ids() {
         let rows: Vec<_> = (100..120)
             .map(|id| json!({"orderId":id.to_string(),"code":"0","msg":msg}))
             .collect();
-        h.respond(request, &json!({"code":"0","data":rows}).to_string());
+        h.respond_batch(request, &json!({"code":"0","data":rows}).to_string());
         assert!(!h.failures.is_empty(), "{TS}:2254");
         assert_eq!(writes(&h), ["batch-orders"]);
         let elements = h.failures.last().unwrap().elements.as_ref().unwrap();
@@ -168,11 +168,86 @@ fn protective_children_continue_after_a_row_refusal_but_stop_on_envelope_failure
         if envelope == "0" {
             pause(&mut h, 350);
             assert_eq!(writes(&h), ["order-tpsl", "order-tpsl"]);
+            // The refused child still fails the command once the rest are sent (TEAL-954).
+            let request = h.take("order-tpsl");
+            h.accept_tpsl(request, "92");
+            let [error] = h.failures.as_slice() else {
+                panic!("expected one terminal failure: {:?}", h.failures);
+            };
+            assert!(error.message.contains("refused"), "{}", error.message);
         } else {
             assert_eq!(writes(&h), ["order-tpsl"]);
             assert!(!h.failures.is_empty());
         }
     }
+}
+
+#[test]
+fn duplicate_whole_position_stop_does_not_hide_an_accepted_child() {
+    use safe_cex_engine::write_plan::ElementResult;
+
+    let mut h = setup(5);
+    place(
+        &mut h,
+        json!([
+            {"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":1,"price":55000},
+            {"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":54000}
+        ]),
+    );
+    let request = h.take("order-tpsl");
+    h.accept_tpsl(request, "100");
+    pause(&mut h, 350);
+    h.reply(
+        "order-tpsl",
+        r#"{"code":"102114","msg":"TP/SL orders for the entire position are already set.","data":null}"#,
+    );
+
+    let [error] = h.failures.as_slice() else {
+        panic!("expected one terminal failure: {:?}", h.failures);
+    };
+    assert_eq!(error.partial.as_ref().unwrap().order_ids, ["100"]);
+    let elements = error.elements.as_deref().unwrap();
+    assert_eq!(elements.len(), 2);
+    assert!(matches!(
+        &elements[0].result,
+        ElementResult::Placed { order_ids } if order_ids == &["100"]
+    ));
+    assert!(matches!(
+        &elements[1].result,
+        ElementResult::NotSent { error: Some(error) } if error.venue_code.as_deref() == Some("102114")
+    ));
+    assert_ne!(error.outcome, Some(Outcome::NotSent));
+}
+
+#[test]
+fn contradictory_duplicate_stop_acknowledges_only_the_confirmed_child() {
+    let mut h = setup(5);
+    place(
+        &mut h,
+        json!([
+            {"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":1,"price":55000},
+            {"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":54000}
+        ]),
+    );
+    let request = h.take("order-tpsl");
+    h.accept_tpsl(request, "100");
+    pause(&mut h, 350);
+    h.reply(
+        "order-tpsl",
+        r#"{"code":"102114","data":{"tpslId":"123","code":"0"}}"#,
+    );
+    assert_unknown_halt(&mut h, &["order-tpsl", "order-tpsl"], 1, &["100".into()]);
+
+    h.handle(
+        h.now,
+        Event::Command(Command::CancelOrders {
+            command: 8,
+            ids: vec!["123".into()],
+        }),
+    );
+    h.collect();
+    assert_eq!(writes(&h), ["order-tpsl", "order-tpsl"]);
+    assert_eq!(h.failures.last().unwrap().outcome, Some(Outcome::NotSent));
 }
 
 /// A plain limit's price move and resize are native amend-order edits, so the
@@ -245,9 +320,9 @@ fn seed_siblings(h: &mut Harness) {
 }
 
 #[test]
-fn sibling_compensation_continues_after_an_ignored_cancel_row_refusal() {
-    // TS:1410-1436/2488-2510: failed row under envelope 0 still reaches preserveOrder.
-    // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: blofin | compensating-sibling re-place
+fn sibling_put_back_is_skipped_after_a_refused_cancel_row() {
+    // TEAL-892: TS:1410-1436/2488-2510 still reaches preserveOrder after a refused row under
+    // envelope 0, duplicating the stop that still rests. The put-back is skipped instead.
     for envelope in ["0", "1"] {
         let mut h = setup(5);
         seed_siblings(&mut h);
@@ -269,19 +344,222 @@ fn sibling_compensation_continues_after_an_ignored_cancel_row_refusal() {
             &json!({"code":envelope,"data":[{"tpslId":"91","code":"102014","msg":"refused"}]})
                 .to_string(),
         );
-        if envelope == "0" {
-            pause(&mut h, 1000);
-            let request = h.take("order-tpsl");
-            let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-            assert!(body.get("tpTriggerPrice").is_none());
-            assert_eq!(body["slTriggerPrice"], "55000");
-            assert_eq!(body["slTriggerPriceType"], "mark");
-            assert_eq!(writes(&h), ["amend-tpsl", "cancel-tpsl", "order-tpsl"]);
-        } else {
-            assert_eq!(writes(&h), ["amend-tpsl", "cancel-tpsl"]);
-            assert!(!h.failures.is_empty());
-        }
+        assert_eq!(writes(&h), ["amend-tpsl", "cancel-tpsl"]);
+        assert_eq!(h.failures.len(), 1);
     }
+}
+
+#[test]
+fn refused_cancel_row_skips_only_its_own_put_back() {
+    // TEAL-892: a refused cancel-tpsl row leaves that TP/SL order resting, so putting its
+    // kept leg back would duplicate protection. A confirmed row's kept leg still goes back.
+    use safe_cex_engine::write_plan::ElementResult;
+    let mut h = setup(5);
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[
+        {"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark","state":"live"},
+        {"instId":"BTC-USDT","tpslId":"92","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"66000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"56000","slOrderPrice":"-1","slTriggerPriceType":"mark","state":"live"}
+    ]}"#);
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["91__take_profit".into(), "92__take_profit".into()],
+        }),
+    );
+    h.collect();
+    h.reply(
+        "cancel-tpsl",
+        r#"{"code":"0","data":[{"tpslId":"91","code":"102014","msg":"refused"},{"tpslId":"92","code":"0","msg":"success"}]}"#,
+    );
+    pause(&mut h, 1000);
+    let request = h.take("order-tpsl");
+    let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["slTriggerPrice"], "56000");
+    h.accept_tpsl(request, "300");
+    assert_eq!(writes(&h), ["cancel-tpsl", "order-tpsl"]);
+    let error = h.failures.last().expect("the refused cancel is reported");
+    assert!(error.message.contains("still open"), "{}", error.message);
+    let elements = error.elements.as_ref().unwrap();
+    assert!(
+        elements
+            .iter()
+            .any(|row| matches!(row.result, ElementResult::NotSent { .. })),
+        "{elements:?}"
+    );
+}
+
+#[test]
+fn a_skipped_put_back_is_named_unsent_when_a_later_chunk_is_refused() {
+    // TEAL-892: the dropped put-back never left, so the account must not say BloFin refused it.
+    let mut h = setup(5);
+    let rows: Vec<_> = (100..111).map(|id| {
+        json!({"instId":"BTC-USDT","tpslId":id.to_string(),"side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark","state":"live"})
+    }).collect();
+    h.ws(&json!({"arg":{"channel":"orders-algo"},"data":rows}).to_string());
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: (100..111).map(|id| format!("{id}__take_profit")).collect(),
+        }),
+    );
+    h.collect();
+    let rows: Vec<_> = (100..110)
+        .map(|id| json!({"tpslId":id.to_string(),"code":if id == 100 {"102014"} else {"0"},"msg":"refused"}))
+        .collect();
+    h.reply("cancel-tpsl", &json!({"code":"0","data":rows}).to_string());
+    for id in 0..9 {
+        pause(&mut h, if id == 0 { 1000 } else { 350 });
+        let request = h.take("order-tpsl");
+        h.accept_tpsl(request, 300 + id);
+    }
+    pause(&mut h, 350);
+    h.reply(
+        "cancel-tpsl",
+        r#"{"code":"1","data":[{"tpslId":"110","code":"102014","msg":"refused"}]}"#,
+    );
+    let message = &h.failures.last().unwrap().message;
+    assert!(
+        message.contains("were not sent: BloFin didn’t cancel TP/SL order 100"),
+        "{message}"
+    );
+    assert!(!message.contains("BloFin refused the orders"), "{message}");
+}
+
+#[test]
+fn a_skipped_put_back_keeps_an_earlier_chunks_refusal_in_the_message() {
+    // TEAL-892: the ending gives every refusal's reason, not only the skipped put-back's.
+    let mut h = setup(5);
+    let rows: Vec<_> = (100..111).map(|id| {
+        let mut row = json!({"instId":"BTC-USDT","tpslId":id.to_string(),"side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","state":"live"});
+        if id == 110 {
+            row["slTriggerPrice"] = json!("55000");
+            row["slOrderPrice"] = json!("-1");
+            row["slTriggerPriceType"] = json!("mark");
+        }
+        row
+    }).collect();
+    h.ws(&json!({"arg":{"channel":"orders-algo"},"data":rows}).to_string());
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: (100..111).map(|id| format!("{id}__take_profit")).collect(),
+        }),
+    );
+    h.collect();
+    let rows: Vec<_> = (100..110)
+        .map(|id| json!({"tpslId":id.to_string(),"code":if id == 100 {"102014"} else {"0"},"msg":"first reason"}))
+        .collect();
+    h.reply("cancel-tpsl", &json!({"code":"0","data":rows}).to_string());
+    pause(&mut h, 1000);
+    h.reply(
+        "cancel-tpsl",
+        r#"{"code":"0","data":[{"tpslId":"110","code":"102014","msg":"second reason"}]}"#,
+    );
+    assert_eq!(writes(&h), ["cancel-tpsl", "cancel-tpsl"]);
+    assert_eq!(h.failures.len(), 1);
+    let message = &h.failures[0].message;
+    assert!(message.contains("first reason"), "{message}");
+    assert!(
+        message.contains("BloFin didn’t cancel TP/SL order 110 (second reason)"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_skipped_put_back_ends_cleanly_after_an_oversized_accepted_id() {
+    // TEAL-892: an accepted id over the engine's field budget leaves the last call unsealable.
+    let mut h = setup(5);
+    let rows: Vec<_> = [91, 92].into_iter().map(|id| {
+        json!({"instId":"BTC-USDT","tpslId":id.to_string(),"side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark","state":"live"})
+    }).collect();
+    h.ws(&json!({"arg":{"channel":"orders-algo"},"data":rows}).to_string());
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["91__take_profit".into(), "92__take_profit".into()],
+        }),
+    );
+    h.collect();
+    h.reply(
+        "cancel-tpsl",
+        r#"{"code":"0","data":[{"tpslId":"91","code":"102014","msg":"refused"},{"tpslId":"92","code":"0","msg":"success"}]}"#,
+    );
+    pause(&mut h, 1000);
+    let request = h.take("order-tpsl");
+    h.accept_tpsl(request, "3".repeat(1025));
+    assert_eq!(writes(&h), ["cancel-tpsl", "order-tpsl"]);
+    assert_eq!(h.failures.len(), 1);
+}
+
+#[test]
+fn a_put_back_still_goes_when_the_read_back_shows_its_leg_gone() {
+    // TEAL-892: the amend landed but BloFin no longer lists the stop, so a refused cancel does
+    // not prove it rests. As on master the stop goes back: a duplicate beats no stop.
+    for listed in [
+        json!([]),
+        json!([{"tpslId":"91","tpTriggerPrice":"65000","slTriggerPrice":""}]),
+    ] {
+        let mut h = setup(5);
+        seed_siblings(&mut h);
+        h.handle(
+            1.0,
+            Event::Command(Command::CancelOrders {
+                command: 7,
+                ids: vec!["91__take_profit".into()],
+            }),
+        );
+        h.collect();
+        h.reply(
+            "amend-tpsl",
+            r#"{"code":"0","msg":"success","data":{"tpslId":"91","code":"0"}}"#,
+        );
+        h.reply(
+            "orders-tpsl-pending",
+            &json!({"code":"0","data":listed}).to_string(),
+        );
+        h.reply(
+            "cancel-tpsl",
+            r#"{"code":"0","data":[{"tpslId":"91","code":"102014","msg":"refused"}]}"#,
+        );
+        pause(&mut h, 1000);
+        let request = h.take("order-tpsl");
+        let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["slTriggerPrice"], "55000");
+        h.accept_tpsl(request, "300");
+        assert_eq!(writes(&h), ["amend-tpsl", "cancel-tpsl", "order-tpsl"]);
+        assert!(h.failures.is_empty(), "{:?}", h.failures);
+    }
+}
+
+#[test]
+fn a_contradictory_cancel_reply_never_says_the_order_is_still_open() {
+    // TEAL-892: a reply that misses a row proves nothing, so its refused row does not either.
+    let mut h = setup(5);
+    let rows: Vec<_> = [91, 92].into_iter().map(|id| {
+        json!({"instId":"BTC-USDT","tpslId":id.to_string(),"side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark","state":"live"})
+    }).collect();
+    h.ws(&json!({"arg":{"channel":"orders-algo"},"data":rows}).to_string());
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["91__take_profit".into(), "92__take_profit".into()],
+        }),
+    );
+    h.collect();
+    h.reply(
+        "cancel-tpsl",
+        r#"{"code":"0","data":[{"tpslId":"91","code":"102014","msg":"refused"}]}"#,
+    );
+    assert_eq!(writes(&h), ["cancel-tpsl"]);
+    assert_eq!(h.failures.len(), 1);
+    let error = &h.failures[0];
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    let told = format!("{} {:?}", error.message, error.elements);
+    assert!(!told.contains("still open"), "{told}");
 }
 
 fn seed_trigger(h: &mut Harness, reference: &str) {
@@ -469,7 +747,7 @@ fn unknown_normal_batch(h: &mut Harness, code: &str, message: Option<Value>) {
     if let Some(message) = message {
         rows[19]["msg"] = message;
     }
-    h.respond(request, &json!({"code":"0","data":rows}).to_string());
+    h.respond_batch(request, &json!({"code":"0","data":rows}).to_string());
 }
 
 #[test]
@@ -509,16 +787,215 @@ fn grouped_batches_stop_after_an_unknown_row() {
 }
 
 #[test]
+fn partial_batch_keeps_a_confirmed_row_beside_an_unusable_id() {
+    for unusable_id in [json!("0"), json!(""), json!(" "), Value::Null] {
+        let mut h = setup(5);
+        place(&mut h, json!([normal(1), normal(1)]));
+        let request = h.take("batch-orders");
+        let payload: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        let response = json!({"code":"2","msg":"partially succeeded","data":[
+            {"orderId":unusable_id,"clientOrderId":payload[1]["clientOrderId"],"code":"0"},
+            {"orderId":"50711","clientOrderId":payload[0]["clientOrderId"],"code":"0"}
+        ]});
+        h.respond(request, &response.to_string());
+        assert_unknown_halt(&mut h, &["batch-orders"], 1, &["50711".into()]);
+    }
+}
+
+#[test]
+fn batch_rows_are_attributed_only_by_exact_client_echo() {
+    use safe_cex_engine::write_plan::ElementResult;
+
+    enum Expected {
+        Placed(&'static str),
+        Refused,
+        Unknown,
+    }
+    use Expected::*;
+
+    let a = (Some(0), "50711", "0");
+    let b = (Some(1), "50712", "0");
+    let refusal = (Some(1), "0", "102014");
+    let foreign_refusal = (Some(99), "0", "102014");
+    let no_echo = (None, "50711", "0");
+    let foreign = (Some(99), "50713", "0");
+
+    for (shape, envelope, rows, expected, uncertain) in [
+        (
+            "reordered",
+            "0",
+            vec![b, a],
+            vec![Placed(a.1), Placed(b.1)],
+            false,
+        ),
+        (
+            "mismatched echo",
+            "0",
+            vec![a, (Some(99), "50712", "0")],
+            vec![Placed(a.1), Unknown],
+            true,
+        ),
+        (
+            "short",
+            "0",
+            vec![a],
+            vec![Placed(a.1), Unknown, Unknown],
+            true,
+        ),
+        (
+            "short partial",
+            "2",
+            vec![refusal, a],
+            vec![Placed(a.1), Refused, Unknown],
+            true,
+        ),
+        (
+            "no echo before matched",
+            "2",
+            vec![no_echo, a],
+            vec![Placed(a.1), Unknown],
+            true,
+        ),
+        (
+            "no echo after matched",
+            "2",
+            vec![a, no_echo],
+            vec![Placed(a.1), Unknown],
+            true,
+        ),
+        (
+            "no echoes",
+            "0",
+            vec![no_echo, (None, "50712", "0")],
+            vec![Unknown, Unknown],
+            true,
+        ),
+        (
+            "surplus refusal",
+            "2",
+            vec![foreign_refusal, b, a],
+            vec![Placed(a.1), Placed(b.1)],
+            true,
+        ),
+        (
+            "surplus acceptance without echo",
+            "0",
+            vec![b, (None, "50713", "0"), a],
+            vec![Placed(a.1), Placed(b.1)],
+            true,
+        ),
+        (
+            "surplus foreign acceptance",
+            "0",
+            vec![a, b, foreign],
+            vec![Placed(a.1), Placed(b.1)],
+            true,
+        ),
+        (
+            "identical ack with unusable sibling",
+            "0",
+            vec![a, a, (b.0, "0", "0")],
+            vec![Placed(a.1), Unknown],
+            true,
+        ),
+        (
+            "identical ack with confirmed sibling",
+            "0",
+            vec![b, a, a],
+            vec![Placed(a.1), Placed(b.1)],
+            false,
+        ),
+        (
+            "conflicting acks",
+            "0",
+            vec![(a.0, "50713", "0"), b, a],
+            vec![Unknown, Placed(b.1)],
+            true,
+        ),
+    ] {
+        let mut h = setup(5);
+        let mut orders = vec![normal(1); expected.len()];
+        if uncertain {
+            orders.push(json!({"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":55000}));
+        }
+        place(&mut h, json!(orders));
+        let request = h.take("batch-orders");
+        let payload: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        let rows: Vec<_> = rows
+            .into_iter()
+            .map(|(client, id, code)| {
+                let mut row = json!({"orderId":id,"code":code});
+                if let Some(index) = client {
+                    row["clientOrderId"] = payload
+                        .get(index)
+                        .map_or_else(|| json!("Foreign"), |sent| sent["clientOrderId"].clone());
+                }
+                row
+            })
+            .collect();
+        h.respond(request, &json!({"code":envelope,"data":rows}).to_string());
+        let expected_ids: Vec<_> = expected
+            .iter()
+            .filter_map(|result| match result {
+                Placed(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(writes(&h), ["batch-orders"], "{shape}");
+        if !uncertain {
+            assert!(h.failures.is_empty(), "{shape}: {:?}", h.failures);
+            assert!(
+                h.actions.iter().any(|action| matches!(action,
+                    Action::Notice(safe_cex_engine::Notice::CommandDone { command: 7, result })
+                        if serde_json::from_str::<Vec<&str>>(result.as_str())
+                            .is_ok_and(|ids| ids == expected_ids)
+                )),
+                "{shape}"
+            );
+            continue;
+        }
+        let [error] = h.failures.as_slice() else {
+            panic!("{shape}: expected one terminal failure");
+        };
+        assert_eq!(error.outcome, Some(Outcome::Unknown), "{shape}");
+        let ids = error
+            .partial
+            .as_ref()
+            .map_or(&[][..], |p| p.order_ids.as_slice());
+        assert_eq!(ids, expected_ids, "{shape}");
+        let elements = error.elements.as_deref().unwrap();
+        assert_eq!(elements.len(), expected.len() + 1, "{shape}");
+        for (element, expectation) in elements.iter().zip(expected) {
+            assert!(
+                match (&element.result, expectation) {
+                    (ElementResult::Placed { order_ids }, Placed(id)) => order_ids == &[id],
+                    (ElementResult::NotSent { error: Some(error) }, Refused) =>
+                        error.venue_code.as_deref() == Some("102014"),
+                    (ElementResult::Unknown { .. }, Unknown) => true,
+                    _ => false,
+                },
+                "{shape}: {element:?}"
+            );
+        }
+        assert!(
+            matches!(
+                elements.last().unwrap().result,
+                ElementResult::NotSent { error: None }
+            ),
+            "{shape}"
+        );
+    }
+}
+
+#[test]
 fn protective_children_stop_after_an_unknown_row() {
     // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at packages/safe-cex/src/__tests__/reference/blofin/blofin.exchange.ts:2295-2315.
     let mut h = setup(5);
     let child =
         json!({"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":1,"price":55000});
     place(&mut h, json!([child, child, child]));
-    h.reply(
-        "order-tpsl",
-        r#"{"code":"0","data":{"tpslId":"100","code":"0"}}"#,
-    );
+    let request = h.take("order-tpsl");
+    h.accept_tpsl(request, "100");
     pause(&mut h, 350);
     h.reply(
         "order-tpsl",
@@ -688,7 +1165,7 @@ fn native_metadata_path_stops_before_protection_after_unknown() {
         &mut h,
         json!([normal(1), {"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":55000}]),
     );
-    h.reply("batch-orders", r#"{"code":"0","data":[{"code":"103013"}]}"#);
+    h.reply_batch(r#"{"code":"0","data":[{"code":"103013"}]}"#);
     assert_unknown_halt(&mut h, &["batch-orders"], 0, &[]);
 }
 

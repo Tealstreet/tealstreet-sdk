@@ -6,7 +6,7 @@ import type { FrameCandle } from './candleFrames';
 
 import { dequal } from 'dequal';
 
-import { LOADED_FLAG, NativeSectionState, TICKER_FIELDS } from '@tealstreet/safe-cex-wasm/wire';
+import { LOADED_FLAG, NativeSectionState, SECTION, TICKER_FIELDS } from '@tealstreet/safe-cex-wasm/wire';
 import { initialStoreData } from '../generated/StoreData';
 import { readBalanceFrame } from './balanceFrames';
 import { BookFrames } from './bookFrames';
@@ -14,7 +14,7 @@ import { readCandleFrame } from './candleFrames';
 import { readFillFrame } from './fillFrames';
 import { readMarketFrame } from './marketFrames';
 import { readNativeDerivedSections } from './nativeDerivedFrames';
-import { readManagedOrderFrame, readOrderFrame } from './orderFrames';
+import { OrderFrameReader } from './orderFrames';
 import { readPositionFrame } from './positionFrames';
 import { readStoreSettings, readStoreStatus } from './storeFrames';
 import { readTickerDeltaFrame, readTickerFrame, readTickerObservationFrame } from './tickerFrames';
@@ -44,6 +44,8 @@ function indexRows<T extends { symbol: string; id: string }>(
 
 // Recent frame stamps estimate the source clock's offset from this realm's.
 const SOURCE_CLOCK_SAMPLES = 20;
+
+class FrameStoreObserverError extends AggregateError {}
 
 export class FrameApplyError extends Error {
   constructor(
@@ -210,10 +212,57 @@ export class FrameStore {
   private appliedSections = 0;
   private statusLoaded = initialStoreData.loaded;
   private managedOrders: NonNullable<ReturnType<Frame['managedOrders']>> = {};
+  /** Decoded order rows kept across frames; unchanged rows keep their identity (TEAL-388). */
+  private readonly orderRows = new OrderFrameReader();
   /** What revision-2 native-section patches apply to (TEAL-406); every snapshot resets it. */
   private readonly nativeSections = new NativeSectionState();
   /** The source's ORDERS_READ covers, committed with the ORDERS rows beside them. */
   private ordersRead: OrdersRead | undefined;
+  private causalOrdersRead: ReturnType<Frame['ordersReadTokens']> | undefined;
+  private ordersProofNeedsSnapshot = false;
+  private ordersProofUpdates = 0;
+
+  /** Hold proof until all synchronous consumers have accepted the frame. */
+  withOrdersReadProof(update: () => boolean): boolean {
+    this.ordersProofUpdates++;
+    let accepted = false;
+    try {
+      accepted = update();
+      return accepted;
+    } catch (error) {
+      accepted = error instanceof FrameStoreObserverError;
+      throw error;
+    } finally {
+      this.ordersProofUpdates--;
+      if (!accepted) this.invalidateOrdersReadProof();
+    }
+  }
+
+  get needsOrdersProofSnapshot(): boolean {
+    return this.ordersProofNeedsSnapshot;
+  }
+
+  /** Withdraw causal proof when the source stream loses its baseline. */
+  invalidateOrdersReadProof(): void {
+    this.causalOrdersRead = undefined;
+    this.ordersProofNeedsSnapshot = true;
+  }
+
+  /** Token covering the accepted orders for this symbol (empty string for the account). */
+  ordersReadToken(symbol: string): string | undefined {
+    if (this.needsSnapshot || this.ordersProofUpdates > 0) return undefined;
+    return this.causalOrdersRead?.find((cover) => cover.account || cover.symbols.has(symbol))?.token;
+  }
+  /** Whether the requested token proves coverage for this symbol. */
+  hasOrdersReadCover(symbol: string, requested: string): boolean {
+    if (this.needsSnapshot || this.ordersProofUpdates > 0) return false;
+    return (
+      this.causalOrdersRead?.some(({ account, symbols, token }) =>
+        token === requested && (account || symbols.has(symbol)),
+      ) ?? false
+    );
+  }
+
   /** (frame stamp - arrival) per frame: transit only delays, so the largest is closest. */
   private readonly sourceClockSamples = new Float64Array(SOURCE_CLOCK_SAMPLES).fill(Number.NaN);
   private sourceClockNext = 0;
@@ -268,7 +317,7 @@ export class FrameStore {
         errors.push(error);
       }
     }
-    if (errors.length) throw new AggregateError(errors, 'FrameStore observation subscriber failed');
+    if (errors.length) throw new FrameStoreObserverError(errors, 'FrameStore observation subscriber failed');
   }
 
   private readonly sectionVersions: Partial<Record<FrameSection, number>> = {};
@@ -394,7 +443,7 @@ export class FrameStore {
       this.notifying = false;
     }
     if (errors.length)
-      throw new AggregateError(
+      throw new FrameStoreObserverError(
         observationError ? [observationError, ...errors] : errors,
         'FrameStore subscriber failed',
       );
@@ -404,8 +453,11 @@ export class FrameStore {
 
   /** A transport snapshot establishes a new sequence domain; gaps refuse deltas. */
   ingest(frame: Frame, { snapshot = false, seq }: { snapshot?: boolean; seq?: number } = {}): void {
-    if (seq !== undefined && (!Number.isSafeInteger(seq) || seq < 0))
+    if (seq !== undefined && (!Number.isSafeInteger(seq) || seq < 0)) {
+      this.needsSnapshot = true;
+      this.invalidateOrdersReadProof();
       throw new FrameApplyError('Invalid frame sequence');
+    }
     if (
       !snapshot &&
       (this.needsSnapshot || (seq !== undefined && this.sequence !== undefined && seq !== this.sequence + 1))
@@ -431,6 +483,8 @@ export class FrameStore {
 
   reset(): void {
     this.ordersRead = undefined;
+    this.causalOrdersRead = undefined;
+    this.ordersProofNeedsSnapshot = false;
     this.nativeSections.reset();
     this.sourceClockSamples.fill(Number.NaN);
     this.sequence = undefined;
@@ -438,6 +492,7 @@ export class FrameStore {
     this.appliedSections = 0;
     this.statusLoaded = initialStoreData.loaded;
     this.managedOrders = {};
+    this.orderRows.clear();
     this.marketSymbols = [];
     this.marketIds = [];
     this.marketsNeedSnapshot = false;
@@ -504,8 +559,25 @@ export class FrameStore {
 
   /** Forwarding workers skip book reconstruction before transferring the frame. */
   apply(frame: Frame, applyBooks = true, snapshot = false): void {
-    if (this.needsSnapshot) throw new FrameApplyError('Frame sequence gap requires snapshot');
-    if (snapshot) this.nativeSections.reset();
+    this.withOrdersReadProof(() => {
+      this.applyFrame(frame, applyBooks, snapshot);
+      return true;
+    });
+  }
+
+  private applyFrame(frame: Frame, applyBooks: boolean, snapshot: boolean): void {
+    if (this.needsSnapshot && !snapshot) throw new FrameApplyError('Frame sequence gap requires snapshot');
+    let accountRead: boolean | undefined;
+    try {
+      accountRead = frame.accountRead?.();
+    } catch (error) {
+      this.invalidateOrdersReadProof();
+      throw new FrameApplyError(String(error));
+    }
+    if (snapshot) {
+      this.needsSnapshot = false;
+      this.nativeSections.reset();
+    }
     const clockSample = frame.time - Date.now();
     if (frame.time > 0 && Number.isFinite(clockSample)) {
       this.sourceClockSamples[this.sourceClockNext] = clockSample;
@@ -513,6 +585,7 @@ export class FrameStore {
     }
     // A writer with covers sends them beside every ORDERS; ORDERS without them clears.
     let ordersRead = snapshot ? undefined : this.ordersRead;
+    let causalOrdersRead = snapshot || frame.first?.(SECTION.ORDERS) ? undefined : this.causalOrdersRead;
     const update: { -readonly [K in keyof StoreData]?: StoreData[K] } = snapshot
       ? { ...initialStoreData, positionSettings: this.positionSettings }
       : {};
@@ -613,12 +686,13 @@ export class FrameStore {
       const ownership = frame.managedOrders?.(this.nativeSections);
       if (ownership !== undefined) this.managedOrders = ownership;
       if (marketsFailed) return;
-      const rows = readOrderFrame(frame, this.data, update.markets);
+      const rows = this.orderRows.read(frame, this.data, update.markets);
       if (rows || ownership !== undefined) {
-        update.orders = readManagedOrderFrame(rows ?? this.orders, this.managedOrders);
+        update.orders = this.orderRows.tag(rows ?? this.orders, this.managedOrders);
         if (rows) {
           accepted |= LOADED_FLAG.ORDERS;
           ordersRead = frame.ordersRead?.();
+          causalOrdersRead = frame.ordersReadTokens?.();
         }
       }
     }, LOADED_FLAG.ORDERS);
@@ -726,6 +800,9 @@ export class FrameStore {
     this.marketSymbols = symbols;
     this.marketIds = ids;
     this.ordersRead = ordersRead;
+    if (errors.length) this.invalidateOrdersReadProof();
+    else if (snapshot) this.ordersProofNeedsSnapshot = false;
+    this.causalOrdersRead = this.ordersProofNeedsSnapshot ? undefined : causalOrdersRead;
     // Install proof before notifying startup waiters. Empty validated tables
     // count; rejected sections leave independent accepted peers usable.
     if (accepted & LOADED_FLAG.MARKETS) this.recovery.acceptMarketSnapshot();
@@ -741,6 +818,9 @@ export class FrameStore {
       ...(this.statusLoaded.positions && this.statusLoaded.positionsComplete === true && this.hasAccountState
         ? { positionsComplete: true }
         : {}),
+      ...(this.statusLoaded.orders && this.statusLoaded.ordersStale === true && this.hasAccountState
+        ? { ordersStale: true }
+        : {}),
     };
 
     let changed = false;
@@ -752,7 +832,7 @@ export class FrameStore {
     // pending stream frame still owns order/position freshness when it arrives.
     if (changed) {
       try {
-        this.publish(update, snapshot || frame.accountRead?.());
+        this.publish(update, snapshot || accountRead);
       } catch (error) {
         if (!errors.length) throw error;
         errors.push(error);
@@ -770,6 +850,7 @@ export class FrameStore {
   }
 
   invalidateMarketIdentity(): void {
+    this.invalidateOrdersReadProof();
     this.appliedSections &= ~(LOADED_FLAG.MARKETS | LOADED_FLAG.ORDERS | LOADED_FLAG.POSITIONS | LOADED_FLAG.TICKERS);
     this.marketsNeedSnapshot = true;
     this.bookFrames.clear();

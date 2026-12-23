@@ -43,6 +43,10 @@ pub struct InitPayload {
     /// every join rather than once per user. Connection-local, like `resume`.
     #[serde(default, skip_serializing)]
     pub server_notices_per_device: Option<bool>,
+    /// TEAL-838: this client stands its Auto SL maintainer down while the resident advertises
+    /// `autoStopWriter: "resident"`, so it does not count as a writer (§15.1). Connection-local.
+    #[serde(default, skip_serializing)]
+    pub auto_stop_stands_down: Option<bool>,
     /// The previous socket's in-band `resumeProof`; the URL's resume id alone is not enough.
     #[serde(default, skip_serializing)]
     pub resume_proof: Option<String>,
@@ -113,6 +117,14 @@ pub struct InitPayload {
     /// Diagnostics only; excluded from the init fingerprint.
     #[serde(skip_serializing)]
     pub verbose: Option<bool>,
+}
+
+impl InitPayload {
+    /// Drops the client's own choice of broker or builder, leaving the server's defaults.
+    pub(crate) fn drop_client_broker(&mut self) {
+        self.hyperliquid_builder = None;
+        self.okx_broker_id = None;
+    }
 }
 
 impl std::fmt::Debug for InitPayload {
@@ -625,8 +637,11 @@ impl AccountSigningMode {
 /// An attachment acknowledgement, never a requested-mode or pending-proof hint.
 /// A Delegated one also says whether a Cosigned choice would return the account in
 /// place with its algos running (`returnsInPlace`, AGT-383) or release and rebuild it.
+/// `accountDigest` is the account's host-notify digest, the id realtime events name it
+/// by (REALTIME_EVENTS_v1 §6.1, the Phase 0 account join); clients keep it with the account.
 pub fn account_signing_mode(
     account_name: &str,
+    account_digest: &str,
     requested: AccountSigningMode,
     actual: AccountSigningMode,
     returns_in_place: bool,
@@ -638,6 +653,16 @@ pub fn account_signing_mode(
         "attached": true,
         "reason": if requested == actual { "requested" } else { "delegated-enabled-elsewhere" },
     });
+    // The join's fields are the events crate's `AccountJoinV1`, so web and
+    // mobile read them through its generated type (REALTIME_EVENTS_v1 §6.1).
+    let join = tealstreet_events::v1::AccountJoinV1 {
+        account_digest: account_digest.to_owned(),
+    };
+    if let (Some(data), Ok(Value::Object(join))) =
+        (data.as_object_mut(), serde_json::to_value(join))
+    {
+        data.extend(join);
+    }
     if actual == AccountSigningMode::Delegated {
         data["returnsInPlace"] = returns_in_place.into();
     }
@@ -682,6 +707,49 @@ pub fn delegated_released(account_name: &str) -> String {
                 "transient": false,
                 "requestedMode": AccountSigningMode::Delegated,
                 "residentMode": AccountSigningMode::Cosigned,
+                "attached": false,
+            }
+        ]),
+    )
+}
+
+/// Flowstack's users are offered COSIGNED only: their keys never reach this box.
+pub(crate) const DELEGATED_NOT_OFFERED: &str =
+    "Delegated is not available for this account. Connect it in Cosigned mode.";
+
+pub(crate) fn delegated_not_offered(account_name: &str) -> String {
+    msg(
+        account_name,
+        "error",
+        json!([
+            DELEGATED_NOT_OFFERED,
+            {
+                "forceToast": true,
+                "initRefused": true,
+                "kind": "admission",
+                "reason": "delegated_not_offered",
+                "transient": false,
+                "requestedMode": AccountSigningMode::Delegated,
+                "attached": false,
+            }
+        ]),
+    )
+}
+
+/// This user's app may not open accounts on the exchange the init names.
+pub(crate) fn exchange_not_offered(account_name: &str, message: &str) -> String {
+    msg(
+        account_name,
+        "error",
+        json!([
+            message,
+            {
+                "forceToast": true,
+                "initRefused": true,
+                "kind": "admission",
+                "reason": "exchange_not_offered",
+                "transient": false,
+                "outcome": "notSent",
                 "attached": false,
             }
         ]),
@@ -815,11 +883,22 @@ pub enum InitRefusalStage {
     KeyOffer,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct InitRefusalMetadata {
     pub error_kind: Option<safe_cex_engine::ErrorKind>,
     pub venue_code: Option<i64>,
+    pub venue_message: Option<String>,
     pub stage: Option<InitRefusalStage>,
+}
+
+impl std::fmt::Debug for InitRefusalMetadata {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InitRefusalMetadata")
+            .field("error_kind", &self.error_kind)
+            .field("venue_code", &self.venue_code)
+            .field("stage", &self.stage)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -831,6 +910,15 @@ pub(crate) enum ResidentRefusal {
     Box,
     #[serde(rename = "retained-replacement-unavailable")]
     Replacement,
+    /// Flowstack's users share one cap on this box, in either signing mode.
+    #[serde(rename = "flowstack-box-limit")]
+    FlowstackBox,
+    /// One Flowstack app's share of that cap.
+    #[serde(rename = "flowstack-app-limit")]
+    FlowstackApp,
+    /// One Flowstack user's share of their app's.
+    #[serde(rename = "flowstack-user-limit")]
+    FlowstackUser,
 }
 
 impl ResidentRefusal {
@@ -843,13 +931,38 @@ impl ResidentRefusal {
             Self::Replacement => {
                 "The retained account is unavailable for replacement. Check that it is disconnected"
             }
+            Self::FlowstackBox => {
+                "Flowstack's hosted account limit has been reached. Please try again shortly"
+            }
+            Self::FlowstackApp => {
+                "This app's hosted account limit has been reached. Please try again shortly"
+            }
+            Self::FlowstackUser => {
+                "Your hosted account limit for this app has been reached. Close an account to open another"
+            }
         }
     }
 
+    /// Capacity that frees up without a new choice by the user, so retrying later can succeed.
+    /// A Flowstack user's own closed accounts leave their share when their resume window ends.
+    pub(crate) fn transient(self) -> bool {
+        matches!(
+            self,
+            Self::Box | Self::FlowstackBox | Self::FlowstackApp | Self::FlowstackUser
+        )
+    }
+
     pub(crate) fn from_message(message: &str) -> Option<Self> {
-        [Self::User, Self::Box, Self::Replacement]
-            .into_iter()
-            .find(|reason| reason.message() == message)
+        [
+            Self::User,
+            Self::Box,
+            Self::Replacement,
+            Self::FlowstackBox,
+            Self::FlowstackApp,
+            Self::FlowstackUser,
+        ]
+        .into_iter()
+        .find(|reason| reason.message() == message)
     }
 }
 
@@ -858,7 +971,7 @@ pub(crate) fn init_resident_refused(name: &str, reason: ResidentRefusal) -> Stri
         "msg",
         json!({"op":"error", "accountName":name,
         "data":[reason.message(), {"forceToast":true, "initRefused":true, "kind":"admission",
-        "reason":reason, "transient": reason == ResidentRefusal::Box, "outcome":"notSent", "attached":false}]}),
+        "reason":reason, "transient": reason.transient(), "outcome":"notSent", "attached":false}]}),
     )
 }
 
@@ -880,6 +993,9 @@ pub fn init_unverified(
         .filter(|code| code.unsigned_abs() <= 9_007_199_254_740_991)
     {
         options["venue_code"] = json!(code);
+    }
+    if let Some(message) = metadata.venue_message {
+        options["venue_message"] = json!(message);
     }
     if let Some(stage) = metadata.stage {
         options["stage"] = json!(stage);
@@ -1179,6 +1295,7 @@ mod tests {
                 InitRefusalMetadata {
                     error_kind: Some(safe_cex_engine::ErrorKind::AuthInvalid),
                     venue_code: Some(-2015),
+                    venue_message: None,
                     stage: Some(InitRefusalStage::PrivateRead),
                 },
             ),
@@ -1235,6 +1352,7 @@ mod tests {
                 InitRefusalMetadata {
                     error_kind: Some(safe_cex_engine::ErrorKind::Network),
                     venue_code: Some(code),
+                    venue_message: None,
                     stage: Some(InitRefusalStage::ProbeTimeout),
                 },
             ))
@@ -1300,6 +1418,39 @@ mod tests {
     }
 }
 
+/// `KeyRefusedT0.reasonClass` restates this vocabulary for the events crate's
+/// self-contained gateway copy. Both directions are exhaustive, so a variant
+/// added on either side fails to compile, and a respelling fails here.
+#[cfg(test)]
+#[test]
+fn key_reason_classes_are_the_events_crates() {
+    use tealstreet_events::v1::KeyReasonClass as Theirs;
+    let forward = |ours: InitRefusalReasonClass| match ours {
+        InitRefusalReasonClass::KeyRejectedIpOrPermissions => Theirs::KeyRejectedIpOrPermissions,
+        InitRefusalReasonClass::KeyInvalid => Theirs::KeyInvalid,
+        InitRefusalReasonClass::VenueUnavailable => Theirs::VenueUnavailable,
+        InitRefusalReasonClass::Unknown => Theirs::Unknown,
+    };
+    let backward = |theirs: Theirs| match theirs {
+        Theirs::KeyRejectedIpOrPermissions => InitRefusalReasonClass::KeyRejectedIpOrPermissions,
+        Theirs::KeyInvalid => InitRefusalReasonClass::KeyInvalid,
+        Theirs::VenueUnavailable => InitRefusalReasonClass::VenueUnavailable,
+        Theirs::Unknown => InitRefusalReasonClass::Unknown,
+    };
+    for ours in [
+        InitRefusalReasonClass::KeyRejectedIpOrPermissions,
+        InitRefusalReasonClass::KeyInvalid,
+        InitRefusalReasonClass::VenueUnavailable,
+        InitRefusalReasonClass::Unknown,
+    ] {
+        assert_eq!(
+            serde_json::to_value(ours).unwrap(),
+            serde_json::to_value(forward(ours)).unwrap()
+        );
+        assert_eq!(backward(forward(ours)), ours);
+    }
+}
+
 #[cfg(test)]
 mod mode_state_tests {
     use super::*;
@@ -1308,7 +1459,13 @@ mod mode_state_tests {
     fn a_mode_confirmation_is_bound_to_the_attached_registration() {
         for requested in [AccountSigningMode::Cosigned, AccountSigningMode::Delegated] {
             let frame: Value = serde_json::from_str(&with_instance_id(
-                account_signing_mode("alias", requested, AccountSigningMode::Delegated, false),
+                account_signing_mode(
+                    "alias",
+                    "digest",
+                    requested,
+                    AccountSigningMode::Delegated,
+                    false,
+                ),
                 "current-registration",
             ))
             .unwrap();
@@ -1318,7 +1475,7 @@ mod mode_state_tests {
             assert_eq!(frame["d"]["instanceId"], "current-registration");
             assert_eq!(
                 frame["d"]["data"],
-                json!({"version":1,"requestedMode":requested,"actualMode":"delegated","attached":true,"reason":if requested == AccountSigningMode::Delegated {"requested"} else {"delegated-enabled-elsewhere"},"returnsInPlace":false})
+                json!({"version":1,"requestedMode":requested,"actualMode":"delegated","attached":true,"reason":if requested == AccountSigningMode::Delegated {"requested"} else {"delegated-enabled-elsewhere"},"accountDigest":"digest","returnsInPlace":false})
             );
         }
     }
@@ -1363,6 +1520,9 @@ mod resident_refusal_tests {
             ResidentRefusal::User,
             ResidentRefusal::Box,
             ResidentRefusal::Replacement,
+            ResidentRefusal::FlowstackBox,
+            ResidentRefusal::FlowstackApp,
+            ResidentRefusal::FlowstackUser,
         ] {
             let frame: Value =
                 serde_json::from_str(&init_resident_refused("account", reason)).unwrap();

@@ -432,6 +432,13 @@ source reports the edit in its frames.
 Trailing edits (cancel and re-place) are cancel and placement jobs, not edits,
 and ask for no census.
 
+An edit refused because its target already ended, and which changed nothing
+(51503 on `amend-order`, 51291 "The bot doesn't exist or has already stopped" on
+`amend-algos`, as a refused row or a whole-envelope refusal), is `Rejected` with
+`ErrorCause::OrderGone` and asks for the same census: the ended row's own frame
+may never come, so only that read takes it out of the book (TEALSTREET-NEXT-ENQ,
+F9N). Its message does not say the stop is unchanged.
+
 A leg join (placement) or leg deletion (cancel) through `amend-algos` is a
 placement or cancel job, but its ack is the same accepted-only ack (TEAL-231).
 It answers the command and moves no row: the deleted leg stays and the joined leg

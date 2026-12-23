@@ -19,6 +19,7 @@ export interface RunningExchange {
 export class ExchangeManager {
   private exchanges: Map<string, RunningExchange> = new Map();
   private healthMonitors: Map<string, ExchangeHealthMonitor> = new Map();
+  private readonly disabling = new Set<string>();
   private adapter: Pick<CLIPlatformAdapter, 'createExchange' | 'startExchange' | 'stopExchange' | 'updateAccount'>;
 
   constructor(
@@ -32,6 +33,12 @@ export class ExchangeManager {
 
   private key(name: string): string {
     return JSON.stringify([getStorageOwner(), name]);
+  }
+
+  assertCanConnect(accountName: string): void {
+    if (this.disabling.has(this.key(accountName))) {
+      throw new Error(`Account ${accountName} is still shutting down. Try again after cleanup finishes.`);
+    }
   }
 
   /**
@@ -113,6 +120,7 @@ export class ExchangeManager {
    * Returns the exchange instance
    */
   async enable(account: ExchangeAccountConfig): Promise<ExchangeLike> {
+    this.assertCanConnect(account.name);
     // Check if already connected
     const epoch = getStorageEpoch();
     const existing = this.get(account.name);
@@ -124,6 +132,7 @@ export class ExchangeManager {
       assertStorageSession(epoch);
       await this.adapter.startExchange(exchange);
       assertStorageSession(epoch);
+      this.assertCanConnect(account.name);
     } catch (error) {
       await this.adapter.stopExchange(exchange);
       throw error;
@@ -150,19 +159,23 @@ export class ExchangeManager {
    * Disable an account - stop the exchange and remove from tracking
    */
   async disable(accountName: string): Promise<void> {
-    const running = this.exchanges.get(this.key(accountName));
+    const key = this.key(accountName);
+    const running = this.exchanges.get(key);
     if (!running) {
       return;
     }
 
     const epoch = getStorageEpoch();
-    this.exchanges.delete(this.key(accountName));
-    this.disposeHealthMonitor(accountName);
-    await this.adapter.stopExchange(running.exchange);
-    assertStorageSession(epoch);
-
-    // Update the active state in config
-    this.adapter.updateAccount(accountName, { active: false });
+    if (running.exchange.name === 'phemex') this.disabling.add(key);
+    this.exchanges.delete(key);
+    try {
+      this.disposeHealthMonitor(accountName);
+      await this.adapter.stopExchange(running.exchange);
+      assertStorageSession(epoch);
+      this.adapter.updateAccount(accountName, { active: false });
+    } finally {
+      this.disabling.delete(key);
+    }
   }
 
   /**

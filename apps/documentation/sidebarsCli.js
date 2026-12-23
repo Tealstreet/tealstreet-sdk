@@ -20,7 +20,6 @@ const sidebars = {
         'recipes/trailing-stop',
         'recipes/fan-out-symbols',
         'recipes/listener-from-web',
-        'recipes/webhook-from-tradingview',
       ],
     },
     {

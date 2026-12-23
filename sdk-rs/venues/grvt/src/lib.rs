@@ -38,7 +38,7 @@ pub struct Options {
     /// Builder-fee exempt: plain `Order` signatures, no `b`/`bf`, and no builder
     /// authorization read or gate. Set only by the registry from
     /// `EngineOptions::builder_fee_exempt`.
-    pub builder_fee_exempt: bool,
+    pub skip_builder_fee: bool,
 }
 safe_cex_crypto::redacted_debug!(Options);
 impl safe_cex_crypto::secrets::EraseSecrets for Options {
@@ -197,8 +197,8 @@ fn interval(i: Interval) -> Option<&'static str> {
 }
 impl Grvt {
     /// Whether the registry built this account builder-fee exempt (`builderFeeExempt`).
-    pub fn builder_fee_exempt(&self) -> bool {
-        self.options.builder_fee_exempt
+    pub fn skip_builder_fee(&self) -> bool {
+        self.options.skip_builder_fee
     }
     pub fn new(options: Options) -> Self {
         let options = safe_cex_crypto::secrets::Sensitive::new(options);
@@ -920,6 +920,21 @@ impl Venue for Grvt {
             Job::Trade(_) | Job::Account(account::Request::Builders { .. })
         ))
     }
+    /// The instrument's `min_notional`; GRVT refuses below it (2066/2067, live).
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum {
+            value: self
+                .metadata
+                .get(&market.id)
+                .and_then(|info| info.min_notional)
+                .unwrap_or(0.0),
+            ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        }
+    }
     fn display_name(&self) -> Option<&str> {
         Some("GRVT")
     }
@@ -936,6 +951,14 @@ impl Venue for Grvt {
     }
 
     type Pending = Pending;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
+        // Every GRVT request is a POST, its reads included.
+        match &pending.job {
+            Job::Trade(request) if !request.is_read() => Some(request.command()),
+            _ => None,
+        }
+    }
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
         use safe_cex_engine::startup::Sections as S;
         match &pending.job {

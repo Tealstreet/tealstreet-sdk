@@ -87,6 +87,10 @@ impl Request {
             .as_ref()
             .is_some_and(|edit| edit.restoring)
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn command(&self) -> CommandId {
+        self.plan.command
+    }
     pub(crate) fn is_read(&self) -> bool {
         if self.is_public() {
             return true;
@@ -875,7 +879,7 @@ impl Grvt {
             sign::signer_address(secret.ok_or("GRVT private key is required for signing")?)?
         };
         match self.account.builder {
-            _ if self.options.builder_fee_exempt => {}
+            _ if self.options.skip_builder_fee => {}
             BuilderState::Authorized => {}
             BuilderState::CapTooLow(raw) => {
                 return Err(VenueError::new(
@@ -1009,7 +1013,7 @@ impl Grvt {
             return Err("Invalid GRVT signing clock".into());
         }
         let expiry = sign::expiration(cx.protocol_now() as u64)?;
-        let builder = (!self.options.builder_fee_exempt).then_some(if self.options.testnet {
+        let builder = (!self.options.skip_builder_fee).then_some(if self.options.testnet {
             BUILDER_TESTNET
         } else {
             BUILDER_MAINNET
@@ -1104,7 +1108,7 @@ impl Grvt {
                         trigger: trigger.clone(),
                     },
                     self.options.testnet,
-                    self.options.builder_fee_exempt,
+                    self.options.skip_builder_fee,
                 )
                 .map_err(|_| "Invalid GRVT frozen order")?,
             ))
@@ -1255,6 +1259,7 @@ impl Grvt {
                                 bybit_bbo: None,
                                 bybit_slippage_tolerance_ticks: None,
                                 implied_volatility: None,
+                                attached_stop_scope: None,
                             };
                             plan.steps.push_back(self.placement_with_maximum_check(
                                 cx,
@@ -1558,7 +1563,7 @@ impl Grvt {
             self.account.builder,
             BuilderState::Unknown | BuilderState::Checking
         ) && self.account.trading_account_id.is_some()
-            && !self.options.builder_fee_exempt
+            && !self.options.skip_builder_fee
     }
     pub(crate) fn builder_checked(&mut self, cx: &mut Cx<'_, Pending>) {
         self.trading.builder_checked = !self.trading.queue.is_empty();
@@ -2326,6 +2331,7 @@ impl Grvt {
                         bybit_bbo: None,
                         bybit_slippage_tolerance_ticks: None,
                         implied_volatility: None,
+                        attached_stop_scope: None,
                     };
                     let replacement = self.placement(
                         cx,

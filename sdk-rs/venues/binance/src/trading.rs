@@ -1017,7 +1017,7 @@ enum CancelProof {
 
 #[derive(Default)]
 pub struct TradingState {
-    /// MIN_NOTIONAL by symbol. Market limits carry no value minimum.
+    /// MIN_NOTIONAL (Spot: NOTIONAL) by symbol. Market limits carry no value minimum.
     pub(crate) min_notional: HashMap<String, f64>,
     /// Futures LOT_SIZE minQty by symbol: market limits merge it with MARKET_LOT_SIZE,
     /// which binds market orders only.
@@ -2278,6 +2278,13 @@ impl BinanceFutures {
             Call::Modify { target, .. } => Some(target.symbol.clone()),
             _ => None,
         };
+        // Options have no order stream: a list read out while an order was placed may lack it.
+        if self.is_options()
+            && matches!(call, Call::PlaceOne { .. })
+            && (unproven || !matches!(outcome, Err((code, _)) if code != 0))
+        {
+            self.fence_order_snapshots(cx);
+        }
         let error = match (call, outcome) {
             (Call::PlaceOne { .. }, Ok(body)) if self.is_options() => {
                 if let Some(id) = crate::options::placed_id(body) {
@@ -5348,6 +5355,7 @@ impl BinanceFutures {
             implied_volatility: None,
             close: Some(order.close.unwrap_or(false)),
             stp_mode: None,
+            attached_stop_scope: None,
         };
         // A replacement below the value minimum would be refused after the old order is gone.
         let left = (replacement.amount - order.filled).max(0.0);
@@ -6921,6 +6929,7 @@ mod audit_tests {
             implied_volatility: None,
             close: None,
             stp_mode: None,
+            attached_stop_scope: None,
         }
     }
 

@@ -256,6 +256,7 @@ fn suppressed_public_feed_is_not_supervised() {
         startup_failures: vec![],
         deactivated: false,
         prepared_routes: std::collections::HashMap::new(),
+        refuse_preparation: None,
     };
     h.engine.start(h.now);
     h.collect();

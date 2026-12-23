@@ -106,6 +106,8 @@ pub use engine::{
     UnknownOutcomeTelemetry, Venue, VenueAction, WebSocketCommit, WebSocketHandoff, WebSocketWrite,
     WebSocketWriteBinding, unsupported_venue_action,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use engine::{AuthorityGuard, CommandAuthority, SigningLease};
 pub use error::{
     BuilderAuthorization, BuilderAuthorizationReason, ErrorCause, ErrorKind, Outcome, Partial,
     VenueError,
@@ -132,5 +134,4 @@ pub mod store_frame_wire;
 mod test_alloc;
 
 /// Diagnostic-only copies; never apply to a live transport packet.
-#[cfg(not(target_arch = "wasm32"))]
 pub mod diagnostic;

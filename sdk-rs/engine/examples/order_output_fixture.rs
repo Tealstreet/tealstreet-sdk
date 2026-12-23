@@ -134,5 +134,24 @@ fn main() {
         );
         frames.push(writer.finish());
     }
+    // Frame 8 (TEAL-963): a venue's "no stop-loss", bare and beside a stop price it yields to.
+    let mut store = Store::default();
+    store.set_markets(vec![market("BTC", None)]);
+    let absent = Some(OrderExtra {
+        stop_loss_absent: true,
+        ..Default::default()
+    });
+    let mut bare = order("BTC", "bare", absent.clone());
+    (bare.take_profit, bare.stop_loss) = (None, None);
+    store.set_orders(vec![bare, order("BTC", "priced", absent)]);
+    let mut writer = FrameWriter::new(Vec::new(), 1000.);
+    order_output::write(
+        store.orders(),
+        |symbol| store.market(symbol),
+        |symbol| store.market_index(symbol).unwrap_or(wire::NONE),
+        QuantityUnits::Base as u32,
+        &mut writer,
+    );
+    frames.push(writer.finish());
     println!("{}", serde_json::to_string(&frames).unwrap());
 }

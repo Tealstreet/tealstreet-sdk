@@ -688,7 +688,13 @@ mod collation;
 pub use collation::JsRootCollator;
 
 mod math_extrema;
-pub use math_extrema::{math_max, math_min};
+pub use math_extrema::{math_max, math_max_of, math_min, math_min_of};
+
+mod multiples;
+pub use multiples::{
+    round_down_to_multiple, round_to_nearest_multiple, round_to_nearest_multiple_down,
+    round_up_to_multiple,
+};
 
 mod date;
 pub use date::{js_date_parse, js_date_parse_utf16, js_date_to_iso_string, js_time_clip};
