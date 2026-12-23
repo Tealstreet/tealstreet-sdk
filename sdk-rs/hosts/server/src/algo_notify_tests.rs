@@ -1310,3 +1310,74 @@ fn other_kinds_carry_no_push_tokens() {
             .is_none()
     );
 }
+
+fn replayed(
+    order_id: &str,
+    execution_id: &str,
+    at: u64,
+) -> crate::event_link::replay::ReplayedFill {
+    crate::event_link::replay::ReplayedFill {
+        symbol: "BTCUSDT".into(),
+        order_id: order_id.into(),
+        execution_id: execution_id.into(),
+        occurred_at: at,
+        side: tealstreet_events::v1::OrderSide::Sell,
+        qty: 0.5,
+        price: 64_000.0,
+        fee: Some(0.2),
+        realized_pnl: Some(3.0),
+    }
+}
+
+#[test]
+fn replayed_fills_go_once_each_marked_replayed_with_the_live_claim() {
+    let (tap, outbox) = tap_with_epochs(true);
+    tap.replay_fills(vec![
+        replayed("order-2", "e1", 1_700_000_000_000),
+        replayed("order-2", "e2", 1_700_000_001_000),
+        replayed("foreign", "e3", 1_700_000_002_000),
+    ]);
+    let events = outbox.queued();
+    assert_eq!(events.len(), 3, "one fill per execution");
+    let scope = Scope::new("auth0|u1", "bybit", "synthetic-main", "venue-account");
+    for (event, (order, execution, at, placed)) in events.iter().zip([
+        ("order-2", "e1", 1_700_000_000_000, true),
+        ("order-2", "e2", 1_700_000_001_000, true),
+        ("foreign", "e3", 1_700_000_002_000, false),
+    ]) {
+        event.validate().unwrap();
+        assert!(event.meta.replayed);
+        assert_eq!(event.meta.client_present, None, "a replay was never shown");
+        assert_eq!(event.meta.occurred_at, Some(at));
+        assert!(event.push.is_none(), "a replayed fill is never pushed");
+        assert_eq!(
+            event.meta.id,
+            tealstreet_events::v1::event_id(
+                "auth0|u1",
+                &scope.account_digest,
+                tealstreet_events::v1::AccountKind::Fill,
+                &tealstreet_events::v1::replayed_fill_key("BTCUSDT", order, execution),
+            )
+        );
+        let AccountBody::Fill { t0, .. } = &event.body else {
+            panic!("a fill");
+        };
+        assert_eq!(
+            t0.fill_key,
+            crate::host_notify::fill_key(&scope, "BTCUSDT", order)
+        );
+        assert_eq!(t0.placed_here, placed);
+        assert_eq!(t0.verb, FillVerb::PartiallyFilled);
+        assert!(
+            event.meta.stream.as_ref().and_then(|s| s.seq).is_some(),
+            "on the epoch's stream"
+        );
+    }
+}
+
+#[test]
+fn a_non_delegated_account_replays_nothing() {
+    let (tap, outbox) = tap(false, false);
+    tap.replay_fills(vec![replayed("order-2", "e1", 1_700_000_000_000)]);
+    assert!(outbox.queued().is_empty());
+}

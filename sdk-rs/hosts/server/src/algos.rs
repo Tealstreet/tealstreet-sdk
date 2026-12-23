@@ -53,6 +53,9 @@ pub enum AlgoInput {
     },
     /// Revoke local scheduling without canceling exchange orders or replaying work.
     RouterFence { stopped: StopNotice },
+    /// The hub's `replay` (§10.4): re-read the venue's fills for a window an
+    /// abnormal end lost, venue time in ms, and send each as a replayed fill.
+    ReplayFills { from_ms: u64, to_ms: u64 },
     /// A client delivered the account's risk policy (TEAL-835, §14), for the resident's Auto SL.
     RiskPolicy(Box<crate::resident_auto_stop::Delivery>),
     /// A registration was held (TEAL-838): the resident re-reads its writer and re-advertises it.
@@ -1720,6 +1723,32 @@ pub fn balance_info(payload: Option<&Value>, tier: Option<&Value>) -> Option<Val
 /// Engine cache reads (Bybit's last wallet poll, Lighter's last limits read): no
 /// venue request, so no egress weight. Still skipped while no live socket holds
 /// the account, since nobody would receive the result.
+/// §10.4: one account-wide fills read for the window, through the same typed
+/// read as `fetchHistoricalFills` and under the account's venue budget.
+async fn replay_fills(port: Rc<Port>, tap: Rc<crate::algo_notify::Tap>, from_ms: u64, to_ms: u64) {
+    use crate::event_link::replay;
+    let read = port.command(replay::query(port.next_command_id(), from_ms, to_ms));
+    let result = match read.await {
+        Ok(result) => result,
+        Err(error) => {
+            crate::state::Log::warn(&format!("fill replay read failed: {}", error.message));
+            return;
+        }
+    };
+    match replay::parse(&result, from_ms, to_ms) {
+        Ok((fills, dropped)) => {
+            if dropped > 0 {
+                crate::state::Log::warn(&format!(
+                    "fill replay kept the first {} fills, dropped {dropped}",
+                    fills.len()
+                ));
+            }
+            tap.replay_fills(fills);
+        }
+        Err(_) => crate::state::Log::warn("fill replay: unreadable fills result"),
+    }
+}
+
 async fn sync_balance_info(
     port: Rc<Port>,
     _name: String,
@@ -2094,6 +2123,16 @@ pub(crate) async fn run_with_identity(
                         })
                     } else { None };
                     let _ = reply.send(answer);
+                }
+                Some(AlgoInput::ReplayFills { from_ms, to_ms }) => {
+                    let readable = crate::event_link::replay::replays(&who.venue)
+                        && port.capabilities().fill_history;
+                    match &tap {
+                        Some(tap) if readable && running.io_allowed() => {
+                            cx.spawn(replay_fills(port.clone(), tap.clone(), from_ms, to_ms));
+                        }
+                        _ => crate::state::Log::info(&format!("{name}: fill replay skipped: venue history unreadable or account stopping")),
+                    }
                 }
                 Some(AlgoInput::RouterFence { stopped }) => {
                     // What the fence stops or pauses, read before it acts (§7).

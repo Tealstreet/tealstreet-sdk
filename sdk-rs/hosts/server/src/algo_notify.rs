@@ -107,6 +107,15 @@ impl AlgoNotify {
         self.outbox.push(self.build(draft), epoch.as_deref());
     }
 
+    /// A fill re-derived from the venue's history (§10.4): no device showed it.
+    fn emit_replayed(&self, draft: Draft) {
+        let epoch = self.epoch(Some(Vec::new()));
+        let mut event = self.build(draft);
+        event.meta.replayed = true;
+        event.meta.client_present = None;
+        self.outbox.push(event, epoch.as_deref());
+    }
+
     /// The running jobs, as `epoch` lists them; unchanged lists send nothing.
     fn list(&self, jobs: Vec<EpochJob>) {
         if let Some(epoch) = self.epoch(Some(jobs.clone())) {
@@ -341,6 +350,28 @@ impl Tap {
             client_stopped: RefCell::default(),
             rejected: RefCell::default(),
             chases: RefCell::default(),
+        }
+    }
+
+    /// §10.4: one replayed `fill` per execution the venue still serves for a
+    /// window an abnormal end lost, with the live fill's AGT-196 claim. A
+    /// restarted resident's ledger is new, so `placedHere` is usually false.
+    pub(crate) fn replay_fills(&self, fills: Vec<crate::event_link::replay::ReplayedFill>) {
+        if !self.delegated() {
+            return;
+        }
+        for fill in fills {
+            let placed_here = safe_cex_native::own_placements::lock(&self.placements)
+                .placed(&fill.symbol, &fill.order_id);
+            let fill_key =
+                crate::host_notify::fill_key(&self.notify.scope, &fill.symbol, &fill.order_id);
+            let mut draft = Draft::new(
+                fill.body(fill.symbol.clone(), fill_key, placed_here),
+                fill.natural_key(),
+                Source::Venue,
+            );
+            draft.occurred_at = Some(fill.occurred_at);
+            self.notify.emit_replayed(draft);
         }
     }
 
