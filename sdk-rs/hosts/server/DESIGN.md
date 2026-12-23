@@ -792,7 +792,14 @@ disposing an early queue returns its entire byte/name budget.
 Dispose uses the same socket-local admitted-label holder release as normal
 account teardown. A retained resident must first be rejoined through normal
 proof or valid resume before that socket can dispose it. NX's owning-facade
-dispose sends on its current account socket; late replaced-facade disposal is
+dispose sends on its current account socket. The packaged browser client
+(`safe-cex-web`) sends `dispose` for an account it removed while disconnected on the
+resumed socket, after `resume` and before any re-added `init`; releasing only that
+session's hold, it never stops an account another device holds, live or parked
+(TEAL-1098). When the resume took nothing back, because its session is still open or
+was already resumed by a socket that dropped, that `dispose` releases the COSIGNED
+label from the session the resume named, or the one it was resumed as, at once. It
+never reaches another user's session or a DELEGATED label. Late replaced-facade disposal is
 already withheld by the worker. The other-registration DELEGATED holder rules
 remain in force.
 
@@ -1602,7 +1609,7 @@ This has landed as the crate `safe-cex-remote-signer` (`sdk-rs/hosts/remote-sign
   - `on_fatal(cb)`, which fires once after 10 consecutive failures spanning at least 30s. A timeout is not a failure here: only an error or undecodable answer, or a socket that cannot take the request. It disposes the account, and the page re-inits when its pong no longer lists it.
 - **Input:** `engine_options_json` holds the options the server would otherwise build. That includes the public `key` and an optional `passphrase`, with no secret.
 - **Output:** `options_json` has those fields stripped and carries `signing` (opaque refs), `remoteSigning: true`, `payloadSigner: false` and `publicMode`.
-- **`sign-res`:** call `link.resolve(socket_id, d)` only on links of accounts this socket joined. A request resolves only from the socket it was sent on, and only once. An oversized field settles as an error.
+- **`sign-res`:** call `link.resolve(socket_id, d)` only on links of accounts this socket joined. A `sign-res` names only its request, and one socket carries every account's requests, so every `sign-req` has a fresh random id: a venue-wide fixed id let one account's reply settle another's request (TEAL-1098). A request resolves only from the socket it was sent on, and only once. An oversized field settles as an error.
 - **Resume:** on park, call `link.suspend()`. A sign already sent keeps waiting, and a sign requested while suspended (an algo order during the gap) waits for `attach`. Both wait within their one 15s `SIGN_TIMEOUT`, then fail as unavailable without counting toward the fatal streak. Neither is queued past the timeout, and the chase or TWAP reports the failed placement. On resume, call `link.attach(new_socket_id, new_outbox)`, which re-sends every pending sign over the new socket; only that socket's answer resolves it, and a sign it cannot take aborts. On dispose, call `link.mark_unavailable()`, which aborts everything. A resume naming a session that is still open for the same user (its socket dropped with no close frame, so the 30s idle check has not fired) takes it over: the old socket loop is told to close now, parks its accounts, and the new socket resumes them (`Registry::take_over`), so an abrupt blip is a resume, never a re-init. A sign that times out with nothing heard from its socket since it was sent is `Suspended` (no browser), not a signer failure, so the blip never counts toward the fatal streak.
 - **Echo:** `link.send_echo()` alternates bare and padded-to-last-sign-req probes, one outstanding at a time. Feed `echo-res` `d` to `link.echo_res(d)`, which returns `(rtt, EchoSize)`.
 - **Wire coverage:** the wire is the existing browser responder's ws-auth wire. That covers:
@@ -1616,9 +1623,9 @@ This has landed as the crate `safe-cex-remote-signer` (`sdk-rs/hosts/remote-sign
 ### Signing correlation in the journal
 
 `sign.timeout` records the SHA-256 `request_id_hash`, original `sent_socket_id`
-(or null before enqueue/after duplicate-ID waiting), current server `socket_id`,
+(or null before enqueue), current server `socket_id`,
 monotonic `request_age_ms`, `attachment_age_ms`, `last_heard_age_ms` and a closed
-`cause` (`unanswered`, `suspended`, `duplicate`, `held`). Attachment age is time on the
+`cause` (`unanswered`, `suspended`, `held`). Attachment age is time on the
 current link attachment, not the lifetime of the browser tab. The original
 15-second deadline and all response/ownership/fatal guards are unchanged.
 
@@ -2216,8 +2223,15 @@ chases are settled at once, so a slow cancel does not use up another's time.
 When it ends, the nuke names each algo order it could not prove ended ("These automated
 orders may still be open: …") first in its unknown receipt, up to five, and each algo's own
 notice names its orders too. An accepted symbol cancel afterwards counts as proof, except
-where it misses unseen orders. `stopAlgos` settles unknown with the same words; the legacy
-reply, whose browser goes on to cancel, carries them as `warning`.
+where it misses unseen orders. A TWAP whose own outcome is unknown lets its chase slices'
+orders go without a write (#3355), but not once a nuke or disposal is settling those chases
+(`Chase::take_over`, TEAL-1066): an order still on its way is then cancelled when it lands.
+Disposal waits only for its 10-second deadline, so an order landing after that can stay open.
+A chase let go before the nuke stays in the book until its placement answers, so the nuke
+finds it too; an order whose cancel was already unknown, or that landed before the nuke
+from a chase let go but still in the book, is named and not cancelled. With no nuke, the order that lands is named and left. `stopAlgos` settles unknown with the same words; the legacy
+reply, whose browser goes on to cancel, carries them as `warning`, and its audit line
+records those words instead of `ok`.
 
 Hosted typed EXEC uses the same 10-second dispatch deadline. It can still
 report the venue's reply to a request handed off before expiry while the
