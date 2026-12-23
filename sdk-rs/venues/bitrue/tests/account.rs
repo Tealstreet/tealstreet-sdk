@@ -1657,18 +1657,23 @@ fn asked() -> Harness {
     h.reply("/account", EMPTY);
     h.reply("/openOrders", NONE);
     assert!(!covered(&mut h));
-    h.e.handle(
-        h.now,
-        Event::Command(safe_cex_engine::Command::Venue {
-            command: 900,
-            action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
-                symbols: Some(vec!["E-BTC-USDT".into()]),
-                token: "01234567-89ab-4def-8123-456789abcdef-000000000001".into(),
-            },
-        }),
-    );
-    h.collect();
+    h.ask();
     h
+}
+impl Harness {
+    fn ask(&mut self) {
+        self.e.handle(
+            self.now,
+            Event::Command(safe_cex_engine::Command::Venue {
+                command: 900,
+                action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+                    symbols: Some(vec!["E-BTC-USDT".into()]),
+                    token: "01234567-89ab-4def-8123-456789abcdef-000000000001".into(),
+                },
+            }),
+        );
+        self.collect();
+    }
 }
 #[test]
 fn a_markets_open_orders_with_its_conditionals_answer_a_causal_ask() {
@@ -1685,6 +1690,34 @@ fn a_failed_or_partly_unreadable_order_read_never_covers() {
         let mut h = asked();
         h.reply("/openOrders", body);
         assert!(!covered(&mut h), "{body}");
+    }
+}
+/// The list is behind what the stream already said, so its absences prove nothing either.
+#[test]
+fn a_list_behind_the_stream_never_covers() {
+    let partly = ORDER
+        .replace(r#""status":"NEW""#, r#""status":"PART_FILLED""#)
+        .replace(r#""executedQty":0"#, r#""executedQty":40"#);
+    // The stream counts contracts, ten of the list's units each.
+    for (filled, status, current) in [(10, "FILLED", NONE), (4, "PART_FILLED", partly.as_str())] {
+        for (body, covers) in [(ORDER, false), (current, true)] {
+            let mut h = Harness::new();
+            h.reply("/account", EMPTY);
+            h.reply("/openOrders", ORDER);
+            h.order(filled, status, "LIMIT", 100);
+            // The fill's own read, so the next one belongs to the ask.
+            h.reply("/openOrders", current);
+            h.ask();
+            h.reply("/openOrders", body);
+            assert_eq!(covered(&mut h), covers, "{status} {body}");
+            let live = h.e.store().orders().iter();
+            let live: Vec<f64> = live
+                .filter(|o| o.status == OrderStatus::Open)
+                .map(|o| o.filled)
+                .collect();
+            let known: &[f64] = if filled == 10 { &[] } else { &[40.0] };
+            assert_eq!(live, known, "{status} {body}");
+        }
     }
 }
 #[test]

@@ -400,6 +400,30 @@ fn a_stop_limit_that_fires_between_the_two_reads_is_never_missed() {
     assert!(covered(&mut h));
     assert!(h.e.store().order("t-1").is_some());
 }
+/// A held stop in neither list has ended: with the trigger list read first, it had nowhere else
+/// to go. The cover says so, or a fired and filled stop would block the market for good.
+#[test]
+fn a_held_stop_in_neither_list_has_ended_and_the_market_is_covered() {
+    let mut h = asked();
+    h.reply("/private/get_trigger_orders", STOP);
+    h.reply("/private/get_subaccount", &snapshot("", ""));
+    assert!(h.e.store().order("t-1").is_some());
+    h.e.handle(
+        NOW,
+        Event::Command(safe_cex_engine::Command::Venue {
+            command: 902,
+            action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+                symbols: Some(vec!["ETHUSDC".into()]),
+                token: "01234567-89ab-4def-8123-456789abcdef-000000000002".into(),
+            },
+        }),
+    );
+    h.collect();
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    h.reply("/private/get_subaccount", &snapshot("", ""));
+    assert!(h.e.store().order("t-1").is_none());
+    assert!(covered(&mut h));
+}
 /// The order of release is the whole guarantee, so it is pinned.
 #[test]
 fn the_book_is_read_only_after_the_trigger_list_answers() {
