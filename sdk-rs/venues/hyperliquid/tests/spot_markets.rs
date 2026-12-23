@@ -314,7 +314,11 @@ fn push_spot(r: &mut Run, at: f64, state: &str) {
 fn spot_free_amounts_publish_when_the_spot_read_answers_before_the_perp_balance() {
     for mode in ["disabled", "unifiedAccount"] {
         let r = run_as(mode, true, Some(SPOT_META), "spotClearinghouseState", "30");
-        assert_eq!(spot_wallet(&r)["UBTC"]["free"], 0.4, "{mode}");
+        let ubtc = &spot_wallet(&r)["UBTC"];
+        assert_eq!(ubtc["total"], 0.5, "{mode}");
+        // That read lists no available amounts, which only a standard account can do without.
+        let free = (mode == "disabled").then_some(0.4);
+        assert_eq!(ubtc["free"].as_f64(), free, "{mode}");
     }
 }
 
@@ -325,10 +329,15 @@ fn unified_and_portfolio_collateral_is_free_up_to_the_lower_of_unheld_and_availa
     for mode in ["unifiedAccount", "portfolioMargin"] {
         let mut r = run_as(mode, true, Some(SPOT_META), "", "30");
         assert!(r.e.store().position("BTC-PERP").is_some(), "{mode}");
-        // The bootstrap read carried no available amount: unknown, never 500 - 0 and never zero.
+        // The bootstrap read listed no available amounts: every coin is unknown, never its
+        // `total - hold` and never zero.
         assert_eq!(
-            spot_wallet(&r)["USDC"],
-            serde_json::json!({"total": 500.0, "used": 0.0, "upnl": 0.0}),
+            spot_wallet(&r),
+            serde_json::json!({
+                "USDC": {"total": 500.0, "used": 0.0, "upnl": 0.0},
+                "UBTC": {"total": 0.5, "used": 0.1, "upnl": 0.0},
+                "HYPE": {"total": 10.0, "used": 0.0, "upnl": 0.0},
+            }),
             "{mode}"
         );
 
@@ -358,16 +367,17 @@ fn unified_and_portfolio_collateral_is_free_up_to_the_lower_of_unheld_and_availa
 }
 
 #[test]
-fn a_unified_account_with_no_usdc_row_or_available_amount_leaves_usdc_unknown() {
+fn a_unified_account_with_no_usdc_available_amount_leaves_every_coin_unknown() {
     let mut r = run_as("unifiedAccount", true, Some(SPOT_META), "", "30");
     push_spot(
         &mut r,
         2000.0,
-        r#"{"balances":[{"coin":"UBTC","token":1,"total":"0.5","hold":"0"}]}"#,
+        r#"{"balances":[{"coin":"UBTC","token":1,"total":"0.5","hold":"0"}],"tokenToAvailableAfterMaintenance":[[1,"0.5"]]}"#,
     );
     let wallet = spot_wallet(&r);
-    assert!(wallet["USDC"].is_object() && wallet["USDC"].get("free").is_none());
-    assert_eq!(wallet["UBTC"]["free"], 0.5);
+    for coin in ["USDC", "UBTC"] {
+        assert!(wallet[coin].is_object() && wallet[coin].get("free").is_none());
+    }
 }
 
 #[test]

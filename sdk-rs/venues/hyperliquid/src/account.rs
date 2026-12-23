@@ -262,9 +262,9 @@ fn backoff_ms(tries: u32) -> f64 {
     2_000.0 * f64::from(1u32 << tries.min(4).saturating_sub(1))
 }
 
-/// Coin, total, hold and the venue's available amount. A coin missing from
-/// `tokenToAvailableAfterMaintenance` has no such limit, only its hold; USDC missing from it, or
-/// an unreadable amount, is `None`: unknown.
+/// Coin, total, hold and the venue's available amount, `None` while unknown. A coin missing from
+/// `tokenToAvailableAfterMaintenance` has no such limit, only its hold, but the venue always lists
+/// USDC: a list without it was not reported, so every coin is unknown.
 type SpotHolding = (String, f64, f64, Option<f64>);
 
 #[derive(Default)]
@@ -3198,8 +3198,10 @@ impl Hyperliquid {
                         let cap = if coin == "USDC" {
                             usdc_available
                         } else {
-                            let cap = b.token.and_then(listed).unwrap_or(f64::INFINITY);
-                            (!cap.is_nan()).then_some(cap)
+                            usdc_available
+                                .and(b.token)
+                                .map(|id| listed(id).unwrap_or(f64::INFINITY))
+                                .filter(|cap| !cap.is_nan())
                         };
                         (coin.to_owned(), b.total, b.hold, cap)
                     })
