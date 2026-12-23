@@ -4791,7 +4791,8 @@ async fn a_list_stale_for_good_still_places_and_moves_the_stop_where_nothing_is_
 }
 
 /// Reviews A and B (#4482): a wait begun within a minute of a logged one is still logged once
-/// that minute is over, keeping when it began, so a long wait is never silent in the journal.
+/// that minute is over, keeping when it began, even by an idle look, so a long wait is never
+/// silent in the journal.
 #[tokio::test]
 async fn a_wait_begun_soon_after_a_logged_one_is_logged_once_the_minute_is_over() {
     let clock = ClockGuard::at(1_000_000.0);
@@ -4822,8 +4823,8 @@ async fn a_wait_begun_soon_after_a_logged_one_is_logged_once_the_minute_is_over(
     assert_eq!(wait.since, 1_010_000.0);
 
     clock.set(1_061_000.0);
-    world.resident.round(true).await;
+    world.resident.round(false).await;
     let wait = world.resident.waiting_for_orders.as_ref().unwrap();
-    assert!(wait.logged, "logged once the minute is over");
+    assert!(wait.logged, "an idle look logs it once the minute is over");
     assert_eq!(wait.since, 1_010_000.0, "it keeps when it began");
 }

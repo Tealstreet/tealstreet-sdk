@@ -1210,6 +1210,14 @@ impl Resident {
         if self.waiting_for_orders.is_some() && self.coverage.covers(&self.port.store()) {
             self.orders_current();
         }
+        // an idle look logs a throttled wait once its minute is over, as a planning round would
+        if self
+            .waiting_for_orders
+            .as_ref()
+            .is_some_and(|wait| !wait.logged)
+        {
+            self.wait_for_orders();
+        }
         let mut group_filled = false;
         let mut order_view_confirmed = true;
         if let Some(mut policy) = self.policy.take() {
