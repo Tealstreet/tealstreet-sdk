@@ -8795,5 +8795,8 @@ fn a_released_cancel_that_never_left_the_host_is_not_sent() {
     );
     h.advance(1.);
     assert_eq!(outcome(&h, 91), Some(safe_cex_engine::Outcome::NotSent));
+    let partial = applied_failure(&h, 91).partial.as_ref().expect("counts");
+    assert!(partial.order_ids.is_empty(), "no order is claimed");
+    assert_eq!((partial.total, partial.failed_index), (Some(1), Some(0)));
     assert!(!h.has_request("/v5/order/cancel"), "never sent again");
 }

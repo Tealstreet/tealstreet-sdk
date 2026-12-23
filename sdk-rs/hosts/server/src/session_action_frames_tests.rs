@@ -1773,6 +1773,15 @@ async fn break_even_expiry(during_placement: bool, end: WriteEnd) {
             let message = result["error"].as_str().unwrap();
             assert_eq!(notice["d"]["data"][0], message);
             assert_eq!(result["success"], false, "{result}");
+            if end != WriteEnd::Confirmed {
+                // A confirmed cancel means the command had an effect, whatever ended it.
+                let expected = if end == WriteEnd::Refused && !during_placement {
+                    "notSent"
+                } else {
+                    "unknown"
+                };
+                assert_eq!(result["errorDetails"]["outcome"], expected, "{result}");
+            }
             match (during_placement, end) {
                 (false, WriteEnd::Refused) => {
                     assert!(
