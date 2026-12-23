@@ -2,7 +2,7 @@ import type { Order } from '@tealstreet/safe-cex/src/types';
 
 import { describe, expect, it } from 'vitest';
 
-import { OrderStopScope, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderStopScope, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { decideEnforcedRisk, decideOpeningAmend, decideStopEdit, readEnforcedRiskBudget } from './enforcedRisk';
 import {
   enforcedRiskBook,
@@ -294,13 +294,13 @@ describe('enforced risk: a flat cancels position-tied stops (TEAL-575, TEAL-587)
      * stop-limit works: with the first buy cancelled or part filled it flattens the trade, and a position-tied far stop
      * goes with it, leaving the second buy nothing to close it (the repro of #4290's review, then admitted).
      */
-    const madeSmaller = (scope: OrderStopScope, without?: string) => {
+    const madeSmaller = (scope: OrderStopScope, without: readonly string[] = [], maxLoss = 200) => {
       const at60 = (value: number) => (isLong ? value : 120_000 - value);
       const book = {
         ...enforcedRiskBook({
           market: { ...LINEAR_BTCUSDT, precision: { amount: 0.001, price: 0.01 } },
           referencePrice: 60_000,
-          maxLoss: { kind: 'amount', value: 200 },
+          maxLoss: { kind: 'amount', value: maxLoss },
           positions: [openPosition(side, 0.015, 60_000)],
           orders: [
             stopOrder(side, at60(58_814), 0, {
@@ -311,7 +311,7 @@ describe('enforced risk: a flat cancels position-tied stops (TEAL-575, TEAL-587)
             stopOrder(side, at60(57_627), 0, { id: 'far', extra: { stopScope: scope } }),
             limitEntry(side, at60(59_470.5), 0.004, { id: 'bareNear' }),
             limitEntry(side, at60(57_709.5), 0.005, { id: 'bareFar' }),
-          ].filter((order) => order.id !== without),
+          ].filter((order) => !without.includes(order.id)),
         }),
         bracketStopOf: knownStopless,
       };
@@ -326,16 +326,38 @@ describe('enforced risk: a flat cancels position-tied stops (TEAL-575, TEAL-587)
       return (['refuse', 'snap'] as const).map((mode) => decideStopEdit(book, side, edit, mode));
     };
 
-    it(`${side}: a stop made smaller so a flat strands a later entry is refused, never snapped (TEAL-1089)`, () => {
+    it(`${side}: a stop made smaller so a flat strands a later entry names that entry to cancel, never snapped (TEAL-1089)`, () => {
+      const [entrySide, price] = isLong ? [OrderSide.Buy, 57_709.5] : [OrderSide.Sell, 62_290.5];
+      const entries = [{ orderId: 'bareFar', side: entrySide, price, nativeSize: 0.005 }];
       for (const decision of madeSmaller(OrderStopScope.Position))
-        expect(decision).toMatchObject({ kind: 'refuse', reason: 'exceedsMaxLoss' });
+        expect(decision).toEqual({
+          kind: 'refuse',
+          reason: 'beyondLastStop',
+          maxLossPrice: null,
+          messageInfo: {
+            kind: 'stopEntriesStranded',
+            params: { action: 'makeSmaller', entries, cancel: true, pastMarket: false },
+          },
+          message: `Stop not made smaller. The resting entry ${entrySide} 0.005 at ${price} would fill after the stops close the trade, with no stop loss to close it. Cancel it first.`,
+          unknownBracketEntries: entries,
+        });
+    });
+
+    it(`${side}: a smaller stop names no entry where cancelling it would not help or strands nothing (TEAL-1089)`, () => {
+      // past the max loss with the stranded buy cancelled too
+      for (const decision of madeSmaller(OrderStopScope.Position, [], 5))
+        expect(decision).toMatchObject({ kind: 'refuse', reason: 'overRisked' });
+      // no farther stop: the edit itself leaves size unstopped once the near buy fills, before any flat
+      const [refused, snapped] = madeSmaller(OrderStopScope.Position, ['far', 'bareFar']);
+      expect(refused).toMatchObject({ kind: 'refuse', reason: 'exceedsMaxLoss' });
+      expect(snapped).toMatchObject({ kind: 'snap', nativeSize: 0.019 });
     });
 
     it(`${side}: the same smaller edit passes where the flat strands nothing (TEAL-1089 control)`, () => {
       // the far stop survives the flat, or nothing rests past it
       for (const decision of [
         ...madeSmaller(OrderStopScope.Standalone),
-        ...madeSmaller(OrderStopScope.Position, 'bareFar'),
+        ...madeSmaller(OrderStopScope.Position, ['bareFar']),
       ])
         expect(decision).toEqual({ kind: 'allow' });
     });

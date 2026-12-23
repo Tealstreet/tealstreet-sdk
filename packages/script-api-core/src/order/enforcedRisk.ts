@@ -6372,7 +6372,7 @@ export const decideStopEdit = (
   edit: EnforcedRiskStopEdit,
   mode: 'snap' | 'refuse',
 ): EnforcedRiskStopEditDecision => {
-  const decision = decideStopEditWithFallback(book, side, edit, mode);
+  const decision = namingStranded(book, side, edit, decideStopEditWithFallback(book, side, edit, mode));
   if (book.policy.kind !== 'enforced' || book.ctx.market.isSpot || book.ctx.market.option) return decision;
   if (
     !book.positionsLoaded ||
@@ -6454,6 +6454,65 @@ export const decideStopEdit = (
         ...(book.autoStopLoss ? { autoStop: true } : {}),
       },
     },
+  };
+};
+
+/**
+ * A smaller stop refused over the loss, naming the entries it newly strands as a closer edit does (TEAL-1089): those a
+ * walk finds beyond the last stop after the edit, beside the others or on its own, and not before it. An entry only the
+ * whole-position view finds is not named: that view may over-read it. Only the words change, and only where cancelling
+ * them lets the edit through; the fewest that do are named.
+ */
+const namingStranded = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  edit: EnforcedRiskStopEdit,
+  decision: EnforcedRiskStopEditDecision,
+): EnforcedRiskStopEditDecision => {
+  const { policy } = book;
+  if (decision.kind !== 'refuse' || stopSizeChange(edit) !== 'smaller' || policy.kind !== 'enforced') return decision;
+  if (decision.reason !== 'exceedsMaxLoss' && decision.reason !== 'overRisked') return decision;
+  const position = sidePosition(book, side);
+  if (position === null) return decision;
+  const strandedAt = (price: number, nativeSize: EnforcedRiskStopEdit['toNativeSize']): BeyondCause[] => {
+    const walk = (excludeEntries?: ReadonlySet<EntrySource>) =>
+      modelTrade(book, side, policy, position, {
+        stopOverride: { orderId: edit.orderId, price, nativeSize },
+        ...(excludeEntries ? { excludeEntries } : {}),
+      });
+    const beyond = ({ beyondCauses = [], beyondByView = {} }: TradeModel) => {
+      const views = Object.entries(beyondByView).filter(([view]) => !view.endsWith('wholePosition'));
+      return beyondCauses.filter((cause) => views.some(([, causes]) => foundBeyond(causes, cause)));
+    };
+    const all = walk();
+    const alone = [...walkAlone(all, walk)].filter(({ cause, model }) => foundBeyond(beyond(model), cause));
+    return [...beyond(all), ...alone.map(({ cause }) => cause)];
+  };
+  const after = strandedAt(edit.toPrice, edit.toNativeSize).filter((cause) => mayRest(book, cause));
+  if (after.length === 0) return decision;
+  const before = strandedAt(edit.fromPrice, edit.fromNativeSize);
+  const stranded = after.filter(
+    (cause, k) => !foundBeyond(before, cause) && after.findIndex((other) => other.source === cause.source) === k,
+  );
+  const clears = (cancelled: ReadonlySet<EntrySource>) => {
+    const without = withoutEntries(
+      book,
+      stranded.filter((cause) => cancelled.has(cause.source)),
+    );
+    return decideStopEditWithFallback(without, side, edit, 'refuse').kind === 'allow';
+  };
+  if (stranded.length === 0 || !clears(new Set(stranded.map((cause) => cause.source)))) return decision;
+  const entries = minimalCancel(stranded, new Set(), clears).map((cause) => cause.named);
+  return {
+    kind: 'refuse',
+    reason: 'beyondLastStop',
+    maxLossPrice: null,
+    messageInfo: {
+      kind: 'stopEntriesStranded',
+      params: { action: 'makeSmaller', entries, cancel: true, pastMarket: false },
+    },
+    message: `Stop not made smaller. ${strandedEntriesText(entries)}`,
+    unknownBracketEntries: entries,
   };
 };
 

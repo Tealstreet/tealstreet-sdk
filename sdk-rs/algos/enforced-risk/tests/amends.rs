@@ -379,7 +379,10 @@ fn teal_1089_a_smaller_stop_never_strands_an_entry_past_a_position_tied_stop() {
         for mode in [AmendMode::Refuse, AmendMode::Snap] {
             let stranding = decide(side, "position", true, mode);
             assert!(
-                matches!(&stranding, StopEditDecision::Refuse(refuse) if refuse.reason == StopEditRefusal::ExceedsMaxLoss),
+                matches!(&stranding, StopEditDecision::Refuse(refuse) if refuse.reason == StopEditRefusal::BeyondLastStop
+                    && refuse.message.starts_with("Stop not made smaller. The resting entry ")
+                    && refuse.message.ends_with(" Cancel it first.")
+                    && refuse.unknown_bracket_entries.as_ref().is_some_and(|entries| entries.len() == 1 && entries[0].order_id.as_deref() == Some("bare"))),
                 "{side:?}: {stranding:?}"
             );
             // Controls: the far stop survives the flat, or nothing rests past it.

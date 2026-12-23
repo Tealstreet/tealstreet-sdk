@@ -559,9 +559,11 @@ entries } }` names every entry the trader can cancel (working rows and
   limit such a stop can flatten the trade before an entry fills, a
   position-scoped stop going with it (reviews A and B of #4290). Within the max
   loss such an edit passed until TEAL-575: the walk now drops position-scoped
-  stops past a reachable flat, so it reads unbounded and refuses
-  `exceedsMaxLoss` (TEAL-1089, pinned by a property here and by the
-  `decideStopSmaller` parity family). This is the gate's walk only: the chart's
+  stops past a reachable flat, so it reads unbounded and refuses. That refusal
+  (`namingStranded`, TEAL-1089) is `beyondLastStop` with `stopEntriesStranded`,
+  naming the entries the edit newly strands, only where cancelling them lets it
+  through; otherwise it stays `exceedsMaxLoss` or `overRisked`. It is worded
+  after the decision, so it never changes what is admitted or snapped. This is the gate's walk only: the chart's
   `calculateOrdersRisk` (safe-cex) is unchanged and still prices it at its
   trigger.
 - **One-way: resting and reserved entries never earn closing credit.** This

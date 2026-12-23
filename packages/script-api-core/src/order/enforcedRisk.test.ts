@@ -10075,7 +10075,8 @@ describe("Luke's review (TEAL-485)", () => {
         // long 0.019 @ 60,000, max loss 20: a whole stop-limit at 58,263 limited at 58,267, a position-scoped whole stop
         // at 57,370 and stopless buys for 0.01 at 59,271.5 and 0.026 at 58,479.5. Made 0.019 at 59,019 it flattens the
         // trade before the buy at 58,479.5 fills, the far stop goes with the position and that buy has nothing to close
-        // it; the smaller branch walks no stranding views, so it keeps the max loss alone as its bound
+        // it; the smaller branch walks no stranding views, so it keeps the max loss alone as its bound. The refusal
+        // names that buy, whose cancel lets the edit through (TEAL-1089)
         const at60 = (x: number) => (side === LONG ? x : 120_000 - x);
         const book = {
           ...enforcedRiskBook({
@@ -10111,7 +10112,7 @@ describe("Luke's review (TEAL-485)", () => {
             },
             'refuse',
           ),
-        ).toMatchObject({ kind: 'refuse', reason: 'overRisked' });
+        ).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop', unknownBracketEntries: [{ orderId: 'e1' }] });
       });
     }
   });
@@ -13797,12 +13798,13 @@ describe("Luke's review (TEAL-485)", () => {
     // own bracket or known to carry none. The trader makes `near` smaller, some moving it too. Whatever is admitted or
     // snapped keeps the venue, over every cancel and part fill, within the larger of the max loss and its loss before,
     // and leaves open no entry it did not leave open before. The gate of #4290 fails this at the default seed.
+    // A refusal that names entries names them truly: with them the edit leaves size open at the venue, without them it passes and does not.
     const RUNS = Number(process.env.TEAL_1089_RUNS ?? 2_000);
     const SEED = Number(process.env.TEAL_1089_SEED ?? 1);
     const BUFFER = 0.0005;
     const FEE = 0.0005;
     const market = { ...LINEAR_BTCUSDT, precision: { amount: 0.001, price: 0.01 } };
-    const stats = { admitted: 0, refused: 0 };
+    const stats = { admitted: 0, refused: 0, named: 0 };
     for (let run = 0; run < RUNS; run++) {
       const random = seededRandom(run + SEED);
       const pick = (n: number) => Math.floor(random() * n);
@@ -13857,7 +13859,7 @@ describe("Luke's review (TEAL-485)", () => {
       if (most < 2) continue;
       const toNativeSize = (1 + pick(most - 1)) * 0.001;
       const toPrice = random() < 0.4 ? near.price : at(Math.min(59_990, trigger + pick(1_500) - 700));
-      const venue = (price: number, size: number | 'whole') => {
+      const venue = (price: number, size: number | 'whole', resting = entries) => {
         const live = stops.flatMap((stop): VenueStop[] => {
           const own = stop === near ? { ...stop, price, size } : stop;
           // a stop-limit left on the wrong side of its limit never fills
@@ -13874,7 +13876,7 @@ describe("Luke's review (TEAL-485)", () => {
             buffer: BUFFER,
             held: [{ size: held, price: 60_000, id: 'held' }],
             stops: live,
-            entries,
+            entries: resting,
             mode: 'wholeStops',
             dropOnFlat,
             partial: 0.001,
@@ -13898,6 +13900,23 @@ describe("Luke's review (TEAL-485)", () => {
       const decision = decideStopEdit(book, side, edit, random() < 0.5 ? 'snap' : 'refuse');
       if (decision.kind === 'refuse') {
         stats.refused++;
+        if (decision.reason !== 'beyondLastStop') continue;
+        stats.named++;
+        const named = (decision.unknownBracketEntries ?? []).map(({ orderId }) => orderId as string);
+        const asked = venue(toPrice, toNativeSize).loss;
+        const left = venue(
+          toPrice,
+          toNativeSize,
+          entries.filter(({ id }) => !named.includes(id)),
+        ).loss;
+        const without = { ...book, orders: book.orders.filter(({ id }) => !named.includes(id)) };
+        const cleared = decideStopEdit(without, side, edit, 'refuse');
+        if (named.length === 0 || asked !== Infinity || left === Infinity || cleared.kind !== 'allow') {
+          throw new Error(
+            `run ${run}: ${JSON.stringify(edit)} names ${named}: the venue loses ${asked}, without them ${left} and ` +
+              `${cleared.kind}: ${JSON.stringify({ isLong, MAX, held, stops, entries })}`,
+          );
+        }
         continue;
       }
       stats.admitted++;
@@ -13918,6 +13937,7 @@ describe("Luke's review (TEAL-485)", () => {
     if (RUNS < 2_000) return;
     expect(stats.admitted).toBeGreaterThan(RUNS / 4);
     expect(stats.refused).toBeGreaterThan(RUNS / 4);
+    expect(stats.named).toBeGreaterThan(RUNS / 200);
   }, 120_000);
 
   it('property: on simple books every stop edit refused is a true refusal and names a price that passes (round 5)', () => {
