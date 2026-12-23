@@ -6115,6 +6115,58 @@ mod tests {
             .await;
     }
 
+    /// TEAL-1098: the page removed the account while its socket was down.
+    #[tokio::test(start_paused = true)]
+    async fn a_resumed_page_stops_what_it_removed_offline_unless_another_device_holds_it() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let settle = || tokio::time::sleep(std::time::Duration::from_millis(200));
+                for other_device in [false, true] {
+                    let registry = crate::accounts::tests::registry();
+                    let init = InitPayload {
+                        account_name: "acct".into(),
+                        exchange_name: "bybitinverse".into(),
+                        key: "k".into(),
+                        ..InitPayload::default()
+                    };
+                    let account = crate::accounts::tests::held_account_running_algos(
+                        safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true)),
+                        init.fingerprint(),
+                        Some(&init),
+                    );
+                    crate::accounts::tests::register(&registry, &account);
+                    settle().await;
+                    if other_device {
+                        crate::accounts::tests::hold_live(&account, 9, Arc::new(|_| true));
+                    }
+                    registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                    let (out, _sent, _) = Out::channel(64);
+                    let identity = Identity {
+                        user: Some("u".into()),
+                        chat_handle: None,
+                        token: Some(("t".into(), u64::MAX)),
+                        resume_from: Some("r1".into()),
+                        resumable: true,
+                        builder_fee_exempt: false,
+                        blofin_broker_id: None,
+                    };
+                    let metrics = Arc::new(Metrics::default());
+                    let mut session = Session::new(registry.clone(), metrics, identity, out);
+                    session.open().await;
+                    assert!(session.joined.contains_key("acct"), "resumed");
+                    session
+                        .handle(r#"{"t":"dispose","d":{"accountName":"acct"}}"#)
+                        .await
+                        .unwrap();
+                    settle().await;
+                    assert!(!session.joined.contains_key("acct"));
+                    assert_eq!(account.handle.disposal_cause().is_none(), other_device);
+                    assert_eq!(registry.held("u", "acct", 9).is_some(), other_device);
+                }
+            })
+            .await;
+    }
+
     #[tokio::test]
     async fn an_algo_op_on_an_unjoined_account_is_answered() {
         let registry = crate::accounts::tests::registry();

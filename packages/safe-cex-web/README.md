@@ -34,6 +34,9 @@ await exchange.placeOrder(order);
 - One client per page. Add every account to it; `close()` ends their sessions on the server.
 - A dropped connection resumes the same session if it returns within 60 seconds. After that the
   server disposes of the account and stops its algos; the client registers it again on reconnect.
+- An account removed while disconnected is stopped on the server as soon as the session resumes. An
+  account another device or tab still runs keeps running. `close()` while disconnected cannot reach
+  the server, which stops the accounts itself 60 seconds after the drop.
 - The newest client to register an account signs for it. An unanswered signing request fails on
   the server after 15 seconds.
 - A command for the server made while disconnected is reported as not sent, never queued.

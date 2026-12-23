@@ -234,6 +234,26 @@ describe('on a page that signs for every account it holds', () => {
     expect(sign).not.toHaveBeenCalled();
   });
 
+  it('leaves a named request alone when an unnamed copy shares its id', async () => {
+    const { settle } = engine();
+    const t = setup(account(), true);
+    t.ask();
+    await flush();
+    t.ask({ accountName: undefined, instanceId: 'stale' });
+    settle[0].resolve({ id: 'r1', headers: {} });
+    await flush();
+    expect(t.send.mock.calls.map(([message]) => message.d)).toMatchObject([
+      { id: 'r1', reason: 'no_account' },
+      { id: 'r1', headers: {} },
+    ]);
+  });
+
+  it.each(['http', 'ws-auth'])('says the signer is gone when a registered account has none for %s', (type) => {
+    const t = setup(account(), true);
+    t.ask({ type });
+    expect(t.send.mock.calls.map(([message]) => message.d)).toMatchObject([{ id: 'r1', reason: 'engine_disposed' }]);
+  });
+
   it('refuses a kind it does not know at once', () => {
     engine();
     const t = setup(account(), true);
