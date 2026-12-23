@@ -8,6 +8,7 @@ import {
   isDeadTerminalError,
   onTerminalGone,
   resetTerminalGoneForTest,
+  stopOnce,
 } from './broken-pipe';
 
 const errno = (code: string) => Object.assign(new Error(`${code}: broken pipe, write`), { code, syscall: 'write' });
@@ -20,6 +21,7 @@ it("exits with the run's own code on an EPIPE and rethrows every other output er
     () => 1,
     [stdout, stderr],
     (code) => void exits.push(code),
+    new EventEmitter(),
   );
 
   stdout.emit('error', errno('EPIPE'));
@@ -45,33 +47,34 @@ it('ends a run quietly with status 0 when its stdout reader closes', async () =>
 }, 20_000);
 
 // TEALSTREET-CLI-A/B: the terminal went away under a running TUI (a closed SSH session or pty).
+// terminal-gone.test.ts drives the same path in a real pty.
 describe('a terminal that went away', () => {
   afterEach(() => {
     resetTerminalGoneForTest();
     vi.useRealTimers();
   });
 
+  const eio = () => Object.assign(new Error('EIO: i/o error, write'), { code: 'EIO', errno: -5, syscall: 'write' });
+
   it('is told apart from other errors', () => {
-    const write = Object.assign(new Error('EIO: i/o error, write'), { code: 'EIO', errno: -5, syscall: 'write' });
     expect(isDeadTerminalError(new Error('setRawMode failed with errno: 5'))).toBe(true);
-    expect(isDeadTerminalError(write)).toBe(true);
-    expect(isDeadTerminalError({ ...write, syscall: 'read' })).toBe(true);
-    // A file's EIO names its path: a failing disk, not the terminal.
-    expect(isDeadTerminalError({ ...write, path: '/home/u/.tealstreet/recording.db' })).toBe(false);
+    // A write's EIO arrives on stdout's own 'error' event; one reaching the crash handlers is a file's.
+    expect(isDeadTerminalError(eio())).toBe(false);
     expect(isDeadTerminalError(new Error('setRawMode failed with errno: 13'))).toBe(false);
     expect(isDeadTerminalError(errno('ECONNRESET'))).toBe(false);
     expect(isDeadTerminalError(new TypeError("Cannot read properties of undefined (reading 'isTTY')"))).toBe(false);
-    expect(isDeadTerminalError('EIO')).toBe(false);
+    expect(isDeadTerminalError('setRawMode failed with errno: 5')).toBe(false);
     expect(isDeadTerminalError(null)).toBe(false);
   });
 
-  it('stops every running mode before exiting with the run’s code, once, and reports nothing', async () => {
+  it('stops every running mode before exiting with the run’s code, once', async () => {
     const stdout = new EventEmitter();
     const exits: number[] = [];
     endQuietlyOnClosedOutput(
       () => 0,
       [stdout],
       (code) => void exits.push(code),
+      new EventEmitter(),
     );
     const stopped: string[] = [];
     onTerminalGone(async () => {
@@ -80,14 +83,31 @@ describe('a terminal that went away', () => {
     });
     onTerminalGone(() => void stopped.push('recorder'));
 
-    const eio = Object.assign(new Error('EIO: i/o error, write'), { code: 'EIO', syscall: 'write' });
-    expect(() => stdout.emit('error', eio)).not.toThrow();
+    expect(() => stdout.emit('error', eio())).not.toThrow();
     // A second write, and the raw-mode failure behind it, while those stops run.
-    expect(() => stdout.emit('error', eio)).not.toThrow();
+    expect(() => stdout.emit('error', eio())).not.toThrow();
     endOnDeadTerminal();
     expect(exits).toEqual([]);
     await vi.waitFor(() => expect(exits).toEqual([0]));
     expect(stopped.sort()).toEqual(['exchanges', 'recorder']);
+  });
+
+  it('takes a hangup, and every later one, through the same stop instead of the default kill', async () => {
+    const signals = new EventEmitter();
+    const exits: number[] = [];
+    endQuietlyOnClosedOutput(
+      () => 0,
+      [],
+      (code) => void exits.push(code),
+      signals,
+    );
+    const stop = vi.fn(() => new Promise((resolve) => setTimeout(resolve, 5)));
+    onTerminalGone(stop);
+    signals.emit('SIGHUP');
+    signals.emit('SIGHUP');
+    expect(signals.listenerCount('SIGHUP')).toBe(1);
+    await vi.waitFor(() => expect(exits).toEqual([0]));
+    expect(stop).toHaveBeenCalledTimes(1);
   });
 
   it('exits even when a stop throws or never settles', async () => {
@@ -97,6 +117,7 @@ describe('a terminal that went away', () => {
       () => 3,
       [],
       (code) => void exits.push(code),
+      new EventEmitter(),
     );
     onTerminalGone(() => {
       throw new Error('stop failed');
@@ -115,11 +136,35 @@ describe('a terminal that went away', () => {
       () => 0,
       [],
       (code) => void exits.push(code),
+      new EventEmitter(),
     );
     const stop = vi.fn();
     onTerminalGone(stop)();
     endOnDeadTerminal();
     await vi.waitFor(() => expect(exits).toEqual([0]));
     expect(stop).not.toHaveBeenCalled();
+  });
+});
+
+describe('a stop shared by readline close and the terminal going away', () => {
+  it('runs once, and the second caller waits for the first run to finish', async () => {
+    const steps: string[] = [];
+    const stop = stopOnce(async () => {
+      steps.push('stopping');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      steps.push('stopped');
+    });
+    const close = stop().then(() => steps.push('close exits'));
+    const hangup = stop().then(() => steps.push('hangup exits'));
+    await Promise.all([close, hangup]);
+    expect(steps).toEqual(['stopping', 'stopped', 'close exits', 'hangup exits']);
+  });
+
+  it('lets every caller see a failed stop', async () => {
+    const stop = stopOnce(() => {
+      throw new Error('stop failed');
+    });
+    await expect(stop()).rejects.toThrow('stop failed');
+    await expect(stop()).rejects.toThrow('stop failed');
   });
 });

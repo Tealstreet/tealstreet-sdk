@@ -11,7 +11,6 @@
  */
 import wrapAnsi from 'wrap-ansi';
 
-import { isDeadTerminalError } from '../broken-pipe';
 import { terminalText } from '../console-glyphs';
 import { resumeFooter, suspendFooter } from '../footer';
 import { suspendStatusLine, resumeStatusLine } from '../status-line';
@@ -151,12 +150,7 @@ export class WatchMode {
   // the shell on the alternate screen, which has no scrollback, or drop the
   // messages kept during the watch, the error among them (TEAL-53).
   private readonly restoreMainScreen = (): void => {
-    try {
-      if (process.stdin.isTTY) process.stdin.setRawMode(false);
-    } catch (error) {
-      // A terminal that went away has no mode to restore (TEALSTREET-CLI-A).
-      if (!isDeadTerminalError(error)) throw error;
-    }
+    if (process.stdin.isTTY) process.stdin.setRawMode(false);
     process.stdout.write(EXIT_ALT_SCREEN + terminalText(this.config.exitTranscript?.() ?? ''));
   };
   // A signal's default action skips 'exit'; exiting on it runs the restore above.

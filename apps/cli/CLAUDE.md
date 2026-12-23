@@ -232,11 +232,18 @@ Load-bearing details:
   TEALSTREET-CLI-9). `endQuietlyOnClosedOutput` (`src/broken-pipe.ts`) exits on an EPIPE
   from those two streams only, with the `--json` document's code; nothing is printed or reported.
 - **Nor is a terminal that went away** (a closed SSH session or pty under a running TUI,
-  TEALSTREET-CLI-A/B). EIO on those streams, Bun's `setRawMode failed with errno: 5`, or a
-  stream (no `path`) read/write EIO reaching the crash handlers calls `endOnDeadTerminal`: nothing
-  is reported, every long-running mode's `onTerminalGone` stop runs (the REPL's `stopSession`, the
-  recorders, the cross-trade daemon), and the run exits with that same code after them, or after
-  10 s. A new long-running mode registers its stop there, or a dead terminal ends it unstopped.
+  TEALSTREET-CLI-A/B). Bun reports it three ways, all verified in a real pty: SIGHUP, EIO on
+  stdout's `'error'` event, and `setRawMode failed with errno: 5` on stdin's, which has no
+  listener and so reaches the crash handlers. All three call `endOnDeadTerminal`: every
+  long-running mode's `onTerminalGone` stop runs (the REPL's `stopSession`, each recorder, the
+  cross-trade daemon), then the run exits with that same code, after at most 10 s. **The
+  SIGHUP listener is what lets the stops run at all**: Bun's default kills the process. Each
+  stop is shared by every caller (`stopOnce`, or the daemon's `stopping ??=`), because a
+  hung-up pty also ends readline at once, and a second instant run would let its caller exit
+  mid-cleanup. Sentry's own uncaught-exception integration sees the raw-mode error before the
+  CLI's handler, so `beforeSend` drops it by `isDeadTerminalError`. A new long-running mode
+  registers its stop there, or a dead terminal ends it unstopped. `terminal-gone.test.ts`
+  drives a pty and fails if any of the three parts is removed.
 - **This binary runs on user machines against their own accounts**, so the
   shared restrictive Sentry `dataCollection` baseline is used, `server_name` is
   deleted, and the HTTP/fetch integrations are filtered out (`Http` plus

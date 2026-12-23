@@ -31,7 +31,13 @@ import { cleanupStaleUpdate } from './windows-update';
 import { fireCheckin } from './checkin';
 import { getAuthState, login, logout, showAuthStatus } from './auth';
 import { emitJsonAndExit, enterJsonMode, isJsonMode, jsonExitCode } from './jsonMode';
-import { endOnDeadTerminal, endQuietlyOnClosedOutput, isDeadTerminalError, onTerminalGone } from './broken-pipe';
+import {
+  endOnDeadTerminal,
+  endQuietlyOnClosedOutput,
+  isDeadTerminalError,
+  onTerminalGone,
+  stopOnce,
+} from './broken-pipe';
 import { initCliSentry, captureCliError, flushCliSentry } from './sentry';
 
 // Start console interception early to catch all logs
@@ -575,12 +581,13 @@ recordCmd
 
       // Keep running until interrupted
       await new Promise<void>((resolve) => {
-        const shutdown = async () => {
+        // One stop for Ctrl+C, SIGTERM and a terminal that went away.
+        const shutdown = stopOnce(async () => {
           printOutput(chalk.yellow('\nStopping recorder...'));
           await recorder.stop();
           printOutput(chalk.green(`${G.ok} Recorder stopped`));
           resolve();
-        };
+        });
 
         process.on('SIGINT', shutdown);
         process.on('SIGTERM', shutdown);
@@ -771,12 +778,13 @@ recordCmd
       printOutput(chalk.gray('  Press Ctrl+C to stop recording\n'));
 
       await new Promise<void>((resolve) => {
-        const shutdown = async () => {
+        // One stop for Ctrl+C, SIGTERM and a terminal that went away.
+        const shutdown = stopOnce(async () => {
           printOutput(chalk.yellow('\nStopping recorder...'));
           await recorder.stop();
           printOutput(chalk.green(`${G.ok} Recorder stopped`));
           resolve();
-        };
+        });
 
         process.on('SIGINT', shutdown);
         process.on('SIGTERM', shutdown);
