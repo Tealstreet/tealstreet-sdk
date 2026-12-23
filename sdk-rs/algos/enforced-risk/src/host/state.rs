@@ -275,6 +275,12 @@ pub fn holds_one_whole_stop(exchange_name: &str) -> bool {
     keeps_full_stop_on(exchange_name) || TRADER_WHOLE_STOP_VENUES.contains(&exchange_name)
 }
 
+/// TS: takesWholeStopAlone. Orderly's engine refuses an amount-0 stop sent by itself, so there only
+/// an entry can bring the side its first one.
+pub fn takes_whole_stop_alone(exchange_name: &str) -> bool {
+    !ORDERLY_VENUES.contains(&exchange_name)
+}
+
 /// TS: UNMARKED_SLOT_VENUES. One whole stop per position, listed at size 0 with no `stopScope`
 /// (TEAL-939).
 fn is_unmarked_slot_venue(exchange_name: &str) -> bool {

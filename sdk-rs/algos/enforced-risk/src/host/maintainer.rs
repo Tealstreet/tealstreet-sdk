@@ -56,6 +56,11 @@ pub const PUT_BACK_MS: f64 = 5_000.0;
 /// TS: PUT_BACK_LIMIT_MS. The whole wait, with the time that stop still shows as being cancelled.
 pub const PUT_BACK_LIMIT_MS: f64 = 20_000.0;
 
+/// TS: MOVE_RETRY_MS. The wait before a failed move is tried again, doubling per failure.
+pub const MOVE_RETRY_MS: f64 = 2_000.0;
+/// TS: MOVE_RETRY_MAX_MS.
+pub const MOVE_RETRY_MAX_MS: f64 = 60_000.0;
+
 /// TS: UNSEEN_STOP_LOOK_MS. How soon a side growing by a part looks again for one sent before.
 pub const PART_LOOK_MS: f64 = 1_000.0;
 
@@ -117,6 +122,8 @@ pub enum Event {
     /// TS recheckAfter: run the account's maintenance `delay_ms + 100` later; replaces any earlier
     /// recheck of `k`.
     RecheckAfter { k: String, delay_ms: f64 },
+    /// The same for a failed move, only where no recheck of `k` is set (TEAL-1049).
+    RetryAfter { k: String, delay_ms: f64 },
     /// The recheck of `k` is no longer wanted (TS clearFirstStopRefusal).
     CancelRecheck { k: String },
     /// TEAL-631: a telemetry record for the host's diagnostic path (`super::telemetry`).
@@ -309,6 +316,9 @@ pub struct MaintainerState {
     consolidate_retry: BTreeMap<String, Backoff>,
     consolidate_seen: BTreeMap<String, (String, f64)>,
     near_liquidation_noticed: BTreeSet<String>,
+    /// TS: failedStopMoves. Sides whose last move failed or got no answer, none confirmed since.
+    failed_moves: BTreeSet<String>,
+    move_retry_ms: BTreeMap<String, f64>,
     warned: BTreeMap<String, String>,
     /// Sides whose stop the venue's engine may place again (Bitunix, WOO, BloFin, TEAL-939).
     shared_stops: BTreeMap<String, SharedStop>,
@@ -685,6 +695,17 @@ impl MaintainerState {
 
     fn recheck_after(&mut self, k: &str, delay_ms: f64) {
         self.events.push(Event::RecheckAfter {
+            k: k.to_owned(),
+            delay_ms,
+        });
+    }
+
+    /// No order waits for a move and no frame need follow it (TEAL-1049): try again until it lands.
+    fn retry_move(&mut self, k: &str) {
+        let last = self.move_retry_ms.get(k).copied();
+        let delay_ms = math_min(last.unwrap_or(MOVE_RETRY_MS / 2.0) * 2.0, MOVE_RETRY_MAX_MS);
+        self.move_retry_ms.insert(k.to_owned(), delay_ms);
+        self.events.push(Event::RetryAfter {
             k: k.to_owned(),
             delay_ms,
         });
@@ -1365,6 +1386,10 @@ impl MaintainerState {
         self.consolidate_retry.remove(m);
         self.consolidate_seen.remove(m);
         self.near_liquidation_noticed.remove(m);
+        if let Some((_, k)) = m.split_once('\u{0}') {
+            self.failed_moves.remove(k);
+            self.move_retry_ms.remove(k);
+        }
         self.clear_warning(m);
     }
 }
@@ -1638,6 +1663,10 @@ pub struct SidePass {
     initial: Option<SidePlan>,
     candidate_legs: Option<Vec<Leg>>,
     stop_ids: Vec<String>,
+    /// In applySide's loop over the side's stops: a throw there is a failed move.
+    moving: bool,
+    /// TS landed. Every stop the loop saw is known to rest where it should, or nearer.
+    landed: bool,
     replaced: BTreeSet<String>,
     claimed: BTreeSet<String>,
     pending_before_pass: bool,
@@ -1660,6 +1689,8 @@ impl SidePass {
             initial: None,
             candidate_legs: None,
             stop_ids: Vec::new(),
+            moving: true,
+            landed: true,
             replaced: BTreeSet::new(),
             claimed: BTreeSet::new(),
             pending_before_pass: false,
@@ -1719,6 +1750,7 @@ impl SidePass {
         {
             ctx.maintainer
                 .record_window_end(&k, WindowEnd::Inactive, now);
+            ctx.maintainer.failed_moves.remove(&k);
             ctx.maintainer.clear_first_stop_refusal(&k, &m);
             ctx.maintainer.part_refusals.remove(&m);
             ctx.maintainer.forget_consolidation(&m);
@@ -1785,6 +1817,7 @@ impl SidePass {
             && none.reason == AutoStopNoneReason::Flat
         {
             ctx.maintainer.forget_side_trigger(&k);
+            ctx.maintainer.failed_moves.remove(&k);
             if ctx.maintainer.sides_seen_open.remove(&k) {
                 ctx.state.forget_own_auto_stop_legs(
                     &account,
@@ -2150,6 +2183,8 @@ impl SidePass {
                             },
                         );
                         self.replaced.insert(stop.id.clone());
+                        ctx.maintainer.failed_moves.insert(k.clone());
+                        self.landed = false;
                         Ok(after)
                     }
                     SendResult::Failed { message, .. } => {
@@ -2445,6 +2480,10 @@ impl SidePass {
         index: usize,
     ) -> Result<Option<Action>, PassError> {
         let Some(id) = self.stop_ids.get(index).cloned() else {
+            self.moving = false;
+            if self.landed {
+                ctx.maintainer.failed_moves.remove(&self.k);
+            }
             self.stage = Stage::Final;
             return Ok(None);
         };
@@ -2472,6 +2511,7 @@ impl SidePass {
         // moved by another session: it may be the trader's now; not moved until a read shows
         if let Some(wait) = ctx.state.auto_stop_move_recheck(&stop, &self.account, now) {
             ctx.maintainer.recheck_after(&k, wait);
+            self.landed = false;
             return Ok(None);
         }
         let pending_key = side_entry(&k, &stop.id);
@@ -2597,6 +2637,7 @@ impl SidePass {
                     .replaced_pending_cancel
                     .insert(pending_key.clone());
             } else if self.pending_before_pass {
+                self.landed = false;
                 self.replaced.insert(stop.id.clone());
                 return self.continue_after(after);
             } else {
@@ -2610,6 +2651,7 @@ impl SidePass {
         {
             // a replacement may already be on its way to a frame: wait for it
             if self.pending_before_pass {
+                self.landed = false;
                 self.replaced.insert(stop.id.clone());
                 return self.continue_after(after);
             }
@@ -3206,6 +3248,24 @@ impl SidePass {
             self.tighten = Some(Some(result));
             return;
         }
+        match &outcome {
+            Err(PassError::Move(_)) if self.moving => {
+                ctx.maintainer.failed_moves.insert(self.k.clone());
+            }
+            // a replacement still unanswered, or a pass that could not act: the side keeps its warning
+            Ok(()) if ctx.maintainer.failed_moves.contains(&self.k) => {
+                if !ctx.maintainer.warned.contains_key(&m) {
+                    let reason = Param::reason(messages::auto_move_unanswered().into());
+                    let message = messages::auto_move_failed(&self.symbol, side, price, reason);
+                    ctx.maintainer.warn_once(&m, message, now);
+                }
+                return;
+            }
+            Ok(()) => {
+                ctx.maintainer.move_retry_ms.remove(&self.k);
+            }
+            Err(_) => {}
+        }
         // TS observeProtection: a refused first stop is a placement refusal, any other throw a failed move
         let view = ctx.view;
         let warning = outcome
@@ -3236,11 +3296,14 @@ impl SidePass {
                 messages::auto_cancel_failed(&self.symbol, side, price, Param::reason(message)),
                 now,
             ),
-            Err(PassError::Move(message)) => ctx.maintainer.warn_once(
-                &m,
-                messages::auto_move_failed(&self.symbol, side, price, Param::reason(message)),
-                now,
-            ),
+            Err(PassError::Move(message)) => {
+                ctx.maintainer.warn_once(
+                    &m,
+                    messages::auto_move_failed(&self.symbol, side, price, Param::reason(message)),
+                    now,
+                );
+                ctx.maintainer.retry_move(&self.k);
+            }
             Ok(()) => {
                 if let Some(warning) = warning {
                     let message = messages::side_message(&self.symbol, side, warning);

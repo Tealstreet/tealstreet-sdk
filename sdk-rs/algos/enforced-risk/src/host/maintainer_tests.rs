@@ -248,6 +248,89 @@ fn only_reprices_the_full_stop_as_fills_land() {
     assert_eq!(prices, asked);
 }
 
+/// The retries asked for since the last look.
+fn retries(world: &mut World) -> Vec<f64> {
+    let events = std::mem::take(&mut world.events);
+    events
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::RetryAfter { delay_ms, .. } => Some(delay_ms),
+            _ => None,
+        })
+        .collect()
+}
+
+// TEAL-1049: no order waits for a move, so a failed one is tried again with no frame to bring it
+#[test]
+fn a_failed_move_is_retried_with_a_doubling_wait_until_it_lands() {
+    let mut world = World::new();
+    world.venue = Box::new(|_, _| fail("amend refused"));
+    let mut waits = Vec::new();
+    for _ in 0..7 {
+        world.pass();
+        waits.extend(retries(&mut world));
+    }
+    assert_eq!(
+        waits,
+        vec![
+            2_000.0, 4_000.0, 8_000.0, 16_000.0, 32_000.0, 60_000.0, 60_000.0
+        ]
+    );
+    assert_eq!(world.amends().len(), 7);
+    world.venue = Box::new(ok_venue);
+    world.pass();
+    assert!(
+        world
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::ClearWarning { .. }))
+    );
+    assert!(retries(&mut world).is_empty());
+    // the next failure starts over
+    world.set_orders(vec![stop("a", 57_000.0)]);
+    world.venue = Box::new(|_, _| fail("amend refused"));
+    world.pass();
+    assert_eq!(retries(&mut world), vec![2_000.0]);
+}
+
+// TEAL-1049: a replacement with no answer is warned about at once, and the warning stays until it shows
+#[test]
+fn an_unanswered_replacement_warns_until_it_shows() {
+    let mut world = bitrue();
+    world.venue = Box::new(|action, orders| match action {
+        Action::PlaceStop { .. } => SendResult::Failed {
+            message: "timed out".into(),
+            may_have_taken_effect: true,
+            fields: Default::default(),
+        },
+        other => ok_venue(other, orders),
+    });
+    let unanswered = messages::auto_move_failed(
+        SYMBOL,
+        PositionSide::Long,
+        58_000.0,
+        Param::reason(messages::auto_move_unanswered().into()),
+    );
+    let cleared = |world: &World| {
+        world
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::ClearWarning { .. }))
+    };
+    world.pass();
+    assert_eq!(world.warnings(), vec![unanswered.clone()]);
+    // no frame shows it yet: nothing is sent again and the warning stays
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    assert_eq!(world.warnings(), vec![unanswered]);
+    assert!(!cleared(&world));
+    world.set_orders(vec![sized("a", 1.0, 57_000.0), sized("new", 1.0, 58_000.0)]);
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    assert_eq!(world.cancelled(), vec!["a".to_owned()]);
+    assert!(cleared(&world));
+}
+
 // TS: "backs off a refused Full stop rather than resend it every pass, and keeps the warning up"
 #[test]
 fn backs_off_a_refused_full_stop() {
