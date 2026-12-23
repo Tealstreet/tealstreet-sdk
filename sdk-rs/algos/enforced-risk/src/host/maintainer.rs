@@ -3489,10 +3489,7 @@ impl SidePass {
                     messages::auto_move_failed(&self.symbol, side, price, Param::reason(message)),
                     now,
                 );
-                // a refused BloFin slot is its hold's to try again; a move that fails beside one is not
-                if self.moving || !ctx.maintainer.blofin_stop_slot_holds.contains_key(&m) {
-                    ctx.maintainer.retry_move(&self.k, initial.open);
-                }
+                ctx.maintainer.retry_move(&self.k, initial.open);
             }
             Ok(()) => {
                 if let Some(warning) = warning {

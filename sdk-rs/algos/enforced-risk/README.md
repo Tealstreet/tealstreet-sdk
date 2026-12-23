@@ -115,8 +115,8 @@ holds the slot, or while a stop's owner is unknown.
 
 A move that fails is the maintainer's to finish: it warns and emits `Event::RetryAfter`, 2 s after the first
 failure and doubling to 60 s, which a host keeps on a timer of its own: the side's other recheck can be 180 s away, and must neither hold a
-retry back nor be lost to it. A refused BloFin slot gets none, since its hold decides when
-to try again; a move that fails while the slot is held does. The wait ends with the trade: a side seen to open or close, or a symbol with
+retry back nor be lost to it. A refused first stop asks for one too, as
+on the web: that pass sends nothing, since the refusal has its own backoff. The wait ends with the trade: a side seen to open or close, or a symbol with
 nothing left on it, starts over from 2 s and emits `Event::CancelRetry`. A replacement with
 no answer warns `auto_move_unanswered` and keeps the warning until the stop rests or the side is flat.
 

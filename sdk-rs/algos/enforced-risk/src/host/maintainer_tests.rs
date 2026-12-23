@@ -382,7 +382,12 @@ fn a_move_that_fails_beside_a_held_blofin_slot_is_still_retried() {
     world.pass();
     assert_eq!(world.placed().len(), 1);
     assert!(world.maintainer.has_blofin_stop_slot_hold());
-    assert!(retries(&mut world).is_empty(), "the slot is the hold's");
+    // as on the web, the refusal asks for a retry too: that pass sends nothing, and ends the wait
+    assert_eq!(retries(&mut world), vec![2_000.0]);
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    assert!(cancels_retry(&world));
+    world.clear();
     world.set_orders(vec![
         entry("e1", Some("tsaslentryaaaaaaaaaaaa")),
         leg("e1__stop_loss", "e1", 57_000.0),

@@ -724,7 +724,11 @@ async fn blofin_duplicate_whole_stop_waits_for_the_slot_to_be_seen_free() {
         }
         assert_eq!(world.placed().len(), 1);
         assert_eq!(world.placed()[0].amount, 0.0);
-        assert_eq!(world.resident.rechecks.len(), 1, "the refusal's backoff");
+        assert_eq!(
+            world.resident.rechecks.len(),
+            2,
+            "the refusal's backoff, and the pass retry that sends nothing"
+        );
 
         for _ in 0..8 {
             clock.0.set(clock.0.get() + 180_001.0);
