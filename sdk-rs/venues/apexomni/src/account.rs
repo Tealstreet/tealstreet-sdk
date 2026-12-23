@@ -1133,6 +1133,9 @@ impl ApexOmni {
                     mark,
                     unproven: unproven.clone(),
                 };
+                // The cover never speaks for a market this client does not carry.
+                read.unproven
+                    .retain(|symbol| symbol.is_empty() || cx.store.market(symbol).is_some());
                 if std::mem::take(&mut self.account.placed_during_read) {
                     read.unproven.push(String::new());
                 }

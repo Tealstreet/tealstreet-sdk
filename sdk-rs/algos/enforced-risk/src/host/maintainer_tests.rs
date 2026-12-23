@@ -3023,3 +3023,161 @@ fn one_whole_stop_venues_wait_for_the_balance_and_the_judgement() {
         assert!(matches!(step, PassStep::Finished), "{case}: {step:?}");
     }
 }
+
+const CLOID: &str = "0x74736173000000000000000000000001";
+
+/// An own resting entry of `status` and its stop, as `exchange`'s engine lists them (TEAL-1076).
+fn entry_with_stop(exchange: &str, status: OrderStatus, at: f64) -> [Order; 2] {
+    let tag = match exchange {
+        "hyperliquid" => CLOID,
+        _ => "tsaslentryaaaaaaaaaaaa",
+    };
+    let resting = Order {
+        status,
+        ..entry("e1", Some(tag))
+    };
+    let stop = match exchange {
+        // no parent: KuCoin's names the entry in its id, Hyperliquid's names none
+        "kucoin" | "hyperliquid" => Order {
+            id: if exchange == "kucoin" {
+                "e1__stop_loss".into()
+            } else {
+                "77".into()
+            },
+            client_order_id: Some(tag.into()),
+            ..sized("", 0.001, at)
+        },
+        _ => leg("e1__stop_loss", "e1", at),
+    };
+    [resting, stop]
+}
+
+fn entry_stop_warning() -> RuntimeMessage {
+    messages::auto_move_failed(
+        SYMBOL,
+        PositionSide::Long,
+        58_000.0,
+        Param::reason(messages::auto_attached_move_unsupported().into()),
+    )
+}
+
+const RESTING: [OrderStatus; 4] = [
+    OrderStatus::Open,
+    OrderStatus::Creating,
+    OrderStatus::Updating,
+    OrderStatus::Canceling,
+];
+
+// TEAL-1076: an entry's stop is never the position's, whatever the entry is doing
+#[test]
+fn a_side_gets_its_own_stop_beside_a_resting_entrys() {
+    for exchange in ["hyperliquid", "kucoin", "bitrue", "coinbase"] {
+        for status in RESTING {
+            let mut world = World::new();
+            world.exchange = exchange.into();
+            world.set_orders(entry_with_stop(exchange, status, 57_000.0).into());
+            world.pass();
+            assert_eq!(world.placed().len(), 1, "{exchange} {status:?}");
+            assert_eq!(world.sent.len(), 1, "{exchange} {status:?}");
+            assert_eq!(world.warnings(), vec![entry_stop_warning()], "{exchange}");
+        }
+    }
+}
+
+#[test]
+fn the_sides_own_stop_moves_and_the_entrys_is_left_alone() {
+    for (exchange, status) in ["hyperliquid", "kucoin"]
+        .into_iter()
+        .flat_map(|exchange| RESTING.map(|status| (exchange, status)))
+    {
+        let mut world = World::new();
+        world.exchange = exchange.into();
+        let [resting, attached] = entry_with_stop(exchange, status, 57_000.0);
+        world.set_orders(vec![resting, attached.clone(), stop("own", 57_000.0)]);
+        world.pass();
+        assert!(!world.sent.is_empty(), "{exchange} {status:?}");
+        assert!(world.sent.iter().all(|action| match action {
+            Action::Amend { order, .. } => order.id == "own",
+            Action::Cancel { orders } => orders.iter().all(|o| o.id == "own"),
+            Action::PlaceStop { amount, .. } => *amount == 0.0,
+        }));
+        assert_eq!(world.warnings(), vec![entry_stop_warning()]);
+    }
+}
+
+// the entry's stop at the auto price or nearer risks nothing more: nothing is said, and consolidation leaves it
+#[test]
+fn an_entrys_stop_at_the_auto_price_is_quiet_and_never_consolidated() {
+    for exchange in ["hyperliquid", "kucoin"] {
+        let mut world = World::new();
+        world.exchange = exchange.into();
+        let [resting, attached] = entry_with_stop(exchange, OrderStatus::Canceling, 58_000.0);
+        world.set_orders(vec![resting, attached, stop("own", 58_000.0)]);
+        for _ in 0..3 {
+            world.pass();
+            world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
+        }
+        assert!(world.sent.is_empty(), "{exchange}: {:?}", world.sent);
+        assert!(world.warnings().is_empty());
+    }
+}
+
+// once the entry is gone its stop is the side's like any other
+#[test]
+fn a_filled_entrys_stop_is_consolidated_into_the_sides_own() {
+    for exchange in ["hyperliquid", "kucoin"] {
+        let mut world = World::new();
+        world.exchange = exchange.into();
+        let [_, attached] = entry_with_stop(exchange, OrderStatus::Open, 58_000.0);
+        let id = attached.id.clone();
+        world.set_orders(vec![attached, stop("own", 58_000.0)]);
+        world.pass();
+        world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
+        world.pass();
+        assert_eq!(world.cancelled(), vec![id], "{exchange}");
+    }
+}
+
+// Bybit's engine moves an entry's stop: its refusal is said only once the side's own stop is done
+#[test]
+fn a_refused_entry_stop_move_waits_for_the_sides_own_stop() {
+    let refuse_entry = |action: &Action, orders: &mut Vec<Rc<Order>>| match action {
+        Action::Amend { order, .. } if order.id == "e1__stop_loss" => fail("entry stop refused"),
+        other => ok_venue(other, orders),
+    };
+    for own in [false, true] {
+        let mut world = World::new();
+        world.venue = Box::new(refuse_entry);
+        let mut orders: Vec<Order> = entry_with_stop("bybit", OrderStatus::Open, 57_000.0).into();
+        if own {
+            orders.push(stop("own", 57_000.0));
+        }
+        world.set_orders(orders);
+        world.pass();
+        assert_eq!(world.sent.len(), 2);
+        assert_eq!(world.placed().len(), usize::from(!own));
+        assert_eq!(world.amends().iter().any(|(id, _, _)| id == "own"), own);
+        assert_eq!(world.warnings().len(), 1);
+        assert!(world.warnings()[0].text.contains("entry stop refused"));
+        assert_eq!(retries(&mut world), vec![2_000.0]);
+    }
+}
+
+// the side's own failure is the one said; an account that changed says nothing
+#[test]
+fn a_later_error_replaces_the_entry_stops() {
+    let world_with = |then: SendResult| {
+        let mut world = World::new();
+        world.set_orders(entry_with_stop("bybit", OrderStatus::Open, 57_000.0).into());
+        world.venue = Box::new(move |action, _| match action {
+            Action::Amend { .. } => fail("entry stop refused"),
+            _ => then.clone(),
+        });
+        world.pass();
+        world
+    };
+    let refused = world_with(fail("own stop refused"));
+    assert_eq!(refused.warnings().len(), 1);
+    assert!(refused.warnings()[0].text.contains("own stop refused"));
+    assert!(world_with(SendResult::AccountChanged).warnings().is_empty());
+}
