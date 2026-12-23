@@ -4083,8 +4083,8 @@ impl Venue for BybitLinear {
         }
     }
 
-    fn stale_tickers(&self, store: &safe_cex_engine::Store) -> Vec<String> {
-        self.stale_tickers(store)
+    fn stale_tickers(&self, store: &safe_cex_engine::Store, now: f64) -> Vec<String> {
+        self.stale_tickers(store, now)
     }
 
     fn on_ticker_interest(

@@ -1179,12 +1179,12 @@ impl ChaserBook {
             }
         }
         let symbol = &chase.options.symbol;
-        // Unread, the resting order stays: neither ended nor moved on an old price.
+        // Unread, the last known price can still end the chase; it never moves the order.
         let _ = self.cx.fresh_price(symbol).await;
         if chase.is_stopped() {
             return;
         }
-        if chase.options.terminate.is_some() && !self.store().is_stale(symbol) {
+        if chase.options.terminate.is_some() {
             let last = self
                 .store()
                 .tickers

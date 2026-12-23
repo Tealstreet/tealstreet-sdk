@@ -1017,7 +1017,9 @@ impl TwapInstance {
     pub fn resume(&mut self, env: &mut dyn TwapEnv) {
         if self.state.status == TwapStatus::Paused {
             let now = env.now_ms();
-            self.slice_due_at = Some(self.state.next_order_at.max(now));
+            // A slice still going out schedules the next one itself when it settles.
+            let due_at = self.state.next_order_at.max(now);
+            self.slice_due_at = self.pending.is_empty().then_some(due_at);
             self.set_status(TwapStatus::Running);
         }
     }

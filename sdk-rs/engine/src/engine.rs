@@ -5357,7 +5357,7 @@ pub trait Venue {
 
     /// Tickers whose stored price may be old because nothing streams them
     /// (`ticker_interest`). An algo reads one again before it prices an order from it.
-    fn stale_tickers(&self, _store: &Store) -> Vec<String> {
+    fn stale_tickers(&self, _store: &Store, _now: f64) -> Vec<String> {
         Vec::new()
     }
 
@@ -6601,8 +6601,8 @@ impl<V: Venue> Engine<V> {
     }
 
     /// The venue's [`Venue::stale_tickers`], for hosts whose algos price orders.
-    pub fn stale_tickers(&self) -> Vec<String> {
-        self.venue.stale_tickers(&self.store)
+    pub fn stale_tickers(&self, now: f64) -> Vec<String> {
+        self.venue.stale_tickers(&self.store, now)
     }
 
     /// The venue's [`Venue::order_minimum`], for hosts whose algos size orders
@@ -7214,6 +7214,8 @@ impl<V: Venue> Engine<V> {
         }
         if self.public_feed_policy() != PublicFeedPolicy::Direct {
             match &event {
+                // It opens no feed there: it says which prices its source streams.
+                Event::Command(Command::SetTickerInterest { .. }) if self.io.core.frame_fed => {}
                 Event::Command(Command::UnsubscribeOrderBook { symbol }) => {
                     self.shared_books.remove(symbol);
                     return;
@@ -7263,7 +7265,6 @@ impl<V: Venue> Engine<V> {
             Event::Command(Command::RepairSubscription(topic)) => {
                 self.repair_subscription(now, &topic);
             }
-            // A frame-fed engine keeps it too: it says which prices its source streams.
             Event::Command(Command::SetTickerInterest { interest }) => {
                 self.venue.on_ticker_interest(&mut cx, interest)
             }

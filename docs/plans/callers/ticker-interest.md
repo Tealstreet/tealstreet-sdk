@@ -3,19 +3,19 @@
 A Bybit account streamed `tickers.<symbol>` for every listed market, whether or not
 anything read them. `setTickerInterest` lets a host say what it reads.
 
-| Call                                | Streams                                                         |
-| ----------------------------------- | --------------------------------------------------------------- |
-| never                               | Every ticker, as before (CLI, mobile, hosted)                   |
-| `setTickerInterest(['BTCUSDT', …])` | Those, plus everything in the next table                        |
-| `setTickerInterest([])`             | Only what is in the next table                                  |
+| Call                                | Streams                                                          |
+| ----------------------------------- | ---------------------------------------------------------------- |
+| never                               | Every ticker, as before (CLI, mobile, hosted)                    |
+| `setTickerInterest(['BTCUSDT', …])` | Those, plus everything in the next table                         |
+| `setTickerInterest([])`             | Only what is in the next table                                   |
 | `setTickerInterest('all')`          | Every ticker. Use it while something listing all markets is open |
 
-| Always streamed                                | Added by                        |
-| ---------------------------------------------- | ------------------------------- |
-| Open positions and live orders                 | The engine                      |
-| Symbols with an open book, candles or trades   | The engine                      |
-| Running chasers and TWAPs                      | `RustEngineExchange`            |
-| The feed's busiest market, beside any other    | The engine, to keep the feed alive |
+| Always streamed                              | Added by                           |
+| -------------------------------------------- | ---------------------------------- |
+| Open positions and live orders               | The engine                         |
+| Symbols with an open book, candles or trades | The engine                         |
+| Running chasers and TWAPs                    | `RustEngineExchange`               |
+| The feed's busiest market, beside any other  | The engine, to keep the feed alive |
 
 - **Call it on the page's exchange.** A worker mirror sends it on as `ui:state`
   `{ tickerInterest }`, and the worker keeps it for a recovered engine. Name every symbol
@@ -36,7 +36,9 @@ anything read them. `setTickerInterest` lets a host say what it reads.
   order, an `exec` command, a chaser and a TWAP limit slice read a price nothing streams
   before using it. An `exec wait` on a price does too, and the symbol then streams for 30 s
   at a time. If the read fails the order is refused as not sent, with the reason, and a
-  chaser's resting order stays where it is.
+  chaser's resting order stays where it is, though its length limit still ends it on the
+  last known price. A wait whose price arrives after its timeout sends nothing, and a TWAP
+  slice paused during its read goes out after the resume at another fresh price.
 - **Options** are not named here. They stream for `setActiveTickerSymbols` and
   `setOptionInterest`, as before (`option-tickers.md`).
 - **Hosted and shared-feed accounts** are not narrowed: a hosted client sending the command

@@ -561,6 +561,7 @@ fn a_read_price_never_stands_in_for_a_live_one_on_a_held_symbol() {
 }
 
 const POSITION_READ: &str = "/v5/position/list?category=linear&symbol=";
+const CREATED: &str = r#"{"retCode":0,"result":{"list":[{"orderId":"made"}]},"retExtInfo":{"list":[{"code":0,"msg":"OK"}]}}"#;
 const PRICE_READ: &str = "/v5/market/tickers?category=linear&symbol=";
 
 fn price(h: &mut Harness, symbol: &str, last: &str) {
@@ -585,6 +586,63 @@ fn a_display_read_never_prices_an_order() {
     price(&mut h, "SOLUSDT", "3100");
     let body = h.take("/v5/order/create").body.unwrap();
     assert!(body.contains("\"triggerDirection\":\"2\""), "{body}");
+}
+
+/// A read kept for one reference never answers another it did not report.
+#[test]
+fn a_kept_read_without_the_mark_price_does_not_price_a_mark_trigger() {
+    let v = Variant::Linear;
+    let mut h = ready(v, Some(symbols(&[])));
+    run(&mut h, v, 10_000.0);
+    let mut by_last = conditional("SOLUSDT", 3050.0);
+    let mut by_mark = conditional("SOLUSDT", 3050.0);
+    for (command, id, trigger) in [
+        (&mut by_last, 7, StopTriggerType::LastPrice),
+        (&mut by_mark, 8, StopTriggerType::MarkPrice),
+    ] {
+        let Command::PlaceOrders { command, orders } = command else {
+            unreachable!()
+        };
+        *command = id;
+        orders[0].trigger_type = Some(trigger);
+    }
+    h.command(by_last);
+    h.respond(&format!("{POSITION_READ}SOLUSDT"), 200, ONE_WAY);
+    h.respond(
+        &format!("{PRICE_READ}SOLUSDT"),
+        200,
+        r#"{"retCode":0,"retMsg":"OK","result":{"category":"linear","list":[{"symbol":"SOLUSDT","lastPrice":"3100","indexPrice":"","markPrice":""}]}}"#,
+    );
+    h.respond("/v5/order/create", 200, CREATED);
+    assert!(h.result(7).unwrap().is_ok(), "{:?}", h.result(7));
+    h.command(by_mark);
+    if h.has_request(&format!("{POSITION_READ}SOLUSDT")) {
+        h.respond(&format!("{POSITION_READ}SOLUSDT"), 200, ONE_WAY);
+    }
+    assert!(!h.has_request("/v5/order/create"), "{:?}", h.paths());
+    price(&mut h, "SOLUSDT", "3100");
+    let body = h.take("/v5/order/create").body.unwrap();
+    assert!(body.contains("\"triggerDirection\":\"2\""), "{body}");
+}
+
+/// Its distance is measured from the last price, so moving a trailing stop needs a live one.
+#[test]
+fn moving_a_trailing_stop_measures_from_a_fresh_price() {
+    let v = Variant::Linear;
+    let mut h = ready(v, Some(symbols(&[])));
+    run(&mut h, v, 10_000.0);
+    position(&mut h, "SOLUSDT", "1");
+    h.message("/v5/private", r#"{"topic":"order","data":[{"category":"linear","symbol":"SOLUSDT","orderId":"trail","orderStatus":"Untriggered","orderType":"Market","stopOrderType":"TrailingStop","side":"Sell","price":"0","triggerPrice":"2900","qty":"1","cumExecQty":"0","leavesQty":"1","reduceOnly":true,"closeOnTrigger":true,"positionIdx":0}]}"#);
+    h.command(Command::AmendOrder {
+        command: 7,
+        id: "trail".into(),
+        price: Some(2_800.0),
+        amount: None,
+    });
+    assert!(!h.has_request("/v5/position/trading-stop"));
+    price(&mut h, "SOLUSDT", "3100");
+    let body = h.take("/v5/position/trading-stop").body.unwrap();
+    assert!(body.contains("\"trailingStop\":\"300\""), "{body}");
 }
 
 #[test]
@@ -705,14 +763,21 @@ fn algo_read(h: &mut Harness, id: u32, symbol: &str) {
 }
 
 fn stale(h: &Harness, symbol: &str) -> bool {
-    h.engine.stale_tickers().iter().any(|stale| stale == symbol)
+    h.engine
+        .stale_tickers(h.now)
+        .iter()
+        .any(|stale| stale == symbol)
 }
 
 #[test]
 fn an_algo_reads_a_stale_ticker_into_the_store_and_streams_it_for_a_while() {
     let v = Variant::Linear;
     let mut h = ready(v, Some(symbols(&[])));
-    assert_eq!(h.engine.stale_tickers(), Vec::<String>::new(), "just read");
+    assert_eq!(
+        h.engine.stale_tickers(h.now),
+        Vec::<String>::new(),
+        "just read"
+    );
     run(&mut h, v, 10_000.0);
     assert!(stale(&h, "SOLUSDT") && stale(&h, "ETHUSDT"));
     algo_read(&mut h, 40, "SOLUSDT");
@@ -775,7 +840,7 @@ fn an_algo_reads_nothing_for_a_live_ticker_or_without_an_interest() {
         let sol = sym(variant, "SOL");
         let mut h = ready(variant, None);
         run(&mut h, variant, 60_000.0);
-        assert_eq!(h.engine.stale_tickers(), Vec::<String>::new());
+        assert_eq!(h.engine.stale_tickers(h.now), Vec::<String>::new());
         algo_read(&mut h, 40, &sol);
         assert!(h.result(40).unwrap().is_ok());
         assert!(!h.has_request("/v5/market/tickers"), "{variant:?}");

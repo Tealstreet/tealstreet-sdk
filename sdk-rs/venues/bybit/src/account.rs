@@ -1598,7 +1598,7 @@ impl BybitLinear {
             store,
             self.margin_type(),
             now,
-            self.ticker_stale(store, &row.symbol),
+            self.ticker_stale(store, &row.symbol, now),
         );
         if self.variant.is_hyro() {
             mapped.position.id = row.symbol.to_string();

@@ -937,3 +937,29 @@ fn our_own_cancel_frame_is_not_a_change_on_every_profile() {
         }
     }
 }
+
+/// TEAL-943: once the old stop is gone, a price that is only on display never vetoes its
+/// replacement. The last streamed one still does.
+#[test]
+fn a_display_price_after_the_cancel_never_vetoes_the_replacement() {
+    let profile = PROFILES[0];
+    for (display, placed) in [(true, 1), (false, 0)] {
+        let mut h = ready(profile);
+        let original = incident_stop(&mut h, "partial");
+        edit(&mut h, 91, "partial");
+        // 94 would fire the new 95 stop at once.
+        let mut row = h.engine.store().ticker("BTCUSDT").unwrap().clone();
+        (row.mark, row.last) = (94.0, 94.0);
+        if display {
+            h.engine.store_mut().show_ticker(row);
+        } else {
+            h.engine.store_mut().read_ticker(row);
+        }
+        let target = native_partial_target(&h, profile, &original);
+        h.respond("&orderId=partial", 200, &page(vec![target], CURSOR));
+        census(&mut h);
+        let writes = stop_writes(&h);
+        let replaced = writes.iter().filter(|body| body["stopLoss"] == "95");
+        assert_eq!(replaced.count(), placed, "display {display}: {writes:?}");
+    }
+}

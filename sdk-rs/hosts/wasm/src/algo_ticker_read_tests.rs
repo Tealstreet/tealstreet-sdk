@@ -1,0 +1,415 @@
+//! Algos pricing from a symbol nothing streams (TEAL-943): each reads the price again first.
+use super::*;
+
+thread_local! {
+    /// Set while nothing streams BTCUSDT, and how the venue answers a read of its price.
+    static UNSTREAMED: std::cell::Cell<Option<PriceRead>> = const { std::cell::Cell::new(None) };
+    /// The stored price is old from this host time on.
+    static OLD_FROM: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+#[derive(Clone, Copy)]
+enum PriceRead {
+    /// The market is at this price, not the stored one.
+    At(f64),
+    Fails,
+    /// Unanswered until a `price <last>` socket message.
+    Held(Option<CommandId>),
+}
+
+fn answer_price(cx: &mut Cx<'_, ()>, command: CommandId, last: f64) {
+    UNSTREAMED.set(None);
+    cx.store.read_ticker(Ticker {
+        id: "BTCUSDT".into(),
+        symbol: "BTCUSDT".into(),
+        bid: last,
+        ask: last + 0.5,
+        last,
+        mark: last,
+        ..Ticker::default()
+    });
+    cx.done(command, "null".into());
+}
+
+pub(super) fn answer_held(cx: &mut Cx<'_, ()>, last: f64) {
+    let Some(PriceRead::Held(Some(command))) = UNSTREAMED.get() else {
+        panic!("no price read is waiting");
+    };
+    answer_price(cx, command, last);
+}
+
+pub(super) fn stale(now: f64) -> Vec<String> {
+    let old = UNSTREAMED.get().is_some() && now >= OLD_FROM.get();
+    old.then(|| "BTCUSDT".to_owned()).into_iter().collect()
+}
+
+pub(super) fn read(cx: &mut Cx<'_, ()>, command: CommandId) {
+    match UNSTREAMED.get() {
+        Some(PriceRead::At(last)) => answer_price(cx, command, last),
+        Some(PriceRead::Fails) => cx.fail(
+            command,
+            VenueError::new("Couldn't read the price").outcome(safe_cex_engine::Outcome::NotSent),
+        ),
+        Some(PriceRead::Held(_)) => UNSTREAMED.set(Some(PriceRead::Held(Some(command)))),
+        None => panic!("a live price is never read"),
+    }
+}
+
+/// Runs one op while nothing streams BTCUSDT (stored 100.25, long 10 from 90) and the venue
+/// answers its price read with `read`. Returns the engine, what it was sent and what was said.
+fn unstreamed(
+    read: PriceRead,
+    op: &str,
+    data: &str,
+) -> (WasmEngine, Rc<RefCell<Vec<Command>>>, Vec<Value>) {
+    use safe_cex_engine::model::{Position, PositionSide};
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let venue = TestVenue {
+        commands: commands.clone(),
+        next_order: 0,
+        rest_fills: Rc::default(),
+    };
+    let Ok(mut engine) = Engine::new(venue, Some(crate::production_entropy().unwrap())) else {
+        panic!("test engine must construct");
+    };
+    // Listed beside a market the word `at` could name.
+    let at = Market {
+        id: "ATUSDT".into(),
+        symbol: "ATUSDT".into(),
+        base: "AT".into(),
+        ..market()
+    };
+    engine.store_mut().set_markets(vec![market(), at]);
+    engine.store_mut().set_tickers(vec![Ticker {
+        id: "BTCUSDT".into(),
+        symbol: "BTCUSDT".into(),
+        bid: 100.0,
+        ask: 100.5,
+        last: 100.25,
+        mark: 100.25,
+        ..Ticker::default()
+    }]);
+    engine.store_mut().set_positions(vec![Position {
+        id: "p1".into(),
+        symbol: "BTCUSDT".into(),
+        side: PositionSide::Long,
+        entry_price: 90.0,
+        contracts: 10.0,
+        notional: 1002.5,
+        leverage: 1.0,
+        margin_type: None,
+        position_mode: None,
+        unrealized_pnl: 102.5,
+        realized_pnl: None,
+        liquidation_price: 0.0,
+        margin_size: None,
+        last_update: None,
+    }]);
+    let mut engine = WasmEngine::for_algo_tests("binance", Box::new(engine));
+    UNSTREAMED.set(Some(read));
+    engine.algo_start("acct", 0.0, WALL).unwrap();
+    engine.algo_op(op, data, 0.0, WALL).unwrap();
+    let said = emits(&mut engine);
+    (engine, commands, said)
+}
+
+fn exec(command: &str) -> String {
+    serde_json::json!({"symbol": "BTCUSDT", "command": command, "reqId": "r"}).to_string()
+}
+
+fn reads(commands: &RefCell<Vec<Command>>) -> usize {
+    let commands = commands.borrow();
+    commands
+        .iter()
+        .filter(|command| matches!(command, Command::Venue { .. }))
+        .count()
+}
+
+/// Every order sent, as (type, price, trigger, amount).
+fn placed(commands: &RefCell<Vec<Command>>) -> Vec<(OrderType, Option<f64>, Option<f64>, f64)> {
+    let commands = commands.borrow();
+    commands
+        .iter()
+        .filter_map(|command| match command {
+            Command::PlaceOrders { orders, .. } => Some(orders),
+            _ => None,
+        })
+        .flatten()
+        .map(|order| (order.kind, order.price, order.trigger_price, order.amount))
+        .collect()
+}
+
+/// TEAL-943: the stored 100.25 is up to 30 s old and the market is at 200.
+#[test]
+fn every_exec_command_prices_an_unstreamed_symbol_from_a_fresh_read() {
+    use OrderType::{Limit, Market, StopLoss, TrailingStopLoss};
+    let mut wrong = Vec::new();
+    for (command, expected) in [
+        ("buy $500 BTCUSDT at 1%", (Limit, Some(202.0), None, 2.5)),
+        ("@buy $500 at 1%", (Limit, Some(202.0), None, 2.5)),
+        ("buy $500", (Market, None, None, 2.5)),
+        ("sell $500 best", (Limit, Some(200.5), None, 2.5)),
+        ("close $500", (Market, None, None, 2.5)),
+        (
+            "stop at 1%",
+            (OrderType::TakeProfit, Some(202.0), Some(202.0), 0.0),
+        ),
+        ("be", (StopLoss, Some(90.0), Some(90.0), 0.0)),
+        ("trail 10%", (TrailingStopLoss, Some(180.0), None, 0.0)),
+        (
+            "scale buy $400 into 2 from 1% to 2%",
+            (Limit, Some(202.0), None, 1.0),
+        ),
+        ("swarm buy $400 into 2", (Market, None, None, 1.0)),
+        ("chase buy $400", (Limit, Some(200.0), None, 2.0)),
+        ("twap buy $400 into 2 over 1", (Market, None, None, 1.0)),
+    ] {
+        let (_, commands, said) = unstreamed(PriceRead::At(200.0), "exec", &exec(command));
+        assert_eq!(reads(&commands), 1, "{command}: {said:?}");
+        let orders = placed(&commands);
+        let first = orders
+            .first()
+            .unwrap_or_else(|| panic!("{command}: nothing placed, {said:?}"));
+        wrong.extend((first != &expected).then(|| format!("{command}: {orders:?}")));
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+#[test]
+fn every_exec_command_refuses_visibly_when_the_price_cannot_be_read() {
+    for command in [
+        "buy $500 at 1%",
+        "@buy $500 at 1%",
+        "buy $500",
+        "sell $500 best",
+        "close $500",
+        "stop at 1%",
+        "be",
+        "trail 10%",
+        "scale buy $400 into 2 from 1% to 2%",
+        "swarm buy $400 into 2",
+        "chase buy $400",
+        "twap buy $400 into 2 over 1",
+    ] {
+        let (_, commands, said) = unstreamed(PriceRead::Fails, "exec", &exec(command));
+        assert_eq!(reads(&commands), 1, "{command}: {said:?}");
+        assert_eq!(placed(&commands), [], "{command}");
+        let told = said.iter().any(|emit| {
+            emit["op"] == "exec-log"
+                && emit["data"]["message"]
+                    .as_str()
+                    .is_some_and(|text| ["rice", "bid/ask"].iter().any(|word| text.contains(word)))
+                || emit["op"] == "exec-result" && emit["data"]["error"].is_string()
+        });
+        assert!(told, "{command}: {said:?}");
+    }
+}
+
+/// Reducing risk never waits on a price it does not use.
+#[test]
+fn a_command_that_uses_no_price_reads_none() {
+    for (command, amount) in [("close", 10.0), ("close 50%", 5.0)] {
+        let (_, commands, said) = unstreamed(PriceRead::Fails, "exec", &exec(command));
+        assert_eq!(reads(&commands), 0, "{command}: {said:?}");
+        assert_eq!(placed(&commands), [(OrderType::Market, None, None, amount)]);
+    }
+}
+
+#[test]
+fn an_exec_chain_waits_for_the_read_and_then_runs_in_order() {
+    let (mut engine, commands, _) = unstreamed(
+        PriceRead::Held(None),
+        "exec",
+        &exec("buy $500 at 1%; lev 3"),
+    );
+    assert_eq!((reads(&commands), commands.borrow().len()), (1, 1));
+    engine.ws_message(1.0, "price 200", 100.0).unwrap();
+    engine.algo_advance(100.0, WALL + 100.0);
+    let commands = commands.borrow();
+    assert!(
+        matches!(&commands[1], Command::PlaceOrders { orders, .. } if orders[0].price == Some(202.0)),
+        "{commands:?}"
+    );
+    assert!(
+        matches!(&commands[2], Command::SetLeverage { .. }),
+        "{commands:?}"
+    );
+}
+
+#[test]
+fn an_exec_wait_on_an_unstreamed_price_reads_it_before_deciding() {
+    let wait = exec("wait price > 150 timeout=2s; buy $500");
+    let (_, commands, _) = unstreamed(PriceRead::At(200.0), "exec", &wait);
+    assert_eq!(placed(&commands), [(OrderType::Market, None, None, 2.5)]);
+
+    // The stored 100.25 would have met this one.
+    let wait = exec("wait price < 150 timeout=2s; buy $500");
+    let (mut engine, commands, _) = unstreamed(PriceRead::Fails, "exec", &wait);
+    for now in (100..=2_500).step_by(100) {
+        engine.algo_advance(f64::from(now), WALL + f64::from(now));
+    }
+    assert!(reads(&commands) <= 4, "a failing read is not hammered");
+    assert_eq!(placed(&commands), []);
+    let said = emits(&mut engine);
+    assert!(
+        said.iter().any(|emit| emit["data"]["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("timed out"))),
+        "{said:?}"
+    );
+}
+
+#[test]
+fn a_chase_on_an_unstreamed_symbol_quotes_a_fresh_read_or_stops() {
+    let (_, commands, _) = unstreamed(PriceRead::At(200.0), "chaser:start", BUY_ONE);
+    assert_eq!(placed(&commands)[0].1, Some(200.0));
+
+    let (_, commands, said) = unstreamed(PriceRead::Fails, "chaser:start", BUY_ONE);
+    assert_eq!(placed(&commands), []);
+    assert!(
+        said.iter().any(|emit| emit["op"] == "error"
+            && emit["data"] == "Chaser for BTCUSDT stopped: Couldn't read the price"),
+        "{said:?}"
+    );
+}
+
+/// The resting order is never moved on a price nothing streams.
+#[test]
+fn a_resting_chase_is_not_requoted_from_an_old_price() {
+    let (mut engine, commands, _) = unstreamed(PriceRead::At(200.0), "chaser:start", BUY_ONE);
+    engine.algo_advance(1_100.0, WALL + 1_100.0);
+    engine.ws_message(1.0, "ticker 250", 1_200.0).unwrap();
+    UNSTREAMED.set(Some(PriceRead::Fails));
+    engine.take_frame_with(1_200.0, false, <[u8]>::to_vec);
+    engine.algo_advance(1_200.0, WALL + 1_200.0);
+    assert_eq!(placed(&commands).len(), 1);
+    assert_eq!(cancels_of(&commands, "o1"), 0);
+    UNSTREAMED.set(Some(PriceRead::At(260.0)));
+    engine.ws_message(1.0, "ticker 251", 2_000.0).unwrap();
+    engine.take_frame_with(2_000.0, false, <[u8]>::to_vec);
+    for now in [2_000.0, 3_000.0, 4_000.0] {
+        engine.algo_advance(now, WALL + now);
+    }
+    assert_eq!(placed(&commands).last().unwrap().1, Some(260.0));
+}
+
+fn limit_twap() -> String {
+    serde_json::json!({
+        "accountName": "acct", "activeMarket": { "symbol": "BTCUSDT" }, "size": 1, "duration": 1,
+        "ordersCount": 2, "side": "buy", "chaserDelay": 1000, "reduceOnly": false,
+        "randomnessPercentage": 0, "useLimitOrders": true, "useChaserOrders": false,
+    })
+    .to_string()
+}
+
+#[test]
+fn a_twap_limit_slice_on_an_unstreamed_symbol_quotes_a_fresh_read_or_is_not_sent() {
+    let (_, commands, _) = unstreamed(PriceRead::At(200.0), "twap:start", &limit_twap());
+    assert_eq!(
+        placed(&commands),
+        [(OrderType::Limit, Some(200.0), None, 0.5)]
+    );
+
+    let (_, commands, said) = unstreamed(PriceRead::Fails, "twap:start", &limit_twap());
+    assert_eq!(placed(&commands), []);
+    let said = Value::from(said).to_string();
+    assert!(
+        said.contains("TWAP BTCUSDT slice failed: Couldn't read the price"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_twap_stopped_while_its_price_is_read_sends_no_slice() {
+    let (mut engine, commands, _) = unstreamed(PriceRead::Held(None), "twap:start", &limit_twap());
+    engine.algo_stop_all(50.0, WALL + 50.0, None).unwrap();
+    engine.ws_message(1.0, "price 200", 100.0).unwrap();
+    engine.algo_advance(100.0, WALL + 100.0);
+    assert_eq!(placed(&commands), []);
+}
+
+/// An expired wait never sends, even when the price it was reading then meets it.
+#[test]
+fn a_price_that_arrives_after_an_exec_wait_timed_out_sends_nothing() {
+    let wait = exec("wait price > 150 timeout=1s; buy $500");
+    for (answered, sent) in [(900.0, 1), (1_500.0, 0)] {
+        let (mut engine, commands, _) = unstreamed(PriceRead::Held(None), "exec", &wait);
+        engine.ws_message(1.0, "price 200", answered).unwrap();
+        engine.algo_advance(answered, WALL + answered);
+        engine.algo_advance(2_000.0, WALL + 2_000.0);
+        assert_eq!(placed(&commands).len(), sent, "answered at {answered}");
+        let said = Value::from(emits(&mut engine)).to_string();
+        assert_eq!(said.contains("timed out"), sent == 0, "{said}");
+    }
+}
+
+/// The last known price still ends a chase whose fresh read failed: its order is cancelled.
+#[test]
+fn a_chase_past_its_limit_still_ends_when_its_price_cannot_be_read() {
+    let chase = r#"{"symbol":"BTCUSDT","size":1,"side":"buy","maxAttempts":10,"delay":0,
+        "terminate":{"type":"price","value":240,"anchorPrice":200}}"#;
+    let (mut engine, commands, _) = unstreamed(PriceRead::At(200.0), "chaser:start", chase);
+    engine.algo_advance(1_100.0, WALL + 1_100.0);
+    assert_eq!(
+        (placed(&commands).len(), cancels_of(&commands, "o1")),
+        (1, 0)
+    );
+    engine.ws_message(1.0, "ticker 250", 1_200.0).unwrap();
+    UNSTREAMED.set(Some(PriceRead::Fails));
+    engine.take_frame_with(1_200.0, false, <[u8]>::to_vec);
+    engine.algo_advance(1_200.0, WALL + 1_200.0);
+    assert_eq!(
+        (placed(&commands).len(), cancels_of(&commands, "o1")),
+        (1, 1)
+    );
+}
+
+/// Age runs on the algos' clock: no engine event is needed for a price to grow old.
+#[test]
+fn a_price_that_grew_old_during_a_quiet_wait_is_read_before_the_order() {
+    OLD_FROM.set(5_000.0);
+    let (mut engine, commands, _) =
+        unstreamed(PriceRead::At(200.0), "exec", &exec("wait 10s; buy $500"));
+    assert_eq!(reads(&commands), 0);
+    engine.algo_advance(10_000.0, WALL + 10_000.0);
+    OLD_FROM.set(0.0);
+    assert_eq!(reads(&commands), 1);
+    assert_eq!(placed(&commands), [(OrderType::Market, None, None, 2.5)]);
+}
+
+#[test]
+fn a_twap_paused_while_its_price_is_read_sends_after_the_resume_at_a_new_price() {
+    let (mut engine, commands, said) =
+        unstreamed(PriceRead::Held(None), "twap:start", &limit_twap());
+    let id = said
+        .iter()
+        .filter(|emit| emit["op"] == "twap:stateUpdate")
+        .find_map(|emit| emit["data"].as_object()?.keys().next().cloned())
+        .unwrap_or_else(|| panic!("no TWAP: {said:?}"));
+    let id = Value::from(id).to_string();
+    engine
+        .algo_op("twap:pause", &id, 50.0, WALL + 50.0)
+        .unwrap();
+    engine.ws_message(1.0, "price 200", 100.0).unwrap();
+    engine.algo_advance(100.0, WALL + 100.0);
+    engine.algo_advance(3_000.0, WALL + 3_000.0);
+    assert_eq!(placed(&commands), [], "paused");
+
+    UNSTREAMED.set(Some(PriceRead::At(210.0)));
+    engine
+        .algo_op("twap:resume", &id, 3_100.0, WALL + 3_100.0)
+        .unwrap();
+    emits(&mut engine);
+    for now in [3_300.0, 3_600.0] {
+        engine.algo_advance(now, WALL + now);
+    }
+    assert_eq!(
+        placed(&commands),
+        [(OrderType::Limit, Some(210.0), None, 0.5)]
+    );
+    let said = Value::from(emits(&mut engine)).to_string();
+    assert!(
+        said.contains(r#""price":210"#),
+        "the sent price is published: {said}"
+    );
+}

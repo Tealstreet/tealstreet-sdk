@@ -99,7 +99,8 @@ pub fn apply(
         .into_iter()
         .map(|ticker| (ticker.symbol.clone(), ticker))
         .collect();
-    let tickers_changed = store.tickers != tickers;
+    #[cfg_attr(not(feature = "ticker-interest"), allow(unused_mut))]
+    let mut tickers_changed = store.tickers != tickers;
     if orders {
         store.update_ids.orders += 1;
     }
@@ -135,7 +136,10 @@ pub fn apply(
     }
     #[cfg(feature = "ticker-interest")]
     {
-        store.stale_tickers = snapshot.stale_tickers.into_iter().collect();
+        let stale = snapshot.stale_tickers.into_iter().collect();
+        // A price seen again is news even when it did not move; one growing old is not.
+        tickers_changed |= !store.stale_tickers.is_subset(&stale);
+        store.stale_tickers = stale;
     }
     store.order_minimums = snapshot
         .order_minimums
@@ -283,6 +287,19 @@ mod tests {
         );
         assert!(!change.orders && !change.positions && !change.tickers);
         assert_eq!(store.update_ids.orders, 0);
+    }
+
+    /// The same price seen again is news to an algo that was waiting for it.
+    #[cfg(feature = "ticker-interest")]
+    #[test]
+    fn a_ticker_that_is_no_longer_stale_notifies_algos_at_an_unchanged_price() {
+        let mut store = AlgoStore::default();
+        for (stale, notified) in [(true, false), (false, true), (false, false)] {
+            let mut read = snapshot(true, true);
+            read.stale_tickers = stale.then(|| "BTCUSDT".into()).into_iter().collect();
+            let change = apply(&mut store, read, Vec::new(), false);
+            assert_eq!(change.tickers, notified, "stale {stale}");
+        }
     }
 
     #[test]

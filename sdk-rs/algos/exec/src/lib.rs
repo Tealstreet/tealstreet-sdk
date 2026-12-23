@@ -1070,9 +1070,13 @@ fn step_symbols(focused: &str, text: &str, store: &Value) -> Vec<String> {
         }
         _ => return Vec::new(),
     }
-    let named = args.iter().flat_map(|arg| arg.split(','));
+    let named = args
+        .iter()
+        .filter(|arg| !placement::KEYWORDS.contains(&arg.to_ascii_lowercase().as_str()))
+        .flat_map(|arg| arg.split(','));
     let mut symbols: Vec<String> = named.filter_map(|part| resolve(store, part)).collect();
-    if symbols.is_empty() {
+    // Always: another word (`to`, `into`) can also name a market.
+    if !symbols.iter().any(|symbol| symbol == focused) {
         symbols.push(focused.to_owned());
     }
     symbols

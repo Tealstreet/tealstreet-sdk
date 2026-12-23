@@ -33,6 +33,9 @@ fn numeric_token(text: &str) -> bool {
     let text = text.trim_start_matches(['+', '-']);
     number(text.trim_matches('$').split('%').next().unwrap_or("")).is_some()
 }
+/// Words of a placement that never name a market, though one may be listed as `AT`.
+pub(crate) const KEYWORDS: [&str; 5] = ["reduce", "po", "at", "best", "stop"];
+
 pub(crate) fn parse(
     symbol: &str,
     args: &[String],
@@ -43,9 +46,8 @@ pub(crate) fn parse(
     } else {
         "sell"
     };
-    let keywords = ["reduce", "po", "at", "best", "stop"];
     for (i, tok) in args.iter().enumerate().skip(1) {
-        if keywords.contains(&tok.to_lowercase().as_str())
+        if KEYWORDS.contains(&tok.to_lowercase().as_str())
             || i > 1 && matches!(args[i - 1].as_str(), "at" | "stop")
             || numeric_token(tok)
         {
@@ -70,7 +72,7 @@ pub(crate) fn parse(
     let mut targets = leading;
     if targets.is_empty() {
         for (i, tok) in args.iter().enumerate().rev().filter(|(i, _)| *i >= 2) {
-            if keywords.contains(&tok.as_str()) || matches!(args[i - 1].as_str(), "at" | "stop") {
+            if KEYWORDS.contains(&tok.as_str()) || matches!(args[i - 1].as_str(), "at" | "stop") {
                 continue;
             }
             targets = symbols(tok);

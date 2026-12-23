@@ -133,7 +133,7 @@ impl BybitLinear {
     }
 
     /// The stored price is old and nothing streams it. Options keep their own streams.
-    pub(crate) fn ticker_stale(&self, store: &Store, symbol: &str) -> bool {
+    pub(crate) fn ticker_stale(&self, store: &Store, symbol: &str, now: f64) -> bool {
         let category = self.category_for(symbol);
         if !self.tickers_narrowed() || category == Category::Option {
             return false;
@@ -149,15 +149,15 @@ impl BybitLinear {
         public.is_some_and(|public| !public.heard_tickers.contains(symbol))
             && store
                 .reference_seen_at(symbol, StopTriggerType::LastPrice)
-                .is_some_and(|seen| store.clock() - seen > FRESH_TICKER_MS)
+                .is_some_and(|seen| now - seen > FRESH_TICKER_MS)
     }
 
-    pub(crate) fn stale_tickers(&self, store: &Store) -> Vec<String> {
+    pub(crate) fn stale_tickers(&self, store: &Store, now: f64) -> Vec<String> {
         if !self.tickers_narrowed() {
             return Vec::new();
         }
         let rows = store.tickers().iter().map(|ticker| &ticker.symbol);
-        rows.filter(|symbol| self.ticker_stale(store, symbol))
+        rows.filter(|symbol| self.ticker_stale(store, symbol, now))
             .cloned()
             .collect()
     }
@@ -173,7 +173,7 @@ impl BybitLinear {
         let Ok(context) = cx.admit_http_command(policy) else {
             return;
         };
-        if !self.ticker_stale(cx.store, &symbol) {
+        if !self.ticker_stale(cx.store, &symbol, cx.now) {
             let _ = cx.done_context(&context, "null".into());
             return;
         }

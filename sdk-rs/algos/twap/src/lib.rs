@@ -516,11 +516,28 @@ impl TwapBook {
     }
 
     #[cfg(feature = "ticker-interest")]
-    pub(crate) fn requoted(&mut self, twap_id: &str, token: u64, price: f64) -> bool {
+    pub(crate) fn is_paused(&self, twap_id: &str) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.instance.id == twap_id && entry.instance.state.status == TwapStatus::Paused
+        })
+    }
+
+    /// `None` once the TWAP was stopped.
+    #[cfg(feature = "ticker-interest")]
+    pub(crate) fn requoted(
+        &mut self,
+        twap_id: &str,
+        token: u64,
+        price: f64,
+    ) -> Option<Vec<TwapEffect>> {
         let mut entries = self.entries.iter_mut();
-        entries
-            .find(|entry| entry.instance.id == twap_id)
-            .is_some_and(|entry| entry.instance.requoted(token, price))
+        let entry = entries.find(|entry| entry.instance.id == twap_id)?;
+        if !entry.instance.requoted(token, price) {
+            return None;
+        }
+        let mut effects = Vec::new();
+        self.settle(&mut effects);
+        Some(effects)
     }
 
     pub fn placement_settled(

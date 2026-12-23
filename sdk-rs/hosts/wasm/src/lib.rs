@@ -169,7 +169,7 @@ trait AnyEngine {
     fn capabilities(&self) -> safe_cex_engine::Capabilities;
     /// `Engine::stale_tickers`, read by the algo store projection.
     #[cfg(all(feature = "algos", feature = "ticker-interest"))]
-    fn stale_tickers(&self) -> Vec<String> {
+    fn stale_tickers(&self, _now: f64) -> Vec<String> {
         Vec::new()
     }
     /// The venue's `order_minimum` (`Engine::order_minimum`), read by the algo store projection.
@@ -361,8 +361,8 @@ impl<V: Venue> AnyEngine for Engine<V> {
         Engine::capabilities(self)
     }
     #[cfg(all(feature = "algos", feature = "ticker-interest"))]
-    fn stale_tickers(&self) -> Vec<String> {
-        Engine::stale_tickers(self)
+    fn stale_tickers(&self, now: f64) -> Vec<String> {
+        Engine::stale_tickers(self, now)
     }
     #[cfg(feature = "algos")]
     fn order_minimum(
@@ -1906,7 +1906,7 @@ impl WasmEngine {
             .frame(now, market_only)
             .unwrap_or_else(|| safe_cex_store_frames::empty(now));
         let fills = safe_cex_engine::wire::fills(&frame).unwrap_or_default();
-        self.algos.frame(&*self.inner, fills);
+        self.algos.frame(&*self.inner, now, fills);
         let frame = if market_only {
             frame
         } else {

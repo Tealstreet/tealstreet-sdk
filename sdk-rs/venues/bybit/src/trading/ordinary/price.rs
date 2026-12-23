@@ -29,6 +29,11 @@ impl PriceRead {
             StopTriggerType::IndexPrice => self.index,
         }
     }
+
+    fn answers(&self, reference: StopTriggerType) -> bool {
+        let price = self.price(reference);
+        price.is_finite() && price > 0.0
+    }
 }
 
 /// The price an order's side or distance is computed from, if it uses one.
@@ -44,28 +49,45 @@ pub(crate) fn reference(order: &PlaceOrderOpts) -> Option<StopTriggerType> {
 }
 
 impl BybitLinear {
-    /// The first placed symbol whose needed price is neither live nor just read. A stop
-    /// closing the whole position names its trigger without comparing it to a price.
+    /// The prices a command compares or measures against. A stop closing the whole position
+    /// names its trigger without comparing it to a price.
+    fn references(
+        &self,
+        cx: &Cx<'_, Pending>,
+        command: &Command,
+    ) -> Vec<(String, StopTriggerType)> {
+        match command {
+            Command::PlaceOrders { orders, .. } => orders
+                .iter()
+                .filter(|order| {
+                    !matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
+                        || self.full_position_opposite(cx, order) == Ok(false)
+                })
+                .filter_map(|order| Some((order.symbol.clone(), reference(order)?)))
+                .collect(),
+            Command::AmendOrder { id, .. } => cx
+                .store
+                .order(id)
+                .filter(|order| order.kind == OrderType::TrailingStopLoss)
+                .map(|order| (order.symbol.clone(), StopTriggerType::LastPrice))
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The first symbol whose needed price is neither live nor just read.
     fn unpriced_symbol(&self, cx: &Cx<'_, Pending>, entry: &Ordinary) -> Option<String> {
         if !self.tickers_narrowed() || self.variant.is_spot() {
             return None;
         }
-        let Command::PlaceOrders { orders, .. } = &entry.command else {
-            return None;
-        };
-        orders
-            .iter()
-            .find(|order| {
-                let position_stop =
-                    matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
-                        && self.full_position_opposite(cx, order) != Ok(false);
-                !position_stop
-                    && reference(order).is_some_and(|reference| {
-                        fresh_reference(cx.store, &order.symbol, reference, cx.now).is_none()
-                            && self.price_read(cx, &order.symbol).is_none()
-                    })
+        self.references(cx, &entry.command)
+            .into_iter()
+            .find(|(symbol, reference)| {
+                fresh_reference(cx.store, symbol, *reference, cx.now).is_none()
+                    && self.price_read(cx, symbol, *reference).is_none()
             })
-            .map(|order| order.symbol.clone())
+            .map(|(symbol, _)| symbol)
     }
 
     /// Reads one missing price; `None` when every price this command needs is known.
@@ -165,17 +187,11 @@ impl BybitLinear {
         let Some(read) = read else {
             return false;
         };
-        let Command::PlaceOrders { orders, .. } = command else {
-            return false;
-        };
-        let answered = orders
-            .iter()
-            .filter(|order| order.symbol == symbol)
-            .filter_map(reference)
-            .all(|reference| {
-                let price = read.price(reference);
-                price.is_finite() && price > 0.0
-            });
+        let answered = self
+            .references(cx, command)
+            .into_iter()
+            .filter(|(named, _)| named == symbol)
+            .all(|(_, reference)| read.answers(reference));
         if answered {
             let reads = &mut self.trading.price_reads;
             reads.retain(|known| known.symbol != symbol);
@@ -184,10 +200,17 @@ impl BybitLinear {
         answered
     }
 
-    /// An order's own read of this symbol, while it is recent enough to trade on.
-    fn price_read(&self, cx: &Cx<'_, Pending>, symbol: &str) -> Option<&PriceRead> {
+    /// An order's own read of this price, while it is recent enough to trade on.
+    fn price_read(
+        &self,
+        cx: &Cx<'_, Pending>,
+        symbol: &str,
+        reference: StopTriggerType,
+    ) -> Option<&PriceRead> {
         let mut reads = self.trading.price_reads.iter();
-        reads.find(|read| read.symbol == symbol && cx.now - read.at <= FRESH_TICKER_MS)
+        reads.find(|read| {
+            read.symbol == symbol && cx.now - read.at <= FRESH_TICKER_MS && read.answers(reference)
+        })
     }
 
     /// The symbol's newest `reference` price: the stored one, unless a read for an
@@ -201,7 +224,7 @@ impl BybitLinear {
     ) -> Option<f64> {
         let ticker = cx.store.ticker(symbol)?;
         let seen = cx.store.reference_seen_at(symbol, reference);
-        let read = self.price_read(cx, symbol);
+        let read = self.price_read(cx, symbol, reference);
         if let Some(read) = read.filter(|read| seen.is_none_or(|seen| read.at > seen)) {
             return Some(read.price(reference));
         }

@@ -694,14 +694,29 @@ impl Inner {
         settle_token: Option<u64>,
         request: &mut TwapOrderRequest,
     ) -> Result<(), String> {
-        let read = cx.fresh_price(&request.symbol).await;
-        read.map_err(|error| error.message)?;
+        let owner = inner.owner_snapshot();
+        loop {
+            let read = cx.fresh_price(&request.symbol).await;
+            read.map_err(|error| error.message)?;
+            // Paused meanwhile: the slice waits for the resume, and is then quoted again.
+            let paused = || inner.book.borrow().is_paused(twap_id);
+            if !paused() {
+                break;
+            }
+            while paused() {
+                if owner != inner.owner_snapshot() {
+                    return Err("The TWAP stopped before this slice was sent".into());
+                }
+                cx.sleep_ms(PAUSE_POLL_MS).await;
+            }
+        }
         let quote = crate::instance::slice_quote(ticker_quote(cx, &request.symbol), request.side);
         request.price = Some(quote.ok_or("The current price isn’t available")?);
-        if let (Some(token), Some(price)) = (settle_token, request.price)
-            && !inner.book.borrow_mut().requoted(twap_id, token, price)
-        {
-            return Err("The TWAP stopped before this slice was sent".into());
+        if let (Some(token), Some(price)) = (settle_token, request.price) {
+            // The new price is published first, so a restore names what was really sent.
+            let requoted = inner.book.borrow_mut().requoted(twap_id, token, price);
+            let effects = requoted.ok_or("The TWAP stopped before this slice was sent")?;
+            Self::run(inner, cx, effects);
         }
         Ok(())
     }
@@ -1020,6 +1035,10 @@ struct CxEnv {
     now: f64,
     state: u64,
 }
+
+/// How often a slice whose TWAP was paused during its price read looks for the resume.
+#[cfg(feature = "ticker-interest")]
+const PAUSE_POLL_MS: u64 = 250;
 
 const NANOID_ALPHABET: &[u8] = b"useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict";
 

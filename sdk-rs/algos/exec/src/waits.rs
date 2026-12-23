@@ -360,18 +360,21 @@ pub(crate) async fn run(
             }
             let mut read_at = f64::NEG_INFINITY;
             loop {
+                let mut late = false;
                 if crate::READS && start.elapsed().as_secs_f64() * 1000. - read_at >= READ_RETRY_MS
                 {
                     for symbol in &priced {
-                        if cx.port.store().is_stale(symbol) {
+                        if !late && cx.port.store().is_stale(symbol) {
                             // Unread, the condition stays unmet and the wait times out.
                             let _ = cx.fresh_price(symbol).await;
                             read_at = start.elapsed().as_secs_f64() * 1000.;
+                            late = read_at >= timeout;
                         }
                     }
                 }
                 let elapsed = start.elapsed().as_secs_f64() * 1000.;
-                if condition.check(&snapshot(), &symbol) {
+                // A price that arrives after the timeout is too late to meet it.
+                if !late && condition.check(&snapshot(), &symbol) {
                     let since = *held.get_or_insert(elapsed);
                     if elapsed - since >= sustain {
                         break;

@@ -207,7 +207,8 @@ impl PartialStopGuard {
 
     /// Once the old stop's cancel has landed, a reference gone stale during the proof must
     /// not leave the position with no stop (TEALSTREET-NEXT-EGG). Bybit judges the trigger
-    /// itself, so only the last known price, when it would fire this stop at once, refuses.
+    /// itself, so only the last streamed price, when it would fire this stop at once, refuses.
+    /// A price that is only on display (a list refresh, or a feed that was lost) never does.
     fn validate_after_cancel(&self, store: &safe_cex_engine::Store) -> Result<(), VenueError> {
         let label = match self.reference {
             StopTriggerType::MarkPrice => "mark",
@@ -215,7 +216,9 @@ impl PartialStopGuard {
             StopTriggerType::IndexPrice => "index",
         };
         let last_known = store
-            .ticker(&self.symbol)
+            .reference_seen_at(&self.symbol, self.reference)
+            .filter(|seen| seen.is_finite())
+            .and_then(|_| store.ticker(&self.symbol))
             .map(|ticker| match self.reference {
                 StopTriggerType::MarkPrice => ticker.mark,
                 StopTriggerType::LastPrice => ticker.last,

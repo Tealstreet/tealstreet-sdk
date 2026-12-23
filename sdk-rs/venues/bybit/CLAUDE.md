@@ -25,10 +25,14 @@ are easy to break:
   under 5 s old reads the price before it is sent (`trading/ordinary/price.rs`), under
   "every market" too, whose subscribes are paced. A read older than 5 s prices nothing, and
   without a price the order is refused `notSent`. A stop closing the whole position needs none.
+  Moving a trailing stop counts too, and a kept read answers only the references it held.
+- After a partial-stop edit has cancelled the old stop, only a streamed price may veto the
+  replacement, never a display one: that would leave the position without a stop.
 - An algo prices from the host's copy of the store, so it asks first: `stale_tickers` names
   rows nothing streams whose last price is over 5 s old, and `VenueAction::ReadTicker` reads
   one into the store and streams it for 30 s (`AlgoCx::fresh_price`). Any new algo code that
   prices or sizes from a ticker must await it and refuse on its error.
+  Ending a chase is the exception: it still runs on the last known price when a read fails.
 - A symbol wanted again while its unsubscribe is still queued is resubscribed: without a
   new snapshot its unchanged prices could never count as fresh.
 - Hyro keeps its own capped set and ignores the interest.

@@ -147,14 +147,15 @@ impl Port {
     /// One engine read applied to the algo store; subscribers hear of it when
     /// it carries fills or changed what they watch.
     /// Engines without a store (host test doubles) have nothing to project.
-    fn refresh(&self, engine: &dyn AnyEngine, fills: Vec<Fill>) {
+    #[cfg_attr(not(feature = "ticker-interest"), allow(unused_variables))]
+    fn refresh(&self, engine: &dyn AnyEngine, now_ms: f64, fills: Vec<Fill>) {
         let Some(store) = engine.store() else { return };
         #[cfg_attr(not(feature = "ticker-interest"), allow(unused_mut))]
         let mut snapshot =
             projection::project(store, &|market, kind| engine.order_minimum(market, kind));
         #[cfg(feature = "ticker-interest")]
         {
-            snapshot.stale_tickers = engine.stale_tickers();
+            snapshot.stale_tickers = engine.stale_tickers(now_ms);
         }
         let change = projection::apply(&mut self.store.borrow_mut(), snapshot, fills, false);
         let algo_store = self.store.borrow();
@@ -259,7 +260,7 @@ impl Algos {
             store_inputs,
             placed: RefCell::default(),
         });
-        port.refresh(engine, Vec::new());
+        port.refresh(engine, now_ms, Vec::new());
         let scope = Scope::new();
         let cx = AlgoCx::new(port.clone(), scope.clone());
         if port.capabilities.balance_info || port.capabilities.account_tier {
@@ -422,7 +423,7 @@ impl Algos {
         let mut out = Vec::new();
         {
             let _installed = self.install();
-            self.port.refresh(engine, Vec::new());
+            self.port.refresh(engine, now_ms, Vec::new());
             self.executor.advance(now_ms, wall_ms);
             for _ in 0..MAX_ROUNDS {
                 let queued = std::mem::take(&mut *self.port.queued.borrow_mut());
@@ -440,7 +441,7 @@ impl Algos {
                     }
                 }
                 out.extend(Self::route(Some(self), engine.drain()));
-                self.port.refresh(engine, Vec::new());
+                self.port.refresh(engine, now_ms, Vec::new());
                 self.executor.run_until_stalled();
             }
         }
@@ -560,9 +561,9 @@ impl AlgoHost {
     }
 
     /// A frame the host took: its fills and the store reach algo subscribers.
-    pub(crate) fn frame(&self, engine: &dyn AnyEngine, fills: Vec<Fill>) {
+    pub(crate) fn frame(&self, engine: &dyn AnyEngine, now_ms: f64, fills: Vec<Fill>) {
         if let Some(algos) = &self.running {
-            algos.port.refresh(engine, fills);
+            algos.port.refresh(engine, now_ms, fills);
         }
     }
 
