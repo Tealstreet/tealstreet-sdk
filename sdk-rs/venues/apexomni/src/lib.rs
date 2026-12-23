@@ -348,6 +348,10 @@ impl Venue for ApexOmni {
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
         self.reconcile_uncertain_placement(cx);
     }
+    // Every published open-orders read commits its cover (`commit_orders`).
+    fn refreshes_orders(&self) -> bool {
+        true
+    }
 
     type Pending = Pending;
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
@@ -367,6 +371,7 @@ impl Venue for ApexOmni {
             order_history: false,
             income_history: false,
             fresh_positions: true,
+            order_read_covers: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
