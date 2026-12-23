@@ -2127,7 +2127,7 @@ async function runStep(step: import('@tealstreet/cli-core').PreprocessedStep): P
     return;
   }
 
-  // `retry N <body>` — await + retry up to N times. The first attempt
+  // `retry N <body>` — await + repeat up to N times while proven not sent. The first attempt
   // is "try 0", so retry: 3 means up to 4 total attempts.
   if (step.retry !== undefined) {
     try {
