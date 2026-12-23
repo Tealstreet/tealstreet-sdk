@@ -44,7 +44,8 @@ is known, never resendable. Contradictory and unproven responses remain Unknown.
 
 A Bybit amend ack answers the command but never moves a row or removes a leg: it asks
 for an order census (a snapshot on HyroTrader), and only that census and private frames
-move rows (TEAL-226). A frame-fed page asks its data source for that census (TEAL-1054). See [`sdk-rs/venues/bybit/README.md`](README.md#amend-acknowledgements-teal-226).
+move rows (TEAL-226). A frame-fed page asks its data source for that census (TEAL-1054). "Order not modified" on a
+leg clear is done only once a by-id read of the parent shows no leg, else Unknown (TEAL-1061). See [`sdk-rs/venues/bybit/README.md`](README.md#amend-acknowledgements-teal-226).
 
 Bybit's closed later-page read diagnostics and owning-result completeness bridge
 are documented in `sdk-rs/venues/bybit/README.md` under Later-page history failure

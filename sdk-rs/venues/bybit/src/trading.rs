@@ -76,7 +76,11 @@ enum Call {
         guard: Box<PartialStopGuard>,
     },
     /// Clears an attached TP/SL, a field of its parent, by amending the field to 0.
-    ClearAttachedLeg,
+    ClearAttachedLeg {
+        symbol: String,
+        parent: String,
+        stop_loss: bool,
+    },
     Cancel {
         ids: Vec<String>,
     },
@@ -1792,11 +1796,8 @@ impl BybitLinear {
             if real.iter().any(|order| order.id == parent) {
                 continue;
             }
-            let field = if leg.id.ends_with(STOP_LOSS_SUFFIX) {
-                "stopLoss"
-            } else {
-                "takeProfit"
-            };
+            let stop_loss = leg.id.ends_with(STOP_LOSS_SUFFIX);
+            let field = if stop_loss { "stopLoss" } else { "takeProfit" };
             job.steps.push_back(Step {
                 delay_ms: 0.0,
                 requests: vec![Planned {
@@ -1808,7 +1809,11 @@ impl BybitLinear {
                         .str("orderId", parent)
                         .str(field, "0")
                         .finish(),
-                    call: Call::ClearAttachedLeg,
+                    call: Call::ClearAttachedLeg {
+                        symbol: leg.symbol.clone(),
+                        parent: parent.to_owned(),
+                        stop_loss,
+                    },
                 }],
             });
         }

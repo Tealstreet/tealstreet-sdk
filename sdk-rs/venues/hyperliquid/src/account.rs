@@ -3981,6 +3981,7 @@ pub(crate) fn tif(tif: &str) -> Option<TimeInForce> {
     match tif {
         "Alo" => Some(TimeInForce::PostOnly),
         "Gtc" => Some(TimeInForce::GoodTillCancel),
+        "Ioc" => Some(TimeInForce::ImmediateOrCancel),
         _ => None,
     }
 }

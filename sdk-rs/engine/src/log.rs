@@ -215,6 +215,8 @@ pub mod code {
     pub const VALUATION_UNAVAILABLE: &str = "valuation.unavailable";
     /// The venue rejected an order write.
     pub const ORDER_REJECTED: &str = "order.rejected";
+    /// A market order filled in part and the venue cancelled the rest. Hosts show it to the user.
+    pub const ORDER_PARTIALLY_FILLED: &str = "order.partially_filled";
     /// One leg of a multi-order command (bracket, close, replace) failed.
     pub const CHILD_LEG_FAILED: &str = "child_leg.failed";
     /// Existing orders were cancelled or replaced as part of a command.

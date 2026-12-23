@@ -1095,7 +1095,13 @@ impl TwapMarketView for CxView<'_> {
         self.cx.port.store().is_option(symbol)
     }
 
-    fn amount_rules(&self, symbol: &str, kind: OrderKind) -> Option<(f64, f64)> {
+    fn amount_rules(
+        &self,
+        symbol: &str,
+        kind: OrderKind,
+        reduce_only: bool,
+        slices: u32,
+    ) -> Option<(f64, f64)> {
         let store = self.cx.port.store();
         let market = store.markets.get(symbol)?;
         // The venue's own minimum, in order units: OKX, BloFin and MEXC count
@@ -1108,7 +1114,11 @@ impl TwapMarketView for CxView<'_> {
             || safe_cex_engine::order_minimum::OrderMinimum::of_market(market),
             |minimums| minimums.of_kind(kind),
         );
-        Some((minimum.step, minimum.amount))
+        let price = store.tickers.get(symbol).map_or(0.0, |ticker| ticker.last);
+        Some((
+            minimum.step,
+            minimum.required(market, price, reduce_only, slices),
+        ))
     }
 
     /// As the chaser's: only the account's markets, never an order the venue would split.
