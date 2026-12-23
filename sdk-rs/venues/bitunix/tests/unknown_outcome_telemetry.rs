@@ -157,6 +157,8 @@ fn run(frame_fed: bool, status: Option<u16>, native_code: i64, split: bool) {
     assert_eq!(body["qty"], "0.002");
     let reply = if native_code == 30042 {
         r#"{"code":30042,"msg":"Client ID duplicate","data":null}"#.into()
+    } else if native_code == -1 {
+        r#"{"code":0,"data":true}"#.into()
     } else {
         format!(r#"{{"code":{native_code},"msg":"native result"}}"#)
     };
@@ -201,7 +203,11 @@ fn run(frame_fed: bool, status: Option<u16>, native_code: i64, split: bool) {
             104.,
             Event::HttpFailed {
                 request: request.id,
-                error: "response lost",
+                error: if native_code == -2 {
+                    safe_cex_engine::error::UNSUPPORTED_VENUE_ROUTE_FAILURE
+                } else {
+                    "response lost"
+                },
             },
         );
     }
@@ -217,7 +223,7 @@ fn run(frame_fed: bool, status: Option<u16>, native_code: i64, split: bool) {
         })
         .collect();
     assert_eq!(failures.len(), 1, "{actions:?}");
-    let unknown = status != Some(200) || matches!(native_code, 10001 | 30042);
+    let unknown = status != Some(200) || matches!(native_code, -1 | 0 | 10001 | 30042);
     assert_eq!(
         failures[0].outcome,
         Some(if unknown {
@@ -231,6 +237,21 @@ fn run(frame_fed: bool, status: Option<u16>, native_code: i64, split: bool) {
             |action| matches!(action, Action::Http(request) if request.method == Method::Post)
         )
     );
+    use safe_cex_engine::ErrorCause;
+    let cause = match (status, native_code) {
+        (None, -2) => Some(ErrorCause::UnsupportedVenueRoute),
+        (None, _) => Some(ErrorCause::WriteInterrupted),
+        (Some(404 | 408 | 429), _) => Some(ErrorCause::WriteHttp4xx),
+        (Some(503), _) => Some(ErrorCause::WriteHttp5xx),
+        (Some(200), -1 | 0) => Some(ErrorCause::WriteDecodeUnproven),
+        _ => None,
+    };
+    assert_eq!(failures[0].cause_code, cause);
+    if status.is_none() && native_code == -2 {
+        let wire = serde_json::to_value(failures[0]).unwrap();
+        assert_eq!(wire["causeCode"], "UNSUPPORTED_VENUE_ROUTE");
+        assert_eq!(wire["outcome"], "unknown");
+    }
     let events = events(&actions);
     assert_eq!(events.len(), usize::from(unknown), "{actions:?}");
     if unknown {
@@ -278,10 +299,20 @@ fn engine_sealed_unknown_emits_once_in_ordinary_and_frame_fed_modes() {
 }
 
 #[test]
+fn released_relay_refusal_retains_its_typed_cause_on_the_wire() {
+    for frame_fed in [false, true] {
+        run(frame_fed, None, -2, false);
+    }
+}
+
+#[test]
 fn venue_decoded_unknown_emits_once_without_a_duplicate_hook_event() {
     for frame_fed in [false, true] {
         for split in [false, true] {
             run(frame_fed, Some(200), 10001, split);
+            run(frame_fed, Some(200), 0, split);
+            run(frame_fed, Some(200), -1, split);
+            run(frame_fed, Some(404), 10001, split);
         }
     }
 }

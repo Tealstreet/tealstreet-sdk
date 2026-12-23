@@ -790,3 +790,19 @@ fn a_requote_cancel_retried_through_an_outage_ends_with_the_fill() {
         "{seen:?}"
     );
 }
+
+#[test]
+fn the_slice_minimum_is_the_venues_own_and_unknown_markets_have_none() {
+    let (engine, _) = engine();
+    assert_eq!(
+        engine.slice_minimum("BTCUSDT", true, false, 2),
+        Some(vec![0.001, 0.001])
+    );
+    VENUE_MINIMUM.with(|cell| cell.set(Some(0.01)));
+    assert_eq!(
+        engine.slice_minimum("BTCUSDT", true, false, 2),
+        Some(vec![0.01, 0.01])
+    );
+    VENUE_MINIMUM.with(|cell| cell.set(None));
+    assert_eq!(engine.slice_minimum("NOPE", true, false, 2), None);
+}

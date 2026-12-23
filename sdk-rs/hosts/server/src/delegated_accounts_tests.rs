@@ -233,6 +233,7 @@ async fn cosigned_socket_receives_a_visible_mode_refusal_and_keeps_the_live_acco
                 resume_from: None,
                 resumable: false,
                 builder_fee_exempt: false,
+                blofin_broker_id: None,
             };
             let mut session = crate::session::Session::new(
                 registry.clone(),
@@ -336,6 +337,7 @@ async fn a_public_reinit_cannot_replace_a_running_delegated_account() {
                 resume_from: None,
                 resumable: false,
                 builder_fee_exempt: false,
+                blofin_broker_id: None,
             };
             let mut session = crate::session::Session::new(
                 registry.clone(),

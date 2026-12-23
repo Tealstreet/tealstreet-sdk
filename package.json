@@ -82,6 +82,8 @@
     "rust:private-tape-apexomni": "node sdk-rs/harness/private-tape-apexomni.mjs",
     "rust:live-smoke": "node sdk-rs/harness/live-smoke.mjs",
     "rust:test-live-smoke": "node scripts/node-test.mjs sdk-rs/harness/live-smoke.integration.mjs",
+    "rust:grid-proof-hyperliquid": "node sdk-rs/harness/grid-proof-hyperliquid.mjs",
+    "rust:test-grid-proof": "node scripts/node-test.mjs sdk-rs/harness/grid-proof-hyperliquid.integration.mjs",
     "rust:gate:record": "node sdk-rs/harness/record-gate.mjs",
     "rust:gate:verify": "node sdk-rs/harness/verify-gates.mjs",
     "rust:wasm-budget": "node sdk-rs/harness/wasm-budget.mjs",

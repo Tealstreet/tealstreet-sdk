@@ -38,7 +38,7 @@ export async function cmdWebhookStatus(adapter: StandalonePlatformAdapter): Prom
   }
   const holder = state.listeners.find((l) => l.listener_id === state.claimed_listener_id);
   if (!state.claimed_listener_id) {
-    adapter.printWarning('No listener receives your webhooks. Run `webhook claim` to take them here.');
+    adapter.printWarning('No listener receives your webhooks.');
   } else if (relay.holdsClaim) {
     adapter.printSuccess('This CLI receives your webhooks.');
   } else {

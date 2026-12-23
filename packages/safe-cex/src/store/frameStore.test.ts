@@ -28,6 +28,18 @@ it('preserves legacy loaded categories while absent completeness never proves fl
   expect(store.loaded).not.toHaveProperty('positionsComplete');
 });
 
+it('reports stale orders only while they are loaded and marked', () => {
+  const loaded = { markets: true, tickers: true, balance: true, orders: true, positions: true };
+  const store = new FrameStore();
+  store.ingest(frame(fixtures.ready), { snapshot: true });
+  store.apply(nativeFixture({ loaded: { ...loaded, ordersStale: true } }));
+  expect(store.loaded).toEqual({ ...loaded, ordersStale: true });
+  store.apply(nativeFixture({ loaded: { ...loaded, orders: false, ordersStale: true } }));
+  expect(store.loaded).toEqual({ ...loaded, orders: false });
+  store.apply(nativeFixture({ loaded }));
+  expect(store.loaded).toEqual(loaded);
+});
+
 describe('native position notional', () => {
   const positionFrame = (notional: number | null) =>
     nativeFixture({
@@ -480,6 +492,108 @@ describe('orders read covers', () => {
   };
   const at = (now: number) => vi.spyOn(Date, 'now').mockReturnValue(now);
   afterEach(() => vi.restoreAllMocks());
+
+  it('rejects a read sent before the ask even when transit projects it past the ask', () => {
+    const store = new FrameStore();
+    at(3_100);
+    store.ingest(scxf(3_000, [noOrders, ...ordersRead(2_999)]), { snapshot: true });
+    expect(store.ordersReadCover('BTCUSDT')).toBe(3_099);
+    const requested = '01234567-89ab-4def-8123-456789abcdef-000000000002';
+    expect(store.hasOrdersReadCover('BTCUSDT', requested)).toBe(false);
+
+    const token = '01234567-89ab-4def-8123-456789abcdef-000000000003';
+    const payload = new Uint8Array(16);
+    const view = new DataView(payload.buffer);
+    view.setUint32(8, 1, true);
+    view.setUint32(12, 1, true);
+    const cover = { kind: 36, revision: 0, payload };
+    store.ingest(scxf(3_101, [noOrders, strings([token, 'BTCUSDT']), cover]));
+    expect(store.ordersReadToken('BTCUSDT')).toBe(token);
+    expect(store.hasOrdersReadCover('BTCUSDT', token)).toBe(true);
+    expect(store.hasOrdersReadCover('BTCUSDT', requested)).toBe(false);
+    expect(store.hasOrdersReadCover('ETHUSDT', token)).toBe(false);
+    expect(store.hasOrdersReadCover('', token)).toBe(false);
+    expect(store.hasOrdersReadCover('BTCUSDT', requested.replace(/^0/, '1'))).toBe(false);
+
+    // A later stream publication keeps the time cover while withdrawing causal evidence.
+    store.ingest(scxf(3_102, [noOrders, ...ordersRead(3_100)]));
+    expect(store.ordersReadCover('BTCUSDT')).toBeDefined();
+    expect(store.hasOrdersReadCover('BTCUSDT', token)).toBe(false);
+  });
+
+  it('recognizes two covers for the same symbol from different page namespaces', () => {
+    const store = new FrameStore();
+    const first = '01234567-89ab-4def-8123-456789abcdef-000000000001';
+    const second = '11234567-89ab-4def-8123-456789abcdef-000000000001';
+    const tokenCover = (ref: number) => {
+      const payload = new Uint8Array(16);
+      const view = new DataView(payload.buffer);
+      view.setUint32(0, ref, true);
+      view.setUint32(8, 1, true);
+      view.setUint32(12, 2, true);
+      return { kind: 36, revision: 0, payload };
+    };
+    const frame = scxf(3_000, [noOrders, strings([first, second, 'BTCUSDT']), tokenCover(1), tokenCover(0)]);
+    expect(frame.ordersReadTokens()).toHaveLength(2);
+    store.ingest(frame, { snapshot: true });
+    expect(store.hasOrdersReadCover('BTCUSDT', first)).toBe(true);
+    expect(store.hasOrdersReadCover('BTCUSDT', second)).toBe(true);
+
+    expect(() => store.ingest(frame, { seq: -1 })).toThrow('Invalid frame sequence');
+    expect(store.hasOrdersReadCover('BTCUSDT', first)).toBe(false);
+    store.apply(frame, true, true);
+    expect(store.hasOrdersReadCover('BTCUSDT', first)).toBe(true);
+
+    let observedProof: boolean | undefined;
+    const unsubscribe = store.subscribeAccountObservations(() => {
+      observedProof = store.hasOrdersReadCover('BTCUSDT', first);
+      throw new Error('observer rejected frame');
+    });
+    expect(() => store.ingest(frame)).toThrow('observation subscriber failed');
+    unsubscribe();
+    expect(observedProof).toBe(false);
+    expect(store.hasOrdersReadCover('BTCUSDT', first)).toBe(true);
+
+    store.invalidateOrdersReadProof();
+    store.ingest(frame);
+    expect(store.hasOrdersReadCover('BTCUSDT', first)).toBe(false);
+    store.ingest(frame, { snapshot: true });
+    expect(store.hasOrdersReadCover('BTCUSDT', first)).toBe(true);
+
+    const invalidMarker = { kind: 21, revision: 0, payload: new Uint8Array(8) };
+    const rejected = scxf(3_001, [noOrders, strings([first, second, 'BTCUSDT']), tokenCover(0), invalidMarker]);
+    const fresh = new FrameStore();
+    const previous = fresh.orders;
+    expect(() => fresh.ingest(rejected)).toThrow('Invalid account read marker');
+    expect(fresh.orders).toBe(previous);
+    expect(fresh.hasOrdersReadCover('BTCUSDT', first)).toBe(false);
+
+    const validMarker = { kind: 21, revision: 0, payload: new Uint8Array(0) };
+    const duplicateMarker = scxf(3_001, [
+      noOrders,
+      strings([first, second, 'BTCUSDT']),
+      tokenCover(0),
+      validMarker,
+      invalidMarker,
+    ]);
+    expect(() => fresh.ingest(duplicateMarker)).toThrow('Invalid account read marker');
+    expect(fresh.orders).toBe(previous);
+    expect(fresh.hasOrdersReadCover('BTCUSDT', first)).toBe(false);
+
+    const duplicate = scxf(3_001, [noOrders, noOrders, strings([first, second, 'BTCUSDT']), tokenCover(0)]);
+    store.ingest(duplicate);
+    expect(store.hasOrdersReadCover('BTCUSDT', first)).toBe(false);
+
+    const accountCover = tokenCover(0);
+    new DataView(accountCover.payload.buffer).setUint32(4, 1, true);
+    const mixedScope = scxf(3_002, [noOrders, strings([first, second, 'BTCUSDT']), accountCover]);
+    expect(mixedScope.ordersReadTokens()).toEqual([]);
+    new DataView(accountCover.payload.buffer).setUint32(8, 0, true);
+    const conflict = scxf(3_002, [noOrders, strings([first, second, 'BTCUSDT']), tokenCover(0), accountCover]);
+    store.ingest(conflict);
+    expect(store.hasOrdersReadCover('', first)).toBe(false);
+    expect(store.hasOrdersReadCover('BTCUSDT', first)).toBe(false);
+  });
 
   it('converts source send times to this realm and takes a symbol’s newer cover', () => {
     const store = new FrameStore();
