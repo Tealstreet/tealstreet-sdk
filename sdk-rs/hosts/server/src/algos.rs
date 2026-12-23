@@ -3518,6 +3518,37 @@ mod tests {
             .await;
     }
 
+    /// TEAL-571: once a fee change retires the account, no algo command is queued on it, whichever
+    /// way it reaches the port. The control is the same command before the fence.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_fee_retired_ports_commands_are_not_sent() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (account, _inbox) = test_account();
+                let port = test_port(&account);
+                let cancel = |command| Command::CancelOrders {
+                    command,
+                    ids: vec!["o-1".into()],
+                };
+                drop(port.command(cancel(1)));
+                assert!(port.pending.borrow().contains_key(&1), "control: queued");
+                account.running.fence_algo_commands();
+                let holds: safe_cex_engine::CommandAuthority =
+                    Arc::new(|| Some(Box::new(()) as safe_cex_engine::AuthorityGuard));
+                let fence: safe_cex_native::CommandFence = Arc::new(|| Ok(()));
+                for sent in [
+                    port.command(cancel(2)),
+                    port.command_with_authority(cancel(3), holds),
+                    port.dispatch_command(cancel(4), true, None, Some(fence)),
+                ] {
+                    assert_eq!(sent.await.unwrap_err().outcome, Some(Outcome::NotSent));
+                }
+                assert_eq!(port.pending.borrow().len(), 1);
+                account.handle.dispose();
+            })
+            .await;
+    }
+
     /// TEAL-1060: a script's whole take profit on WOO is told to the resident before it goes out,
     /// then the ids its answer names, or none when it failed. The resident's own writes are not.
     #[tokio::test(flavor = "current_thread")]
