@@ -50,6 +50,9 @@ pub(super) struct Scene {
     pub(super) now: f64,
     /// The prices of the stops the passes placed.
     pub(super) placed: Vec<f64>,
+    pub(super) placed_amounts: Vec<f64>,
+    pub(super) cancels: usize,
+    pub(super) exchange: String,
 }
 
 impl Scene {
@@ -75,6 +78,9 @@ impl Scene {
             optimistic: Vec::new(),
             now: T0,
             placed: Vec::new(),
+            placed_amounts: Vec::new(),
+            cancels: 0,
+            exchange: "bybit".into(),
         };
         scene.state.mode.max_loss = percent(1.0);
         scene.rest(FAR_STOP);
@@ -124,9 +130,10 @@ impl Scene {
     pub(super) fn view<T>(&mut self, run: impl FnOnce(&mut Self, StoreView<'_>) -> T) -> T {
         let (book, market) = (self.book(), market());
         let (orders, positions) = (self.orders.clone(), self.positions.clone());
+        let exchange = self.exchange.clone();
         let remaining_native = |_: &Order| None;
         let view = StoreView {
-            exchange_name: "bybit",
+            exchange_name: &exchange,
             orders: &orders,
             positions: &positions,
             positions_loaded: self.positions_loaded,
@@ -151,7 +158,7 @@ impl Scene {
         self.maintainer.begin_account_round(
             &mut self.state,
             ACCOUNT,
-            "bybit",
+            &self.exchange,
             &self.orders,
             &self.positions,
             self.positions_loaded,
@@ -212,9 +219,11 @@ impl Scene {
             let mut pass = SidePass::new(ACCOUNT, &symbol, PositionSide::Long, K, M);
             let mut step = self.step(|ctx| pass.begin(ctx));
             while let PassStep::Send(action) = step {
-                if let Action::PlaceStop { price, .. } = &action {
+                if let Action::PlaceStop { price, amount, .. } = &action {
                     self.placed.push(*price);
+                    self.placed_amounts.push(*amount);
                 }
+                self.cancels += usize::from(matches!(action, Action::Cancel { .. }));
                 if let Action::Amend {
                     order,
                     price: Some(price),

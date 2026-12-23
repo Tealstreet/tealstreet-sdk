@@ -704,6 +704,96 @@ fn a_resting_entrys_stop_is_not_the_positions_first() {
     stops.iter().for_each(|price| near(*price, 59_527.0));
 }
 
+/// A resting add of 0.001 and its own stop at `price`, listed with no `parent_id` as KuCoin and Hyperliquid do.
+fn add_with_unnamed_stop(exchange: &str, price: f64) -> [Rc<Order>; 2] {
+    let (id, tag) = match exchange {
+        "kucoin" => ("e1__stop_loss", "tsasl1234567890123456".to_owned()),
+        _ => ("child", format!("0x74736173{}", "a".repeat(24))),
+    };
+    let add = Order {
+        price: 59_900.0,
+        ..entry("e1", Some(&tag))
+    };
+    let own = Order {
+        client_order_id: Some(tag),
+        amount: 0.001,
+        remaining: 0.001,
+        ..stop(id, price)
+    };
+    [Rc::new(add), Rc::new(own)]
+}
+
+/// The next trade beside such an add, on a record nothing has proven over.
+fn beside_an_unnamed_stop(exchange: &str, price: f64, own: Option<Order>) -> (Trade, Vec<f64>) {
+    let mut trade = Trade::open(percent(1.0));
+    trade.restart(true, vec![]);
+    trade.scene.exchange = exchange.into();
+    trade.scene.balance = 5_000.0;
+    trade.tick(1_000.0);
+    trade.scene.placed.clear();
+    trade.scene.placed_amounts.clear();
+    let mut orders: Vec<Rc<Order>> = own.into_iter().map(Rc::new).collect();
+    orders.extend(add_with_unnamed_stop(exchange, price));
+    let mut moves = trade.frame(vec![long(0.1)], orders);
+    moves.extend(rounds(&mut trade, 30_000.0));
+    (trade, moves)
+}
+
+// TS: "on $name, beside a resting add's own stop": "$where, still gets its first stop at the smaller max loss"
+#[test]
+fn a_stop_that_names_no_entry_is_not_the_positions_first_on_kucoin() {
+    first_beside_an_unnamed_stop("kucoin", 59_000.0);
+}
+
+#[test]
+fn a_nearer_stop_that_names_no_entry_is_not_the_positions_first_on_kucoin() {
+    first_beside_an_unnamed_stop("kucoin", 59_250.0);
+}
+
+#[test]
+fn a_stop_that_names_no_entry_is_not_the_positions_first_on_hyperliquid() {
+    first_beside_an_unnamed_stop("hyperliquid", 59_000.0);
+}
+
+#[test]
+fn a_nearer_stop_that_names_no_entry_is_not_the_positions_first_on_hyperliquid() {
+    first_beside_an_unnamed_stop("hyperliquid", 59_250.0);
+}
+
+#[track_caller]
+fn first_beside_an_unnamed_stop(exchange: &str, price: f64) {
+    let (trade, moves) = beside_an_unnamed_stop(exchange, price, None);
+    assert!(!trade.scene.placed.is_empty());
+    near(trade.scene.placed[0], 59_500.0);
+    assert_eq!(trade.scene.placed_amounts[0], 0.0);
+    assert_eq!(trade.scene.cancels, 0);
+    assert!(moves.is_empty(), "moved to {moves:?}");
+}
+
+// TS: "on $name, beside a resting add's own stop": "does not hold the position's stop to it"
+#[test]
+fn a_stop_that_names_no_entry_holds_nothing_on_kucoin() {
+    no_hold_to_an_unnamed_stop("kucoin", "tsasl123456789012345b");
+}
+
+#[test]
+fn a_stop_that_names_no_entry_holds_nothing_on_hyperliquid() {
+    let tag = format!("0x74736173{}b", "a".repeat(23));
+    no_hold_to_an_unnamed_stop("hyperliquid", &tag);
+}
+
+#[track_caller]
+fn no_hold_to_an_unnamed_stop(exchange: &str, tag: &str) {
+    let own = Order {
+        client_order_id: Some(tag.into()),
+        ..stop("own", 59_500.0)
+    };
+    let (trade, moves) = beside_an_unnamed_stop(exchange, 59_800.0, Some(own));
+    assert!(moves.is_empty(), "moved to {moves:?}");
+    let placed = &trade.scene.placed;
+    assert!(placed.is_empty(), "placed at {placed:?}");
+}
+
 // TS: "takes a farther stop again once the exchange says the old trade closed"
 #[test]
 fn the_hold_ends_with_the_record() {

@@ -278,7 +278,8 @@ Its stops may move nearer, never farther, and that hold (`may_be_next_trade`) st
 limit, because the row may be the next trade's. A stop placed or resized meanwhile goes no farther than Auto SL's own
 nearest stop there (`held_stop_price`). With none resting, the first one takes the smaller of the frozen and the
 current max loss (`first_held_stop`), or the frozen one where no stop fits the current. A working entry's own leg is
-not held and does not count as resting: it follows its entry. The hold outlives unread lists and, through
+not held and does not count as resting: it follows its entry. A leg that names its entry is told by that entry's row, one
+that names none (KuCoin, Hyperliquid) by `is_resting_entry_stop`. The hold outlives unread lists and, through
 `trade_memory` and `take_on_trades`, an account rebuilt on a new engine.
 
 The host calls `follow_closed_trades` when the settings arrive, before any list too, on every frame that brings a

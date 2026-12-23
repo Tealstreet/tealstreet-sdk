@@ -467,12 +467,21 @@ pub fn loosens(side: PositionSide, at: Option<f64>, price: f64) -> bool {
     })
 }
 
-/// TS: isWorkingEntryLeg. It says nothing of the position's stop.
-fn is_working_entry_leg(stop: &Order, orders: &[Rc<Order>]) -> bool {
-    stop.is_attached()
-        && orders
+/// TS: isWorkingEntryLeg. It says nothing of the position's stop. A leg that names its entry is the
+/// position's once that entry stops working; one that names none is told by TEAL-1076.
+fn is_working_entry_leg(
+    state: &AutoStopState,
+    stop: &Order,
+    orders: &[Rc<Order>],
+    account: &str,
+) -> bool {
+    if stop.is_attached() {
+        orders
             .iter()
             .any(|o| Some(&o.id) == stop.parent_id.as_ref() && is_working(o))
+    } else {
+        state.is_resting_entry_stop(stop, orders, account)
+    }
 }
 
 /// TS: firstHeldStop (TEAL-1071). The first stop of a trade that may be the next one is priced at the smaller of the
@@ -783,7 +792,9 @@ pub fn plan_side(
     // TEAL-1071: with an own stop resting, `held_stop_price` holds the side to it
     let first_of_doubted = candidate_legs.is_none()
         && state.may_be_next_trade(account, symbol, side)
-        && stops.iter().all(|o| is_working_entry_leg(o, orders));
+        && stops
+            .iter()
+            .all(|o| is_working_entry_leg(state, o, orders, account));
     let result = match candidate_legs {
         Some(legs) => price_of_opening(pricing.auto_stop_opening(
             &priced,
@@ -3086,7 +3097,7 @@ impl SidePass {
         }
         plan.stops
             .iter()
-            .filter(|o| !is_working_entry_leg(o, ctx.view.orders))
+            .filter(|o| !is_working_entry_leg(ctx.state, o, ctx.view.orders, &self.account))
             .filter_map(|o| stop_trigger_of(o))
             .fold(planned, |price, at| {
                 if loosens(self.side, Some(at), price) {
@@ -3127,7 +3138,7 @@ impl SidePass {
         if of_entry && leaves_entry_stops(ctx.view.exchange_name) {
             return Ok(None);
         }
-        let price = if is_working_entry_leg(&stop, ctx.view.orders) {
+        let price = if is_working_entry_leg(ctx.state, &stop, ctx.view.orders, &self.account) {
             planned
         } else {
             self.held_stop_price(ctx, &plan, planned)
