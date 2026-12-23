@@ -88,6 +88,22 @@ impl AlgoNotify {
         )
     }
 
+    /// A resident's v1 event (TEAL-984: `risk.*`), on the same lane and DELEGATED check.
+    pub fn push_event(
+        &self,
+        source: tealstreet_events::v1::Source,
+        body: tealstreet_events::v1::AccountBody,
+    ) {
+        if (self.delegated)() {
+            self.notifier.push_event(crate::host_notify::account_event(
+                &self.scope,
+                source,
+                body,
+                self.now_ms(),
+            ));
+        }
+    }
+
     /// A fill carries its claim: the user-independent order key and whether
     /// this account placed the order (AGT-196, decided by the gateway).
     /// `key_id` is the venue's own order id.
