@@ -142,6 +142,8 @@ pub struct Session {
     resume_proof: String,
     /// A presented resume waits for the socket's first frame, which must carry the parking proof.
     resume_pending: bool,
+    /// The session the URL named, once its in-band proof has matched.
+    proven_resume: Option<String>,
     out: Out,
     joined: HashMap<String, Joined>,
     /// Current fallback reply registration, independent of live account authority.
@@ -321,6 +323,7 @@ impl Session {
             resume_id: crate::accounts::resume_id(),
             resume_proof: crate::accounts::resume_id(),
             resume_pending: false,
+            proven_resume: None,
             out,
             joined: HashMap::new(),
             registration_outputs: HashMap::new(),
@@ -1163,14 +1166,18 @@ impl Session {
     /// resumes it or takes it over; anything else leaves it alone (TEAL-376).
     async fn finish_resume(&mut self, proof: Option<&str>) {
         let mut resumed = false;
+        self.proven_resume = self
+            .identity
+            .resume_from
+            .clone()
+            .filter(|from| self.registry.resume_proven(from, self.user(), proof));
         if let (Some(from), Some(user), Some(token)) = (
-            self.identity.resume_from.clone(),
+            self.proven_resume.clone(),
             self.identity.user.clone(),
             self.identity.token.clone(),
         ) && self.admission_token_valid()
             && !self.router_fenced()
             && !self.draining_closed()
-            && self.registry.resume_proven(&from, &user, proof)
         {
             let outputs = Arc::new(Mutex::new(HashMap::<String, Out>::new()));
             let (routes, socket_out) = (outputs.clone(), self.out.clone());
@@ -1680,10 +1687,10 @@ impl Session {
         Ok(())
     }
 
-    /// A `dispose` for a label the session this socket named still holds, because the
+    /// A `dispose` for a label the session this socket proved still holds, because the
     /// resume found that session already resumed, or still open. False when it holds none.
     fn dispose_unresumed(&self, name: &str) -> bool {
-        let Some(from) = self.identity.resume_from.as_deref() else {
+        let Some(from) = self.proven_resume.as_deref() else {
             return false;
         };
         let released = self.identity.resumable

@@ -798,7 +798,8 @@ own proof and defers the session frame until then, and `finish_resume` checks
 `Registry::resume_proven` (the open session's proof while it is still open,
 else the parked entry's bound proof), the router fence and a user drain before
 `resume` or `take_over`, and again after a takeover's wait; `take_over` also
-checks the proof itself. Any other first frame gets
+checks the proof itself. A `dispose` for what that session still holds
+(`release_unresumed_label`) needs the same proof. Any other first frame gets
 `session {resumed:false}` and is then handled normally. `Parked::expires_at`
 makes the 60-second grace a deadline at every claim, independent of its timer.
 

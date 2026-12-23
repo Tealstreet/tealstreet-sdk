@@ -799,7 +799,8 @@ resumed socket, after `resume` and before any re-added `init`; releasing only th
 session's hold, it never stops an account another device holds, live or parked
 (TEAL-1098). When the resume took nothing back, because its session is still open or
 was already resumed by a socket that dropped, that `dispose` releases the COSIGNED
-label from the session the resume named, or the one it was resumed as, at once. It
+label from the session the resume named, or the one it was resumed as, at once. That
+needs the named session's proof in the `resume` frame, as resuming it does. It
 never reaches another user's session or a DELEGATED label. Late replaced-facade disposal is
 already withheld by the worker. The other-registration DELEGATED holder rules
 remain in force.

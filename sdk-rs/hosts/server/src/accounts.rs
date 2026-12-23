@@ -4760,6 +4760,7 @@ impl Registry {
     /// socket already resumed it and dropped before the page learned its new id (TEAL-1098).
     /// Only that session's hold goes; any other holder keeps the account. The release is
     /// immediate, since the page's `init` for a re-added account may follow at once.
+    /// The caller has checked that session's in-band proof with `resume_proven`.
     pub(crate) fn release_unresumed_label(
         self: &Arc<Self>,
         resume_id: &str,
