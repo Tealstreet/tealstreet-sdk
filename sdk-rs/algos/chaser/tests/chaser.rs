@@ -1831,6 +1831,47 @@ async fn a_halted_chase_names_the_order_that_lands_afterwards_and_leaves_it() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_nuke_reports_the_replacement_of_a_chase_halted_while_placing_it() {
+    local(async {
+        // The replacement lands, or its placement never gets a confirmed answer.
+        for lands in [true, false] {
+            let port = FakePort::new("bybit");
+            port.accept_placements();
+            let (factory, _cx) = start(&port, BUY_ONE);
+            settle(1100).await;
+            port.place_answer_ms.set(2_000);
+            if !lands {
+                let mut inner = port.responder.replace(Box::new(|_| Ok("[]".into())));
+                *port.responder.borrow_mut() = Box::new(move |command| match command {
+                    Command::PlaceOrders { .. } => {
+                        Err(VenueError::new("lost").outcome(Outcome::Unknown))
+                    }
+                    other => inner(other),
+                });
+            }
+            port.set_ticker(101.0, 101.5);
+            settle(1_000).await;
+            assert_eq!(port.placements().len(), 2);
+            assert_eq!(port.cancels(), ["o1"]);
+            port.update_order("o1", |row| row.status = OrderStatus::Canceled);
+            let book = factory.book();
+            book.halt_keep_order(&book.active_chasers()[0].id);
+            // Still reading its final fills when the nuke arrives.
+            port.query_answer_ms.set(10_000);
+            settle(3_000).await;
+            assert_eq!(book.active_chasers().len(), 1);
+            let cleanup = Rc::new(safe_cex_algos::cleanup::NukeCleanup::new(port.clone()));
+            book.stop_for_hosted_nuke("nuked", &cleanup).await;
+            let left = cleanup.left_open();
+            assert_eq!(left.len(), 1, "lands {lands}: {left:?}");
+            assert_eq!(left[0].id.as_deref(), lands.then_some("o2"));
+            assert_eq!(port.cancels(), ["o1"], "lands {lands}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_slow_replacement_row_does_not_read_as_the_order_leaving_the_book() {
     local(async {
         let port = FakePort::new("bybit");

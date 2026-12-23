@@ -2175,7 +2175,8 @@ orders go without a write (#3355), but not once a nuke or disposal is settling t
 (`Chase::take_over`, TEAL-1066): an order still on its way is then cancelled when it lands.
 Disposal waits only for its 10-second deadline, so an order landing after that can stay open.
 A chase let go before the nuke stays in the book until its placement answers, so the nuke
-finds it too; an order whose cancel was already unknown is named, not cancelled again. With no nuke, the order that lands is named and left. `stopAlgos` settles unknown with the same words; the legacy
+finds it too; an order whose cancel was already unknown, or that landed before the nuke
+from a chase let go but still in the book, is named and not cancelled. With no nuke, the order that lands is named and left. `stopAlgos` settles unknown with the same words; the legacy
 reply, whose browser goes on to cancel, carries them as `warning`, and its audit line
 records those words instead of `ok`.
 

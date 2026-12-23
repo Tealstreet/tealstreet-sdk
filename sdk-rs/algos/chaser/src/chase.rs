@@ -157,7 +157,8 @@ struct State {
     stop_reason: String,
     current: Vec<String>,
     orders_released: bool,
-    /// The orders it let go: a hosted nuke names them, and never cancels them again.
+    /// The orders it let go, one that landed later included: a hosted nuke names those not
+    /// seen to end, and never cancels them.
     #[cfg(not(target_arch = "wasm32"))]
     released: Vec<String>,
     /// A nuke or disposal is settling this chase, so a halt no longer lets its orders go.
@@ -522,8 +523,11 @@ impl Chase {
         }
         if !state.orders_released {
             state.current = ids;
+            return true;
         }
-        !state.orders_released
+        #[cfg(not(target_arch = "wasm32"))]
+        state.released.extend(ids);
+        false
     }
 
     /// Orders it holds now are let go; one landing later too, unless [`Self::take_over`].
