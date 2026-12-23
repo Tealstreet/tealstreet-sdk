@@ -1200,3 +1200,30 @@ fn keeps_only_the_own_slot_trigger_and_a_pending_send() {
     );
     assert!(legs_of(&state).is_empty());
 }
+
+// TS (TEAL-1035): `'pending'` is no exclusion, and any reader sees which mark a side has
+#[test]
+fn a_pending_side_is_marked_but_not_excluded() {
+    let mut state = state();
+    state.set_auto_stop_excluded(
+        &serde_json::json!({ACCOUNT: {SYMBOL: {"long": "pending", "short": "later"}}}),
+    );
+    let (long, short) = (PositionSide::Long, PositionSide::Short);
+    assert!(state.is_auto_stop_exclusion_pending(ACCOUNT, SYMBOL, long));
+    assert!(!state.is_auto_stop_excluded(ACCOUNT, SYMBOL, long));
+    assert_eq!(state.exclusion_mark(ACCOUNT, SYMBOL, short), None);
+    // an exclusion replaces the pending mark and is told as new
+    let side = SideRef {
+        account: ACCOUNT.into(),
+        symbol: SYMBOL.into(),
+        side: long,
+    };
+    assert_eq!(
+        state.set_auto_stop_exclusions(std::slice::from_ref(&side)),
+        vec![side]
+    );
+    assert!(state.is_auto_stop_excluded(ACCOUNT, SYMBOL, long));
+    state.set_auto_stop_excluded(&serde_json::json!({ACCOUNT: {SYMBOL: {"long": "pending"}}}));
+    state.forget_auto_stop_exclusion(ACCOUNT, SYMBOL, long);
+    assert!(state.excluded().is_empty());
+}

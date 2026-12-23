@@ -4587,3 +4587,126 @@ async fn a_write_fenced_by_a_newer_revision_replans_rather_than_backing_off() {
     );
     assert_eq!(placed(false).await, (0, 0), "control: a refusal backs off");
 }
+
+/// Auto SL at 1% of the balance, with `excluded` as the settings carry it.
+fn percent_delivery(revision: u64, excluded: Value) -> Delivery {
+    let mut delivery = delivery(revision, true);
+    delivery.mode["maxLoss"] = json!({"kind": "percentOfAdjustedBalance", "value": 1});
+    delivery.excluded = excluded;
+    delivery
+}
+
+impl World {
+    /// A round, and the next one: a held side is written once, however many rounds see it.
+    async fn rounds(&mut self) {
+        self.resident.round(true).await;
+        self.resident.round(true).await;
+    }
+
+    /// The balance's first frame, as the projection applies it: no row changes.
+    async fn load_balance(&mut self) {
+        {
+            let mut store = self.venue.store.borrow_mut();
+            store.balance = Some(engine::Balance {
+                used: 0.0,
+                free: 10_000.0,
+                total: 10_000.0,
+                upnl: 0.0,
+            });
+            store.loaded.as_mut().unwrap().balance = true;
+        }
+        let woken = self.resident.wakes(&Change::default());
+        assert!(woken, "the balance's first read wakes the maintainer");
+        self.rounds().await;
+    }
+}
+
+// TEAL-1039: a percentage of an unread balance is a max loss of 0, a stop at breakeven
+#[tokio::test]
+async fn an_unread_balance_places_nothing_until_it_loads() {
+    // never read, and one kept from before a reset
+    for stale in [None, Some(5_000.0)] {
+        let mut world = world();
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.balance = stale.map(|total| engine::Balance {
+                used: 0.0,
+                free: total,
+                total,
+                upnl: 0.0,
+            });
+            store.loaded.as_mut().unwrap().balance = false;
+        }
+        world.resident.deliver(&percent_delivery(1, json!({})));
+        world.rounds().await;
+        assert!(world.placed().is_empty(), "{:?}", world.placed());
+        assert!(!world.resident.wakes(&Change::default()), "still unread");
+        world.load_balance().await;
+        let placed = world.placed();
+        assert_eq!(placed.len(), 1, "{:?}", world.venue.sent.borrow());
+        let trigger = placed[0].trigger_price.unwrap();
+        assert!(
+            trigger < 59_500.0 && trigger > 58_000.0,
+            "1% of 10,000: {trigger}"
+        );
+        assert!(!world.resident.wakes(&Change::default()), "woken once");
+    }
+}
+
+#[tokio::test]
+async fn an_unread_balance_moves_nothing_and_a_fixed_max_loss_needs_none() {
+    let mut world = world();
+    world
+        .venue
+        .store
+        .borrow_mut()
+        .loaded
+        .as_mut()
+        .unwrap()
+        .balance = false;
+    world.venue.store.borrow_mut().balance = None;
+    world.resident.deliver(&delivery(1, true));
+    world.rounds().await;
+    assert_eq!(world.placed().len(), 1, "a fixed amount needs no balance");
+    let trigger = world.placed()[0].trigger_price.unwrap();
+    world
+        .venue
+        .store
+        .borrow_mut()
+        .orders
+        .push(full_stop_at("auto-1", trigger));
+    world.resident.deliver(&percent_delivery(2, json!({})));
+    let clock = ClockGuard::at(executor::now_ms() + 60_000.0);
+    world.rounds().await;
+    assert_eq!(world.writes(), vec!["place"], "the stop stays where it is");
+    drop(clock);
+}
+
+#[tokio::test]
+async fn a_pending_side_is_never_taken_over_until_it_is_judged() {
+    let pending = serde_json::json!({ACCOUNT: {SYMBOL: {"long": "pending"}}});
+    let mut world = world();
+    world
+        .venue
+        .store
+        .borrow_mut()
+        .loaded
+        .as_mut()
+        .unwrap()
+        .balance = false;
+    world.venue.store.borrow_mut().balance = None;
+    world.resident.deliver(&percent_delivery(1, pending));
+    world.rounds().await;
+    world.load_balance().await;
+    assert!(world.placed().is_empty(), "loaded, but not judged");
+    // the page judged it within its max loss, or past it
+    world.resident.deliver(&percent_delivery(
+        2,
+        serde_json::json!({ACCOUNT: {SYMBOL: {"long": true}}}),
+    ));
+    world.rounds().await;
+    assert!(world.placed().is_empty(), "excluded");
+    world.resident.deliver(&percent_delivery(3, json!({})));
+    world.rounds().await;
+    assert_eq!(world.placed().len(), 1);
+}

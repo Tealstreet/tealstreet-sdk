@@ -264,6 +264,7 @@ struct Snapshot {
     positions: Vec<HostPosition>,
     native: BTreeMap<String, f64>,
     positions_loaded: bool,
+    balance_loaded: bool,
     positions_complete: bool,
     orders_loaded: bool,
     orders_stale: bool,
@@ -317,6 +318,7 @@ impl Snapshot {
                 .filter_map(|o| Some((o.id.clone(), o.extra.as_ref()?.remaining_native?)))
                 .collect(),
             positions_loaded: loaded.positions,
+            balance_loaded: loaded.balance,
             positions_complete: loaded.positions_complete,
             orders_loaded: loaded.orders,
             orders_stale: loaded.orders_stale,
@@ -439,6 +441,8 @@ pub(crate) struct Resident {
     /// Symbols holding a position that had no positive price at the last round: the ticker that
     /// first prices one wakes the maintainer, which otherwise ignores tickers.
     unpriced: BTreeSet<String>,
+    /// The last round read no balance: the frame that brings one wakes the next (TEAL-1039).
+    awaits_balance: bool,
     writer: Writer,
     /// Who the last round acted as: `writer` can change between rounds, when a joiner is answered.
     acting: Writer,
@@ -754,6 +758,7 @@ impl Unresolved {
             orders: &[],
             positions: &positions,
             positions_loaded: loaded.positions,
+            balance_loaded: loaded.balance,
             positions_complete: loaded.positions_complete,
             orders_loaded: loaded.orders,
             orders_stale: loaded.orders_stale,
@@ -919,6 +924,7 @@ impl Resident {
             rechecks: BTreeMap::new(),
             planned_held: BTreeSet::new(),
             unpriced: BTreeSet::new(),
+            awaits_balance: false,
             writer: Writer::Client,
             acting: Writer::Client,
             client_may_write: false,
@@ -1122,12 +1128,23 @@ impl Resident {
         !queued.is_empty()
     }
 
-    /// Rows wake the maintainer; tickers only once they first price a held symbol.
+    /// Rows wake the maintainer; tickers only once they first price a held symbol, and the
+    /// balance only once it first loads.
     fn wakes(&self, change: &Change) -> bool {
         if change.orders
             || change.positions
             || change.resync
             || (change.orders_read && self.maintainer.has_blofin_stop_slot_hold())
+        {
+            return true;
+        }
+        // a balance changes no row, so its first read is looked for only while one is awaited
+        if self.awaits_balance
+            && self
+                .port
+                .store()
+                .loaded
+                .is_some_and(|loaded| loaded.balance)
         {
             return true;
         }
@@ -1341,6 +1358,7 @@ impl Resident {
             orders: &orders,
             positions: &positions,
             positions_loaded: loaded.positions,
+            balance_loaded: loaded.balance,
             positions_complete: loaded.positions_complete,
             orders_loaded: loaded.orders,
             orders_stale: loaded.orders_stale,
@@ -1371,6 +1389,13 @@ impl Resident {
                 .collect()
         };
         let all = self.snapshot(policy, None, now);
+        if !all.balance_loaded && !self.awaits_balance {
+            crate::state::Log::warn(&format!(
+                "{}: resident auto stop: balance not loaded, sides whose max loss needs it wait",
+                self.account
+            ));
+        }
+        self.awaits_balance = !all.balance_loaded;
         let symbols = self.maintainer.begin_account_round(
             &mut policy.state,
             &self.account,
@@ -1433,6 +1458,7 @@ impl Resident {
             orders: &snapshot.orders,
             positions: &snapshot.positions,
             positions_loaded: snapshot.positions_loaded,
+            balance_loaded: snapshot.balance_loaded,
             positions_complete: snapshot.positions_complete,
             orders_loaded: snapshot.orders_loaded,
             orders_stale: snapshot.orders_stale,

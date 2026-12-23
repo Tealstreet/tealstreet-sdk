@@ -2011,6 +2011,14 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
 - **Holders.** Any live socket that does not stand down makes the client the writer. A client that
   stands down (TEAL-838) keeps the resident writing beside it; one that maintains no Auto SL and
   sends no flag (an older mobile build) leaves nobody maintaining the account: it fails safe.
+- **Unread balance and pending sides (TEAL-1039).** Until the account's balance loads (`loaded.balance`, false
+  again after a reset even though the old balance is kept), a side whose max loss is a percentage of it
+  is not priced, frozen, placed or moved (`waits_for_balance`, NX's `waitsForBalance`); a fixed max loss or
+  one already frozen for the open trade goes on. The frame that loads the balance wakes a round. A side the
+  turn-on marked `'pending'` in `enforcedRiskAutoStopExcluded` (open then, balance unread) is left alone,
+  balance or not, until a delivery drops the mark or excludes the side, or the side is seen flat. **Only a page
+  judges it (NX #12235):** with none open since the balance loaded, that position keeps no auto stop. Both
+  show as `balanceUnread` unprotected windows.
 - **Not yet.** `risk.*` events (warnings go to the journal), sizing automated openings, running
   chases/TWAPs in the book, and the store extras the CLI reads (`currency_balances`,
   `balance_info`, `contracts_native`): a percent max loss on a coin-margined or unified account can
