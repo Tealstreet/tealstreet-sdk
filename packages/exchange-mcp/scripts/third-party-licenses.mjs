@@ -188,11 +188,14 @@ if (refused.length) {
 const rust = rustLicenseEntries(REPO_ROOT, fallbackText);
 // Packages that share a licence text word for word share one copy of it.
 const byText = new Map();
-for (const { name, version, license, text } of [...packages.values(), ...rust].sort(
+for (const { name, version, license, text, source } of [...packages.values(), ...rust].sort(
   (a, b) => a.name.localeCompare(b.name) || a.version.localeCompare(b.version),
 ))
-  byText.set(text, [...(byText.get(text) ?? []), `## ${name}@${version} (${license})`]);
-const sections = [...byText].map(([text, headings]) => `${headings.join('\n')}\n\n${text}`);
+  byText.set(text, [
+    ...(byText.get(text) ?? []),
+    `## ${name}@${version} (${license})${source ? `\n\nSource: ${source}` : ''}`,
+  ]);
+const sections = [...byText].map(([text, headings]) => `${headings.join('\n\n')}\n\n${text}`);
 writeFileSync(
   OUTPUT,
   `# Third-party licences\n\nThis package's JavaScript and its owned WASM assets bundle the packages below. Rust entries conservatively include the pinned engine's non-dev Cargo dependency graph, including build tools.\n\n${sections.join('\n\n')}\n`,
