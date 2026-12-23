@@ -988,8 +988,8 @@ fn account_signature_transport_counter_resets_only_at_next_stage() {
     h.respond(&balance, r#"{"code":40101}"#);
     let retry = h.http("private/user-balance");
     h.respond(&retry, support::BALANCE);
-    h.reply("private/get-open-orders", support::EMPTY);
     h.reply("private/advanced/get-open-orders", support::EMPTY);
+    h.reply("private/get-open-orders", support::EMPTY);
     assert!(
         h.actions
             .iter()
@@ -1068,8 +1068,8 @@ fn orders_refresh_initially_and_every_fourth_account_poll() {
         h.reply("private/get-positions", support::EMPTY);
         h.reply("private/user-balance", support::BALANCE);
         if cycle == 4 {
-            h.reply("private/get-open-orders", support::EMPTY);
             h.reply("private/advanced/get-open-orders", support::EMPTY);
+            h.reply("private/get-open-orders", support::EMPTY);
         } else {
             assert!(
                 !h.actions
@@ -1081,21 +1081,21 @@ fn orders_refresh_initially_and_every_fourth_account_poll() {
 }
 
 #[test]
-fn advanced_order_retry_retains_regular_rows_and_snapshot_authority() {
+fn regular_order_retry_retains_advanced_rows_and_snapshot_authority() {
     let mut h = Harness::new();
     h.reply("private/get-positions", support::EMPTY);
     h.reply("private/user-balance", support::BALANCE);
     h.reply(
-        "private/get-open-orders",
+        "private/advanced/get-open-orders",
         &format!(r#"{{"code":0,"result":{{"data":[{}]}}}}"#, support::ORDER),
     );
     assert!(h.engine.store().order("9007199254740993").is_none());
-    let r = h.http("private/advanced/get-open-orders");
+    let r = h.http("private/get-open-orders");
     h.event(Event::HttpFailed {
         request: r.id,
         error: "connection lost",
     });
-    h.reply("private/advanced/get-open-orders", support::EMPTY);
+    h.reply("private/get-open-orders", support::EMPTY);
     assert_eq!(
         h.engine
             .store()
