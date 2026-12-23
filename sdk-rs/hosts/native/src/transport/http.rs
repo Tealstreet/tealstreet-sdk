@@ -634,9 +634,16 @@ impl BoundHttp for Bound {
             let failure = match result {
                 Ok(Ok(())) => return,
                 Ok(Err(SendFailure::NotSent(refusal))) => {
-                    // The guards run as one: a refusal by the command's own names its reason.
-                    let own = fence_refusal.get().copied().map(SendRefusal::Authority);
-                    SendFailure::NotSent(own.unwrap_or(refusal))
+                    // The tunnel runs every guard as one, so name the one that refused.
+                    let expired =
+                        Instant::now() >= deadline || !before_engine_deadline(engine_deadline_ms);
+                    SendFailure::NotSent(match fence_refusal.get() {
+                        Some(message) => SendRefusal::Authority(message),
+                        None if refusal == SendRefusal::AccountAuthority && expired => {
+                            SendRefusal::Expired
+                        }
+                        None => refusal,
+                    })
                 }
                 Ok(Err(failure)) => failure,
                 // The send may have begun, even if it only sat in the tunnel's queue.
