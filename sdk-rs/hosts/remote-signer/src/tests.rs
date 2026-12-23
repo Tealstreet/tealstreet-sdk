@@ -908,7 +908,7 @@ async fn an_undecodable_answer_counts_toward_the_fatal_streak() {
 }
 
 #[tokio::test]
-async fn a_fixed_request_id_waits_for_the_previous_one() {
+async fn two_identical_binance_spot_logins_are_each_asked_for() {
     let (link, seen) = device(Box::new(|_| json!({ "wsAuthSignature": "07".repeat(32) })));
     let (account, options) = account(link, "binancespot", json!({ "key": "AK" }));
     let (credential, signing, _) = refs(&options);

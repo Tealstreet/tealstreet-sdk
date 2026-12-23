@@ -788,10 +788,14 @@ disposing an early queue returns its entire byte/name budget.
 Dispose uses the same socket-local admitted-label holder release as normal
 account teardown. A retained resident must first be rejoined through normal
 proof or valid resume before that socket can dispose it. NX's owning-facade
-dispose sends on its current account socket. A page that removed an account while
-disconnected sends `dispose` on the resumed socket, after `resume` and before any
-re-added `init`; releasing only that session's hold, it never stops an account
-another live device holds (TEAL-1098). Late replaced-facade disposal is
+dispose sends on its current account socket. The packaged browser client
+(`safe-cex-web`) sends `dispose` for an account it removed while disconnected on the
+resumed socket, after `resume` and before any re-added `init`; releasing only that
+session's hold, it never stops an account another device holds, live or parked
+(TEAL-1098). When the resume took nothing back, because its session is still open or
+was already resumed by a socket that dropped, that `dispose` releases the COSIGNED
+label from the session the resume named, or the one it was resumed as, at once. It
+never reaches another user's session or a DELEGATED label. Late replaced-facade disposal is
 already withheld by the worker. The other-registration DELEGATED holder rules
 remain in force.
 
