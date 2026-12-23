@@ -241,9 +241,10 @@ without the walk when the walk cannot price the entries, and an opening the live
 `host/flat_side_tests.rs` holds the cases; the web parity never moves the balance or drops
 `positionsComplete`, so it does not.
 
-One bound differs. The web waits 15 s for an out-of-date order list and starts that wait over when the
-private socket reconnects; `begin_account_round` sees no socket health, so it waits 15 s from the first
-round that saw the list stale. A host that runs no round on every frame runs one when that wait ends
+The wait on an out-of-date order list is the web's (`staleOrdersWaited`): 15 s, counted apart while the
+private connection is up and down, and started over once by an outage that long or by a drop after a
+steady minute. The host tells the connection with `note_connection`; without it the wait runs on the
+clock alone. A host that runs no round on every frame runs one when the wait ends
 (`stale_orders_wait_ends`).
 
 ### Auto SL resize amounts
