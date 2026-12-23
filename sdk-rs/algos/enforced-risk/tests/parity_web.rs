@@ -183,7 +183,14 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
                 object(vec![
                     (
                         "whole",
-                        id_or_null(state.whole_stop_of(ACCOUNT, &orders, SYMBOL, side, now())),
+                        id_or_null(state.whole_stop_of(
+                            ACCOUNT,
+                            &orders,
+                            &orders,
+                            SYMBOL,
+                            side,
+                            now(),
+                        )),
                     ),
                     (
                         "traderSlot",
@@ -361,6 +368,16 @@ enum Timer {
     Debounce,
     Recheck(String),
     Retry(String),
+}
+
+/// The oracle's `ownTag`: Hyperliquid's tag is hex, and marks a stop that may be a resting entry's.
+fn own_tag(venue: &str, id: &str) -> String {
+    if venue == "hyperliquid" {
+        let hex: String = id.bytes().map(|b| format!("{b:x}")).collect();
+        format!("0x74736173{hex:0<24}")
+    } else {
+        format!("tsasl{id:x<16}")
+    }
 }
 
 /// The web host's scheduling around `host/` as the oracle's fake clock runs it: a frame schedules the
@@ -696,7 +713,7 @@ impl Replay {
                         "reduceOnly": true, "lastUpdate": 0,
                     }))
                     .read();
-                    stop.client_order_id = Some(format!("tsasl{id:x<16}"));
+                    stop.client_order_id = Some(own_tag(&self.exchange, id));
                     self.orders.push(Rc::new(stop));
                 }
             }

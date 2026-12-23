@@ -87,6 +87,9 @@ const write = (line: string) => {
 // --- the case's drawn world ------------------------------------------------------------------------------------
 
 const tag = (id: string) => `tsasl${id.padEnd(16, 'x')}`;
+/** Hyperliquid's tag is hex, and marks a sized stop that may be a resting entry's (TEAL-1076). */
+const ownTag = (venue: string, id: string) =>
+  venue === 'hyperliquid' ? `0x74736173${Buffer.from(id).toString('hex').padEnd(24, '0')}` : tag(id);
 const sideName = (side: PositionSide) => (side === PositionSide.Long ? 'long' : 'short');
 const exitSide = (side: PositionSide) => (side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy);
 const entrySide = (side: PositionSide) => (side === PositionSide.Long ? OrderSide.Buy : OrderSide.Sell);
@@ -100,7 +103,13 @@ const lossSign = (side: PositionSide) => (side === PositionSide.Long ? -1 : 1);
 const dress = (rng: Rng, orders: readonly Order[]): Order[] =>
   orders.flatMap((order) => {
     const stop = order.type === OrderType.StopLoss || order.type === OrderType.TrailingStopLoss;
-    const clientOrderId = rng.chance(0.4) ? tag(order.id) : rng.chance(0.1) ? `ts${'q'.repeat(15)}` : undefined;
+    const clientOrderId = rng.chance(0.1)
+      ? ownTag('hyperliquid', order.id)
+      : rng.chance(0.4)
+        ? tag(order.id)
+        : rng.chance(0.1)
+          ? `ts${'q'.repeat(15)}`
+          : undefined;
     const grouped = stop && order.parentId !== undefined && rng.chance(0.2);
     const scope = grouped ? 'standalone' : stop && rng.chance(0.3) ? 'position' : undefined;
     const dressed = {
@@ -305,6 +314,7 @@ const decidedOf = (input: {
  */
 const attachedCase = (rng: Rng) => {
   const scene = genScene(rng);
+  const exchangeName = rng.pick(['hyperliquid', 'bitrue', 'lighter', 'mexc', 'bitunix', 'blofin', 'kucoin', 'bybit']);
   const market = { ...scene.market, isSpot: undefined, isInverse: false, info: undefined, takerFee: 0.0005 } as Market;
   const side = rng.pick([PositionSide.Long, PositionSide.Short]);
   const tick = market.precision.price;
@@ -330,11 +340,16 @@ const attachedCase = (rng: Rng) => {
       remaining: fields.amount ?? resting,
       reduceOnly: true,
       lastUpdate: 0,
-      ...(own ? { clientOrderId: tag(id) } : {}),
+      ...(own ? { clientOrderId: ownTag(exchangeName, id) } : {}),
       ...fields,
     }) as Order;
   const entry = (id: string, own: boolean, fields: Partial<Order>) =>
     row(id, own, { type: OrderType.Limit, side: entrySide(side), price: entryAt, reduceOnly: false, ...fields });
+  /** The stop of the entry `parent` on a row that names no parent, as KuCoin and Hyperliquid list it (TEAL-1076). */
+  const unparented = (parent: string, id: string, fields: Partial<Order>) =>
+    exchangeName === 'kucoin'
+      ? row(`${parent}__stop_loss`, false, { clientOrderId: ownTag(exchangeName, parent), ...fields })
+      : row(id, true, fields);
   const shape = rng.pick(['row', 'entryOnly', 'openLeg', 'separate', 'none']);
   const nearer = rng.chance(0.15) ? away(distance * 0.6) : stopAt;
   const shown = shape === 'row' || shape === 'entryOnly' || shape === 'openLeg';
@@ -347,16 +362,19 @@ const attachedCase = (rng: Rng) => {
       : [
           entry('e1', true, {
             ...(shown ? { stopLoss: nearer } : {}),
+            ...(rng.chance(0.15) ? { status: OrderStatus.Canceling } : {}),
             ...(partly ? { filled: lot, remaining: resting - lot } : {}),
           }),
         ]),
     ...(shape === 'row' ? [row('c1', false, { parentId: 'e1', price: nearer })] : []),
     ...(shape === 'openLeg' ? [row('c1', false, { parentId: 'e1', price: nearer, reduceOnly: false })] : []),
-    ...(shape === 'separate' ? [row('c1', true, { price: nearer })] : []),
+    ...(shape === 'separate' ? [unparented('e1', 'c1', { price: nearer })] : []),
     ...(listsMarketAdd
       ? [
           entry('m1', true, { type: OrderType.Market, price: scene.center, amount: lot, stopLoss: nearer }),
-          row('m1c', false, { parentId: 'm1', price: nearer, amount: lot }),
+          shape === 'separate'
+            ? unparented('m1', 'm1c', { price: nearer, amount: lot })
+            : row('m1c', false, { parentId: 'm1', price: nearer, amount: lot }),
         ]
       : []),
     ...(rng.chance(0.15) ? [row('theirStop', false, { price: away(distance * 2), amount: held })] : []),
@@ -367,7 +385,7 @@ const attachedCase = (rng: Rng) => {
   return drawn({
     mode: { enabled: true, autoStopLoss: true, maxLoss, bufferBps: 5 },
     record: undefined,
-    exchangeName: rng.pick(['hyperliquid', 'bitrue', 'lighter', 'mexc', 'bitunix', 'blofin', 'kucoin', 'bybit']),
+    exchangeName,
     withExchange: true,
     now: T0,
     side: sideName(side),
@@ -582,6 +600,7 @@ const MAINTAINER_VENUES = [
   'mexc',
   'kraken',
   'hyperliquid',
+  'kucoin',
   'bitrue',
   'bitunix',
   'woofi',
@@ -646,12 +665,36 @@ const maintainerCase = async (rng: Rng) => {
       remaining: amount,
       reduceOnly: true,
       lastUpdate: 0,
-      ...(own ? { clientOrderId: tag(id) } : {}),
+      ...(own ? { clientOrderId: ownTag(venue, id) } : {}),
       ...(bybitRows && rng.chance(0.5) ? { extra: { stopScope: 'position' } } : {}),
       // a whole Bitunix stop sharing its order with a take profit (TEAL-939)
       ...(venue === 'bitunix' && amount === 0 && rng.chance(0.4) ? { id: `${id}__${SYMBOL}__sl` } : {}),
       ...fields,
     } as Order;
+  };
+  /** The stop of the resting entry `id`, as the venue's engine lists it. */
+  const entryStop = (id: string, ownEntry: boolean, price: number, amount: number): Order => {
+    const child = `${id}__stop_loss`;
+    switch (venue) {
+      // Orderly lists it under the group the entry's send answered with (TEAL-936)
+      case 'woofi':
+        return stopOrder(price, false, amount, {
+          id: child,
+          parentId: `g${id}`,
+          reduceOnly: false,
+          extra: { stopScope: 'standalone' },
+        });
+      // these two name no parent (TEAL-1076): KuCoin's carries the entry's client id, Hyperliquid's a tag of its own
+      case 'kucoin':
+        return stopOrder(price, false, amount, {
+          id: child,
+          ...(ownEntry ? { clientOrderId: ownTag(venue, id) } : {}),
+        });
+      case 'hyperliquid':
+        return stopOrder(price, ownEntry, amount);
+      default:
+        return stopOrder(price, false, amount, { id: child, parentId: id, reduceOnly: false });
+    }
   };
   const size = () => rng.int(1, 40) * lot;
   const engine = {
@@ -713,7 +756,11 @@ const maintainerCase = async (rng: Rng) => {
     if (kind === 'place' && 'ids' in answer && answer.ids?.length)
       engine.store.orders = [
         ...orders,
-        { ...stopOrder(sent.price ?? 0, true, sent.amount ?? 0), id: answer.ids[0], clientOrderId: tag(answer.ids[0]) },
+        {
+          ...stopOrder(sent.price ?? 0, true, sent.amount ?? 0),
+          id: answer.ids[0],
+          clientOrderId: ownTag(venue, answer.ids[0]),
+        },
       ];
   };
 
@@ -777,7 +824,14 @@ const maintainerCase = async (rng: Rng) => {
           ...store.orders,
           {
             id,
-            status: OrderStatus.Open,
+            // a cancel, an amend or a send still unanswered: the entry may fill, and then needs its stop (TEAL-1076)
+            status: rng.pick([
+              OrderStatus.Open,
+              OrderStatus.Open,
+              OrderStatus.Canceling,
+              OrderStatus.Updating,
+              OrderStatus.Creating,
+            ]),
             symbol: SYMBOL,
             type: OrderType.Limit,
             side: entrySide(side),
@@ -788,17 +842,9 @@ const maintainerCase = async (rng: Rng) => {
             reduceOnly: false,
             lastUpdate: 0,
             stopLoss: legPrice,
-            ...(ownEntry ? { clientOrderId: tag(id) } : {}),
+            ...(ownEntry ? { clientOrderId: ownTag(venue, id) } : {}),
           } as Order,
-          // Orderly lists the entry's stop under the group the entry's send answered with (TEAL-936)
-          venue === 'woofi'
-            ? stopOrder(legPrice, false, amount, {
-                id: `${id}__stop_loss`,
-                parentId: `g${id}`,
-                reduceOnly: false,
-                extra: { stopScope: 'standalone' },
-              })
-            : stopOrder(legPrice, false, amount, { id: `${id}__stop_loss`, parentId: id, reduceOnly: false }),
+          entryStop(id, ownEntry, legPrice, amount),
         ];
         if (venue === 'woofi' && ownEntry) {
           entries = [`g${id}`];

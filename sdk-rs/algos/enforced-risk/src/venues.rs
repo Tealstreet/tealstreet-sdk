@@ -234,6 +234,13 @@ pub fn attached_stop_held_by(exchange_name: &str) -> Option<AttachedStopHeld> {
     }
 }
 
+/// TS: leavesEntryStops. No pass moves a resting entry's stop here: the venue refuses it, or on KuCoin
+/// the engine's amend cancels the entry and places it again untagged (TEAL-1076).
+pub fn leaves_entry_stops(exchange_name: &str) -> bool {
+    exchange_name == "kucoin"
+        || attached_stop_held_by(exchange_name) == Some(AttachedStopHeld::AttachedStop)
+}
+
 /// TS: placesRealStopWhileFlat. No venue has met the bar yet (2026-12-12 probes).
 pub fn places_real_stop_while_flat(exchange_name: &str) -> bool {
     let _ = exchange_name;

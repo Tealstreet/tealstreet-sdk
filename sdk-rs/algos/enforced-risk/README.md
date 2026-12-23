@@ -125,6 +125,14 @@ no answer warns `auto_move_unanswered` and keeps the warning until the stop rest
 An add that needs a resting entry's attached stop moved is refused where no pass can move it (TEAL-1004), since the
 order would be out before its stop could follow. `venues::attached_stop_held_by` is script-api-core's `attachedStopHeldBy`, which
 carries each venue's reason; the `venues` and `web.attachedStopVenues` parity families fail if a copy differs.
+
+A resting entry's stop never holds up the position's own (TEAL-1076). `AutoStopState::is_resting_entry_stop` is the one test
+for such a row, not `parent_id`: KuCoin lists it as `<entry>__stop_loss` with the entry's client id, Hyperliquid as a sized stop
+with our tag that names no entry, so every own sized stop there counts while an own entry rests. The entry counts while it is
+open, creating, updating or canceling, so pass the full order list. Where `venues::leaves_entry_stops`, a pass skips the row, does the side's own stop, and
+warns only while the row sits past the auto price. Elsewhere a refused move of one is raised after the side's own stop is done.
+The "resting before this send" snapshots keep to `is_attached`: a row that names no entry outlives it, and must not be taken for
+the stop just placed.
 The reason is the venue's only where the same order goes through once those stops could move. The web applies it to a
 send no row shows yet as well, and to an order with the trader's own stop; both rest on the unported parts below.
 
