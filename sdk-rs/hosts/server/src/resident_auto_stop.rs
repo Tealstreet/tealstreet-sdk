@@ -20,11 +20,12 @@ use safe_cex_enforced_risk::auto_stop_trigger;
 use safe_cex_enforced_risk::cli_gate::read_store_book;
 use safe_cex_enforced_risk::host::client_order_id::tag_auto_stop_client_order_id;
 use safe_cex_enforced_risk::host::maintainer::{
-    Action, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult, SidePass,
-    StoreView, side_open,
+    Action, AmountLimits, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult,
+    SidePass, StoreView, side_open,
 };
 use safe_cex_enforced_risk::host::state::{
     AutoStopState, HostPosition, ScopedStop, is_loss_stop_for, puts_stops_back, shared_order_id_of,
+    stop_row_id,
 };
 use safe_cex_enforced_risk::host::telemetry::{
     AutoStopRecord, FailureFields, RecordBody, WindowEnd,
@@ -269,6 +270,7 @@ struct Snapshot {
     orders_stale: bool,
     account_orders_read_at: Option<f64>,
     market: Option<Market>,
+    amount_limits: AmountLimits,
     book: Option<Book>,
 }
 
@@ -321,6 +323,12 @@ impl Snapshot {
             orders_loaded: loaded.orders,
             orders_stale: loaded.orders_stale,
             account_orders_read_at: store.account_orders_read_at,
+            amount_limits: symbol
+                .and_then(|symbol| store.markets.get(symbol))
+                .map_or_else(AmountLimits::default, |market| AmountLimits {
+                    min: market.limits.amount.min,
+                    max: market.limits.amount.max,
+                }),
             market: trade.map(|trade| trade.market),
             book,
         }
@@ -759,6 +767,7 @@ impl Unresolved {
             orders_stale: loaded.orders_stale,
             account_orders_read_at: store.account_orders_read_at,
             market: None,
+            amount_limits: AmountLimits::default(),
             live_book: None,
             remaining_native: &remaining_native,
         };
@@ -1346,6 +1355,7 @@ impl Resident {
             orders_stale: loaded.orders_stale,
             account_orders_read_at: store.account_orders_read_at,
             market: None,
+            amount_limits: AmountLimits::default(),
             live_book: None,
             remaining_native: &remaining,
         };
@@ -1438,6 +1448,7 @@ impl Resident {
             orders_stale: snapshot.orders_stale,
             account_orders_read_at: snapshot.account_orders_read_at,
             market: snapshot.market.as_ref(),
+            amount_limits: snapshot.amount_limits,
             live_book: snapshot.book.as_ref(),
             remaining_native: &remaining,
         };
@@ -1839,7 +1850,10 @@ impl Resident {
         };
         let result = match answer {
             Ok(reply) if placement.is_some() => match serde_json::from_str::<Vec<String>>(&reply) {
-                Ok(ids) => SendResult::Done { ids },
+                // held under the id its row will have (BloFin, TEAL-959)
+                Ok(ids) => SendResult::Done {
+                    ids: ids.iter().map(|id| stop_row_id(&venue, id)).collect(),
+                },
                 // a placement whose ids cannot be read may rest
                 Err(_) => SendResult::Failed {
                     message: "the placement's answer could not be read".into(),
@@ -1852,10 +1866,13 @@ impl Resident {
                 SendResult::Done { ids: Vec::new() }
             }
             Err(error) => {
-                placed_ids = error
-                    .partial
-                    .as_ref()
-                    .map(|partial| partial.order_ids.iter().cloned().collect());
+                placed_ids = error.partial.as_ref().map(|partial| {
+                    partial
+                        .order_ids
+                        .iter()
+                        .map(|id| stop_row_id(&venue, id))
+                        .collect()
+                });
                 SendResult::Failed {
                     may_have_taken_effect: may_have_taken_effect(&error),
                     fields: failure_fields(&error),
