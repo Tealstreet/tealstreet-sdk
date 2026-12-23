@@ -170,7 +170,8 @@ pub mod code {
     /// account) wait for the data source's orders read; ask for one
     /// (`refreshAccountOrders`) once `liftAfterMs` has passed.
     pub const ORDERS_HELD: &str = "orders.held";
-    /// Frame-fed: ask `refreshAccountOrders` once for an Unknown cancel;
+    /// Frame-fed: ask `refreshAccountOrders` once, for an Unknown cancel or a venue whose
+    /// write changed rows only a read can show;
     /// `symbols` is comma-separated, empty for the account. This is no fence.
     pub const ORDERS_REFRESH: &str = "orders.refresh";
     /// Frame-fed: the data source never agreed with a held setting; its value now applies.
@@ -214,6 +215,8 @@ pub mod code {
     pub const VALUATION_UNAVAILABLE: &str = "valuation.unavailable";
     /// The venue rejected an order write.
     pub const ORDER_REJECTED: &str = "order.rejected";
+    /// A market order filled in part and the venue cancelled the rest. Hosts show it to the user.
+    pub const ORDER_PARTIALLY_FILLED: &str = "order.partially_filled";
     /// One leg of a multi-order command (bracket, close, replace) failed.
     pub const CHILD_LEG_FAILED: &str = "child_leg.failed";
     /// Existing orders were cancelled or replaced as part of a command.

@@ -12,8 +12,8 @@ import { signHyperliquidFrame } from './hyperliquid-test-utils.mjs';
 
 // Re-pinned by PR #4501, which adds the Rust-only `referral` read to the generated tape.
 const originalHashes = [
-  '42837ed5f2d272b02d6281306064432a2ee171f65e64a55e4e5693a65fe625af',
-  'b01c313e15429a182f5e4ea173d903da31518e3139aa1fb88c281eaaaee68e60',
+  '013e111f658d23a6268219bb889449dfd07d9f0d1b46f5a021fa62a65c0eb110',
+  '190914a956e7c6a01327f62d5922d480c114a0bde2169c0c9a17a33fc7c085e4',
 ];
 const generate = (spot) => {
   const directory = mkdtempSync(join(tmpdir(), 'hyperliquid-clock-'));

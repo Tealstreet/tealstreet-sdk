@@ -1411,6 +1411,19 @@ impl Venue for Hyperliquid {
         true
     }
 
+    /// Hyperliquid's flat minimum order value; metadata does not publish it.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum {
+            value: trading::MIN_ORDER_VALUE,
+            value_binds_reduces: true,
+            ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        }
+    }
+
     fn on_background_read_admission(
         &mut self,
         cx: &mut Cx<'_, Pending>,

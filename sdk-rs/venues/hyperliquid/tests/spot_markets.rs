@@ -39,6 +39,16 @@ fn run(spot: bool, spot_meta: Option<&str>, spot_first: bool) -> Run {
 
 /// `max_fee` answers maxBuilderFee: "30" approves the default 10, "0" does not.
 fn run_with_fee(spot: bool, spot_meta: Option<&str>, spot_first: bool, max_fee: &str) -> Run {
+    let first = if spot_first {
+        "spotMetaAndAssetCtxs"
+    } else {
+        ""
+    };
+    run_as("disabled", spot, spot_meta, first, max_fee)
+}
+
+/// `mode` answers userAbstraction; `first` is the read answered before others in its batch.
+fn run_as(mode: &str, spot: bool, spot_meta: Option<&str>, first: &str, max_fee: &str) -> Run {
     let mut e = support::private_engine(options(spot), support::TEST_SECRET.into(), false);
     e.start(1000.0);
     let (mut socket, mut reads, mut sends) = (None, Vec::new(), Vec::new());
@@ -48,10 +58,8 @@ fn run_with_fee(spot: bool, spot_meta: Option<&str>, spot_first: bool, max_fee: 
         if actions.is_empty() {
             break;
         }
-        if spot_first {
-            actions.sort_by_key(
-                |a| !matches!(a, Action::Http(r) if kind(r) == "spotMetaAndAssetCtxs"),
-            );
+        if !first.is_empty() {
+            actions.sort_by_key(|a| !matches!(a, Action::Http(r) if kind(r) == first));
         }
         for a in actions {
             match a {
@@ -68,7 +76,7 @@ fn run_with_fee(spot: bool, spot_meta: Option<&str>, spot_first: bool, max_fee: 
                         },
                         "metaAndAssetCtxs" => META.into(),
                         "perpDexs" => "[null]".into(),
-                        "userAbstraction" => "\"disabled\"".into(),
+                        "userAbstraction" => format!("\"{mode}\""),
                         "maxBuilderFee" => max_fee.into(),
                         "userFees" => r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#.into(),
                         "clearinghouseState" => STATE.into(),
@@ -257,6 +265,131 @@ fn spot_holdings_publish_as_coins_while_standard_balance_stays_perp_only() {
     // UBTC values off its spot pair's mark, HYPE off HYPE/USDH.
     assert_eq!(coin("UBTC").notional, 0.5 * 60010.0);
     assert_eq!(coin("HYPE").notional, 10.0 * 30.1);
+}
+
+/// Per-coin free amounts size spot orders (TEAL-1013). They stay out of `currencies`, whose
+/// USDC row perp sizing would read as its own margin.
+#[test]
+fn merged_spot_publishes_each_coins_free_amount_apart_from_perp_margin() {
+    let mut r = run(true, Some(SPOT_META), false);
+    let info = |r: &Run| -> Value {
+        serde_json::from_str(r.e.store().balance_info_json().unwrap()).unwrap()
+    };
+    assert_eq!(
+        info(&r)["spotCollateralCurrencies"],
+        serde_json::json!({
+            "USDC": {"total": 500.0, "used": 0.0, "free": 500.0, "upnl": 0.0},
+            "UBTC": {"total": 0.5, "used": 0.1, "free": 0.4, "upnl": 0.0},
+            "HYPE": {"total": 10.0, "used": 0.0, "free": 10.0, "upnl": 0.0},
+        })
+    );
+    assert!(r.e.store().currency_balances().is_none());
+    let perp = r.e.store().balance().clone();
+
+    // A push replaces the whole set: a resting buy holds USDC and the sold coins are gone.
+    message(
+        &mut r.e,
+        r.socket,
+        2000.0,
+        r#"{"channel":"spotState","data":{"user":"0x14791697260e4c9a71f18484c9f997b308e59325","spotState":{"balances":[{"coin":"USDC","token":0,"total":"500","hold":"450"}]}}}"#,
+    );
+    assert_eq!(
+        info(&r)["spotCollateralCurrencies"],
+        serde_json::json!({"USDC": {"total": 500.0, "used": 450.0, "free": 50.0, "upnl": 0.0}})
+    );
+    assert_eq!(*r.e.store().balance(), perp);
+}
+
+fn spot_wallet(r: &Run) -> Value {
+    let info: Value = serde_json::from_str(r.e.store().balance_info_json().unwrap()).unwrap();
+    info["spotCollateralCurrencies"].clone()
+}
+
+fn push_spot(r: &mut Run, at: f64, state: &str) {
+    let text =
+        format!(r#"{{"channel":"spotState","data":{{"user":"{KEY}","spotState":{state}}}}}"#);
+    message(&mut r.e, r.socket, at, &text);
+}
+
+#[test]
+fn spot_free_amounts_publish_when_the_spot_read_answers_before_the_perp_balance() {
+    for mode in ["disabled", "unifiedAccount"] {
+        let r = run_as(mode, true, Some(SPOT_META), "spotClearinghouseState", "30");
+        let ubtc = &spot_wallet(&r)["UBTC"];
+        assert_eq!(ubtc["total"], 0.5, "{mode}");
+        // That read lists no available amounts, which only a standard account can do without.
+        let free = (mode == "disabled").then_some(0.4);
+        assert_eq!(ubtc["free"].as_f64(), free, "{mode}");
+    }
+}
+
+/// Collateral there backs perps and spot orders alike, so neither `total - hold` nor the venue's
+/// available amount is enough alone. Every run holds an open BTC perp.
+#[test]
+fn unified_and_portfolio_collateral_is_free_up_to_the_lower_of_unheld_and_available() {
+    for mode in ["unifiedAccount", "portfolioMargin"] {
+        let mut r = run_as(mode, true, Some(SPOT_META), "", "30");
+        assert!(r.e.store().position("BTC-PERP").is_some(), "{mode}");
+        // The bootstrap read listed no available amounts: every coin is unknown, never its
+        // `total - hold` and never zero.
+        assert_eq!(
+            spot_wallet(&r),
+            serde_json::json!({
+                "USDC": {"total": 500.0, "used": 0.0, "upnl": 0.0},
+                "UBTC": {"total": 0.5, "used": 0.1, "upnl": 0.0},
+                "HYPE": {"total": 10.0, "used": 0.0, "upnl": 0.0},
+            }),
+            "{mode}"
+        );
+
+        // From a live account: resting spot buys hold 5321, which the available amount ignores.
+        push_spot(
+            &mut r,
+            2000.0,
+            r#"{"balances":[{"coin":"USDC","token":0,"total":"7013.69","hold":"5321"}],"tokenToAvailableAfterMaintenance":[[0,"7013.69"]]}"#,
+        );
+        let free = spot_wallet(&r)["USDC"]["free"].as_f64().unwrap();
+        assert!((free - 1692.69).abs() < 1e-9, "{mode}: {free}");
+
+        push_spot(
+            &mut r,
+            3000.0,
+            r#"{"balances":[{"coin":"USDC","token":0,"total":"900","hold":"100"},{"coin":"USDH","token":5,"total":"70","hold":"20"},{"coin":"HYPE","token":150,"total":"100","hold":"80"},{"coin":"UBTC","token":1,"total":"0.5","hold":"0.1"}],"tokenToAvailableAfterMaintenance":[[0,"320.5"],[5,"7"],[150,"60"]]}"#,
+        );
+        let wallet = spot_wallet(&r);
+        assert_eq!(wallet["USDC"]["free"], 320.5, "{mode}");
+        assert_eq!(wallet["USDC"]["total"], 900.0, "{mode}");
+        // Other listed collateral: one limited by the venue's amount, one by its hold.
+        assert_eq!(wallet["USDH"]["free"], 7.0, "{mode}");
+        assert_eq!(wallet["HYPE"]["free"], 20.0, "{mode}");
+        // The venue lists no amount for UBTC, so only its hold limits it.
+        assert_eq!(wallet["UBTC"]["free"], 0.4, "{mode}");
+    }
+}
+
+#[test]
+fn a_unified_account_with_no_usdc_available_amount_leaves_every_coin_unknown() {
+    let mut r = run_as("unifiedAccount", true, Some(SPOT_META), "", "30");
+    push_spot(
+        &mut r,
+        2000.0,
+        r#"{"balances":[{"coin":"UBTC","token":1,"total":"0.5","hold":"0"}],"tokenToAvailableAfterMaintenance":[[1,"0.5"]]}"#,
+    );
+    let wallet = spot_wallet(&r);
+    for coin in ["USDC", "UBTC"] {
+        assert!(wallet[coin].is_object() && wallet[coin].get("free").is_none());
+    }
+}
+
+#[test]
+fn a_spot_disabled_account_publishes_no_spot_free_amounts() {
+    assert!(
+        run(false, None, false)
+            .e
+            .store()
+            .balance_info_json()
+            .is_none()
+    );
 }
 
 #[test]

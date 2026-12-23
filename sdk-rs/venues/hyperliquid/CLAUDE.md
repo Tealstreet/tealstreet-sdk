@@ -118,6 +118,14 @@ settles `builder_approved` as refused at construction: no action carries `builde
 `maxBuilderFee` read is issued (startup, recheck or amend), nothing waits on the
 approval, and a frame source's VENUE_STATE approval is ignored.
 
+A market order is an `Ioc` limit at the 5% price cap, never `Gtc` (TEAL-1057): it fills what the cap
+allows, the venue cancels the rest and nothing rests. A no-match row fails the command with
+`MARKET_UNFILLED`. The venue answers a partial fill as plainly `filled`, so `notice_partial_fill`
+compares `totalSz` with the size sent and raises `order.partially_filled`, which every host shows as a
+warning. An attached bracket keeps its legs at the full size after a partial entry (live 2026-12-22).
+The cap is measured from mid (spot) or mark (perps), so a book whose best price is further away
+refuses a market order. `isMarket` triggers carry no `tif` to set.
+
 **Referral code (`ensureReferrer`, capability `referrer`, perps only, Rust engine only: the
 legacy TS venue never set it).** It is a signed write no user asked for, so `trading/referrer.rs`
 holds four rules; do not relax one without the lead.

@@ -788,9 +788,13 @@ pub(super) fn refusal_text(error: &str) -> Cow<'_, str> {
     match table_message(error) {
         REDUCE_ONLY => Cow::Borrowed(safe_cex_engine::error::REDUCE_ONLY_REFUSED),
         POST_ONLY => Cow::Owned(safe_cex_engine::error::post_only_refused_text(error)),
+        // Only a market order is sent IOC, at 5% from the current price (`wires`).
+        NO_MATCH => Cow::Borrowed(MARKET_UNFILLED),
         _ => Cow::Borrowed(error),
     }
 }
+pub(super) const NO_MATCH: &str = "Order could not immediately match against any resting orders.";
+pub(super) const MARKET_UNFILLED: &str = "Your market order was not filled because there were no orders to match within 5% of the current price. It was cancelled. Try a limit order.";
 /// The fixed text of a venue message: it appends " asset=N" and embeds live values.
 pub(super) fn table_message(message: &str) -> &str {
     let message = message
@@ -835,7 +839,7 @@ const PLACE_REFUSALS: [safe_cex_engine::classify::Row; 11] = [
     },
     place_refusal(REDUCE_ONLY),
     place_refusal("Order must have minimum value of $10."),
-    place_refusal("Order could not immediately match against any resting orders."),
+    place_refusal(NO_MATCH),
     place_refusal("Order has invalid price."),
     place_refusal("Order has invalid size."),
     place_refusal("Order has zero size."),
