@@ -22,16 +22,48 @@ export interface AlgoStopReport {
   open: AlgoOrderLeft[];
 }
 
+/** By then the server lists a started algo, or has refused it. */
+const START_UNLISTED_MS = 10_000;
+
 interface AlgoStore {
   activeChasers?: ReadonlyArray<{ symbol: string; side: string }>;
-  activeTWAPs?: ReadonlyArray<{ symbol: string; side: string; status: string }>;
+  activeTWAPs?: ReadonlyArray<{ id?: string; symbol: string; side: string; status: string }>;
 }
 
 /** Symbol and side of every algo that may have an order resting; empty when none is running. */
-export function algosRunning({ activeChasers = [], activeTWAPs = [] }: AlgoStore): AlgoOrderLeft[] {
-  const running = [...activeChasers, ...activeTWAPs.filter(({ status }) => status === 'running')];
+export function algosRunning(
+  { activeChasers = [], activeTWAPs = [] }: AlgoStore,
+  justStarted: readonly AlgoOrderLeft[] = [],
+): AlgoOrderLeft[] {
+  const running = [...activeChasers, ...activeTWAPs.filter(({ status }) => status === 'running'), ...justStarted];
   const byMarket = new Map(running.map(({ symbol, side }) => [`${symbol} ${side}`, { symbol, side }]));
   return [...byMarket.values()];
+}
+
+/**
+ * The starts this page sent that the server may not list yet. An account removed in that moment
+ * still needs its signer: the algo may already have an order resting.
+ */
+export function createSentAlgoStarts() {
+  let sent: Array<{ start: AlgoOrderLeft; at: number }> = [];
+  const recent = () => sent.filter(({ at }) => performance.now() - at < START_UNLISTED_MS);
+
+  function startOf(op: string, data: unknown, { activeTWAPs = [] }: AlgoStore): unknown {
+    if (op === 'chaser:start') return data;
+    if (op === 'twap:start' && isRecord(data))
+      return { side: data.side, symbol: isRecord(data.activeMarket) ? data.activeMarket.symbol : undefined };
+    return op === 'twap:resume' ? activeTWAPs.find(({ id }) => id === data) : undefined;
+  }
+
+  return {
+    /** Call for every op that was sent; the others are ignored. */
+    noteSent(op: string, data: unknown, store: AlgoStore): void {
+      const start = startOf(op, data, store);
+      if (!isRecord(start) || typeof start.symbol !== 'string' || typeof start.side !== 'string') return;
+      sent = [...recent(), { start: { symbol: start.symbol, side: start.side }, at: performance.now() }];
+    },
+    recent: (): AlgoOrderLeft[] => recent().map(({ start }) => start),
+  };
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>

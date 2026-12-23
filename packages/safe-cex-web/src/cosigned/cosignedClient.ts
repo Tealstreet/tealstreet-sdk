@@ -38,7 +38,7 @@ import { hyperliquidSignerAddress } from './hyperliquidSigner';
 import { respondToJoinProof } from './joinProofTransport';
 import { createOwedRemovals } from './owedRemovals';
 import { forgetSigningAccount, isSignRequestFrame, keepSignerForStop, registerSigningExchange } from './signingHost';
-import { algosRunning, createSigningStops, type AlgoStopReport } from './signingStops';
+import { algosRunning, createSentAlgoStarts, createSigningStops, type AlgoStopReport } from './signingStops';
 import { createSignRequestResponder, type SignResponderAccount } from './signRequestResponder';
 
 /** Engine events the server acts on. Order calls are not among them: the page sends those itself. */
@@ -115,6 +115,7 @@ interface Entry extends SignResponderAccount {
   attached: boolean;
   initSentAt: number;
   publishing: boolean;
+  algoStarts: ReturnType<typeof createSentAlgoStarts>;
   resolve(): void;
   refuse(error: Error): void;
   dispose(): void;
@@ -340,7 +341,10 @@ export function createCosignedClient({
 
   function forwardToServer(entry: Entry, op: string, data: unknown): void {
     const { accountName, instanceId, exchange } = entry;
-    if (entry.attached && send({ t: 'msg', d: { op, data, instanceId, accountName } })) return;
+    if (entry.attached && send({ t: 'msg', d: { op, data, instanceId, accountName } })) {
+      entry.algoStarts.noteSent(op, data, exchange.store);
+      return;
+    }
     const reason = 'Not connected to the exchange server; nothing was sent.';
     const reply = notSentReply(op, data, instanceId, reason);
     // The caller attaches its reply listener around this event.
@@ -402,15 +406,23 @@ export function createCosignedClient({
       attached: false,
       initSentAt: -Infinity,
       publishing: false,
+      algoStarts: createSentAlgoStarts(),
       resolve,
       refuse,
       dispose() {
         if (accounts.get(accountName) !== entry) return;
-        const running = algosRunning(exchange.store);
+        const running = algosRunning(exchange.store, entry.algoStarts.recent());
         const stopping = removals.remove(accountName, running.length > 0) && running.length > 0;
         accounts.delete(accountName);
         entry.stopNoticesRetired = true;
-        const report = (algos: AlgoStopReport) => onRemovedAlgos?.({ accountName, exchangeName, ...algos });
+        const report = (algos: AlgoStopReport) => {
+          try {
+            onRemovedAlgos?.({ accountName, exchangeName, ...algos });
+          } catch (error) {
+            // The host's own handler failed; the removal must still finish and free the socket.
+            console.error(`[cosigned] onRemovedAlgos failed for ${accountName}`, algos, error);
+          }
+        };
         if (stopping) {
           const account = { ...entry, stopNoticesRetired: false };
           keepSignerForStop(accountName, instanceId);

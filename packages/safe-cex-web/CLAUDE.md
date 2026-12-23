@@ -39,7 +39,9 @@ Usage is in [`README.md`](README.md).
   TEAL-1102). The removal says `signStop`, and the page signs only requests the server marks
   `stopCancel`, looked up by `instanceId`, so the same account added again is never affected. The
   server's `account:stopped`, a lost connection or the time limit wipes it. A removal repeated on
-  a later socket never says `signStop`. Never stop the algos from the page instead: another tab or
+  a later socket never says `signStop`, so an account removed while disconnected is wiped at once,
+  reported `unknown`, and nobody signs its algos' cancels. A start sent in the last 10 s counts as
+  running (`createSentAlgoStarts`), as the server may not list it yet. Never stop the algos from the page instead: another tab or
   device may hold the account, and only the server knows.
 - On a resumed socket the `resume` proof is the first frame. A `4100` close released the session,
   so the next connection starts a new one.

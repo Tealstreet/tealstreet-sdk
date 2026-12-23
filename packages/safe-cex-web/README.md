@@ -42,6 +42,9 @@ await exchange.placeOrder(order);
   up to 10 seconds, only to sign the cancels of those algos' own orders. Pass `onRemovedAlgos` to
   hear the result, and tell the user about every order in `open`: it may still rest on the exchange.
   Algos keep running while another tab or device holds the account.
+- Removed while disconnected, an account loses its signer at once and `onRemovedAlgos` reports
+  `unknown`. The server stops the algos on reconnect, but nobody signs their cancels, so their
+  orders may still rest.
 - The newest client to register an account signs for it. An unanswered signing request fails on
   the server after 15 seconds.
 - A command for the server made while disconnected is reported as not sent, never queued.

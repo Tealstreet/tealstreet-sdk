@@ -344,7 +344,10 @@ describe('removing an account while an algo runs', () => {
   });
 
   it('wipes after 10 s, and names what it saw running when no answer comes from an older server', async () => {
-    await remove({ activeChasers: [chase, chase], activeTWAPs: [{ symbol: 'ETHUSDT', side: 'sell', status: 'running' }] });
+    await remove({
+      activeChasers: [chase, chase],
+      activeTWAPs: [{ symbol: 'ETHUSDT', side: 'sell', status: 'running' }],
+    });
     await vi.advanceTimersByTimeAsync(9_999);
     expect(engine.dispose).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
@@ -369,7 +372,9 @@ describe('removing an account while an algo runs', () => {
     account.dispose();
     latest().close(1006);
     expect(engine.dispose).toHaveBeenCalledOnce();
-    expect(onRemovedAlgos).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ outcome: 'unknown', open: [chase] }));
+    expect(onRemovedAlgos).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ outcome: 'unknown', open: [chase] }),
+    );
     await redial();
     expect(latest().of('dispose')).toEqual([{ accountName: 'Main' }]);
   });
@@ -380,7 +385,56 @@ describe('removing an account while an algo runs', () => {
     latest().close(1006);
     account.dispose();
     expect(engine.dispose).toHaveBeenCalledOnce();
-    expect(onRemovedAlgos).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ outcome: 'unknown', open: [chase] }));
+    expect(onRemovedAlgos).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ outcome: 'unknown', open: [chase] }),
+    );
+  });
+
+  it.each([
+    ['chaser:start', chase],
+    ['twap:start', { activeMarket: { symbol: 'BTCUSDT' }, side: 'buy', size: 1 }],
+    ['twap:resume', 't1'],
+  ])('keeps the signer for a %s the server does not list yet', async (op, data) => {
+    const account = await connected();
+    snapshot();
+    engine.store.activeTWAPs = [{ ...chase, id: 't1', status: 'paused' }];
+    engine.emitter.emit(op, data);
+    account.dispose();
+    expect(latest().of('dispose')).toEqual([{ accountName: 'Main', signStop: true }]);
+    expect(engine.dispose).not.toHaveBeenCalled();
+    latest().close(1006);
+    expect(onRemovedAlgos).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ outcome: 'unknown', open: [chase] }),
+    );
+  });
+
+  it.each([
+    ['was never sent', false, 0],
+    ['the server has had time to list', true, 10_000],
+  ])('ignores a start that %s', async (_, attached, wait) => {
+    const account = await connected();
+    if (attached) snapshot();
+    engine.emitter.on('error', () => undefined);
+    engine.emitter.emit('chaser:start', chase);
+    await vi.advanceTimersByTimeAsync(wait);
+    account.dispose();
+    expect(latest().of('dispose')).toEqual([{ accountName: 'Main' }]);
+    expect(onRemovedAlgos).not.toHaveBeenCalled();
+  });
+
+  it('finishes the removal and the close when the host handler throws', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    onRemovedAlgos.mockImplementationOnce(() => {
+      throw new Error('host bug');
+    });
+    await connected();
+    engine.store.activeChasers = [chase];
+    removed = instanceId();
+    client.close();
+    stopped({ outcome: 'stopped', open: [] });
+    expect(engine.dispose).toHaveBeenCalledOnce();
+    expect(latest().readyState).toBe(FakeSocket.CLOSED);
+    expect(logged).toHaveBeenCalledOnce();
   });
 
   it('never lets the stop touch the same account added again', async () => {
