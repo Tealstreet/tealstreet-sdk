@@ -1060,3 +1060,25 @@ fn unknown_hook_engine_sealed_boundary_emits_once_with_woo_projection() {
         }
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_write_refused_before_the_host_sends_it_names_its_command_and_reports_not_sent() {
+    let (mut engine, _) = engine(true, false);
+    let write = request(&place(&mut engine, false));
+    assert_eq!(write.method, Method::Post);
+    assert_eq!(engine.http_write_commands(write.id), [1]);
+    engine.legacy_http_not_sent(
+        NOW + 1.,
+        write.id,
+        safe_cex_engine::request_context::Error::Revoked,
+        safe_cex_engine::VenueError::new("The command ran out of time."),
+    );
+    let actions = safe_cex_engine::test_support::prepared_actions(&mut engine, NOW + 1.);
+    assert_eq!(error(&actions).outcome, Some(Outcome::NotSent));
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, Action::Http(_) | Action::BoundedHttp { .. }))
+    );
+}

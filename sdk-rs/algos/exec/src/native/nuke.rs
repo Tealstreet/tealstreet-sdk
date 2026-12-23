@@ -30,10 +30,13 @@ impl Adapter {
         let stopped_twaps = self
             .twap
             .as_ref()
-            .map(|twap| twap.stop_for_nuke())
+            .map(|twap| twap.stop_for_nuke_with_port(Some(self.cx.port.clone())))
             .unwrap_or_default();
         let stopped_chasers = match &self.chasers {
-            Some(book) => book.stop_for_nuke(NUKE_STOP_REASON).await,
+            Some(book) => {
+                book.stop_for_nuke_with_port(NUKE_STOP_REASON, Some(&self.cx.port))
+                    .await
+            }
             None => Vec::new(),
         };
         if let Some(twap) = &self.twap {

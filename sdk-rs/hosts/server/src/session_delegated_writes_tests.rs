@@ -29,6 +29,7 @@ struct Tape {
     reduce_only: Arc<Mutex<Vec<bool>>>,
     hold: bool,
     two_orders: bool,
+    paced_cancel_orders: usize,
     closing_limit: bool,
     close_unknown: bool,
     full_stop: bool,
@@ -236,7 +237,7 @@ impl Transport for Tape {
                 result["result"]["list"][0]["side"] = "Sell".into();
                 result["result"]["list"][0]["reduceOnly"] = true.into();
             }
-            if self.full_stop {
+            if self.full_stop && request.url.contains("settleCoin=USDT") {
                 // Bybit's Full position stop: a position setting with no own order quantity.
                 result["result"]["list"]
                     .as_array_mut()
@@ -261,6 +262,16 @@ impl Transport for Tape {
                     "cumExecQty":"0","leavesQty":"0.001","triggerPrice":"0.00",
                     "reduceOnly":false,"timeInForce":"GTC","positionIdx":0,
                     "createdTime":"1000","updatedTime":"1000"}));
+            }
+            if self.paced_cancel_orders != 0 && request.url.contains("settleCoin=USDT") {
+                let list = result["result"]["list"].as_array_mut().unwrap();
+                let resting = list[0].clone();
+                for index in 0..self.paced_cancel_orders {
+                    let mut order = resting.clone();
+                    order["orderId"] = format!("paced-order-{index}").into();
+                    order["orderLinkId"] = "".into();
+                    list.push(order);
+                }
             }
             if self.two_orders {
                 let mut second = result["result"]["list"][0].clone();

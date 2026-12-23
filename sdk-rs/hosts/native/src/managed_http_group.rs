@@ -162,13 +162,20 @@ impl<V: Venue, T: Transport> Host<V, T> {
             self.fail_http_preparation(first_token, HttpPrepareError::Expired);
             return;
         }
+        if let Err(message) = members
+            .iter()
+            .try_for_each(|member| self.check_write_fence(member.request))
+        {
+            self.restore_group_resources(members, None);
+            self.refuse_expired_write(first_token, message);
+            return;
+        }
         let now = (self.clock)();
         match self.engine.claim_http_group(now, permit.clone()) {
             Ok(GroupClaim::Released(releases)) => {
                 assert_eq!(members.len(), releases.len(), "group release cardinality");
                 for (member, release) in members.iter_mut().zip(releases) {
                     let packet = member.packet.take().unwrap();
-                    let events = self.events.clone();
                     let clock = &self.clock;
                     member.task = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let raw_now = clock();
@@ -178,7 +185,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
                         {
                             return None;
                         }
-                        Some(packet.dispatch(events))
+                        self.dispatch_http_packet(member.request, packet)
                     }))
                     .ok()
                     .flatten();
