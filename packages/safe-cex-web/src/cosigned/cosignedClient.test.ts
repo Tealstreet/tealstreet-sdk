@@ -88,6 +88,18 @@ const instanceId = () => latest().of('init')[0].instanceId as string;
 const snapshot = (over: object = {}) =>
   latest().receive('msg', { op: 'frame', accountName: 'Main', seq: 1, snapshot: true, data: frameData, ...over });
 
+/** The retry delay is random, and a dial left unopened for 10 s is given up: wait for the socket, not a fixed time. */
+async function nextDial() {
+  const dialed = FakeSocket.all.length;
+  for (let waited = 0; FakeSocket.all.length === dialed && waited < 15_000; waited += 100)
+    await vi.advanceTimersByTimeAsync(100);
+  expect(FakeSocket.all.length).toBe(dialed + 1);
+}
+async function redial() {
+  await nextDial();
+  latest().open();
+}
+
 async function connected() {
   await flush();
   latest().open();
@@ -358,8 +370,7 @@ describe('removing an account while an algo runs', () => {
     latest().close(1006);
     expect(engine.dispose).toHaveBeenCalledOnce();
     expect(onRemovedAlgos).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ outcome: 'unknown', open: [chase] }));
-    await vi.advanceTimersByTimeAsync(11_000);
-    latest().open();
+    await redial();
     expect(latest().of('dispose')).toEqual([{ accountName: 'Main' }]);
   });
 
@@ -409,11 +420,6 @@ describe('removing an account while an algo runs', () => {
 
 describe('reconnecting', () => {
   const session = (n: number) => latest().receive('session', { resumeId: `r${n}`, resumeProof: `p${n}` });
-  const redial = async () => {
-    await vi.advanceTimersByTimeAsync(11_000);
-    expect(FakeSocket.all.length).toBeGreaterThan(1);
-    latest().open();
-  };
 
   it('resumes its parked session: proof first, then the same registration', async () => {
     await connected();
@@ -468,6 +474,19 @@ describe('reconnecting', () => {
       latest().close(1006);
       await redial();
       expect(wire()).toEqual(['resume', 'init:Main']);
+    });
+
+    it('is stopped, and its re-added registration started, by the dial after one that timed out', async () => {
+      const account = await connected();
+      session(1);
+      latest().close(1006);
+      account.dispose();
+      await add();
+      await nextDial();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(latest().readyState).toBe(FakeSocket.CLOSED);
+      await redial();
+      expect(wire()).toEqual(['resume', 'dispose:Main', 'init:Main']);
     });
 
     it('stays removed until a ping sent after it is answered', async () => {
