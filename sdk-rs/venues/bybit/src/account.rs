@@ -2992,6 +2992,13 @@ impl BybitLinear {
         }
     }
 
+    /// Drops the labels to correct on rows never stored. Only once a read has stored or lost
+    /// its rows: a follow-up read may have started by then, but has not answered.
+    fn forget_unstored_tpsl(&mut self, store: &Store) {
+        let unpriced = &mut self.account.unpriced_tpsl;
+        unpriced.retain(|id| store.order(id).is_some());
+    }
+
     fn note_unpriced_tpsl(&mut self, mapped: &Mapped) {
         // The spot TP/SL itself is the parent row; legs carry their own kind.
         let Some(order) = mapped.orders.first() else {
@@ -3876,6 +3883,7 @@ impl BybitLinear {
             self.fetch_orders(cx);
         }
         if join.failed {
+            self.forget_unstored_tpsl(cx.store);
             self.account.mark_orders_stale();
             if self.variant.is_hyro() {
                 self.hyro_read_failed(cx, "orders reconciliation failed");
@@ -4050,12 +4058,7 @@ impl BybitLinear {
                 }
             }
         }
-        // A dropped read leaves IDs of rows never stored. Only here is no listed row still
-        // waiting to be stored: a follow-up read has already started, but not answered.
-        let store = &cx.store;
-        self.account
-            .unpriced_tpsl
-            .retain(|id| store.order(id).is_some());
+        self.forget_unstored_tpsl(cx.store);
         self.orders_loaded.insert(self.category);
         if self
             .required_categories()
