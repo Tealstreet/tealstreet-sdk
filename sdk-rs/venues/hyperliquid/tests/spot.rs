@@ -532,7 +532,7 @@ fn spot_invalid_bracket_prices_still_reject_the_batch_before_writes() {
     }
 }
 #[test]
-fn spot_market_order_uses_last_mid_with_five_percent_gtc_envelope() {
+fn spot_market_order_uses_last_mid_with_five_percent_ioc_envelope() {
     let (mut e, _) = ready(true);
     e.drain_plain().for_each(drop);
     let mut o = order("PURR/USDC");
@@ -549,7 +549,24 @@ fn spot_market_order_uses_last_mid_with_five_percent_gtc_envelope() {
     let r = take_http(&mut e);
     let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
     assert_eq!(p["action"]["orders"][0]["p"], "0.21973");
-    assert_eq!(p["action"]["orders"][0]["t"]["limit"]["tif"], "Gtc");
+    assert_eq!(p["action"]["orders"][0]["t"]["limit"]["tif"], "Ioc");
+    // TEAL-1057: a book with nothing inside the cap refuses it; it never rests.
+    support::reply(
+        &mut e,
+        &r,
+        200,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Order could not immediately match against any resting orders. asset=10000"}]}}}"#,
+    );
+    let failed = e.drain_plain().find_map(|a| match a {
+        Action::Notice(Notice::CommandFailed { error, .. }) => Some(error.message.clone()),
+        _ => None,
+    });
+    assert!(
+        failed
+            .unwrap()
+            .starts_with("Your market order was not filled")
+    );
+    assert!(e.store().orders().is_empty());
 }
 #[test]
 fn spot_history_matches_inherited_empty_capabilities_without_private_reads() {
