@@ -4,14 +4,20 @@
 import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 
 import { rustLicenseEntries } from './rust-licenses.mjs';
 
 const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PACKAGE_DIR = path.resolve(SCRIPTS_DIR, '..');
 const REPO_ROOT = path.resolve(PACKAGE_DIR, '../..');
-const METAFILE = path.join(PACKAGE_DIR, 'dist/metafile-esm.json');
-const OUTPUT = path.join(PACKAGE_DIR, 'dist/THIRD_PARTY_LICENSES.md');
+// Another bundled package passes its own metafile, esbuild working directory and output.
+const { values: args } = parseArgs({
+  options: { metafile: { type: 'string' }, base: { type: 'string' }, output: { type: 'string' } },
+});
+const METAFILE = args.metafile ?? path.join(PACKAGE_DIR, 'dist/metafile-esm.json');
+const INPUTS_BASE = args.base ?? PACKAGE_DIR;
+const OUTPUT = args.output ?? path.join(PACKAGE_DIR, 'dist/THIRD_PARTY_LICENSES.md');
 // Copybara re-roots the mirror scaffolding, so the file sits at the root on the mirror.
 const NOTICES = ['mirrors/tealstreet-sdk/THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_NOTICES.md']
   .map((file) => path.join(REPO_ROOT, file))
@@ -132,8 +138,8 @@ const fallbackText = (manifest) => {
 const metafile = JSON.parse(readFileSync(METAFILE, 'utf8'));
 const roots = new Set();
 for (const input of Object.keys(metafile.inputs)) {
-  // esbuild writes inputs relative to its working directory, this package.
-  const relative = path.relative(REPO_ROOT, path.resolve(PACKAGE_DIR, input)).split(path.sep).join('/');
+  // esbuild writes inputs relative to its working directory.
+  const relative = path.relative(REPO_ROOT, path.resolve(INPUTS_BASE, input)).split(path.sep).join('/');
   const root = packageRoot(relative);
   if (root) roots.add(root);
 }
@@ -180,12 +186,16 @@ if (refused.length) {
 }
 
 const rust = rustLicenseEntries(REPO_ROOT, fallbackText);
-const sections = [...packages.values(), ...rust]
-  .sort((a, b) => a.name.localeCompare(b.name) || a.version.localeCompare(b.version))
-  .map(({ name, version, license, text }) => `## ${name}@${version} (${license})\n\n${text}`);
+// Packages that share a licence text word for word share one copy of it.
+const byText = new Map();
+for (const { name, version, license, text } of [...packages.values(), ...rust].sort(
+  (a, b) => a.name.localeCompare(b.name) || a.version.localeCompare(b.version),
+))
+  byText.set(text, [...(byText.get(text) ?? []), `## ${name}@${version} (${license})`]);
+const sections = [...byText].map(([text, headings]) => `${headings.join('\n')}\n\n${text}`);
 writeFileSync(
   OUTPUT,
-  `# Third-party licences\n\n\`dist/index.js\` and its owned WASM assets bundle the packages below. Rust entries conservatively include the pinned engine's non-dev Cargo dependency graph, including build tools.\n\n${sections.join('\n\n')}\n`,
+  `# Third-party licences\n\nThis package's JavaScript and its owned WASM assets bundle the packages below. Rust entries conservatively include the pinned engine's non-dev Cargo dependency graph, including build tools.\n\n${sections.join('\n\n')}\n`,
 );
 rmSync(METAFILE);
 console.log(`THIRD_PARTY_LICENSES.md: ${packages.size} JS entries, ${rust.length} Rust notices`);
