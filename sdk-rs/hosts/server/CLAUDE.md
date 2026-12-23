@@ -603,6 +603,10 @@ returns unknown with an expired message, without inventing a notSent proof.
 Retirement fences new legs and drops stale outcomes; already handed-off work
 remains uncertain. An aborted/abandoned nuke settles unknown on
 its captured output, never another owner's registration.
+One exception to that limit (TEAL-1034): cancels of the stopped algos' own orders that only
+remove risk get 15 more seconds and at most three tries. Every new send in a nuke must use
+`AccountPort::command`; never route one through `cancel_own_orders`. Contract: `DESIGN.md`
+"Cleanup after a nuke's limit".
 
 Pre-dispatch order refusals emit journal-only INFO `order.pre_dispatch_refused`.
 Its closed reason class, catalog-validated venue (or null) and closed operation
@@ -965,6 +969,9 @@ DELEGATED account, behind `TEALSTREET_RESIDENT_AUTO_STOP` (on by default since S
 ship decision; `0` off), a delivered policy and no live holder. Contract and what is still missing:
 `DESIGN.md` "Resident Auto SL". Held placements outlive a box restart or move only through the
 ownership record's `holds` map, which clients are to save from `auto-stop-owned` (TEAL-875; TEAL-918).
+A failed stop placement sends `risk.autoStop.failed` once per side through the host-notify
+lane's v1 events queue (TEAL-984; DESIGN "Resident Auto SL" -> Risk events); build risk events only
+through `host_notify::account_event`, never a second envelope.
 Its decisions are the crate's; change policy in the crate (TS
 parity), never here. It is inert until TEAL-656 delivers a risk policy. **Do not ship TEAL-656**
 before the auto stop caller-id tag on every venue (it is sent only where the adapter keeps it on

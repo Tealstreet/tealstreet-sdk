@@ -992,8 +992,23 @@ pub struct AlgoStoppedT1 {
 pub struct RiskAutoStopFailedT0 {
     pub symbol: String,
     pub side: PositionSide,
+    /// Closed (`AUTO_STOP_FAILED_REASONS`, `validate` refuses any other): `notSent`, `venueRejected`
+    /// or `unconfirmed`.
     pub reason: ReasonCode,
 }
+
+/// `risk.autoStop.failed`: the engine proved the stop was never sent.
+pub const AUTO_STOP_NOT_SENT: &str = "notSent";
+/// `risk.autoStop.failed`: the venue refused the stop and kept no order.
+pub const AUTO_STOP_VENUE_REJECTED: &str = "venueRejected";
+/// `risk.autoStop.failed`: no answer, an unreadable one, or one that may have rested.
+pub const AUTO_STOP_UNCONFIRMED: &str = "unconfirmed";
+/// The closed set of `risk.autoStop.failed` reasons (TEAL-984); consumers' copy keys on these.
+pub const AUTO_STOP_FAILED_REASONS: [&str; 3] = [
+    AUTO_STOP_NOT_SENT,
+    AUTO_STOP_VENUE_REJECTED,
+    AUTO_STOP_UNCONFIRMED,
+];
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -1657,7 +1672,10 @@ impl AccountBody {
             Self::AlgoStopped { t0, .. } => t0.symbol.as_deref().map_or(Ok(()), symbol),
             Self::RiskAutoStopFailed { t0, .. } => {
                 symbol(&t0.symbol)?;
-                reason(&t0.reason)
+                check(
+                    AUTO_STOP_FAILED_REASONS.contains(&t0.reason.as_str()),
+                    Invalid::Reason,
+                )
             }
             Self::RiskGateRefused { t0, .. } => reason(&t0.reason),
             Self::AccountKeyRefused { t0 } => check(
@@ -2606,6 +2624,31 @@ mod tests {
             "",
         ] {
             assert!(!valid_reason(id), "{id}");
+        }
+    }
+
+    // TEAL-984: `risk.autoStop.failed` reasons are closed, so consumers' copy can key on them.
+    #[test]
+    fn an_auto_stop_failure_carries_only_a_closed_reason() {
+        let with = |reason: &str| {
+            let mut event = fill();
+            event.meta.client_present = None;
+            event.body = AccountBody::RiskAutoStopFailed {
+                t0: RiskAutoStopFailedT0 {
+                    symbol: "BTCUSDT".into(),
+                    side: PositionSide::Long,
+                    reason: reason.into(),
+                },
+                t1: T1::Absent,
+            };
+            event.validate()
+        };
+        for reason in AUTO_STOP_FAILED_REASONS {
+            assert_eq!(with(reason), Ok(()), "{reason}");
+        }
+        for reason in ["venueRefused", "noClient48h"] {
+            assert!(valid_reason(reason));
+            assert_eq!(with(reason), Err(Invalid::Reason), "{reason}");
         }
     }
 

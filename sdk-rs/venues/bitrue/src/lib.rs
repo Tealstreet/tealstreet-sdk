@@ -938,6 +938,14 @@ impl Venue for Bitrue {
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, symbols: Option<&[String]>) {
         self.reconcile_trading(cx, symbols);
     }
+    // Each market's `openOrders` read commits that market's cover.
+    fn refreshes_orders(&self) -> bool {
+        true
+    }
+    // `contractName` is required: a whole-account answer would be one read per market.
+    fn refreshes_account_orders(&self) -> bool {
+        false
+    }
 
     type Pending = Pending;
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
@@ -954,6 +962,7 @@ impl Venue for Bitrue {
             fill_history_time: safe_cex_engine::FillHistoryTime::SecondsOrMilliseconds,
             cancel_all: safe_cex_engine::CancelAll::EachPlacedSymbol,
             client_order_lookup: true,
+            order_read_covers: true,
             order_history: false,
             income_history: false,
             leverage_query: safe_cex_engine::LeverageQuery::OnRead,

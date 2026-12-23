@@ -149,6 +149,7 @@ const ROUTE: Record<PublicMethod, 'worker' | 'mirror' | 'unsupported' | 'writer'
   stopAccountAlgos: 'mirror',
   // The worker's own handlers call these on the engine they own; a mirror has none.
   startAlgos: 'mirror',
+  sliceMinimum: 'mirror', // the page's own engine or nothing; the worker's TWAP gate reads its own
   setTwapOwnerProvider: 'mirror',
   algoOp: 'mirror',
   routeAlgoOp: 'mirror',

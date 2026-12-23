@@ -1107,6 +1107,27 @@ impl Account {
         }
     }
 
+    /// TEAL-1060: tells the resident of the whole orders an engine command (as JSON) places, before
+    /// it is sent; the watch tells it their answer.
+    pub(crate) fn watch_whole_orders(
+        &self,
+        command: &serde_json::Value,
+    ) -> Option<crate::resident_auto_stop::WholeOrdersWatch> {
+        let algos = self.algos.as_ref().filter(|_| self.resident_auto_stop)?;
+        if command["op"] != "placeOrders" {
+            return None;
+        }
+        let orders: Vec<_> = command["orders"]
+            .as_array()?
+            .iter()
+            .filter_map(|order| serde_json::from_value(order.clone()).ok())
+            .collect();
+        let algos = algos.clone();
+        crate::resident_auto_stop::watch_whole_orders(&self.venue, &orders, move |input| {
+            let _ = algos.send(crate::algos::AlgoInput::WholeOrders(input));
+        })
+    }
+
     /// Sends a frame, if given, to every live socket holding this account.
     fn reach_live(&self, text: Option<String>) -> crate::algos::Holding {
         let holders = self.holders.lock().unwrap();
@@ -2157,6 +2178,11 @@ impl Registry {
         self
     }
 
+    /// See [`flowstack_cap::FlowstackCap::exchange_refusal`].
+    pub(crate) fn exchange_refusal(&self, user: &str, venue: &str) -> Option<String> {
+        self.flowstack_cap.exchange_refusal(user, venue)
+    }
+
     /// See [`flowstack_cap::FlowstackCap::open_socket`].
     pub(crate) fn open_flowstack_socket(
         &self,
@@ -2647,6 +2673,9 @@ impl Registry {
         // The session refuses this first; no other caller may install such a key either.
         if delegated && crate::auth::is_flowstack_user(user) {
             return Err(crate::envelope::DELEGATED_NOT_OFFERED.into());
+        }
+        if let Some(refusal) = self.exchange_refusal(user, &init.exchange_name) {
+            return Err(refusal.into());
         }
         let requested = if delegated {
             crate::envelope::AccountSigningMode::Delegated
@@ -5757,6 +5786,56 @@ pub mod testing {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// TEAL-1060: a client's whole orders reach the algo host, for the resident, only on an account
+    /// that runs one: its whole stop where a side has one, its take profit where it re-places that.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_clients_whole_orders_are_told_to_the_resident_where_they_change_the_slot() {
+        use crate::{algos::AlgoInput, resident_auto_stop::Input};
+        let order = |kind: &str| {
+            serde_json::json!({"op": "placeOrders", "command": 7, "orders": [{
+                "symbol": "BTCUSDT", "type": kind, "side": "sell", "amount": 0.0, "price": 70_000.0}]})
+        };
+        for (venue, resident, kind, told) in [
+            ("woo", true, "take_profit_market", true),
+            ("blofin", true, "take_profit_market", true),
+            ("okx", true, "take_profit_market", false),
+            ("woo", false, "take_profit_market", false),
+            ("woo", true, "stop_market", true),
+            ("bybit", true, "stop_market", true),
+            ("hyperliquid", true, "stop_market", false),
+        ] {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (mut account, mut inbox) = testing::account_on(
+                        testing::HeldLoad {
+                            placed: Arc::default(),
+                            load_after_ms: None,
+                            ticker: false,
+                        },
+                        ("A", "main", venue),
+                        None,
+                        "fingerprint".into(),
+                        Arc::new(crate::algos::Running::new(Arc::new(
+                            tokio::sync::watch::channel(0).0,
+                        ))),
+                    );
+                    Arc::get_mut(&mut account).unwrap().resident_auto_stop = resident;
+                    let watch = account.watch_whole_orders(&order(kind));
+                    assert_eq!(watch.is_some(), told, "{venue} {resident} {kind}");
+                    assert_eq!(
+                        matches!(
+                            inbox.try_recv(),
+                            Ok(AlgoInput::WholeOrders(Input::WholeOrdersSent(..)))
+                        ),
+                        told,
+                        "{venue} {resident} {kind}"
+                    );
+                    account.handle.dispose();
+                })
+                .await;
+        }
+    }
+
     fn grant_init_owner(registry: &Registry, epoch: u64) {
         let now = now_ms();
         registry
