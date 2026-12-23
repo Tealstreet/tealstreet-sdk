@@ -2489,3 +2489,35 @@ fn a_refused_survivor_after_a_take_profit_cancel_says_the_side_has_no_stop() {
     );
     assert!(done(out, 1).unwrap_err().contains("so it has no stop"));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_write_refused_before_the_host_sends_it_names_its_command_and_reports_not_sent() {
+    let (mut e, _) = ready();
+    requests(&mut e);
+    let resting = e.store().orders().len();
+    place(
+        &mut e,
+        41,
+        r#"[{"symbol":"BTCUSDC","type":"limit","side":"buy","amount":1,"price":50000}]"#,
+    );
+    let write = requests(&mut e).pop().unwrap();
+    assert_eq!(e.http_write_commands(write.id), [41]);
+    e.legacy_http_not_sent(
+        2001.,
+        write.id,
+        safe_cex_engine::request_context::Error::Revoked,
+        safe_cex_engine::VenueError::new("The command ran out of time."),
+    );
+    let out = actions(&mut e);
+    assert!(!out.iter().any(|a| matches!(a, Action::Http(_))), "{out:?}");
+    let error = out
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 41, error }) => Some(error),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert_eq!(e.store().orders().len(), resting, "no placeholder row");
+}
