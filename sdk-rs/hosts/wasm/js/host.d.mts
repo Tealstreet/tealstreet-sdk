@@ -144,7 +144,11 @@ export interface BoundHttp {
   cancel?(): void;
 }
 
+/** Remaining lease lifetime on its monotonic clock, sampled immediately before native issuance. */
+export interface BackgroundReadSlot { remainingMs(): number; release(): Promise<void>; }
 export interface Transport {
+  /** Queue an unissued venue read; this grants no HTTP or mutation authority. */
+  backgroundReadAdmission?(url: string, weight: number, core: boolean, signal: AbortSignal): Promise<BackgroundReadSlot>;
   /** Default account HTTP adapter, resolved by the routing host. */
   httpMode?: 'direct' | 'how';
   /** Host-derived protocol options; apply after caller options when constructing the engine. */
@@ -598,6 +602,7 @@ export interface WasmEngineLike {
   /** JSON of the venue's capability record. */
   capabilities(): string;
   syncHostTime?(now: number, utc: number): boolean;
+  backgroundReadAdmission?(token: number, expiresAt: number, now: number): string;
   start(now: number): string;
   command(json: string, now: number): string;
   /** `algos` builds: `now` is the engine clock, `wall` epoch ms. */
@@ -619,6 +624,8 @@ export interface WasmEngineLike {
   exportRestartState?(scope: string): Uint8Array | undefined;
   /** Restore an earlier engine's export for the same scope; false applies nothing. */
   restoreRestartState?(scope: string, record: Uint8Array): boolean;
+  /** `[step, minimum]` for each slice now, in order units; absent on older builds. */
+  sliceMinimum?(symbol: string, marketOrder: boolean, reduceOnly: boolean, slices: number): Float64Array | undefined;
   takeFrame(now: number, marketOnly: boolean): Uint8Array | undefined;
   snapshotFrame(now: number): Uint8Array;
   /** Full private sections and unflushed catalog; absence is unsupported. */
@@ -703,6 +710,11 @@ export class EngineHost {
   exportRestartState(scope: string): Uint8Array | undefined;
   /** Restore an earlier engine's export for the same scope; false applies nothing. */
   restoreRestartState(scope: string, record: ArrayBuffer | Uint8Array): boolean;
+  /** The step and smallest order the venue takes now, as a TWAP start is gated on them. */
+  sliceMinimum(
+    symbol: string,
+    order?: { market?: boolean; reduceOnly?: boolean; slices?: number },
+  ): { step: number; minimum: number } | undefined;
   snapshot(): ArrayBuffer;
   accountSnapshot(): ArrayBuffer;
   socketHealth(): Record<EngineSocketChannel, EngineSocketStats>;

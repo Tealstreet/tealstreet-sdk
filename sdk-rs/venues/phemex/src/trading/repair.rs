@@ -11,6 +11,11 @@ pub(super) struct State {
     grants: Vec<Grant>,
     active: Option<Active>,
 }
+impl State {
+    pub(super) fn cancelling(&self) -> bool {
+        self.active.is_some()
+    }
+}
 struct Grant {
     symbol: String,
     entitlement: Entitlement,
@@ -458,6 +463,14 @@ mod tests {
     use safe_cex_engine::repair::RepairRefusal;
     use safe_cex_engine::request_context::{Credential, ReconciliationData};
     use safe_cex_engine::{Action, Engine, Event, SignStep, TimerId, Venue};
+
+    /// TEAL-872 (Claude r4 2, #4426): Phemex's command repairs keep the command id but not the
+    /// host's send authority, so it never declares its command writes fenced. The engine also
+    /// refuses a fenced venue's command repair (`a_fenced_venue_mints_no_command_repair`).
+    #[test]
+    fn phemex_does_not_fence_its_command_writes() {
+        assert!(!<crate::PhemexPerpetuals as Venue>::fences_command_writes());
+    }
 
     struct RefuseHeaders(crate::dispatch_signing::Http);
     impl SignStep for RefuseHeaders {

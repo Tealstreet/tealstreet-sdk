@@ -22,7 +22,7 @@ browsers.
 | Method + path     | Auth                            | Purpose                                                                  |
 | ----------------- | ------------------------------- | ------------------------------------------------------------------------ |
 | `GET /health`     | none                            | Liveness probe. Returns `{ ok: true, pid, port }`.                       |
-| `POST /hook/<id>` | `X-Hook-Token: <32-hex secret>` | Fire a registered hook. See [Hooks & webhooks](./hooks-and-webhooks.md). |
+| `POST /hook/<id>` | `X-Hook-Token: <32-hex secret>` | Fire a registered hook. See [Local hooks](./hooks-and-webhooks.md). |
 | WS upgrade `/ws`  | origin allowlist + double-trust | Bidirectional channel for the web `listener` target.                     |
 | anything else     | —                               | `404`.                                                                   |
 
@@ -212,4 +212,4 @@ see [Troubleshooting](./troubleshooting.md#the-web-app-never-offers-to-connect-t
 
 For the end-to-end web ↔ standalone setup, see [Pairing](./pairing.md). For
 local hook setup, see
-[Hooks & webhooks](./hooks-and-webhooks.md).
+[Local hooks](./hooks-and-webhooks.md).

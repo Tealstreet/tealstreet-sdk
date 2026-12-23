@@ -2005,3 +2005,74 @@ fn an_inverse_re_read_at_a_new_mark_leaves_the_wallet_total_alone() {
     }
     assert_eq!(h.engine.store().balance().total, 1000.0);
 }
+
+#[test]
+fn spot_tokens_require_catalogue_membership_and_reject_foreign_order_rows() {
+    use safe_cex_engine::wire::{section, sections};
+    let refresh = |command, symbol: &str| Command::Venue {
+        command,
+        action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+            symbols: Some(vec![symbol.into()]),
+            token: format!("01234567-89ab-4def-8123-456789abcdef-{command:012x}"),
+        },
+    };
+    let valid = r#"{"retCode":0,"result":{"list":[{"symbol":"BTCUSDT","orderId":"known-spot","orderStatus":"New","orderType":"Limit","side":"Buy","price":"100","qty":"1"}]}}"#;
+    for foreign in [
+        ORDER.to_owned(),
+        ORDER.replace(
+            r#""symbol":"BTCUSD""#,
+            r#""category":"spot","symbol":"BTCUSDT-27DEC26""#,
+        ),
+    ] {
+        let mut h = startup(Variant::Spot);
+        h.respond("/v5/order/realtime", 200, valid);
+        assert!(h.engine.store().order("known-spot").is_some());
+
+        h.command(refresh(90, "BTCUSD"));
+        assert!(!h.has_request("/v5/order/realtime"));
+        h.command(refresh(91, "BTCUSDT"));
+        h.respond("/v5/order/realtime", 200, &foreign);
+        assert!(h.engine.store().order("known-spot").is_some());
+        assert!(
+            !sections(h.engine.snapshot_frame(h.now))
+                .any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+        );
+    }
+
+    let mut h = startup(Variant::Spot);
+    h.respond("/v5/order/realtime", 200, valid);
+    h.command(refresh(92, "BTCUSDT"));
+    let escaped = valid.replace("BTCUSDT", r"BTC\u0055SDT");
+    h.respond("/v5/order/realtime", 200, &escaped);
+    assert!(
+        sections(h.engine.snapshot_frame(h.now))
+            .any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+    );
+}
+
+#[test]
+fn unlisted_explicit_spot_row_withholds_proof_without_blocking_listed_orders() {
+    use safe_cex_engine::wire::{section, sections};
+    let mut h = startup(Variant::Spot);
+    h.respond("/v5/order/realtime", 200, EMPTY);
+    h.command(Command::Venue {
+        command: 92,
+        action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+            symbols: None,
+            token: "01234567-89ab-4def-8123-456789abcdef-000000000092".into(),
+        },
+    });
+    h.respond(
+        "/v5/order/realtime",
+        200,
+        r#"{"retCode":0,"result":{"category":"spot","list":[
+          {"symbol":"BTCUSDT","orderId":"known-spot","orderStatus":"New","orderType":"Limit","side":"Buy","price":"100","qty":"1"},
+          {"category":"spot","symbol":"NEWUSDT","orderId":"new-spot","orderStatus":"New","orderType":"Limit","side":"Buy","price":"100","qty":"1"}
+        ]}}"#,
+    );
+    assert!(h.engine.store().order("known-spot").is_some());
+    assert!(
+        !sections(h.engine.snapshot_frame(h.now))
+            .any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+    );
+}

@@ -129,6 +129,14 @@ impl ProbeRefusal {
         ..Self::INVALID
     };
 
+    pub(crate) fn resident(reason: crate::envelope::ResidentRefusal) -> Self {
+        Self {
+            resident_limit: Some(reason),
+            transient: reason.transient(),
+            ..Self::INVALID
+        }
+    }
+
     pub(crate) fn settings(settings: crate::accounts::SettingsConflict) -> Self {
         Self {
             settings: Some(settings),

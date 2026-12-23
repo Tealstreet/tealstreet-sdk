@@ -923,3 +923,80 @@ fn window_fills_with_no_limit_flag_a_full_page() {
     );
     assert!(h.command_notices.contains(&(83, "incomplete")));
 }
+
+const READ_TOKEN: &str = "01234567-89ab-4def-8123-456789abcdef-000000000001";
+/// Asks for a causal read of `SYMBOL`; only a read released after this can answer.
+fn ask_for_cover(h: &mut Harness) {
+    h.event(Event::Command(Command::Venue {
+        command: 900,
+        action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+            symbols: Some(vec![SYMBOL.into()]),
+            token: READ_TOKEN.into(),
+        },
+    }));
+    assert!(!h.failures.iter().any(|(id, _)| *id == 900), "refused");
+}
+fn covered(h: &mut Harness) -> bool {
+    use safe_cex_engine::wire::{section, sections};
+    sections(h.engine.snapshot_frame(h.now)).any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+}
+#[test]
+fn a_complete_orders_read_answers_a_causal_ask() {
+    let mut h = started(true);
+    h.respond("/eapi/v1/openOrders", 200, ORDERS);
+    assert!(!covered(&mut h));
+    ask_for_cover(&mut h);
+    assert!(!covered(&mut h), "nothing answered yet");
+    h.respond("/eapi/v1/openOrders", 200, ORDERS);
+    assert!(covered(&mut h));
+    assert_eq!(h.engine.store().orders().len(), 1);
+}
+#[test]
+fn a_read_released_before_the_ask_does_not_answer_it() {
+    let mut h = started(true);
+    let earlier = h.take("/eapi/v1/openOrders");
+    ask_for_cover(&mut h);
+    h.reply(earlier.id, 200, "", ORDERS);
+    assert!(!covered(&mut h));
+    h.respond("/eapi/v1/openOrders", 200, ORDERS);
+    assert!(covered(&mut h));
+}
+#[test]
+fn a_failed_or_partly_unreadable_orders_read_never_covers() {
+    let unreadable = ORDERS.replace("PARTIALLY_FILLED", "UNKNOWN_STATUS");
+    let foreign = ORDERS.replace("BTC-261225-85000-C", "BTC-261225-1-C");
+    for (status, body) in [
+        (503, "Service Unavailable"),
+        (200, r#"{"code":-1000,"msg":"unknown"}"#),
+        (200, unreadable.as_str()),
+        (200, foreign.as_str()),
+    ] {
+        let mut h = started(true);
+        h.respond("/eapi/v1/openOrders", 200, "[]");
+        ask_for_cover(&mut h);
+        h.respond("/eapi/v1/openOrders", status, body);
+        assert!(!covered(&mut h), "{status} {body}");
+    }
+}
+#[test]
+fn an_order_placed_after_the_read_started_leaves_it_without_a_cover() {
+    let mut h = started(true);
+    h.respond("/eapi/v1/openOrders", 200, "[]");
+    ask_for_cover(&mut h);
+    let read = h.take("/eapi/v1/openOrders");
+    h.event(Event::Command(Command::PlaceOrders {
+        command: 901,
+        orders: vec![limit()],
+    }));
+    h.respond("/eapi/v1/order?", 200, r#"{"orderId":4611875134427365001}"#);
+    h.reply(read.id, 200, "", "[]");
+    assert!(!covered(&mut h), "the list may predate the placed order");
+    h.advance(5_000.0);
+    h.respond(
+        "/eapi/v1/openOrders",
+        200,
+        &ORDERS.replace("4611875134427365000", "4611875134427365001"),
+    );
+    assert!(covered(&mut h), "the next read lists it");
+    assert!(h.engine.store().order("4611875134427365001").is_some());
+}
