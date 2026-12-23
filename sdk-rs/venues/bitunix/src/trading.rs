@@ -361,6 +361,25 @@ fn text<T: Serialize>(v: &T) -> String {
 fn empty_list() -> &'static serde_json::value::RawValue {
     serde_json::from_str("[]").expect("literal empty array")
 }
+/// A history page's `total` and rows, through the shared list and order-row decoders; one
+/// unreadable row proves nothing.
+pub(crate) fn history_rows(data: &str) -> Option<(f64, Vec<crate::wire::OrderRow<'_>>)> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct History<'a> {
+        #[serde(default)]
+        total: crate::wire::Num,
+        #[serde(borrow, alias = "tradeList")]
+        order_list: &'a serde_json::value::RawValue,
+    }
+    let history = serde_json::from_str::<History<'_>>(data).ok()?;
+    let rows = ack_rows(history.order_list).ok()?;
+    let rows: Option<Vec<_>> = rows
+        .iter()
+        .map(|raw| serde_json::from_str(raw.get()).ok())
+        .collect();
+    Some((history.total.0, rows?))
+}
 fn ack_rows(
     raw: &serde_json::value::RawValue,
 ) -> Result<Vec<&serde_json::value::RawValue>, String> {
@@ -3124,23 +3143,10 @@ impl BitunixFutures {
         else {
             return;
         };
-        // Rows reuse the shared list and order-row decoders; one unreadable row proves nothing.
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct History<'a> {
-            #[serde(borrow)]
-            order_list: &'a serde_json::value::RawValue,
-        }
-        let rows: Option<Vec<_>> = error::response_data(&response, false)
+        let rows = error::response_data(&response, false)
             .ok()
-            .and_then(|data| serde_json::from_str::<History<'_>>(data).ok())
-            .and_then(|history| ack_rows(history.order_list).ok())
-            .and_then(|rows| {
-                rows.iter()
-                    .map(|raw| serde_json::from_str::<crate::wire::OrderRow<'_>>(raw.get()).ok())
-                    .collect()
-            });
-        let canceled = rows.is_some_and(|rows| {
+            .and_then(history_rows);
+        let canceled = rows.is_some_and(|(_, rows)| {
             let mut rows = rows.iter().filter(|row| row.order_id == order_id.as_str());
             rows.next()
                 .is_some_and(|row| row.symbol == symbol.as_str() && row.order_status == "CANCELED")

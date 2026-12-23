@@ -140,7 +140,8 @@ fn adding_a_full_tp_keeps_the_full_stop_after_a_typeless_rest_refresh() {
 }
 
 /// The pending list gives a size and no reduce-only; the row still closes the whole position.
-/// An order never seen as the position's own keeps the size it is given (TEAL-939).
+/// So does a two-leg order not yet named: only a position TP/SL lists two legs at one size
+/// unless an edit made it so (TEAL-972).
 #[test]
 fn a_known_position_stop_is_listed_whole_after_a_rest_refresh() {
     let listed = |e: &TestEngine, id: &str| {
@@ -154,7 +155,7 @@ fn a_known_position_stop_is_listed_whole_after_a_rest_refresh() {
     }
     let (e, _) = startup();
     let unknown = listed(&e, "protect__position-1__sl");
-    assert_eq!(unknown, (0.01, 0.01, false));
+    assert_eq!(unknown, (0.0, 0.0, true));
 }
 
 /// After a reload the first typed message is often an UPDATE: it lists the row whole, and so does
@@ -176,7 +177,7 @@ fn a_live_update_lists_a_position_stop_whole_whatever_size_it_carries() {
     let sl = "protect__position-1__sl";
     assert_eq!(
         listed(&e, sl),
-        (0.01, 0.01, false, 100000.0),
+        (0.0, 0.0, true, 100000.0),
         "first seen on REST"
     );
     event(
@@ -266,28 +267,58 @@ fn an_update_between_the_startup_reads_lists_the_position_stop_whole() {
             (row.amount, row.remaining, row.reduce_only)
         })
     };
-    assert_eq!(started(None), [(0.01, 0.01, false); 2], "nothing said so");
+    assert_eq!(started(None), [(0.0, 0.0, true); 2], "untyped");
     let update = r#"{"ch":"tpsl","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"protect","positionId":"position-1","side":"BUY","status":"NEW","type":"POSITION_TPSL","slQty":"0.01","slStopType":"MARK_PRICE","slPrice":"100000"}}"#;
     assert_eq!(started(Some(update)), [(0.0, 0.0, true); 2]);
+    // An update that names it sized reaches rows already read too (TEAL-972).
+    let sized = update.replace("POSITION_TPSL", "TPSL");
+    assert_eq!(started(Some(&sized)), [(0.01, 0.01, false); 2]);
 }
 
 /// The pending list as Bitunix answered it live on 2026-12-21 (TEAL-960), scaled to the fixture
 /// position. A position TP/SL with one leg still sizes the leg it does not hold; a sized TP/SL,
 /// an entry's attached legs included, leaves that size null. A sized TP/SL given a second leg
-/// by an edit sizes both, as a position TP/SL with both legs does, so neither is told apart.
+/// by an edit sizes both, as a position TP/SL with both legs does; the position holds only one
+/// position TP/SL, so beside "whole" it is a sized one.
 const LIVE_PENDING: &str = r#"{"code":0,"data":[{"id":"whole","positionId":"position-1","symbol":"BTCUSDT","base":"BTC","quote":"USDT","tpPrice":null,"tpStopType":"LAST_PRICE","slPrice":"100000","slStopType":"MARK_PRICE","tpOrderType":null,"tpOrderPrice":null,"slOrderType":"MARKET","slOrderPrice":null,"tpQty":"0.01","slQty":"0.01"},{"id":"part","positionId":"position-1","symbol":"BTCUSDT","base":"BTC","quote":"USDT","tpPrice":null,"tpStopType":"LAST_PRICE","slPrice":"101000","slStopType":"MARK_PRICE","tpOrderType":null,"tpOrderPrice":null,"slOrderType":"MARKET","slOrderPrice":null,"tpQty":null,"slQty":"0.004"},{"id":"sized","positionId":"position-1","symbol":"BTCUSDT","base":"BTC","quote":"USDT","tpPrice":"90000","tpStopType":"MARK_PRICE","slPrice":null,"slStopType":"LAST_PRICE","tpOrderType":"MARKET","tpOrderPrice":null,"slOrderType":null,"slOrderPrice":null,"tpQty":"0.01","slQty":null},{"id":"edited","positionId":"position-1","symbol":"BTCUSDT","base":"BTC","quote":"USDT","tpPrice":"89500","tpStopType":"MARK_PRICE","slPrice":"102000","slStopType":"MARK_PRICE","tpOrderType":"MARKET","tpOrderPrice":null,"slOrderType":"MARKET","slOrderPrice":null,"tpQty":"0.004","slQty":"0.004"}]}"#;
 
 /// A fresh engine, as after a page reload, whose first TP/SL read is `tpsl`.
 fn reloaded(tpsl: &str) -> (TestEngine, SocketId) {
+    reloaded_with(tpsl, POSITIONS, PAIRS, ACCOUNT).0
+}
+/// The same with its own position and that position's fills; counts the fills reads.
+fn reloaded_with(
+    tpsl: &str,
+    positions: &str,
+    pairs: &str,
+    fills: &str,
+) -> ((TestEngine, SocketId), usize) {
     let mut e = engine(Options {
         key: Some("replay-key".into()),
         secret: Some("replay-secret".into()),
         ..Options::default()
     });
     e.start(0.0);
-    let mut private = None;
+    let (socket, reads, _) = answer_reads(&mut e, tpsl, positions, pairs, fills);
+    assert!(e.store().loaded().orders);
+    ((e, socket.unwrap()), reads)
+}
+/// Answers every read until none is out; returns the private socket, the fills reads and the
+/// timers armed.
+fn answer_reads(
+    e: &mut TestEngine,
+    tpsl: &str,
+    positions: &str,
+    pairs: &str,
+    fills: &str,
+) -> (
+    Option<SocketId>,
+    usize,
+    Vec<(safe_cex_engine::TimerId, f64)>,
+) {
+    let (mut private, mut fill_reads, mut timers) = (None, 0, vec![]);
     for _ in 0..20 {
-        for action in prepared_now(&mut e) {
+        for action in prepared_now(e) {
             match action {
                 Action::WsConnect { socket, url, .. } => {
                     if url.contains("/private/") {
@@ -295,13 +326,18 @@ fn reloaded(tpsl: &str) -> (TestEngine, SocketId) {
                     }
                     e.handle(0.0, Event::WsOpened { socket });
                 }
+                Action::SetTimer { timer, at_ms } => timers.push((timer, at_ms)),
                 Action::Http(r) => {
                     let body = if r.url.ends_with("/trading_pairs") {
-                        PAIRS
+                        pairs
                     } else if r.url.ends_with("/tickers") {
                         TICKERS
                     } else if r.url.contains("get_pending_positions") {
-                        POSITIONS
+                        positions
+                    } else if r.url.contains("/trade/get_history_trades") {
+                        assert!(r.url.contains("positionId=position-1"), "{}", r.url);
+                        fill_reads += 1;
+                        fills
                     } else if r.url.contains("/tpsl/") {
                         tpsl
                     } else if r.url.contains("get_pending_orders") {
@@ -309,14 +345,13 @@ fn reloaded(tpsl: &str) -> (TestEngine, SocketId) {
                     } else {
                         ACCOUNT
                     };
-                    reply(&mut e, r.id, body);
+                    reply(e, r.id, body);
                 }
                 _ => {}
             }
         }
     }
-    assert!(e.store().loaded().orders);
-    (e, private.unwrap())
+    (private, fill_reads, timers)
 }
 
 fn listed(e: &TestEngine, id: &str) -> (f64, f64, bool, f64) {
@@ -397,6 +432,130 @@ fn a_sized_live_update_after_a_reload_keeps_the_position_stop_whole() {
             "kind {kind:?}, after the next read"
         );
     }
+}
+
+const XRP_PAIRS: &str = r#"{"code":0,"data":[{"symbol":"XRPUSDT","base":"XRP","quote":"USDT","symbolStatus":"OPEN","basePrecision":2,"quotePrecision":4,"maxLimitOrderVolume":"1000000"}]}"#;
+/// Captured live on 2026-12-23 (TEAL-972), ids replaced and amounts scaled: a position TP/SL
+/// with both legs; the position after an add and a partial close; and that position's fills, newest first.
+const LIVE_BOTH: &str = r#"{"code":0,"data":[{"id":"whole","positionId":"position-1","symbol":"XRPUSDT","base":"XRP","quote":"USDT","tpPrice":"1.0007","tpStopType":"MARK_PRICE","slPrice":"0.6264","slStopType":"MARK_PRICE","tpOrderType":"MARKET","tpOrderPrice":null,"slOrderType":"MARKET","slOrderPrice":null,"tpQty":"0.5","slQty":"0.5"}],"msg":"Success"}"#;
+/// A sized stop given a take profit by an edit: the same fields, at its own size.
+const LIVE_EDITED: &str = r#"{"code":0,"data":[{"id":"edited","positionId":"position-1","symbol":"XRPUSDT","base":"XRP","quote":"USDT","tpPrice":"1.0319","tpStopType":"MARK_PRICE","slPrice":"0.5733","slStopType":"MARK_PRICE","tpOrderType":"MARKET","tpOrderPrice":null,"slOrderType":"MARKET","slOrderPrice":null,"tpQty":"0.2","slQty":"0.2"}],"msg":"Success"}"#;
+const LIVE_POSITION: &str = r#"{"code":0,"data":[{"positionId":"position-1","symbol":"XRPUSDT","marginCoin":null,"qty":"0.4","entryValue":"0","side":"BUY","marginMode":"CROSS","positionMode":"HEDGE","leverage":20,"fee":"0","funding":"0","realizedPNL":"0","margin":"0","unrealizedPNL":"0","liqPrice":"0","avgOpenPrice":"0.764","marginRate":"0.0005","ctime":"1700000001000","mtime":"1700000012000"}],"msg":"Success"}"#;
+const LIVE_FILLS: &str = r#"{"code":0,"data":{"total":"3","tradeList":[{"tradeId":"3","orderId":"c","marginCoin":null,"symbol":"XRPUSDT","qty":"0.35","positionMode":"HEDGE","marginMode":"CROSS","leverage":20,"price":"0.7639","side":"SELL","orderType":"MARKET","effect":null,"clientId":null,"reduceOnly":true,"status":null,"fee":"0","realizedPNL":"0","ctime":"1700000012000","roleType":"TAKER"},{"tradeId":"2","orderId":"b","marginCoin":null,"symbol":"XRPUSDT","qty":"0.25","positionMode":"HEDGE","marginMode":"CROSS","leverage":20,"price":"0.764","side":"BUY","orderType":"MARKET","effect":null,"clientId":null,"reduceOnly":false,"status":null,"fee":"0","realizedPNL":"0","ctime":"1700000006000","roleType":"TAKER"},{"tradeId":"1","orderId":"a","marginCoin":null,"symbol":"XRPUSDT","qty":"0.5","positionMode":"HEDGE","marginMode":"CROSS","leverage":20,"price":"0.764","side":"BUY","orderType":"MARKET","effect":null,"clientId":null,"reduceOnly":false,"status":null,"fee":"0","realizedPNL":"0","ctime":"1700000001000","roleType":"TAKER"}]},"msg":"Success"}"#;
+
+fn legs(e: &TestEngine, id: &str) -> [(f64, f64, bool, f64); 2] {
+    ["sl", "tp"].map(|leg| listed(e, &format!("{id}__position-1__{leg}")))
+}
+
+/// The trader's whole stop sharing its order with a take profit stays whole after a reload, also
+/// once the position has changed size, and a move sends both legs to the position's own order.
+#[test]
+fn a_position_tpsl_with_both_legs_is_listed_whole_after_a_reload() {
+    let whole = [(0.0, 0.0, true, 0.6264), (0.0, 0.0, true, 1.0007)];
+    let same = LIVE_POSITION.replace(r#""qty":"0.4""#, r#""qty":"0.5""#);
+    let ((e, _), reads) = reloaded_with(LIVE_BOTH, &same, XRP_PAIRS, LIVE_FILLS);
+    assert_eq!((legs(&e, "whole"), reads), (whole, 0), "size unchanged");
+
+    let ((mut e, socket), reads) = reloaded_with(LIVE_BOTH, LIVE_POSITION, XRP_PAIRS, LIVE_FILLS);
+    assert_eq!((legs(&e, "whole"), reads), (whole, 1), "read once");
+    // A typeless live change says nothing about the kind and never puts a size back.
+    event(
+        &mut e,
+        socket,
+        r#"{"ch":"tpsl","data":{"event":"UPDATE","symbol":"XRPUSDT","orderId":"whole","positionId":"position-1","side":"Sell","status":"NEW","tpQty":"0.5","slQty":"0.5","slStopType":"Mark","slPrice":"0.63"}}"#,
+    );
+    assert_eq!(legs(&e, "whole")[0], (0.0, 0.0, true, 0.63));
+    e.handle(
+        200.0,
+        Event::Command(Command::AmendOrder {
+            command: 9,
+            id: "whole__position-1__sl".into(),
+            price: Some(0.64),
+            amount: None,
+        }),
+    );
+    let write = requests(&mut e)
+        .into_iter()
+        .find(|r| r.method == Method::Post)
+        .unwrap();
+    assert!(write.url.ends_with("/tpsl/position/modify_order"));
+    let p: serde_json::Value = serde_json::from_str(write.body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        (&p["slPrice"], &p["tpPrice"]),
+        (&"0.64".into(), &"1.0007".into())
+    );
+}
+
+/// The list gives a position TP/SL a size its position had; one it never had is a sized TP/SL.
+#[test]
+fn an_edited_sized_tpsl_is_told_apart_by_the_positions_fills() {
+    let sized = [(0.2, 0.2, false, 0.5733), (0.2, 0.2, false, 1.0319)];
+    let whole = sized.map(|(_, _, _, price)| (0.0, 0.0, true, price));
+    let listing = |tpsl: &str, fills: &str| {
+        let ((e, _), reads) = reloaded_with(tpsl, LIVE_POSITION, XRP_PAIRS, fills);
+        (legs(&e, "edited"), reads)
+    };
+    assert_eq!(listing(LIVE_EDITED, LIVE_FILLS), (sized, 1));
+    // Fills that are not all there, or do not add up to the position now, prove nothing.
+    let partial = LIVE_FILLS.replace(r#""total":"3""#, r#""total":"103""#);
+    assert_eq!(listing(LIVE_EDITED, &partial), (whole, 1));
+    let behind = LIVE_FILLS.replacen(r#""qty":"0.35""#, r#""qty":"0.3""#, 1);
+    assert_eq!(listing(LIVE_EDITED, &behind).0, whole);
+    assert_eq!(
+        listing(LIVE_EDITED, r#"{"code":10006,"msg":"busy"}"#).0,
+        whole
+    );
+    // Nor does a history still empty, and the next order read asks again.
+    let empty = r#"{"code":0,"data":{"total":"0","tradeList":[]}}"#;
+    let mut e = engine(Options {
+        key: Some("replay-key".into()),
+        secret: Some("replay-secret".into()),
+        ..Options::default()
+    });
+    e.start(0.0);
+    let (_, reads, mut timers) = answer_reads(&mut e, LIVE_EDITED, LIVE_POSITION, XRP_PAIRS, empty);
+    assert_eq!((legs(&e, "edited"), reads), (whole, 1));
+    let mut reads = 0;
+    for _ in 0..200 {
+        timers.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let (timer, at) = timers.remove(0);
+        e.handle(at, Event::TimerFired { timer });
+        let (_, more, armed) =
+            answer_reads(&mut e, LIVE_EDITED, LIVE_POSITION, XRP_PAIRS, LIVE_FILLS);
+        reads += more;
+        timers.extend(armed);
+        if reads > 0 {
+            break;
+        }
+    }
+    assert_eq!((legs(&e, "edited"), reads), (sized, 1));
+    // Its own fields can say it too, with no read.
+    let unequal = LIVE_EDITED.replace(r#""tpQty":"0.2""#, r#""tpQty":"0.15""#);
+    let (rows, reads) = listing(&unequal, LIVE_FILLS);
+    assert_eq!((rows[0].0, rows[1].0, reads), (0.2, 0.15, 0));
+    let limit = LIVE_EDITED.replace(r#""tpOrderType":"MARKET""#, r#""tpOrderType":"LIMIT""#);
+    assert_eq!(listing(&limit, LIVE_FILLS), (sized, 0));
+}
+
+/// A push typed `TPSL` names an untyped order sized, and later lists keep it so.
+#[test]
+fn a_typed_sized_push_takes_an_untyped_order_off_the_position() {
+    let same = LIVE_POSITION.replace(r#""qty":"0.4""#, r#""qty":"0.2""#);
+    let ((mut e, socket), _) = reloaded_with(LIVE_EDITED, &same, XRP_PAIRS, LIVE_FILLS);
+    assert_eq!(legs(&e, "edited")[0], (0.0, 0.0, true, 0.5733));
+    event(
+        &mut e,
+        socket,
+        r#"{"ch":"tpsl","data":{"event":"UPDATE","symbol":"XRPUSDT","orderId":"edited","positionId":"position-1","leverage":"20","side":"Sell","positionMode":"HEDGE","status":"NEW","type":"TPSL","tpQty":"0.2","slQty":"0.2","tpStopType":"Mark","tpPrice":"1.0319","tpOrderType":"Market","tpOrderPrice":"0","slStopType":"Mark","slPrice":"0.5733","slOrderType":"Market","slOrderPrice":"0"}}"#,
+    );
+    assert_eq!(legs(&e, "edited")[0], (0.2, 0.2, false, 0.5733));
+    let actions = prepared_now(&mut e);
+    drive(&mut e, actions, LIVE_EDITED);
+    assert_eq!(
+        legs(&e, "edited")[0],
+        (0.2, 0.2, false, 0.5733),
+        "re-listed"
+    );
 }
 
 #[test]

@@ -32,7 +32,8 @@ read('position/get_pending_positions', '', { positionList: [position()] });
 const regular = (orderId, symbol, side, qty, price, clientId, tradeQty = '0') => ({ orderId, symbol, side, qty, price, clientId, tradeQty, orderType: 'LIMIT', effect: 'GTC', reduceOnly: false, mtime: 1700000000000 });
 const resting = regular('111', 'BTCUSDT', 'BUY', '0.004', '90000', 'resting', '0.001');
 read('trade/get_pending_orders', '', { orderList: [resting] });
-const protection = { id: 'protect', positionId: 'position-1', symbol: 'BTCUSDT', side: 'SELL', tpPrice: '100000', slPrice: '85000', tpQty: '0.002', slQty: '0.002', tpStopType: 'LAST_PRICE', slStopType: 'MARK_PRICE', tpOrderType: null, slOrderType: 'MARKET', tpOrderPrice: null, slOrderPrice: null, reduceOnly: true };
+// Its limit leg makes this a sized TP/SL; at market it could be the position's own, which only Rust resolves (TEAL-972).
+const protection = { id: 'protect', positionId: 'position-1', symbol: 'BTCUSDT', side: 'SELL', tpPrice: '100000', slPrice: '85000', tpQty: '0.002', slQty: '0.002', tpStopType: 'LAST_PRICE', slStopType: 'MARK_PRICE', tpOrderType: 'LIMIT', slOrderType: 'MARKET', tpOrderPrice: '100000', slOrderPrice: null, reduceOnly: true };
 read('tpsl/get_pending_orders', '', [protection]);
 const orderEvent = (event, data) => ({ ch: 'order', ts: 1700000001000 + t, data: { event, positionMode: 'HEDGE', mtime: '2023-11-14T22:13:21.000Z', ...data } });
 ws(PUBLIC, { ch: 'ticker', symbol: 'BTCUSDT', data: { la: '96000', o: '95000', b: '1000', q: '96000000' } });

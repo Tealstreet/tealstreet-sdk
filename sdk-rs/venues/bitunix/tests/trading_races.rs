@@ -267,6 +267,7 @@ fn cancel_ack_preserves_newer_filled_virtual_tpsl_legs() {
 #[test]
 fn queued_cancel_does_not_mark_an_already_filled_order_canceling() {
     let (mut e, socket) = startup();
+    event(&mut e, socket, TPSL_SIZED);
     e.handle(
         1.0,
         Event::Command(Command::CancelOrders {

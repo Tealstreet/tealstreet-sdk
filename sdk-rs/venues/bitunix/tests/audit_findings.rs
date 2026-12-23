@@ -30,8 +30,11 @@ fn body(r: &HttpRequest) -> serde_json::Value {
 }
 
 /// Cancels the TP leg, acks the cancel, and returns the follow-up writes and actions.
-fn cancel_tp_leg() -> (TestEngine, Vec<HttpRequest>, Vec<Action>) {
-    let (mut e, _) = startup();
+fn cancel_tp_leg(sized: bool) -> (TestEngine, Vec<HttpRequest>, Vec<Action>) {
+    let (mut e, socket) = startup();
+    if sized {
+        event(&mut e, socket, TPSL_SIZED);
+    }
     prepared_now(&mut e);
     e.handle(
         1.0,
@@ -57,7 +60,7 @@ fn cancel_tp_leg() -> (TestEngine, Vec<HttpRequest>, Vec<Action>) {
 
 #[test]
 fn cancelling_one_leg_of_a_position_tpsl_replaces_the_other() {
-    let (mut e, follow, after) = cancel_tp_leg();
+    let (mut e, follow, after) = cancel_tp_leg(true);
     let place = follow
         .iter()
         .find(|r| r.url.ends_with("/tpsl/place_order"))
@@ -77,9 +80,30 @@ fn cancelling_one_leg_of_a_position_tpsl_replaces_the_other() {
     assert!(matches!(outcome(&prepared_now(&mut e), 1), Some(Ok(_))));
 }
 
+/// After a reload the kept stop of a whole position TP/SL goes back whole, never sized (TEAL-972).
+#[test]
+fn cancelling_one_leg_after_a_reload_puts_the_whole_stop_back_whole() {
+    let (_, follow, _) = cancel_tp_leg(false);
+    let place = &follow[0];
+    assert!(
+        place.url.ends_with("/tpsl/position/place_order"),
+        "{}",
+        place.url
+    );
+    let p = body(place);
+    assert_eq!(
+        (&p["slPrice"], &p["positionId"]),
+        (&"100000".into(), &"position-1".into())
+    );
+    assert!(
+        p.get("slQty").is_none() && p.get("tpPrice").is_none(),
+        "{p}"
+    );
+}
+
 #[test]
 fn a_refused_kept_leg_says_the_position_has_no_stop() {
-    let (mut e, follow, _) = cancel_tp_leg();
+    let (mut e, follow, _) = cancel_tp_leg(true);
     let place = follow
         .iter()
         .find(|r| r.url.ends_with("/tpsl/place_order"))

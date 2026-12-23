@@ -484,6 +484,9 @@ Partial retains its sized quantity. `closeOnTrigger` supplies reduce-only intent
 not whole-position size; only Full mode or zero-quantity protection normalizes as `close`.
 Native standalone conditional stops are
 `standalone`. Virtual attached legs retain their parent's position lifetime.
+HyroTrader's private `order` push has no `tpslMode` or `createType`, though its REST rows do (live
+2026-12-23, TEAL-972). There `stopOrderType` names the mode: `StopLoss`/`TakeProfit` are Full and
+`PartialStopLoss`/`PartialTakeProfit` are Partial, so a whole stop stays at amount 0 on every push.
 A TP/SL row with a missing or unrecognized mode, or a HyroTrader row, leaves
 the scope unknown. The order frame preserves this field for the enforced-risk
 walk, so a position stop cannot protect an entry that fills after a sized stop

@@ -16,6 +16,29 @@ updates the baseline before the command completes. Missing, ambiguous
 or unreadable evidence leaves the command Unknown. The read never resends the
 write.
 
+## Two-leg TP/SL after a reload (TEAL-972)
+
+The pending TP/SL list gives no type, and no other documented read does. A position TP/SL with
+both legs and a sized one that an edit gave a second leg list the same fields (both captured live
+2026-12-23). Listing the first as sized made Auto SL replace the trader's stop and lose the take
+profit, so an untyped row with both legs at one size is listed whole (amount 0, reduce-only) unless
+something proves it sized:
+
+- a push typed `TPSL` (a push typed `POSITION_TPSL`, or our own whole placement, proves it whole);
+- unequal leg sizes, or a leg that executes as a limit;
+- another order on that position proven whole, since a position holds only one position TP/SL;
+- the position's fills. The list keeps the size the position had when the TP/SL was placed; adds,
+  partial closes and edits leave it. When the row's size is not the position's size now, one
+  `/trade/get_history_trades?positionId=` read rebuilds every size it has had, and a row at none of
+  them is sized..
+
+The fills prove nothing when they do not add up to the position now (read again with the next order
+list), when the read fails (backed off and retried), or when the position has over 100 of them.
+`NativeOrder.untyped_size` marks a row not yet proven either way, and it never enters
+`full_position_ids`. One case stays undecidable: an edited sized TP/SL whose size the position once
+had is listed whole until a typed push. Its price edits go to the position endpoint, which answers
+success and changes nothing, so the read-back leaves them Unknown rather than done.
+
 ## TP/SL cancel confirmation (TEAL-919)
 
 `/tpsl/cancel_order` answers code zero with `{"orderId":"…","clientId":null}`

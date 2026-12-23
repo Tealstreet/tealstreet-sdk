@@ -838,7 +838,13 @@ fn unsupported_detail(o: &OrderRow<'_>) -> String {
 
 pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Option<Mapped> {
     let stop_order_type = present(&o.stop_order_type);
-    let tpsl_mode = present(&o.tpsl_mode);
+    // HyroTrader's live push has no `tpslMode`; its stop type still tells a whole-position
+    // TP/SL from a sized one (live 2026-12-23, TEAL-972).
+    let tpsl_mode = present(&o.tpsl_mode).or(match stop_order_type {
+        Some("StopLoss" | "TakeProfit") if hyro => Some("Full"),
+        Some("PartialStopLoss" | "PartialTakeProfit") if hyro => Some("Partial"),
+        _ => None,
+    });
     let position_bound = matches!(tpsl_mode, Some("Full" | "Partial"));
     let create_type = present(&o.create_type);
     let from_create_type = position_bound
@@ -4601,6 +4607,9 @@ mod row_class_tests {
                 );
                 assert_eq!(mapped.orders[0].close, Some(mode == Some("Full")));
                 let hyro = map_order(&row, &Store::default(), 1., true).unwrap();
+                // Its live push has no mode, and `StopLoss` alone names the whole position.
+                let whole = mode.is_none() || mode == Some("Full");
+                assert_eq!(hyro.orders[0].amount, if whole { 0. } else { 2. });
                 assert_eq!(hyro.orders[0].close, Some(true));
                 assert_eq!(
                     hyro.orders[0]
