@@ -237,6 +237,12 @@ export interface EnforcedRiskBook {
    * uses it. Only ever tightens the band; a value that is not a positive number, or is wider, is ignored.
    */
   readonly autoStopMaxAdverseMoveBps?: { readonly long?: number; readonly short?: number };
+  /**
+   * Auto stop loss manages the side this book is read for. It only words messages (TEAL-615): none asks the trader to
+   * add a stop, and no advice offers one (`addStopAt`). Nothing else in a decision, size or price reads it. A host that
+   * sets it must read `autoStop` in `messageInfo` before translating.
+   */
+  readonly autoStopLoss?: true;
 }
 
 export type EnforcedRiskRefusal =
@@ -2357,7 +2363,7 @@ const decideWithBracketOnly = (
       if (corrected.decision.kind !== 'refuse') return corrected;
       return {
         ...corrected,
-        refusalAdvice: `A resting entry needs a stop loss strictly past its limit. ${refusalText(corrected.decision.reason, corrected.decision.unknownBracketEntries)}`,
+        refusalAdvice: `${book.autoStopLoss ? '' : 'A resting entry needs a stop loss strictly past its limit. '}${refusalText(corrected.decision.reason, corrected.decision.unknownBracketEntries, book.autoStopLoss)}`,
       };
     }
     return { decision, bracketStop: carried };
@@ -2378,7 +2384,7 @@ const decideWithBracket = (
   const strict = outcome.decision;
   // Add advice only at the public boundary; repair and cancel probes run the same decision without re-entering advice.
   const decision =
-    strict.unknownBracketEntries && book.entryStopReplacementOf
+    strict.unknownBracketEntries && book.entryStopReplacementOf && !book.autoStopLoss
       ? {
           ...strict,
           unknownBracketEntries: entryStopAdvice(
@@ -2409,6 +2415,9 @@ const decideWithBracket = (
   const single = blockerAdvice?.cancel?.length || advice?.entries?.length || waiting;
   const warned = single ? withoutWarning : checkAdds ? checkedWarning(book, candidate, published) : published;
   if (blockerAdvice && !advice?.entries && !waiting) {
+    // auto stop loss offers no repair: a checked cancel words the refusal instead, and the decision stays the same
+    const cancel = blockerAdvice.repair && book.autoStopLoss && checkedOpeningAdvice(book, candidate, decision);
+    if (cancel && cancel.entries) return { ...outcome, refusalAdvice: cancel.message, decision: warned };
     return { ...outcome, decision: warned, blockerAdvice: blockerAdvice.message };
   }
   return advice ? { ...outcome, refusalAdvice: advice.message, decision: warned } : { ...outcome, decision: warned };
@@ -2808,6 +2817,15 @@ const REFUSAL_TEXT: Record<EnforcedRiskRefusal, string> = {
   pastMarket: 'A stop loss on this side is past the market and fires at once. Retry when the position updates.',
 };
 
+/** What replaces `REFUSAL_TEXT` where auto stop loss places the stops, for each reason that reads as asking for one. */
+const AUTO_STOP_REFUSAL_TEXT: Partial<Record<EnforcedRiskRefusal, string>> = {
+  noStop: 'Auto stop loss hasn’t placed this trade’s stop yet. Try again once it’s placed.',
+  notFullyStopped: 'Auto stop loss is still covering the rest of the position. Try again once it’s covered.',
+  needsAttachedStop:
+    'Every stop is sized, and this order can’t carry auto stop loss’s stop. Turn auto stop loss off to manage this order’s stop yourself.',
+  restingNeedsStop: 'Auto stop loss can’t attach its stop to this resting order yet.',
+};
+
 const describeEntry = ({ side, nativeSize, price }: EnforcedRiskUnknownBracketEntry) =>
   `${side} ${nativeSize} at ${price}`;
 const listed = (named: readonly string[]) =>
@@ -2841,7 +2859,7 @@ const checkedEntryStopAdd = (
   { orderId }: EnforcedRiskUnknownBracketEntry,
 ): number | undefined => {
   // on `(book, book)` the strict path never admits an add to a stopless entry: only a proven replacement can
-  if (!book.entryStopReplacementOf) return undefined;
+  if (book.autoStopLoss || !book.entryStopReplacementOf) return undefined;
   const tick = book.ctx.market.precision.price;
   const row = book.orders.find((order) => order.id === orderId && isWorkingOpeningOrder(order, entrySideOf(side)));
   if (!row || validPrice(row.stopLoss) || !validPrice(tick)) return undefined;
@@ -2905,6 +2923,7 @@ const unboundedTradeWarning = (
     resting.length === 1 && validPrice(resting[0].addStopAt)
       ? `To protect the trade, add a stop loss at ${resting[0].addStopAt}.`
       : 'To protect the trade, add a readable stop loss for the unprotected size.';
+  const auto = book.autoStopLoss === true;
   const sentences = [
     ...(resting.length
       ? [
@@ -2923,21 +2942,31 @@ const unboundedTradeWarning = (
       : []),
     ...(fills.length
       ? [
-          `The ${plural(fills, 'fill', 'fills')} ${listed(fills.map(describeEntry))} may be left without a stop loss. To protect the trade, add a readable stop loss for the unprotected size.`,
+          `The ${plural(fills, 'fill', 'fills')} ${listed(fills.map(describeEntry))} may be left without a stop loss. ${auto ? `Auto stop loss covers ${plural(fills, 'it', 'them')} once the position updates.` : 'To protect the trade, add a readable stop loss for the unprotected size.'}`,
         ]
       : []),
-    ...(resting.length && !stuck
+    ...(auto && resting.length
+      ? [
+          stuck
+            ? `Auto stop loss covers ${plural(resting, 'it once it fills', 'each one once it fills')}.`
+            : `Cancel ${alone ? plural(resting, 'it', 'them') : `the resting ${plural(resting, 'entry', 'entries')}`}, or wait: auto stop loss covers ${plural(resting, 'it once it fills', 'each one once it fills')}.`,
+        ]
+      : []),
+    ...(!auto && resting.length && !stuck
       ? [
           `${alone ? 'To protect the trade, cancel' : 'Cancel'} ${alone ? plural(resting, 'it', 'them') : `the resting ${plural(resting, 'entry', 'entries')}`}${add}.`,
         ]
       : []),
-    ...(stuck && !fills.length ? [stopOnly] : []),
+    ...(!auto && stuck && !fills.length ? [stopOnly] : []),
   ];
   const entries = [...resting, ...pending, ...leaving, ...fills];
   return {
     ...riskMessage(
-      { kind: 'unboundedTrade', params: { entries, ...(stuck ? { cancellable: false } : {}) } },
-      `The trade is still unbounded. ${sentences.join(' ')}`,
+      {
+        kind: 'unboundedTrade',
+        params: { entries, ...(stuck ? { cancellable: false } : {}), ...(auto ? { autoStop: true } : {}) },
+      },
+      `${auto ? '' : 'The trade is still unbounded. '}${sentences.join(' ')}`,
     ),
     entries,
   };
@@ -2994,8 +3023,12 @@ export const beyondUnknownMessage = (entries?: readonly EnforcedRiskUnknownBrack
 const refusalMessage = (
   reason: ModelUnknown | EnforcedRiskRefusal,
   entries?: readonly EnforcedRiskUnknownBracketEntry[],
-): EnforcedRiskMessage =>
-  riskMessage(
+  /** The book's `autoStopLoss`: only the reasons `AUTO_STOP_REFUSAL_TEXT` words read differently. */
+  autoStopLoss?: true,
+): EnforcedRiskMessage => {
+  const autoText = autoStopLoss ? AUTO_STOP_REFUSAL_TEXT[reason] : undefined;
+  if (autoText !== undefined) return riskMessage({ kind: 'riskReason', params: { reason, autoStop: true } }, autoText);
+  return riskMessage(
     { kind: 'riskReason', params: { reason, ...(entries?.length ? { entries } : {}) } },
     reason === 'unknownBracket'
       ? unknownBracketMessage(entries)
@@ -3003,11 +3036,13 @@ const refusalMessage = (
         ? beyondUnknownMessage(entries)
         : REFUSAL_TEXT[reason],
   );
+};
 
 const refusalText = (
   reason: ModelUnknown | EnforcedRiskRefusal,
   entries?: readonly EnforcedRiskUnknownBracketEntry[],
-) => refusalMessage(reason, entries).message;
+  autoStopLoss?: true,
+) => refusalMessage(reason, entries, autoStopLoss).message;
 
 type ClosingDenied = 'taken' | 'resting' | 'noReduceOnly';
 
@@ -3065,7 +3100,11 @@ const restingNeedsStopAdvice = (book: EnforcedRiskBook, candidate: EnforcedRiskC
         : `Send a market order of ${fits} instead; that size fits within the max loss.`,
     );
   }
-  const stop = market.reason === 'needsAttachedStop' ? coveringWholeStop(book, sideOfOrder(candidate.side)) : undefined;
+  // under auto stop loss the trader is never offered a stop to add
+  const stop =
+    market.reason === 'needsAttachedStop' && !book.autoStopLoss
+      ? coveringWholeStop(book, sideOfOrder(candidate.side))
+      : undefined;
   const covered = stop && atMarket({ ...book, orders: [...book.orders, stop] }).decision;
   if (stop && covered && covered.kind !== 'refuse') {
     const fits = fitting(covered);
@@ -3080,7 +3119,7 @@ const restingNeedsStopAdvice = (book: EnforcedRiskBook, candidate: EnforcedRiskC
   }
   const why =
     marketResult.refusalAdvice === undefined
-      ? refusalMessage(market.reason, market.unknownBracketEntries)
+      ? refusalMessage(market.reason, market.unknownBracketEntries, book.autoStopLoss)
       : riskMessage({ kind: 'checkedAdvice', params: {} }, marketResult.refusalAdvice);
   return riskMessage(
     { kind: 'marketAlternativeRefused', params: { why: why.messageInfo } },
@@ -3095,6 +3134,7 @@ const openingRefusalMessage = (
   blockerAdvice?: EnforcedRiskMessage,
   checkedAdvice?: string,
   holdsPosition = false,
+  autoStopLoss?: true,
 ) => {
   const standard =
     decision.kind === 'cap'
@@ -3106,10 +3146,13 @@ const openingRefusalMessage = (
         ? blockerAdvice
         : decision.reason === 'restingNeedsStop' && restingAdvice
           ? riskMessage(
-              { kind: 'restingOrderUnsupported', params: { advice: restingAdvice.messageInfo } },
-              `${REFUSAL_TEXT.restingNeedsStop} ${restingAdvice.message}`,
+              {
+                kind: 'restingOrderUnsupported',
+                params: { advice: restingAdvice.messageInfo, ...(autoStopLoss ? { autoStop: true } : {}) },
+              },
+              `${refusalText('restingNeedsStop', undefined, autoStopLoss)} ${restingAdvice.message}`,
             )
-          : refusalMessage(decision.reason, decision.unknownBracketEntries);
+          : refusalMessage(decision.reason, decision.unknownBracketEntries, autoStopLoss);
   const checked =
     checkedAdvice === undefined || checkedAdvice === standard.message
       ? standard
@@ -3262,7 +3305,7 @@ const checkedOpeningAdvice = (
     withoutAll.kind === 'cap'
       ? `Only ${withoutAll.availableSize} fits within the max loss.`
       : withoutAll.kind === 'refuse'
-        ? refusalText(withoutAll.reason)
+        ? refusalText(withoutAll.reason, undefined, book.autoStopLoss)
         : '';
   const cause = namedEntriesText(
     entries,
@@ -3403,10 +3446,13 @@ const openingBlockerAdvice = (
   });
   if (toCancel.length > 0) {
     const projected = withoutCancelledRemainders(book, toCancel);
-    if (admits(projected)) return { message: refusalMessage('beyondLastStop', repairs), cancel: repairs };
+    if (admits(projected)) {
+      const cancel = book.autoStopLoss ? named : repairs;
+      return { message: refusalMessage('beyondLastStop', cancel), cancel };
+    }
   }
   const repair = repairs.find((entry) => validPrice(entry.addStopAt));
-  if (repair) {
+  if (repair && !book.autoStopLoss) {
     return {
       message: riskMessage(
         { kind: 'openingEntryStopRepair', params: { entry: repair, stopPrice: repair.addStopAt as number } },
@@ -3421,6 +3467,7 @@ const openingBlockerAdvice = (
       { kind: 'openingUnreadBlockers', params: { entries: blockers.map((cause) => cause.named) } },
       `${REFUSAL_TEXT.beyondLastStop} Blocking entries with no readable stop loss: ${entries}.`,
     ),
+    ...(repair && { repair: true as const }),
   };
 };
 
@@ -3466,6 +3513,7 @@ export const enforceOpeningRisk = (
       'blockerAdvice' in result ? result.blockerAdvice : undefined,
       'refusalAdvice' in result ? result.refusalAdvice : undefined,
       holdsPositionOn(book, classifyExposure(candidate, book.positions, book.ctx.market).openingSide),
+      book.autoStopLoss,
     ),
   });
   if (mode === 'refuse') return refused();
@@ -6385,7 +6433,11 @@ export const decideStopEdit = (
         message: `${decision.warning.message} ${warning.message}`,
         messageInfo: {
           kind: 'unboundedTrade',
-          params: { entries: warning.entries, preceding: decision.warning.messageInfo },
+          params: {
+            entries: warning.entries,
+            preceding: decision.warning.messageInfo,
+            ...(book.autoStopLoss ? { autoStop: true } : {}),
+          },
         },
       },
     };
@@ -6396,7 +6448,11 @@ export const decideStopEdit = (
     message: `${decision.message} ${warning.message}`,
     messageInfo: {
       kind: 'stopEditUnbounded',
-      params: { refusal: decision.messageInfo, entries: warning.entries },
+      params: {
+        refusal: decision.messageInfo,
+        entries: warning.entries,
+        ...(book.autoStopLoss ? { autoStop: true } : {}),
+      },
     },
   };
 };
