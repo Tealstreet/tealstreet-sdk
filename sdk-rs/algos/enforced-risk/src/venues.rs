@@ -228,10 +228,17 @@ pub enum AttachedStopHeld {
 /// venue (TEAL-1004); `None` where it can. The reason for each venue is beside its TS entry.
 pub fn attached_stop_held_by(exchange_name: &str) -> Option<AttachedStopHeld> {
     match exchange_name {
-        "hyperliquid" | "bitrue" | "lighter" => Some(AttachedStopHeld::AttachedStop),
+        "hyperliquid" | "bitrue" | "coinbase" | "lighter" => Some(AttachedStopHeld::AttachedStop),
         "mexc" | "bitunix" | "blofin" | "kucoin" => Some(AttachedStopHeld::AttachedStopUnread),
         _ => None,
     }
+}
+
+/// TS: leavesEntryStops. No pass moves a resting entry's stop here: the venue refuses it, or on KuCoin
+/// the engine's amend cancels the entry and places it again untagged (TEAL-1076).
+pub fn leaves_entry_stops(exchange_name: &str) -> bool {
+    exchange_name == "kucoin"
+        || attached_stop_held_by(exchange_name) == Some(AttachedStopHeld::AttachedStop)
 }
 
 /// TS: placesRealStopWhileFlat. No venue has met the bar yet (2026-12-12 probes).
