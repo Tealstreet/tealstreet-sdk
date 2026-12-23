@@ -43,15 +43,18 @@ const fixture = (bitgetAccountMode?: 'classic' | 'uta') => {
 };
 
 describe('CoreAdapter close beside two full-size Bitget stops', () => {
-  it.each(['uta', undefined] as const)('sends the whole position when the mode is %s', async (mode) => {
-    const { placeOrder, close } = fixture(mode);
+  it('sends the whole position on a detected unified account', async () => {
+    const { placeOrder, close } = fixture('uta');
     await close();
     expect(placeOrder).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ amount: 10, reduceOnly: true }));
   });
 
-  it('refuses on a detected Classic account, whose stops hold the size', async () => {
-    const { placeOrder, close } = fixture('classic');
-    await expect(close()).rejects.toThrow('10 of your ETHUSDT position is reserved by 2 open close orders');
-    expect(placeOrder).not.toHaveBeenCalled();
-  });
+  it.each(['classic', undefined] as const)(
+    'refuses when the mode is %s, as the stops may hold the size',
+    async (mode) => {
+      const { placeOrder, close } = fixture(mode);
+      await expect(close()).rejects.toThrow('10 of your ETHUSDT position is reserved by 2 open close orders');
+      expect(placeOrder).not.toHaveBeenCalled();
+    },
+  );
 });

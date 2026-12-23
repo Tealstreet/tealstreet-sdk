@@ -189,7 +189,7 @@ export type ExchangeMetadata = {
   autoDownSizeReduceOrders: boolean;
   /**
    * Whether resting reduce-only limits lock position size, so only the free part can be closed. Sized
-   * TP/SL lock it on Bitget Classic accounts only (`downSizeReduceOrder` in script-api-core).
+   * TP/SL lock it too, except on a detected unified Bitget account (`downSizeReduceOrder`).
    */
   reduceOrdersLockPositionSize: boolean;
   /** Whether the exchange supports chaser orders (orders that follow price) */

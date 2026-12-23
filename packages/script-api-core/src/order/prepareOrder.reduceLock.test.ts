@@ -80,44 +80,60 @@ describe('the scripts/OEMS reduce-only clamp on a venue whose close orders lock 
   });
 });
 
-// TEAL-1090 (unified account): the venue accepted several full-size stops and every close, but the app refused
-// the closes as "reserved by 3 open close orders".
-describe('Bitget stops and take profits hold no position size', () => {
+// TEAL-1090: a unified account accepted several full-size stops and every close, but the app refused the closes as
+// "reserved by 3 open close orders". Classic fills only the free part of an oversized hedge close and reports success.
+describe.each([PositionMode.Hedged, PositionMode.OneWay])('Bitget stops beside a full close (%s)', (positionMode) => {
+  const size = 0.4872;
+  const held = [{ ...positions[0], positionMode }] as Position[];
   const stops = [
-    plan('sl-1', OrderType.StopLoss, 0.4872),
-    plan('sl-2', OrderType.StopLoss, 0.4872),
-    plan('tp', OrderType.TakeProfit, 0.4872),
-    plan('trail', OrderType.TrailingStopLoss, 0.4872),
+    plan('sl-1', OrderType.StopLoss, size),
+    plan('sl-2', OrderType.StopLoss, size),
+    plan('tp', OrderType.TakeProfit, size),
   ];
   const limit = (amount: number) => ({ ...plan('limit', OrderType.Limit, amount), price: 60000 });
+  const send = (exchangeName: string, type: OrderType, restingOrders: Order[], mode: { bitgetAccountMode?: any }) =>
+    clampReduceOnlyOrder(type === OrderType.Limit ? { ...close, type, price: 55000 } : close, {
+      market,
+      exchangeName: exchangeName as ExchangeName,
+      positions: held,
+      restingOrders,
+      ticker: { mark: 50000, last: 50000 } as never,
+      ...mode,
+    }).amount;
 
-  it.each([
-    ['bitget', 'uta'],
-    ['bitget', undefined],
-    ['bitgetusdc', 'uta'],
-    ['bitgetinverse', undefined],
-  ] as [ExchangeName, 'uta' | undefined][])(
-    'closes the whole %s position (%s) beside several full stops, at market and at a limit',
-    (exchangeName, bitgetAccountMode) => {
-      expect(clamp(exchangeName, stops, bitgetAccountMode).amount).toBeCloseTo(0.4872, 9);
-      const atLimit = clampReduceOnlyOrder(
-        { ...close, type: OrderType.Limit, price: 55000 },
-        {
-          market,
-          exchangeName,
-          positions,
-          restingOrders: stops,
-          bitgetAccountMode,
-        },
-      );
-      expect(atLimit.amount).toBeCloseTo(0.4872, 9);
-    },
-  );
+  describe.each([OrderType.Market, OrderType.Limit])('%s', (type) => {
+    it.each(['bitget', 'bitgetusdc'])('closes the whole %s position on a detected unified account', (name) => {
+      expect(send(name, type, stops, { bitgetAccountMode: 'uta' })).toBeCloseTo(size, 9);
+    });
 
-  it('still counts resting reduce-only limits, and names only them', () => {
-    expect(clamp('bitget' as ExchangeName, [...stops, limit(0.2)], 'uta').amount).toBeCloseTo(0.2872, 9);
-    expect(() => clamp('bitget' as ExchangeName, [...stops, limit(0.4872)], 'uta')).toThrow(
+    // The last row is a caller that passes no mode at all, as mobile does until it is updated.
+    it.each([
+      ['classic', { bitgetAccountMode: 'classic' }],
+      ['unknown', { bitgetAccountMode: undefined }],
+      ['not passed (mobile)', {}],
+    ])('keeps counting stops when the mode is %s', (_name, mode) => {
+      expect(() => send('bitget', type, stops, mode)).toThrow(ReduceOrderLockedError);
+      expect(send('bitget', type, [plan('sl', OrderType.StopLoss, 0.2)], mode)).toBeCloseTo(0.2872, 9);
+    });
+  });
+
+  it('still counts resting reduce-only limits on a unified account, and names only them', () => {
+    const uta = { bitgetAccountMode: 'uta' };
+    expect(send('bitget', OrderType.Market, [...stops, limit(0.2)], uta)).toBeCloseTo(0.2872, 9);
+    expect(() => send('bitget', OrderType.Market, [...stops, limit(size)], uta)).toThrow(
       '0.4872 of your BTCUSDT position is reserved by 1 open close order; cancel them first',
     );
+  });
+
+  // Not proven free: the venue refused a trailing stop on the unified test key.
+  it.each([OrderType.TrailingStopLoss, OrderType.Conditional])('still counts a %s on a unified account', (type) => {
+    expect(send('bitget', OrderType.Market, [plan('x', type, 0.2)], { bitgetAccountMode: 'uta' })).toBeCloseTo(
+      0.2872,
+      9,
+    );
+  });
+
+  it('never counted stops on bitgetinverse', () => {
+    expect(send('bitgetinverse', OrderType.Market, stops, {})).toBeCloseTo(size, 9);
   });
 });

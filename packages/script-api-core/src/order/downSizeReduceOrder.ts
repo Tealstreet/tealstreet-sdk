@@ -12,7 +12,7 @@ import {
 } from '@tealstreet/safe-cex/src/types';
 import { DEFAULT_AMOUNT_PRECISION } from '@tealstreet/utils/src/currency/currencyUtils';
 import { assertNativeReduceAmount, nativeAmountRules, sameNativeAmount } from './nativeAmountRules';
-import { isStopLikeOrderType, venueUsesBaseAmountRails } from './orderPricing';
+import { venueUsesBaseAmountRails } from './orderPricing';
 import { ScriptValidationError } from './ScriptValidationError';
 
 // MEXC's named policy converts every contract size, including DOGE's 100 base units.
@@ -90,7 +90,7 @@ export const downSizeReduceOrder = (
     exchangeName?: string;
     /** `reduceOrdersLockPositionSize`: resting reduce-only limits hold position size at the venue. */
     locksPositionSize?: boolean;
-    /** The exchange's detected mode. Classic holds size for sized stops too; undetected counts as unified. */
+    /** The exchange's detected mode. Only `'uta'` frees stops and take profits; undetected counts them. */
     bitgetAccountMode?: 'classic' | 'uta';
     /** Told when held size, not the position, cut the order. */
     onLocked?: (lock: ReduceOrderLock) => void;
@@ -125,10 +125,11 @@ export const downSizeReduceOrder = (
     o.side === order.side &&
     (o.status === OrderStatus.Open || o.status === OrderStatus.Creating);
 
-  // Close orders the venue holds size for, at any price. A unified Bitget account freezes nothing for stops and
-  // take profits (TEAL-1090); Classic holds sized ones like reduce-only limits.
-  const stopsHoldSize = bitgetAccountMode === 'classic';
-  const holds = (o: Order) => o.reduceOnly && unfilled(o) > 0 && (stopsHoldSize || !isStopLikeOrderType(o.type));
+  // Close orders the venue holds size for, at any price. A unified Bitget account freezes nothing for stops and take
+  // profits (TEAL-1090). Trailing stops there are unproven and Classic partly fills an oversized close, so both count.
+  const frees = (o: Order) =>
+    bitgetAccountMode === 'uta' && (o.type === OrderType.StopLoss || o.type === OrderType.TakeProfit);
+  const holds = (o: Order) => o.reduceOnly && unfilled(o) > 0 && !frees(o);
   const holding = locksPositionSize ? orders.filter((o) => resting(o) && holds(o)) : [];
   const locked = heldSize(holding);
   const free = position.contracts - locked;

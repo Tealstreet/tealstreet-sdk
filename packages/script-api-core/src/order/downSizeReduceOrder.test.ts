@@ -567,7 +567,7 @@ describe('a remainder that rounds to zero', () => {
 
 // Bitget classic: sized close plans and reduce-only limits hold position size; only the free part closes.
 describe('a venue whose resting close orders lock position size', () => {
-  const locks = { locksPositionSize: true, bitgetAccountMode: 'classic' as const };
+  const locks = { locksPositionSize: true };
   const plan = (overrides: Partial<OpenOrder> = {}) =>
     createOpenOrder({ type: OrderType.TakeProfit, price: 60000, amount: 0.1451, remaining: 0.1451, ...overrides });
   const close = (amount: number) => createOrder({ type: OrderType.Market, amount, price: undefined });
@@ -660,7 +660,7 @@ describe('a venue whose resting close orders lock position size', () => {
 // AGT-44 (bitget-t, 2026-11-19): long 0.0004 with a partial SL 0.0002 and a partial TP 0.0002; a
 // reduce-only market close of 0.0002 was refused as "0.0004 ... reserved by 2 open close orders".
 describe('a take profit and a stop loss on the same slice are alternatives, not a sum', () => {
-  const locks = { locksPositionSize: true, bitgetAccountMode: 'classic' as const };
+  const locks = { locksPositionSize: true };
   const market = { ...mockMarket, id: 'BTCUSDT', symbol: 'BTCUSDT', precision: { amount: 0.0001, price: 0.1 } };
   const long = (contracts: number, positionMode = PositionMode.OneWay) =>
     createPosition({ symbol: 'BTCUSDT', side: PositionSide.Long, contracts, positionMode });
@@ -768,7 +768,6 @@ describe('a whole-position TP/SL holds no size', () => {
     const close = createOrder({ symbol: 'ETHUSDT', side: OrderSide.Sell, type: OrderType.Market, amount: 0.01 });
     const result = downSizeReduceOrder(market, { ...close, price: undefined }, [long], [wholeSl], 1700, {
       locksPositionSize: true,
-      bitgetAccountMode: 'classic' as const,
       onLocked,
     });
     expect(result.amount).toBeCloseTo(0.01, 12);

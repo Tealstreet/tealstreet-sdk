@@ -373,11 +373,11 @@ describe('a Bitget close beside a full-size stop', () => {
       { symbol: 'BTCUSDT', side: OrderSide.Sell, type: OrderType.Market, amount: 1, reduceOnly: true },
     );
 
-  it.each(['uta', undefined] as const)('sends the full size when the mode is %s', (mode) => {
-    expect(close(mode).amount).toBe(1);
+  it('sends the full size on a detected unified account', () => {
+    expect(close('uta').amount).toBe(1);
   });
 
-  it('refuses on a detected Classic account', () => {
-    expect(() => close('classic')).toThrow('reserved by 1 open close order; cancel them first');
+  it.each(['classic', undefined] as const)('refuses when the mode is %s', (mode) => {
+    expect(() => close(mode)).toThrow('reserved by 1 open close order; cancel them first');
   });
 });
