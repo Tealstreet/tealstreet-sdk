@@ -130,8 +130,8 @@ pub const AUTO_STOP_LIMIT_CANCEL_DEFAULT: &str = "Cancel your stop-limit on {{sy
 
 /// Every message the crate can emit, as `(key, English default)`. The English is the web's
 /// `riskText` default; `en/trade.json` holds it only for keys the SDK wrote (the Auto SL distance
-/// copy, TEAL-737 and TEAL-844). Other locales translate these keys.
-pub const RUNTIME_MESSAGES: [(&str, &str); 34] = [
+/// copy, TEAL-737 and TEAL-844, and the TEAL-736 bounds). Other locales translate these keys.
+pub const RUNTIME_MESSAGES: [(&str, &str); 37] = [
     AUTO_STOP_DISTANCE_CAP,
     (NOT_SENT.0, NOT_SENT.1),
     (AUTO_MARKET.0, AUTO_MARKET.1),
@@ -143,6 +143,12 @@ pub const RUNTIME_MESSAGES: [(&str, &str); 34] = [
     (AUTO_DATA.0, AUTO_DATA.1),
     (AUTO_PAST_MAX_LOSS.0, AUTO_PAST_MAX_LOSS.1),
     (AUTO_NO_FIT.0, AUTO_NO_FIT.1),
+    (
+        AUTO_PAST_MAX_LOSS_PAST_ENTRY.0,
+        AUTO_PAST_MAX_LOSS_PAST_ENTRY.1,
+    ),
+    (AUTO_NO_FIT_AT_MARKET.0, AUTO_NO_FIT_AT_MARKET.1),
+    (AUTO_NO_FIT_PAST_ENTRY.0, AUTO_NO_FIT_PAST_ENTRY.1),
     (AUTO_NO_FIT_DISTANCE.0, AUTO_NO_FIT_DISTANCE.1),
     (AUTO_LIQUIDATION.0, AUTO_LIQUIDATION.1),
     (AUTO_STOP_LIMIT_CANCEL_KEY, AUTO_STOP_LIMIT_CANCEL_DEFAULT),
@@ -212,6 +218,18 @@ const AUTO_PAST_MAX_LOSS: Entry = (
 const AUTO_NO_FIT: Entry = (
     "trade.enforced-risk-runtime-auto-no-fit",
     "Not sent. No stop loss keeps this trade within its max loss with even the smallest size of this order.",
+);
+const AUTO_PAST_MAX_LOSS_PAST_ENTRY: Entry = (
+    "trade.enforced-risk-runtime-auto-past-max-loss-entry",
+    "Not sent. This trade already uses all of its max loss: the stop can’t sit nearer than the resting entry at {{price}}. Cancelling or reducing that entry makes room, and reducing or closing still works.",
+);
+const AUTO_NO_FIT_AT_MARKET: Entry = (
+    "trade.enforced-risk-runtime-auto-no-fit-market",
+    "Not sent. To keep this trade within its max loss with even the smallest size of this order, the stop would have to cross the market at {{price}}.",
+);
+const AUTO_NO_FIT_PAST_ENTRY: Entry = (
+    "trade.enforced-risk-runtime-auto-no-fit-entry",
+    "Not sent. The stop can’t sit nearer than the entry at {{price}}, and even there the smallest size of this order takes this trade past its max loss. Cancelling that entry or moving it nearer the market makes room.",
 );
 const AUTO_NO_FIT_DISTANCE: Entry = (
     "trade.enforced-risk-runtime-auto-no-fit-distance",
@@ -352,6 +370,33 @@ pub fn auto_past_max_loss() -> RuntimeMessage {
 /// TS: riskMessages.autoNoFit.
 pub fn auto_no_fit() -> RuntimeMessage {
     entry(AUTO_NO_FIT)
+}
+
+/// TS: riskMessages.autoPastMaxLossPastEntry.
+pub fn auto_past_max_loss_past_entry(price: f64) -> RuntimeMessage {
+    runtime(
+        AUTO_PAST_MAX_LOSS_PAST_ENTRY.0,
+        AUTO_PAST_MAX_LOSS_PAST_ENTRY.1,
+        [("price", Param::Number(price))],
+    )
+}
+
+/// TS: riskMessages.autoNoFitAtMarket.
+pub fn auto_no_fit_at_market(price: f64) -> RuntimeMessage {
+    runtime(
+        AUTO_NO_FIT_AT_MARKET.0,
+        AUTO_NO_FIT_AT_MARKET.1,
+        [("price", Param::Number(price))],
+    )
+}
+
+/// TS: riskMessages.autoNoFitPastEntry.
+pub fn auto_no_fit_past_entry(price: f64) -> RuntimeMessage {
+    runtime(
+        AUTO_NO_FIT_PAST_ENTRY.0,
+        AUTO_NO_FIT_PAST_ENTRY.1,
+        [("price", Param::Number(price))],
+    )
 }
 
 /// A `noFit` the minimum stop distance alone caused (TEAL-844), worded as `auto_stop_distance_cap`.
@@ -598,6 +643,9 @@ mod tests {
             auto_data(),
             auto_past_max_loss(),
             auto_no_fit(),
+            auto_past_max_loss_past_entry(1.0),
+            auto_no_fit_at_market(1.0),
+            auto_no_fit_past_entry(1.0),
             auto_no_fit_distance(0.5),
             auto_liquidation(),
             auto_stop_limit_cancel("S", side),
