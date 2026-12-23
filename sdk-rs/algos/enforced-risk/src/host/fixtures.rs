@@ -277,6 +277,7 @@ pub struct World {
     pub orders: Vec<Rc<Order>>,
     pub positions: Vec<HostPosition>,
     pub positions_complete: bool,
+    pub balance_loaded: bool,
     pub market: Market,
     pub amount_limits: AmountLimits,
     pub orders_stale: bool,
@@ -308,6 +309,7 @@ impl World {
             orders: vec![Rc::new(stop("a", 57_000.0)), Rc::new(stop("b", 57_000.0))],
             positions: vec![long(1.0)],
             positions_complete: true,
+            balance_loaded: true,
             market: market(),
             amount_limits: AmountLimits::default(),
             orders_stale: false,
@@ -357,6 +359,7 @@ impl World {
             orders: &self.orders,
             positions: &self.positions,
             positions_loaded: true,
+            balance_loaded: self.balance_loaded,
             positions_complete: self.positions_complete,
             orders_loaded: true,
             orders_stale: self.orders_stale,
@@ -377,6 +380,19 @@ impl World {
         let step = run(pass, &mut ctx);
         self.events.extend(self.maintainer.take_events());
         step
+    }
+
+    /// The pass's plan alone, before any write.
+    pub fn plan(&mut self, pass: &mut SidePass) -> Option<PassStep> {
+        let mut out = None;
+        self.step(
+            |pass, ctx| {
+                out = pass.plan(ctx);
+                PassStep::Finished
+            },
+            pass,
+        );
+        out
     }
 
     pub fn amends(&self) -> Vec<(String, Option<f64>, Option<f64>)> {
