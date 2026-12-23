@@ -64,6 +64,10 @@ ENFORCED_RISK_PARITY_SCALE=4                              # more cases per famil
 ENFORCED_RISK_PARITY_SEED=1                               # another draw (default 657)
 ```
 
+The oracle also reruns every case whose book has `autoStopLoss` without it
+(`parity/autoStopInvariance.ts`, TEAL-615) and fails if more than the wording
+changed, or if a flagged answer offers `addStopAt` or asks the trader for a stop.
+
 When a divergence comes from an input no host can produce, fix the generator
 and say why in a comment there. Never loosen the comparison.
 
