@@ -1,6 +1,7 @@
 //! Ports of `enforcedRiskAutoStop.test.ts` (state) and the ownership rules the maintainer tests
 //! pin; each test names the TS test it ports.
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use serde_json::json;
@@ -383,7 +384,12 @@ fn forgets_frozen_records_of_symbols_outside_the_live_set() {
             false,
         );
     }
-    state.forget_frozen_max_loss_beyond(ACCOUNT, &[SYMBOL.to_owned()].into_iter().collect());
+    state.forget_frozen_max_loss_beyond(
+        ACCOUNT,
+        &[SYMBOL.to_owned()].into_iter().collect(),
+        true,
+        &|_, _| false,
+    );
     assert_eq!(
         state
             .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false)
@@ -396,6 +402,39 @@ fn forgets_frozen_records_of_symbols_outside_the_live_set() {
             .long,
         None
     );
+}
+
+// TS (TEAL-633): with positions unproven only resting records go, and `keeps` holds an opening's side
+#[test]
+fn forgets_only_resting_records_while_positions_are_unproven() {
+    let max_loss = percent(1.0);
+    for (proven, keeps_short, long, short) in [
+        (false, false, Some(100.0), None),
+        (false, true, Some(100.0), Some(60.0)),
+        (true, true, None, Some(60.0)),
+        (true, false, None, None),
+    ] {
+        let mut state = state();
+        for (side, trade, value) in [
+            (PositionSide::Long, AutoStopTradeState::Open, 100.0),
+            (PositionSide::Short, AutoStopTradeState::Resting, 60.0),
+        ] {
+            state.note_auto_stop_trade(
+                ACCOUNT,
+                SYMBOL,
+                side,
+                Some(trade),
+                &max_loss,
+                Some(value),
+                false,
+            );
+        }
+        state.forget_frozen_max_loss_beyond(ACCOUNT, &BTreeSet::new(), proven, &|_, side| {
+            keeps_short && side == PositionSide::Short
+        });
+        let left = state.frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, true);
+        assert_eq!((left.long, left.short), (long, short));
+    }
 }
 
 // TS: "hands the slot to the trader by id, and only on the trader's account"
@@ -1257,4 +1296,135 @@ fn blofin_lists_a_stop_under_its_pairs_id() {
     assert_eq!(stop_row_id("blofin", "92"), "92__stop_loss");
     assert_eq!(stop_row_id("blofin", "92__stop_loss"), "92__stop_loss");
     assert_eq!(stop_row_id("woo", "92"), "92");
+}
+
+/// Ours resting whole on `venue` under `id`, as a take profit of `amount` sent now finds it.
+fn beside_take_profit(
+    state: &AutoStopState,
+    venue: &str,
+    orders: &[Rc<Order>],
+    take_profit: (f64, bool),
+) -> Option<String> {
+    let side = PositionSide::Long;
+    state
+        .own_stop_beside_new_take_profit(ACCOUNT, venue, orders, SYMBOL, side, take_profit, T0)
+        .map(|own| own.id.clone())
+}
+
+// TS: "keeps auto stop loss’s whole stop its own once a take profit joins it" (TEAL-939, TEAL-1060)
+#[test]
+fn a_stop_placed_again_with_a_take_profit_stays_ours() {
+    for (venue, id, answer, again) in [
+        ("woo", "slot", vec!["88", "89", "87"], "89"),
+        ("blofin", "91__stop_loss", vec!["92"], "92__stop_loss"),
+    ] {
+        let own = Rc::new(untagged(stop(id, 58_000.0)));
+        let answer: Vec<String> = answer.into_iter().map(str::to_owned).collect();
+        // whether the row that shows `wait` later at `price` is ours, disowned meanwhile or not
+        let ours = |state: AutoStopState, price: f64, wait: f64, disowned: bool| {
+            let mut state = state;
+            state.remember_own_auto_stop_on(id, ACCOUNT, SYMBOL, PositionSide::Long, T0 - 1.0);
+            if disowned {
+                state.disown_auto_stops(&[id.to_owned()], ACCOUNT, T0);
+            }
+            state.note_own_stop_placed_again(ACCOUNT, venue, &own, &answer, T0);
+            let row = [Rc::new(untagged(stop(again, price)))];
+            state.adopt_own_stops_placed_again(ACCOUNT, venue, &row, T0 + wait);
+            state.owns_auto_stop(&row[0], &row, ACCOUNT, T0 + wait)
+        };
+        assert!(ours(state(), 58_000.0, 1_000.0, false), "{venue}");
+        assert!(
+            ours(state().resident(), 58_000.0, 1_000.0, false),
+            "{venue}"
+        );
+        assert!(!ours(state(), 57_000.0, 1_000.0, false), "{venue}: price");
+        assert!(!ours(state(), 58_000.0, 30_000.0, false), "{venue}: late");
+        assert!(!ours(state(), 58_000.0, 1_000.0, true), "{venue}: taken");
+    }
+}
+
+#[test]
+fn only_our_one_whole_stop_joins_a_whole_take_profit() {
+    let own = Rc::new(stop("own", 58_000.0));
+    let theirs = Rc::new(untagged(stop("theirs", 57_000.0)));
+    let whole = (0.0, false);
+    for venue in ["woo", "blofin"] {
+        let beside = |orders: &[Rc<Order>], take_profit| {
+            beside_take_profit(&state(), venue, orders, take_profit)
+        };
+        let ours = std::slice::from_ref(&own);
+        assert_eq!(beside(ours, whole).as_deref(), Some("own"), "{venue}");
+        assert_eq!(beside(ours, (0.5, true)).as_deref(), Some("own"), "{venue}");
+        assert_eq!(beside(ours, (0.5, false)), None, "{venue}: a sized one");
+        assert_eq!(beside(std::slice::from_ref(&theirs), whole), None);
+        assert_eq!(beside(&[own.clone(), theirs.clone()], whole), None);
+    }
+    // OKX rests a take profit beside the stop, which keeps its id
+    let ours = std::slice::from_ref(&own);
+    assert_eq!(beside_take_profit(&state(), "okx", ours, whole), None);
+}
+
+// TS (TEAL-1035): `'pending'` is no exclusion, and any reader sees which mark a side has
+#[test]
+fn a_pending_side_is_marked_but_not_excluded() {
+    let mut state = state();
+    state.set_auto_stop_excluded(
+        &serde_json::json!({ACCOUNT: {SYMBOL: {"long": "pending", "short": "later"}}}),
+    );
+    let (long, short) = (PositionSide::Long, PositionSide::Short);
+    assert!(state.is_auto_stop_exclusion_pending(ACCOUNT, SYMBOL, long));
+    assert!(!state.is_auto_stop_excluded(ACCOUNT, SYMBOL, long));
+    assert_eq!(state.exclusion_mark(ACCOUNT, SYMBOL, short), None);
+    // an exclusion replaces the pending mark and is told as new
+    let side = SideRef {
+        account: ACCOUNT.into(),
+        symbol: SYMBOL.into(),
+        side: long,
+    };
+    assert_eq!(
+        state.set_auto_stop_exclusions(std::slice::from_ref(&side)),
+        vec![side]
+    );
+    assert!(state.is_auto_stop_excluded(ACCOUNT, SYMBOL, long));
+    state.set_auto_stop_excluded(&serde_json::json!({ACCOUNT: {SYMBOL: {"long": "pending"}}}));
+    state.forget_auto_stop_exclusion(ACCOUNT, SYMBOL, long);
+    assert!(state.excluded().is_empty());
+}
+
+// TEAL-1039: only a page saves a mark's end, so a resident drops one it saw flat from each delivery
+#[test]
+fn a_resident_drops_a_mark_seen_flat_from_later_settings() {
+    let long = PositionSide::Long;
+    let marked = |mark: Value| json!({ACCOUNT: {SYMBOL: {"long": mark}}});
+    let (pending, excluded) = (marked(json!("pending")), marked(json!(true)));
+    let seen_flat = |stored: &Value| {
+        let mut state = state().resident();
+        state.set_auto_stop_excluded(stored);
+        state.forget_auto_stop_exclusion(ACCOUNT, SYMBOL, long);
+        state
+    };
+    let mark = |state: &AutoStopState| state.exclusion_mark(ACCOUNT, SYMBOL, long);
+    for stored in [&pending, &excluded] {
+        let mut state = seen_flat(stored);
+        for _ in 0..3 {
+            state.set_auto_stop_excluded(stored);
+            assert_eq!(mark(&state), None, "{stored}");
+        }
+        // the settings dropped it: the same mark later is a new one
+        state.set_auto_stop_excluded(&json!({}));
+        state.set_auto_stop_excluded(stored);
+        assert!(mark(&state).is_some(), "{stored}");
+
+        // so is one after auto stop loss was off
+        let mut state = seen_flat(stored);
+        state.mode.auto_stop_loss = false;
+        state.set_auto_stop_excluded(stored);
+        state.mode.auto_stop_loss = true;
+        state.set_auto_stop_excluded(stored);
+        assert!(mark(&state).is_some(), "{stored}");
+    }
+    // a page judged the next trade past its max loss
+    let mut state = seen_flat(&pending);
+    state.set_auto_stop_excluded(&excluded);
+    assert_eq!(mark(&state), Some(ExclusionMark::Excluded));
 }

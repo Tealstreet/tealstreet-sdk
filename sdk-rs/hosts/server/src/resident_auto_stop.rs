@@ -18,14 +18,16 @@ use std::time::Duration;
 use safe_cex_algos::{AccountPort, AlgoStore, Change, amend_command, cancel_command, executor};
 use safe_cex_enforced_risk::auto_stop_trigger;
 use safe_cex_enforced_risk::cli_gate::read_store_book;
-use safe_cex_enforced_risk::host::client_order_id::tag_auto_stop_client_order_id;
+use safe_cex_enforced_risk::host::client_order_id::{
+    is_auto_stop_client_order_id, tag_auto_stop_client_order_id,
+};
 use safe_cex_enforced_risk::host::maintainer::{
-    Action, AmountLimits, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult,
-    SidePass, StoreView, side_open,
+    Action, AmountLimits, Connection, CorePricing, Event, MaintainerState, PassContext, PassStep,
+    SendResult, SidePass, StoreView, side_open,
 };
 use safe_cex_enforced_risk::host::state::{
-    AutoStopState, HostPosition, ScopedStop, is_loss_stop_for, puts_stops_back, shared_order_id_of,
-    stop_row_id,
+    AutoStopState, HostPosition, ScopedStop, is_loss_stop_for, pairs_by_replacement,
+    puts_stops_back, shared_order_id_of, stop_row_id, stop_takes_full_slot,
 };
 use safe_cex_enforced_risk::host::telemetry::{
     AutoStopRecord, FailureFields, RecordBody, WindowEnd,
@@ -57,8 +59,16 @@ const WRITE_ANSWER: Duration = Duration::from_secs(60);
 const TAKEOVER_SETTLE: Duration = Duration::from_secs(2);
 /// The `rechecks` key that wakes the resident when its takeover settle ends; no venue key is empty.
 const TAKEOVER_RECHECK: &str = "";
+/// The `rechecks` key that wakes the resident when its wait on an out-of-date order list ends.
+const STALE_ORDERS_RECHECK: &str = "stale-orders";
 /// The `rechecks` key that wakes the resident to plan again a side whose hold ended mid-round.
 const REPLAN_RECHECK: &str = "\u{1}";
+
+/// The `rechecks` key of a failed move's retry on venue key `k`, apart from the side's other recheck
+/// so that neither delays nor drops the other.
+fn retry_key(k: &str) -> String {
+    format!("retry\u{0}{k}")
+}
 
 /// The account's policy as a client delivers it (§14), under the router's revision. Each member is
 /// the stored settings value.
@@ -110,8 +120,119 @@ pub enum Input {
     /// A holder left (released, or parked on a socket close): the next round re-reads the
     /// writer, so a takeover and its settle start now, not at the next idle round.
     Left,
+    /// Whole orders a client or an algo is sending (`watch_whole_orders`), by their watch's key.
+    WholeOrdersSent(u64, Vec<SentWholeOrder>),
+    WholeOrdersAnswered(u64, WholeOrdersAnswer),
     /// The account is being disposed: write nothing more.
     Stop,
+}
+
+/// An order on its way that changes whose whole stop rests on a side (TS sendTraderFullStops and
+/// createStopLossOrder): the trader's own whole stop, which takes the slot from the resident's, or
+/// a take profit on a venue whose engine places a resting whole stop again beside it (WOO, BloFin).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SentWholeOrder {
+    pub symbol: String,
+    /// The position side it closes.
+    pub side: PositionSide,
+    pub amount: f64,
+    pub close: bool,
+    /// The trader's stop; else a take profit.
+    pub stop: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum WholeOrdersAnswer {
+    /// The ids the placement's answer named.
+    Placed(Vec<String>),
+    /// Proven to have done nothing (TS: not mayHaveTakenEffect).
+    NoEffect,
+    Unknown,
+}
+
+/// Tells the resident how the whole orders it was told of ended; a drop says nobody knows.
+pub struct WholeOrdersWatch {
+    key: u64,
+    tell: Box<dyn Fn(Input) + Send>,
+    answer: WholeOrdersAnswer,
+}
+
+impl WholeOrdersWatch {
+    /// `ids` is a placement's JSON answer.
+    pub fn answered(mut self, ids: &Value) {
+        let ids = ids.as_array().into_iter().flatten();
+        self.answer =
+            WholeOrdersAnswer::Placed(ids.filter_map(Value::as_str).map(str::to_owned).collect());
+    }
+
+    pub fn had_no_effect(mut self) {
+        self.answer = WholeOrdersAnswer::NoEffect;
+    }
+}
+
+impl Drop for WholeOrdersWatch {
+    fn drop(&mut self) {
+        let answer = std::mem::replace(&mut self.answer, WholeOrdersAnswer::Unknown);
+        (self.tell)(Input::WholeOrdersAnswered(self.key, answer));
+    }
+}
+
+/// Called before `orders` go out on `venue`, by anyone but the resident.
+pub fn watch_whole_orders(
+    venue: &str,
+    orders: &[PlaceOrderOpts],
+    tell: impl Fn(Input) + Send + 'static,
+) -> Option<WholeOrdersWatch> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sent: Vec<SentWholeOrder> = orders
+        .iter()
+        .filter_map(|order| {
+            let close = order.close == Some(true);
+            let stop = match order.kind {
+                engine::OrderType::TakeProfit if pairs_by_replacement(venue) => false,
+                engine::OrderType::StopLoss
+                    if stop_takes_full_slot(venue, order.amount, close)
+                        && !is_auto_stop_client_order_id(order.client_order_id.as_deref()) =>
+                {
+                    true
+                }
+                _ => return None,
+            };
+            Some(SentWholeOrder {
+                symbol: order.symbol.clone(),
+                side: guarded(order.side),
+                amount: order.amount,
+                close,
+                stop,
+            })
+        })
+        .collect();
+    if sent.is_empty() {
+        return None;
+    }
+    let key = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tell(Input::WholeOrdersSent(key, sent));
+    Some(WholeOrdersWatch {
+        key,
+        tell: Box::new(tell),
+        answer: WholeOrdersAnswer::Unknown,
+    })
+}
+
+/// What a round or a step has yet to note in the policy's state, in the order it was heard.
+enum WholeOrdersNote {
+    /// With the rows the store showed when it was heard.
+    Sent(u64, Vec<SentWholeOrder>, Vec<Rc<Order>>, f64),
+    Answered(u64, WholeOrdersAnswer, f64),
+}
+
+/// The resident's stops that whole orders in flight found, for their answer.
+#[derive(Default)]
+struct WholeOrdersInFlight {
+    /// Those a take profit will have placed again.
+    paired: Vec<Rc<Order>>,
+    /// Those a trader's stop took the slot from, handed back if it is refused.
+    taken: Vec<(String, String, PositionSide)>,
 }
 
 /// What the account lends its maintainer.
@@ -265,6 +386,7 @@ struct Snapshot {
     positions: Vec<HostPosition>,
     native: BTreeMap<String, f64>,
     positions_loaded: bool,
+    balance_loaded: bool,
     positions_complete: bool,
     orders_loaded: bool,
     orders_stale: bool,
@@ -319,6 +441,7 @@ impl Snapshot {
                 .filter_map(|o| Some((o.id.clone(), o.extra.as_ref()?.remaining_native?)))
                 .collect(),
             positions_loaded: loaded.positions,
+            balance_loaded: loaded.balance,
             positions_complete: loaded.positions_complete,
             orders_loaded: loaded.orders,
             orders_stale: loaded.orders_stale,
@@ -440,13 +563,15 @@ pub(crate) struct Resident {
     /// A client delivered the policy: the writer gate, read while a round holds `policy`.
     delivered: bool,
     maintainer: MaintainerState,
-    /// Venue key `k` -> when its recheck is due (epoch ms).
+    /// Venue key `k`, or its `retry_key` -> when its recheck is due (epoch ms).
     rechecks: BTreeMap<String, f64>,
     /// The sides held when this round planned (#4464 review H, I).
     planned_held: BTreeSet<String>,
     /// Symbols holding a position that had no positive price at the last round: the ticker that
     /// first prices one wakes the maintainer, which otherwise ignores tickers.
     unpriced: BTreeSet<String>,
+    /// The last round read no balance: the frame that brings one wakes the next (TEAL-1039).
+    awaits_balance: bool,
     writer: Writer,
     /// Who the last round acted as: `writer` can change between rounds, when a joiner is answered.
     acting: Writer,
@@ -479,6 +604,11 @@ pub(crate) struct Resident {
     taken_on: BTreeSet<(String, String, &'static str)>,
     /// The holds record change last sent to live holders (`auto-stop-owned`); None resends.
     published: Option<u64>,
+    /// The account's private connection.
+    connection: Box<dyn Fn() -> Connection>,
+    /// Clients' whole orders heard of and not noted yet, and those noted and not answered yet.
+    whole_order_notes: Vec<WholeOrdersNote>,
+    whole_orders: BTreeMap<u64, WholeOrdersInFlight>,
 }
 
 /// A write that is or may be in effect but the store has not shown (TEAL-898: amends and cancels
@@ -762,6 +892,7 @@ impl Unresolved {
             orders: &[],
             positions: &positions,
             positions_loaded: loaded.positions,
+            balance_loaded: loaded.balance,
             positions_complete: loaded.positions_complete,
             orders_loaded: loaded.orders,
             orders_stale: loaded.orders_stale,
@@ -912,6 +1043,7 @@ impl Resident {
         broadcast: Box<dyn Fn(String)>,
         stopped: Rc<Cell<bool>>,
         mark: Box<dyn Fn(CommandId) -> Mark>,
+        connection: Box<dyn Fn() -> Connection>,
     ) -> Self {
         let unresolved = gate.holds.clone();
         Resident {
@@ -928,6 +1060,7 @@ impl Resident {
             rechecks: BTreeMap::new(),
             planned_held: BTreeSet::new(),
             unpriced: BTreeSet::new(),
+            awaits_balance: false,
             writer: Writer::Client,
             acting: Writer::Client,
             client_may_write: false,
@@ -944,6 +1077,9 @@ impl Resident {
             warned: BTreeSet::new(),
             taken_on: BTreeSet::new(),
             published: None,
+            connection,
+            whole_orders: BTreeMap::new(),
+            whole_order_notes: Vec::new(),
         }
     }
 
@@ -978,6 +1114,12 @@ impl Resident {
                 self.policy = Some(policy);
             }
         }
+        // a turn-off and the turn-on after it can be taken together, with no round between them
+        if let Some(policy) = &self.policy {
+            self.maintainer
+                .follow_move_retry_settings(&policy.state, &self.account);
+        }
+        self.drain_events(executor::now_ms());
     }
 
     /// Tells live holders when the writer changes (`auto-stop-writer`, §15.1), and again after a
@@ -1048,6 +1190,7 @@ impl Resident {
                 }
             };
             self.inputs = Some(inputs);
+            woken |= self.delivered && self.note_connection();
             self.check_unprotected(false);
             // one round for everything already queued: it reads the store as it is now
             while let Ok(change) = changes.try_recv() {
@@ -1065,7 +1208,7 @@ impl Resident {
                 }
                 let delivered = self.apply_queued();
                 self.round(woken || delivered).await;
-                if self.queued.is_empty() {
+                if self.queued.is_empty() && self.whole_order_notes.is_empty() {
                     break;
                 }
                 woken = true;
@@ -1098,6 +1241,25 @@ impl Resident {
                 false
             }
             Input::Left => false,
+            // before the first policy no stop is the resident's, and no round would note these
+            Input::WholeOrdersSent(..) | Input::WholeOrdersAnswered(..)
+                if !self.delivered && self.queued.is_empty() =>
+            {
+                false
+            }
+            Input::WholeOrdersSent(key, sent) => {
+                let (orders, now) = (self.orders(), executor::now_ms());
+                self.whole_order_notes
+                    .push(WholeOrdersNote::Sent(key, sent, orders, now));
+                false
+            }
+            Input::WholeOrdersAnswered(key, answer) => {
+                let woken = answer != WholeOrdersAnswer::Unknown;
+                let now = executor::now_ms();
+                self.whole_order_notes
+                    .push(WholeOrdersNote::Answered(key, answer, now));
+                woken
+            }
             // pages that heard "resident" take Auto SL back now, or once a pending write settles
             Input::Stop => {
                 self.stopped.set(true);
@@ -1123,6 +1285,95 @@ impl Resident {
         !self.queued.is_empty()
     }
 
+    /// Tells the maintainer whether the private connection is up; true when a stop refused while
+    /// it was down is to be tried again now that it is back and the orders were read since.
+    fn note_connection(&mut self) -> bool {
+        let loaded = self.port.store().loaded.unwrap_or_default();
+        let now = executor::now_ms();
+        let retry = self.maintainer.note_connection(
+            &self.account,
+            (self.connection)(),
+            loaded.orders,
+            loaded.orders_stale,
+            now,
+        );
+        // a reconnect may have started the wait over with no row to wake a round when it ends
+        self.recheck_stale_orders(now);
+        retry
+    }
+
+    fn recheck_stale_orders(&mut self, now: f64) {
+        if let Some(ends) = self.maintainer.stale_orders_wait_ends(&self.account, now) {
+            self.rechecks.insert(STALE_ORDERS_RECHECK.to_owned(), ends);
+        }
+    }
+
+    fn orders(&self) -> Vec<Rc<Order>> {
+        let store = self.port.store();
+        store.orders.iter().map(|o| Rc::new(order_of(o))).collect()
+    }
+
+    /// TS sendTraderFullStops: a trader's whole stop takes the slot, and a take profit's answer
+    /// names the resident's stop placed again, its own once that row shows at the price it held.
+    fn note_whole_orders(&mut self, state: &mut AutoStopState) {
+        if self.whole_order_notes.is_empty() {
+            return;
+        }
+        let venue = self.port.store().venue.clone();
+        let account = &self.account;
+        for note in std::mem::take(&mut self.whole_order_notes) {
+            match note {
+                WholeOrdersNote::Sent(key, sent, orders, at) => {
+                    let (stops, take_profits): (Vec<_>, Vec<_>) =
+                        sent.into_iter().partition(|order| order.stop);
+                    let mut found = WholeOrdersInFlight::default();
+                    for order in take_profits {
+                        let size = (order.amount, order.close);
+                        found.paired.extend(state.own_stop_beside_new_take_profit(
+                            account,
+                            &venue,
+                            &orders,
+                            &order.symbol,
+                            order.side,
+                            size,
+                            at,
+                        ));
+                    }
+                    for order in stops {
+                        let (symbol, side) = (order.symbol, order.side);
+                        let taken = state
+                            .note_trader_full_stop(account, &orders, &symbol, side, &venue, at);
+                        for id in &taken {
+                            self.held().forget_confirmed(id, &symbol, side);
+                        }
+                        found
+                            .taken
+                            .extend(taken.into_iter().map(|id| (id, symbol.clone(), side)));
+                    }
+                    self.whole_orders.insert(key, found);
+                }
+                WholeOrdersNote::Answered(key, answer, at) => {
+                    let Some(found) = self.whole_orders.remove(&key) else {
+                        continue;
+                    };
+                    match answer {
+                        WholeOrdersAnswer::Placed(ids) => {
+                            for own in &found.paired {
+                                state.note_own_stop_placed_again(account, &venue, own, &ids, at);
+                            }
+                        }
+                        WholeOrdersAnswer::NoEffect => {
+                            for (id, symbol, side) in &found.taken {
+                                state.remember_own_auto_stop_on(id, account, symbol, *side, at);
+                            }
+                        }
+                        WholeOrdersAnswer::Unknown => {}
+                    }
+                }
+            }
+        }
+    }
+
     fn apply_queued(&mut self) -> bool {
         let queued = std::mem::take(&mut self.queued);
         for delivery in &queued {
@@ -1131,12 +1382,23 @@ impl Resident {
         !queued.is_empty()
     }
 
-    /// Rows wake the maintainer; tickers only once they first price a held symbol.
+    /// Rows wake the maintainer; tickers only once they first price a held symbol, and the
+    /// balance only once it first loads.
     fn wakes(&self, change: &Change) -> bool {
         if change.orders
             || change.positions
             || change.resync
             || (change.orders_read && self.maintainer.has_blofin_stop_slot_hold())
+        {
+            return true;
+        }
+        // a balance changes no row, so its first read is looked for only while one is awaited
+        if self.awaits_balance
+            && self
+                .port
+                .store()
+                .loaded
+                .is_some_and(|loaded| loaded.balance)
         {
             return true;
         }
@@ -1162,6 +1424,7 @@ impl Resident {
             );
             // also when not the writer: a predecessor not yet disposed may end a shared hold
             self.take_on_confirmed(&mut policy.state);
+            self.note_whole_orders(&mut policy.state);
             self.keep_confirmed(&policy.state);
             self.policy = Some(policy);
         }
@@ -1335,6 +1598,12 @@ impl Resident {
         }
         let now = executor::now_ms();
         let orders: Vec<Rc<Order>> = store.orders.iter().map(|o| Rc::new(order_of(o))).collect();
+        // whoever writes: the wait for a stop put back under a new id ends while a client does
+        if let Some(policy) = &mut self.policy {
+            policy
+                .state
+                .adopt_own_stops_placed_again(&self.account, &store.venue, &orders, now);
+        }
         let positions: Vec<HostPosition> = store
             .positions
             .iter()
@@ -1350,6 +1619,7 @@ impl Resident {
             orders: &orders,
             positions: &positions,
             positions_loaded: loaded.positions,
+            balance_loaded: loaded.balance,
             positions_complete: loaded.positions_complete,
             orders_loaded: loaded.orders,
             orders_stale: loaded.orders_stale,
@@ -1381,6 +1651,13 @@ impl Resident {
                 .collect()
         };
         let all = self.snapshot(policy, None, now);
+        if !all.balance_loaded && !self.awaits_balance {
+            crate::state::Log::warn(&format!(
+                "{}: resident auto stop: balance not loaded, sides whose max loss needs it wait",
+                self.account
+            ));
+        }
+        self.awaits_balance = !all.balance_loaded;
         let symbols = self.maintainer.begin_account_round(
             &mut policy.state,
             &self.account,
@@ -1390,8 +1667,13 @@ impl Resident {
             all.positions_loaded,
             all.positions_complete,
             all.orders_loaded,
+            all.orders_stale,
+            // the resident's book is the store alone, so it holds no send on its way (DESIGN)
+            &|_, _| false,
             now,
         );
+        self.drain_events(now); // an account with nothing on it runs no pass to do so
+        self.recheck_stale_orders(now);
         let mut passes = Vec::new();
         for symbol in symbols {
             for side in [PositionSide::Long, PositionSide::Short] {
@@ -1436,6 +1718,10 @@ impl Resident {
         run: impl FnOnce(&mut SidePass, &mut PassContext<'_, '_>) -> T,
     ) -> T {
         let now = executor::now_ms();
+        self.note_whole_orders(&mut policy.state);
+        if self.note_connection() {
+            self.rechecks.insert(REPLAN_RECHECK.to_owned(), now);
+        }
         let snapshot = self.snapshot(policy, Some(symbol), now);
         let remaining = |order: &Order| snapshot.native.get(&order.id).copied();
         let view = StoreView {
@@ -1443,6 +1729,7 @@ impl Resident {
             orders: &snapshot.orders,
             positions: &snapshot.positions,
             positions_loaded: snapshot.positions_loaded,
+            balance_loaded: snapshot.balance_loaded,
             positions_complete: snapshot.positions_complete,
             orders_loaded: snapshot.orders_loaded,
             orders_stale: snapshot.orders_stale,
@@ -1461,16 +1748,28 @@ impl Resident {
             now,
         };
         let out = run(pass, &mut ctx);
+        self.drain_events(now);
+        out
+    }
+
+    fn drain_events(&mut self, now: f64) {
         for event in self.maintainer.take_events() {
             self.on_event(event, now);
         }
-        out
     }
 
     fn on_event(&mut self, event: Event, now: f64) {
         match event {
             Event::RecheckAfter { k, delay_ms } => {
                 self.rechecks.insert(k, now + delay_ms + 100.0);
+            }
+            Event::RetryAfter { k, delay_ms } => {
+                self.rechecks
+                    .entry(retry_key(&k))
+                    .or_insert(now + delay_ms + 100.0);
+            }
+            Event::CancelRetry { k } => {
+                self.rechecks.remove(&retry_key(&k));
             }
             Event::CancelRecheck { k } => {
                 self.rechecks.remove(&k);
@@ -1528,9 +1827,7 @@ impl Resident {
         } else {
             self.maintainer.check_unprotected(now);
         }
-        for event in self.maintainer.take_events() {
-            self.on_event(event, now);
-        }
+        self.drain_events(now);
     }
 
     /// Waits up to `WRITE_ANSWER` for a write's answer, taking inputs meanwhile: a joiner is
