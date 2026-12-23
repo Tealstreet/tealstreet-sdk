@@ -1734,6 +1734,72 @@ async fn nuke_and_dispose_wait_for_a_placement_on_the_wire_and_cancel_it() {
     .await;
 }
 
+/// A TWAP whose own outcome is unknown halts its chases without a write (#3355), but a nuke
+/// or disposal must still settle an order one of them has on its way (TEAL-1066).
+#[tokio::test(start_paused = true)]
+async fn a_halted_chases_order_on_its_way_is_cancelled_by_a_nuke_or_disposal() {
+    local(async {
+        for (halt_first, nuke) in [(true, true), (true, false), (false, true), (false, false)] {
+            let port = FakePort::new("bybit");
+            port.accept_placements();
+            port.place_answer_ms.set(2_000);
+            let (factory, _cx) = start(&port, BUY_ONE);
+            settle(500).await;
+            let book = factory.book();
+            let id = book.active_chasers()[0].id.clone();
+            let settling = async {
+                if nuke {
+                    book.stop_for_nuke("nuked").await;
+                } else {
+                    book.shutdown("disposed").await;
+                }
+            };
+            if halt_first {
+                book.halt_keep_order(&id);
+                settle(500).await;
+                settling.await;
+            } else {
+                tokio::join!(settling, async {
+                    settle(500).await;
+                    book.halt_keep_order(&id);
+                });
+            }
+            assert_eq!(port.placements().len(), 1);
+            assert_eq!(port.cancels(), ["o1"], "halt first: {halt_first}");
+            assert_eq!(completions(&port), 1);
+            assert!(book.active_chasers().is_empty());
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_halted_chase_names_the_order_that_lands_afterwards_and_leaves_it() {
+    local(async {
+        let port = FakePort::new("bybit");
+        port.accept_placements();
+        port.place_answer_ms.set(2_000);
+        let (factory, _cx) = start(&port, BUY_ONE);
+        settle(500).await;
+        let id = factory.book().active_chasers()[0].id.clone();
+        factory.book().halt_keep_order(&id);
+        settle(5_000).await;
+        assert!(port.cancels().is_empty());
+        let named: Vec<_> = port
+            .emitted
+            .borrow()
+            .iter()
+            .filter(|(op, text)| op == "error" && text.contains("o1"))
+            .map(|(_, text)| text.clone())
+            .collect();
+        assert_eq!(named.len(), 1, "{named:?}");
+        assert!(named[0].contains("may still be open"), "{named:?}");
+        assert_eq!(completions(&port), 1);
+        assert!(factory.book().active_chasers().is_empty());
+    })
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_slow_replacement_row_does_not_read_as_the_order_leaving_the_book() {
     local(async {

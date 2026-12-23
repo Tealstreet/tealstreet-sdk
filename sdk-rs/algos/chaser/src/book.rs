@@ -452,6 +452,10 @@ impl ChaserBook {
     /// Unknown halts relinquish orders; capacity stops still settle their siblings.
     pub fn halt_keep_order(self: &Rc<Self>, id: &str) {
         if let Some(chase) = self.find(id) {
+            // The nuke or disposal settling it cancels what it holds and what still lands.
+            if chase.taken_over() {
+                return;
+            }
             #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
             if chase.has_capacity_refused_cancel() {
                 if !chase.is_stopped() {
@@ -461,6 +465,12 @@ impl ChaserBook {
                 return;
             }
             chase.release_orders();
+            // Kept until its placement answers, so a nuke still finds it. The supervisor
+            // then finishes it, and `set_current` names what landed.
+            if chase.is_placing() {
+                chase.mark_complete(KEPT_ORDER_STOP_REASON);
+                return;
+            }
         }
         self.remove_keep_order(id);
     }
@@ -516,6 +526,7 @@ impl ChaserBook {
         let chases = self.chases.borrow().clone();
         let mut stopped = Vec::new();
         for chase in &chases {
+            chase.take_over();
             if !chase.is_stopped() {
                 chase.mark_complete(reason);
                 stopped.push(chase.id.clone());
@@ -527,6 +538,7 @@ impl ChaserBook {
     fn stop_all(&self, reason: &str) -> Vec<Rc<Chase>> {
         let chases = self.chases.borrow().clone();
         for chase in &chases {
+            chase.take_over();
             if !chase.is_stopped() {
                 chase.mark_complete(reason);
                 self.warn(&format!(
@@ -620,7 +632,20 @@ impl ChaserBook {
     }
 
     fn set_current(&self, chase: &Chase, ids: Vec<String>) {
-        chase.set_current(ids);
+        if !chase.set_current(ids.clone()) {
+            let open: Vec<_> = ids
+                .into_iter()
+                .filter(|id| !self.known_closed(chase, id))
+                .collect();
+            if !open.is_empty() {
+                chase.note_order_may_be_open();
+                self.error(&format!(
+                    "Chase stopped, but its {} order {} may still be open. {CANCEL_WAY_OUT}",
+                    chase.options.symbol,
+                    open.join(", ")
+                ));
+            }
+        }
         // A fill frame can beat the placement answer, before the chase knew the id.
         self.observe_rows(chase);
     }

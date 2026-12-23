@@ -1352,7 +1352,8 @@ async fn halt_real_chaser_keeps_order(answer_ms: u64) {
             assert_eq!(placed_amounts(&port), [1.0]);
             let id = chasers.active_chasers()[0].id.clone();
             TwapChasers::halt(&chasers, &cx, &id);
-            for _ in 0..8 {
+            // A chase halted with its order on the way ends once that and the fills read answer.
+            for _ in 0..12 {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 settle().await;
             }
@@ -1364,6 +1365,14 @@ async fn halt_real_chaser_keeps_order(answer_ms: u64) {
                 )),
                 "Unknown halt must retain even a late accepted order: {:?}",
                 port.commands.borrow()
+            );
+            let named = port.emits.borrow().iter().any(|(op, text)| {
+                op == "error" && text.to_string().contains("order-1 may still be open")
+            });
+            assert_eq!(
+                named,
+                answer_ms > 0,
+                "an order landing after the halt is named"
             );
             assert!(chasers.active_chasers().is_empty());
             assert_eq!(

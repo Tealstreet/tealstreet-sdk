@@ -2170,8 +2170,13 @@ chases are settled at once, so a slow cancel does not use up another's time.
 When it ends, the nuke names each algo order it could not prove ended ("These automated
 orders may still be open: …") first in its unknown receipt, up to five, and each algo's own
 notice names its orders too. An accepted symbol cancel afterwards counts as proof, except
-where it misses unseen orders. `stopAlgos` settles unknown with the same words; the legacy
-reply, whose browser goes on to cancel, carries them as `warning`.
+where it misses unseen orders. A TWAP whose own outcome is unknown lets its chase slices'
+orders go without a write (#3355), but not once a nuke or disposal is settling those chases
+(`Chase::take_over`, TEAL-1066): an order still on its way is then cancelled when it lands.
+A chase let go before the nuke stays in the book until its placement answers, so the nuke
+finds it too; with no nuke, the order that lands is named and left. `stopAlgos` settles unknown with the same words; the legacy
+reply, whose browser goes on to cancel, carries them as `warning`, and its audit line
+records those words instead of `ok`.
 
 Hosted typed EXEC uses the same 10-second dispatch deadline. It can still
 report the venue's reply to a request handed off before expiry while the

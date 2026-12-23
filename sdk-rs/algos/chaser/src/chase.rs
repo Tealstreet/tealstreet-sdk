@@ -157,6 +157,8 @@ struct State {
     stop_reason: String,
     current: Vec<String>,
     orders_released: bool,
+    /// A nuke or disposal is settling this chase, so a halt no longer lets its orders go.
+    taken_over: bool,
     ever: Vec<String>,
     /// Orders a store row showed filled or cancelled: a later snapshot may drop the row.
     ended: Vec<String>,
@@ -506,7 +508,8 @@ impl Chase {
         (size - self.state.borrow().remaining).clamp(0.0, size)
     }
 
-    pub fn set_current(&self, ids: Vec<String>) {
+    /// False when the chase had already let its orders go: these are nobody's to cancel.
+    pub fn set_current(&self, ids: Vec<String>) -> bool {
         self.placements.set(self.placements.get() + 1);
         let mut state = self.state.borrow_mut();
         for id in &ids {
@@ -517,12 +520,25 @@ impl Chase {
         if !state.orders_released {
             state.current = ids;
         }
+        !state.orders_released
     }
 
+    /// Orders it holds now are let go; one landing later too, unless [`Self::take_over`].
     pub fn release_orders(&self) {
         let mut state = self.state.borrow_mut();
-        state.orders_released = true;
+        state.orders_released = !state.taken_over;
         state.current.clear();
+    }
+
+    /// A nuke or disposal settles this chase, an order still on its way included.
+    pub fn take_over(&self) {
+        let mut state = self.state.borrow_mut();
+        state.taken_over = true;
+        state.orders_released = false;
+    }
+
+    pub fn taken_over(&self) -> bool {
+        self.state.borrow().taken_over
     }
 
     /// True once per order, for the task that will cancel it.
