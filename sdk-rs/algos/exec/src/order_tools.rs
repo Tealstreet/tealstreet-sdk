@@ -1,4 +1,5 @@
 //! Order selectors, price-only bump and the batch ladder allocator.
+use crate::outcome::Legs;
 use crate::placement::{Placement, n, number, prepare_order, price};
 use crate::{Action, Evaluation, failed, resolve, rows};
 use serde_json::{Value, json};
@@ -286,6 +287,7 @@ fn bump(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Evalu
             result: json!({"handled":true,"success":true}),
         });
     }
+    let legs = Legs::bumps(&orders);
     let actions = orders
         .into_iter()
         .map(|order| Action::Amend {
@@ -300,7 +302,6 @@ fn bump(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Evalu
             if amount > 0. { "up" } else { "down" },
             amount.abs()
         ),
-        attempt_all: true,
-        failure_summary: Some("Bumped {ok} order(s), {failed} failed".into()),
+        legs: Some(legs),
     })
 }

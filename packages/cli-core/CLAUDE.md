@@ -748,12 +748,13 @@ so it cannot guarantee the user sees a re-run rejection. The worker router skips
 its own extra `exec-log` because the executor line already reached the stream.
 
 This outer-executor contract covers errors that propagate from awaited order
-calls. Commands which aggregate or log errors internally (global close and
-fire-and-forget nuke) keep their existing result semantics; the outer
-executor cannot recover metadata those command implementations have discarded.
-Swarm returns `errorDetails` for all its orders (`order/swarmOutcome.ts`, TEAL-1082),
-the twin of `swarm::settle` in `sdk-rs/algos/exec/src/swarm.rs`: `notSent` only when
-every order is proven not sent, `unknown` when any may be live. Change both together.
+calls. Fire-and-forget nuke logs its errors internally and keeps its existing
+result semantics; the outer executor cannot recover metadata it has discarded.
+Swarm, multi-symbol `buy`/`sell`, `close` and `bump` return `errorDetails` for all their
+requests (`order/orderOutcome.ts`, TEAL-1082 and TEAL-1108), the twin of
+`sdk-rs/algos/exec/src/outcome.rs`: `notSent` only when every request is proven not sent,
+`unknown` when any may be live. Change both together. All but swarm fail when any request
+did, and the error names what was accepted, what was not and what is unconfirmed.
 
 ## Side words and market aliases
 

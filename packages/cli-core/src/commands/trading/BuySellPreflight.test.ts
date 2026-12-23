@@ -85,7 +85,7 @@ describe.each(['buy', 'sell'])('%s fan-out preflight', (side) => {
         partialOrderIds: acceptedIds,
         partialOrderCount: 1,
       });
-      expect(error).not.toHaveProperty('outcome');
+      expect(error).toHaveProperty('outcome', 'rejected');
       expect(store.getBudgetSpent()).toBe(25 + (mode ? 980 : 1000));
     });
 
@@ -241,7 +241,7 @@ describe.each(['buy', 'sell'])('%s fan-out preflight', (side) => {
     }, 1).catch((e: unknown) => e);
     expect(placeOrder).toHaveBeenCalledTimes(2);
     expect(error).toMatchObject({
-      message: 'Second write failed',
+      message: expect.stringContaining('Second write failed'),
       code: failure.code,
       command: failure.command,
       clientOrderIds: failure.clientOrderIds,
@@ -249,9 +249,8 @@ describe.each(['buy', 'sell'])('%s fan-out preflight', (side) => {
         ? ['first-entry-id', 'first-stop-id']
         : ['first-entry-id', 'first-stop-id', 'native-partial-id'],
       partialOrderCount: unknown ? 2 : 3,
-      ...(unknown ? { outcome: 'unknown' } : {}),
+      outcome: 'unknown',
     });
-    if (!unknown) expect(error).not.toHaveProperty('outcome');
     expect(store.getBudgetSpent()).toBeCloseTo(980);
   });
 
@@ -282,7 +281,9 @@ describe.each(['buy', 'sell'])('%s fan-out preflight', (side) => {
       await run(`${side} BTCUSDT,ETHUSDT $1000 best`);
     }, 1).catch((e: unknown) => e);
     expect(placeOrder).toHaveBeenCalledTimes(2);
-    expect(error).toMatchObject({ message: 'Second write rejected', partialOrderIds: [], partialOrderCount: 1 });
+    expect(error).toMatchObject({
+      message: expect.stringContaining('Second write rejected'),
+      partialOrderIds: [], partialOrderCount: 1 });
     expect(store.getBudgetSpent()).toBe(980);
   });
 

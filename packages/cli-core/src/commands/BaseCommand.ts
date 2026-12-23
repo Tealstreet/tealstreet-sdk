@@ -1,5 +1,6 @@
 import type { Command, CommandCategory, CommandContext, CommandResult } from './Command';
 import { CommandType, CommandAvailability } from './Command';
+import { serializeCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
 
 /**
  * Abstract base class for commands - provides common functionality
@@ -59,6 +60,11 @@ export abstract class BaseCommand implements Command {
    */
   protected error(error: string): CommandResult {
     return { success: false, error };
+  }
+
+  /** Helper: a failure of several requests, with what is known about each */
+  protected failure(error: Error): CommandResult {
+    return { success: false, error: error.message, errorDetails: serializeCommandError(error) };
   }
 
   protected parseOrderNumber(token: string | undefined): number {

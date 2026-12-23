@@ -1,6 +1,9 @@
 //! Concurrent one-shot market slices; account credits are checked before release.
+#[cfg(not(target_arch = "wasm32"))]
+use crate::message_of;
+use crate::outcome::Settled;
 use crate::placement::{Placement, n, prepare_order};
-use crate::{Host, call_outcome, message_of, resolve, rows};
+use crate::{Host, resolve, rows};
 use safe_cex_engine::bracket_link::UNCONFIRMED_ORDER;
 use serde_json::{Value, json};
 pub(crate) fn prepare(
@@ -107,136 +110,7 @@ pub(crate) fn prepare(
     Ok((orders, target, side.into()))
 }
 
-/// Every slice's answer as one result, in the engine's own batch error format.
-pub(crate) struct Settled {
-    pub ids: Vec<Value>,
-    pub placed: usize,
-    pub refused: usize,
-    pub unconfirmed: usize,
-    /// Order IDs a failed slice still named.
-    named: Vec<Value>,
-    pub error: Option<Value>,
-}
-
-pub(crate) fn settle(results: Vec<Result<Value, Value>>) -> Settled {
-    let total = results.len();
-    let mut settled = Settled {
-        ids: Vec::new(),
-        placed: 0,
-        refused: 0,
-        unconfirmed: 0,
-        named: Vec::new(),
-        error: None,
-    };
-    let mut failures = Vec::new();
-    let mut elements = Vec::with_capacity(total);
-    let mut without_id = 0;
-    for (index, result) in results.into_iter().enumerate() {
-        match result {
-            Ok(value) => {
-                settled.placed += 1;
-                let ids = value.as_array().cloned().unwrap_or_default();
-                without_id += usize::from(ids.is_empty());
-                elements.push(json!({"index":index,"status":"placed","orderIds":ids}));
-                settled.ids.extend(ids);
-            }
-            Err(error) => {
-                let unknown = call_outcome(&error) == "unknown";
-                if unknown {
-                    settled.unconfirmed += 1;
-                } else {
-                    settled.refused += 1;
-                }
-                for id in error["partialOrderIds"].as_array().into_iter().flatten() {
-                    if !settled.named.contains(id) {
-                        settled.named.push(id.clone());
-                    }
-                }
-                elements.push(json!({
-                    "index": index,
-                    "status": if unknown { "unknown" } else { "notSent" },
-                    "error": element_error(&error),
-                }));
-                failures.push((index, error));
-            }
-        }
-    }
-    if failures.is_empty() {
-        return settled;
-    }
-    // Reads as the least certain failure, never as whichever slice came first.
-    let (worst, (index, mut error)) = ["unknown", "rejected", "notSent"]
-        .into_iter()
-        .find_map(|outcome| {
-            let failure = failures.iter().find(|(_, e)| call_outcome(e) == outcome)?;
-            Some((outcome, failure.clone()))
-        })
-        .expect("a failed slice");
-    // An accepted slice was sent, so the swarm as a whole never reads `notSent`.
-    let outcome = if settled.placed > 0 && worst == "notSent" {
-        "rejected"
-    } else {
-        worst
-    };
-    if !error.is_object() {
-        error = json!({"message": message_of(&error)});
-    }
-    error["outcome"] = json!(outcome);
-    error["totalOrderCount"] = json!(total);
-    error["failedOrderIndex"] = json!(index);
-    let mut known = settled.ids.clone();
-    known.extend(
-        settled
-            .named
-            .iter()
-            .filter(|id| !settled.ids.contains(id))
-            .cloned(),
-    );
-    error["partialOrderCount"] = json!(known.len() + without_id);
-    error["partialOrderIds"] = json!(known);
-    if without_id == 0 {
-        error["elements"] = json!(elements);
-    } else if let Some(fields) = error.as_object_mut() {
-        // A `placed` row must name its order, so this journal could not be complete.
-        fields.remove("elements");
-    }
-    settled.error = Some(error);
-    settled
-}
-
-/// Undoes `native::serialize_error`'s renames: an element holds the engine's own error.
-fn element_error(error: &Value) -> Value {
-    let mut error = if error.is_object() {
-        error.clone()
-    } else {
-        json!({"message": message_of(error)})
-    };
-    let fields = error.as_object_mut().expect("an error object");
-    fields.remove("name");
-    let total = fields.remove("totalOrderCount");
-    let failed_index = fields.remove("failedOrderIndex");
-    if let Some(ids) = fields.remove("partialOrderIds") {
-        let mut partial = json!({"orderIds": ids});
-        if let Some(total) = total {
-            partial["total"] = total;
-        }
-        if let Some(index) = failed_index {
-            partial["failedIndex"] = index;
-        }
-        fields.insert("partial".into(), partial);
-    }
-    error
-}
-
 impl Settled {
-    /// Nothing about any slice can have reached the exchange.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn nothing_sent(&self) -> bool {
-        self.error
-            .as_ref()
-            .is_some_and(|error| error["outcome"] == "notSent")
-    }
-
     pub fn summary(&self, symbol: &str, side: &str) -> String {
         let Self {
             placed,

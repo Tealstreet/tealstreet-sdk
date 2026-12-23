@@ -5,7 +5,7 @@ import { OrderSide, OrderType, OrderTimeInForce, type PlaceOrderOpts } from '@te
 import { adjust } from '@tealstreet/safe-cex/src/utils/safe-math';
 import { nativeAmountRules } from '@tealstreet/script-api-core/src/order/nativeAmountRules';
 import { assertCloseLikeOrderAmount } from '@tealstreet/script-api-core/src/order/orderPricing';
-import { settleSwarm } from '../../order/swarmOutcome';
+import { notSent, settleOrders, swarmSummary } from '../../order/orderOutcome';
 import { isOptionMarket, optionRefusal } from '../../order/optionMarket';
 
 /**
@@ -201,11 +201,13 @@ export class SwarmCommand extends TradingBaseCommand {
           sending = true;
           return await exchange.placeOrder!(prepared);
         } catch (error) {
-          throw sending ? error : Object.assign(error as Error, { outcome: 'notSent' });
+          throw sending ? error : notSent(error);
         }
       }),
     );
-    const { orderIds, placed, summary, errorDetails } = settleSwarm(results, symbol, sideStr);
+    const settled = settleOrders(results);
+    const { orderIds, placed, errorDetails } = settled;
+    const summary = swarmSummary(settled, symbol, sideStr);
     // Charge the budget for exactly the slices that placed — sum their
     // own amounts (results is index-aligned with orders), so irregular
     // swarms with unequal slices are charged accurately, not prorated by

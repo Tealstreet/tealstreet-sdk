@@ -37,7 +37,7 @@ const fixture = (side: PositionSide, global: boolean) => {
           symbol: market.symbol,
           accountName: 'mexc',
           exchange,
-          adapter: { printSuccess: vi.fn(), printError },
+          adapter: { printSuccess: vi.fn(), printWarning: vi.fn(), printError },
         } as never)
         .catch((error: unknown) => ({ success: false, error: error instanceof Error ? error.message : String(error) }));
       return { result, visibleError: [result.error, ...printError.mock.calls.flat()].filter(Boolean).join('\n') };

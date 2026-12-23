@@ -657,8 +657,9 @@ name}` footer segment auto-runs the named script ~1×/sec
   Do not collapse returned failures back into plain `{ handled: true }`.
   `command-outcome.ts` restores allowlisted `errorDetails` (including client IDs,
   unknown outcomes and partial accepted IDs) before the REPL throws. Its retry
-  loop stops on unknown outcomes or accepted partial members; it must never
-  reissue the whole write in those cases. Fully rejected operations retain the
+  loop stops on unknown outcomes, accepted partial members or applied effects (an
+  amended order, a stop put back or lost), and on a write error with no outcome; it
+  must never reissue the whole write in those cases. Fully rejected operations retain the
   explicit retry count and the already-reported flag.
 - **`FilePreprocessStore` (`src/preprocess-store.ts`).** Subclasses
   `MemoryPreprocessStore` from `cli-core` to persist vars/aliases to

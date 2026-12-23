@@ -1,4 +1,5 @@
 //! Hosted CLI routing. The account runtime owns scheduling, I/O and disposal.
+use outcome::{Legs, Verb, settle};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 
@@ -14,6 +15,7 @@ mod display;
 pub use algo_commands::{AlgoReply, AlgoRequest};
 pub mod native;
 mod order_tools;
+mod outcome;
 mod placement;
 mod protection;
 mod swarm;
@@ -81,12 +83,13 @@ struct Pending {
     req_id: Option<Value>,
     success: String,
     actions: VecDeque<Action>,
-    attempt_all: bool,
+    /// Set when the command makes several requests, so its result speaks for each.
+    legs: Option<Legs>,
+    leg_summary: Option<String>,
     order_ids: Option<Vec<String>>,
     parallel: bool,
     succeeded: usize,
     failed: usize,
-    failure_summary: Option<String>,
     group: Option<(u64, usize)>,
     current_place: bool,
     native_summary: bool,
@@ -95,12 +98,7 @@ struct Pending {
 }
 impl Pending {
     fn success_message(&self) -> String {
-        let summary = if self.failed > 0 {
-            self.failure_summary.as_ref().unwrap_or(&self.success)
-        } else {
-            &self.success
-        };
-        summary
+        self.success
             .replace(
                 "{ids}",
                 &self
@@ -110,7 +108,6 @@ impl Pending {
                     .unwrap_or_default(),
             )
             .replace("{ok}", &self.succeeded.to_string())
-            .replace("{failed}", &self.failed.to_string())
     }
 }
 
@@ -157,22 +154,6 @@ impl UnconfirmedCancel {
         }
     }
 }
-/// What one error proves about its call: `notSent` and `rejected` only when no part of it
-/// took effect or is unsettled.
-fn call_outcome(error: &Value) -> &'static str {
-    let effects = error["partialOrderIds"]
-        .as_array()
-        .is_some_and(|ids| !ids.is_empty())
-        || error["protection"].is_string()
-        || error["elements"]
-            .as_array()
-            .is_some_and(|rows| rows.iter().any(|row| row["status"] != "notSent"));
-    match error["outcome"].as_str() {
-        Some("notSent") if !effects => "notSent",
-        Some("rejected") if !effects => "rejected",
-        _ => "unknown",
-    }
-}
 /// Definite only when neither call can still take effect, so a caller may retry.
 fn combined_outcome(errors: &[&Value]) -> &'static str {
     if errors.iter().all(|e| e["outcome"] == "notSent") {
@@ -208,8 +189,7 @@ enum Evaluation {
     Sequence {
         actions: VecDeque<Action>,
         success: String,
-        attempt_all: bool,
-        failure_summary: Option<String>,
+        legs: Option<Legs>,
     },
     Call {
         method: &'static str,
@@ -413,6 +393,9 @@ impl Exec {
             self.complete_swarm(group, index, result, host);
             return;
         }
+        if let Some(legs) = pending.legs.as_mut() {
+            legs.record(result.clone());
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if host.deadline_expired() {
             self.complete_expired(pending, result, host);
@@ -434,7 +417,8 @@ impl Exec {
             });
             result = Ok(Value::Null);
         }
-        if result.is_ok() || pending.attempt_all {
+        let attempt_all = pending.legs.as_ref().is_some_and(|legs| legs.attempt_all);
+        if result.is_ok() || attempt_all {
             if let Err(error) = &result {
                 log(
                     host,
@@ -456,19 +440,26 @@ impl Exec {
                         self.issue(pending, method, args, host);
                         return;
                     }
-                    Err(message) if pending.attempt_all => {
-                        pending.failed += 1;
-                        log(host, &pending.req_id, &format!("Error: {message}"))
-                    }
                     Err(message) => {
-                        result = Err(json!({"message":message,"outcome":"notSent"}));
+                        let error = json!({"message":message,"outcome":"notSent"});
+                        if let Some(legs) = pending.legs.as_mut() {
+                            legs.record(Err(error.clone()));
+                        }
+                        if attempt_all {
+                            pending.failed += 1;
+                            log(host, &pending.req_id, &format!("Error: {message}"));
+                            continue;
+                        }
+                        result = Err(error);
                         break;
                     }
                 }
             }
-            if pending.attempt_all {
-                result = Ok(Value::Null);
-            }
+        }
+        if let Some(legs) = pending.legs.take() {
+            let (settled, message) = legs.settle(true);
+            result = settled.error.map_or(Ok(Value::Null), Err);
+            pending.leg_summary = result.is_err().then_some(message);
         }
         // An unknown replacement may be resting, so its absence is not claimed.
         if let (Err(error), Some(context)) = (&result, pending.failure_context.as_mut())
@@ -515,11 +506,13 @@ impl Exec {
                     .get("message")
                     .and_then(Value::as_str)
                     .unwrap_or("Command failed");
-                let message = pending
-                    .failure_context
-                    .as_ref()
-                    .map(|context| format!("{context}: {original}"))
-                    .unwrap_or_else(|| original.into());
+                let message = pending.leg_summary.take().unwrap_or_else(|| {
+                    pending
+                        .failure_context
+                        .as_ref()
+                        .map(|context| format!("{context}: {original}"))
+                        .unwrap_or_else(|| original.into())
+                });
                 log(
                     host,
                     &pending.req_id,
@@ -528,7 +521,12 @@ impl Exec {
                 if pending.failure_context.is_some() {
                     host.emit("error", json!(message));
                 }
-                json!({"handled":true,"success":false,"error":message,"errorReported":true,"errorDetails":error})
+                let mut result = json!({"handled":true,"success":false,"error":message,"errorReported":true,"errorDetails":error});
+                // An accepted order stays usable when a later one failed.
+                if let Some(ids) = pending.order_ids.filter(|ids| !ids.is_empty()) {
+                    result["data"] = json!({"orderIds":ids});
+                }
+                result
             }
         };
         #[cfg(not(target_arch = "wasm32"))]
@@ -579,7 +577,7 @@ impl Exec {
             return;
         }
         let group = self.swarms.remove(&id).unwrap();
-        let settled = swarm::settle(group.results.into_iter().flatten().collect());
+        let settled = settle(group.results.into_iter().flatten().collect(), &[]);
         #[cfg(not(target_arch = "wasm32"))]
         if host.deadline_expired() {
             let nothing_sent =
@@ -706,6 +704,10 @@ impl Exec {
                     self.chains.insert(id, chain);
                 }
                 Evaluation::Place(mut placements) => {
+                    let legs = (placements.len() > 1).then(|| {
+                        let names = placements.iter().map(|p| p.symbol.clone()).collect();
+                        Legs::new(Verb::Place, names, false)
+                    });
                     let first = placements
                         .pop_front()
                         .expect("placement parser returns at least one");
@@ -721,12 +723,12 @@ impl Exec {
                             "Orders placed".into()
                         },
                         actions: placements.into_iter().map(Action::Buy).collect(),
-                        attempt_all: false,
+                        legs,
+                        leg_summary: None,
                         order_ids: Some(Vec::new()),
                         parallel,
                         succeeded: 0,
                         failed: 0,
-                        failure_summary: None,
                         group: None,
                         current_place: false,
                         native_summary: false,
@@ -795,12 +797,12 @@ impl Exec {
                             req_id: req_id.clone(),
                             success: String::new(),
                             actions: VecDeque::new(),
-                            attempt_all: false,
+                            legs: None,
+                            leg_summary: None,
                             order_ids: None,
                             parallel: true,
                             succeeded: 0,
                             failed: 0,
-                            failure_summary: None,
                             group: Some((group, index)),
                             current_place: false,
                             native_summary: false,
@@ -821,12 +823,12 @@ impl Exec {
                         req_id: chain.req_id.clone(),
                         success,
                         actions: VecDeque::new(),
-                        attempt_all: false,
+                        legs: None,
+                        leg_summary: None,
                         order_ids: Some(Vec::new()),
                         parallel,
                         succeeded: 0,
                         failed: 0,
-                        failure_summary: None,
                         group: None,
                         current_place: false,
                         native_summary: false,
@@ -842,8 +844,7 @@ impl Exec {
                 Evaluation::Sequence {
                     mut actions,
                     success,
-                    attempt_all,
-                    failure_summary,
+                    legs,
                 } => {
                     let Some(first) = actions.pop_front() else {
                         #[cfg(not(target_arch = "wasm32"))]
@@ -862,12 +863,12 @@ impl Exec {
                         req_id: chain.req_id.clone(),
                         success,
                         actions,
-                        attempt_all,
+                        legs,
+                        leg_summary: None,
                         order_ids: None,
                         parallel,
                         succeeded: 0,
                         failed: 0,
-                        failure_summary,
                         group: None,
                         current_place: false,
                         native_summary: false,
@@ -908,12 +909,12 @@ impl Exec {
                             req_id: chain.req_id.clone(),
                             success,
                             actions: VecDeque::new(),
-                            attempt_all: false,
+                            legs: None,
+                            leg_summary: None,
                             order_ids: None,
                             parallel,
                             succeeded: 0,
                             failed: 0,
-                            failure_summary: None,
                             group: None,
                             current_place: false,
                             native_summary: matches!(method, "nuke" | "fetchOHLCV"),

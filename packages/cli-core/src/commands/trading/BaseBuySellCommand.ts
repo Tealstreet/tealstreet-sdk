@@ -1,7 +1,7 @@
-import { deserializeCommandError, serializeCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { releaseUnsentCliOrders } from '../../order/enforcedRisk/gate';
+import { runOrderLegs, type OrderLeg } from '../../order/orderOutcome';
 import { prepareCliOrders } from '../../order/prepareCliOrder';
 import { BUY_SELL_MODIFIERS } from '../../order/orderTokens';
 import { OrderSide, OrderTimeInForce, OrderType, PlaceOrderOpts, PositionSide } from '@tealstreet/safe-cex/src/types';
@@ -396,35 +396,30 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
       throw error;
     }
 
-    const ids: string[] = [];
-    let accepted = 0;
+    const legs: OrderLeg[] = [];
     for (const order of prepared) {
-      try {
-        if (!order.reduceOnly) {
-          const blocked = this.healthGate(ctx);
-          if (blocked) throw new Error(blocked);
-        }
-        ids.push(...((await placeOrder.call(exchange, order)) ?? []));
-      } catch (error) {
-        // the orders after this one are never sent; a dispatched order is settled by its own answer
-        releaseUnsentCliOrders(prepared);
-        if (accepted === 0) throw error;
-        const details = serializeCommandError(error);
-        // Keep native Unknown/client-ID attribution and any inner partial batch.
-        // Earlier accepted legs also forbid retrying this whole command.
-        throw deserializeCommandError({
-          ...details,
-          partialOrderIds: [...ids, ...(details.partialOrderIds ?? [])],
-          partialOrderCount:
-            Math.max(accepted, ids.length) +
-            Math.max(details.partialOrderCount ?? 0, details.partialOrderIds?.length ?? 0),
-        });
-      }
-      accepted++;
-      const notional = notionals.get(order) ?? 0;
-      if (notional > 0) ctx.preprocessStore?.addBudgetSpent(notional);
+      legs.push({
+        name: order.symbol,
+        run: async (sending) => {
+          if (!order.reduceOnly) {
+            const blocked = this.healthGate(ctx);
+            if (blocked) throw new Error(blocked);
+          }
+          sending();
+          const ids = await placeOrder.call(exchange, order);
+          const notional = notionals.get(order) ?? 0;
+          if (notional > 0) ctx.preprocessStore?.addBudgetSpent(notional);
+          return ids;
+        },
+      });
     }
-    return ids;
+    const { orderIds, failure, error } = await runOrderLegs('place', legs, { attemptAll: false });
+    if (error) {
+      // the orders after a failed one are never sent; a dispatched order is settled by its own answer
+      releaseUnsentCliOrders(prepared);
+      throw legs.length === 1 ? failure : error;
+    }
+    return orderIds;
   }
 
   /** Buy/sell are entry commands per Phase 0 decision 1, so a bare `%`

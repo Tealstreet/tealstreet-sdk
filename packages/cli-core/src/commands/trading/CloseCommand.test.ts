@@ -200,9 +200,7 @@ describe('CloseCommand', () => {
   });
   it('refuses a position-percentage close when native sizing is unknown', async () => {
     const exchange = createMockExchange([{ symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 2, extra: { contractsNative: 1 } } as never]);
-    const result = await command.execute(createMockContext(['close', '50%'], exchange));
-    expect(result.success).toBe(false);
-    expect(result.error).toMatch(/unknown/i);
+    await expect(command.execute(createMockContext(['close', '50%'], exchange))).rejects.toThrow(/unknown/i);
     expect(exchange.placeOrder).not.toHaveBeenCalled();
   });
 
@@ -548,7 +546,9 @@ describe('CloseCommand', () => {
 
       const r = await command.execute(createMockContext(['close', 'allpos'], exchange, 'BTCUSDT'));
 
-      expect(r.success).toBe(true);
+      // TEAL-1108: the sweep finishes, but a position left open is a failure that names it.
+      expect(r.success).toBe(false);
+      expect(r.error).toMatch(/Not closed: ETHUSDT/);
       const calls = (exchange.placeOrder as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[0]);
       expect(calls.map((o) => o.symbol).sort()).toEqual(['BTCUSDT', 'SOLUSDT', 'WIFUSDT']);
     });

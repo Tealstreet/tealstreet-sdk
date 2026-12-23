@@ -63,6 +63,23 @@ it('does not require an ID array to respect a positive known accepted count', as
   expect(run).toHaveBeenCalledTimes(1);
 });
 
+it.each([
+  ['a write the engine left unclassified', { command: 'placeOrders' }],
+  ['a protective edit that lost its stop', { outcome: 'rejected', protection: 'unprotected' }],
+  ['an amend applied beside a refused one', {
+    outcome: 'rejected',
+    elements: [
+      { index: 0, status: 'applied', effect: 'amend', targetOrderId: 'moved' },
+      { index: 1, status: 'notSent', error: { message: 'refused', outcome: 'notSent' } },
+    ],
+  }],
+])('never repeats %s', async (_name, details) => {
+  const error = Object.assign(new Error('failed'), details);
+  const run = vi.fn().mockRejectedValue(error);
+  await expect(runCommandWithRetries(run, 3)).rejects.toBe(error);
+  expect(run).toHaveBeenCalledTimes(1);
+});
+
 it.each([-1, 11, NaN, Infinity, 1.5])('refuses an invalid retry count %s before dispatch', async (retries) => {
   const run = vi.fn();
   await expect(runCommandWithRetries(run, retries)).rejects.toThrow('Retry count must be from 0 to 10');

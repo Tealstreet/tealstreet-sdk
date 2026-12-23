@@ -1,5 +1,6 @@
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
+import { runOrderLegs } from '../../order/orderOutcome';
 import { prepareCliAmendPrice } from '../../order/prepareCliOrder';
 import { OrderStatus, OrderType, OrderSide } from '@tealstreet/safe-cex/src/types';
 import { formatPriceCompact } from '@tealstreet/utils/src/formatting';
@@ -149,35 +150,27 @@ export class BumpCommand extends TradingBaseCommand {
       `Bumping ${targetOrders.length} ${targetSymbol} order(s) ${direction} by ${formattedAmount}...`,
     );
 
-    let successCount = 0;
-    let failCount = 0;
-    for (const order of targetOrders) {
-      const newPrice = order.price + amount;
-      if (newPrice <= 0) {
-        this.printWarning(
-          ctx,
-          `Skipping order ${order.id}: new price would be ${formatPriceCompact(newPrice, pricePrecision)}`,
-        );
-        failCount++;
-        continue;
-      }
-      try {
-        await exchange.updateOrder({
-          order,
-          update: { price: prepareCliAmendPrice(exchange, order.symbol, newPrice) },
-        });
-        successCount++;
-      } catch (e) {
-        this.printError(ctx, `Failed to update order ${order.id}: ${(e as Error).message}`);
-        failCount++;
-      }
-    }
-
-    if (failCount === 0) {
-      this.printSuccess(ctx, `Bumped ${successCount} order(s) ${direction} by ${formattedAmount}`);
-    } else {
-      this.printWarning(ctx, `Bumped ${successCount} order(s), ${failCount} failed`);
-    }
+    const updateOrder = exchange.updateOrder.bind(exchange);
+    const { error } = await runOrderLegs(
+      'bump',
+      targetOrders.map((order) => ({
+        name: order.id,
+        amends: order.id,
+        run: async (sending) => {
+          const newPrice = order.price + amount;
+          if (newPrice <= 0) throw new Error(`new price would be ${formatPriceCompact(newPrice, pricePrecision)}`);
+          const price = prepareCliAmendPrice(exchange, order.symbol, newPrice);
+          sending();
+          await updateOrder({ order, update: { price } });
+        },
+      })),
+      {
+        attemptAll: true,
+        onFailure: (id, e) => this.printWarning(ctx, `Order ${id} was not updated: ${e.message}`),
+      },
+    );
+    if (error) return this.failure(error);
+    this.printSuccess(ctx, `Bumped ${targetOrders.length} order(s) ${direction} by ${formattedAmount}`);
     return this.success();
   }
 }
