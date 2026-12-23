@@ -719,3 +719,28 @@ fn an_already_set_margin_mode_outlasts_an_older_source_frame() {
         Some(Isolated)
     );
 }
+
+/// The web TWAP preflight asks the page engine, not the worker: its own catalogue read
+/// carries `minNotionalValue`, and the source's frames carry the price (TEAL-121).
+#[test]
+fn a_page_engine_prices_the_minimum_order_value_from_the_source_ticker() {
+    use safe_cex_engine::model::{OrderType, Ticker};
+    let mut h = frame_fed();
+    load(&mut h);
+    let mut source = safe_cex_engine::Store::default();
+    source.set_tickers(vec![Ticker {
+        id: "BTCUSDT".into(),
+        symbol: "BTCUSDT".into(),
+        last: 100.0,
+        ..Ticker::default()
+    }]);
+    let mut writer = safe_cex_engine::wire::FrameWriter::new(Vec::new(), h.now);
+    source.write(&source.everything(), &mut writer);
+    let frame = writer.finish();
+    h.engine.apply_frame(h.now, &frame, true).unwrap();
+    let store = h.engine.store();
+    let market = store.market("BTCUSDT").unwrap();
+    let price = store.ticker("BTCUSDT").unwrap().last;
+    let minimum = h.engine.order_minimum(market, OrderType::Market);
+    assert_eq!(minimum.required(market, price, false, 2), 0.05, "$5 at 100");
+}
