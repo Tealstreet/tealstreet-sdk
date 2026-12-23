@@ -54,5 +54,6 @@ node --import tsx npm/test-consumer.mts [--chrome <path>]     # installs it outs
   a real browser: neither the type check nor the build notices a stub that is called.
 - `check-pack.mjs` refuses unexpected files, source maps, credentials, private hosts and any
   dependency.
-- **There is no publish job.** Publishing, the name and the licence are Sam's call. When it is
-  approved, follow the tag release in `packages/exchange-mcp/CLAUDE.md`.
+- **`"private": true` stays in `npm/package.json`,** and the pack check requires it. Publishing, the
+  name and the licence are Sam's call; the release step is in `README.md`, and there is no publish job.
+  When it is approved, follow the tag release in `packages/exchange-mcp/CLAUDE.md`.

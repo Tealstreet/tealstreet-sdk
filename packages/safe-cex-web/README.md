@@ -44,7 +44,19 @@ saved by an earlier page.
 
 ## Outside this repo
 
-[`npm/`](npm) packs the COSIGNED client with released wasm as one installable package.
+[`npm/`](npm) packs the COSIGNED client with released wasm as one installable
+package, tested from its tarball. It is **not on npm yet**.
+
+The manifest is `"private": true`, so `npm publish` refuses it, and the pack check fails without that
+line. npm never lets a version be reused, so only a deliberate release may take it off, once the
+package name and licence are approved:
+
+1. Build from the commit to release, without `--newest-wasm`, and run `npm/test-consumer.mts`.
+2. In `npm/dist/package/package.json` only, set the release version and remove `"private"`. Never
+   commit that change to `npm/package.json`.
+3. Publish `npm/dist/package` from the release job, then tag the commit.
+
+No job does this today.
 
 ## Example
 

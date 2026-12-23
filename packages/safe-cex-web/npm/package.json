@@ -1,6 +1,7 @@
 {
   "name": "@tealstreet/cosigned-client",
   "version": "0.0.0-development",
+  "private": true,
   "description": "Trade from a web page while a hosted server runs the account: the page keeps the key and signs",
   "keywords": [
     "crypto",

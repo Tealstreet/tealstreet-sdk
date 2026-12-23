@@ -143,11 +143,13 @@ function types() {
     `--out-file=${path.join(OUT, 'index.d.ts')}`,
     path.join(HERE, 'src/index.ts'),
   ]);
-  // A renamed re-export comes out as an alias of itself, and a page has no Node types.
+  // A renamed re-export comes out as an alias of itself, a page has no Node types, and
+  // our ticket numbers mean nothing outside.
   const file = path.join(OUT, 'index.d.ts');
   const text = readFileSync(file, 'utf8')
     .replace(/^type (\S+) = \1;\n/gm, '')
-    .replaceAll('NodeJS.Timeout', 'ReturnType<typeof setTimeout>');
+    .replaceAll('NodeJS.Timeout', 'ReturnType<typeof setTimeout>')
+    .replace(/ \((TEAL|AGT)-\d+\)/g, '');
   writeFileSync(file, text);
 }
 

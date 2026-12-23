@@ -7,6 +7,11 @@ on:
     paths:
       - packages/safe-cex-web/**
       - packages/exchange-mcp/scripts/**
+      - packages/safe-cex/src/**
+      - packages/service-telemetry/**
+      - sdk-rs/hosts/wasm/js/**
+      - thirdparty/reconnecting-websocket/**
+      - yarn.lock
       - .github/workflows/cosigned-client-package.yml
   # A run by hand needs a wasm release built from exactly this commit's engine sources.
   workflow_dispatch:
