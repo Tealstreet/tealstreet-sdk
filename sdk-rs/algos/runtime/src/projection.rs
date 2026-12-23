@@ -22,7 +22,10 @@ pub struct Snapshot {
     pub filled_stop_groups:
         Option<std::sync::Arc<std::collections::VecDeque<safe_cex_engine::model::FilledStopGroup>>>,
     pub positions: Vec<Position>,
-    pub tickers: Tickers,
+    /// The rows changed or added since the last read; the others stand, unless
+    /// `all_tickers` says these are the whole table.
+    pub tickers: Vec<Ticker>,
+    pub all_tickers: bool,
     /// `None` when unchanged since the last read.
     pub catalogue: Option<Catalogue>,
     pub balance: Balance,
@@ -30,12 +33,6 @@ pub struct Snapshot {
     pub account_orders_read_at: Option<f64>,
     pub coins: Option<Vec<CoinBalance>>,
     pub mark: ReadMark,
-}
-
-pub enum Tickers {
-    All(Vec<Ticker>),
-    /// The rows changed or added since the last read; the others stand.
-    Changed(Vec<Ticker>),
 }
 
 /// The markets and what is derived from them.
@@ -57,15 +54,14 @@ pub fn project(
     minimum: &dyn Fn(&Market, OrderType) -> OrderMinimum,
     since: Option<ReadMark>,
 ) -> Snapshot {
+    let (all_tickers, tickers) = store.tickers_since(since);
     Snapshot {
         orders: store.orders().to_vec(),
         #[cfg(not(target_arch = "wasm32"))]
         filled_stop_groups: store.filled_stop_groups(),
         positions: store.public_positions(),
-        tickers: match since.and_then(|mark| store.tickers_changed_since(mark)) {
-            Some(rows) => Tickers::Changed(rows.into_iter().cloned().collect()),
-            None => Tickers::All(store.tickers().to_vec()),
-        },
+        tickers,
+        all_tickers,
         catalogue: since
             .is_none_or(|mark| store.catalogue_changed_since(mark))
             .then(|| Catalogue {
@@ -114,7 +110,7 @@ pub fn apply(
     let orders = store.orders != snapshot.orders;
     let orders_read = store.account_orders_read_at != snapshot.account_orders_read_at;
     let positions = store.positions != snapshot.positions;
-    let tickers = apply_tickers(store, snapshot.tickers);
+    let tickers = apply_tickers(store, snapshot.tickers, snapshot.all_tickers);
     if orders {
         store.update_ids.orders += 1;
     }
@@ -151,39 +147,30 @@ pub fn apply(
     }
 }
 
-/// Whether any ticker differs from the last read.
-fn apply_tickers(store: &mut AlgoStore, tickers: Tickers) -> bool {
+/// Whether any ticker differs from the last read. `all`: `rows` are the whole table.
+fn apply_tickers(store: &mut AlgoStore, rows: Vec<Ticker>, all: bool) -> bool {
     // A row holding NaN equals nothing, itself included, so it counts as a
     // change on every read, as comparing the whole tables would find.
-    let unequal = |ticker: &Ticker| PartialEq::ne(ticker, ticker);
-    let changed = match tickers {
-        Tickers::All(rows) => {
-            let rows: HashMap<String, Ticker> = rows
-                .into_iter()
-                .map(|ticker| (ticker.symbol.clone(), ticker))
-                .collect();
-            let changed = store.tickers != rows;
-            store.unequal_tickers = rows.values().filter(|row| unequal(row)).count();
-            store.tickers = rows;
-            changed
-        }
-        Tickers::Changed(rows) => {
-            let mut changed = false;
-            for row in rows {
-                store.unequal_tickers += usize::from(unequal(&row));
-                if let Some(held) = store.tickers.get_mut(&row.symbol) {
-                    store.unequal_tickers -= usize::from(unequal(held));
-                    changed |= *held != row;
-                    *held = row;
-                } else {
-                    changed = true;
-                    store.tickers.insert(row.symbol.clone(), row);
-                }
-            }
-            changed
-        }
-    };
-    changed || store.unequal_tickers > 0
+    let unequal = |ticker: &Ticker| usize::from(PartialEq::ne(ticker, ticker));
+    let mut replaced = HashMap::new();
+    if all {
+        replaced = std::mem::take(&mut store.tickers);
+        store.unequal_tickers = 0;
+    }
+    let mut changed = false;
+    for row in rows {
+        store.unequal_tickers += unequal(&row);
+        let held = if all {
+            replaced.remove(&row.symbol)
+        } else {
+            let held = store.tickers.remove(&row.symbol);
+            store.unequal_tickers -= held.as_ref().map_or(0, unequal);
+            held
+        };
+        changed |= held.as_ref() != Some(&row);
+        store.tickers.insert(row.symbol.clone(), row);
+    }
+    changed || !replaced.is_empty() || store.unequal_tickers > 0
 }
 
 fn apply_catalogue(store: &mut AlgoStore, catalogue: Catalogue) {
@@ -281,7 +268,7 @@ mod tests {
         engine.update_ticker("BTCUSDT", |t| t.last = 3.);
         let snapshot = project(&engine, &minimum, store.engine_read);
         assert!(snapshot.catalogue.is_none());
-        assert!(matches!(&snapshot.tickers, Tickers::Changed(rows) if rows.len() == 1));
+        assert!(!snapshot.all_tickers && snapshot.tickers.len() == 1);
         assert!(read(&mut store, &engine, &minimum).tickers);
         assert!(!read(&mut store, &engine, &minimum).tickers, "a quiet read");
 
@@ -372,7 +359,8 @@ mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             filled_stop_groups: Default::default(),
             positions: Vec::new(),
-            tickers: Tickers::All(Vec::new()),
+            tickers: Vec::new(),
+            all_tickers: true,
             balance: Balance::default(),
             loaded: Loaded {
                 balance: balance_loaded,

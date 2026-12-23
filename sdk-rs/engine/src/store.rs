@@ -249,26 +249,27 @@ impl Store {
         self.catalogue_revision != mark.catalogue
     }
 
-    /// The rows changed or added since `mark`, or `None` when the table was
-    /// replaced and must be read whole.
-    pub fn tickers_changed_since(&self, mark: ReadMark) -> Option<Vec<&Ticker>> {
-        if self.ticker_table_revision > mark.tickers {
-            return None;
+    /// The rows changed or added since `mark`, and whether they are the whole
+    /// table: nothing was read before, or it was replaced since.
+    pub fn tickers_since(&self, mark: Option<ReadMark>) -> (bool, Vec<Ticker>) {
+        let (since, read) = match mark {
+            Some(mark) if self.ticker_table_revision <= mark.tickers => {
+                (Some(mark.tickers), mark.ticker_rows)
+            }
+            _ => (None, 0),
+        };
+        let mut rows = Vec::new();
+        if since != Some(self.ticker_revision) || read != self.tickers.len() {
+            for (index, ticker) in self.tickers.iter().enumerate() {
+                if (index >= read || Some(self.ticker_row_revisions[index]) > since)
+                    // Of duplicate symbols only the last row is the symbol's ticker.
+                    && self.ticker_index(&ticker.symbol) == Some(index as u32)
+                {
+                    rows.push(ticker.clone());
+                }
+            }
         }
-        if self.read_mark() == mark {
-            return Some(Vec::new());
-        }
-        let rows = self.tickers.iter().zip(&self.ticker_row_revisions);
-        Some(
-            rows.enumerate()
-                .filter(|(index, (ticker, revision))| {
-                    (**revision > mark.tickers || *index >= mark.ticker_rows)
-                        // Of duplicate symbols only the last row is the symbol's ticker.
-                        && self.ticker_index(&ticker.symbol) == Some(*index as u32)
-                })
-                .map(|(_, (ticker, _))| ticker)
-                .collect(),
-        )
+        (since.is_none(), rows)
     }
 
     fn catalogue_changed(&mut self) {
