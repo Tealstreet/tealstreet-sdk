@@ -566,6 +566,11 @@ pub fn plan_side(
     candidate_legs: Option<&[Leg]>,
     now: f64,
 ) -> Option<SidePlan> {
+    state.follow_closed_trades_on(account, symbol, view, now);
+    if let Some(legs) = candidate_legs {
+        let size = legs.iter().map(|leg| leg.native_size).sum();
+        state.note_opening_while_absent(account, symbol, side, size);
+    }
     let live = view.live_book?;
     let market = view.market?;
     let AccountPolicy::Enforced(policy) = resolve_enforced_risk_account(&state.mode, account)
@@ -1887,6 +1892,16 @@ impl SidePass {
                 Some(UnprotectedReason::BalanceUnread),
                 now,
             );
+            return Some(PassStep::Finished);
+        }
+        // TEAL-1071: entries rest where an open trade's position may only be missing: their stops wait for it to
+        // be known, and the host rounds again then
+        ctx.state
+            .follow_closed_trades_on(&account, &symbol, &view, now);
+        if ctx
+            .state
+            .closed_trade_unsettled(&account, &symbol, side, view.positions_complete)
+        {
             return Some(PassStep::Finished);
         }
         let plan = plan_side(

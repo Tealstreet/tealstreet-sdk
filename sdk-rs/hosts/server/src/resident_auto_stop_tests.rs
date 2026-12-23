@@ -25,6 +25,8 @@ struct Venue {
     silent: Cell<bool>,
     /// Store reads, for the idle cost measurement.
     reads: Cell<usize>,
+    /// The venue has a `readPositions` command.
+    fresh_positions: Cell<bool>,
     subscribers: RefCell<Vec<mpsc::UnboundedSender<Change>>>,
 }
 
@@ -76,7 +78,10 @@ impl AccountPort for Venue {
         })
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
-        safe_cex_engine::Capabilities::BASE
+        safe_cex_engine::Capabilities {
+            fresh_positions: self.fresh_positions.get(),
+            ..safe_cex_engine::Capabilities::BASE
+        }
     }
     fn emit(&self, _: &str, _: String) {}
 }
@@ -128,6 +133,7 @@ fn venue() -> Rc<Venue> {
         after_send: RefCell::default(),
         silent: Cell::new(false),
         reads: Cell::new(0),
+        fresh_positions: Cell::new(false),
         subscribers: RefCell::default(),
     })
 }
@@ -1157,6 +1163,201 @@ async fn a_newer_delivery_replaces_the_frozen_max_loss() {
         unfrozen < replaced && replaced < first,
         "{unfrozen} < {replaced} < {first}: the newer freeze prices the stop"
     );
+}
+
+impl Venue {
+    /// A frame that brought these positions, on a list never proven complete.
+    fn show(&self, positions: Vec<engine::Position>) {
+        {
+            let mut store = self.store.borrow_mut();
+            store.positions = positions;
+            store.update_ids.positions += 1;
+            store.loaded.as_mut().unwrap().positions_complete = false;
+        }
+        for subscriber in self.subscribers.borrow().iter() {
+            let _ = subscriber.send(Change {
+                positions: true,
+                ..Change::default()
+            });
+        }
+    }
+
+    fn asked(&self) -> usize {
+        let sent = self.sent.borrow();
+        sent.iter()
+            .filter(|command| {
+                matches!(
+                    command,
+                    Command::Venue {
+                        action: VenueAction::ReadPositions,
+                        ..
+                    }
+                )
+            })
+            .count()
+    }
+}
+
+/// A policy whose open long is frozen at a max loss of 25, where the setting is 100.
+fn frozen_long(revision: u64) -> Delivery {
+    let mut delivery = delivery(revision, true);
+    delivery.frozen = json!({ ACCOUNT: { SYMBOL: { "long": {
+        "value": 25.0,
+        "from": { "kind": "amount", "value": 100 },
+    } } } });
+    delivery
+}
+
+fn frozen_value(resident: &Resident) -> Option<f64> {
+    let state = &resident.policy.as_ref().unwrap().state;
+    state.frozen()[ACCOUNT][SYMBOL]["long"]["value"].as_f64()
+}
+
+// TEAL-1071: a trade that ends while a client writes, or on an out-of-date order list, ends here too, and
+// the next delivery of settings that still carry it does not bring it back.
+#[tokio::test]
+async fn a_closed_trades_max_loss_goes_whoever_writes() {
+    for held in [false, true] {
+        let mut world = world();
+        let long = world.venue.store.borrow().positions.clone();
+        world.held.set(held);
+        world.resident.deliver(&frozen_long(1));
+        assert!(!world.resident.follow_trades(true));
+        assert_eq!(frozen_value(&world.resident), Some(25.0));
+        world
+            .venue
+            .store
+            .borrow_mut()
+            .loaded
+            .as_mut()
+            .unwrap()
+            .orders_stale = true;
+        world.venue.show(vec![]);
+        assert!(world.resident.follow_trades(false), "held {held}");
+        assert_eq!(frozen_value(&world.resident), None);
+        world.venue.show(long);
+        world.resident.deliver(&frozen_long(2));
+        world.resident.follow_trades(true);
+        assert_eq!(frozen_value(&world.resident), None);
+    }
+}
+
+// TEAL-1071: a restarted resident never saw the trade, so the exchange says whether its max loss still counts.
+#[tokio::test]
+async fn a_restarted_resident_asks_the_exchange_about_a_trade_it_never_saw() {
+    async fn stop_after(open: &'static str) -> f64 {
+        let world = world();
+        let venue = world.venue.clone();
+        let long = venue.store.borrow().positions.clone();
+        venue.show(vec![]);
+        venue.fresh_positions.set(true);
+        *venue.answer.borrow_mut() = Some(Box::new(move |command| {
+            Ok(match command {
+                Command::PlaceOrders { .. } => r#"["auto-1"]"#.to_owned(),
+                _ => format!(r#"{{"skipped":["OTHERUSDT"],"open":[{open}]}}"#),
+            })
+        }));
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let task = tokio::task::spawn_local(world.resident.run(rx));
+                tx.send(Input::Deliver(Box::new(frozen_long(1)))).unwrap();
+                while venue.asked() == 0 {
+                    tokio::task::yield_now().await;
+                }
+                // the answer is taken before the row comes
+                for _ in 0..10 {
+                    tokio::task::yield_now().await;
+                }
+                venue.show(long);
+                while venue.sent.borrow().len() < 2 {
+                    tokio::task::yield_now().await;
+                }
+                tx.send(Input::Stop).unwrap();
+                task.await.unwrap();
+                assert_eq!(venue.asked(), 1);
+                match &venue.sent.borrow()[1] {
+                    Command::PlaceOrders { orders, .. } => orders[0].price.unwrap(),
+                    other => panic!("expected a stop: {other:?}"),
+                }
+            })
+            .await
+    }
+    let flat = stop_after("").await;
+    let open = stop_after(r#"{"symbol":"BTCUSDT","side":"long","contracts":0.1}"#).await;
+    let other = stop_after(r#"{"symbol":"BTCUSDT","side":"short","contracts":0.1}"#).await;
+    assert_eq!(flat, other, "only the long's own row keeps it");
+    assert!(open > flat, "25 stops closer than the 100 set now");
+}
+
+// TEAL-1071: with no such read, a minute without a row ends it, and the resident wakes itself for that.
+#[tokio::test]
+async fn a_minute_without_a_row_ends_an_unseen_trade_where_there_is_no_read() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    world.venue.show(vec![]);
+    world.resident.deliver(&frozen_long(1));
+    let mut waited = 0.0;
+    while !world.resident.follow_trades(waited == 0.0) {
+        world.resident.ask_exchange();
+        let due = world.resident.closed_trades_due().expect("it wakes itself");
+        waited = due - 1_000_000.0;
+        assert!(waited <= 60_000.0);
+        assert_eq!(frozen_value(&world.resident), Some(25.0));
+        clock.set(due);
+    }
+    assert_eq!(waited, 60_000.0);
+    assert_eq!(frozen_value(&world.resident), None);
+    assert_eq!(world.resident.closed_trades_due(), None);
+    assert!(world.venue.sent.borrow().is_empty(), "nothing to ask");
+}
+
+// TEAL-1071: while a client writes, the exchange is not asked and the wait proves nothing.
+#[tokio::test]
+async fn an_unseen_trade_waits_while_a_client_writes() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    world.venue.fresh_positions.set(true);
+    world.venue.show(vec![]);
+    world.held.set(true);
+    world.resident.deliver(&frozen_long(1));
+    world.resident.follow_trades(true);
+    clock.set(1_300_000.0);
+    assert!(!world.resident.follow_trades(true));
+    world.resident.ask_exchange();
+    assert_eq!(world.venue.asked(), 0);
+    world.held.set(false);
+    assert!(!world.resident.follow_trades(false), "asked first");
+    world.resident.ask_exchange();
+    assert_eq!(world.venue.asked(), 1);
+    assert_eq!(frozen_value(&world.resident), Some(25.0));
+}
+
+// TEAL-1071: one that closes and gives way to another while a write is out is over all the same.
+#[tokio::test(start_paused = true)]
+async fn a_trade_that_closes_during_a_write_is_over() {
+    let mut world = world();
+    let venue = world.venue.clone();
+    let long = venue.store.borrow().positions.clone();
+    world.resident.deliver(&frozen_long(1));
+    world.resident.follow_trades(true);
+    venue.silent.set(true);
+    let (_tx, rx) = mpsc::unbounded_channel();
+    world.resident.inputs = Some(rx);
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            tokio::task::spawn_local(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert_eq!(venue.sent.borrow().len(), 1, "the write is out");
+                venue.show(vec![]);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                venue.show(long);
+            });
+            world.resident.round(true).await;
+        })
+        .await;
+    assert_ne!(frozen_value(&world.resident), Some(25.0));
+    assert!(world.resident.rechecks.contains_key(REPLAN_RECHECK));
 }
 
 // CodeRabbit (#4495): the web runs a round on every frame, the resident only on rows. A gone entry's

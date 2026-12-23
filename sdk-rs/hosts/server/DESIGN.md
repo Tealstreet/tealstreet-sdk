@@ -2036,6 +2036,17 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   again if it sees the side flat; a trade already open on it by then reads as the marked one and is left alone
   until a page judges it or it closes. A loaded balance of no positive, finite amount does not wait: as in NX, it is
   a max loss of 0.
+- **A closed trade's max loss (TEAL-1071).** The resident follows each open trade's frozen max loss on every frame that
+  changes rows or what is loaded, writer or not, and while a write of its own is out: a position it saw that leaves the
+  loaded list ends it at once (`closed_trade.rs`; rule in the crate's README). After a restart or a handover it first
+  asks the exchange, with the engine's `readPositions`, one read for all sides, at most every 15 s and only while it is
+  the writer; a round never waits for the answer. Bybit and other venues without that read (`fresh_positions`) go by a
+  minute without a row. A page may still hold the ended record in its settings, so the resident drops it from each
+  delivery that carries it unchanged. **Known limits:** a trade closed and reopened between two frames the resident
+  reads, or while it was not running, looks like one trade, also after a restart that lost the memory of an ended one.
+  The web knows the size its own page sent while a side was unsettled; the resident sees only rows, so a
+  standing-down page's market order that fills before that side is settled is read as the old trade's position
+  arriving late. With `readPositions` that gap is one request long, without it up to a minute.
 - **Not yet.** `risk.*` events (warnings go to the journal), sizing automated openings, running
   chases/TWAPs in the book, and the store extras the CLI reads (`currency_balances`,
   `balance_info`, `contracts_native`): a percent max loss on a coin-margined or unified account can

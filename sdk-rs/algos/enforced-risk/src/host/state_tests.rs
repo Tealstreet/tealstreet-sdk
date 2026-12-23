@@ -265,7 +265,8 @@ fn applies_the_frozen_max_loss_only_while_auto_stop_loss_is_on() {
         Some(100.0),
         false,
     );
-    let live = book(&[], max_loss);
+    let mut live = book(&[], max_loss);
+    live.positions = vec![long(0.1).position];
     state.mode.auto_stop_loss = false;
     assert_eq!(
         state

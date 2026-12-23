@@ -15,10 +15,13 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use safe_cex_algos::{AccountPort, AlgoStore, Change, amend_command, cancel_command, executor};
 use safe_cex_enforced_risk::auto_stop_trigger;
 use safe_cex_enforced_risk::cli_gate::read_store_book;
 use safe_cex_enforced_risk::host::client_order_id::tag_auto_stop_client_order_id;
+use safe_cex_enforced_risk::host::closed_trade::{SideAsk, SidePosition, TradesView};
 use safe_cex_enforced_risk::host::maintainer::{
     Action, AmountLimits, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult,
     SidePass, StoreView, side_open,
@@ -30,14 +33,18 @@ use safe_cex_enforced_risk::host::state::{
 use safe_cex_enforced_risk::host::telemetry::{
     AutoStopRecord, FailureFields, RecordBody, WindowEnd,
 };
-use safe_cex_enforced_risk::port::{StoreExtras, order_of, position_of, read_trade, ticker_last};
+use safe_cex_enforced_risk::port::{
+    StoreExtras, market_of, order_of, position_of, read_trade, ticker_last,
+};
 use safe_cex_enforced_risk::settings::{
     PlannedStops, resolve_enforced_risk_account, with_enforced_risk_defaults,
 };
 use safe_cex_enforced_risk::types::{Book, Market, Order, OrderSide, PositionSide};
+use safe_cex_engine::VenueAction;
 use safe_cex_engine::engine::{Command, CommandId, Fill};
 use safe_cex_engine::error::{Outcome, VenueError};
 use safe_cex_engine::model::{self as engine, CancelOrderRef, PlaceOrderOpts};
+use safe_cex_exec::native::{FreshRead, parse_fresh_read};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -48,6 +55,8 @@ const LIFETIME: &str = "resident";
 /// leaving sends no input.
 const IDLE_CHECK: Duration = Duration::from_secs(5);
 
+/// How long a positions read is awaited (TEAL-1071): past the next ask its answer counts for nothing.
+const READ_ANSWER: Duration = Duration::from_secs(15);
 /// How long a write's answer is awaited, signer held. The algo port settles the account's own
 /// pre-dispatch refusals; a write the account never answers would otherwise keep a return to
 /// COSIGNED busy for good. Past it the write may still rest: its side stays held (`Unresolved`).
@@ -281,6 +290,78 @@ fn positive(value: f64) -> Option<f64> {
     (value.is_finite() && value > 0.0).then_some(value)
 }
 
+fn positions_of(store: &AlgoStore) -> Vec<HostPosition> {
+    store
+        .positions
+        .iter()
+        .map(|p| HostPosition {
+            position: position_of(p, None),
+            liquidation_price: positive(p.liquidation_price),
+        })
+        .collect()
+}
+
+/// Each order's remaining native size, by id.
+fn native_of(store: &AlgoStore) -> BTreeMap<String, f64> {
+    store
+        .orders
+        .iter()
+        .filter_map(|o| Some((o.id.clone(), o.extra.as_ref()?.remaining_native?)))
+        .collect()
+}
+
+/// TS followClosed (TEAL-1071): follows the account's open trades on the store as it is now; true when
+/// one's max loss was dropped.
+fn follow_closed_trades(
+    state: &mut AutoStopState,
+    store: &AlgoStore,
+    account: &str,
+    may_ask: bool,
+) -> bool {
+    if !state.has_open_frozen_max_loss(account) {
+        return false;
+    }
+    let orders: Vec<Rc<Order>> = store.orders.iter().map(|o| Rc::new(order_of(o))).collect();
+    let native = native_of(store);
+    let loaded = store.loaded.unwrap_or_default();
+    let view = TradesView {
+        orders: &orders,
+        positions: &positions_of(store),
+        positions_loaded: loaded.positions,
+        positions_complete: loaded.positions_complete,
+        orders_loaded: loaded.orders,
+        market_of: &|symbol| {
+            let option = store.option_symbols.contains(symbol);
+            Some(market_of(store.markets.get(symbol)?, option))
+        },
+        remaining_native: &|order| native.get(&order.id).copied(),
+    };
+    state.follow_closed_trades(account, None, &view, may_ask, executor::now_ms())
+}
+
+/// TS readSidePosition: one side of a `readPositions` answer. None where the venue has no such read, it
+/// failed, or the answer is malformed: none of those says anything about the side.
+fn side_position(read: Option<&FreshRead>, ask: &SideAsk) -> Option<SidePosition> {
+    let read = read?;
+    if read.skipped.contains(&ask.symbol) {
+        return Some(SidePosition::Unlisted);
+    }
+    let open = read.open.iter().any(|row| {
+        row.symbol == ask.symbol && row.side == side_name(ask.side) && row.contracts != 0.0
+    });
+    Some(if open {
+        SidePosition::Open
+    } else {
+        SidePosition::Flat
+    })
+}
+
+/// The store's rows as counted by their changes, what it had loaded, and who wrote.
+type Followed = (engine::UpdateIds, Option<engine::Loaded>, Writer);
+
+/// A positions read on its way, with the sides it was asked for.
+type SideRead = std::pin::Pin<Box<dyn Future<Output = (Vec<SideAsk>, Option<FreshRead>)>>>;
+
 impl Snapshot {
     fn read(
         store: &AlgoStore,
@@ -308,19 +389,8 @@ impl Snapshot {
         Snapshot {
             venue: store.venue.clone(),
             orders: store.orders.iter().map(|o| Rc::new(order_of(o))).collect(),
-            positions: store
-                .positions
-                .iter()
-                .map(|p| HostPosition {
-                    position: position_of(p, None),
-                    liquidation_price: positive(p.liquidation_price),
-                })
-                .collect(),
-            native: store
-                .orders
-                .iter()
-                .filter_map(|o| Some((o.id.clone(), o.extra.as_ref()?.remaining_native?)))
-                .collect(),
+            positions: positions_of(store),
+            native: native_of(store),
             positions_loaded: loaded.positions,
             balance_loaded: loaded.balance,
             positions_complete: loaded.positions_complete,
@@ -468,6 +538,10 @@ pub(crate) struct Resident {
     maintaining_seen: Option<u64>,
     /// A socket joined since the writer was last sent: send it even if it did not change.
     readvertise: bool,
+    /// Positions reads not answered yet (TEAL-1071).
+    side_reads: FuturesUnordered<SideRead>,
+    /// What the account's trades were last followed on.
+    followed: Option<Followed>,
     /// Read by `run`, and by `send` so a delivery queued during a round ends that round.
     inputs: Option<mpsc::UnboundedReceiver<Input>>,
     /// Deliveries taken during a round, applied before the next.
@@ -944,6 +1018,8 @@ impl Resident {
             // from zero: a maintaining client that came and went before the first read still counts
             maintaining_seen: Some(0),
             readvertise: false,
+            side_reads: FuturesUnordered::new(),
+            followed: None,
             inputs: None,
             queued: Vec::new(),
             unresolved,
@@ -1021,6 +1097,7 @@ impl Resident {
                 .values()
                 .copied()
                 .chain(self.maintainer.next_unprotected_overdue())
+                .chain(self.closed_trades_due())
                 .fold(f64::INFINITY, f64::min);
             let wait = if due.is_finite() {
                 Duration::from_millis((due - now).clamp(0.0, IDLE_CHECK.as_millis() as f64) as u64)
@@ -1031,8 +1108,12 @@ impl Resident {
                 self.advertise(Writer::Client);
                 return;
             };
+            self.ask_exchange();
             // the maintainer runs as the web's does: on rows, a delivery or a due recheck
             let mut woken = tokio::select! {
+                Some((asked, read)) = self.side_reads.next(), if !self.side_reads.is_empty() => {
+                    self.note_side_answers(&asked, read.as_ref())
+                }
                 change = changes.recv() => {
                     let Some(change) = change else {
                         self.advertise(Writer::Client);
@@ -1072,13 +1153,105 @@ impl Resident {
                     return;
                 }
                 let delivered = self.apply_queued();
-                self.round(woken || delivered).await;
+                let dropped = self.follow_trades(delivered);
+                self.round(woken || delivered || dropped).await;
                 if self.queued.is_empty() {
                     break;
                 }
                 woken = true;
             }
         }
+    }
+
+    /// TEAL-1071: a position gone between two rounds closed, whoever writes. Follows only when the store's
+    /// rows or what it has loaded changed, a wait is over or `forced`; true when a max loss was dropped.
+    fn follow_trades(&mut self, forced: bool) -> bool {
+        let due = self
+            .closed_trades_due()
+            .is_some_and(|due| due <= executor::now_ms());
+        if !self.trades_moved() && !forced && !due {
+            return false;
+        }
+        let Some(mut policy) = self.policy.take() else {
+            return false;
+        };
+        let dropped = self.follow_trades_in(&mut policy.state);
+        self.policy = Some(policy);
+        dropped
+    }
+
+    /// Whether the trades must be followed again for something other than time.
+    fn trades_moved(&mut self) -> bool {
+        let writer = self.writer_now();
+        let store = self.port.store();
+        let read = Some((store.update_ids, store.loaded, writer));
+        std::mem::replace(&mut self.followed, read) != read
+    }
+
+    fn follow_trades_in(&self, state: &mut AutoStopState) -> bool {
+        let may_ask = self.writer_now() == Writer::Resident;
+        follow_closed_trades(state, &self.port.store(), &self.account, may_ask)
+    }
+
+    /// The round may have passed the side already, so one that lost its max loss is planned again.
+    fn follow_trades_in_round(&mut self, state: &mut AutoStopState) {
+        if self.follow_trades_in(state) {
+            self.rechecks
+                .insert(REPLAN_RECHECK.to_owned(), executor::now_ms());
+        }
+    }
+
+    fn closed_trades_due(&self) -> Option<f64> {
+        self.policy.as_ref()?.state.closed_trades_due(&self.account)
+    }
+
+    /// Asks the exchange for the positions of the sides that wait for it, all in one read and beside the
+    /// rounds. A venue without that read answers nothing: the time without a row decides there.
+    fn ask_exchange(&mut self) {
+        if self.writer_now() != Writer::Resident || !self.port.capabilities().fresh_positions {
+            return;
+        }
+        let Some(policy) = &mut self.policy else {
+            return;
+        };
+        let asks = policy.state.take_side_asks(&self.account);
+        if asks.is_empty() {
+            return;
+        }
+        let answer = self.port.command(Command::Venue {
+            command: self.port.next_command_id(),
+            action: VenueAction::ReadPositions,
+        });
+        let account = self.account.clone();
+        self.side_reads.push(Box::pin(async move {
+            let read = match tokio::time::timeout(READ_ANSWER, answer).await {
+                Ok(Ok(reply)) => serde_json::from_str(&reply)
+                    .ok()
+                    .and_then(|reply| parse_fresh_read(&reply))
+                    .ok_or_else(|| "its answer could not be read".to_owned()),
+                Ok(Err(error)) => Err(error.message),
+                Err(_) => Err("no answer".to_owned()),
+            };
+            if let Err(cause) = &read {
+                crate::state::Log::warn(&format!(
+                    "{account}: resident auto stop: positions read failed: {cause}"
+                ));
+            }
+            (asks, read.ok())
+        }));
+    }
+
+    fn note_side_answers(&mut self, asked: &[SideAsk], read: Option<&FreshRead>) -> bool {
+        let Some(policy) = &mut self.policy else {
+            return false;
+        };
+        let mut dropped = false;
+        for ask in asked {
+            if let Some(answer) = side_position(read, ask) {
+                dropped |= policy.state.note_side_answer(&self.account, ask, answer);
+            }
+        }
+        dropped
     }
 
     /// Queues a delivery (true) or ends writes on a stop.
@@ -1458,6 +1631,8 @@ impl Resident {
                 });
             }
         }
+        // a trade this round froze is seen now, not when its next row changes (TEAL-1071)
+        self.follow_trades_in_round(&mut policy.state);
     }
 
     /// One pass step on a fresh read of the store, its events handled.
@@ -1569,11 +1744,14 @@ impl Resident {
 
     /// Waits up to `WRITE_ANSWER` for a write's answer, taking inputs meanwhile: a joiner is
     /// answered at once (TEAL-838), and a delivery or stop is queued for the round to see.
+    /// It follows the account's trades too: one that closes and gives way to another meanwhile is over.
     async fn await_answer<F: std::future::Future>(
         &mut self,
+        state: &mut AutoStopState,
         answer: F,
     ) -> Result<F::Output, tokio::time::error::Elapsed> {
         let mut inputs = self.inputs.take();
+        let mut changes = self.port.subscribe();
         self.writing_out = true;
         let waited = tokio::time::timeout(WRITE_ANSWER, async {
             tokio::pin!(answer);
@@ -1583,6 +1761,11 @@ impl Resident {
                 };
                 tokio::select! {
                     output = answer.as_mut() => break output,
+                    Some(_) = changes.recv() => {
+                        if self.trades_moved() {
+                            self.follow_trades_in_round(state);
+                        }
+                    }
                     input = open.recv() => match input {
                         Some(input) => {
                             self.take_input(input);
@@ -1854,7 +2037,7 @@ impl Resident {
         let tagged = placement.as_ref().is_some_and(|(.., tag)| tag.is_some());
         let mut unanswered =
             Unanswered((!tagged).then(|| (self.owner.clone(), venue.clone(), summary)));
-        let answer = self.await_answer(queued).await;
+        let answer = self.await_answer(state, queued).await;
         // answered, or timed out and reported below: either way not cut short
         unanswered.0 = None;
         let Ok(answer) = answer else {

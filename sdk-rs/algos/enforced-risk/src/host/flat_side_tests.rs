@@ -18,34 +18,34 @@ use crate::types::{
 
 const FAR_STOP: f64 = 50_000.0;
 
-fn percent(value: f64) -> MaxLoss {
+pub(super) fn percent(value: f64) -> MaxLoss {
     MaxLoss::PercentOfAdjustedBalance { value }
 }
 
 /// The TS suite's module state: one account, a resting long of 0.01 at 59,000 and its attached stop.
-struct Scene {
-    state: AutoStopState,
-    maintainer: MaintainerState,
-    orders: Vec<Rc<Order>>,
-    positions: Vec<HostPosition>,
-    positions_loaded: bool,
-    balance_loaded: bool,
-    positions_complete: bool,
-    orders_loaded: bool,
-    orders_stale: bool,
-    balance: f64,
-    max_loss: MaxLoss,
+pub(super) struct Scene {
+    pub(super) state: AutoStopState,
+    pub(super) maintainer: MaintainerState,
+    pub(super) orders: Vec<Rc<Order>>,
+    pub(super) positions: Vec<HostPosition>,
+    pub(super) positions_loaded: bool,
+    pub(super) balance_loaded: bool,
+    pub(super) positions_complete: bool,
+    pub(super) orders_loaded: bool,
+    pub(super) orders_stale: bool,
+    pub(super) balance: f64,
+    pub(super) max_loss: MaxLoss,
     /// An unread bracket makes the budget unreadable.
-    unread: bool,
+    pub(super) unread: bool,
     /// An opening order sent that no row shows yet.
-    sending: Vec<Rc<WorkingEntry>>,
+    pub(super) sending: Vec<Rc<WorkingEntry>>,
     /// Rows the live book holds before the venue's list does (a page's optimistic rows).
-    optimistic: Vec<Rc<Order>>,
-    now: f64,
+    pub(super) optimistic: Vec<Rc<Order>>,
+    pub(super) now: f64,
 }
 
 impl Scene {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut scene = Scene {
             state: state(),
             maintainer: MaintainerState::default(),
@@ -107,7 +107,7 @@ impl Scene {
         book
     }
 
-    fn view<T>(&mut self, run: impl FnOnce(&mut Self, StoreView<'_>) -> T) -> T {
+    pub(super) fn view<T>(&mut self, run: impl FnOnce(&mut Self, StoreView<'_>) -> T) -> T {
         let (book, market) = (self.book(), market());
         let (orders, positions) = (self.orders.clone(), self.positions.clone());
         let remaining_native = |_: &Order| None;
@@ -181,8 +181,15 @@ impl Scene {
             .collect()
     }
 
-    /// One account round; any amend lands on the leg, as the venue's next frame would show it.
     fn round(&mut self) -> Vec<f64> {
+        let moves = self.round_now();
+        // past every loosening hold and wait
+        self.now += 60_000.0;
+        moves
+    }
+
+    /// One account round; any amend lands on the leg, as the venue's next frame would show it.
+    pub(super) fn round_now(&mut self) -> Vec<f64> {
         let moves = Cell::new(Vec::new());
         for symbol in self.begin_round() {
             let mut pass = SidePass::new(ACCOUNT, &symbol, PositionSide::Long, K, M);
@@ -202,12 +209,13 @@ impl Scene {
                 step = self.step(|ctx| pass.resolve(ctx, SendResult::Done { ids: Vec::new() }));
             }
         }
-        // past every loosening hold and wait
-        self.now += 60_000.0;
         moves.into_inner()
     }
 
-    fn step(&mut self, run: impl FnOnce(&mut PassContext<'_, '_>) -> PassStep) -> PassStep {
+    pub(super) fn step(
+        &mut self,
+        run: impl FnOnce(&mut PassContext<'_, '_>) -> PassStep,
+    ) -> PassStep {
         self.view(|scene, view| {
             run(&mut PassContext {
                 pricing: &CorePricing,
@@ -221,7 +229,7 @@ impl Scene {
     }
 
     /// TS `tightenAutoStopBeforeOpening`'s plan: the opening is priced and its record renewed.
-    fn price_opening(&mut self, leg: &Leg) -> f64 {
+    pub(super) fn price_opening(&mut self, leg: &Leg) -> f64 {
         let plan = self.view(|scene, view| {
             plan_side(
                 &CorePricing,
@@ -240,7 +248,7 @@ impl Scene {
         }
     }
 
-    fn note_open(&mut self, resolved: f64) {
+    pub(super) fn note_open(&mut self, resolved: f64) {
         self.state.note_auto_stop_trade(
             ACCOUNT,
             SYMBOL,
@@ -252,7 +260,7 @@ impl Scene {
         );
     }
 
-    fn frozen(&self, include_resting: bool) -> Option<f64> {
+    pub(super) fn frozen(&self, include_resting: bool) -> Option<f64> {
         self.state
             .frozen_max_loss_of(ACCOUNT, SYMBOL, &self.max_loss, include_resting)
             .long

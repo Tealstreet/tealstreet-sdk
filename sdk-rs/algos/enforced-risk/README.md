@@ -210,6 +210,25 @@ private socket reconnects; `begin_account_round` sees no socket health, so it wa
 round that saw the list stale. A host that runs no round on every frame runs one when that wait ends
 (`stale_orders_wait_ends`).
 
+### A closed trade's max loss
+
+An open trade's frozen max loss ends when its position closes, so the next trade on that side is priced from its
+own balance (TEAL-1071), also on an account whose positions are never proven complete. The rule is the web's
+(`host/closed_trade.rs`, NX `autoStopClosedTrade.ts`):
+
+- A position this host saw that leaves a loaded list is a close, whatever the order list or the proof says.
+- A record whose position it never saw (a restart, a handover) may be an open trade the list still lacks. The host
+  asks the exchange (`take_side_asks`, `note_side_answer`): `Flat` ends it, `Open` or `Unlisted` keeps it, and with
+  no such read a minute without a row ends it. Until then no resting entry's stop on that side is moved
+  (`closed_trade_unsettled`).
+- While the loaded list shows no position on a side, an open trade's record prices nothing there.
+
+The host calls `follow_closed_trades` on every frame that changes rows or what is loaded, and again at
+`closed_trades_due`. Three things are Rust only, since a resident shares the account with a page and cannot save
+settings. While it may not ask (a client writes), time without a row ends nothing. One exchange read answers every
+side that waits. And a record it knows ended is dropped again from each delivery that still carries it.
+`host/closed_trade_tests.rs` holds the web's cases; the web parity runs none of them.
+
 ### Auto SL resize amounts
 
 `host::maintainer::placement_amount_of` converts a sized stop's native target back to the amount
