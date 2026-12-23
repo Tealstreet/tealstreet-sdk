@@ -255,6 +255,41 @@ const edgeDraw = (rng: Rng) => {
   };
 };
 
+/**
+ * A flat short with two entries whose stops cannot be read, one filling past the whole stop: cancelling that one alone
+ * does not admit the opening and adding its stop does, the one repair `openingBlockerAdvice` offers. `genBook` almost
+ * never draws it, and `autoStopLoss` must word that refusal without changing its decision (TEAL-615).
+ */
+const entryStopRepairDraw = (rng: Rng): BookSpec => {
+  const book = genBook(rng);
+  const { center, tick, lot } = sceneOf(book);
+  const at = (percent: number) => Math.round((center * (1 + percent / 100)) / tick) * tick;
+  const entry = (id: string, price: number) => ({
+    ...limitEntry(PositionSide.Short, price, lot * rng.int(1, 9), { id }),
+    symbol: book.ctx.market.symbol,
+  });
+  return {
+    ...book,
+    policy: { kind: 'enforced', maxLoss: { kind: 'amount', value: 1e9 }, bufferBps: 0 },
+    positions: [],
+    positionsLoaded: true,
+    referencePrice: center,
+    orders: [
+      entry('read', at(-0.2)),
+      entry('bare', at(0.8)),
+      { ...stopOrder(PositionSide.Short, at(2.3), 0, { id: 'stop' }), symbol: book.ctx.market.symbol },
+    ],
+    farthestBrackets: { short: at(4) },
+    plannedStops: undefined,
+    extraEntries: undefined,
+    hooks: {
+      nativeRemaining: {},
+      worstFillOf: { bare: { price: at(10), marketFilled: false } },
+      entryStopReplacementOf: { bare: { scope: 'order', replacesPrevious: true } },
+    },
+  };
+};
+
 export const CORE_FAMILIES: Record<string, Family> = {
   isWorkingOpeningOrder: {
     cases: 400,
@@ -299,6 +334,12 @@ export const CORE_FAMILIES: Record<string, Family> = {
   enforceOpeningRisk: {
     cases: 2500,
     input: (rng) => {
+      if (rng.chance(0.04)) {
+        const book = entryStopRepairDraw(rng);
+        const { center, lot } = sceneOf(book);
+        const legs = [{ price: center, nativeSize: lot * rng.int(1, 50), marketFilled: true }];
+        return { book, candidate: { side: OrderSide.Sell, legs }, mode: rng.pick(['cap', 'refuse']) };
+      }
       const book = genBook(rng);
       return { book, candidate: genCandidate(rng, book), mode: rng.pick(['cap', 'refuse']) };
     },
