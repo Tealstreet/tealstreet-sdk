@@ -5621,6 +5621,18 @@ separately. The deadline-report code itself is native-only (`cfg(not(target_arch
 | derive | 2188676 | 2188288 | 2199552 | 10876 | `00af2a22b2a0ffe8bf9af1e076ed3ccb63e983271a67f0e3c972c102a8c647ea` |
 | orderly | 2036123 | 2034688 | 2046976 | 10853 | `cefd1951424cf199a03054e3a2607858fb9cf160f365ba1475fbe7a79a8bdf9c` |
 
+## 2026-12-22 — TEAL-1006 causal open-orders read on ApeX Omni, AsterDEX and Binance options (#4515)
+
+Commit `fc6c6f5e648`, built by CI as merge `b66b538`, measured by its own CI family artifacts (run
+51217036400). ApeX Omni is 7,824 B and AsterDEX 10,614 B over its cap; both now commit their orders
+reads through the shared read covers. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other
+families passed their caps and are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| apexomni | 2399888 | 2392064 | 2410496 | 10608 | `fb25d0449d0f608c6125be6bc2f75ba7c1266c30d5d26c77aa38fe4b38be2876` |
+| asterdex | 2604406 | 2593792 | 2615296 | 10890 | `a5197d775827cdfcc9ceb4c7ae08438d56b466aa686f6915cfa29463785e0013` |
+
 ## 2026-12-22 — TEAL-943 Bybit ticker interest (#4507)
 
 Commit `53a1cf727af`, measured by its own CI family job (run 51195956621, job 158127807641), 28,622 B over

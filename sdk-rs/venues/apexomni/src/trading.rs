@@ -2044,6 +2044,7 @@ impl ApexOmni {
                     .unwrap()
                     .ids
                     .push(placed.unwrap());
+                self.account.note_placed();
                 self.heal_orders(cx);
             }
             Accepted::Cancel(ids) => self.note_cancel(cx, &ids),
