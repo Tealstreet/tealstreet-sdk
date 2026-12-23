@@ -287,6 +287,59 @@ describe('enforced risk: a flat cancels position-tied stops (TEAL-575, TEAL-587)
       expect(decideEnforcedRisk(book, opening(100, 1)).kind).toBe('fits');
     });
 
+    /**
+     * TEAL-1089: a smaller edit has no stranding views of its own, so the walk's reading after it must show a flat the
+     * edit makes reachable. Held 0.015 @ 60,000, a whole stop-limit on the wrong side of its limit (it protects nothing),
+     * a farther whole stop, and stopless buys for 0.004 at 59,470.5 and 0.005 at 57,709.5. Made 0.018 at 58,954 the
+     * stop-limit works: with the first buy cancelled or part filled it flattens the trade, and a position-tied far stop
+     * goes with it, leaving the second buy nothing to close it (the repro of #4290's review, then admitted).
+     */
+    const madeSmaller = (scope: OrderStopScope, without?: string) => {
+      const at60 = (value: number) => (isLong ? value : 120_000 - value);
+      const book = {
+        ...enforcedRiskBook({
+          market: { ...LINEAR_BTCUSDT, precision: { amount: 0.001, price: 0.01 } },
+          referencePrice: 60_000,
+          maxLoss: { kind: 'amount', value: 200 },
+          positions: [openPosition(side, 0.015, 60_000)],
+          orders: [
+            stopOrder(side, at60(58_814), 0, {
+              id: 'near',
+              reduceOnly: true,
+              extra: { conditionalOrderPrice: at60(58_815) },
+            }),
+            stopOrder(side, at60(57_627), 0, { id: 'far', extra: { stopScope: scope } }),
+            limitEntry(side, at60(59_470.5), 0.004, { id: 'bareNear' }),
+            limitEntry(side, at60(57_709.5), 0.005, { id: 'bareFar' }),
+          ].filter((order) => order.id !== without),
+        }),
+        bracketStopOf: knownStopless,
+      };
+      const edit = {
+        orderId: 'near',
+        fromPrice: at60(58_814),
+        toPrice: at60(58_954),
+        fromNativeSize: 'whole',
+        toNativeSize: 0.018,
+        reduceOnly: true,
+      } as const;
+      return (['refuse', 'snap'] as const).map((mode) => decideStopEdit(book, side, edit, mode));
+    };
+
+    it(`${side}: a stop made smaller so a flat strands a later entry is refused, never snapped (TEAL-1089)`, () => {
+      for (const decision of madeSmaller(OrderStopScope.Position))
+        expect(decision).toMatchObject({ kind: 'refuse', reason: 'exceedsMaxLoss' });
+    });
+
+    it(`${side}: the same smaller edit passes where the flat strands nothing (TEAL-1089 control)`, () => {
+      // the far stop survives the flat, or nothing rests past it
+      for (const decision of [
+        ...madeSmaller(OrderStopScope.Standalone),
+        ...madeSmaller(OrderStopScope.Position, 'bareFar'),
+      ])
+        expect(decision).toEqual({ kind: 'allow' });
+    });
+
     it(`${side}: with nothing resting past the flat the same add fits (TEAL-587 control)`, () => {
       // both lots at 86: the add's bracket may replace the Full stop
       const decision = decideEnforcedRisk(fullStop(false), opening(100, 1, { attachedStop: at(86) }));

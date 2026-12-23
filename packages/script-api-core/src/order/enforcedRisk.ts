@@ -6724,7 +6724,8 @@ const decideStopEditModelled = (
     // partially stopped before, the trade's loss is already unbounded: a smaller stop can only add to it
     const beforeLoss = before.committedLoss;
     // this branch has no stranding views: a stop-limit that protected nothing before supplies no floor here, or a
-    // smaller stop moved across its limit could flatten the trade before an entry fills (TEAL-493 reviews A and B)
+    // smaller stop moved across its limit could flatten the trade before an entry fills (TEAL-493 reviews A and B). A
+    // flat that strands an entry past a position-tied stop reads unbounded in the walk itself (TEAL-575, TEAL-1089)
     const bound = before.overrideStopPriced ? boundBefore(before, -Infinity) : -Infinity;
     const fits = (model: TradeModel) =>
       !model.unknown &&

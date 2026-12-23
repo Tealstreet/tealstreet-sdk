@@ -557,7 +557,11 @@ entries } }` names every entry the trader can cancel (working rows and
   over-risked trade were refused. A smaller edit keeps the max loss alone as
   its bound: its branch walks no stranding views, and made smaller across its
   limit such a stop can flatten the trade before an entry fills, a
-  position-scoped stop going with it (reviews A and B of #4290). This is the gate's walk only: the chart's
+  position-scoped stop going with it (reviews A and B of #4290). Within the max
+  loss such an edit passed until TEAL-575: the walk now drops position-scoped
+  stops past a reachable flat, so it reads unbounded and refuses
+  `exceedsMaxLoss` (TEAL-1089, pinned by a property here and by the
+  `decideStopSmaller` parity family). This is the gate's walk only: the chart's
   `calculateOrdersRisk` (safe-cex) is unchanged and still prices it at its
   trigger.
 - **One-way: resting and reserved entries never earn closing credit.** This
