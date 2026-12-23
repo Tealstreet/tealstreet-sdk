@@ -22,8 +22,8 @@ use safe_cex_enforced_risk::host::client_order_id::{
     is_auto_stop_client_order_id, tag_auto_stop_client_order_id,
 };
 use safe_cex_enforced_risk::host::maintainer::{
-    Action, AmountLimits, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult,
-    SidePass, StoreView, side_open,
+    Action, AmountLimits, Connection, CorePricing, Event, MaintainerState, PassContext, PassStep,
+    SendResult, SidePass, StoreView, side_open,
 };
 use safe_cex_enforced_risk::host::state::{
     AutoStopState, HostPosition, ScopedStop, is_loss_stop_for, pairs_by_replacement,
@@ -59,8 +59,16 @@ const WRITE_ANSWER: Duration = Duration::from_secs(60);
 const TAKEOVER_SETTLE: Duration = Duration::from_secs(2);
 /// The `rechecks` key that wakes the resident when its takeover settle ends; no venue key is empty.
 const TAKEOVER_RECHECK: &str = "";
+/// The `rechecks` key that wakes the resident when its wait on an out-of-date order list ends.
+const STALE_ORDERS_RECHECK: &str = "stale-orders";
 /// The `rechecks` key that wakes the resident to plan again a side whose hold ended mid-round.
 const REPLAN_RECHECK: &str = "\u{1}";
+
+/// The `rechecks` key of a failed move's retry on venue key `k`, apart from the side's other recheck
+/// so that neither delays nor drops the other.
+fn retry_key(k: &str) -> String {
+    format!("retry\u{0}{k}")
+}
 
 /// The account's policy as a client delivers it (§14), under the router's revision. Each member is
 /// the stored settings value.
@@ -378,6 +386,7 @@ struct Snapshot {
     positions: Vec<HostPosition>,
     native: BTreeMap<String, f64>,
     positions_loaded: bool,
+    balance_loaded: bool,
     positions_complete: bool,
     orders_loaded: bool,
     orders_stale: bool,
@@ -432,6 +441,7 @@ impl Snapshot {
                 .filter_map(|o| Some((o.id.clone(), o.extra.as_ref()?.remaining_native?)))
                 .collect(),
             positions_loaded: loaded.positions,
+            balance_loaded: loaded.balance,
             positions_complete: loaded.positions_complete,
             orders_loaded: loaded.orders,
             orders_stale: loaded.orders_stale,
@@ -553,13 +563,15 @@ pub(crate) struct Resident {
     /// A client delivered the policy: the writer gate, read while a round holds `policy`.
     delivered: bool,
     maintainer: MaintainerState,
-    /// Venue key `k` -> when its recheck is due (epoch ms).
+    /// Venue key `k`, or its `retry_key` -> when its recheck is due (epoch ms).
     rechecks: BTreeMap<String, f64>,
     /// The sides held when this round planned (#4464 review H, I).
     planned_held: BTreeSet<String>,
     /// Symbols holding a position that had no positive price at the last round: the ticker that
     /// first prices one wakes the maintainer, which otherwise ignores tickers.
     unpriced: BTreeSet<String>,
+    /// The last round read no balance: the frame that brings one wakes the next (TEAL-1039).
+    awaits_balance: bool,
     writer: Writer,
     /// Who the last round acted as: `writer` can change between rounds, when a joiner is answered.
     acting: Writer,
@@ -592,8 +604,8 @@ pub(crate) struct Resident {
     taken_on: BTreeSet<(String, String, &'static str)>,
     /// The holds record change last sent to live holders (`auto-stop-owned`); None resends.
     published: Option<u64>,
-    /// Whether the account's private connection is up.
-    connected: Box<dyn Fn() -> bool>,
+    /// The account's private connection.
+    connection: Box<dyn Fn() -> Connection>,
     /// Clients' whole orders heard of and not noted yet, and those noted and not answered yet.
     whole_order_notes: Vec<WholeOrdersNote>,
     whole_orders: BTreeMap<u64, WholeOrdersInFlight>,
@@ -880,6 +892,7 @@ impl Unresolved {
             orders: &[],
             positions: &positions,
             positions_loaded: loaded.positions,
+            balance_loaded: loaded.balance,
             positions_complete: loaded.positions_complete,
             orders_loaded: loaded.orders,
             orders_stale: loaded.orders_stale,
@@ -1030,7 +1043,7 @@ impl Resident {
         broadcast: Box<dyn Fn(String)>,
         stopped: Rc<Cell<bool>>,
         mark: Box<dyn Fn(CommandId) -> Mark>,
-        connected: Box<dyn Fn() -> bool>,
+        connection: Box<dyn Fn() -> Connection>,
     ) -> Self {
         let unresolved = gate.holds.clone();
         Resident {
@@ -1047,6 +1060,7 @@ impl Resident {
             rechecks: BTreeMap::new(),
             planned_held: BTreeSet::new(),
             unpriced: BTreeSet::new(),
+            awaits_balance: false,
             writer: Writer::Client,
             acting: Writer::Client,
             client_may_write: false,
@@ -1063,7 +1077,7 @@ impl Resident {
             warned: BTreeSet::new(),
             taken_on: BTreeSet::new(),
             published: None,
-            connected,
+            connection,
             whole_orders: BTreeMap::new(),
             whole_order_notes: Vec::new(),
         }
@@ -1269,11 +1283,23 @@ impl Resident {
     /// it was down is to be tried again now that it is back and the orders were read since.
     fn note_connection(&mut self) -> bool {
         let loaded = self.port.store().loaded.unwrap_or_default();
-        self.maintainer.note_connection(
+        let now = executor::now_ms();
+        let retry = self.maintainer.note_connection(
             &self.account,
-            (self.connected)(),
-            loaded.orders && !loaded.orders_stale,
-        )
+            (self.connection)(),
+            loaded.orders,
+            loaded.orders_stale,
+            now,
+        );
+        // a reconnect may have started the wait over with no row to wake a round when it ends
+        self.recheck_stale_orders(now);
+        retry
+    }
+
+    fn recheck_stale_orders(&mut self, now: f64) {
+        if let Some(ends) = self.maintainer.stale_orders_wait_ends(&self.account, now) {
+            self.rechecks.insert(STALE_ORDERS_RECHECK.to_owned(), ends);
+        }
     }
 
     fn orders(&self) -> Vec<Rc<Order>> {
@@ -1350,12 +1376,23 @@ impl Resident {
         !queued.is_empty()
     }
 
-    /// Rows wake the maintainer; tickers only once they first price a held symbol.
+    /// Rows wake the maintainer; tickers only once they first price a held symbol, and the
+    /// balance only once it first loads.
     fn wakes(&self, change: &Change) -> bool {
         if change.orders
             || change.positions
             || change.resync
             || (change.orders_read && self.maintainer.has_blofin_stop_slot_hold())
+        {
+            return true;
+        }
+        // a balance changes no row, so its first read is looked for only while one is awaited
+        if self.awaits_balance
+            && self
+                .port
+                .store()
+                .loaded
+                .is_some_and(|loaded| loaded.balance)
         {
             return true;
         }
@@ -1576,6 +1613,7 @@ impl Resident {
             orders: &orders,
             positions: &positions,
             positions_loaded: loaded.positions,
+            balance_loaded: loaded.balance,
             positions_complete: loaded.positions_complete,
             orders_loaded: loaded.orders,
             orders_stale: loaded.orders_stale,
@@ -1607,6 +1645,13 @@ impl Resident {
                 .collect()
         };
         let all = self.snapshot(policy, None, now);
+        if !all.balance_loaded && !self.awaits_balance {
+            crate::state::Log::warn(&format!(
+                "{}: resident auto stop: balance not loaded, sides whose max loss needs it wait",
+                self.account
+            ));
+        }
+        self.awaits_balance = !all.balance_loaded;
         let symbols = self.maintainer.begin_account_round(
             &mut policy.state,
             &self.account,
@@ -1616,8 +1661,13 @@ impl Resident {
             all.positions_loaded,
             all.positions_complete,
             all.orders_loaded,
+            all.orders_stale,
+            // the resident's book is the store alone, so it holds no send on its way (DESIGN)
+            &|_, _| false,
             now,
         );
+        self.drain_events(now); // an account with nothing on it runs no pass to do so
+        self.recheck_stale_orders(now);
         let mut passes = Vec::new();
         for symbol in symbols {
             for side in [PositionSide::Long, PositionSide::Short] {
@@ -1673,6 +1723,7 @@ impl Resident {
             orders: &snapshot.orders,
             positions: &snapshot.positions,
             positions_loaded: snapshot.positions_loaded,
+            balance_loaded: snapshot.balance_loaded,
             positions_complete: snapshot.positions_complete,
             orders_loaded: snapshot.orders_loaded,
             orders_stale: snapshot.orders_stale,
@@ -1691,16 +1742,28 @@ impl Resident {
             now,
         };
         let out = run(pass, &mut ctx);
+        self.drain_events(now);
+        out
+    }
+
+    fn drain_events(&mut self, now: f64) {
         for event in self.maintainer.take_events() {
             self.on_event(event, now);
         }
-        out
     }
 
     fn on_event(&mut self, event: Event, now: f64) {
         match event {
             Event::RecheckAfter { k, delay_ms } => {
                 self.rechecks.insert(k, now + delay_ms + 100.0);
+            }
+            Event::RetryAfter { k, delay_ms } => {
+                self.rechecks
+                    .entry(retry_key(&k))
+                    .or_insert(now + delay_ms + 100.0);
+            }
+            Event::CancelRetry { k } => {
+                self.rechecks.remove(&retry_key(&k));
             }
             Event::CancelRecheck { k } => {
                 self.rechecks.remove(&k);
@@ -1758,9 +1821,7 @@ impl Resident {
         } else {
             self.maintainer.check_unprotected(now);
         }
-        for event in self.maintainer.take_events() {
-            self.on_event(event, now);
-        }
+        self.drain_events(now);
     }
 
     /// Waits up to `WRITE_ANSWER` for a write's answer, taking inputs meanwhile: a joiner is

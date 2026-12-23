@@ -1017,7 +1017,7 @@ enum CancelProof {
 
 #[derive(Default)]
 pub struct TradingState {
-    /// MIN_NOTIONAL by symbol. Market limits carry no value minimum.
+    /// MIN_NOTIONAL (Spot: NOTIONAL) by symbol. Market limits carry no value minimum.
     pub(crate) min_notional: HashMap<String, f64>,
     /// Futures LOT_SIZE minQty by symbol: market limits merge it with MARKET_LOT_SIZE,
     /// which binds market orders only.

@@ -2175,6 +2175,11 @@ impl Registry {
         self
     }
 
+    /// See [`flowstack_cap::FlowstackCap::exchange_refusal`].
+    pub(crate) fn exchange_refusal(&self, user: &str, venue: &str) -> Option<String> {
+        self.flowstack_cap.exchange_refusal(user, venue)
+    }
+
     /// See [`flowstack_cap::FlowstackCap::open_socket`].
     pub(crate) fn open_flowstack_socket(
         &self,
@@ -2665,6 +2670,9 @@ impl Registry {
         // The session refuses this first; no other caller may install such a key either.
         if delegated && crate::auth::is_flowstack_user(user) {
             return Err(crate::envelope::DELEGATED_NOT_OFFERED.into());
+        }
+        if let Some(refusal) = self.exchange_refusal(user, &init.exchange_name) {
+            return Err(refusal.into());
         }
         let requested = if delegated {
             crate::envelope::AccountSigningMode::Delegated

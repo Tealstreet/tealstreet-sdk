@@ -1,5 +1,7 @@
-//! Caps the accounts Flowstack's users hold on this box, together and per app: live,
-//! parked, retained and in construction. Tealstreet's users are never counted or refused.
+//! Caps the accounts Flowstack's users hold on this box, together, per app and per user:
+//! live, parked, retained and in construction. A public-only account counts as one: for a
+//! signed-in user it is an engine of its own, with its own market load and venue sockets.
+//! Tealstreet's users are never counted or refused.
 use super::*;
 use crate::auth::{flowstack_app, is_flowstack_user};
 use crate::envelope::ResidentRefusal;
@@ -52,10 +54,14 @@ impl FlowstackCap {
             .chain(building)
             .filter(|held| is_flowstack_user(&held.0));
         let app = flowstack_app(&key.0);
-        let (mut on_box, mut in_app) = (0, 0);
+        let (mut on_box, mut in_app, mut of_user) = (0, 0, 0);
         for (user, _) in held {
             on_box += 1;
+            of_user += usize::from(*user == key.0);
             in_app += usize::from(flowstack_app(user) == app);
+        }
+        if of_user >= self.limits.user_share() {
+            return Err(ResidentRefusal::FlowstackUser);
         }
         if in_app >= self.limits.per_app {
             return Err(ResidentRefusal::FlowstackApp);
@@ -64,6 +70,13 @@ impl FlowstackCap {
             return Err(ResidentRefusal::FlowstackBox);
         }
         Ok(())
+    }
+
+    /// Why this user may not open an account on `venue`; Tealstreet's users may use any.
+    pub(super) fn exchange_refusal(&self, user: &str, venue: &str) -> Option<String> {
+        is_flowstack_user(user)
+            .then(|| self.limits.exchange_refusal(venue))
+            .flatten()
     }
 
     /// `None` for Tealstreet's users, who are outside the cap and never take the lock.
@@ -120,7 +133,11 @@ mod tests {
             Duration::from_millis(1),
             Duration::from_secs(60),
         )
-        .with_flowstack_limits(crate::config::FlowstackLimits { per_box, per_app });
+        .with_flowstack_limits(crate::config::FlowstackLimits {
+            per_box,
+            per_app,
+            ..Default::default()
+        });
         testing::set_join_admission(&mut registry, false);
         Arc::new(registry)
     }
@@ -146,7 +163,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_full_box_refuses_flowstack_and_never_tealstreet() {
-        let registry = registry(2, 2);
+        let registry = registry(2, 3);
         let full = ResidentRefusal::FlowstackBox.message();
         open(&registry, "tealstreet-0", "a", 1).await.unwrap();
         let first = open(&registry, "fs:one:1", "a", 2).await.unwrap();
@@ -176,6 +193,45 @@ mod tests {
         );
         open(&registry, "fs:one-more:1", "a", 4).await.unwrap();
         open(&registry, "tealstreet", "a", 5).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_visitor_cannot_take_an_apps_whole_share() {
+        let limits = crate::config::FlowstackLimits::default();
+        let registry = registry(limits.per_box, limits.per_app);
+        let mut held = vec![];
+        for name in 0..limits.per_app {
+            match open(&registry, "fs:one:1", &name.to_string(), 1).await {
+                Ok(account) => held.push(account),
+                Err(refusal) => {
+                    assert_eq!(refusal, ResidentRefusal::FlowstackUser.message())
+                }
+            }
+        }
+        assert_eq!(held.len(), limits.per_user);
+        // Public-only accounts filled the share, so a private one is refused too.
+        let private = InitPayload {
+            exchange_name: "bybit".into(),
+            key: "synthetic-key".into(),
+            ..init("private")
+        };
+        let refusal = registry.probe_permit("fs:one:1", &private).err().unwrap();
+        assert!(matches!(
+            refusal.resident_limit,
+            Some(ResidentRefusal::FlowstackUser)
+        ));
+        // Waiting frees nothing: this user has to close an account.
+        assert!(!refusal.transient);
+        assert!(registry.probe_permit("fs:one:2", &private).is_ok());
+        open(&registry, "fs:one:2", "a", 2).await.unwrap();
+        open(&registry, "fs:one:3", "a", 3).await.unwrap();
+        // Rejoining keeps working at the limit, and closing one frees its slot.
+        open(&registry, "fs:one:1", "0", 1).await.unwrap();
+        registry.dispose(&held[0], Disposal::SettingsChanged);
+        open(&registry, "fs:one:1", "again", 1).await.unwrap();
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            open(&registry, "tealstreet", name, 4).await.unwrap();
+        }
     }
 
     #[tokio::test]

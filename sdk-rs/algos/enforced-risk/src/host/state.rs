@@ -94,33 +94,46 @@ const NO_LEGACY_ADOPTION_VENUES: [&str; 7] = [
     "woofi", "kodiakfi", "mode", "what", "woo", "blofin", "bitunix",
 ];
 
-/// TS: AutoStopTradeState (`undefined` is `None` at the call).
+/// TS: AutoStopTradeState (`undefined` is `None` at the call: nothing known, the record stays).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AutoStopTradeState {
     Open,
     Resting,
+    /// Entries work and no position shows, but the side is not proven flat.
+    RestingUnproven,
+    /// Nothing works and no position shows, but the side is not proven flat.
+    IdleUnproven,
     Flat,
 }
 
-/// One symbol's excluded sides (TEAL-600).
+/// A side's mark in `trade.enforcedRiskAutoStopExcluded`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExclusionMark {
+    /// The trader's until it is seen flat (TEAL-600).
+    Excluded,
+    /// Open at turn-on with its balance unread, so not judged yet: nobody's to take over (TEAL-1035).
+    Pending,
+}
+
+/// One symbol's marked sides.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExcludedSides {
-    pub long: bool,
-    pub short: bool,
+    pub long: Option<ExclusionMark>,
+    pub short: Option<ExclusionMark>,
 }
 
 impl ExcludedSides {
-    fn get(&self, side: PositionSide) -> bool {
+    fn get(&self, side: PositionSide) -> Option<ExclusionMark> {
         match side {
             PositionSide::Long => self.long,
             PositionSide::Short => self.short,
         }
     }
 
-    fn set(&mut self, side: PositionSide, value: bool) {
+    fn set(&mut self, side: PositionSide, mark: Option<ExclusionMark>) {
         match side {
-            PositionSide::Long => self.long = value,
-            PositionSide::Short => self.short = value,
+            PositionSide::Long => self.long = mark,
+            PositionSide::Short => self.short = mark,
         }
     }
 }
@@ -171,6 +184,9 @@ pub struct AutoStopState {
     owned: AutoStopOwned,
     frozen: Value,
     excluded: AutoStopExcluded,
+    /// Rust only (TEAL-1039): the marks a resident forgot at flat, which the settings still carry
+    /// until a page saves them. Memory only.
+    seen_flat: AutoStopExcluded,
     own_leg_triggers: BTreeMap<String, OwnLeg>,
     /// TS: besideOwnSince. When a whole stop not known as ours was first seen on WOO beside a
     /// working one of ours.
@@ -291,6 +307,12 @@ pub fn holds_one_whole_stop(exchange_name: &str) -> bool {
 pub fn stop_takes_full_slot(exchange_name: &str, amount: f64, close: bool) -> bool {
     holds_one_whole_stop(exchange_name)
         && (amount == 0.0 || close || ORDERLY_VENUES.contains(&exchange_name))
+}
+
+/// TS: takesWholeStopAlone. Orderly's engine refuses an amount-0 stop sent by itself, so there only
+/// an entry can bring the side its first one.
+pub fn takes_whole_stop_alone(exchange_name: &str) -> bool {
+    !ORDERLY_VENUES.contains(&exchange_name)
 }
 
 /// TS: UNMARKED_SLOT_VENUES. One whole stop per position, listed at size 0 with no `stopScope`
@@ -520,18 +542,22 @@ fn object(value: Option<&Value>) -> Option<&Map<String, Value>> {
     value.and_then(Value::as_object)
 }
 
-/// TS: readExcluded, from stored JSON; a side counts only when it is `true`.
+/// TS: readExcluded, from stored JSON: `true` excludes a side, `'pending'` leaves it unjudged.
 pub fn read_auto_stop_excluded(value: &Value) -> AutoStopExcluded {
     let mut out = AutoStopExcluded::new();
     for (account, symbols) in object(Some(value)).into_iter().flatten() {
         let mut row = BTreeMap::new();
         for (symbol, sides) in object(Some(symbols)).into_iter().flatten() {
-            let flag = |key: &str| sides.get(key) == Some(&Value::Bool(true));
+            let mark = |key: &str| match sides.get(key)? {
+                Value::Bool(true) => Some(ExclusionMark::Excluded),
+                Value::String(text) if text == "pending" => Some(ExclusionMark::Pending),
+                _ => None,
+            };
             row.insert(
                 symbol.clone(),
                 ExcludedSides {
-                    long: flag("long"),
-                    short: flag("short"),
+                    long: mark("long"),
+                    short: mark("short"),
                 },
             );
         }
@@ -556,6 +582,7 @@ impl AutoStopState {
             page: AutoStopOwned::default(),
             frozen,
             excluded: read_auto_stop_excluded(excluded),
+            seen_flat: AutoStopExcluded::new(),
             own_leg_triggers: BTreeMap::new(),
             beside_own_since: BTreeMap::new(),
             placed_again: BTreeMap::new(),
@@ -593,9 +620,26 @@ impl AutoStopState {
         };
     }
 
-    /// The stored exclusions changed (`trade.enforcedRiskAutoStopExcluded`, TEAL-600): replaced whole.
+    /// The stored exclusions changed (`trade.enforcedRiskAutoStopExcluded`, TEAL-600): replaced whole,
+    /// but for a resident's marks seen flat since, which these settings only still carry (TEAL-1039).
+    /// Set `mode` first: off ends every mark, so one that follows is a new turn-on's.
     pub fn set_auto_stop_excluded(&mut self, excluded: &Value) {
         self.excluded = read_auto_stop_excluded(excluded);
+        let seen_flat = std::mem::take(&mut self.seen_flat);
+        if !self.mode.enabled || !self.mode.auto_stop_loss {
+            return;
+        }
+        for (account, symbols) in seen_flat {
+            for (symbol, sides) in symbols {
+                for side in [PositionSide::Long, PositionSide::Short] {
+                    let seen = sides.get(side);
+                    // another mark there, or none, is the settings' newer word
+                    if seen.is_some() && self.exclusion_mark(&account, &symbol, side) == seen {
+                        self.forget_auto_stop_exclusion(&account, &symbol, side);
+                    }
+                }
+            }
+        }
     }
 
     /// The settings' ownership record changed (a profile load): page memory still merges over it.
@@ -901,7 +945,7 @@ impl AutoStopState {
     }
 
     /// TS: isOwnEntry.
-    fn is_own_entry(&self, entry: &Order, account: &str) -> bool {
+    pub(crate) fn is_own_entry(&self, entry: &Order, account: &str) -> bool {
         is_auto_stop_client_order_id(entry.client_order_id.as_deref())
             || recorded_at(&self.owned, OwnedMap::Entries, account, &entry.id).is_some()
     }
@@ -2013,8 +2057,9 @@ impl AutoStopState {
         }
     }
 
-    /// TS: noteAutoStopTrade. Freeze the side's max loss when it opens, forget it when flat.
-    /// TS default: `renew` false.
+    /// TS: noteAutoStopTrade. Freeze the side's max loss when it opens, forget it when flat. On a side
+    /// not proven flat an open trade's record is never touched: its position may only be missing from
+    /// the list (TEAL-633). TS default: `renew` false.
     #[allow(clippy::too_many_arguments)]
     pub fn note_auto_stop_trade(
         &mut self,
@@ -2027,7 +2072,10 @@ impl AutoStopState {
         renew: bool,
     ) {
         let Some(state) = state else { return };
-        if state == AutoStopTradeState::Flat {
+        let resting_record = self.is_resting_record(account, symbol, side);
+        if state == AutoStopTradeState::Flat
+            || (state == AutoStopTradeState::IdleUnproven && resting_record)
+        {
             if self
                 .frozen_side(account, symbol, side)
                 .is_some_and(js_truthy)
@@ -2036,9 +2084,14 @@ impl AutoStopState {
             }
             return;
         }
-        let resting = state == AutoStopTradeState::Resting;
+        if state == AutoStopTradeState::IdleUnproven {
+            return;
+        }
+        let resting = state != AutoStopTradeState::Open;
         let held = frozen_max_loss_for(Some(&self.frozen), account, symbol, side, current);
-        let resting_record = self.is_resting_record(account, symbol, side);
+        if state == AutoStopTradeState::RestingUnproven && held.is_some() && !resting_record {
+            return;
+        }
         if held.is_some() && resting_record == resting && !renew {
             return;
         }
@@ -2061,25 +2114,33 @@ impl AutoStopState {
         self.patch_frozen(account, symbol, side, Some(Value::Object(record)));
     }
 
-    /// TS: forgetFrozenMaxLossBeyond.
-    pub fn forget_frozen_max_loss_beyond(&mut self, account: &str, live: &BTreeSet<String>) {
+    /// TS: forgetFrozenMaxLossBeyond. `keeps` names a side whose record stays: an opening on its way.
+    /// Unless positions are proven complete only resting records go: an open trade may just not show.
+    pub fn forget_frozen_max_loss_beyond(
+        &mut self,
+        account: &str,
+        live: &BTreeSet<String>,
+        positions_proven: bool,
+        keeps: &dyn Fn(&str, PositionSide) -> bool,
+    ) {
         let Some(row) = object(object(Some(&self.frozen)).and_then(|all| all.get(account))) else {
             return;
         };
-        if row.keys().all(|symbol| live.contains(symbol)) {
-            return;
-        }
-        let kept: Map<String, Value> = row
-            .iter()
-            .filter(|(symbol, _)| live.contains(*symbol))
-            .map(|(symbol, value)| (symbol.clone(), value.clone()))
+        let beyond: Vec<String> = row
+            .keys()
+            .filter(|symbol| !live.contains(*symbol))
+            .cloned()
             .collect();
-        let mut all = self.frozen.as_object().cloned().unwrap_or_default();
-        all.remove(account);
-        if !kept.is_empty() {
-            all.insert(account.to_owned(), Value::Object(kept));
+        for symbol in beyond {
+            for side in [PositionSide::Long, PositionSide::Short] {
+                if self.frozen_side(account, &symbol, side).is_some()
+                    && (positions_proven || self.is_resting_record(account, &symbol, side))
+                    && !keeps(&symbol, side)
+                {
+                    self.patch_frozen(account, &symbol, side, None);
+                }
+            }
         }
-        self.frozen = Value::Object(all);
     }
 
     /// TS: forgetFrozenMaxLoss.
@@ -2091,10 +2152,28 @@ impl AutoStopState {
 
     /// TS: isAutoStopExcluded.
     pub fn is_auto_stop_excluded(&self, account: &str, symbol: &str, side: PositionSide) -> bool {
-        self.excluded
-            .get(account)
-            .and_then(|row| row.get(symbol))
-            .is_some_and(|sides| sides.get(side))
+        self.exclusion_mark(account, symbol, side) == Some(ExclusionMark::Excluded)
+    }
+
+    /// TS: isAutoStopExclusionPending. Only the page judges the side; its verdict arrives in the
+    /// settings.
+    pub fn is_auto_stop_exclusion_pending(
+        &self,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+    ) -> bool {
+        self.exclusion_mark(account, symbol, side) == Some(ExclusionMark::Pending)
+    }
+
+    /// TS: markOf.
+    pub fn exclusion_mark(
+        &self,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+    ) -> Option<ExclusionMark> {
+        self.excluded.get(account)?.get(symbol)?.get(side)
     }
 
     /// TS: autoStopExcludedSymbols. Sorted, where TS keeps insertion order.
@@ -2105,7 +2184,7 @@ impl AutoStopState {
             .unwrap_or_default()
     }
 
-    /// TS: setAutoStopExclusions. Returns the sides not already marked.
+    /// TS: setAutoStopExclusions. Returns the sides not already excluded; one replaces a pending mark.
     pub fn set_auto_stop_exclusions(&mut self, exclusions: &[SideRef]) -> Vec<SideRef> {
         let mut next = if self.mode.auto_stop_loss {
             self.excluded.clone()
@@ -2116,26 +2195,35 @@ impl AutoStopState {
         for exclusion in exclusions {
             let row = next.entry(exclusion.account.clone()).or_default();
             let sides = row.entry(exclusion.symbol.clone()).or_default();
-            if sides.get(exclusion.side) {
+            if sides.get(exclusion.side) == Some(ExclusionMark::Excluded) {
                 continue;
             }
-            sides.set(exclusion.side, true);
+            sides.set(exclusion.side, Some(ExclusionMark::Excluded));
             added.push(exclusion.clone());
         }
         self.excluded = next;
         added
     }
 
-    /// TS: forgetAutoStopExclusion.
+    /// TS: forgetAutoStopExclusion, for either mark.
     pub fn forget_auto_stop_exclusion(&mut self, account: &str, symbol: &str, side: PositionSide) {
-        if !self.is_auto_stop_excluded(account, symbol, side) {
+        let mark = self.exclusion_mark(account, symbol, side);
+        if mark.is_none() {
             return;
+        }
+        if self.resident {
+            self.seen_flat
+                .entry(account.to_owned())
+                .or_default()
+                .entry(symbol.to_owned())
+                .or_default()
+                .set(side, mark);
         }
         let Some(row) = self.excluded.get_mut(account) else {
             return;
         };
         if let Some(sides) = row.get_mut(symbol) {
-            sides.set(side, false);
+            sides.set(side, None);
             if *sides == ExcludedSides::default() {
                 row.remove(symbol);
             }

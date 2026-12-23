@@ -64,6 +64,10 @@ ENFORCED_RISK_PARITY_SCALE=4                              # more cases per famil
 ENFORCED_RISK_PARITY_SEED=1                               # another draw (default 657)
 ```
 
+The oracle also reruns every case whose book has `autoStopLoss` without it
+(`parity/autoStopInvariance.ts`, TEAL-615) and fails if more than the wording
+changed, or if a flagged answer offers `addStopAt` or asks the trader for a stop.
+
 When a divergence comes from an input no host can produce, fix the generator
 and say why in a comment there. Never loosen the comparison.
 
@@ -106,6 +110,34 @@ needs this crate imported there first, so it lands after the import (TEAL-657).
 
 `host/*_tests.rs` are functional tests ported from the web suites, each naming the TS test it comes from.
 
+### An opening is not held for its stop (TEAL-1049)
+
+`decide_enforced_risk_opening` judges a send and a preview alike, on the book with Auto SL's stops where
+they go once the order is sent, moved yet or not. A side whose first stop has not shown yet counts it as still
+to come, except where the venue's engine places none by itself (Orderly), where the trader's whole stop
+holds the slot, or while a stop's owner is unknown.
+
+A move that fails is the maintainer's to finish: it warns and emits `Event::RetryAfter`, 2 s after the first
+failure and doubling to 60 s, which a host keeps on a timer of its own: the side's other recheck can be 180 s away, and must neither hold a
+retry back nor be lost to it. A refused first stop asks for one too, as
+on the web: that pass sends nothing, since the refusal has its own backoff. The wait ends with the trade: a side seen to open or close, or a symbol with
+nothing left on it, starts over from 2 s and emits `Event::CancelRetry`. A replacement with
+no answer warns `auto_move_unanswered` and keeps the warning until the stop rests or the side is flat.
+
+An add that needs a resting entry's attached stop moved is refused where no pass can move it (TEAL-1004), since the
+order would be out before its stop could follow. `venues::attached_stop_held_by` is script-api-core's `attachedStopHeldBy`, which
+carries each venue's reason; the `venues` and `web.attachedStopVenues` parity families fail if a copy differs.
+The reason is the venue's only where the same order goes through once those stops could move. The web applies it to a
+send no row shows yet as well, and to an order with the trader's own stop; both rest on the unported parts below.
+
+**Nothing calls `decide_enforced_risk_opening` yet.** Not ported, because they rest on the web page's own memory or I/O and no host of this crate sends openings:
+deciding on the stop where it rests after a failed move (`isStopMoveFailed`, `autoMoveStuck`), a first stop held
+back (`isFirstStopHeldBack`), the page's sends that no row shows yet (`isAutoStopSend`), an order with the
+trader's own stop (`autoStopFollows`), the 15 s answer deadline, the orders read after an unknown answer, and
+the hand-over to another session. A host that sends openings on this decision needs the first four. The first matters most:
+without it, every add after a failed or timed-out move is judged as if the stop had moved, so several adds
+together can risk many times the max loss.
+
 Host messages are `host::messages::RuntimeMessage`: the web's `trade.enforced-risk-runtime-*` key, its
 params, and the English default, so a host translates them as the web does today.
 
@@ -133,7 +165,8 @@ existing diagnostic path. No host builds them.
   filled) and `warning`. Stops are observed only on a loaded, current order list: one still
   loading or stale records nothing.
 - **Unprotected windows.** An open side with no working standalone loss stop starts a window with
-  its reason: the core's, `placementRejected`, `moveFailed`, `awaitingConfirmation` or `placing`.
+  its reason: the core's, `placementRejected`, `moveFailed`, `awaitingConfirmation`, `placing` or
+  `balanceUnread`.
   It ends with `stopLive`, `flat`, `inactive`, `excluded` or `handedOver`. A window still open after
   `UNPROTECTED_REPORT_AFTER_MS` (20 s) is recorded `overdue` once per episode, carrying its decision
   and the last venue error. The crate has no clock: the host calls
@@ -193,6 +226,22 @@ clamps to the floor. An add that fits its max loss at the floor, but whose
 floor lies past the liquidation buffer, answers `liquidation` and is not sized
 down. An add too large for its max loss at the floor is a `noFit` first and is
 capped as usual.
+
+### A resting entry's max loss
+
+While only entries rest on a side, their own stops keep the max loss the entry was placed at; a balance
+move never amends them (TEAL-633). The rule and its cases are the web's (NX `apps/web/src/order/CLAUDE.md`):
+a side not proven flat freezes too without touching an open trade's record, a percentage max loss is read
+without the walk when the walk cannot price the entries, and an opening the live book holds, in its
+`extra_entries` or its own rows, counts as an entry until the venue's list shows it.
+`host/flat_side_tests.rs` holds the cases; the web parity never moves the balance or drops
+`positionsComplete`, so it does not.
+
+The wait on an out-of-date order list is the web's (`staleOrdersWaited`): 15 s, counted apart while the
+private connection is up and down, and started over once by an outage that long or by a drop after a
+steady minute. The host tells the connection with `note_connection`; without it the wait runs on the
+clock alone. A host that runs no round on every frame runs one when the wait ends
+(`stale_orders_wait_ends`).
 
 ### Auto SL resize amounts
 

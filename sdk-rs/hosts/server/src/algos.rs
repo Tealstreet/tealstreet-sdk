@@ -5,7 +5,7 @@ use safe_cex_algos::{AccountPort, AlgoCx, AlgoStore, Change, CommandFuture, Regi
 use safe_cex_chaser::ActiveChaser;
 use safe_cex_engine::engine::{Command, CommandId, Fill, VenueAction};
 use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, VenueError};
-use safe_cex_engine::model::OrderStatus;
+use safe_cex_engine::model::{OrderStatus, OrderType};
 use safe_cex_native::{AccountHandle, Outgoing};
 use serde_json::Value;
 use std::cell::{Cell, Ref, RefCell};
@@ -927,6 +927,38 @@ struct GuardedActionPort {
     keep_partial_effects: bool,
 }
 
+/// Whether a cancel only removes risk, so it may still go out after the nuke's limit. One of
+/// an order that can only reduce a position does not, until that position is confirmed closed.
+fn cancel_removes_risk(store: &AlgoStore, command: &Command, reduces: Option<&str>) -> bool {
+    let ids: Vec<&str> = match command {
+        Command::CancelOrders { ids, .. } => ids.iter().map(String::as_str).collect(),
+        Command::CancelOrdersWithSymbols { orders, .. } => {
+            orders.iter().map(|order| order.id.as_str()).collect()
+        }
+        _ => return false,
+    };
+    let closed = |symbol: &str| {
+        store
+            .loaded
+            .as_ref()
+            .is_some_and(|loaded| loaded.positions && loaded.positions_complete)
+            && !store
+                .positions
+                .iter()
+                .any(|row| row.symbol == symbol && (row.contracts != 0. || row.notional != 0.))
+    };
+    reduces.is_none_or(closed)
+        && ids.iter().filter_map(|id| store.order(id)).all(|order| {
+            let protects = order.reduce_only
+                || order.close == Some(true)
+                || matches!(
+                    order.kind,
+                    OrderType::StopLoss | OrderType::TakeProfit | OrderType::TrailingStopLoss
+                );
+            !protects || closed(&order.symbol)
+        })
+}
+
 impl AccountPort for GuardedActionPort {
     fn store(&self) -> Ref<'_, AlgoStore> {
         self.port.store()
@@ -950,6 +982,27 @@ impl AccountPort for GuardedActionPort {
             None,
             Some(Arc::new(move || guard.check())),
         )
+    }
+    fn cancel_own_orders(&self, command: Command, reduces: Option<&str>) -> CommandFuture {
+        let removes_risk = cancel_removes_risk(&self.port.store.borrow(), &command, reduces);
+        let checked = if removes_risk {
+            self.guard.check_cleanup()
+        } else {
+            self.guard.check()
+        };
+        if let Err(message) = checked {
+            // Nothing left this server, so a later try may still be allowed.
+            return Box::pin(
+                async move { Err(VenueError::new(message).outcome(Outcome::NotSent)) },
+            );
+        }
+        let guard = self.guard.clone();
+        let fence: safe_cex_native::CommandFence = if removes_risk {
+            Arc::new(move || guard.check_cleanup())
+        } else {
+            Arc::new(move || guard.check())
+        };
+        self.port.dispatch_command(command, true, None, Some(fence))
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         self.port.capabilities()
@@ -1936,10 +1989,15 @@ pub(crate) async fn run_with_identity(
             resident_stopped.clone(),
             resident_marker(&port),
             {
+                use safe_cex_enforced_risk::host::maintainer::Connection;
                 let handle = handle.clone();
                 Box::new(move || {
                     let now = crate::accounts::now_ms();
-                    handle.socket_health().summary(now).private_initialized
+                    let summary = handle.socket_health().summary(now);
+                    Connection {
+                        connected: summary.private_initialized,
+                        closes: summary.private.close_count_total.into(),
+                    }
                 })
             },
         );
@@ -2340,6 +2398,13 @@ pub(crate) async fn run_with_identity(
                     let (port, name, who) = (port.clone(), name.clone(), who.clone());
                     let action_started = action.is_some();
                     let settle = move |outcome: Result<Value, Value>| {
+                        // A typed receipt has no place for a warning, so algo orders that may
+                        // still be open leave stopping the algos unconfirmed.
+                        let outcome = match outcome {
+                            Ok(done) if action.is_some() && mode == "algos" && done["warning"].is_string() =>
+                                Err(serde_json::json!({"message": done["warning"], "outcome": "unknown"})),
+                            outcome => outcome,
+                        };
                         let audit = match &outcome {
                             Ok(_) => Value::from("ok"),
                             Err(error) => error["message"].clone(),
@@ -2673,6 +2738,10 @@ fn error_kind(kind: &str) -> Option<ErrorKind> {
     })
 }
 
+#[cfg(test)]
+#[path = "nuke_cleanup_tests.rs"]
+mod nuke_cleanup_tests;
+
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #[cfg(test)]
 mod tests {
@@ -2766,7 +2835,10 @@ mod tests {
                         Box::new(|_| {}),
                         Rc::new(Cell::new(false)),
                         resident_marker(&port),
-                        Box::new(|| true),
+                        Box::new(|| safe_cex_enforced_risk::host::maintainer::Connection {
+                            connected: true,
+                            closes: 0,
+                        }),
                     );
                     let (tx, rx) = mpsc::unbounded_channel();
                     tokio::task::spawn_local(resident.run(rx));
