@@ -1049,14 +1049,7 @@ impl AccountPort for Port {
         id
     }
     fn command(&self, command: Command) -> CommandFuture {
-        let settle = self.own_orders.watch(&command);
-        let authority = self.stop_cancel_authority(&command);
-        let sent = self.dispatch_command(command, false, authority, None);
-        Box::pin(async move {
-            let result = sent.await;
-            settle.settled(&result);
-            result
-        })
+        self.dispatch_command(command, false, None, None)
     }
     fn command_with_authority(
         &self,
@@ -1100,20 +1093,6 @@ impl AccountPort for Port {
 }
 
 impl Port {
-    /// Marks an algo's cancel of its own order, the only work a released page still signs.
-    fn stop_cancel_authority(
-        &self,
-        command: &Command,
-    ) -> Option<safe_cex_engine::CommandAuthority> {
-        (stop::cancels_own_orders(command) && self.page_signs && self.handle.fences_commands())
-            .then(|| {
-                Arc::new(|| {
-                    Some(Box::new(safe_cex_remote_signer::StopCancel)
-                        as safe_cex_engine::AuthorityGuard)
-                }) as safe_cex_engine::CommandAuthority
-            })
-    }
-
     /// A command over the account handle; `authority` fences every request it owns (TEAL-872)
     /// and `fence` stops its unsent writes at the caller's deadline (TEAL-930).
     fn dispatch_command(
@@ -1925,16 +1904,17 @@ pub(crate) async fn run_with_identity(
     let scope = Scope::new();
     let cx = AlgoCx::new(port.clone(), scope.clone());
     // Chase and TWAP placements are server-initiated; exec and nuke keep `cx`.
-    let tapped = |algo| match &tap {
-        Some(tap) => AlgoCx::new(
-            Rc::new(crate::algo_notify::RejectTap {
-                port: port.clone(),
+    let own_orders = Rc::new(stop::OwnOrdersPort(port.clone()));
+    let tapped = |algo| {
+        let port: Rc<dyn AccountPort> = match &tap {
+            Some(tap) => Rc::new(crate::algo_notify::RejectTap {
+                port: own_orders.clone(),
                 tap: tap.clone(),
                 algo,
             }),
-            scope.clone(),
-        ),
-        None => cx.clone(),
+            None => own_orders.clone(),
+        };
+        AlgoCx::new(port, scope.clone())
     };
     let chasers = safe_cex_chaser::ChaserFactory::new(tapped(crate::host_notify::Algo::Chase));
     let book = chasers.book();
@@ -2581,6 +2561,9 @@ pub(crate) async fn run_with_identity(
     let settling = async {
         twap.placements_settled().await;
         book.shutdown(reason).await;
+        if leaving.is_some() {
+            port.own_orders.cancels_answered().await;
+        }
     };
     // The main loop has ended, so the cancels' answers and the rows they close
     // must still be read here, or every drain waits out its deadline.
@@ -3151,6 +3134,30 @@ mod tests {
                     Arc::new(|| Some(Box::new(()) as safe_cex_engine::AuthorityGuard));
                 drop(port.dispatch_command(place(4), false, Some(own), None));
                 assert!(told.try_recv().is_err(), "the resident's own write");
+                account.handle.dispose();
+            })
+            .await;
+    }
+
+    /// TEAL-1102: EXEC trades through the plain port, whose cancels can name the user's orders.
+    #[tokio::test(flavor = "current_thread")]
+    async fn only_a_chase_or_twap_command_counts_as_its_own_order() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (account, _inbox) = test_account();
+                let port = Rc::new(test_port(&account));
+                let place = || Command::PlaceOrders {
+                    command: 1,
+                    orders: vec![
+                        serde_json::from_value(json!({"symbol":"BTCUSDT","type":"limit","side":"sell","amount":0.001,"price":70000.0}))
+                            .unwrap(),
+                    ],
+                };
+                let exec = port.command(place());
+                assert!(port.own_orders.left(&port.store()).is_empty());
+                let chase = stop::OwnOrdersPort(port.clone()).command(place());
+                assert_eq!(port.own_orders.left(&port.store()).len(), 1);
+                drop((exec, chase));
                 account.handle.dispose();
             })
             .await;

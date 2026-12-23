@@ -810,12 +810,14 @@ with `signStop: true` (TEAL-1102). It gets exactly one answer,
 - `held`: another holder keeps the account, and its algos keep running.
 - `stopped`: the last holder left and the algos have stopped. `open` lists their orders
   with no confirmed cancel as `{symbol, side, orderId?}`; without `orderId` the
-  placement itself was never confirmed.
-- `unknown`: the stop ended without a result.
+  placement itself was never confirmed (its answer was lost within the last 60 s). A
+  cancel is confirmed when the venue accepts it; the server does not wait for the
+  order's own end, so a fill that beats an accepted cancel is not listed.
+- `unknown`: the stop ended without a result, or the algo host was already gone.
 
 Between the two, for at most the algo shutdown deadline (10 s), `SignerLink::begin_stop`
-signs only over that socket and only a cancel an algo sends for its own order. The algo
-port marks such a command with a `StopCancel` authority, which `sign_under` reads from
+signs only over that socket and only a cancel a chase or TWAP sends for its own order;
+EXEC, whose cancels can name the user's orders, gets none. `OwnOrdersPort` marks such a command with a `StopCancel` authority, which `sign_under` reads from
 the engine's signing lease; its `sign-req` carries `stopCancel: true`. Everything else
 the account asks for fails as suspended and is never sent. A venue that does not fence
 command writes, or a write signed outside the lease, therefore gets no signature and is

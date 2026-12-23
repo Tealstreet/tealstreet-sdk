@@ -769,11 +769,12 @@ rebuild) are unchanged, and COSIGNED disposal was already holder-counted.
 **A COSIGNED page that removes an account can sign the stop's cancels (TEAL-1102).**
 `dispose` with `signStop` hands `release_page` a `LeavingPage`; only the last holder's
 release stops the algos, and it answers once with `account:stopped`. Until the algos
-have stopped, at most 10 s, the link signs only commands the algo `Port` marked
-`StopCancel`: cancels by id of orders its own algos placed. Never widen
-`cancels_own_orders` to an account- or symbol-wide cancel, which would reach orders the
-user placed. `algo_stop.rs` reports every such order without a confirmed cancel, also on
-venues that do not fence command writes, which get no signatures. Contract: DESIGN.md.
+have stopped, at most 10 s, the link signs only commands `OwnOrdersPort` marked
+`StopCancel`: cancels by id from a chase or TWAP, which cancel only orders they placed.
+Never give EXEC that port, nor widen `cancels_by_id` to an account- or symbol-wide
+cancel: both reach orders the user placed. `algo_stop.rs` reports every such order
+without an accepted cancel, also on venues that do not fence command writes, which get
+no signatures, and a placement whose answer was lost in the last 60 s. Contract: DESIGN.md.
 
 ## Host notifications (AGT-37)
 

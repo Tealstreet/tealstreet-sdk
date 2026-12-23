@@ -3748,7 +3748,10 @@ impl Registry {
                 link.mark_unavailable();
             }
             account.handle.dispose();
-            if let Some(page) = account.running.take_leaving() {
+            // Dropped instead when an algo host died: its orders are unknown.
+            if let Some(page) = account.running.take_leaving()
+                && account.algos.is_none()
+            {
                 page.stopped(Vec::new());
             }
         }
