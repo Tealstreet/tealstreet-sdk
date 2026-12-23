@@ -2951,7 +2951,7 @@ const RESTING: [OrderStatus; 4] = [
 // TEAL-1076: an entry's stop is never the position's, whatever the entry is doing
 #[test]
 fn a_side_gets_its_own_stop_beside_a_resting_entrys() {
-    for exchange in ["hyperliquid", "kucoin", "bitrue"] {
+    for exchange in ["hyperliquid", "kucoin", "bitrue", "coinbase"] {
         for status in RESTING {
             let mut world = World::new();
             world.exchange = exchange.into();

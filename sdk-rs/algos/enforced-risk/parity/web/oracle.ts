@@ -592,6 +592,8 @@ const FAMILIES: Record<string, Family> = {
   'web.maintainer': { cases: 400, run: (rng) => maintainerCase(rng, MAINTAINER_VENUES) },
   // the same maintainer, drawn around an entry that rests, fills in parts or goes, beside the side's own stop (TEAL-1076)
   'web.restingEntryStop': { cases: 160, run: (rng) => maintainerCase(rng, ENTRY_STOP_VENUES, ENTRY_KINDS) },
+  // Coinbase's first stop beside one resting entry's: how the web moves or resizes a stop there is not ported (TEAL-1074)
+  'web.coinbaseEntryStop': { cases: 60, run: (rng) => maintainerCase(rng, ['coinbase'], COINBASE_KINDS) },
 };
 
 // --- the maintainer: seeded events on a clock ----------------------------------------------------------------
@@ -628,6 +630,7 @@ const KINDS = [
   'putBack',
 ];
 const ENTRY_KINDS = ['frame', 'entry', 'entryStatus', 'partFill', 'fill', 'cancelEntry', 'move', 'resize'];
+const COINBASE_KINDS = ['frame', 'entryStatus'];
 
 /** Seeded events of `kinds` on one of `venues`; the resting-entry family always starts with an entry. */
 const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readonly string[] = KINDS) => {
@@ -790,7 +793,7 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
 
   // the side's first stops, around the price the core gives it now
   const price0 = priced();
-  const first = rng.int(0, 3);
+  const first = kinds === COINBASE_KINDS ? 0 : rng.int(0, 3);
   for (let i = 0; i < first; i += 1) {
     const own = rng.chance(0.7);
     engine.store.orders.push(
@@ -948,7 +951,7 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
   };
   const steps = rng.int(4, 10);
   for (let i = 0; i < steps; i += 1) {
-    const kind = i > 0 ? rng.pick(kinds) : kinds === ENTRY_KINDS ? 'entry' : 'frame';
+    const kind = i > 0 ? rng.pick(kinds) : kinds === KINDS ? 'frame' : 'entry';
     leg = undefined;
     entries = undefined;
     mutate(kind);
