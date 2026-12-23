@@ -2213,11 +2213,6 @@ impl BybitLinear {
         if self.account.orders.is_some() {
             return;
         }
-        // An earlier read that was dropped leaves labels to correct on rows never stored.
-        let store = &cx.store;
-        self.account
-            .unpriced_tpsl
-            .retain(|id| store.order(id).is_some());
         self.account.orders_generation += 1;
         let generation = self.account.orders_generation;
         let coins = self.settle_coins();
@@ -4055,6 +4050,12 @@ impl BybitLinear {
                 }
             }
         }
+        // A dropped read leaves IDs of rows never stored. Only here is no listed row still
+        // waiting to be stored: a follow-up read has already started, but not answered.
+        let store = &cx.store;
+        self.account
+            .unpriced_tpsl
+            .retain(|id| store.order(id).is_some());
         self.orders_loaded.insert(self.category);
         if self
             .required_categories()

@@ -732,16 +732,22 @@ fn a_symbol_wanted_again_before_its_unsubscribe_went_out_gets_a_new_snapshot() {
 
 #[test]
 fn a_spot_stop_whose_first_tick_beats_its_order_read_is_still_retyped() {
-    spot_stop_retyped_around_its_order_read(&["SOLUSDT"], &[]);
+    spot_stop_retyped_around_its_order_read(&["SOLUSDT"], false, &[]);
 }
 
 /// Another market's first tick must not use up a correction whose row is still being read.
 #[test]
 fn a_spot_stop_still_being_read_keeps_its_correction_when_another_market_ticks() {
-    spot_stop_retyped_around_its_order_read(&["ETHUSDT"], &["SOLUSDT"]);
+    spot_stop_retyped_around_its_order_read(&["ETHUSDT"], false, &["SOLUSDT"]);
 }
 
-fn spot_stop_retyped_around_its_order_read(during: &[&str], after: &[&str]) {
+/// The next read starts before this one's rows are stored, and must not drop the correction.
+#[test]
+fn a_spot_stop_keeps_its_correction_when_another_order_read_follows() {
+    spot_stop_retyped_around_its_order_read(&[], true, &["SOLUSDT"]);
+}
+
+fn spot_stop_retyped_around_its_order_read(during: &[&str], follow_up: bool, after: &[&str]) {
     let v = Variant::Spot;
     let mut h = ready(v, Some(symbols(&["SOLUSDT".into(), "ETHUSDT".into()])));
     let row = r#"{"symbol":"SOLUSDT","orderId":"stop","orderStatus":"Untriggered","orderType":"Market","stopOrderType":"tpslOrder","side":"Sell","price":"0","triggerPrice":"3050","qty":"0.1","cumExecQty":"0","leavesQty":"0.1","createdTime":"1","updatedTime":"1"}"#;
@@ -755,9 +761,14 @@ fn spot_stop_retyped_around_its_order_read(during: &[&str], after: &[&str]) {
     for symbol in during {
         snapshot(&mut h, v, symbol, "3100");
     }
-    while h.has_request("/v5/order/realtime") {
-        h.respond("/v5/order/realtime", 200, &page("", ""));
+    if follow_up {
+        h.command(Command::Venue {
+            command: 50,
+            action: VenueAction::RefreshOrders { symbols: None },
+        });
     }
+    h.respond("/v5/order/realtime", 200, &page("", ""));
+    assert_eq!(h.has_request("/v5/order/realtime"), follow_up);
     for symbol in after {
         snapshot(&mut h, v, symbol, "3100");
     }
