@@ -96,6 +96,7 @@ fn owns_only_tagged_stops() {
         extra: Some(OrderExtra {
             stop_scope: Some(crate::types::OrderStopScope::Standalone),
             conditional_order_price: None,
+            filled_in_placement_units: None,
         }),
         ..attached
     };
@@ -110,6 +111,7 @@ fn a_marked_stop_is_not_read_as_an_entrys_leg() {
         extra: Some(OrderExtra {
             stop_scope: scope,
             conditional_order_price: None,
+            filled_in_placement_units: None,
         }),
         ..untagged(stop("stop", 59_000.0))
     };
@@ -139,6 +141,7 @@ fn keeps_the_same_whole_stop_on_every_device() {
         extra: Some(OrderExtra {
             stop_scope: Some(crate::types::OrderStopScope::Position),
             conditional_order_price: None,
+            filled_in_placement_units: None,
         }),
         ..numbered("z")
     };
@@ -404,6 +407,7 @@ fn hands_the_slot_to_the_trader_by_id_on_their_account_only() {
         extra: Some(OrderExtra {
             stop_scope: Some(crate::types::OrderStopScope::Position),
             conditional_order_price: None,
+            filled_in_placement_units: None,
         }),
         ..untagged(stop("full", 59_000.0))
     };
@@ -557,6 +561,7 @@ fn owns_a_legs_partial_only_on_its_own_account() {
         extra: Some(OrderExtra {
             stop_scope: Some(crate::types::OrderStopScope::Position),
             conditional_order_price: None,
+            filled_in_placement_units: None,
         }),
         amount: 0.001,
         remaining: 0.001,
@@ -1077,6 +1082,7 @@ fn orderly_owns_a_stop_under_an_own_entrys_group() {
         extra: Some(OrderExtra {
             stop_scope: Some(crate::types::OrderStopScope::Standalone),
             conditional_order_price: None,
+            filled_in_placement_units: None,
         }),
         ..bitunix_slot("s1", 58_000.0)
     });

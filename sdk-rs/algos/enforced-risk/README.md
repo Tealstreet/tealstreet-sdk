@@ -196,13 +196,14 @@ capped as usual.
 
 ### Auto SL resize amounts
 
-`host::maintainer::placement_amount_of` converts a sized stop's native target back to the amount
-its amend sends. On KuCoin Futures that amount is the replacement's total contracts, so the
-order's filled contracts (`filled / contract_size`, as the venue's replacement subtracts them) are
-added back. A stop with fills and no known multiplier refuses the resize (TEAL-866). The web's
-`placementAmountOf` can still convert there from `filledInPlacementUnits`, which the crate's
-`Order` does not carry. Every other venue scales by the row's own native ratio.
+`host::maintainer::placement_amount_of` turns the native size a stop should have into the amount
+its amend sends. On every venue that amount is the order's new native total, fills included, so the
+native fills are added to the size wanted. It is never scaled by the row's `remaining`, which is
+base on contract-sized venues: that sent Coinbase a base amount where it reads contracts (TEAL-866).
 
-KuCoin auto stops are Whole today, so the maintainer never computes this amount for KuCoin. If
-they become Sized, the venue's protective preflight still refuses to replace a partly filled stop
-before cancelling it; this keeps the amount right for the stops it does replace.
+Fills come from the venue's native count (`filled_in_placement_units`), else from `amount` less the
+native leaves, else from `filled` on a row with no native fields. A stop whose fills cannot be read
+refuses the resize. The web's `placementAmountOf` follows the same rule.
+
+`every_sized_venue_resizes_by_native_total` runs every venue with sized auto stops through a pass,
+each with rows in the form its engine writes; a new sized venue must be added to its table.
