@@ -143,25 +143,6 @@ pub(crate) enum LegState {
 }
 
 impl ClearCheck {
-    fn of(body: &str) -> Option<Self> {
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Clear {
-            symbol: String,
-            order_id: String,
-            stop_loss: Option<String>,
-        }
-        let clear: Clear = serde_json::from_str(body).ok()?;
-        Some(Self {
-            parent: clear.order_id,
-            symbol: clear.symbol,
-            stop_loss: clear.stop_loss.is_some(),
-            elements: Vec::new(),
-            effects: Vec::new(),
-            read: ClearRead::Owed,
-        })
-    }
-
     /// The failure this clear's read leaves, or nothing once the leg is proved gone.
     fn unconfirmed(&self) -> Option<VenueError> {
         let leg = if self.stop_loss {
@@ -193,33 +174,14 @@ pub(crate) fn attached_leg_state(
     symbol: &str,
     stop_loss: bool,
 ) -> LegState {
-    #[derive(serde::Deserialize)]
-    struct Page {
-        list: Vec<Row>,
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Row {
-        order_id: String,
-        symbol: String,
-        order_status: String,
-        stop_loss: Option<String>,
-        take_profit: Option<String>,
-    }
-    let Ok(Answer::Success {
-        result: Some(raw), ..
-    }) = ack::answer(body)
-    else {
+    let Ok(page) = serde_json::from_str::<crate::hyro::Page>(body) else {
         return LegState::Unproven;
     };
-    let Ok(Page { list }) = serde_json::from_str(raw.get()) else {
-        return LegState::Unproven;
-    };
-    let [row] = list.as_slice() else {
+    let ([row], Some(0)) = (page.result.list.as_slice(), page.ret_code) else {
         return LegState::Unproven;
     };
     let open = matches!(
-        row.order_status.as_str(),
+        &*row.order_status,
         "New" | "PartiallyFilled" | "Untriggered" | "Created" | "Active"
     );
     if row.order_id != parent || row.symbol != symbol || !open {
@@ -348,40 +310,54 @@ impl Run {
                 .all(|clear| matches!(clear.read, ClearRead::Landed(_)))
     }
 
+    /// What a read proved of one leg: applied, or this unknown.
+    fn record_read(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        id: CommandId,
+        elements: &[usize],
+        effects: &[write_plan::EffectTarget],
+        error: Option<&VenueError>,
+    ) {
+        let Some(journal) = &mut self.writes else {
+            return;
+        };
+        let recorded = match error {
+            None => write_plan::record_rows(
+                journal,
+                elements,
+                effects
+                    .iter()
+                    .map(write_plan::EffectTarget::applied)
+                    .collect(),
+            ),
+            Some(error) => write_plan::record_failure(journal, elements, error.clone()),
+        };
+        if let Err(error) = recorded {
+            cx.command_error(id, format!("Bybit outcome recording unavailable: {error}"));
+        }
+    }
+
+    fn report_unknown(&self, cx: &mut Cx<'_, Pending>, id: CommandId, error: &VenueError) {
+        let _ = cx.inherit_plan_uncertainty(&self.plan);
+        cx.command_error(id, error.message.clone());
+        cx.event(
+            safe_cex_engine::Level::Warn,
+            "order.outcome_unknown",
+            &error.message,
+            vec![("command", id.into()), ("outcome", "unknown".into())],
+        );
+    }
+
     /// Each clear its read proved is done; the rest leave the command unknown.
     fn settle_clears(&mut self, cx: &mut Cx<'_, Pending>, id: CommandId) {
         for clear in std::mem::take(&mut self.clears) {
             let error = clear.unconfirmed();
-            if let Some(journal) = &mut self.writes {
-                let recorded = match &error {
-                    None => write_plan::record_rows(
-                        journal,
-                        &clear.elements,
-                        clear
-                            .effects
-                            .iter()
-                            .map(write_plan::EffectTarget::applied)
-                            .collect(),
-                    ),
-                    Some(error) => {
-                        write_plan::record_failure(journal, &clear.elements, error.clone())
-                    }
-                };
-                if let Err(error) = recorded {
-                    cx.command_error(id, format!("Bybit outcome recording unavailable: {error}"));
-                }
-            }
+            self.record_read(cx, id, &clear.elements, &clear.effects, error.as_ref());
             let Some(error) = error else {
                 continue;
             };
-            let _ = cx.inherit_plan_uncertainty(&self.plan);
-            cx.command_error(id, error.message.clone());
-            cx.event(
-                safe_cex_engine::Level::Warn,
-                "order.outcome_unknown",
-                &error.message,
-                vec![("command", id.into()), ("outcome", "unknown".into())],
-            );
+            self.report_unknown(cx, id, &error);
             if self
                 .error
                 .as_ref()
@@ -772,7 +748,7 @@ impl BybitLinear {
                 Call::TradingStop => LegIntent::Setting,
                 Call::Amend if amend_virtual => LegIntent::Setting,
                 Call::PartialStop { .. } | Call::RestorePartialStop { .. } => LegIntent::Setting,
-                Call::CancelPartialStop { .. } | Call::ClearAttachedLeg => {
+                Call::CancelPartialStop { .. } | Call::ClearAttachedLeg { .. } => {
                     LegIntent::ProtectionCancel
                 }
                 _ => LegIntent::Command,
@@ -1111,7 +1087,7 @@ impl BybitLinear {
         // An amend's ack publishes nothing locally; the census it asks for does (TEAL-226).
         let publishes = !matches!(
             leg.planned.call,
-            Call::Amend | Call::NativePartialStop { .. } | Call::ClearAttachedLeg
+            Call::Amend | Call::NativePartialStop { .. } | Call::ClearAttachedLeg { .. }
         );
         let local = (publishes && self.local_order_lifecycle()).then(|| LocalWrite {
             path: leg.planned.path,
@@ -1770,9 +1746,7 @@ impl BybitLinear {
                     return;
                 }
             }
-            Decision::ClearCheck(mut clear) => {
-                clear.elements.clone_from(&active.leg.elements);
-                clear.effects.clone_from(&active.leg.effects);
+            Decision::ClearCheck(clear) => {
                 run.clears.push(clear);
                 if cx
                     .finish_plan_call(&plan, &active.slot, &active.context)
@@ -2292,37 +2266,11 @@ impl BybitLinear {
                                 matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
                             })
                         });
-                    if let Some(journal) = &mut run.writes {
-                        let recorded = if applied {
-                            write_plan::record_rows(
-                                journal,
-                                &scope.elements,
-                                scope
-                                    .effects
-                                    .iter()
-                                    .map(write_plan::EffectTarget::applied)
-                                    .collect(),
-                            )
-                        } else {
-                            write_plan::record_failure(journal, &scope.elements, error.clone())
-                        };
-                        if let Err(error) = recorded {
-                            cx.command_error(
-                                id,
-                                format!("Bybit outcome recording unavailable: {error}"),
-                            );
-                        }
-                    }
+                    let failure = (!applied).then_some(&error);
+                    run.record_read(cx, id, &scope.elements, &scope.effects, failure);
                 }
                 if unresolved {
-                    let _ = cx.inherit_plan_uncertainty(&run.plan);
-                    cx.command_error(id, error.message.clone());
-                    cx.event(
-                        safe_cex_engine::Level::Warn,
-                        "order.outcome_unknown",
-                        &error.message,
-                        vec![("command", id.into()), ("outcome", "unknown".into())],
-                    );
+                    run.report_unknown(cx, id, &error);
                     run.error = Some(error);
                 }
             }
@@ -2747,15 +2695,22 @@ impl BybitLinear {
         // Bybit says the parent holds no such leg. A read of the parent settles the command
         // (TEAL-1061), and only the order census may move the row (TEAL-1054).
         if code == 10001
-            && matches!(planned.call, Call::ClearAttachedLeg)
+            && let Call::ClearAttachedLeg {
+                symbol,
+                parent,
+                stop_loss,
+            } = &planned.call
             && message == "order not modified"
             && http_ok
-            && fields(&planned.body)
-                .order_id
-                .is_some_and(|own| ack::clean_amend_refusal(result, ext, &own).is_ok())
+            && ack::clean_amend_refusal(result, ext, parent).is_ok()
         {
-            let Some(clear) = ClearCheck::of(&planned.body) else {
-                return Decision::Lost;
+            let clear = ClearCheck {
+                parent: parent.clone(),
+                symbol: symbol.clone(),
+                stop_loss: *stop_loss,
+                elements: active.leg.elements.clone(),
+                effects: active.leg.effects.clone(),
+                read: ClearRead::Owed,
             };
             return if Self::accepted(cx, context, Vec::new()) {
                 self.schedule_amend_census(cx);
@@ -2822,7 +2777,7 @@ impl BybitLinear {
         // amend's target (an attached TP/SL's parent).
         let own_target = match &planned.call {
             Call::CancelPartialStop { id, .. } => Some(id.clone()),
-            Call::Amend | Call::NativePartialStop { .. } | Call::ClearAttachedLeg => {
+            Call::Amend | Call::NativePartialStop { .. } | Call::ClearAttachedLeg { .. } => {
                 fields(&planned.body).order_id
             }
             _ => None,
@@ -2882,7 +2837,7 @@ impl BybitLinear {
             return Decision::Lost;
         };
         // The parent or its leg is not as our rows show: a read, never this answer, moves them.
-        if matches!(planned.call, Call::ClearAttachedLeg)
+        if matches!(planned.call, Call::ClearAttachedLeg { .. })
             && matches!(code, 10001 | 34040 | 110001 | 170213)
         {
             self.schedule_amend_census(cx);
@@ -3375,7 +3330,7 @@ impl BybitLinear {
                 }
                 decision
             }
-            Call::ClearAttachedLeg => {
+            Call::ClearAttachedLeg { .. } => {
                 let Some(target) = fields(&planned.body).order_id else {
                     return Self::unproven(cx, context, "Bybit amend has no target", &[]);
                 };

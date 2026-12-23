@@ -1108,6 +1108,12 @@ fn a_hyro_source_answers_a_refresh_ask_before_its_poll() {
             answer_hyro_snapshot(&mut source, &parent_row("100", NO_STOP));
             feed(&mut source, &mut page);
             assert!(!shows_stop(&source) && !shows_stop(&page));
+            // A stop set elsewhere shows the same way.
+            source.advance(1_000.0);
+            ask(&mut source, 901, None);
+            answer_hyro_snapshot(&mut source, &parent_row("100", LIVE_STOP));
+            feed(&mut source, &mut page);
+            assert!(shows_stop(&source) && shows_stop(&page));
         }
     }
 }
