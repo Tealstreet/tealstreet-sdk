@@ -530,6 +530,7 @@ fn a_reason_names_itself_as_it_serializes() {
         AwaitingConfirmation,
         MoveFailed,
         Placing,
+        BalanceUnread,
     ] {
         assert_eq!(serde_json::to_value(reason).unwrap(), reason.as_str());
     }

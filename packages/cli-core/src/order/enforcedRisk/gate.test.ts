@@ -14,6 +14,7 @@ import {
   openPosition,
   stopOrder,
 } from '@tealstreet/script-api-core/src/order/enforcedRisk.fixtures';
+import { attachedStopHeldBy } from '@tealstreet/script-api-core/src/order/enforcedRiskPlannedStopVenues';
 import { DEFAULT_ENFORCED_RISK_MODE } from '@tealstreet/script-api-core/src/order/enforcedRiskSettings';
 import { prepareCliOrder, prepareCliOrders } from '../prepareCliOrder';
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
@@ -592,5 +593,66 @@ describe('scripts are gated through the host binding', () => {
       EnforcedRiskRefusalError,
     );
     expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+  });
+});
+
+/**
+ * TEAL-1004: the web sends an add first and lets auto stop loss move the stops after it, so it must refuse where an
+ * entry's attached stop cannot follow. The CLI moves no stop: it judges an add with every stop where it rests, so the
+ * same add is refused on every venue, before anything is sent.
+ */
+describe("an add that needs a resting entry's attached stop moved", () => {
+  // 0.1 long from 60,000 and 0.05 resting at 59,500, both stopped at 59,166.7: $100 of max loss, all of it used
+  const tag = 'tsasl0123456789abcdef';
+  const AT = 59_166.7;
+  const book = () => ({
+    positions: [openPosition(PositionSide.Long, 0.1, 60_000)],
+    orders: [
+      stopOrder(PositionSide.Long, AT, 0, { id: 'auto', clientOrderId: tag, close: true }),
+      limitEntry(PositionSide.Long, 59_500, 0.05, { id: 'entry', clientOrderId: tag, stopLoss: AT }),
+    ],
+  });
+  const VENUES = ['hyperliquid', 'bitrue', 'lighter', 'mexc', 'bitunix', 'blofin', 'kucoin', 'bybit'];
+
+  it('covers every held venue, and one that is not', () => {
+    expect(VENUES.filter((venue) => attachedStopHeldBy(venue) === undefined)).toEqual(['bybit']);
+  });
+
+  it.each(VENUES)('is refused on %s with nothing sent, whatever the auto stop loss switch says', (name) => {
+    for (const autoStopLoss of [true, false]) {
+      settings = {
+        status: 'known',
+        settings: { ...ENABLED, autoStopLoss } as EnforcedRiskModeSettings,
+        plannedStops: {},
+      };
+      const placeOrder = vi.fn(async () => ['venue-1']);
+      const exchange = Object.assign(exchangeWith({ ...book(), placeOrder }), {
+        name,
+        capabilities: { freshPositions: true },
+        readPositions: vi.fn(async () => []),
+      }) as unknown as ExchangeLike;
+      const orders = [marketBuy(0.05)];
+      expect(() => prepareCliOrders(exchange, orders)).toThrow(EnforcedRiskRefusalError);
+      expect(() => admitCliOpeningOrders(exchange, orders)).toThrow(/max loss/);
+      expect(() =>
+        gateCliAlgoStart(exchange, {
+          symbol: MARKET.symbol,
+          side: OrderSide.Buy,
+          nativeSize: 0.05,
+          reduceOnly: false,
+          kind: 'chase',
+        }),
+      ).toThrow(/max loss/);
+      expect(placeOrder).not.toHaveBeenCalled();
+      resetCliEnforcedRiskLedgers();
+    }
+  });
+
+  it('sends the same add once the entry is gone and there is room for it', () => {
+    settings = { status: 'known', settings: ENABLED, plannedStops: {} };
+    const { positions, orders } = book();
+    const near = { ...orders[0], price: 59_500 };
+    const exchange = exchangeWith({ positions, orders: [near] });
+    expect(prepareCliOrder(exchange, marketBuy(0.05)).amount).toBe(0.05);
   });
 });

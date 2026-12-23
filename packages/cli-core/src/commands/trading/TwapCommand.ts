@@ -2,6 +2,7 @@ import { OrderSide } from '@tealstreet/safe-cex/src/types';
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
+import { twapSliceMinimumError } from '@tealstreet/safe-cex/src/webworker/twap/twapSlicePlan';
 import { TwapStatus } from '@tealstreet/safe-cex/src/webworker/twap/TwapStatus';
 import { GREEN, RED, YELLOW, CYAN, RESET, DIM, BOLD } from './colors';
 import { formatPrice } from '@tealstreet/utils/src/formatting/formatPrice';
@@ -444,6 +445,14 @@ export class TwapCommand extends TradingBaseCommand {
     } catch (e) {
       return this.error((e as Error).message);
     }
+
+    // The CLI runs the TypeScript TWAP, which has no start gate of its own (TEAL-121).
+    const chases = useChaserOrders || chasePolicy?.useChaserOrders === true;
+    const rules = exchange.sliceMinimum?.(symbol, { market: !chases, reduceOnly, slices });
+    const unplaceable =
+      rules &&
+      twapSliceMinimumError({ symbol, size: totalSize, ordersCount: slices, randomnessPercentage: 0, ...rules });
+    if (unplaceable) return this.error(unplaceable);
 
     // Fatfinger — gate on per-slice size. Total / slices is the
     // amount each individual order will request. Skip on reduce-only.

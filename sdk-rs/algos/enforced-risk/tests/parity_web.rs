@@ -30,7 +30,8 @@ use safe_cex_enforced_risk::types::{
     AutoStopOpening, BracketEntry, Candidate, GateMode, Market, Order, Position, PositionSide,
     WorkingEntry,
 };
-use std::collections::{BTreeMap, VecDeque};
+use safe_cex_enforced_risk::venues::{attached_stop_held_by, attaches_stop_on_resting};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -40,13 +41,15 @@ const ACCOUNT: &str = "main";
 const SYMBOL: &str = "SYM";
 const T0: f64 = 1_765_800_000_000.0;
 /// Every family the oracle prints; one printed by only one side fails.
-const FAMILIES: [&str; 8] = [
+const FAMILIES: [&str; 10] = [
     "web.ownedRecord",
     "web.ownership",
     "web.autoStopOptionsOf",
     "web.coreBookOf",
     "web.decideOpening",
+    "web.attachedStop",
     "web.autoStopWorded",
+    "web.attachedStopVenues",
     "web.pastMaxLossAlone",
     "web.maintainer",
 ];
@@ -118,6 +121,8 @@ fn reason_text(reason: AutoStopRefusalReason) -> &'static str {
         AutoStopRefusalReason::NoFit => "noFit",
         AutoStopRefusalReason::Liquidation => "liquidation",
         AutoStopRefusalReason::StopLimit => "stopLimit",
+        AutoStopRefusalReason::AttachedStop => "attachedStop",
+        AutoStopRefusalReason::AttachedStopUnread => "attachedStopUnread",
     }
 }
 
@@ -262,7 +267,7 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
                 now(),
             ))
         }
-        "web.decideOpening" => {
+        "web.decideOpening" | "web.attachedStop" => {
             let mut state = seeded_state();
             let name = exchange();
             let candidate: Candidate = input.get("candidate").read();
@@ -320,6 +325,19 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
             object(vec![
                 ("outcome", Wire::of(&auto_stop_worded(outcome))),
                 ("worded", worded_wire(worded)),
+            ])
+        }
+        "web.attachedStopVenues" => {
+            let venue = input.get("venue").str();
+            object(vec![
+                (
+                    "attaches",
+                    Wire::Bool(attaches_stop_on_resting(
+                        venue,
+                        input.get("conditional").is_true(),
+                    )),
+                ),
+                ("heldBy", Wire::of(&attached_stop_held_by(venue))),
             ])
         }
         "web.pastMaxLossAlone" => Wire::Bool(past_max_loss_alone(
@@ -533,6 +551,7 @@ impl Replay {
                 orders: &self.orders,
                 positions: &positions,
                 positions_loaded: true,
+                balance_loaded: true,
                 positions_complete: true,
                 orders_loaded: true,
                 orders_stale: false,
@@ -690,6 +709,8 @@ struct Checked {
     cases: BTreeMap<String, usize>,
     failures: BTreeMap<String, Vec<(f64, String)>>,
     unknown: Vec<String>,
+    /// What `web.attachedStop` answered, by venue.
+    reached: BTreeSet<String>,
 }
 
 /// Runs the web oracle with `env` and every printed case through `run`. Its stderr goes to a file beside the
@@ -721,6 +742,7 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
         cases: BTreeMap::new(),
         failures: BTreeMap::new(),
         unknown: Vec::new(),
+        reached: BTreeSet::new(),
     };
     for line in lines.lines() {
         let line = line.expect("oracle line");
@@ -730,6 +752,11 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
         let input = case.get("input");
         let expected = case.get("output");
         *checked.cases.entry(family.clone()).or_default() += 1;
+        if family == "web.attachedStop" && expected.opt("$error").is_none() {
+            let answer = expected.opt("reason").unwrap_or(expected.get("kind")).str();
+            let venue = input.get("exchangeName").str();
+            checked.reached.insert(format!("{venue} {answer}"));
+        }
         let found = if expected.opt("$error").is_some() {
             Some(format!(
                 "the web oracle threw: {}",
@@ -840,6 +867,31 @@ fn check_family(family: &str, shard: Option<(usize, usize)>) {
         "enforced-risk NX parity {label}: {} cases",
         checked.cases[family]
     );
+    if family == "web.attachedStop" {
+        // the stop named, another reason given, and a decision by the gate, on every venue (TEAL-1004)
+        for venue in [
+            "hyperliquid",
+            "bitrue",
+            "lighter",
+            "mexc",
+            "bitunix",
+            "blofin",
+            "kucoin",
+        ] {
+            let named = match venue {
+                "hyperliquid" | "bitrue" | "lighter" => "attachedStop",
+                _ => "attachedStopUnread",
+            };
+            for answer in [named, "pastMaxLoss", "decision"] {
+                let wanted = format!("{venue} {answer}");
+                assert!(
+                    checked.reached.contains(&wanted),
+                    "the draws no longer reach {wanted}: {:?}",
+                    checked.reached
+                );
+            }
+        }
+    }
     assert_agrees(&label, &checked);
 }
 
@@ -865,7 +917,9 @@ web_family! {
     web_auto_stop_options_of => "web.autoStopOptionsOf";
     web_core_book_of => "web.coreBookOf";
     web_decide_opening => "web.decideOpening";
+    web_attached_stop => "web.attachedStop";
     web_auto_stop_worded => "web.autoStopWorded";
+    web_attached_stop_venues => "web.attachedStopVenues";
     web_past_max_loss_alone => "web.pastMaxLossAlone";
     web_maintainer_0 => "web.maintainer", shard 0 of 4;
     web_maintainer_1 => "web.maintainer", shard 1 of 4;
