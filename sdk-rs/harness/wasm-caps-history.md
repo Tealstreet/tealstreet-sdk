@@ -5650,3 +5650,14 @@ and the master bot restores their reserves; combined keeps 53,580 B.
 | orderly | 2037212 | 2034688 | 2048000 | 10788 | `ab7822f6ceb5826f264f358b715decf7056127905007fbcfdd9e776c601b0a50` |
 | phemex | 2442689 | 2438144 | 2453504 | 10815 | `24b10a88e33022532f0c68827b7f4a745d06255e2774c5e37b0af60a21e594a4` |
 | woo | 3151315 | 3151872 | 3162112 | 10797 | `10361f01444dd4e4914ec4d35a277aed30484fefc9c5baee4d740d3d029f7e38` |
+
+## 2026-12-23 — TEAL-935 bitrue after the master merges (#4482)
+
+Head `1d2e717301`, measured by its own CI family artifacts (run 51232923616, merge ref `4aa92105ab`). Bitrue
+measures 2,189,164 B (web and Node), 876 B over its 2,188,288 B cap: it passes on master, so the growth is this
+PR's shared engine and resident changes. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Every other
+family in the same run fits its cap; the master bot restores their reserves.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitrue | 2189164 | 2188288 | 2199552 | 10388 | `2a828ee4626f58d0af6d76681505b434282c478e2505ac477dee592c7e3850a3` |
