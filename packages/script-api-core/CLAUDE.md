@@ -545,16 +545,25 @@ entries } }` names every entry the trader can cancel (working rows and
   protection. The gate walks without it, so what it would have closed prices as
   unstopped (a whole one leaves the trade `none`, a sized one is as if absent),
   rather than refusing it as a bracket: dropping it can only add loss, so it
-  fails closed, and reduce-only stops never reach the gate to be refused. An
-  edit that leaves a stop-limit there is not priced (`stopNotFound` for farther
-  or smaller; moved farther past its own limit, the refusal says so and names
-  the farthest price that passes where there is one, review A N3 of round 6).
+  fails closed, and reduce-only stops never reach the gate to be refused. A
+  closer (or larger and not farther) edit that leaves a stop-limit there
+  passes outright (TEAL-493, #4290's residual): it was there before too, so it
+  protects nothing on either side of the edit, in every venue world as in the
+  walk. A farther or smaller edit that leaves it there is not priced
+  (`stopNotFound`; moved farther past its own limit, the refusal says so and
+  names the farthest price that passes where there is one, review A N3 of
+  round 6).
   Host contract: an edit moves the trigger and keeps the limit (OKX's amend
   resends the stored limit; `UpdateOrderOpts` carries no limit). Moved closer
   across its limit (TEAL-493), it is judged like any closer edit, against the
   trade without it: its floor before is the venue's own world, since the stop
   protected nothing there. Judged against the max loss alone, safe edits of an
-  over-risked trade were refused. A smaller edit keeps the max loss alone as
+  over-risked trade were refused. No rule-B proof covers it (it is a new stop),
+  and beside an entry the old stop already left beyond the strict count after
+  can over-read the floor before (stop-edit property run 70: 41.78 before and
+  after against a floor of 40.28), so where the strict judge refuses, the
+  venue's listed worlds of the book without those entries decide it, as the
+  strict judge already sets them aside. A smaller edit keeps the max loss alone as
   its bound: its branch walks no stranding views, and made smaller across its
   limit such a stop can flatten the trade before an entry fills, a
   position-scoped stop going with it (reviews A and B of #4290). This is the gate's walk only: the chart's

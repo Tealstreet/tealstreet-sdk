@@ -9500,8 +9500,12 @@ describe("Luke's review (TEAL-485)", () => {
           messageInfo: expect.any(Object),
           message: `Stop not moved. The market's taker fee or the safety buffer is invalid. Check the safety buffer in Trading settings. ${way}`,
         });
+        // a stop-limit left on the wrong side moved closer changes nothing and passes (TEAL-493); one being cancelled is
+        // no stop the walk holds
         const wrong = stopOrder(side, at(90), 0, { id: 'stop', extra: { conditionalOrderPrice: at(99) } });
-        expect(editStop(book([wrong]), side, 'stop', at(93), 'refuse')).toEqual({
+        expect(editStop(book([wrong]), side, 'stop', at(93), 'refuse')).toEqual({ kind: 'allow' });
+        const cancelling = stopOrder(side, at(90), 0, { id: 'stop', status: OrderStatus.Canceling });
+        expect(editStop(book([cancelling]), side, 'stop', at(93), 'refuse')).toEqual({
           kind: 'refuse',
           reason: 'stopNotFound',
           maxLossPrice: null,
@@ -10039,11 +10043,22 @@ describe("Luke's review (TEAL-485)", () => {
         );
         expect(editStop(crossed(58_206), side, 'stop', at60(58_574), 'refuse')).toEqual({ kind: 'allow' });
         expect(editStop(crossed(58_206), side, 'stop', at60(58_574), 'snap')).toEqual({ kind: 'allow' });
-        // still wrong-side after a closer move, it still prices nothing
-        expect(editStop(crossed(58_206), side, 'stop', at60(58_208), 'refuse')).toMatchObject({
-          kind: 'refuse',
-          reason: 'stopNotFound',
-        });
+        // still wrong-side after a closer move, it protects nothing before or after: the edit changes no risk and
+        // passes, in both modes, though the trade stays past its max loss
+        expect(editStop(crossed(58_206), side, 'stop', at60(58_208), 'refuse')).toEqual({ kind: 'allow' });
+        expect(editStop(crossed(58_206), side, 'stop', at60(58_208), 'snap')).toEqual({ kind: 'allow' });
+        // made whole where it stands, or moved closer and made whole, it is still wrong-side and still changes nothing
+        for (const toPrice of [58_206, 58_209]) {
+          const larger = {
+            orderId: 'stop',
+            fromPrice: at60(58_206),
+            toPrice: at60(toPrice),
+            fromNativeSize: 0.058,
+            toNativeSize: 'whole' as const,
+            reduceOnly: true,
+          };
+          expect(decideStopEdit(crossed(58_206), side, larger, 'refuse')).toEqual({ kind: 'allow' });
+        }
       });
 
       it(`${side}: TEAL-493: as the only stop, sized, moved across its limit it stops part of an unstopped trade`, () => {
@@ -10112,6 +10127,107 @@ describe("Luke's review (TEAL-485)", () => {
             'refuse',
           ),
         ).toMatchObject({ kind: 'refuse', reason: 'overRisked' });
+      });
+
+      it(`${side}: TEAL-493: moved across its limit beside an entry it already left beyond, the venue's listed worlds judge it`, () => {
+        // The stop-edit property's run 70 (seed 2,100,001): long 0.016 @ 60,000, max loss 20, a whole stop at 59,777
+        // limited at 59,794 and a stop for 0.006 at 59,863 limited at 59,864 (both protect nothing), a whole stop at
+        // 57,715, a buy for 0.002 at 59,777 stopped at 58,464.75 and a stopless buy for 0.028 at 56,757.5 past every
+        // stop. Either stop-limit moved across its limit closes part of the trade sooner, and no world is worse. The
+        // strict count reads 41.78 before and after with the stopless buy set aside, past the venue floor's 40.28 before,
+        // so the strict judge refused `exceedsMaxLoss`; the listing of the book without that buy admits it
+        const at60 = (x: number) => (side === LONG ? x : 120_000 - x);
+        const book = {
+          ...enforcedRiskBook({
+            market,
+            referencePrice: 60_000,
+            maxLoss: { kind: 'amount', value: 20 },
+            positions: [openPosition(side, 0.016, 60_000, market)],
+            orders: [
+              stopOrder(side, at60(59_777), 0, { id: 'full', extra: { conditionalOrderPrice: at60(59_794) } }),
+              stopOrder(side, at60(57_715), 0, { id: 'far' }),
+              stopOrder(side, at60(59_863), 0.006, {
+                id: 'wrong',
+                reduceOnly: true,
+                extra: { conditionalOrderPrice: at60(59_864) },
+              }),
+              limitEntry(side, at60(59_777), 0.002, { id: 'e2', stopLoss: at60(58_464.75) }),
+              limitEntry(side, at60(56_757.5), 0.028, { id: 'e1' }),
+            ],
+            farthestBrackets: record(side, at60(58_464.75)),
+          }),
+          bracketStopOf: (order: Order) => (order.id === 'e1' ? null : undefined),
+        };
+        const edits = [
+          {
+            orderId: 'wrong',
+            fromPrice: at60(59_863),
+            toPrice: at60(59_874),
+            fromNativeSize: 0.006,
+            toNativeSize: 0.006,
+          },
+          {
+            orderId: 'full',
+            fromPrice: at60(59_777),
+            toPrice: at60(59_990),
+            fromNativeSize: 'whole' as const,
+            toNativeSize: 'whole' as const,
+          },
+        ];
+        for (const edit of edits) {
+          for (const mode of ['refuse', 'snap'] as const) {
+            expect(decideStopEdit(book, side, { ...edit, reduceOnly: true }, mode)).toMatchObject({ kind: 'allow' });
+          }
+        }
+      });
+
+      it(`${side}: TEAL-493: a stop-limit moved farther is never offered a price past its kept limit`, () => {
+        // The stop-edit property's run 1,158 (seed 77,005,001), on master too: long 0.005 @ 60,000, max loss 20, a stop
+        // for 0.002 at 59,122, a stop for 0.012 at 58,485.25, a stop-limit for 0.015 at 59,990.25 limited at 57,216.25
+        // and a stopless buy for 0.009 at 59,145.5. Moved to 58,485.25 it risks more than the max loss; the max-loss
+        // search found 55,947.26, past the limit, where the stop protects nothing (dropping its far limit lowers the
+        // loss) and the gate refuses it
+        const at60 = (x: number) => (side === LONG ? x : 120_000 - x);
+        const book = {
+          ...enforcedRiskBook({
+            market,
+            referencePrice: 60_000,
+            maxLoss: { kind: 'amount', value: 20 },
+            positions: [openPosition(side, 0.005, 60_000, market)],
+            orders: [
+              stopOrder(side, at60(59_122), 0.002, { id: 'full' }),
+              stopOrder(side, at60(58_485.25), 0.012, { id: 'sized' }),
+              stopOrder(side, at60(59_990.25), 0.015, {
+                id: 'sized2',
+                extra: { conditionalOrderPrice: at60(57_216.25) },
+              }),
+              limitEntry(side, at60(59_145.5), 0.009, { id: 'e1' }),
+            ],
+            farthestBrackets: record(side, at60(59_122)),
+          }),
+          bracketStopOf: (order: Order) => (order.id === 'e1' ? null : undefined),
+        };
+        const edit = {
+          orderId: 'sized2',
+          fromPrice: at60(59_990.25),
+          toPrice: at60(58_485.25),
+          fromNativeSize: 0.015,
+          toNativeSize: 0.015,
+          reduceOnly: true,
+        };
+        const pastLimit = (price: number) => (side === LONG ? price < 57_216.25 : price > at60(57_216.25));
+        const refused = decideStopEdit(book, side, edit, 'refuse');
+        expect(refused).toMatchObject({ kind: 'refuse', reason: 'exceedsMaxLoss' });
+        const offered = refused.kind === 'refuse' ? refused.maxLossPrice : null;
+        if (offered !== null) {
+          expect(pastLimit(offered)).toBe(false);
+          expect(decideStopEdit(book, side, { ...edit, toPrice: offered }, 'refuse')).toEqual({ kind: 'allow' });
+        }
+        const snapped = decideStopEdit(book, side, edit, 'snap');
+        if (snapped.kind === 'snap') {
+          expect(pastLimit(snapped.price)).toBe(false);
+          expect(decideStopEdit(book, side, { ...edit, toPrice: snapped.price }, 'refuse')).toEqual({ kind: 'allow' });
+        }
       });
     }
   });
@@ -14142,9 +14258,13 @@ describe("Luke's review (TEAL-485)", () => {
       comparisonOverRefusedFlat: 0,
       comparisonOverRefusedRider: 0,
       comparisonOverRefusedReserved: 0,
+      comparisonOverRefusedStopLimit: 0,
       newlyAllowed: 0,
       overRefusedSized: 0,
       overRefusedFlat: 0,
+      stopLimitLowering: 0,
+      stopLimitLoweringJudged: 0,
+      overRefusedStopLimit: 0,
       overRefusedRider: 0,
       sizedOnly: 0,
       flatSide: 0,
@@ -14514,10 +14634,13 @@ describe("Luke's review (TEAL-485)", () => {
       };
       check();
       const pastBook = seededRandom((run + SEED) ^ 0x7f4a7c15);
+      // TEAL-493, from a stream of its own so the other books stay as they were: the wrong-side stop-limit is moved too
+      const wrongBook = seededRandom((run + SEED) ^ 0x04930493);
       for (let step = 0; step < 6; step++) {
         const movable = stops.filter((s) => s.id !== 'wrong');
         const picked = movable[pick(movable.length)];
-        const target = teal491 && step === 0 ? full : picked;
+        const wrongStop = stops.find((s) => s.id === 'wrong');
+        const target = teal491 && step === 0 ? full : wrongStop && wrongBook() < 0.3 ? wrongStop : picked;
         const frac = ls(target.price) % 1;
         const roll = random();
         let toPrice = target.price;
@@ -14581,7 +14704,8 @@ describe("Luke's review (TEAL-485)", () => {
           toSize === target.size &&
           after(toPrice, at(60_000)) &&
           (target.limit === undefined || (!after(target.limit, exitAt(toPrice)) && !after(toPrice, target.limit)));
-        const strictlyCloser = closerAtMarket && !crossesFill;
+        // a stop-limit wrong-side before protected nothing: moved across its limit it is a new stop, not rule B's (TEAL-493)
+        const strictlyCloser = closerAtMarket && !crossesFill && !wrongSide(target);
         const before = check();
         if (pastMarket()) stats.pastMarketEdits++;
         const decision = decideStopEdit(book(), side, edit, mode);
@@ -14645,14 +14769,17 @@ describe("Luke's review (TEAL-485)", () => {
           if (entries.some((e) => after(e.price, toPrice) && !after(e.price, target.price))) stats.closerPastEntry++;
           if (entries.some((e) => e.price === toPrice)) stats.closerAtEntry++;
         } else if (toSize === target.size) stats.farther++;
-        // a stop-limit left with its limit on the wrong side is not priced: the edit carries no new limit
+        // TEAL-493: the edit keeps the limit, so a stop-limit on the wrong side of it before or after the edit (moved
+        // across it, or left past it) protects nothing there, in the venue as in the gate's walk
         const leftWrongSide = target.limit !== undefined && after(toPrice, target.limit);
+        const stopLimitFamily = target.limit !== undefined && (wrongSide(target) || leftWrongSide);
+        if (lowers && stopLimitFamily) stats.stopLimitLowering++;
         if (
           lowers &&
           (decision.kind !== 'allow' || (original && original.kind !== 'allow')) &&
-          !leftWrongSide &&
           entries.every((e) => e.bracket !== 'unread')
         ) {
+          if (stopLimitFamily) stats.stopLimitLoweringJudged++;
           // the venue worlds with the edit as asked: risk-reducing where none strands anything new or closes more loss
           const [price, size] = [target.price, target.size];
           const lossesBefore = worlds(bracketed, false, true, true);
@@ -14686,14 +14813,16 @@ describe("Luke's review (TEAL-485)", () => {
           // the whole-position walk's over-reads, refused rather than credited (round 3b): accepted, TEAL-491
           if (reducing) {
             if (original && original.kind !== 'allow') {
-              if (flatSide) stats.comparisonOverRefusedFlat++;
+              if (stopLimitFamily) stats.comparisonOverRefusedStopLimit++;
+              else if (flatSide) stats.comparisonOverRefusedFlat++;
               else if (rider > 0) stats.comparisonOverRefusedRider++;
               else if (sizedOnly) stats.comparisonOverRefusedSized++;
               else if (reserved.length > 0) stats.comparisonOverRefusedReserved++;
               else stats.comparisonOverRefused++;
             }
             if (decision.kind !== 'allow') {
-              if (flatSide) stats.overRefusedFlat++;
+              if (stopLimitFamily) stats.overRefusedStopLimit++;
+              else if (flatSide) stats.overRefusedFlat++;
               else if (rider > 0) stats.overRefusedRider++;
               else if (sizedOnly) stats.overRefusedSized++;
               else if (reserved.length > 0) stats.overRefusedReserved++;
@@ -14889,6 +15018,14 @@ describe("Luke's review (TEAL-485)", () => {
     // proposal the comparison core allowed or snapped is keyed in `comparison.newRefusals` and held to the allowlist above.
     expect(stats.overRefused).toBeLessThanOrEqual(RUNS / 8);
     expect(stats.overRefusedSized).toBeLessThanOrEqual((RUNS * 19) / 200);
+    // TEAL-493: lowering edits of a stop-limit wrong-side before or after. Measured over 8 shards of 5,000 runs (seeds
+    // 2,100,001, 2,105,001, 22,100,001, 22,105,001, 3,100,001, 3,105,001, 77,000,001, 77,005,001) against master on the
+    // same proposals: 160-197 over-refusals per shard, master 261-290. In a 600-run sample every one left was a
+    // stop-limit moved across its limit, refused `exceedsMaxLoss` where the strict count after over-reads the floor
+    // before and the listing cannot read the book (reservations at more than one set of terms, unheard fills, riders,
+    // fills in part): the strict walk's over-read, TEAL-491's
+    expect(stats.stopLimitLoweringJudged).toBeGreaterThan(RUNS / 20);
+    expect(stats.overRefusedStopLimit).toBeLessThanOrEqual(RUNS / 20);
   });
 
   it.skipIf(!process.env.R3_OPEN_RUNS)('property: openings beside full, sized and bracketed stops never admit past the max loss in any venue world', { timeout: 1_800_000, meta: { testBudget: { runsEnv: 'R3_OPEN_RUNS', reason: 'Opt-in exhaustive opening venue-world enumeration.' } } }, () => {
@@ -16219,15 +16356,9 @@ describe("Luke's review (TEAL-485)", () => {
         const book = sideOf(restingLimitBook);
         const past = sideOf(withStop(restingLimitBook, 'sl', 60_020));
         const move = edit(book, 'sl', past.stops[1].price);
-        // fired, it rests past the market and closes nothing, as before the edit
+        // fired, it rests past the market and closes nothing, as before the edit: it changes no risk and passes (TEAL-493)
         expect(venueOf(past, isLong)).toBeCloseTo(venueOf(book, isLong), 9);
-        expect(decideStopEdit(bookOf(book, isLong), side, move, 'refuse')).toEqual({
-          kind: 'refuse',
-          reason: 'stopNotFound',
-          maxLossPrice: null,
-          messageInfo: expect.any(Object),
-          message: `Stop not moved. Its limit at ${isLong ? 60_010 : 59_990} is past the market: fired, it would rest unfilled and close nothing.`,
-        });
+        expect(decideStopEdit(bookOf(book, isLong), side, move, 'refuse')).toEqual({ kind: 'allow' });
         // with nothing resting the model holds no stop either way, and the edit passes with no close warning
         expect(decideStopEdit(cancelled(bookOf(book, isLong), 'e1'), side, move, 'refuse')).toEqual({ kind: 'allow' });
         // a limit short of the market is still a close by stop

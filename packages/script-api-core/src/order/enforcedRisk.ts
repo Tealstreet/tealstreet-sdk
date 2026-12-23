@@ -5498,6 +5498,17 @@ const decideLoweringStopEdit = (
     );
   }
   if (after.fits) return { kind: 'allow' };
+  // A stop-limit that protected nothing before, moved across its limit, is a new stop: no rule-B proof covers it, and the
+  // strict count after may over-read the venue's floor before (TEAL-493). Its checks already set the entries the old stop
+  // left beyond aside, so the venue's listed worlds of the book without them judge it, every world of that book within
+  // the larger of the max loss and that world before.
+  if (
+    before.overrideStopProtectsNothing === true &&
+    already.length > 0 &&
+    unread.size === 0 &&
+    exactlyAdmits(withoutEntries(book, already), side, edit)
+  )
+    return { kind: 'allow' };
   const searchBudget: ExactBudget = { steps: MAX_EXACT_STEPS };
   const nearest = coveringStopPrice(
     edit,
@@ -6289,12 +6300,16 @@ const exactFarthestStop = (
   const direction = isLong ? -1 : 1;
   const priceAt = (ticks: number) => roundToNearestMultiple(strict + direction * ticks * tick, tick);
   const budget: ExactBudget = { steps: MAX_EXACT_STEPS };
+  // past a stop-limit's kept limit the stop protects nothing and the edit refuses, though the listing, which drops such
+  // a stop, may admit it there (TEAL-493)
+  const limit = book.orders.find((order) => order.id === edit.orderId)?.extra?.conditionalOrderPrice;
+  const pastLimit = (price: number) => validPrice(limit) && (isLong ? limit > price : limit < price);
   // lo: ticks past the strict price known to pass (0: the strict price); hi: the most that might
   let lo = 0;
   let hi = Math.floor(Math.abs(edit.toPrice - strict) / tick - EPSILON);
   while (lo < hi && budget.steps > 0) {
     const mid = Math.ceil((lo + hi) / 2);
-    if (exactlyAdmits(book, side, { ...edit, toPrice: priceAt(mid) }, budget)) lo = mid;
+    if (!pastLimit(priceAt(mid)) && exactlyAdmits(book, side, { ...edit, toPrice: priceAt(mid) }, budget)) lo = mid;
     else hi = mid - 1;
   }
   return lo > 0 ? priceAt(lo) : undefined;
@@ -6588,6 +6603,12 @@ const decideStopEditModelled = (
   const farther = isLong ? toPrice < fromPrice : toPrice > fromPrice;
   const closer = isLong ? toPrice > fromPrice : toPrice < fromPrice;
   const lowers = sizeChange === 'larger' ? !farther : sizeChange === 'same' && closer;
+  // The edit keeps the limit (TEAL-493). A stop-limit on the wrong side of it at both triggers protects nothing before
+  // or after, in every venue world as in the walk, so the edit changes no risk. Moved closer, it stays wrong-side only
+  // where it already was; a stop past the market fires at the market, where a limit beyond it is wrong-side.
+  const wrongSideAt = (trigger: number) =>
+    restsPastMarket || (validPrice(limit) && (isLong ? limit > trigger : limit < trigger));
+  if (lowers && wrongSideAt(fromPrice) && wrongSideAt(toPrice)) return { kind: 'allow' };
   const entriesOnSide = hasWorkingEntries(book, side);
   // A stop-limit exits at its limit, which the edit leaves where it was: moved closer, it can close more there (review A
   // N2). With nothing resting only that is checked, and a gap in the data lets it pass as before.
@@ -6771,10 +6792,12 @@ const decideStopEditModelled = (
   }
   const fitting = maxLossStopPrice(book, side, edit.orderId, edit.toNativeSize);
   // the max-loss search prices the loss alone: a price that leaves an entry past the last stop, or the trade unbounded,
-  // is no answer
+  // is no answer, nor one past a stop-limit's kept limit, where the stop protects nothing and the edit refuses (TEAL-493)
   const atFitting = fitting === null ? null : walkAt(fitting);
   const maxLossPrice =
-    atFitting && coversEveryEntry(atFitting) && Number.isFinite(atFitting.committedLoss) ? fitting : null;
+    atFitting && atFitting.overrideStopPriced && coversEveryEntry(atFitting) && Number.isFinite(atFitting.committedLoss)
+      ? fitting
+      : null;
   if (mode === 'snap' && maxLossPrice !== null) return { kind: 'snap', price: maxLossPrice };
   return {
     kind: 'refuse',

@@ -27,7 +27,9 @@ mark stop's amend refuses. The TypeScript resolver has no such exception and sti
 Both preserve the TypeScript decisions, including snap prices, capped sizes, cancellation advice
 and warning metadata. The `decideStopEdit` and `decideOpeningAmend` parity families exercise
 seeded general books and small books with stop-limits, tied prices and partial coverage;
-`tests/amends.rs` keeps their functional contracts independent of the temporary oracle.
+`decideStopLimitCross` draws wrong-side stop-limits moved closer, across their limit or still
+short of it, beside an entry they already left beyond (TEAL-493). `tests/amends.rs` keeps
+their functional contracts independent of the temporary oracle.
 
 Same-size closer edits also ask the exact venue listing about independent resting
 reservations at one known set of terms. Beside an immediate stop, indivisible at-once
