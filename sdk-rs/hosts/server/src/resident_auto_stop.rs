@@ -1551,6 +1551,18 @@ impl Resident {
                 "{}: resident auto stop: {}",
                 self.account, message.key
             )),
+            Event::JudgedPending { symbol, side, past } => {
+                let verdict = if past {
+                    "past its max loss: left alone until a page decides or it closes"
+                } else {
+                    "within its max loss: taken over"
+                };
+                crate::state::Log::info(&format!(
+                    "{}: resident auto stop: {symbol} {} was open at turn-on, {verdict}",
+                    self.account,
+                    side_name(side)
+                ));
+            }
             Event::Record(record) => self.on_record(&record),
             Event::ClearWarning { .. } | Event::NearLiquidation { .. } => {}
         }

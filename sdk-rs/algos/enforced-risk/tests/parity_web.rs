@@ -576,7 +576,10 @@ impl Replay {
                     self.timers
                         .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone()));
                 }
-                Event::ClearWarning { .. } | Event::NearLiquidation { .. } | Event::Record(_) => {}
+                Event::ClearWarning { .. }
+                | Event::NearLiquidation { .. }
+                | Event::Record(_)
+                | Event::JudgedPending { .. } => {}
             }
         }
     }

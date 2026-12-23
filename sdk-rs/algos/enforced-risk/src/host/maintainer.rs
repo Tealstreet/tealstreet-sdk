@@ -13,7 +13,7 @@ use safe_cex_num::{
 use super::client_order_id::is_auto_stop_client_order_id;
 use super::messages;
 use super::messages::{Param, RuntimeMessage};
-use super::opening::AutoStopRefusalReason;
+use super::opening::{AutoStopRefusalReason, judge_max_loss_alone};
 use super::state::{
     AutoStopState, AutoStopTradeState, HostPosition, by_venue_id, holds_one_whole_stop,
     is_full_slot_stop, is_full_stop, is_loss_stop_for, keeps_full_stop_on, may_be_placed_again,
@@ -128,6 +128,13 @@ pub enum Event {
     RetryAfter { k: String, delay_ms: f64 },
     /// The recheck of `k` is no longer wanted (TS clearFirstStopRefusal).
     CancelRecheck { k: String },
+    /// A resident judged a side the turn-on left pending: past its max loss, so the trader's, or
+    /// within it, so auto stop loss's (TEAL-1043).
+    JudgedPending {
+        symbol: String,
+        side: PositionSide,
+        past: bool,
+    },
     /// TEAL-631: a telemetry record for the host's diagnostic path (`super::telemetry`).
     Record(Box<AutoStopRecord>),
 }
@@ -1846,6 +1853,7 @@ impl SidePass {
             ctx.maintainer.forget_consolidation(&m);
             return Some(PassStep::Finished);
         }
+        self.judge_pending(ctx);
         // TEAL-600: an excluded side is the trader's until it is seen flat
         if ctx.state.is_auto_stop_excluded(&account, &symbol, side) {
             if side_open(&view, &symbol, side) != Some(false) {
@@ -1877,24 +1885,21 @@ impl SidePass {
         if let Some(hold) = ctx.maintainer.blofin_stop_slot_holds.get_mut(&m) {
             hold.seen_occupied |= has_whole_position_tpsl(view, &symbol, side);
         }
-        // TEAL-1039: a side not judged yet is left alone until it is, or is seen flat
-        if side_open(&view, &symbol, side) == Some(false) {
-            ctx.state
-                .forget_auto_stop_exclusion(&account, &symbol, side);
-        }
-        // nothing is priced, frozen or written; the host rounds again once the balance loads
-        if waits_for_balance(ctx.state, &account, &view, &symbol, side)
+        // TEAL-1039: nothing is priced, frozen or written while the balance is unread, or on a side
+        // not judged yet; the host rounds again once the balance or the price arrives
+        let waits = waits_for_balance(ctx.state, &account, &view, &symbol, side);
+        if waits
             || ctx
                 .state
                 .is_auto_stop_exclusion_pending(&account, &symbol, side)
         {
-            ctx.maintainer.record_protection(
-                &k,
-                &m,
-                &view,
-                Some(UnprotectedReason::BalanceUnread),
-                now,
-            );
+            let reason = if waits {
+                UnprotectedReason::BalanceUnread
+            } else {
+                UnprotectedReason::Unknown
+            };
+            ctx.maintainer
+                .record_protection(&k, &m, &view, Some(reason), now);
             return Some(PassStep::Finished);
         }
         let plan = plan_side(
@@ -1969,6 +1974,42 @@ impl SidePass {
                 self.stage = Stage::Start;
                 None
             }
+        }
+    }
+
+    /// TS: judgePendingExclusion. A side open at the turn-on with its balance unread: gone once flat,
+    /// and judged by a resident as the turn-on would have, once the balance, price and position are
+    /// all known. What is not known yet is no verdict (TEAL-1043).
+    fn judge_pending(&self, ctx: &mut PassContext<'_, '_>) {
+        let (account, symbol, side) = (self.account.as_str(), self.symbol.as_str(), self.side);
+        if !ctx
+            .state
+            .is_auto_stop_exclusion_pending(account, symbol, side)
+        {
+            return;
+        }
+        let view = ctx.view;
+        match side_open(&view, symbol, side) {
+            Some(false) => ctx.state.forget_auto_stop_exclusion(account, symbol, side),
+            Some(true)
+                if ctx.state.judges_pending()
+                    && !waits_for_balance(ctx.state, account, &view, symbol, side) =>
+            {
+                let past = view.live_book.and_then(|live| {
+                    let book = ctx.state.with_frozen_max_loss(live, account, symbol, false);
+                    judge_max_loss_alone(ctx.pricing, &book, side)
+                });
+                if let Some(past) = past {
+                    ctx.state
+                        .settle_pending_exclusion(account, symbol, side, past);
+                    ctx.maintainer.events.push(Event::JudgedPending {
+                        symbol: symbol.to_owned(),
+                        side,
+                        past,
+                    });
+                }
+            }
+            _ => {}
         }
     }
 

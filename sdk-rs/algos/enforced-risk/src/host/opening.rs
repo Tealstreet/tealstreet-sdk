@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use safe_cex_num::{js_number_string, math_min, round_down_to_multiple};
 
+use super::maintainer::{CorePricing, Pricing};
 use super::messages::{self, RuntimeMessage};
 use super::state::{
     AutoStopState, HostPosition, holds_one_whole_stop, is_full_stop, is_loss_stop_for,
@@ -20,7 +21,7 @@ use crate::types::{
     CandidateHead, Decision, GateMode, HostFn, Leg, Literal, NotSentOutcome, Order, OrderSide,
     OrderStatus, OrderType, Outcome, OwnsEntryBracket, OwnsStop, PositionSide, Refusal,
 };
-use crate::{auto_stop_book, auto_stop_opening, auto_stop_price, enforce_opening_risk};
+use crate::{auto_stop_book, auto_stop_opening, enforce_opening_risk};
 
 /// TS: AutoStopRefusalReason. The core's `none` reasons, and `stopLimit` (SDK TEAL-614).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -553,14 +554,30 @@ pub(crate) fn refused_wording(
 /// TS: pastMaxLossAlone. The position alone, without its entries and stops, is past its max loss
 /// (TEAL-600); `noFit` reads the same for a core from before TEAL-608.
 pub fn past_max_loss_alone(book: &Book, side: PositionSide) -> bool {
+    judge_max_loss_alone(&CorePricing, book, side) == Some(true)
+}
+
+/// [`past_max_loss_alone`], or `None` where the book cannot say: its positions, price or costs are
+/// not known. TS answers false there too, so a caller that acts on "within" asks this instead.
+pub fn judge_max_loss_alone(
+    pricing: &dyn Pricing,
+    book: &Book,
+    side: PositionSide,
+) -> Option<bool> {
     let mut alone = book.clone();
     alone.orders = Vec::new();
     alone.extra_entries = Some(Vec::new());
-    matches!(
-        auto_stop_price(&alone, side, &AutoStopOptions::default()),
-        AutoStopOrRefused::None(none)
-            if matches!(none.reason, AutoStopNoneReason::PastMaxLoss | AutoStopNoneReason::NoFit)
-    )
+    match pricing.auto_stop_price(&alone, side, &AutoStopOptions::default()) {
+        AutoStopOrRefused::None(none) => match none.reason {
+            AutoStopNoneReason::PastMaxLoss | AutoStopNoneReason::NoFit => Some(true),
+            AutoStopNoneReason::Liquidation => Some(false),
+            AutoStopNoneReason::Unknown
+            | AutoStopNoneReason::Flat
+            | AutoStopNoneReason::NotEnforced => None,
+        },
+        AutoStopOrRefused::Price(_) => Some(false),
+        AutoStopOrRefused::Refused(_) => None,
+    }
 }
 
 #[cfg(test)]

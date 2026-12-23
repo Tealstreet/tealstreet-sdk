@@ -2031,15 +2031,23 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
 - **Unread balance and pending sides (TEAL-1039).** Until the account's balance loads (`loaded.balance`, false
   again after a reset even though the old balance is kept), a side whose max loss is a percentage of it
   is not priced, frozen, placed or moved (`waits_for_balance`, NX's `waitsForBalance`); a fixed max loss or
-  one already frozen for the open trade goes on. The frame that loads the balance wakes a round. A side the
-  turn-on marked `'pending'` in `enforcedRiskAutoStopExcluded` (open then, balance unread) is left alone,
-  balance or not, until a delivery drops the mark or excludes the side, or the side is seen flat. **Only a page
-  judges it (NX #12235):** with none open since the balance loaded, that position keeps no auto stop. Both
-  show as `balanceUnread` unprotected windows. **A mark ends at flat, but only a page saves that:** the resident
-  keeps the marks it saw flat and drops them again from each delivery that still carries them, until one does
-  not or Auto SL is off. That memory goes with a box roll or an account rebuild. The new resident then forgets a mark
-  again if it sees the side flat; a trade already open on it by then reads as the marked one and is left alone
-  until a page judges it or it closes. A loaded balance of 0 or below is a reading: as in NX, a max loss of 0.
+  one already frozen for the open trade goes on. The frame that loads the balance wakes a round. It shows
+  as a `balanceUnread` unprotected window.
+- **Pending sides (TEAL-1043).** A side the turn-on marked `'pending'` in `enforcedRiskAutoStopExcluded` (open
+  then, balance unread) is judged once, by whoever can first: a page (NX #12235, `judgePendingExclusion`), or
+  the resident itself, since no page may be open and a side within its max loss must not go without a
+  stop for that. The rule is the same (`judge_max_loss_alone`): **within** its max loss the resident takes the
+  side over, **past** it the side is the trader's, as a turn-on's exclusion is. **Unknown is no verdict:** until
+  the balance, price and position are all known the side stays pending and untouched, with an open unprotected
+  window (`balanceUnread`, else `unknown`). Each verdict is a journal line. Only a page saves one: the settings go on
+  saying `'pending'`, so the next page to open judges the side too and tells the trader.
+  **The resident's verdict, and a mark's end at flat, stand across deliveries** that still carry the same mark. A
+  delivery with another mark or none is a page's newer word and wins, and Auto SL off ends every one.
+  **Excluded by a page after the resident placed its stop** (the price moved between the two verdicts): that stop
+  stays resting as it is and is the trader's from then on, neither moved nor cancelled, since cancelling it would
+  leave the position with none. **After a box roll or an account rebuild** the verdicts and ended marks are gone
+  (memory only): the new resident judges a side still open anew at the price it finds, and a stop already resting stays either way.
+- **Balance readings (TEAL-1058).** A loaded balance of 0 or below is a reading: as in NX, a max loss of 0.
   **NaN or infinity is none (TEAL-1058):** it waits as an unread one does and is reported once per spell as
   `resident_auto_stop.balance_not_finite`, an error line and a Sentry event with the venue only.
 - **Not yet.** `risk.*` events (warnings go to the journal), sizing automated openings, running
