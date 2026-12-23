@@ -418,6 +418,17 @@ impl World {
             .collect()
     }
 
+    /// The telemetry records so far, as the web's `AutoStopRecord` JSON (TEAL-631).
+    pub fn records(&self) -> Vec<Value> {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Record(record) => Some(serde_json::to_value(record).unwrap()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The latest recheck the pass asked for on `K`.
     pub fn recheck(&self) -> Option<f64> {
         self.events.iter().rev().find_map(|event| match event {

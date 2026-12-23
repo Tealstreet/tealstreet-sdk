@@ -163,6 +163,40 @@ pub struct AutoStopState {
     read_generation: u64,
     owned_changes: Vec<AutoStopOwned>,
     reads: Vec<OwnershipRead>,
+    /// Rust only (TEAL-871): a DELEGATED resident's state ([`AutoStopState::resident`]).
+    resident: bool,
+    /// The resident's own stops by `ScopeKey`: the side each was placed on, when it was
+    /// remembered, and when it was last seen resting (what the cap keeps the newest of). One id on
+    /// two symbols or sides is two stops (#4464 CodeRabbit): a venue's ids may repeat across them.
+    scoped: BTreeMap<ScopeKey, (PositionSide, f64, f64)>,
+}
+
+/// A resident stop's identity: its account, id, symbol and guarded side (`side_name`).
+type ScopeKey = (String, String, String, &'static str);
+
+fn scope_key(account: &str, id: &str, symbol: &str, side: PositionSide) -> ScopeKey {
+    (
+        account.to_owned(),
+        id.to_owned(),
+        symbol.to_owned(),
+        side_name(side),
+    )
+}
+
+/// One of a resident's own stops, as [`AutoStopState::scoped_own_stops`] reads it back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScopedStop {
+    pub id: String,
+    pub symbol: String,
+    pub side: PositionSide,
+    pub at: f64,
+}
+
+impl ScopedStop {
+    /// Its identity without the account: one id on two symbols or sides is two stops.
+    pub fn key(&self) -> (String, String, &'static str) {
+        (self.id.clone(), self.symbol.clone(), side_name(self.side))
+    }
 }
 
 fn side_name(side: PositionSide) -> &'static str {
@@ -414,6 +448,19 @@ impl AutoStopState {
             read_generation: 0,
             owned_changes: Vec::new(),
             reads: Vec::new(),
+            resident: false,
+            scoped: BTreeMap::new(),
+        }
+    }
+
+    /// Rust only (TEAL-871): the state of a host that shares the account with a trader placing
+    /// stops of their own (the DELEGATED resident). An id it remembers on a symbol's side owns no
+    /// order elsewhere (venue ids need not be unique across symbols), and it adopts no stop by its
+    /// shape or price: no older build's whole stop, no leg after its fill.
+    pub fn resident(self) -> Self {
+        AutoStopState {
+            resident: true,
+            ..self
         }
     }
 
@@ -537,21 +584,81 @@ impl AutoStopState {
         self.record_ids(OwnedMap::Ids, account, &recorded_ids_of(id), now);
     }
 
+    /// Rust only (TEAL-871): `remember_own_auto_stop` for a stop placed on `symbol`'s `side`.
+    pub fn remember_own_auto_stop_on(
+        &mut self,
+        id: &str,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+        now: f64,
+    ) {
+        if self.resident {
+            self.scoped
+                .insert(scope_key(account, id, symbol, side), (side, now, now));
+            // as many as the record keeps: an older id falls back to the account-wide record
+            loop {
+                let mine = || self.scoped.iter().filter(|(key, _)| key.0 == account);
+                if mine().count() <= MAX_RECORDED_PER_ACCOUNT {
+                    break;
+                }
+                let oldest = mine()
+                    .min_by(|(_, a), (_, b)| a.2.total_cmp(&b.2))
+                    .map(|(key, _)| key.clone());
+                if let Some(key) = oldest {
+                    self.scoped.remove(&key);
+                }
+            }
+        }
+        self.remember_own_auto_stop(id, account, now);
+    }
+
+    /// Rust only (TEAL-871): the resident's own stops on `account`.
+    pub fn scoped_own_stops<'a>(
+        &'a self,
+        account: &'a str,
+    ) -> impl Iterator<Item = ScopedStop> + 'a {
+        self.scoped
+            .iter()
+            .filter(move |((on, ..), _)| on == account)
+            .map(|((_, id, symbol, _), (side, at, _))| ScopedStop {
+                id: id.clone(),
+                symbol: symbol.clone(),
+                side: *side,
+                at: *at,
+            })
+    }
+
     /// Rust only (TEAL-875): `remember_own_auto_stop` for a placement recorded held at `held_at`
     /// and restored later. An id the trader took after that stays the trader's, under either of
-    /// a Bitunix stop's names (TEAL-959).
-    pub fn remember_restored_auto_stop(&mut self, id: &str, account: &str, held_at: f64, now: f64) {
+    /// a Bitunix stop's names (TEAL-959). It was placed on `symbol`'s `side`
+    /// (`remember_own_auto_stop_on`).
+    pub fn remember_restored_auto_stop(
+        &mut self,
+        id: &str,
+        account: &str,
+        (symbol, side): (&str, PositionSide),
+        held_at: f64,
+        now: f64,
+    ) {
         let disowned = recorded_ids_of(id)
             .iter()
             .filter_map(|name| recorded_at(&self.owned, OwnedMap::Disowned, account, name))
             .reduce(math_max);
         if disowned.is_none_or(|at| at <= held_at) {
-            self.remember_own_auto_stop(id, account, now);
+            self.remember_own_auto_stop_on(id, account, symbol, side, now);
         }
     }
 
     /// TS: keepOwnAutoStopsRecorded. Own stops still resting stay among the newest recorded ids.
     pub fn keep_own_auto_stops_recorded(&mut self, account: &str, stops: &[Rc<Order>], now: f64) {
+        // Rust only (#4464 review A6): a resident stop still resting stays among the newest scoped
+        for stop in stops {
+            let key = scope_key(account, &stop.id, &stop.symbol, stop_guards_side(stop));
+            if let Some(scope) = self.scoped.get_mut(&key) {
+                scope.2 = now;
+            }
+        }
         let Some(times) = self.owned.ids.as_ref().and_then(|ids| ids.get(account)) else {
             return;
         };
@@ -644,16 +751,28 @@ impl AutoStopState {
             .unwrap_or(f64::NEG_INFINITY)
     }
 
-    /// TS: recordedOwnership. True ours, false the trader's, `None` never recorded.
-    fn recorded_ownership(&self, account: &str, id: &str) -> Option<bool> {
+    /// TS: recordedOwnership. True ours, false the trader's, `None` never recorded. A resident's
+    /// id remembered on another symbol or side records nothing of `order` (TEAL-871).
+    fn recorded_ownership(&self, account: &str, order: &Order) -> Option<bool> {
+        let id = order.id.as_str();
+        let here = scope_key(account, id, &order.symbol, stop_guards_side(order));
+        let elsewhere = !self.scoped.contains_key(&here)
+            && self
+                .scoped
+                .keys()
+                .any(|(on, scoped, ..)| on == account && scoped == id);
         let newest = |map: OwnedMap| {
             recorded_ids_of(id)
                 .iter()
                 .filter_map(|name| recorded_at(&self.owned, map, account, name))
                 .reduce(math_max)
         };
-        let own = newest(OwnedMap::Ids);
         let disowned = newest(OwnedMap::Disowned);
+        // an id scoped elsewhere owns nothing here, but a disown of it still stands (#4464 review)
+        if elsewhere {
+            return disowned.map(|_| false);
+        }
+        let own = newest(OwnedMap::Ids);
         if own.is_none() && disowned.is_none() {
             return None;
         }
@@ -708,10 +827,11 @@ impl AutoStopState {
 
     /// TS: isOwnLegAfterFill. TS default: `now` `Date.now()`.
     fn is_own_leg_after_fill(&self, order: &Order, account: &str, now: f64) -> bool {
-        if order
-            .client_order_id
-            .as_deref()
-            .is_some_and(|id| !id.is_empty())
+        if self.resident
+            || order
+                .client_order_id
+                .as_deref()
+                .is_some_and(|id| !id.is_empty())
             || order.is_attached()
         {
             return false;
@@ -816,7 +936,7 @@ impl AutoStopState {
             return;
         }
         for order in orders {
-            if !is_stop_type(order) || self.recorded_ownership(account, &order.id).is_some() {
+            if !is_stop_type(order) || self.recorded_ownership(account, order).is_some() {
                 continue;
             }
             let slot = if entry_slot {
@@ -1003,7 +1123,7 @@ impl AutoStopState {
             )
         };
         orders.iter().any(|entry| {
-            if entry.symbol != symbol || !is_working_opening_row(entry, opening, orders) {
+            if entry.symbol != symbol || !is_working_opening_row(entry, opening, orders, None) {
                 return false;
             }
             let legs: Vec<&Rc<Order>> = orders
@@ -1044,7 +1164,8 @@ impl AutoStopState {
         now: f64,
     ) {
         let record = &self.owned;
-        if record.fresh
+        if self.resident
+            || record.fresh
             || record
                 .adopted
                 .as_ref()
@@ -1068,7 +1189,7 @@ impl AutoStopState {
                     o.status == OrderStatus::Open
                         && !o.is_attached()
                         && !is_auto_stop_client_order_id(o.client_order_id.as_deref())
-                        && self.recorded_ownership(account, &o.id).is_none()
+                        && self.recorded_ownership(account, o).is_none()
                         && is_loss_stop_for(o, &o.symbol, stop_guards_side(o))
                 })
                 .collect();
@@ -1151,7 +1272,7 @@ impl AutoStopState {
         account: &str,
         now: f64,
     ) -> bool {
-        if let Some(recorded) = self.recorded_ownership(account, &order.id) {
+        if let Some(recorded) = self.recorded_ownership(account, order) {
             return recorded;
         }
         if is_auto_stop_client_order_id(order.client_order_id.as_deref()) {
@@ -1239,7 +1360,7 @@ impl AutoStopState {
         if order.status != OrderStatus::Open || !may_be_unrecorded_auto_stop(order, exchange_name) {
             return None;
         }
-        if self.recorded_ownership(account, &order.id).is_some() {
+        if self.recorded_ownership(account, order).is_some() {
             return None;
         }
         let seen_key = format!("{account}|{}", order.id);
@@ -1287,7 +1408,7 @@ impl AutoStopState {
             return None;
         }
         let seen = *self.first_seen.get(&format!("{account}|{}", order.id))?;
-        if self.recorded_ownership(account, &order.id).is_some() {
+        if self.recorded_ownership(account, order).is_some() {
             return None;
         }
         if now - seen < OWNERSHIP_GIVE_UP_MS

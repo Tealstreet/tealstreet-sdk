@@ -570,6 +570,11 @@ impl Derive {
     }
 }
 impl Venue for Derive {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
     type Pending = Pending;
     fn display_name(&self) -> Option<&str> {
         Some("Derive")

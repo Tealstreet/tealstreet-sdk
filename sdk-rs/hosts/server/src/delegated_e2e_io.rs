@@ -584,8 +584,10 @@ impl Transport for Io {
         deadline: Option<f64>,
         class: safe_cex_engine::request_budget::RequestClass,
         startup: bool,
+        fence: Option<safe_cex_native::CommandFence>,
         e: Events,
     ) {
-        self.inner().request_account(r, deadline, class, startup, e)
+        self.inner()
+            .request_account(r, deadline, class, startup, fence, e)
     }
 }

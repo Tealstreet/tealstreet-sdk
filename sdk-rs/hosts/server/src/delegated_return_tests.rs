@@ -1367,6 +1367,80 @@ async fn an_in_place_only_release_still_returns_an_upgraded_account_in_place() {
         .await;
 }
 
+// TEAL-872: a resident's command signs and sends only under the authority it was admitted
+// with, which the engine reads before each signature and IO handoff.
+#[tokio::test]
+async fn a_resident_authority_ends_when_the_account_returns_to_the_browser() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let authority = f.account.signing.resident_authority().unwrap();
+            assert!(
+                authority().is_some(),
+                "the resident key signs for the account"
+            );
+
+            let (joined, _browser) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+
+            assert!(
+                authority().is_none(),
+                "a command admitted before the switch signs nothing"
+            );
+            assert!(
+                joined.signing.resident_authority().is_none(),
+                "no resident authority is issued once the browser signs"
+            );
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_resident_authority_ends_when_the_resident_key_is_erased() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let authority = f.account.signing.resident_authority().unwrap();
+            f.account.delegated().unwrap().revoke();
+            assert!(authority().is_none(), "an erased key authorizes nothing");
+            registry.dispose(&f.account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+// TEAL-872 (Codex r1 2): a guard of the resident's authority is a signing lease, so a return to
+// the browser refuses Busy while one is held and the key cannot be revoked between the engine's
+// check and its use; once it drops the return revokes the key and the authority ends.
+#[tokio::test]
+async fn a_held_resident_guard_holds_a_return_to_the_browser_off() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let authority = f.account.signing.resident_authority().unwrap();
+            let guard = authority().expect("the resident signs");
+            assert!(
+                matches!(
+                    f.account.signing.return_to_browser(9, Arc::new(|_| true)),
+                    Err(crate::envelope::ModeTransitionRefusal::Busy)
+                ),
+                "a held guard holds the return off"
+            );
+            assert!(authority().is_some(), "still the resident's");
+            drop(guard);
+
+            let (joined, _browser) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+            assert!(Arc::ptr_eq(&joined, &f.account), "returned in place");
+            assert!(authority().is_none());
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
 // Claude r2 N11: a return to COSIGNED in place erases the resident key, so nothing can hold it
 // for a resident write afterwards, though the account stays published.
 #[tokio::test]
