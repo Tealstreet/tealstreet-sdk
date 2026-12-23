@@ -1,10 +1,30 @@
 # CLAUDE.md — @tealstreet/safe-cex-web
 
-Browser candle-cache backend for `@tealstreet/safe-cex`. Persists chart data to IndexedDB.
+Browser adapters for `@tealstreet/safe-cex`. Browser-only: no Node or Redis deps, no SSR usage.
+Usage is in [`README.md`](README.md).
 
-- **Single export**: `IndexedDBCandleCacheBackend`
-- **Key file**: `src/candleCache/IndexedDBCandleCacheBackend.ts`
-- **Dependency**: `@tealstreet/safe-cex`
-- **Constraint**: browser-only — no Node or Redis deps; no SSR usage
-- **Design**: matches the cache contract used by the React Native and Redis backends so the rest of safe-cex stays storage-agnostic
-- **Used by**: `apps/web` for persistent chart history across sessions
+- **`src/candleCache/IndexedDBCandleCacheBackend.ts`** persists chart data to IndexedDB. It matches
+  the cache contract of the React Native and Redis backends, so safe-cex stays storage-agnostic.
+- **`src/cosigned/`** is the browser half of COSIGNED: frame decode, sign-request responder, init
+  payload and wire helpers, plus `cosignedClient.ts`, which composes them for a plain page. The
+  Tealstreet web app composes the same modules inside its own worker host. **There is one
+  implementation:** change it here, never in a host.
+- **`src/index.ts` does not export the client.** Hosts import the candle cache from the root entry,
+  and re-exporting the client would pull the exchange engine into that chunk.
+
+## COSIGNED rules
+
+- `signRequestResponder.ts` owns reply routing. The server counts a refusal toward disposing the
+  account but reads silence as a slow page, so a slow sign is **reported at 10 s, never refused**.
+  A signature is dropped 15 s after its request arrived.
+- An answer goes only to the connection, registration and request copy that asked. Call
+  `connectionChanged()` on every open and close. Admission proofs have their own single-use route
+  and never fall back to ordinary signing.
+- `registerSigningExchange` makes the engine that sends manual orders also answer the server, so
+  one engine issues every nonce. `registerSigningAccount` builds a separate engine from options.
+- A host's own admission rule goes through `registerSigningAccount`'s `admit`: it runs after the
+  previous credentials are dropped, so a refusal never leaves an old key signing.
+- `buildHostedInitPayload` is an allowlist. The secret never leaves the page, and
+  `refusesCosignedInit` is asked before anything is sent because an init carries the API key.
+- On a resumed socket the `resume` proof is the first frame. A `4100` close released the session,
+  so the next connection starts a new one.

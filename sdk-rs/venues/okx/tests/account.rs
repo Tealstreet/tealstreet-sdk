@@ -1546,3 +1546,68 @@ fn a_stop_row_carries_its_algo_client_id_from_rest_and_ws() {
         Some("tsaslATHU6Cdlf7sufaXzbvLI60k1Vj8")
     );
 }
+
+/// TEAL-933: OKX sends stop orders on the Business socket, so losing it hides them too.
+#[test]
+fn losing_the_stop_order_socket_marks_loaded_orders_stale() {
+    let (mut e, _, business, pending) = startup();
+    for action in pending
+        .iter()
+        .filter(|a| !is_get(a, "/api/v5/account/config"))
+    {
+        reply(&mut e, action, &envelope(""), 5.);
+    }
+    for _ in 0..8 {
+        let next: Vec<_> = prepared(&mut e, 5.)
+            .into_iter()
+            .filter(|a| matches!(a, Action::Http(_)))
+            .collect();
+        for action in &next {
+            reply(&mut e, action, &envelope(""), 5.);
+        }
+    }
+    assert!(e.store().loaded().orders && !e.store().loaded().orders_stale);
+    e.handle(
+        6.,
+        Event::WsClosed {
+            socket: business,
+            code: 1006,
+        },
+    );
+    assert!(e.store().loaded().orders && e.store().loaded().orders_stale);
+
+    // Its topics come back only after the login: a list read before that ends nothing.
+    let mut timers: Vec<_> = prepared(&mut e, 6.)
+        .iter()
+        .filter_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((*at_ms, *timer)),
+            _ => None,
+        })
+        .collect();
+    timers.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (business, at) = timers
+        .into_iter()
+        .find_map(|(at, timer)| {
+            e.handle(at, Event::TimerFired { timer });
+            prepared(&mut e, at).into_iter().find_map(|a| match a {
+                Action::WsConnect { socket, url, .. } if url.ends_with("/business") => {
+                    Some((socket, at))
+                }
+                _ => None,
+            })
+        })
+        .expect("replacement business socket");
+    e.handle(at, Event::WsOpened { socket: business });
+    prepared(&mut e, at);
+    e.store_mut().set_orders(Vec::new());
+    assert!(!e.store().loaded().orders_stale);
+    e.handle(
+        at,
+        Event::WsMessage {
+            socket: business,
+            text: r#"{"event":"login","code":"0","msg":""}"#,
+        },
+    );
+    handoff_actions(&mut e, at);
+    assert!(e.store().loaded().orders_stale);
+}

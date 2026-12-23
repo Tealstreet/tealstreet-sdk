@@ -441,6 +441,7 @@ fn settle(
                 .take(512)
                 .collect();
             data["error"] = json!({"message":message,"outcome":outcome});
+            order_contract::copy_error_classification(&error, &mut data["error"]);
             // The receipt stays unknown; the legs' results only let the client say which landed.
             if outcome == "unknown"
                 && let Some(elements) = leg_results(&error["elements"], leg_roles)
@@ -529,7 +530,7 @@ pub(crate) fn strip_roles(mut legs: Vec<Value>) -> Vec<Value> {
 }
 
 /// Native evidence that some part of the command took effect at the venue.
-fn partial_effects(error: &Value) -> bool {
+pub(crate) fn partial_effects(error: &Value) -> bool {
     error["partial"].is_object()
         || error["partialOrderIds"]
             .as_array()
@@ -644,7 +645,7 @@ mod tests {
             json!({"message":"replacement refused","outcome":"rejected","protection":"unprotected"}),
             // Accepted legs plus known refusals: the engine leaves outcome unset.
             json!({"message":"leg 2 rejected","partial":{"orderIds":["a"]}}),
-            json!({"message":"timed out","kind":"timeout","outcome":"unknown"}),
+            json!({"message":"timed out","kind":"timeout","outcome":"unknown","causeCode":"WRITE_TIMEOUT"}),
             json!({"name":"AuthExpired","message":"token expired"}),
             json!({"message":"venue said no"}),
             json!({"message":"unsent leg","outcome":"notSent","partialOrderIds":["a"]}),
@@ -654,6 +655,7 @@ mod tests {
             assert_eq!(frame["outcome"], "unknown", "{error}");
             assert_eq!(frame["error"]["outcome"], "unknown", "{error}");
             assert_eq!(frame["error"]["message"], error["message"], "{error}");
+            assert_eq!(frame["error"]["causeCode"], error["causeCode"], "{error}");
         }
 
         let not_sent =
@@ -661,6 +663,21 @@ mod tests {
                 .await;
         assert_eq!(not_sent["outcome"], "refused");
         assert_eq!(not_sent["error"]["outcome"], "notSent");
+    }
+
+    #[tokio::test]
+    async fn phemex_capacity_receipt_keeps_its_classification_for_placement() {
+        let error = json!({"message":"Trading is busy","kind":"rateLimited","outcome":"notSent",
+            "causeCode":"PHEMEX_TRADING_CAPACITY"});
+        let frame = settled(error.clone()).await;
+        assert_eq!(frame["outcome"], "refused");
+        assert_eq!(frame["error"], error);
+        let mut partial = error;
+        partial["partialOrderIds"] = json!(["placed"]);
+        let frame = settled(partial).await;
+        assert_eq!(frame["outcome"], "unknown");
+        assert!(frame["error"]["kind"].is_null());
+        assert!(frame["error"]["causeCode"].is_null());
     }
 
     // AGT-185, okx-t: entry and stop loss placed, take profit refused (51279). The

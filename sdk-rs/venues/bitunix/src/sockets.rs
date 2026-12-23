@@ -304,8 +304,11 @@ impl BitunixFutures {
                     .ok_or(SocketError::Stale)?;
                 // The reconnect's routing context: a timeout recovers, a close does not.
                 s.recover = matches!(reason, RetireReason::Timeout(_));
-                if matches!(s.feed, Feed::Private) {
+                let private = matches!(s.feed, Feed::Private);
+                let futures = matches!(s.feed, Feed::Futures);
+                if private {
                     self.account.private_live = false;
+                    self.retire_protection_witnesses();
                     if matches!(reason, RetireReason::Timeout(Timeout::Auth))
                         && !self.account.login_answered
                     {
@@ -316,7 +319,7 @@ impl BitunixFutures {
                         );
                     }
                 }
-                if matches!(s.feed, Feed::Futures) {
+                if futures {
                     for (symbol, book) in &mut self.books {
                         book.levels.clear();
                         book.initialized = false;

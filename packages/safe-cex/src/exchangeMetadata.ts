@@ -47,6 +47,8 @@ export type ExchangeMetadata = {
   enabledInDev: boolean;
   /** Whether this exchange is enabled in preview/staging environment */
   enableInPreview?: boolean;
+  /** Override the production flag for the CLI account inventory. */
+  enabledInCli?: boolean;
   /**
    * Hide this exchange from the "add API key" picker while keeping it fully
    * runnable for accounts already saved against it.
@@ -1229,6 +1231,9 @@ const BlofinMetadata: ExchangeMetadata = {
   darkLogo: '/static/exchanges/logos/BLOFIN/dark.png',
   refLink: 'https://teal.link/blofin',
   refImage: '/static/exchanges/reflinks/blofin/ref.svg',
+  supportedTPSLTriggerTypes: [OrderStopTriggerType.LastPrice, OrderStopTriggerType.MarkPrice],
+  defaultTPTriggerType: OrderStopTriggerType.LastPrice,
+  defaultSLTriggerType: OrderStopTriggerType.MarkPrice,
   requiresPassphrase: true,
   requiresApplicationId: false,
   enabled: true,
@@ -1732,6 +1737,7 @@ const DeriveMetadata: ExchangeMetadata = {
   requiresApplicationId: true,
   supportsSubaccount: true,
   enabled: false,
+  enabledInCli: true,
   enabledInDev: true,
   enableInPreview: false,
   supportsTestnet: true,
@@ -2427,6 +2433,18 @@ export const getExchangeMetadata = (exchange: ExchangeName, opts: Record<string,
     }
   }
   return metadata;
+};
+
+/** Choose the trigger for a protective stop managed by enforced risk. */
+export const resolveEnforcedRiskStopTrigger = (
+  metadata: Pick<ExchangeMetadata, 'supportedTPSLTriggerTypes' | 'defaultSLTriggerType'>,
+  configuredType?: OrderStopTriggerType,
+): OrderStopTriggerType | undefined => {
+  const { supportedTPSLTriggerTypes: supported, defaultSLTriggerType } = metadata;
+  if (supported.includes(OrderStopTriggerType.MarkPrice)) return OrderStopTriggerType.MarkPrice;
+  if (defaultSLTriggerType && supported.includes(defaultSLTriggerType)) return defaultSLTriggerType;
+  if (configuredType && supported.includes(configuredType)) return configuredType;
+  return supported[0];
 };
 
 export const isExchangeSupportedOnMobile = (exchange: string): boolean => {

@@ -57,7 +57,7 @@ fn seeded_with_socket() -> (Engine<Bingx>, SocketId) {
     let mut socket = respond(
         &mut engine,
         1.,
-        r#"{"code":0,"data":[{"symbol":"BTC-USDT","asset":"BTC","currency":"USDT","status":1,"quantityPrecision":4,"pricePrecision":1,"tradeMinLimit":"0","tradeMinQuantity":"0.0001","maxLongLeverage":125}]}"#,
+        r#"{"code":0,"data":[{"symbol":"BTC-USDT","asset":"BTC","currency":"USDT","status":1,"quantityPrecision":4,"pricePrecision":1,"tradeMinLimit":"0","tradeMinQuantity":"0.0001","tradeMinUSDT":2,"maxLongLeverage":125}]}"#,
     );
     socket = socket.or(respond(
         &mut engine,
@@ -620,4 +620,12 @@ fn ticker_data_arrays_still_warn_instead_of_reading_as_struct_sequences() {
             "{frame}"
         );
     }
+}
+
+#[test]
+fn the_minimum_order_value_reaches_the_order_minimum() {
+    let engine = seeded();
+    let market = &engine.store().markets()[0];
+    let minimum = engine.order_minimum(market, safe_cex_engine::model::OrderType::Market);
+    assert_eq!(minimum.value, 2.0);
 }

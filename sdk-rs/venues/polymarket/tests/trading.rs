@@ -2178,3 +2178,49 @@ fn fills_after_the_check_that_leave_less_than_the_minimum_say_the_order_is_gone(
         "{error:?}"
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_write_refused_before_the_host_sends_it_reports_what_already_happened() {
+    let mut h = H::new();
+    h.command(Command::PlaceOrders {
+        command: 51,
+        orders: vec![order()],
+    });
+    let write = h.take("/order");
+    assert_eq!(h.e.http_write_commands(write.id), [51]);
+    h.e.legacy_http_not_sent(
+        h.now,
+        write.id,
+        safe_cex_engine::request_context::Error::Revoked,
+        safe_cex_engine::VenueError::new("The command ran out of time."),
+    );
+    h.collect();
+    assert_eq!(h.failures.len(), 1);
+    assert_eq!(
+        h.failures[0].outcome,
+        Some(safe_cex_engine::Outcome::NotSent)
+    );
+
+    // The cancel landed, so refusing the replacement leaves no order.
+    h.failures.clear();
+    replace(&mut h, 52);
+    h.response("/data/order/o1", 200, &detail("o1", "CANCELED", 2.0));
+    h.fund();
+    let place = h.take("/order");
+    assert_eq!(place.method, Method::Post);
+    h.e.legacy_http_not_sent(
+        h.now,
+        place.id,
+        safe_cex_engine::request_context::Error::Revoked,
+        safe_cex_engine::VenueError::new("The command ran out of time."),
+    );
+    h.collect();
+    assert_eq!(h.writes(), 0);
+    assert_eq!(h.failures.len(), 1);
+    assert_ne!(
+        h.failures[0].outcome,
+        Some(safe_cex_engine::Outcome::NotSent),
+        "the cancel took effect"
+    );
+}

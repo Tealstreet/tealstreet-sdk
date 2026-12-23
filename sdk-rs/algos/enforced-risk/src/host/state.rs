@@ -1,0 +1,2171 @@
+//! TS: enforcedRiskAutoStopState.ts. The leaf state the opening decision and the maintainer share: the
+//! setting, the frozen max loss, the exclusions and which stops are auto stop loss's (TEAL-645). The
+//! jotai store becomes [`AutoStopState`]; its writer and reader become outboxes the host drains.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+use safe_cex_num::{js_number_string, math_max, math_min, number_from_string};
+use serde_json::{Map, Value};
+
+use super::client_order_id::is_auto_stop_client_order_id;
+use super::owned_record::{
+    AutoStopOwned, MAX_RECORDED_PER_ACCOUNT, OwnedMap, OwnedTimes, merge_auto_stop_owned,
+    read_auto_stop_owned, recorded_at,
+};
+use crate::attached_legs::is_working_opening_row;
+use crate::settings::{
+    AccountPolicy, MaxLoss, ModeSettings, frozen_max_loss_for, resolve_enforced_risk_account,
+};
+use crate::types::{
+    AutoStopOptions, Book, BracketEntry, HostFn, Market, Order, OrderSide, OrderStatus,
+    OrderStopScope, OrderType, PerSide, Position, PositionSide, is_positive_finite,
+};
+use crate::venues::{
+    AutoStopKind, AutoStopVenueSupport, auto_stop_unavailable_message, auto_stop_venue_support,
+};
+
+/// A position row as the host reads it. The crate's `Position` carries no `liquidationPrice`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostPosition {
+    pub position: Position,
+    pub liquidation_price: Option<f64>,
+}
+
+/// TS: OWNERSHIP_SETTLE_MS.
+pub const OWNERSHIP_SETTLE_MS: f64 = 12_000.0;
+/// TS: OWNERSHIP_GIVE_UP_MS.
+pub const OWNERSHIP_GIVE_UP_MS: f64 = 30_000.0;
+const READ_INTERVAL_MS: f64 = 10_000.0;
+const LATE_READ_INTERVAL_MS: f64 = 30_000.0;
+const LATE_READ_FOR_MS: f64 = 10.0 * 60_000.0;
+const RECHECK_SETTLE_MS: f64 = 2_000.0;
+const RECHECK_READ_INTERVAL_MS: f64 = 2_000.0;
+/// TS: OWN_LEG_MEMORY_MS.
+pub const OWN_LEG_MEMORY_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
+/// TS: LEGACY_ADOPTION_WINDOW_MS.
+pub const LEGACY_ADOPTION_WINDOW_MS: f64 = 10.0 * 60_000.0;
+/// TS: LEGS_FLAT.
+const LEGS_FLAT: &str = "flat";
+/// TS: LEGS_PARTIAL. The `legs` key prefix of a Bybit market entry's Partial (TEAL-692).
+const LEGS_PARTIAL: &str = "partial";
+/// TS: LEGS_SENT and LEGS_SHOWN. Markers beside a sent Orderly or WOO entry's price (TEAL-940).
+const LEGS_SENT: &str = "sent";
+const LEGS_SHOWN: &str = "shown";
+/// TS: LEGS_REPLACED. The `legs` key prefix on WOO, where a trader's whole stop may rest beside
+/// ours at the same price: read only by `adopt_own_legs_after_fill` (TEAL-939).
+const LEGS_REPLACED: &str = "replaced|";
+/// TS: REPLACEMENT_OVERLAP_MS.
+const REPLACEMENT_OVERLAP_MS: f64 = 5_000.0;
+const SEEN_MAP_CAP: usize = 512;
+/// TS: CORE_CREDITS_TRADER_STOPS. The pinned core cannot tell the trader's stops apart (SDK #4329).
+pub const CORE_CREDITS_TRADER_STOPS: bool = false;
+
+/// TS: FULL_STOP_VENUES. One Full stop per side, moved on an add (TEAL-644/645, TEAL-936, TEAL-939).
+const FULL_STOP_VENUES: [&str; 11] = [
+    "bybit",
+    "bybitinverse",
+    "bybitdemo",
+    "hyrotrader",
+    "woofi",
+    "kodiakfi",
+    "mode",
+    "what",
+    "bitunix",
+    "paper",
+    "woo",
+];
+/// TS: ORDERLY_VENUES. One stop and take profit pair per position, replaced whole by any new stop,
+/// whoever set it (TEAL-936).
+const ORDERLY_VENUES: [&str; 4] = ["woofi", "kodiakfi", "mode", "what"];
+/// TS: SLOT_VENUES. Bybit's API, the demo account's included: Full slot rows carry
+/// `stopScope: position`.
+const SLOT_VENUES: [&str; 4] = ["bybit", "bybitinverse", "bybitdemo", "paper"];
+/// TS: TRADER_WHOLE_STOP_VENUES. Auto stop loss keeps its own stops there as before, but never
+/// sends a whole one beside the trader's: both venues refuse a second (TEAL-939).
+const TRADER_WHOLE_STOP_VENUES: [&str; 5] = ["okx", "okxdemo", "okxeu", "okxeudemo", "blofin"];
+/// TS: PAIRED_BY_REPLACEMENT_VENUES. The engine cancels a whole stop or take profit to send it
+/// again as a pair with the other one just placed.
+const PAIRED_BY_REPLACEMENT_VENUES: [&str; 2] = ["woo", "blofin"];
+/// TS: NO_LEGACY_ADOPTION_VENUES. Their list cannot tell an older build's whole stop from the
+/// trader's, so it is taken as the trader's (TEAL-939).
+const NO_LEGACY_ADOPTION_VENUES: [&str; 7] = [
+    "woofi", "kodiakfi", "mode", "what", "woo", "blofin", "bitunix",
+];
+
+/// TS: AutoStopTradeState (`undefined` is `None` at the call).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoStopTradeState {
+    Open,
+    Resting,
+    Flat,
+}
+
+/// A side's mark in `trade.enforcedRiskAutoStopExcluded`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExclusionMark {
+    /// The trader's until it is seen flat (TEAL-600).
+    Excluded,
+    /// Open at turn-on with its balance unread, so not judged yet: nobody's to take over (TEAL-1035).
+    Pending,
+}
+
+/// One symbol's marked sides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExcludedSides {
+    pub long: Option<ExclusionMark>,
+    pub short: Option<ExclusionMark>,
+}
+
+impl ExcludedSides {
+    fn get(&self, side: PositionSide) -> Option<ExclusionMark> {
+        match side {
+            PositionSide::Long => self.long,
+            PositionSide::Short => self.short,
+        }
+    }
+
+    fn set(&mut self, side: PositionSide, mark: Option<ExclusionMark>) {
+        match side {
+            PositionSide::Long => self.long = mark,
+            PositionSide::Short => self.short = mark,
+        }
+    }
+}
+
+/// TS: EnforcedRiskAutoStopExcluded. `BTreeMap` where TS keeps insertion order.
+pub type AutoStopExcluded = BTreeMap<String, BTreeMap<String, ExcludedSides>>;
+
+/// One side named for an exclusion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SideRef {
+    pub account: String,
+    pub symbol: String,
+    pub side: PositionSide,
+}
+
+/// A read of the server's ownership record the host must run (TS `readServerRecord`'s `reader()`),
+/// answered through [`AutoStopState::fold_server_record`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OwnershipRead {
+    pub generation: u64,
+    pub started_at: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct OwnLeg {
+    key: String,
+    price: f64,
+    seen_at: f64,
+    /// `LEGS_PARTIAL`, or [`full_leg_kind`].
+    kind: &'static str,
+}
+
+/// The store the web host keeps in jotai settings and module memory, as one value.
+#[derive(Clone, Debug)]
+pub struct AutoStopState {
+    /// `trade.enforcedRiskMode`, with defaults applied.
+    pub mode: ModeSettings,
+    stored: AutoStopOwned,
+    page: AutoStopOwned,
+    owned: AutoStopOwned,
+    frozen: Value,
+    excluded: AutoStopExcluded,
+    /// Rust only (TEAL-1039): the marks a resident forgot at flat, which the settings still carry
+    /// until a page saves them. Memory only.
+    seen_flat: AutoStopExcluded,
+    own_leg_triggers: BTreeMap<String, OwnLeg>,
+    /// TS: besideOwnSince. When a whole stop not known as ours was first seen on WOO beside a
+    /// working one of ours.
+    beside_own_since: BTreeMap<String, f64>,
+    first_seen: BTreeMap<String, f64>,
+    moved_by_other: BTreeMap<String, f64>,
+    has_reader: bool,
+    folded_read_started_at: f64,
+    read_attempt_at: f64,
+    read_in_flight: bool,
+    read_generation: u64,
+    owned_changes: Vec<AutoStopOwned>,
+    reads: Vec<OwnershipRead>,
+    /// Rust only (TEAL-871): a DELEGATED resident's state ([`AutoStopState::resident`]).
+    resident: bool,
+    /// The resident's own stops by `ScopeKey`: the side each was placed on, when it was
+    /// remembered, and when it was last seen resting (what the cap keeps the newest of). One id on
+    /// two symbols or sides is two stops (#4464 CodeRabbit): a venue's ids may repeat across them.
+    scoped: BTreeMap<ScopeKey, (PositionSide, f64, f64)>,
+}
+
+/// A resident stop's identity: its account, id, symbol and guarded side (`side_name`).
+type ScopeKey = (String, String, String, &'static str);
+
+fn scope_key(account: &str, id: &str, symbol: &str, side: PositionSide) -> ScopeKey {
+    (
+        account.to_owned(),
+        id.to_owned(),
+        symbol.to_owned(),
+        side_name(side),
+    )
+}
+
+/// One of a resident's own stops, as [`AutoStopState::scoped_own_stops`] reads it back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScopedStop {
+    pub id: String,
+    pub symbol: String,
+    pub side: PositionSide,
+    pub at: f64,
+}
+
+impl ScopedStop {
+    /// Its identity without the account: one id on two symbols or sides is two stops.
+    pub fn key(&self) -> (String, String, &'static str) {
+        (self.id.clone(), self.symbol.clone(), side_name(self.side))
+    }
+}
+
+fn side_name(side: PositionSide) -> &'static str {
+    match side {
+        PositionSide::Long => "long",
+        PositionSide::Short => "short",
+    }
+}
+
+fn is_stop_type(order: &Order) -> bool {
+    matches!(
+        order.order_type,
+        OrderType::StopLoss | OrderType::TrailingStopLoss
+    )
+}
+
+fn is_protective_stop(order: &Order) -> bool {
+    is_stop_type(order)
+        && (order.reduce_only
+            || order.close == Some(true)
+            || order.amount == 0.0
+            || order.parent_id.is_some())
+}
+
+/// TS: stopGuardsSide. A sell stop guards a long, in one-way and hedge mode alike.
+pub fn stop_guards_side(order: &Order) -> PositionSide {
+    match order.side {
+        OrderSide::Sell => PositionSide::Long,
+        OrderSide::Buy => PositionSide::Short,
+    }
+}
+
+/// TS: isLossStopFor.
+pub fn is_loss_stop_for(order: &Order, symbol: &str, side: PositionSide) -> bool {
+    order.symbol == symbol && is_protective_stop(order) && stop_guards_side(order) == side
+}
+
+/// TS: stopTriggerOf.
+pub fn stop_trigger_of(order: &Order) -> Option<f64> {
+    is_positive_finite(order.price).then_some(order.price)
+}
+
+/// TS: isFullStop.
+pub fn is_full_stop(order: &Order) -> bool {
+    order.close == Some(true) || order.amount == 0.0
+}
+
+/// TS: keepsFullStopOn.
+pub fn keeps_full_stop_on(exchange_name: &str) -> bool {
+    FULL_STOP_VENUES.contains(&exchange_name)
+        && matches!(
+            auto_stop_venue_support(exchange_name),
+            AutoStopVenueSupport::Supported {
+                stop: AutoStopKind::Whole,
+                ..
+            }
+        )
+}
+
+/// TS: holdsOneWholeStop. Whether a whole stop the trader set holds the side, so auto stop loss
+/// leaves it to that stop.
+pub fn holds_one_whole_stop(exchange_name: &str) -> bool {
+    keeps_full_stop_on(exchange_name) || TRADER_WHOLE_STOP_VENUES.contains(&exchange_name)
+}
+
+/// TS: takesWholeStopAlone. Orderly's engine refuses an amount-0 stop sent by itself, so there only
+/// an entry can bring the side its first one.
+pub fn takes_whole_stop_alone(exchange_name: &str) -> bool {
+    !ORDERLY_VENUES.contains(&exchange_name)
+}
+
+/// TS: UNMARKED_SLOT_VENUES. One whole stop per position, listed at size 0 with no `stopScope`
+/// (TEAL-939).
+fn is_unmarked_slot_venue(exchange_name: &str) -> bool {
+    exchange_name == "bitunix" || TRADER_WHOLE_STOP_VENUES.contains(&exchange_name)
+}
+
+/// TS: PAIRED_BY_REPLACEMENT_VENUES.has.
+pub fn pairs_by_replacement(exchange_name: &str) -> bool {
+    PAIRED_BY_REPLACEMENT_VENUES.contains(&exchange_name)
+}
+
+/// TS: entryStopTakesFullSlot. HyroTrader on the fill, Orderly and WOO as soon as it is sent.
+pub fn entry_stop_takes_full_slot(exchange_name: &str) -> bool {
+    matches!(exchange_name, "hyrotrader" | "woo") || ORDERLY_VENUES.contains(&exchange_name)
+}
+
+/// TS: REBUILT_SLOT_VENUES. A take profit joining or leaving can place the side's stop again
+/// under a new id: Orderly on either, Bitunix when the take profit alone is cancelled, WOO when
+/// one joins. On WOO the price names only a just-sent entry's stop (`is_stop_of_sent_entry`).
+fn rebuilds_slot_stop(exchange_name: &str) -> bool {
+    matches!(exchange_name, "bitunix" | "woo") || ORDERLY_VENUES.contains(&exchange_name)
+}
+
+/// TS: stopRowId. The id a stop's row is listed under: BloFin answers a placement with the pair's
+/// `tpslId` and lists its stop as `<tpslId>__stop_loss` (TEAL-939).
+pub fn stop_row_id(exchange_name: &str, id: &str) -> String {
+    if exchange_name == "blofin" && !id.contains("__") {
+        format!("{id}__stop_loss")
+    } else {
+        id.to_owned()
+    }
+}
+
+/// TS: splitsSizedStops. WOO's engine splits a sized stop over the max lot into several orders and
+/// refuses an amend past it, so its own sized stops on a side count as one stop (TEAL-961).
+pub fn splits_sized_stops(exchange_name: &str) -> bool {
+    exchange_name == "woo"
+}
+
+/// TS: replacesSizedStop. A whole stop takes the place of a sized one of ours there: it is placed
+/// first, then consolidation cancels the sized one (TEAL-939).
+pub fn replaces_sized_stop(exchange_name: &str) -> bool {
+    keeps_full_stop_on(exchange_name) || pairs_by_replacement(exchange_name)
+}
+
+/// TS: wholeStopReplacesTakeProfit. A whole stop sent now would cancel the trader's whole take
+/// profit to place both as a pair, losing it if that fails (TEAL-939).
+pub fn whole_stop_replaces_take_profit(
+    orders: &[Rc<Order>],
+    symbol: &str,
+    side: PositionSide,
+    exchange_name: &str,
+) -> bool {
+    pairs_by_replacement(exchange_name)
+        && orders.iter().any(|o| {
+            o.symbol == symbol
+                && o.order_type == OrderType::TakeProfit
+                && !matches!(o.status, OrderStatus::Canceled | OrderStatus::Closed)
+                && stop_guards_side(o) == side
+                && is_full_stop(o)
+        })
+}
+
+/// TS: fullLegKind.
+fn full_leg_kind(exchange_name: &str) -> &'static str {
+    if pairs_by_replacement(exchange_name) {
+        LEGS_REPLACED
+    } else {
+        ""
+    }
+}
+
+/// TS: WORKING_LEG.
+fn is_working_leg(order: &Order) -> bool {
+    matches!(
+        order.status,
+        OrderStatus::Open | OrderStatus::Creating | OrderStatus::Updating
+    )
+}
+
+/// JS `.` matches anything but a line terminator.
+fn js_dot_all(text: &str) -> bool {
+    !text.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
+}
+
+/// Byte offsets of `__` in `text` with something after it, where `<text>__sl` would match `__.+__sl`.
+fn pair_marks(text: &str) -> impl Iterator<Item = usize> + '_ {
+    let bytes = text.as_bytes();
+    (0..bytes.len()).filter(move |&at| bytes[at..].starts_with(b"__") && bytes.len() > at + 2)
+}
+
+/// The order id of a Bitunix stop named `<order>__<position>__sl` (TS `/^(.+?)__.+__sl$/`).
+pub fn shared_order_id_of(id: &str) -> Option<&str> {
+    let rest = id.strip_suffix("__sl")?;
+    if !js_dot_all(id) {
+        return None;
+    }
+    pair_marks(rest).find(|&at| at > 0).map(|at| &id[..at])
+}
+
+/// TS: recordedIdsOf. Bitunix lists a stop as `<order>` alone and as `<order>__<position>__sl`
+/// beside a take profit, so it is recorded under both (TEAL-939).
+fn recorded_ids_of(id: &str) -> Vec<String> {
+    match shared_order_id_of(id) {
+        Some(order) => vec![id.to_owned(), order.to_owned()],
+        None => vec![id.to_owned()],
+    }
+}
+
+/// Where a whole stop may be put back by the venue's engine (`may_be_placed_again`): a host notes
+/// those stops on every orders change (TS `noteSharedStops`).
+pub fn puts_stops_back(exchange_name: &str) -> bool {
+    exchange_name == "bitunix" || pairs_by_replacement(exchange_name)
+}
+
+/// TS: mayBePlacedAgain. A whole stop the engine may cancel and place again by itself: on Bitunix
+/// one sharing its order with a take profit, when only that take profit is cancelled; on WOO and
+/// BloFin any, when a take profit joins it (TEAL-939).
+pub fn may_be_placed_again(order: &Order, exchange_name: &str) -> bool {
+    // TS `/__.+__sl$/`: only what follows the first mark is `.`
+    let named = || {
+        order
+            .id
+            .strip_suffix("__sl")
+            .is_some_and(|rest| pair_marks(rest).any(|at| js_dot_all(&rest[at + 2..])))
+    };
+    is_protective_stop(order)
+        && is_full_slot_stop(order, exchange_name)
+        && (pairs_by_replacement(exchange_name) || (exchange_name == "bitunix" && named()))
+}
+
+/// TS: isPositionFullStop.
+pub fn is_position_full_stop(order: &Order) -> bool {
+    order.extra.as_ref().and_then(|extra| extra.stop_scope) == Some(OrderStopScope::Position)
+        && is_full_stop(order)
+}
+
+/// TS: isPositionPartialStop. A Bybit Partial, which an entry's attached stop becomes on its fill.
+pub fn is_position_partial_stop(order: &Order) -> bool {
+    order.extra.as_ref().and_then(|extra| extra.stop_scope) == Some(OrderStopScope::Position)
+        && !is_full_stop(order)
+        && !order.is_attached()
+}
+
+/// TS: isFullSlotStop. OKX lists every trailing stop at size 0 whatever it covers, and takes a
+/// whole stop beside it, so there one never is the slot (TEAL-939).
+pub fn is_full_slot_stop(order: &Order, exchange_name: &str) -> bool {
+    if TRADER_WHOLE_STOP_VENUES.contains(&exchange_name)
+        && order.order_type == OrderType::TrailingStopLoss
+    {
+        return false;
+    }
+    if entry_stop_takes_full_slot(exchange_name) || is_unmarked_slot_venue(exchange_name) {
+        !order.is_attached() && is_full_stop(order)
+    } else {
+        is_position_full_stop(order)
+    }
+}
+
+fn same_price_loose(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9 * math_max(a.abs(), b.abs())
+}
+
+fn slot_key(account: &str, symbol: &str, side: PositionSide) -> String {
+    format!("{account}|{symbol}|{}", side_name(side))
+}
+
+/// TS: autoStopUnavailable. `pretty_name` is `exchangeMetadata[name]?.prettyName`.
+pub fn auto_stop_unavailable(exchange_name: &str, pretty_name: Option<&str>) -> Option<String> {
+    auto_stop_unavailable_message(
+        pretty_name.unwrap_or(exchange_name),
+        &auto_stop_venue_support(exchange_name),
+    )
+}
+
+/// TS: knownLiquidationPrice.
+fn known_liquidation_price(value: Option<f64>) -> Option<f64> {
+    value.filter(|price| is_positive_finite(*price))
+}
+
+/// TS: liquidationPriceOf.
+pub fn liquidation_price_of(positions: &[HostPosition], side: PositionSide) -> Option<f64> {
+    let row = positions
+        .iter()
+        .find(|row| row.position.side == side && row.position.contracts != 0.0)?;
+    known_liquidation_price(row.liquidation_price)
+}
+
+/// TS: byVenueId. Numeric ids by value, else by text.
+pub fn by_venue_id(a: &Order, b: &Order) -> Ordering {
+    let digits = |id: &str| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit());
+    let (x, y) = (a.id.as_str(), b.id.as_str());
+    if digits(x) && digits(y) && x.len() != y.len() {
+        return x.len().cmp(&y.len());
+    }
+    utf16_cmp(x, y)
+}
+
+/// JS `<` on strings: by UTF-16 code unit.
+fn utf16_cmp(a: &str, b: &str) -> Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
+
+/// TS: mayBeUnrecordedAutoStop.
+fn may_be_unrecorded_auto_stop(order: &Order, exchange_name: &str) -> bool {
+    if order.is_attached() || is_auto_stop_client_order_id(order.client_order_id.as_deref()) {
+        return false;
+    }
+    if !is_loss_stop_for(order, &order.symbol, stop_guards_side(order)) {
+        return false;
+    }
+    // WOO's sized stops too: auto stop loss places its own there untagged (TEAL-939)
+    if SLOT_VENUES.contains(&exchange_name)
+        || (entry_stop_takes_full_slot(exchange_name) && !splits_sized_stops(exchange_name))
+    {
+        return is_full_slot_stop(order, exchange_name);
+    }
+    if exchange_name.starts_with("hyperliquid") {
+        return false;
+    }
+    is_full_stop(order) || order.reduce_only
+}
+
+fn object(value: Option<&Value>) -> Option<&Map<String, Value>> {
+    value.and_then(Value::as_object)
+}
+
+/// TS: readExcluded, from stored JSON: `true` excludes a side, `'pending'` leaves it unjudged.
+pub fn read_auto_stop_excluded(value: &Value) -> AutoStopExcluded {
+    let mut out = AutoStopExcluded::new();
+    for (account, symbols) in object(Some(value)).into_iter().flatten() {
+        let mut row = BTreeMap::new();
+        for (symbol, sides) in object(Some(symbols)).into_iter().flatten() {
+            let mark = |key: &str| match sides.get(key)? {
+                Value::Bool(true) => Some(ExclusionMark::Excluded),
+                Value::String(text) if text == "pending" => Some(ExclusionMark::Pending),
+                _ => None,
+            };
+            row.insert(
+                symbol.clone(),
+                ExcludedSides {
+                    long: mark("long"),
+                    short: mark("short"),
+                },
+            );
+        }
+        out.insert(account.clone(), row);
+    }
+    out
+}
+
+impl AutoStopState {
+    /// The store as the settings hold it. `owned`, `frozen` and `excluded` are the stored JSON.
+    pub fn new(mode: ModeSettings, owned: &Value, frozen: &Value, excluded: &Value) -> Self {
+        let stored = read_auto_stop_owned(owned);
+        let frozen = if frozen.is_object() {
+            frozen.clone()
+        } else {
+            Value::Object(Map::new())
+        };
+        AutoStopState {
+            mode,
+            owned: stored.clone(),
+            stored,
+            page: AutoStopOwned::default(),
+            frozen,
+            excluded: read_auto_stop_excluded(excluded),
+            seen_flat: AutoStopExcluded::new(),
+            own_leg_triggers: BTreeMap::new(),
+            beside_own_since: BTreeMap::new(),
+            first_seen: BTreeMap::new(),
+            moved_by_other: BTreeMap::new(),
+            has_reader: false,
+            folded_read_started_at: f64::NEG_INFINITY,
+            read_attempt_at: f64::NEG_INFINITY,
+            read_in_flight: false,
+            read_generation: 0,
+            owned_changes: Vec::new(),
+            reads: Vec::new(),
+            resident: false,
+            scoped: BTreeMap::new(),
+        }
+    }
+
+    /// Rust only (TEAL-871): the state of a host that shares the account with a trader placing
+    /// stops of their own (the DELEGATED resident). An id it remembers on a symbol's side owns no
+    /// order elsewhere (venue ids need not be unique across symbols), and it adopts no stop by its
+    /// shape or price: no older build's whole stop, no leg after its fill.
+    pub fn resident(self) -> Self {
+        AutoStopState {
+            resident: true,
+            ..self
+        }
+    }
+
+    /// The stored frozen max loss changed (`trade.enforcedRiskAutoStopFrozen`): replaced whole.
+    pub fn set_frozen_max_loss(&mut self, frozen: &Value) {
+        self.frozen = if frozen.is_object() {
+            frozen.clone()
+        } else {
+            Value::Object(Map::new())
+        };
+    }
+
+    /// The stored exclusions changed (`trade.enforcedRiskAutoStopExcluded`, TEAL-600): replaced whole,
+    /// but for a resident's marks seen flat since, which these settings only still carry (TEAL-1039).
+    /// Set `mode` first: off ends every mark, so one that follows is a new turn-on's.
+    pub fn set_auto_stop_excluded(&mut self, excluded: &Value) {
+        self.excluded = read_auto_stop_excluded(excluded);
+        let seen_flat = std::mem::take(&mut self.seen_flat);
+        if !self.mode.enabled || !self.mode.auto_stop_loss {
+            return;
+        }
+        for (account, symbols) in seen_flat {
+            for (symbol, sides) in symbols {
+                for side in [PositionSide::Long, PositionSide::Short] {
+                    let seen = sides.get(side);
+                    // another mark there, or none, is the settings' newer word
+                    if seen.is_some() && self.exclusion_mark(&account, &symbol, side) == seen {
+                        self.forget_auto_stop_exclusion(&account, &symbol, side);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The settings' ownership record changed (a profile load): page memory still merges over it.
+    pub fn set_stored_owned(&mut self, value: &Value) {
+        self.stored = read_auto_stop_owned(value);
+        self.owned = merge_auto_stop_owned(&self.stored, &self.page).unwrap_or_default();
+    }
+
+    /// The record every ownership read sees (TS `readOwned`).
+    pub fn owned(&self) -> &AutoStopOwned {
+        &self.owned
+    }
+
+    /// The frozen max loss record as stored (`trade.enforcedRiskAutoStopFrozen`).
+    pub fn frozen(&self) -> &Value {
+        &self.frozen
+    }
+
+    /// The exclusions as stored (`trade.enforcedRiskAutoStopExcluded`).
+    pub fn excluded(&self) -> &AutoStopExcluded {
+        &self.excluded
+    }
+
+    /// TS `writer(change)`: each change of the record since the last drain, for the server.
+    pub fn take_owned_changes(&mut self) -> Vec<AutoStopOwned> {
+        std::mem::take(&mut self.owned_changes)
+    }
+
+    /// TS `reader()`: the server reads now due, each answered by `fold_server_record`.
+    pub fn take_ownership_reads(&mut self) -> Vec<OwnershipRead> {
+        std::mem::take(&mut self.reads)
+    }
+
+    /// TS: autoStopSettingOn.
+    pub fn auto_stop_setting_on(&self, account: &str) -> bool {
+        self.mode.auto_stop_loss
+            && matches!(
+                resolve_enforced_risk_account(&self.mode, account),
+                AccountPolicy::Enforced(_)
+            )
+    }
+
+    /// TS: autoStopActive.
+    pub fn auto_stop_active(
+        &self,
+        account: &str,
+        market: Option<&Market>,
+        exchange_name: &str,
+    ) -> bool {
+        market.is_some_and(|m| m.is_spot != Some(true) && m.option.is_none())
+            && self.auto_stop_setting_on(account)
+            && matches!(
+                auto_stop_venue_support(exchange_name),
+                AutoStopVenueSupport::Supported { .. }
+            )
+    }
+
+    fn write_owned(&mut self, change: AutoStopOwned) {
+        let next = merge_auto_stop_owned(&self.owned, &change).unwrap_or_default();
+        self.page = next.clone();
+        self.stored = next.clone();
+        self.owned = next;
+        self.owned_changes.push(change);
+    }
+
+    fn record_ids(&mut self, map: OwnedMap, account: &str, ids: &[String], at: f64) {
+        if ids.is_empty() {
+            return;
+        }
+        let record = &self.owned;
+        let empty = BTreeMap::new();
+        let times = record
+            .map(map)
+            .and_then(|accounts| accounts.get(account))
+            .unwrap_or(&empty);
+        // an own record lands after any disown of the id, even in the same millisecond
+        let at_for = |id: &str| match map {
+            OwnedMap::Ids => math_max(
+                at,
+                recorded_at(record, OwnedMap::Disowned, account, id).unwrap_or(f64::NEG_INFINITY)
+                    + 1.0,
+            ),
+            _ => at,
+        };
+        let next: Vec<(String, f64)> = ids.iter().map(|id| (id.clone(), at_for(id))).collect();
+        if next
+            .iter()
+            .all(|(id, time)| times.get(id).copied().unwrap_or(f64::NEG_INFINITY) >= *time)
+        {
+            return;
+        }
+        let mut accounts = OwnedTimes::new();
+        accounts.insert(account.to_owned(), next.into_iter().collect());
+        let mut change = AutoStopOwned::default();
+        match map {
+            OwnedMap::Ids => change.ids = Some(accounts),
+            OwnedMap::Disowned => change.disowned = Some(accounts),
+            OwnedMap::Entries => change.entries = Some(accounts),
+            OwnedMap::Legs => change.legs = Some(accounts),
+        }
+        self.write_owned(change);
+    }
+
+    /// TS: rememberOwnAutoStop. TS default: `at` `Date.now()`.
+    pub fn remember_own_auto_stop(&mut self, id: &str, account: &str, now: f64) {
+        self.record_ids(OwnedMap::Ids, account, &recorded_ids_of(id), now);
+    }
+
+    /// Rust only (TEAL-871): `remember_own_auto_stop` for a stop placed on `symbol`'s `side`.
+    pub fn remember_own_auto_stop_on(
+        &mut self,
+        id: &str,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+        now: f64,
+    ) {
+        if self.resident {
+            self.scoped
+                .insert(scope_key(account, id, symbol, side), (side, now, now));
+            // as many as the record keeps: an older id falls back to the account-wide record
+            loop {
+                let mine = || self.scoped.iter().filter(|(key, _)| key.0 == account);
+                if mine().count() <= MAX_RECORDED_PER_ACCOUNT {
+                    break;
+                }
+                let oldest = mine()
+                    .min_by(|(_, a), (_, b)| a.2.total_cmp(&b.2))
+                    .map(|(key, _)| key.clone());
+                if let Some(key) = oldest {
+                    self.scoped.remove(&key);
+                }
+            }
+        }
+        self.remember_own_auto_stop(id, account, now);
+    }
+
+    /// Rust only (TEAL-871): the resident's own stops on `account`.
+    pub fn scoped_own_stops<'a>(
+        &'a self,
+        account: &'a str,
+    ) -> impl Iterator<Item = ScopedStop> + 'a {
+        self.scoped
+            .iter()
+            .filter(move |((on, ..), _)| on == account)
+            .map(|((_, id, symbol, _), (side, at, _))| ScopedStop {
+                id: id.clone(),
+                symbol: symbol.clone(),
+                side: *side,
+                at: *at,
+            })
+    }
+
+    /// Rust only (TEAL-875): `remember_own_auto_stop` for a placement recorded held at `held_at`
+    /// and restored later. An id the trader took after that stays the trader's, under either of
+    /// a Bitunix stop's names (TEAL-959). It was placed on `symbol`'s `side`
+    /// (`remember_own_auto_stop_on`).
+    pub fn remember_restored_auto_stop(
+        &mut self,
+        id: &str,
+        account: &str,
+        (symbol, side): (&str, PositionSide),
+        held_at: f64,
+        now: f64,
+    ) {
+        let disowned = recorded_ids_of(id)
+            .iter()
+            .filter_map(|name| recorded_at(&self.owned, OwnedMap::Disowned, account, name))
+            .reduce(math_max);
+        if disowned.is_none_or(|at| at <= held_at) {
+            self.remember_own_auto_stop_on(id, account, symbol, side, now);
+        }
+    }
+
+    /// TS: keepOwnAutoStopsRecorded. Own stops still resting stay among the newest recorded ids.
+    pub fn keep_own_auto_stops_recorded(&mut self, account: &str, stops: &[Rc<Order>], now: f64) {
+        // Rust only (#4464 review A6): a resident stop still resting stays among the newest scoped
+        for stop in stops {
+            let key = scope_key(account, &stop.id, &stop.symbol, stop_guards_side(stop));
+            if let Some(scope) = self.scoped.get_mut(&key) {
+                scope.2 = now;
+            }
+        }
+        let Some(times) = self.owned.ids.as_ref().and_then(|ids| ids.get(account)) else {
+            return;
+        };
+        let recorded: Vec<String> = stops
+            .iter()
+            .flat_map(|o| recorded_ids_of(&o.id))
+            .filter(|id| times.contains_key(id))
+            .collect();
+        if recorded.is_empty() {
+            return;
+        }
+        let mut newest: Vec<f64> = times.values().copied().collect();
+        newest.sort_by(|a, b| crate::core::js_comparator_order(b - a));
+        let cutoff = newest
+            .get(MAX_RECORDED_PER_ACCOUNT / 2 - 1)
+            .copied()
+            .unwrap_or(f64::NEG_INFINITY);
+        let aging: Vec<String> = recorded
+            .into_iter()
+            .filter(|id| times[id] < cutoff)
+            .collect();
+        if !aging.is_empty() {
+            self.record_ids(OwnedMap::Ids, account, &aging, now);
+        }
+    }
+
+    /// TS: disownAutoStops.
+    pub fn disown_auto_stops(&mut self, ids: &[String], account: &str, now: f64) {
+        let names: Vec<String> = ids.iter().flat_map(|id| recorded_ids_of(id)).collect();
+        self.record_ids(OwnedMap::Disowned, account, &names, now);
+    }
+
+    /// TS: rememberOwnAutoStopEntries.
+    pub fn remember_own_auto_stop_entries(&mut self, ids: &[String], account: &str, now: f64) {
+        self.record_ids(OwnedMap::Entries, account, ids, now);
+    }
+
+    /// TS: rememberOwnAutoStopLeg. The Full row where an entry's stop takes the slot, or on Bybit
+    /// the Partial a `restless` entry leaves (TEAL-692). TS default: `restless` false.
+    #[allow(clippy::too_many_arguments)] // the TS signature
+    pub fn remember_own_auto_stop_leg(
+        &mut self,
+        account: &str,
+        exchange_name: &str,
+        symbol: &str,
+        side: PositionSide,
+        trigger: f64,
+        restless: bool,
+        now: f64,
+    ) {
+        if !trigger.is_finite() {
+            return;
+        }
+        let trigger = js_number_string(trigger);
+        let prefix = format!("{symbol}|{}|", side_name(side));
+        // past a flat mark written on a clock that runs ahead, or the leg would be forgotten as it is recorded
+        let flat_at = self.leg_at(account, &format!("{prefix}{LEGS_FLAT}"));
+        let at = math_max(now, flat_at + 1.0);
+        if entry_stop_takes_full_slot(exchange_name) {
+            let leg = format!("{prefix}{}{trigger}", full_leg_kind(exchange_name));
+            self.record_ids(OwnedMap::Legs, account, &[leg], at);
+            // read only where the stop's id is not known from the send; this clock's own time (TEAL-940)
+            if ORDERLY_VENUES.contains(&exchange_name) || pairs_by_replacement(exchange_name) {
+                let sent = format!("{prefix}{LEGS_SENT}|{trigger}");
+                self.record_ids(OwnedMap::Legs, account, &[sent], now);
+            }
+        } else if restless && SLOT_VENUES.contains(&exchange_name) {
+            let partial = format!("{prefix}{LEGS_PARTIAL}|{trigger}");
+            self.record_ids(OwnedMap::Legs, account, &[partial], at);
+        }
+    }
+
+    /// The account's recorded `legs`.
+    fn legs_of(&self, account: &str) -> BTreeMap<String, f64> {
+        self.owned
+            .legs
+            .as_ref()
+            .and_then(|legs| legs.get(account))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// When the account's `legs` recorded `key`, or -Infinity.
+    fn leg_at(&self, account: &str, key: &str) -> f64 {
+        self.owned
+            .legs
+            .as_ref()
+            .and_then(|legs| legs.get(account))
+            .and_then(|legs| legs.get(key))
+            .copied()
+            .unwrap_or(f64::NEG_INFINITY)
+    }
+
+    /// TS: recordedOwnership. True ours, false the trader's, `None` never recorded. A resident's
+    /// id remembered on another symbol or side records nothing of `order` (TEAL-871).
+    fn recorded_ownership(&self, account: &str, order: &Order) -> Option<bool> {
+        let id = order.id.as_str();
+        let here = scope_key(account, id, &order.symbol, stop_guards_side(order));
+        let elsewhere = !self.scoped.contains_key(&here)
+            && self
+                .scoped
+                .keys()
+                .any(|(on, scoped, ..)| on == account && scoped == id);
+        let newest = |map: OwnedMap| {
+            recorded_ids_of(id)
+                .iter()
+                .filter_map(|name| recorded_at(&self.owned, map, account, name))
+                .reduce(math_max)
+        };
+        let disowned = newest(OwnedMap::Disowned);
+        // an id scoped elsewhere owns nothing here, but a disown of it still stands (#4464 review)
+        if elsewhere {
+            return disowned.map(|_| false);
+        }
+        let own = newest(OwnedMap::Ids);
+        if own.is_none() && disowned.is_none() {
+            return None;
+        }
+        Some(own.is_some_and(|own| disowned.is_none_or(|disowned| own > disowned)))
+    }
+
+    /// TS: isOwnEntry.
+    fn is_own_entry(&self, entry: &Order, account: &str) -> bool {
+        is_auto_stop_client_order_id(entry.client_order_id.as_deref())
+            || recorded_at(&self.owned, OwnedMap::Entries, account, &entry.id).is_some()
+    }
+
+    /// TS: noteOwnAttachedLegs. TS default: `now` `Date.now()`.
+    // ports JS `!(a > b)`, which NaN satisfies
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    pub fn note_own_attached_legs(
+        &mut self,
+        account: &str,
+        exchange_name: &str,
+        orders: &[Rc<Order>],
+        now: f64,
+    ) {
+        for order in orders {
+            let Some(parent_id) = &order.parent_id else {
+                continue;
+            };
+            if *parent_id == order.id || !is_stop_type(order) {
+                continue;
+            }
+            let entry = orders.iter().find(|o| o.id == *parent_id);
+            let price = stop_trigger_of(order);
+            let (Some(entry), Some(price)) = (entry, price) else {
+                continue;
+            };
+            if !self.is_own_entry(entry, account) {
+                continue;
+            }
+            let key = slot_key(account, &order.symbol, stop_guards_side(order));
+            self.own_leg_triggers.insert(
+                format!("{account}|{}", order.id),
+                OwnLeg {
+                    key,
+                    price,
+                    seen_at: now,
+                    kind: if entry_stop_takes_full_slot(exchange_name) {
+                        full_leg_kind(exchange_name)
+                    } else {
+                        LEGS_PARTIAL
+                    },
+                },
+            );
+        }
+        self.own_leg_triggers
+            .retain(|_, leg| !(now - leg.seen_at > OWN_LEG_MEMORY_MS));
+    }
+
+    /// TS: isOwnLegAfterFill. TS default: `now` `Date.now()`.
+    fn is_own_leg_after_fill(&self, order: &Order, account: &str, now: f64) -> bool {
+        if self.resident
+            || order
+                .client_order_id
+                .as_deref()
+                .is_some_and(|id| !id.is_empty())
+            || order.is_attached()
+        {
+            return false;
+        }
+        let partial = order.extra.as_ref().and_then(|extra| extra.stop_scope)
+            == Some(OrderStopScope::Position)
+            && !is_full_stop(order);
+        if !partial && !is_full_stop(order) {
+            return false;
+        }
+        let Some(price) = stop_trigger_of(order) else {
+            return false;
+        };
+        let side = stop_guards_side(order);
+        let key = slot_key(account, &order.symbol, side);
+        let leg_kind = if partial { LEGS_PARTIAL } else { "" };
+        if self
+            .own_leg_triggers
+            .values()
+            .any(|leg| leg.key == key && leg.kind == leg_kind && same_price_loose(leg.price, price))
+        {
+            return true;
+        }
+        let prefix = format!("{}|{}|", order.symbol, side_name(side));
+        let Some(legs) = self.owned.legs.as_ref().and_then(|legs| legs.get(account)) else {
+            return false;
+        };
+        let flat_at = legs
+            .get(&format!("{prefix}{LEGS_FLAT}"))
+            .copied()
+            .unwrap_or(f64::NEG_INFINITY);
+        // a Partial is owned only by a Partial leg and a Full row only by a Full one: the other reads as NaN
+        let kind = if partial {
+            format!("{prefix}{LEGS_PARTIAL}|")
+        } else {
+            prefix.clone()
+        };
+        legs.iter().any(|(leg, at)| {
+            let Some(trigger) = leg.strip_prefix(&kind) else {
+                return false;
+            };
+            if now - at > OWN_LEG_MEMORY_MS || *at <= flat_at {
+                return false;
+            }
+            // a sent entry's price whose stop was not seen there within the wait is the trader's
+            let since = if partial {
+                None
+            } else {
+                unshown_since(legs, &prefix, trigger)
+            };
+            since.is_none_or(|since| within_send_wait(since, now))
+                && same_price_loose(js_number(trigger), price)
+        })
+    }
+
+    /// TS: isStopOfSentEntry. The whole stop an own WOO entry was just sent with, whose id no
+    /// answer names: at the sent price, within the send's wait, and only until a stop of ours was
+    /// seen there. Any other stop at that price is the trader's (TEAL-645, TEAL-939).
+    fn is_stop_of_sent_entry(
+        &mut self,
+        order: &Order,
+        account: &str,
+        orders: &[Rc<Order>],
+        now: f64,
+    ) -> bool {
+        let tagged = order
+            .client_order_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty());
+        let Some(price) = stop_trigger_of(order).filter(|_| !tagged && !self.resident) else {
+            return false;
+        };
+        let id = format!("{account}|{}", order.id);
+        let side = stop_guards_side(order);
+        let beside_own = orders.iter().any(|o| {
+            o.id != order.id
+                && is_working_leg(o)
+                && !o.is_attached()
+                && is_loss_stop_for(o, &order.symbol, side)
+                && self.owns_auto_stop(o, orders, account, now)
+        });
+        if beside_own {
+            self.beside_own_since.entry(id).or_insert(now);
+            return false;
+        }
+        if self
+            .beside_own_since
+            .get(&id)
+            .is_some_and(|since| now - since > REPLACEMENT_OVERLAP_MS)
+        {
+            return false;
+        }
+        let prefix = format!("{}|{}|", order.symbol, side_name(side));
+        let replaced = format!("{prefix}{LEGS_REPLACED}");
+        let legs = self.legs_of(account);
+        let flat_at = self.leg_at(account, &format!("{prefix}{LEGS_FLAT}"));
+        legs.iter().any(|(leg, at)| {
+            let Some(sent) = leg.strip_prefix(&replaced) else {
+                return false;
+            };
+            *at > flat_at
+                && unshown_since(&legs, &prefix, sent)
+                    .is_some_and(|sent_at| within_send_wait(sent_at, now))
+                && same_price_loose(js_number(sent), price)
+        })
+    }
+
+    /// TS: forgetOwnAutoStopLegs. TS default: `at` `Date.now()`.
+    pub fn forget_own_auto_stop_legs(
+        &mut self,
+        account: &str,
+        exchange_name: &str,
+        symbol: &str,
+        side: PositionSide,
+        at: f64,
+    ) {
+        if !entry_stop_takes_full_slot(exchange_name)
+            && !SLOT_VENUES.contains(&exchange_name)
+            && !rebuilds_slot_stop(exchange_name)
+        {
+            return;
+        }
+        let prefix = format!("{symbol}|{}|", side_name(side));
+        let flat_key = format!("{prefix}{LEGS_FLAT}");
+        let flat_at = self.leg_at(account, &flat_key);
+        let live: Vec<f64> = self
+            .legs_of(account)
+            .into_iter()
+            .filter(|(leg, time)| {
+                leg.starts_with(&prefix)
+                    && !leg.ends_with(&format!("|{LEGS_FLAT}"))
+                    && !is_leg_marker(leg, &prefix)
+                    && *time > flat_at
+            })
+            .map(|(_, time)| time)
+            .collect();
+        // a leg another device recorded on a clock that runs ahead is forgotten too (TEAL-940)
+        if !live.is_empty() {
+            let at = live.into_iter().fold(at, math_max);
+            self.record_ids(OwnedMap::Legs, account, &[flat_key], at);
+        }
+    }
+
+    /// TS: adoptOwnLegsAfterFill. TS's `Date.now()` reads are `now`.
+    // ports JS `!(a > b)`, which NaN satisfies
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    pub fn adopt_own_legs_after_fill(
+        &mut self,
+        account: &str,
+        exchange_name: &str,
+        orders: &[Rc<Order>],
+        now: f64,
+    ) {
+        let entry_slot =
+            entry_stop_takes_full_slot(exchange_name) || rebuilds_slot_stop(exchange_name);
+        if !entry_slot && !SLOT_VENUES.contains(&exchange_name) {
+            return;
+        }
+        let replaces = pairs_by_replacement(exchange_name);
+        self.beside_own_since
+            .retain(|_, since| !(now - *since > OWN_LEG_MEMORY_MS));
+        for order in orders {
+            if !is_stop_type(order) || self.recorded_ownership(account, order).is_some() {
+                continue;
+            }
+            // one the engine has cancelled is not adopted: it would stand for the stop that replaces it
+            if replaces && !is_working_leg(order) {
+                continue;
+            }
+            let slot = if entry_slot {
+                is_full_slot_stop(order, exchange_name)
+            } else {
+                is_position_partial_stop(order)
+            };
+            if !slot {
+                continue;
+            }
+            let own = if replaces {
+                self.is_stop_of_sent_entry(order, account, orders, now)
+            } else {
+                self.is_own_leg_after_fill(order, account, now)
+            };
+            if own {
+                self.remember_own_auto_stop(&order.id.clone(), account, now);
+            }
+        }
+    }
+
+    /// TS: keepOwnSlotTriggerRecorded. Where a take profit rebuilds the side's stop under a new
+    /// id, only its trigger still names it: an open side's own stop keeps its current trigger
+    /// recorded, and only that one. At a price it left, or once a stop settled as the trader's
+    /// holds the slot, any stop found there is the trader's. TS default: `now` `Date.now()`.
+    #[allow(clippy::too_many_arguments)] // the TS signature
+    // ports JS `!(a <= b)`, which NaN satisfies
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    pub fn keep_own_slot_trigger_recorded(
+        &mut self,
+        account: &str,
+        exchange_name: &str,
+        orders: &[Rc<Order>],
+        symbol: &str,
+        side: PositionSide,
+        own: Option<&Order>,
+        now: f64,
+    ) {
+        if !rebuilds_slot_stop(exchange_name) {
+            return;
+        }
+        let Some(own) = own else {
+            let theirs =
+                self.trader_full_slot_stop(account, orders, symbol, side, exchange_name, now);
+            if let Some(theirs) = theirs
+                && self
+                    .auto_stop_ownership_pending(&theirs, account, exchange_name, now)
+                    .is_none()
+            {
+                self.forget_own_auto_stop_legs(account, exchange_name, symbol, side, now);
+            }
+            return;
+        };
+        let Some(trigger) = stop_trigger_of(own) else {
+            return;
+        };
+        if !is_full_slot_stop(own, exchange_name) {
+            return;
+        }
+        let prefix = format!("{symbol}|{}|", side_name(side));
+        let flat = format!("{prefix}{LEGS_FLAT}");
+        let full_kind = full_leg_kind(exchange_name);
+        let current = format!("{prefix}{full_kind}{}", js_number_string(trigger));
+        let legs = self.legs_of(account);
+        let flat_at = legs.get(&flat).copied().unwrap_or(f64::NEG_INFINITY);
+        let at = legs.get(&current).copied().unwrap_or(f64::NEG_INFINITY);
+        let price_of = |leg: &str| leg[prefix.len()..].to_owned();
+        let at_trigger = |leg: &str| same_price_loose(js_number(&price_of(leg)), trigger);
+        let prices: Vec<(&String, f64)> = legs
+            .iter()
+            .filter(|(leg, _)| {
+                leg.starts_with(&prefix) && **leg != flat && !is_leg_marker(leg, &prefix)
+            })
+            .map(|(leg, time)| (leg, *time))
+            .collect();
+        // on a paired venue a newer sent price first reaches its slot before the one held is retired
+        if !full_kind.is_empty()
+            && at > flat_at
+            && prices.iter().any(|(leg, time)| {
+                leg[prefix.len()..].starts_with(full_kind)
+                    && *time > at
+                    && now - time < OWNERSHIP_GIVE_UP_MS
+            })
+        {
+            return;
+        }
+        // a price an entry was sent with whose stop has not shown yet: kept from its send for
+        // OWNERSHIP_GIVE_UP_MS, never renewed, and dropped once the own stop was seen there and moved off it
+        let unshown: Vec<(&String, f64)> = prices
+            .iter()
+            .filter(|(leg, time)| !at_trigger(leg) && !(*time <= flat_at))
+            .filter_map(|(leg, _)| {
+                unshown_since(&legs, &prefix, &price_of(leg)).map(|since| (*leg, since))
+            })
+            .collect();
+        let pending: Vec<&String> = unshown
+            .iter()
+            .filter(|(_, since)| within_send_wait(*since, now))
+            .map(|(leg, _)| *leg)
+            .collect();
+        let expired: Vec<&String> = unshown
+            .iter()
+            .filter(|(_, since)| !within_send_wait(*since, now))
+            .map(|(leg, _)| *leg)
+            .collect();
+        let sent_prefix = format!("{prefix}{LEGS_SENT}|");
+        let shown: BTreeMap<String, f64> = legs
+            .keys()
+            .filter_map(|leg| {
+                let price = leg.strip_prefix(&sent_prefix)?;
+                if !same_price_loose(js_number(price), trigger) {
+                    return None;
+                }
+                let since = unshown_since(&legs, &prefix, price)?;
+                Some((
+                    format!("{prefix}{LEGS_SHOWN}|{price}"),
+                    math_max(now, since),
+                ))
+            })
+            .collect();
+        // a price older than the current one, or tied with it by an earlier write, was left: only a pending send is kept
+        let left = prices.iter().any(|(leg, time)| {
+            **leg != current && *time > flat_at && *time <= at && !pending.contains(leg)
+        });
+        if at > flat_at && !left && expired.is_empty() && now - at < OWN_LEG_MEMORY_MS / 2.0 {
+            if !shown.is_empty() {
+                self.write_legs(account, shown);
+            }
+            return;
+        }
+        // past another device's flat mark on a clock that runs ahead, or this would write on every pass until
+        // then, and past an expired price stamped by such a clock, which this flat mark has to forget
+        let from = expired
+            .iter()
+            .map(|leg| legs.get(*leg).copied().unwrap_or(f64::NEG_INFINITY) + 2.0)
+            .fold(math_max(now, flat_at + 2.0), math_max);
+        let mut written = BTreeMap::from([(flat, from - 1.0), (current, from)]);
+        written.extend(shown);
+        written.extend(pending.into_iter().map(|leg| (leg.clone(), from)));
+        self.write_legs(account, written);
+    }
+
+    fn write_legs(&mut self, account: &str, legs: BTreeMap<String, f64>) {
+        self.write_owned(AutoStopOwned {
+            legs: Some(OwnedTimes::from([(account.to_owned(), legs)])),
+            ..AutoStopOwned::default()
+        });
+    }
+
+    /// TS: noteTraderFullStop. Every id in the side's Full slot is the trader's from here on;
+    /// returns those that were auto stop loss's, for the caller to hand back if the send is refused.
+    pub fn note_trader_full_stop(
+        &mut self,
+        account: &str,
+        orders: &[Rc<Order>],
+        symbol: &str,
+        side: PositionSide,
+        exchange_name: &str,
+        now: f64,
+    ) -> Vec<String> {
+        let slot: Vec<&Rc<Order>> = orders
+            .iter()
+            .filter(|o| {
+                o.status == OrderStatus::Open
+                    && is_loss_stop_for(o, symbol, side)
+                    && is_full_slot_stop(o, exchange_name)
+            })
+            .collect();
+        let own_before: Vec<String> = slot
+            .iter()
+            .filter(|o| self.owns_auto_stop(o, orders, account, now))
+            .map(|o| o.id.clone())
+            .collect();
+        let ids: Vec<String> = slot.iter().map(|o| o.id.clone()).collect();
+        self.disown_auto_stops(&ids, account, now);
+        // a take profit rebuilds their stop under a new id: no trigger auto stop loss recorded may name it then
+        if rebuilds_slot_stop(exchange_name) {
+            self.forget_own_auto_stop_legs(account, exchange_name, symbol, side, now);
+        }
+        own_before
+    }
+
+    /// TS: ownBracketRestsUnderFullSlot.
+    pub fn own_bracket_rests_under_full_slot(
+        &self,
+        account: &str,
+        orders: &[Rc<Order>],
+        symbol: &str,
+        side: PositionSide,
+        exchange_name: &str,
+        now: f64,
+    ) -> bool {
+        if exchange_name != "hyrotrader" || !keeps_full_stop_on(exchange_name) {
+            return false;
+        }
+        let opening = match side {
+            PositionSide::Long => OrderSide::Buy,
+            PositionSide::Short => OrderSide::Sell,
+        };
+        orders.iter().any(|entry| {
+            if entry.symbol != symbol || !is_working_opening_row(entry, opening, orders, None) {
+                return false;
+            }
+            let legs: Vec<&Rc<Order>> = orders
+                .iter()
+                .filter(|o| {
+                    o.parent_id.as_deref() == Some(entry.id.as_str())
+                        && o.id != entry.id
+                        && is_loss_stop_for(o, symbol, side)
+                        && is_working_leg(o)
+                })
+                .collect();
+            let bracketed = entry.stop_loss.is_some_and(|stop| stop > 0.0) || !legs.is_empty();
+            bracketed
+                && (self.is_own_entry(entry, account)
+                    || legs
+                        .iter()
+                        .any(|leg| self.owns_auto_stop(leg, orders, account, now)))
+        })
+    }
+
+    /// TS: markAutoStopOwnershipFresh.
+    pub fn mark_auto_stop_ownership_fresh(&mut self) {
+        if !self.owned.fresh {
+            self.write_owned(AutoStopOwned {
+                fresh: true,
+                ..AutoStopOwned::default()
+            });
+        }
+    }
+
+    /// TS: adoptLegacyAutoStops. TS's `Date.now()` is `now`.
+    pub fn adopt_legacy_auto_stops(
+        &mut self,
+        account: &str,
+        exchange_name: &str,
+        orders: &[Rc<Order>],
+        orders_loaded: bool,
+        now: f64,
+    ) {
+        let record = &self.owned;
+        if self.resident
+            || record.fresh
+            || record
+                .adopted
+                .as_ref()
+                .is_some_and(|adopted| adopted.get(account) == Some(&true))
+            || !orders_loaded
+        {
+            return;
+        }
+        let at = now;
+        let adopt_from = record.adopt_from.unwrap_or(at);
+        let mut adopted: Vec<String> = Vec::new();
+        let mut adopt = |id: &str| {
+            if !adopted.iter().any(|held| held == id) {
+                adopted.push(id.to_owned());
+            }
+        };
+        if at - adopt_from <= LEGACY_ADOPTION_WINDOW_MS {
+            let standalone: Vec<&Rc<Order>> = orders
+                .iter()
+                .filter(|o| {
+                    o.status == OrderStatus::Open
+                        && !o.is_attached()
+                        && !is_auto_stop_client_order_id(o.client_order_id.as_deref())
+                        && self.recorded_ownership(account, o).is_none()
+                        && is_loss_stop_for(o, &o.symbol, stop_guards_side(o))
+                })
+                .collect();
+            if SLOT_VENUES.contains(&exchange_name) {
+                for full in standalone.iter().filter(|o| is_position_full_stop(o)) {
+                    let Some(price) = stop_trigger_of(full) else {
+                        continue;
+                    };
+                    for o in &standalone {
+                        let same_side = o.symbol == full.symbol
+                            && stop_guards_side(o) == stop_guards_side(full);
+                        if same_side
+                            && stop_trigger_of(o).is_some_and(|t| same_price_loose(t, price))
+                        {
+                            adopt(&o.id);
+                        }
+                    }
+                }
+            } else if !NO_LEGACY_ADOPTION_VENUES.contains(&exchange_name) {
+                // OKX lists the trader's sized trailing stops at size 0 too (TEAL-939)
+                let whole = |o: &Order| {
+                    if TRADER_WHOLE_STOP_VENUES.contains(&exchange_name) {
+                        is_full_slot_stop(o, exchange_name)
+                    } else {
+                        is_full_stop(o)
+                    }
+                };
+                for o in standalone.iter().filter(|o| whole(o)) {
+                    adopt(&o.id);
+                }
+            }
+        }
+        let mut ids = OwnedTimes::new();
+        ids.insert(
+            account.to_owned(),
+            adopted.into_iter().map(|id| (id, at)).collect(),
+        );
+        self.write_owned(AutoStopOwned {
+            ids: Some(ids),
+            adopted: Some(BTreeMap::from([(account.to_owned(), true)])),
+            adopt_from: Some(adopt_from),
+            ..AutoStopOwned::default()
+        });
+    }
+
+    /// TS: traderHoldsFullSlot.
+    pub fn trader_holds_full_slot(
+        &self,
+        account: &str,
+        orders: &[Rc<Order>],
+        symbol: &str,
+        side: PositionSide,
+        exchange_name: &str,
+        now: f64,
+    ) -> bool {
+        self.trader_full_slot_stop(account, orders, symbol, side, exchange_name, now)
+            .is_some()
+    }
+
+    /// TS: traderFullSlotStop.
+    pub fn trader_full_slot_stop(
+        &self,
+        account: &str,
+        orders: &[Rc<Order>],
+        symbol: &str,
+        side: PositionSide,
+        exchange_name: &str,
+        now: f64,
+    ) -> Option<Rc<Order>> {
+        orders
+            .iter()
+            .find(|o| {
+                o.status == OrderStatus::Open
+                    && is_loss_stop_for(o, symbol, side)
+                    && !o.is_attached()
+                    && is_full_slot_stop(o, exchange_name)
+                    && !self.owns_auto_stop(o, orders, account, now)
+            })
+            .cloned()
+    }
+
+    /// TS: ownsAutoStop. The record's later word, then the tag, then an own entry's attached leg,
+    /// then that leg after its fill. TS default: `Date.now()` (inside `isOwnLegAfterFill`) is `now`.
+    pub fn owns_auto_stop(
+        &self,
+        order: &Order,
+        orders: &[Rc<Order>],
+        account: &str,
+        now: f64,
+    ) -> bool {
+        if let Some(recorded) = self.recorded_ownership(account, order) {
+            return recorded;
+        }
+        if is_auto_stop_client_order_id(order.client_order_id.as_deref()) {
+            return true;
+        }
+        if order.is_attached()
+            && let Some(parent_id) = &order.parent_id
+            && *parent_id != order.id
+        {
+            return orders
+                .iter()
+                .find(|o| o.id == *parent_id)
+                .is_some_and(|entry| self.is_own_entry(entry, account));
+        }
+        // Orderly lists an entry's stop under a group the entry's send answered with, never under the entry
+        if let Some(parent_id) = &order.parent_id
+            && recorded_at(&self.owned, OwnedMap::Entries, account, parent_id).is_some()
+        {
+            return true;
+        }
+        self.is_own_leg_after_fill(order, account, now)
+    }
+
+    /// TS: setAutoStopOwnedReader. `has_reader` is whether the host registered one.
+    pub fn set_auto_stop_owned_reader(&mut self, has_reader: bool) {
+        self.has_reader = has_reader;
+        self.forget_ownership_reads();
+    }
+
+    fn forget_ownership_reads(&mut self) {
+        self.first_seen.clear();
+        self.moved_by_other.clear();
+        self.folded_read_started_at = f64::NEG_INFINITY;
+        self.read_attempt_at = f64::NEG_INFINITY;
+        self.read_in_flight = false;
+        self.read_generation += 1;
+        self.reads.clear();
+    }
+
+    /// TS: readServerRecord. Queues a read when one is due.
+    fn read_server_record(&mut self, now: f64, interval: f64) {
+        if !self.has_reader || self.read_in_flight || now - self.read_attempt_at < interval {
+            return;
+        }
+        self.read_in_flight = true;
+        self.read_attempt_at = now;
+        self.reads.push(OwnershipRead {
+            generation: self.read_generation,
+            started_at: now,
+        });
+    }
+
+    /// The answer to a queued read: the stored record, or `None` when it failed.
+    pub fn fold_server_record(&mut self, read: OwnershipRead, stored: Option<&Value>) {
+        if read.generation != self.read_generation {
+            return;
+        }
+        if let Some(stored) = stored {
+            self.page = merge_auto_stop_owned(&self.page, &read_auto_stop_owned(stored))
+                .unwrap_or_default();
+            self.owned = merge_auto_stop_owned(&self.stored, &self.page).unwrap_or_default();
+            self.folded_read_started_at = math_max(self.folded_read_started_at, read.started_at);
+        }
+        self.read_in_flight = false;
+    }
+
+    // ports JS `!(a > b)`, which NaN satisfies
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    fn note_seen(seen: &mut BTreeMap<String, f64>, key: String, now: f64) {
+        if seen.len() >= SEEN_MAP_CAP {
+            seen.retain(|_, at| !(now - *at >= OWNERSHIP_GIVE_UP_MS));
+        }
+        seen.insert(key, now);
+    }
+
+    /// TS: autoStopOwnershipPending. `None` once this stop's owner is known, else the ms until it
+    /// is worth looking again; queues a read when one is due.
+    pub fn auto_stop_ownership_pending(
+        &mut self,
+        order: &Order,
+        account: &str,
+        exchange_name: &str,
+        now: f64,
+    ) -> Option<f64> {
+        if order.status != OrderStatus::Open || !may_be_unrecorded_auto_stop(order, exchange_name) {
+            return None;
+        }
+        if self.recorded_ownership(account, order).is_some() {
+            return None;
+        }
+        let seen_key = format!("{account}|{}", order.id);
+        let seen = match self.first_seen.get(&seen_key) {
+            Some(seen) => *seen,
+            None => {
+                Self::note_seen(&mut self.first_seen, seen_key, now);
+                now
+            }
+        };
+        if now - seen >= OWNERSHIP_GIVE_UP_MS {
+            if now - seen < OWNERSHIP_GIVE_UP_MS + LATE_READ_FOR_MS {
+                self.read_server_record(now, LATE_READ_INTERVAL_MS);
+            }
+            return None;
+        }
+        // a stop last changed long before this page saw it was recorded long ago
+        let changed = if order.last_update.is_finite() && order.last_update > 1e12 {
+            order.last_update
+        } else {
+            seen
+        };
+        let due = math_min(seen, changed) + OWNERSHIP_SETTLE_MS;
+        if self.has_reader && self.folded_read_started_at >= due {
+            return None;
+        }
+        if now >= due {
+            self.read_server_record(now, READ_INTERVAL_MS);
+        }
+        Some(math_max(
+            500.0,
+            math_min(due - now, seen + OWNERSHIP_GIVE_UP_MS - now),
+        ))
+    }
+
+    /// TS: autoStopLateOwnershipRead.
+    pub fn auto_stop_late_ownership_read(
+        &mut self,
+        order: &Order,
+        account: &str,
+        exchange_name: &str,
+        now: f64,
+    ) -> Option<f64> {
+        if order.status != OrderStatus::Open || !may_be_unrecorded_auto_stop(order, exchange_name) {
+            return None;
+        }
+        let seen = *self.first_seen.get(&format!("{account}|{}", order.id))?;
+        if self.recorded_ownership(account, order).is_some() {
+            return None;
+        }
+        if now - seen < OWNERSHIP_GIVE_UP_MS
+            || now - seen >= OWNERSHIP_GIVE_UP_MS + LATE_READ_FOR_MS
+        {
+            return None;
+        }
+        self.read_server_record(now, LATE_READ_INTERVAL_MS);
+        Some(LATE_READ_INTERVAL_MS)
+    }
+
+    /// TS: noteAutoStopMovedByOther.
+    pub fn note_auto_stop_moved_by_other(
+        &mut self,
+        order: &Order,
+        account: &str,
+        exchange_name: &str,
+        now: f64,
+    ) {
+        if order.is_attached() || is_auto_stop_client_order_id(order.client_order_id.as_deref()) {
+            return;
+        }
+        if !may_be_unrecorded_auto_stop(order, exchange_name) {
+            return;
+        }
+        Self::note_seen(
+            &mut self.moved_by_other,
+            format!("{account}|{}", order.id),
+            now,
+        );
+    }
+
+    /// TS: autoStopMoveRecheck.
+    pub fn auto_stop_move_recheck(
+        &mut self,
+        order: &Order,
+        account: &str,
+        now: f64,
+    ) -> Option<f64> {
+        let id = format!("{account}|{}", order.id);
+        let moved_at = *self.moved_by_other.get(&id)?;
+        let due = moved_at + RECHECK_SETTLE_MS;
+        if (self.has_reader && self.folded_read_started_at >= due)
+            || now - moved_at >= OWNERSHIP_GIVE_UP_MS
+        {
+            self.moved_by_other.remove(&id);
+            return None;
+        }
+        if now >= due {
+            self.read_server_record(now, RECHECK_READ_INTERVAL_MS);
+        }
+        Some(math_max(
+            500.0,
+            math_min(
+                math_max(due - now, RECHECK_READ_INTERVAL_MS),
+                moved_at + OWNERSHIP_GIVE_UP_MS - now,
+            ),
+        ))
+    }
+
+    /// TS: forgetOwnAutoStops. Page memory only: the synced record belongs to the settings.
+    pub fn forget_own_auto_stops(&mut self) {
+        self.page = AutoStopOwned::default();
+        self.owned = self.stored.clone();
+        self.own_leg_triggers.clear();
+        self.beside_own_since.clear();
+        self.forget_ownership_reads();
+    }
+
+    /// TS: wholeStopOf. The side's one auto stop: Full position slot first, then any whole stop,
+    /// then the lowest venue id.
+    pub fn whole_stop_of(
+        &self,
+        account: &str,
+        orders: &[Rc<Order>],
+        symbol: &str,
+        side: PositionSide,
+        now: f64,
+    ) -> Option<Rc<Order>> {
+        let mut owned: Vec<&Rc<Order>> = orders
+            .iter()
+            .filter(|o| {
+                is_loss_stop_for(o, symbol, side)
+                    && !o.is_attached()
+                    && (is_full_stop(o) || o.reduce_only)
+                    && self.owns_auto_stop(o, orders, account, now)
+            })
+            .collect();
+        owned.sort_by(|a, b| by_venue_id(a, b));
+        owned
+            .iter()
+            .find(|o| is_position_full_stop(o))
+            .or_else(|| owned.iter().find(|o| is_full_stop(o)))
+            .or_else(|| owned.first())
+            .map(|o| Rc::clone(o))
+    }
+
+    /// TS: isTraderExitTrigger. The core's own "owned stop" shape (an exit-side trigger order
+    /// that closes) that auto stop loss did not set (TEAL-689).
+    pub fn is_trader_exit_trigger(
+        &self,
+        o: &Order,
+        orders: &[Rc<Order>],
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+        now: f64,
+    ) -> bool {
+        let exit_side = match side {
+            PositionSide::Long => OrderSide::Sell,
+            PositionSide::Short => OrderSide::Buy,
+        };
+        o.symbol == symbol
+            && o.side == exit_side
+            && o.order_type != OrderType::Limit
+            && o.order_type != OrderType::Market
+            && (o.reduce_only || o.close == Some(true) || o.amount == 0.0)
+            && !self.owns_auto_stop(o, orders, account, now)
+    }
+
+    /// TS: coreBookOf. The book without the trader's exit stops while the core cannot tell them
+    /// apart; on a Full-stop venue the trader's Full slot stays in it.
+    pub fn core_book_of(
+        &self,
+        book: &Book,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+        exchange_name: Option<&str>,
+        now: f64,
+    ) -> Book {
+        if CORE_CREDITS_TRADER_STOPS {
+            return book.clone();
+        }
+        let orders = &book.orders;
+        let slot = exchange_name
+            .filter(|name| holds_one_whole_stop(name))
+            .and_then(|name| self.trader_full_slot_stop(account, orders, symbol, side, name, now));
+        let traders = |o: &Rc<Order>| {
+            !slot.as_ref().is_some_and(|slot| Rc::ptr_eq(slot, o))
+                && self.is_trader_exit_trigger(o, orders, account, symbol, side, now)
+        };
+        if !orders.iter().any(traders) {
+            return book.clone();
+        }
+        let mut out = book.clone();
+        out.orders = orders.iter().filter(|o| !traders(o)).cloned().collect();
+        out
+    }
+
+    /// TS: autoStopOptionsOf. The core asks `ownsStop`/`ownsEntryBracket` only of the book's own
+    /// rows, so both are answered from this snapshot of `orders` (by id), read when it is taken.
+    pub fn auto_stop_options_of(
+        &self,
+        account: &str,
+        orders: &[Rc<Order>],
+        positions: &[HostPosition],
+        symbol: &str,
+        side: PositionSide,
+        now: f64,
+    ) -> AutoStopOptions {
+        let owned: Vec<String> = orders
+            .iter()
+            .filter(|o| self.owns_auto_stop(o, orders, account, now))
+            .map(|o| o.id.clone())
+            .collect();
+        // TS: isTraderBracketedEntry: a row with a stop, neither tagged nor recorded as ours
+        let traders: Vec<String> = orders
+            .iter()
+            .filter(|o| {
+                o.stop_loss.is_some_and(|stop| stop > 0.0) && !self.is_own_entry(o, account)
+            })
+            .map(|o| o.id.clone())
+            .collect();
+        AutoStopOptions {
+            stop_order_id: self
+                .whole_stop_of(account, orders, symbol, side, now)
+                .map(|o| o.id.clone()),
+            liquidation_price: liquidation_price_of(positions, side),
+            owns_stop: Some(HostFn(Rc::new(move |order: &Order| {
+                owned.contains(&order.id)
+            }))),
+            owns_entry_bracket: Some(HostFn(Rc::new(
+                move |entry: BracketEntry<'_>| match entry {
+                    // a working entry carries no `stopLoss`, so it is never the trader's bracketed row
+                    BracketEntry::Entry(_) => true,
+                    BracketEntry::Order(order) => !traders.contains(&order.id),
+                },
+            ))),
+            ..AutoStopOptions::default()
+        }
+    }
+
+    /// TS: isAutoStopOrder. `account` is the order row's `account`; TS default: `orders` `[]`.
+    pub fn is_auto_stop_order(
+        &self,
+        order: &Order,
+        account: &str,
+        market: Option<&Market>,
+        exchange_name: Option<&str>,
+        orders: &[Rc<Order>],
+        now: f64,
+    ) -> bool {
+        let Some(exchange_name) = exchange_name else {
+            return false;
+        };
+        let side = stop_guards_side(order);
+        is_loss_stop_for(order, &order.symbol, side)
+            && self.owns_auto_stop(order, orders, account, now)
+            && self.auto_stop_active(account, market, exchange_name)
+            && !self.is_auto_stop_excluded(account, &order.symbol, side)
+    }
+
+    // --- frozen max loss ---
+
+    fn frozen_side(&self, account: &str, symbol: &str, side: PositionSide) -> Option<&Value> {
+        object(object(Some(&self.frozen))?.get(account))?
+            .get(symbol)
+            .and_then(|row| row.get(side_name(side)))
+    }
+
+    /// TS: isRestingRecord.
+    fn is_resting_record(&self, account: &str, symbol: &str, side: PositionSide) -> bool {
+        self.frozen_side(account, symbol, side)
+            .and_then(|record| record.get("resting"))
+            == Some(&Value::Bool(true))
+    }
+
+    fn patch_frozen(
+        &mut self,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+        value: Option<Value>,
+    ) {
+        let mut all = self.frozen.as_object().cloned().unwrap_or_default();
+        let mut account_row = object(all.get(account)).cloned().unwrap_or_default();
+        let mut symbol_row = object(account_row.get(symbol)).cloned().unwrap_or_default();
+        symbol_row.remove(side_name(side));
+        if let Some(value) = value {
+            symbol_row.insert(side_name(side).to_owned(), value);
+        }
+        account_row.remove(symbol);
+        if !symbol_row.is_empty() {
+            account_row.insert(symbol.to_owned(), Value::Object(symbol_row));
+        }
+        all.remove(account);
+        if !account_row.is_empty() {
+            all.insert(account.to_owned(), Value::Object(account_row));
+        }
+        self.frozen = Value::Object(all);
+    }
+
+    /// TS: frozenMaxLossOf. TS default: `includeResting` false.
+    pub fn frozen_max_loss_of(
+        &self,
+        account: &str,
+        symbol: &str,
+        max_loss: &MaxLoss,
+        include_resting: bool,
+    ) -> PerSide {
+        let read = |side: PositionSide| {
+            if !include_resting && self.is_resting_record(account, symbol, side) {
+                None
+            } else {
+                frozen_max_loss_for(Some(&self.frozen), account, symbol, side, max_loss)
+            }
+        };
+        PerSide {
+            long: read(PositionSide::Long),
+            short: read(PositionSide::Short),
+        }
+    }
+
+    /// TS: withFrozenMaxLoss. TS default: `includeResting` false.
+    pub fn with_frozen_max_loss(
+        &self,
+        book: &Book,
+        account: &str,
+        symbol: &str,
+        include_resting: bool,
+    ) -> Book {
+        match &book.policy {
+            AccountPolicy::Enforced(policy) if self.auto_stop_setting_on(account) => {
+                let mut out = book.clone();
+                out.frozen_max_loss = Some(self.frozen_max_loss_of(
+                    account,
+                    symbol,
+                    &policy.max_loss,
+                    include_resting,
+                ));
+                out
+            }
+            _ => book.clone(),
+        }
+    }
+
+    /// TS: noteAutoStopTrade. Freeze the side's max loss when it opens, forget it when flat.
+    /// TS default: `renew` false.
+    #[allow(clippy::too_many_arguments)]
+    pub fn note_auto_stop_trade(
+        &mut self,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+        state: Option<AutoStopTradeState>,
+        current: &MaxLoss,
+        resolved: Option<f64>,
+        renew: bool,
+    ) {
+        let Some(state) = state else { return };
+        if state == AutoStopTradeState::Flat {
+            if self
+                .frozen_side(account, symbol, side)
+                .is_some_and(js_truthy)
+            {
+                self.patch_frozen(account, symbol, side, None);
+            }
+            return;
+        }
+        let resting = state == AutoStopTradeState::Resting;
+        let held = frozen_max_loss_for(Some(&self.frozen), account, symbol, side, current);
+        let resting_record = self.is_resting_record(account, symbol, side);
+        if held.is_some() && resting_record == resting && !renew {
+            return;
+        }
+        let Some(resolved) = resolved.filter(|value| is_positive_finite(*value)) else {
+            // unreadable now: a record of the other kind belongs to a trade that is over
+            if held.is_some() && resting_record != resting {
+                self.patch_frozen(account, symbol, side, None);
+            }
+            return;
+        };
+        let mut record = Map::new();
+        record.insert("value".into(), serde_json::json!(resolved));
+        record.insert(
+            "from".into(),
+            serde_json::to_value(current).unwrap_or_default(),
+        );
+        if resting {
+            record.insert("resting".into(), Value::Bool(true));
+        }
+        self.patch_frozen(account, symbol, side, Some(Value::Object(record)));
+    }
+
+    /// TS: forgetFrozenMaxLossBeyond.
+    pub fn forget_frozen_max_loss_beyond(&mut self, account: &str, live: &BTreeSet<String>) {
+        let Some(row) = object(object(Some(&self.frozen)).and_then(|all| all.get(account))) else {
+            return;
+        };
+        if row.keys().all(|symbol| live.contains(symbol)) {
+            return;
+        }
+        let kept: Map<String, Value> = row
+            .iter()
+            .filter(|(symbol, _)| live.contains(*symbol))
+            .map(|(symbol, value)| (symbol.clone(), value.clone()))
+            .collect();
+        let mut all = self.frozen.as_object().cloned().unwrap_or_default();
+        all.remove(account);
+        if !kept.is_empty() {
+            all.insert(account.to_owned(), Value::Object(kept));
+        }
+        self.frozen = Value::Object(all);
+    }
+
+    /// TS: forgetFrozenMaxLoss.
+    pub fn forget_frozen_max_loss(&mut self) {
+        self.frozen = Value::Object(Map::new());
+    }
+
+    // --- excluded positions (TEAL-600) ---
+
+    /// TS: isAutoStopExcluded.
+    pub fn is_auto_stop_excluded(&self, account: &str, symbol: &str, side: PositionSide) -> bool {
+        self.exclusion_mark(account, symbol, side) == Some(ExclusionMark::Excluded)
+    }
+
+    /// TS: isAutoStopExclusionPending. Only the page judges the side; its verdict arrives in the
+    /// settings.
+    pub fn is_auto_stop_exclusion_pending(
+        &self,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+    ) -> bool {
+        self.exclusion_mark(account, symbol, side) == Some(ExclusionMark::Pending)
+    }
+
+    /// TS: markOf.
+    pub fn exclusion_mark(
+        &self,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+    ) -> Option<ExclusionMark> {
+        self.excluded.get(account)?.get(symbol)?.get(side)
+    }
+
+    /// TS: autoStopExcludedSymbols. Sorted, where TS keeps insertion order.
+    pub fn auto_stop_excluded_symbols(&self, account: &str) -> Vec<String> {
+        self.excluded
+            .get(account)
+            .map(|row| row.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// TS: setAutoStopExclusions. Returns the sides not already excluded; one replaces a pending mark.
+    pub fn set_auto_stop_exclusions(&mut self, exclusions: &[SideRef]) -> Vec<SideRef> {
+        let mut next = if self.mode.auto_stop_loss {
+            self.excluded.clone()
+        } else {
+            AutoStopExcluded::new()
+        };
+        let mut added = Vec::new();
+        for exclusion in exclusions {
+            let row = next.entry(exclusion.account.clone()).or_default();
+            let sides = row.entry(exclusion.symbol.clone()).or_default();
+            if sides.get(exclusion.side) == Some(ExclusionMark::Excluded) {
+                continue;
+            }
+            sides.set(exclusion.side, Some(ExclusionMark::Excluded));
+            added.push(exclusion.clone());
+        }
+        self.excluded = next;
+        added
+    }
+
+    /// TS: forgetAutoStopExclusion, for either mark.
+    pub fn forget_auto_stop_exclusion(&mut self, account: &str, symbol: &str, side: PositionSide) {
+        let mark = self.exclusion_mark(account, symbol, side);
+        if mark.is_none() {
+            return;
+        }
+        if self.resident {
+            self.seen_flat
+                .entry(account.to_owned())
+                .or_default()
+                .entry(symbol.to_owned())
+                .or_default()
+                .set(side, mark);
+        }
+        let Some(row) = self.excluded.get_mut(account) else {
+            return;
+        };
+        if let Some(sides) = row.get_mut(symbol) {
+            sides.set(side, None);
+            if *sides == ExcludedSides::default() {
+                row.remove(symbol);
+            }
+        }
+        if row.is_empty() {
+            self.excluded.remove(account);
+        }
+    }
+
+    /// TS: forgetAutoStopExclusions.
+    pub fn forget_auto_stop_exclusions(&mut self) {
+        self.excluded.clear();
+    }
+
+    /// TS: showsAutoStopExcluded.
+    pub fn shows_auto_stop_excluded(
+        &self,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+    ) -> bool {
+        self.auto_stop_setting_on(account) && self.is_auto_stop_excluded(account, symbol, side)
+    }
+
+    /// TS: autoStopActiveForSide.
+    pub fn auto_stop_active_for_side(
+        &self,
+        account: &str,
+        market: Option<&Market>,
+        exchange_name: &str,
+        side: PositionSide,
+    ) -> bool {
+        self.auto_stop_active(account, market, exchange_name)
+            && !market.is_some_and(|m| self.is_auto_stop_excluded(account, &m.symbol, side))
+    }
+}
+
+/// JS truthiness of a stored JSON value.
+fn js_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64().is_some_and(|n| n != 0.0 && !n.is_nan()),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
+/// TS: isLegMarker.
+fn is_leg_marker(leg: &str, prefix: &str) -> bool {
+    leg.strip_prefix(prefix).is_some_and(|rest| {
+        rest.starts_with(&format!("{LEGS_SENT}|")) || rest.starts_with(&format!("{LEGS_SHOWN}|"))
+    })
+}
+
+/// TS: unshownSince. When a sent entry's price went out, while the side's own stop has not been
+/// seen there since.
+fn unshown_since(legs: &BTreeMap<String, f64>, prefix: &str, price: &str) -> Option<f64> {
+    let sent = *legs.get(&format!("{prefix}{LEGS_SENT}|{price}"))?;
+    let shown = legs
+        .get(&format!("{prefix}{LEGS_SHOWN}|{price}"))
+        .copied()
+        .unwrap_or(f64::NEG_INFINITY);
+    (shown < sent).then_some(sent)
+}
+
+/// TS: withinSendWait. A send stamped further ahead than the wait came from a clock running ahead.
+fn within_send_wait(since: f64, now: f64) -> bool {
+    (now - since).abs() < OWNERSHIP_GIVE_UP_MS
+}
+
+/// JS `Number(text)` for a stored leg trigger.
+fn js_number(text: &str) -> f64 {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return 0.0;
+    }
+    number_from_string(trimmed)
+}
+
+#[cfg(test)]
+#[path = "state_tests.rs"]
+mod tests;

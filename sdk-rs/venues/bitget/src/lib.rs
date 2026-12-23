@@ -910,6 +910,31 @@ fn candle(row: &CandleRow) -> Candle {
 }
 
 impl Venue for BitgetFutures {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
+    /// `minTradeUSDT`. Coin-margined sizes are not dollar contracts, so it is not applied there.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum {
+            value: if self.inverse() {
+                0.0
+            } else {
+                self.trading
+                    .min_order_value
+                    .get(&market.symbol)
+                    .copied()
+                    .unwrap_or(0.0)
+            },
+            ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        }
+    }
+
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(telemetry::engine_unknown_outcome)
     }

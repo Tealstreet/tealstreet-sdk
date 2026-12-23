@@ -362,6 +362,8 @@ pub struct BybitLinear {
     classification: HashMap<String, InstrumentClassification>,
     derivatives: HashMap<String, DerivativeProduct>,
     order_caps: HashMap<String, OrderCaps>,
+    /// `minNotionalValue`/`minOrderAmt` by symbol. Market limits carry no value minimum.
+    min_order_value: HashMap<String, f64>,
     wallet: Option<account::Wallet>,
     /// Each position's mark and engine time when its unrealized PnL was read
     /// (`account::open_upnl`).
@@ -645,6 +647,7 @@ impl BybitLinear {
             classification: HashMap::new(),
             derivatives: HashMap::new(),
             order_caps: HashMap::new(),
+            min_order_value: HashMap::new(),
             wallet: None,
             valued_at: HashMap::new(),
             wallet_marks: HashMap::new(),
@@ -781,6 +784,20 @@ impl BybitLinear {
 
     fn owns_symbol(&self, symbol: &str) -> bool {
         self.category_for(symbol) == self.category
+    }
+
+    fn spot_orders_symbol(&self, symbol: &str) -> bool {
+        self.catalogs
+            .get(&Category::Spot)
+            .is_some_and(|markets| markets.iter().any(|market| market.symbol == symbol))
+    }
+
+    fn owns_orders_symbol(&self, symbol: &str) -> bool {
+        if self.variant.is_spot() {
+            self.spot_orders_symbol(symbol)
+        } else {
+            self.owns_symbol(symbol)
+        }
     }
 
     fn any_hedged(&self) -> bool {
@@ -2933,6 +2950,13 @@ fn decode_instrument(item: &str) -> serde_json::Result<Instrument<'_>> {
 }
 
 #[inline(never)]
+fn min_order_value(row: &Instrument<'_>) -> f64 {
+    row.lot_size_filter
+        .as_ref()
+        .and_then(|lot| present(&lot.min_notional_value))
+        .map_or(0.0, float)
+}
+
 fn classification_from_wire(row: &Instrument<'_>) -> InstrumentClassification {
     InstrumentClassification {
         market: 0,
@@ -3246,6 +3270,11 @@ impl BybitLinear {
 }
 
 impl Venue for BybitLinear {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some(if self.variant.is_hyro() {
             "HyroTrader"
@@ -3254,6 +3283,21 @@ impl Venue for BybitLinear {
         } else {
             "Bybit"
         })
+    }
+    /// Market limits as they are, plus the published minimum order value.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum {
+            value: self
+                .min_order_value
+                .get(&market.symbol)
+                .copied()
+                .unwrap_or(0.0),
+            ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        }
     }
     /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
     fn answers_cancel_with_symbols(&self) -> bool {
@@ -3384,6 +3428,20 @@ impl Venue for BybitLinear {
 
     fn refreshes_orders(&self) -> bool {
         !self.variant.is_hyro()
+    }
+
+    fn refresh_uncovered_orders(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.variant.is_hyro() {
+            self.refresh_hyro_snapshot(cx);
+        }
+    }
+
+    fn refreshes_orders_symbol(&self, symbol: &str) -> bool {
+        if self.variant.is_spot() {
+            self.spot_orders_symbol(symbol)
+        } else {
+            self.category_enabled(Category::for_symbol(symbol))
+        }
     }
 
     // reconcile_uncertain reads every product's orders at once; the engine
@@ -3848,6 +3906,8 @@ impl Venue for BybitLinear {
                 {
                     self.classification
                         .insert(row.symbol.to_string(), classification_from_wire(&row));
+                    self.min_order_value
+                        .insert(row.symbol.to_string(), min_order_value(&row));
                     if !self.variant.is_spot()
                         && let Some(caps) = OrderCaps::from_wire(&row)
                     {

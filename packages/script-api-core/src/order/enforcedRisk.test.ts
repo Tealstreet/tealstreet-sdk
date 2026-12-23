@@ -1951,7 +1951,7 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
   }
 });
 
-describe('TEAL-479: hosts without replacement capability retain baseline decisions', () => {
+describe('TEAL-479: hosts without replacement capability use the current decision baseline', () => {
   // Project decision data explicitly; messages and messageInfo are presentation metadata.
   // unknownBracketEntries is advice metadata #4244 adds on purpose; it does not change admission.
   // Keep every real decision field here and in the master baseline.
@@ -2041,11 +2041,12 @@ describe('TEAL-479: hosts without replacement capability retain baseline decisio
           })),
         }
       : { send: value.send, decision: decision(value.decision) };
-  // TEAL-512 baseline: known brackets cover resting fills before the first flat, including absent-capability hosts.
-  // Decision projections on the same seeds as the open-position sweep; only legacy ack fields are sent.
+  // TEAL-479/512 baseline includes TEAL-736's exact-world correction for duplicate known-bracket evidence.
+  // Both old digests were reproduced; all 80k books match a control containing only that exact-walk fix.
+  // Newly admitted sizes were checked against the independent venue walk before refreshing this baseline.
   const baselineDigests = [
-    '9a401306a16065490b034969618d707263ee431df648a109ad0a7f8fbbc4811d',
-    '98aa6cbb981d4b4f74fa651c1646f912422b53ab44cedebad131fdd96d40adfc',
+    '49d0c7dab97c45da6b11fe6813f9c80514acd0f0aeab5119a395b54eef75c165',
+    'c21ee171520d7cf87b2084fe0979e3e37a81d917c1bc66dada85d6a61ed53f8f',
   ];
   it.each([1_400_001, 21_400_001])(
     'matches the baseline across 40k absent-capability books (seed %i)',
@@ -16240,6 +16241,62 @@ describe("Luke's review (TEAL-485)", () => {
       });
     }
   });
+});
+
+describe('TEAL-695: independent venue worlds for newly modelled closer edits', () => {
+  for (const side of [LONG, SHORT]) {
+    const isLong = side === LONG;
+    const at = (price: number) => (isLong ? price : 200 - price);
+    const stop = (price: number, size: number | 'whole'): VenueStop => ({ price: at(price), exit: at(price), size });
+    const worlds = (
+      stops: readonly VenueStop[],
+      entries: readonly VenueEntry[],
+      mode: 'perOrder' | 'wholeStops' | 'everyStop',
+      dropOnFlat: false | 'brackets' | 'all',
+    ) => {
+      let worst = -Infinity;
+      for (let mask = 0; mask < 1 << entries.length; mask++)
+        worst = Math.max(
+          worst,
+          walkVenue({
+            isLong,
+            fee: 0,
+            buffer: 0,
+            held: [{ id: 'held', size: 1, price: 100 }],
+            stops,
+            entries: entries.filter((_, i) => mask & (1 << i)),
+            mode,
+            dropOnFlat,
+          }).loss,
+        );
+      return worst;
+    };
+    it(`${side}: each single-term bracket scope and flat-drop world loses no more than before`, () => {
+      const entries = [{ id: 'entry', size: 0.5, price: at(85), bracket: at(60) }];
+      for (const mode of ['perOrder', 'wholeStops', 'everyStop'] as const)
+        for (const drop of [false, 'brackets', 'all'] as const) {
+          const before = worlds([stop(70, 2)], entries, mode, drop);
+          const after = worlds([stop(85, 2)], entries, mode, drop);
+          expect(after).toBeLessThanOrEqual(Math.max(5, before));
+        }
+    });
+    it(`${side}: immediate events include stop-first and fill-first outcomes, and expose a real strand`, () => {
+      const pending = { id: 'pending', size: 0.5, price: 100, at: 100 };
+      const entry = { id: 'entry', size: 0.5, price: at(95), bracket: at(80) };
+      const before = [stop(100, 'whole'), stop(90, 'whole')];
+      const after = [stop(100, 'whole'), stop(96, 'whole')];
+      expect(worlds(before, [pending, entry], 'perOrder', false)).toBe(7.5);
+      expect(worlds(after, [pending, entry], 'perOrder', false)).toBe(9.5);
+      for (const mode of ['perOrder', 'wholeStops', 'everyStop'] as const)
+        for (const drop of [false, 'brackets', 'all'] as const)
+          expect(worlds(after, [pending, entry], mode, drop)).toBeLessThanOrEqual(
+            Math.max(20, worlds(before, [pending, entry], mode, drop)),
+          );
+      const bare = { id: entry.id, size: entry.size, price: entry.price };
+      expect(Number.isFinite(worlds(before, [pending, bare], 'perOrder', false))).toBe(true);
+      expect(worlds(after, [pending, bare], 'perOrder', false)).toBe(Infinity);
+    });
+  }
 });
 
 describe('TEAL-551: the unbounded trade warning', () => {
