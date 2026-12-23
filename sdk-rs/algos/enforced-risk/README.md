@@ -150,6 +150,17 @@ one `resident_auto_stop.unprotected` Sentry event per overdue window. The web ke
 `autoStopTelemetry.ts` until it runs this crate's maintainer (TEAL-657), and then forwards these
 records instead.
 
+### Attached stops a venue cannot move (TEAL-1004)
+
+Hyperliquid and Bitrue move a stop by replacing it (`places_before_cancel`), which an entry's attached stop cannot
+survive as attached. `tighten_needs_attached_move` is the one question: a looser row attached to an entry, or an own
+entry whose own row shows a looser stop. `SidePass::tighten` asks it before its first write, and again on each
+re-planned price, so a refused order never leaves the position's stop moved. `decide_enforced_risk_opening` asks the
+same for a preview. It answers `AttachedStop` only where the same order goes through once those stops could move;
+otherwise the reason is what refuses it there (the trader's stop, the minimum distance). A Hyperliquid attached stop is
+a row with no parent, so only the entry's reservation knows the bracket (`with_reserved_stops_shown`). The
+`web.attachedStop` parity family draws every shape on both venues and fails if it stops reaching a named venue.
+
 ### Auto SL add sizing
 
 For an add to an open position, Auto SL caps size using a stop at least

@@ -325,6 +325,66 @@ pub fn places_before_cancel(exchange_name: &str) -> bool {
     auto_stop_places_before_cancel(exchange_name) || exchange_name == "hyperliquid"
 }
 
+/// TS: canMoveAttachedStop. An attached stop can only be amended: replaced, it would no longer be the
+/// entry's (TEAL-547). No venue named moves everything.
+pub fn can_move_attached_stop(exchange_name: Option<&str>) -> bool {
+    exchange_name.is_none_or(|name| !places_before_cancel(name))
+}
+
+/// TS: isLooserStop.
+fn is_looser_stop(at: Option<f64>, price: f64, side: PositionSide, market: &Market) -> bool {
+    at.is_none_or(|at| {
+        (match side {
+            PositionSide::Long => at < price,
+            PositionSide::Short => at > price,
+        }) && !same_price(Some(at), price, market)
+    })
+}
+
+/// TS: ownWorkingEntries. Auto stop loss's own working entries that open `side`.
+pub(crate) fn own_working_entries<'a>(
+    state: &'a AutoStopState,
+    orders: &'a [Rc<Order>],
+    account: &'a str,
+    symbol: &'a str,
+    side: PositionSide,
+) -> impl Iterator<Item = &'a Rc<Order>> {
+    orders.iter().filter(move |o| {
+        o.symbol == symbol
+            && is_working_opening_row(o, entry_side(side), orders, None)
+            && state.is_own_entry(o, account)
+    })
+}
+
+/// TS: tightenNeedsAttachedMove. Whether tightening the side to `price` needs an attached stop moved
+/// on a venue that cannot (TEAL-1004): a row attached to an entry, or an own entry whose row shows
+/// the stop. A tighten asks it before any write, and a preview asks the same.
+#[allow(clippy::too_many_arguments)] // the TS arguments, with the state and clock the port passes
+pub fn tighten_needs_attached_move(
+    state: &AutoStopState,
+    orders: &[Rc<Order>],
+    account: &str,
+    market: &Market,
+    side: PositionSide,
+    price: f64,
+    exchange_name: Option<&str>,
+    now: f64,
+) -> bool {
+    let symbol = market.symbol.as_str();
+    !can_move_attached_stop(exchange_name)
+        && (orders.iter().any(|o| {
+            is_working(o)
+                && o.is_attached()
+                && is_loss_stop_for(o, symbol, side)
+                && state.owns_auto_stop(o, orders, account, now)
+                && is_looser_stop(stop_trigger_of(o), price, side, market)
+        }) || own_working_entries(state, orders, account, symbol, side).any(|entry| {
+            entry
+                .stop_loss
+                .is_some_and(|stop| stop > 0.0 && is_looser_stop(Some(stop), price, side, market))
+        }))
+}
+
 /// TS: tickOf.
 fn tick_of(market: &Market) -> f64 {
     let step = market.precision.price;
@@ -1919,9 +1979,18 @@ impl SidePass {
         loop {
             let step = match std::mem::replace(&mut self.stage, Stage::Done) {
                 Stage::Start => {
-                    self.prelude(ctx);
-                    self.stage = Stage::Stops(0);
-                    continue;
+                    let held = self.initial.as_ref().and_then(|plan| {
+                        self.refuse_held_attached_stop(ctx, plan, plan.price()?)
+                            .err()
+                    });
+                    match held {
+                        Some(error) => Err(error),
+                        None => {
+                            self.prelude(ctx);
+                            self.stage = Stage::Stops(0);
+                            continue;
+                        }
+                    }
                 }
                 Stage::Stops(index) => self.stop_step(ctx, index),
                 Stage::Final => self.final_step(ctx),
@@ -2264,6 +2333,33 @@ impl SidePass {
                 .is_some_and(|awaiting| !awaiting.is_empty());
     }
 
+    /// TS tightenAutoStop, before any write (TEAL-1004): a stop replaced first would stay moved for an
+    /// order never sent.
+    fn refuse_held_attached_stop(
+        &self,
+        ctx: &PassContext<'_, '_>,
+        plan: &SidePlan,
+        price: f64,
+    ) -> Result<(), PassError> {
+        if self.candidate_legs.is_some()
+            && tighten_needs_attached_move(
+                ctx.state,
+                ctx.view.orders,
+                &self.account,
+                &plan.market,
+                self.side,
+                price,
+                Some(ctx.view.exchange_name),
+                ctx.now,
+            )
+        {
+            return Err(PassError::Move(
+                messages::auto_attached_move_unsupported().into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// TS applySide's loop over the stops the pass started with.
     fn stop_step(
         &mut self,
@@ -2280,6 +2376,8 @@ impl SidePass {
         if !ctx.settings_current {
             return self.done(ctx);
         }
+        // asked again on each re-planned price
+        self.refuse_held_attached_stop(ctx, &plan, price)?;
         self.stage = Stage::Stops(index + 1);
         let Some(stop) = plan.stops.iter().find(|o| o.id == id).cloned() else {
             return Ok(None);

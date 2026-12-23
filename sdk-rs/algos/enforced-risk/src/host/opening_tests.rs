@@ -144,6 +144,7 @@ fn options() -> OpeningOptions<'static> {
         preview: false,
         account: ACCOUNT,
         exchange_name: Some("bybit"),
+        own_stop_under_auto: false,
     }
 }
 
@@ -437,6 +438,7 @@ fn admits_at_the_core_price(book: Book) {
                 ACCOUNT,
                 PositionSide::Long,
                 refused.price,
+                Some("bybit"),
                 T0,
             );
             assert_eq!(
@@ -501,7 +503,7 @@ fn a_tightened_book_puts_the_traders_stops_back() {
     );
     let price = 59_000.0;
     let core = auto_stop_book(&book, PositionSide::Long, price, None);
-    let tightened = tightened_book(&state, &book, ACCOUNT, PositionSide::Long, price, T0);
+    let tightened = tightened_book(&state, &book, ACCOUNT, PositionSide::Long, price, None, T0);
     // the core moves both looser stops; only its own keeps the move
     assert!(
         core.orders
@@ -539,7 +541,7 @@ fn the_tighten_moves_an_own_entry_bracket_and_keeps_the_traders() {
     let unowned = auto_stop_book(&book, PositionSide::Long, price, Some(&kept));
     assert!(Rc::ptr_eq(&unowned.orders[0], &book.orders[0]));
     // the entry carries a stop no rule names, so it is the trader's bracketed row
-    let tightened = tightened_book(&state, &book, ACCOUNT, PositionSide::Long, price, T0);
+    let tightened = tightened_book(&state, &book, ACCOUNT, PositionSide::Long, price, None, T0);
     assert!(Rc::ptr_eq(&tightened.orders[0], &book.orders[0]));
 }
 
@@ -731,9 +733,180 @@ fn an_entry_that_may_carry_two_brackets_keeps_the_farther_one() {
         assert!(sent_size(&decide_reported_add(&one, preview)).is_some());
         assert_eq!(sent_size(&decide_reported_add(&two, preview)), None);
     }
-    let tightened = tightened_book(&state(), &two, ACCOUNT, PositionSide::Long, 43_600.0, T0);
+    let tightened = tightened_book(
+        &state(),
+        &two,
+        ACCOUNT,
+        PositionSide::Long,
+        43_600.0,
+        None,
+        T0,
+    );
     for i in [1, 2] {
         assert!(Rc::ptr_eq(&tightened.orders[i], &two.orders[i]));
+    }
+}
+
+/// NX enforcedRiskAutoStop.attachedMove.test.ts: how an own entry's attached stop reaches the store.
+#[derive(Clone, Copy, Debug)]
+enum AttachedShape {
+    /// A row attached to the entry, beside the entry's own `stop_loss`.
+    Row,
+    /// Only the entry's own row.
+    EntryOnly,
+    /// A row of its own with no parent, as the engine reports Hyperliquid: only the reservation knows.
+    Separate,
+}
+
+fn attached_book(shape: AttachedShape) -> Book {
+    let mut book = own_entries_book(OLD_STOP, &[OLD_STOP]);
+    let child = |id: &str, size| Order {
+        client_order_id: Some(format!("tsaslchild1234567890{id}")),
+        ..stop_order(&format!("{id}-stop"), PositionSide::Long, OLD_STOP, size)
+    };
+    for (id, size) in [("e1", 0.5), ("e2", 0.538)] {
+        match shape {
+            AttachedShape::Row => book.orders.push(Rc::new(Order {
+                parent_id: Some(id.into()),
+                client_order_id: None,
+                ..child(id, size)
+            })),
+            AttachedShape::EntryOnly => {}
+            AttachedShape::Separate => book.orders.push(Rc::new(child(id, size))),
+        }
+    }
+    if matches!(shape, AttachedShape::Separate) {
+        for order in &mut book.orders {
+            if OWN_ENTRIES.contains(&order.id.as_str()) {
+                *order = Rc::new(Order {
+                    stop_loss: None,
+                    ..(**order).clone()
+                });
+            }
+        }
+    }
+    book
+}
+
+fn decide_on(book: &Book, venue: &'static str, preview: bool) -> OpeningDecision {
+    decide_enforced_risk_opening(
+        &state(),
+        book,
+        &market_buy(44_535.0, 0.136),
+        GateMode::Cap,
+        true,
+        OpeningOptions {
+            preview,
+            exchange_name: Some(venue),
+            ..options()
+        },
+        &[],
+        T0,
+    )
+}
+
+// TS (NX): "is refused by the preview and the send alike, naming the venue, before any write"
+#[test]
+fn a_venue_that_cannot_move_an_attached_stop_is_named_for_an_add_that_needs_it() {
+    for shape in [
+        AttachedShape::Row,
+        AttachedShape::EntryOnly,
+        AttachedShape::Separate,
+    ] {
+        let book = attached_book(shape);
+        for venue in ["hyperliquid", "bitrue"] {
+            for preview in [true, false] {
+                let decided = decide_on(&book, venue, preview);
+                let OpeningDecision::Refuse { reason, message } = &decided else {
+                    panic!("{shape:?} on {venue}, preview {preview}: {decided:?}");
+                };
+                assert_eq!(*reason, AutoStopRefusalReason::AttachedStop);
+                assert_eq!(
+                    message.text,
+                    "Not sent. Auto stop loss could not tighten the stop for this order first (this venue cannot \
+                     move an attached stop without cancelling it first). The stop is unchanged."
+                );
+            }
+        }
+    }
+    // the control: a venue that moves it admits the same add
+    assert!(
+        sent_size(&decide_on(
+            &attached_book(AttachedShape::EntryOnly),
+            "kucoin",
+            true
+        ))
+        .is_some()
+    );
+}
+
+// TS (NX): "gives the trader's own stop as the reason where a trader's entry is what blocks"
+#[test]
+fn the_venue_is_not_named_where_the_order_is_refused_with_the_stops_moved_too() {
+    for shape in [
+        AttachedShape::Row,
+        AttachedShape::EntryOnly,
+        AttachedShape::Separate,
+    ] {
+        let mut book = attached_book(shape);
+        // the trader's own entry, whose far stop no tighten moves
+        book.orders.push(Rc::new(Order {
+            stop_loss: Some(30_000.0),
+            ..limit_entry("theirs", PositionSide::Long, 44_100.0, 0.2)
+        }));
+        for venue in ["hyperliquid", "bitrue"] {
+            for preview in [true, false] {
+                let decided = decide_on(&book, venue, preview);
+                assert_eq!(sent_size(&decided), None);
+                assert!(
+                    !matches!(
+                        decided,
+                        OpeningDecision::Refuse {
+                            reason: AutoStopRefusalReason::AttachedStop,
+                            ..
+                        }
+                    ),
+                    "{shape:?} on {venue}, preview {preview}"
+                );
+            }
+        }
+    }
+}
+
+// TS (NX): "refuses an order carrying the trader's own stop alike, since its send tightens first too"
+#[test]
+fn an_order_with_the_traders_own_stop_is_held_by_its_tighten_too() {
+    let book = attached_book(AttachedShape::Row);
+    let candidate = Candidate {
+        attached_stop: Some(44_000.0),
+        ..market_buy(44_535.0, 0.136)
+    };
+    for venue in ["hyperliquid", "bitrue"] {
+        let decided = decide_enforced_risk_opening(
+            &state(),
+            &book,
+            &candidate,
+            GateMode::Cap,
+            false,
+            OpeningOptions {
+                preview: true,
+                exchange_name: Some(venue),
+                own_stop_under_auto: true,
+                ..options()
+            },
+            &[],
+            T0,
+        );
+        assert!(
+            matches!(
+                decided,
+                OpeningDecision::Refuse {
+                    reason: AutoStopRefusalReason::AttachedStop,
+                    ..
+                }
+            ),
+            "{venue}: {decided:?}"
+        );
     }
 }
 

@@ -13,7 +13,7 @@ use parity::book;
 use parity::wire::{Wire, diff};
 use safe_cex_enforced_risk::host::maintainer::{
     Action, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult, SidePass,
-    StoreView,
+    StoreView, tighten_needs_attached_move,
 };
 use safe_cex_enforced_risk::host::messages::RuntimeMessage;
 use safe_cex_enforced_risk::host::opening::{
@@ -30,7 +30,7 @@ use safe_cex_enforced_risk::types::{
     AutoStopOpening, BracketEntry, Candidate, GateMode, Market, Order, Position, PositionSide,
     WorkingEntry,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -40,12 +40,13 @@ const ACCOUNT: &str = "main";
 const SYMBOL: &str = "SYM";
 const T0: f64 = 1_765_800_000_000.0;
 /// Every family the oracle prints; one printed by only one side fails.
-const FAMILIES: [&str; 8] = [
+const FAMILIES: [&str; 9] = [
     "web.ownedRecord",
     "web.ownership",
     "web.autoStopOptionsOf",
     "web.coreBookOf",
     "web.decideOpening",
+    "web.attachedStop",
     "web.autoStopWorded",
     "web.pastMaxLossAlone",
     "web.maintainer",
@@ -118,6 +119,54 @@ fn reason_text(reason: AutoStopRefusalReason) -> &'static str {
         AutoStopRefusalReason::NoFit => "noFit",
         AutoStopRefusalReason::Liquidation => "liquidation",
         AutoStopRefusalReason::StopLimit => "stopLimit",
+        AutoStopRefusalReason::AttachedStop => "attachedStop",
+    }
+}
+
+/// `decideEnforcedRiskOpening`'s answer to a drawn case.
+fn decided_wire(input: &Wire, state: &AutoStopState, preview: bool) -> Wire {
+    let name = input.get("exchangeName").str().to_string();
+    let candidate: Candidate = input.get("candidate").read();
+    let options = OpeningOptions {
+        preview,
+        account: ACCOUNT,
+        exchange_name: input.get("withExchange").is_true().then_some(name.as_str()),
+        own_stop_under_auto: input.get("ownStopUnderAuto").is_true(),
+    };
+    match decide_enforced_risk_opening(
+        state,
+        &book::build_for_legacy_auto_stop(input.get("book")),
+        &candidate,
+        input.get("gateMode").read(),
+        input.get("autoStopLoss").is_true(),
+        options,
+        &positions_of(input.get("book").get("positions")),
+        input.get("now").num(),
+    ) {
+        OpeningDecision::Refuse { reason, message } => object(vec![
+            ("kind", Wire::Str("refuse".into())),
+            ("reason", Wire::Str(reason_text(reason).into())),
+            ("message", message_wire(&message)),
+        ]),
+        OpeningDecision::Decision {
+            outcome,
+            worded,
+            candidate,
+            auto_stop,
+            auto_sized,
+        } => {
+            let mut members = vec![
+                ("kind", Wire::Str("decision".into())),
+                ("outcome", Wire::of(&outcome)),
+                ("worded", worded_wire(worded)),
+                ("candidate", Wire::of(&candidate)),
+                ("autoSized", Wire::Bool(auto_sized)),
+            ];
+            if let Some(at) = auto_stop {
+                members.push(("autoStop", Wire::of(&AutoStopOpening::Price(at))));
+            }
+            object(members)
+        }
     }
 }
 
@@ -262,52 +311,38 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
                 now(),
             ))
         }
-        "web.decideOpening" => {
+        "web.decideOpening" => decided_wire(input, &seeded_state(), input.get("preview").is_true()),
+        "web.attachedStop" => {
             let state = seeded_state();
-            let name = exchange();
-            let candidate: Candidate = input.get("candidate").read();
-            let mode: GateMode = input.get("gateMode").read();
-            let options = OpeningOptions {
-                preview: input.get("preview").is_true(),
-                account: ACCOUNT,
-                exchange_name: input.get("withExchange").is_true().then_some(name.as_str()),
+            let orders = book_orders();
+            let market: Market = input.get("book").get("ctx").get("market").read();
+            let held = |price: f64| {
+                Wire::Bool(tighten_needs_attached_move(
+                    &state,
+                    &orders,
+                    ACCOUNT,
+                    &market,
+                    side_of(input.get("side")),
+                    price,
+                    Some(&exchange()),
+                    now(),
+                ))
             };
-            let positions = positions_of(input.get("book").get("positions"));
-            match decide_enforced_risk_opening(
-                &state,
-                &book::build_for_legacy_auto_stop(input.get("book")),
-                &candidate,
-                mode,
-                input.get("autoStopLoss").is_true(),
-                options,
-                &positions,
-                now(),
-            ) {
-                OpeningDecision::Refuse { reason, message } => object(vec![
-                    ("kind", Wire::Str("refuse".into())),
-                    ("reason", Wire::Str(reason_text(reason).into())),
-                    ("message", message_wire(&message)),
-                ]),
-                OpeningDecision::Decision {
-                    outcome,
-                    worded,
-                    candidate,
-                    auto_stop,
-                    auto_sized,
-                } => {
-                    let mut members = vec![
-                        ("kind", Wire::Str("decision".into())),
-                        ("outcome", Wire::of(&outcome)),
-                        ("worded", worded_wire(worded)),
-                        ("candidate", Wire::of(&candidate)),
-                        ("autoSized", Wire::Bool(auto_sized)),
-                    ];
-                    if let Some(at) = auto_stop {
-                        members.push(("autoStop", Wire::of(&AutoStopOpening::Price(at))));
-                    }
-                    object(members)
-                }
-            }
+            object(vec![
+                ("preview", decided_wire(input, &state, true)),
+                ("send", decided_wire(input, &state, false)),
+                (
+                    "held",
+                    Wire::Arr(
+                        input
+                            .get("prices")
+                            .arr()
+                            .iter()
+                            .map(|price| held(price.num()))
+                            .collect(),
+                    ),
+                ),
+            ])
         }
         "web.autoStopWorded" => {
             let candidate: Candidate = input.get("candidate").read();
@@ -681,6 +716,8 @@ struct Checked {
     cases: BTreeMap<String, usize>,
     failures: BTreeMap<String, Vec<(f64, String)>>,
     unknown: Vec<String>,
+    /// What `web.attachedStop` answered, by venue.
+    reached: BTreeSet<String>,
 }
 
 /// Runs the web oracle with `env` and every printed case through `run`. Its stderr goes to a file beside the
@@ -712,6 +749,7 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
         cases: BTreeMap::new(),
         failures: BTreeMap::new(),
         unknown: Vec::new(),
+        reached: BTreeSet::new(),
     };
     for line in lines.lines() {
         let line = line.expect("oracle line");
@@ -721,6 +759,12 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
         let input = case.get("input");
         let expected = case.get("output");
         *checked.cases.entry(family.clone()).or_default() += 1;
+        if family == "web.attachedStop" && expected.opt("$error").is_none() {
+            let venue = input.get("exchangeName").str();
+            let preview = expected.get("preview");
+            let answer = preview.opt("reason").unwrap_or(preview.get("kind")).str();
+            checked.reached.insert(format!("{venue} {answer}"));
+        }
         let found = if expected.opt("$error").is_some() {
             Some(format!(
                 "the web oracle threw: {}",
@@ -831,6 +875,19 @@ fn check_family(family: &str, shard: Option<(usize, usize)>) {
         "enforced-risk NX parity {label}: {} cases",
         checked.cases[family]
     );
+    if family == "web.attachedStop" {
+        // the venue named, another reason given, and a decision by the gate, on both venues (TEAL-1004)
+        for venue in ["hyperliquid", "bitrue"] {
+            for answer in ["attachedStop", "pastMaxLoss", "decision"] {
+                let wanted = format!("{venue} {answer}");
+                assert!(
+                    checked.reached.contains(&wanted),
+                    "the draws no longer reach {wanted}: {:?}",
+                    checked.reached
+                );
+            }
+        }
+    }
     assert_agrees(&label, &checked);
 }
 
@@ -856,6 +913,7 @@ web_family! {
     web_auto_stop_options_of => "web.autoStopOptionsOf";
     web_core_book_of => "web.coreBookOf";
     web_decide_opening => "web.decideOpening";
+    web_attached_stop => "web.attachedStop";
     web_auto_stop_worded => "web.autoStopWorded";
     web_past_max_loss_alone => "web.pastMaxLossAlone";
     web_maintainer_0 => "web.maintainer", shard 0 of 4;

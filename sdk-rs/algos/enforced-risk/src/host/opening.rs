@@ -5,7 +5,8 @@ use std::rc::Rc;
 
 use safe_cex_num::{js_number_string, math_min};
 
-use super::messages::{self, RuntimeMessage};
+use super::maintainer::{can_move_attached_stop, own_working_entries, tighten_needs_attached_move};
+use super::messages::{self, Param, RuntimeMessage};
 use super::state::{AutoStopState, HostPosition};
 use crate::attached_legs::is_working_opening_row;
 use crate::core::auto_stop::{auto_stop_add_floor, auto_stop_entry_bound, auto_stop_entry_prices};
@@ -31,6 +32,8 @@ pub enum AutoStopRefusalReason {
     NoFit,
     Liquidation,
     StopLimit,
+    /// The host's own: the venue cannot move an entry's attached stop (TEAL-1004).
+    AttachedStop,
 }
 
 impl From<AutoStopNoneReason> for AutoStopRefusalReason {
@@ -79,6 +82,10 @@ pub fn auto_stop_refusal(
         AutoStopRefusalReason::StopLimit => {
             messages::not_sent(messages::auto_stop_limit_cancel(symbol, side))
         }
+        // the tighten's own refusal, word for word (TS `tightenFailedMessage`)
+        AutoStopRefusalReason::AttachedStop => messages::auto_tighten_failed(Param::reason(
+            messages::auto_attached_move_unsupported().into(),
+        )),
     }
 }
 
@@ -173,25 +180,30 @@ fn owns_entry_bracket_of(
 
 /// TS: tightenedBook. The core's tightened book with the trader's own stops and entry brackets put
 /// back where they rest. An entry is judged as an entry (TEAL-736): one recorded but untagged is
-/// auto stop loss's though no stop rule names it.
+/// auto stop loss's though no stop rule names it. Where the venue cannot move an attached stop, every
+/// entry and attached stop is put back (TEAL-1004).
 pub fn tightened_book(
     state: &AutoStopState,
     book: &Book,
     account: &str,
     side: PositionSide,
     price: f64,
+    exchange_name: Option<&str>,
     now: f64,
 ) -> Book {
+    let moves_attached = can_move_attached_stop(exchange_name);
     let mut tightened = auto_stop_book(book, side, price, None);
     let entry_side = entry_side_of(side);
     let owns_entry_bracket = owns_entry_bracket_of(state, book, account, side, now);
     let owns = |order: &Rc<Order>| {
         if is_working_opening_row(order, entry_side, &book.orders, book.leg_of.as_ref()) {
-            owns_entry_bracket
-                .as_ref()
-                .is_none_or(|owns| (owns.0)(BracketEntry::Order(order)))
+            moves_attached
+                && owns_entry_bracket
+                    .as_ref()
+                    .is_none_or(|owns| (owns.0)(BracketEntry::Order(order)))
         } else {
-            state.owns_auto_stop(order, &book.orders, account, now)
+            (moves_attached || !order.is_attached())
+                && state.owns_auto_stop(order, &book.orders, account, now)
         }
     };
     tightened.orders = tightened
@@ -209,7 +221,7 @@ pub fn tightened_book(
 /// TS: withOwnEntryStopsShown. The send's own book with auto stop loss's entries at the stop their
 /// row shows (TEAL-736): the tighten's amend of an own entry reserves nothing, so the reservation
 /// still holds the bracket it was sent with. Which entries move is the core's rule
-/// (`auto_stop_entry_bracket_movable`, NX's `mayCarryOneBracket` included); any other keeps the
+/// (`auto_stop_entry_bracket_movable`); any other keeps the
 /// reservation's.
 pub fn with_own_entry_stops_shown(
     state: &AutoStopState,
@@ -276,6 +288,9 @@ pub struct OpeningOptions<'a> {
     pub preview: bool,
     pub account: &'a str,
     pub exchange_name: Option<&'a str>,
+    /// The order carries the trader's own stop on an auto stop loss side: the tighten still runs
+    /// before its send. TS default false.
+    pub own_stop_under_auto: bool,
 }
 
 /// What `decideEnforcedRiskOpening` answers.
@@ -296,9 +311,126 @@ pub enum OpeningDecision {
     },
 }
 
-/// TS: decideEnforcedRiskOpening. TS default: `autoStopLoss` false. `positions` are the book's
-/// rows with their liquidation price, which the crate's `Position` does not carry; `now` is the
-/// clock `ownsAutoStop` reads.
+/// TS: priceAutoStopOpening. The core's answer for the order as auto stop loss sizes and stops it.
+fn price_auto_stop_opening(
+    state: &AutoStopState,
+    book: &Book,
+    candidate: &Candidate,
+    account: &str,
+    exchange_name: Option<&str>,
+    positions: &[HostPosition],
+    now: f64,
+) -> AutoStopOpening {
+    let side = position_side_of(candidate.side);
+    let symbol = book.ctx.market.symbol.as_str();
+    let core_book = state.core_book_of(book, account, symbol, side, exchange_name, now);
+    let owned = state.auto_stop_options_of(account, &book.orders, positions, symbol, side, now);
+    let opening_options = AutoStopOpeningOptions {
+        stop_order_id: owned.stop_order_id,
+        candidate: Some(CandidateHead {
+            side: candidate.side,
+            reduce_only: candidate.reduce_only,
+            closes_position: candidate.closes_position,
+            position_side: candidate.position_side,
+        }),
+        liquidation_price: owned.liquidation_price,
+        liquidation_buffer_bps: owned.liquidation_buffer_bps,
+        owns_stop: owned.owns_stop,
+        owns_entry_bracket: owned.owns_entry_bracket,
+    };
+    auto_stop_opening(&core_book, side, &candidate.legs, &opening_options)
+}
+
+fn position_side_of(side: OrderSide) -> PositionSide {
+    match side {
+        OrderSide::Buy => PositionSide::Long,
+        OrderSide::Sell => PositionSide::Short,
+    }
+}
+
+fn sends(decision: &OpeningDecision) -> bool {
+    matches!(
+        decision,
+        OpeningDecision::Decision {
+            outcome: Outcome::Sent(_),
+            ..
+        }
+    )
+}
+
+/// The bracket `order`'s reservation holds.
+fn reserved_bracket(book: &Book, order: &Rc<Order>) -> Option<f64> {
+    book.bracket_stop_of
+        .as_ref()
+        .and_then(|of| of(order))
+        .flatten()
+        .filter(|stop| valid_price(Some(*stop)))
+}
+
+/// TS: withReservedStopsShown. The book with each own entry's stop on its row where only its
+/// reservation knows it, as the engine reports a Hyperliquid one: the core moves only a stop the row
+/// shows.
+fn with_reserved_stops_shown(book: &Book, entries: &[Rc<Order>]) -> Book {
+    let mut originals: Vec<(Rc<Order>, Rc<Order>)> = Vec::new();
+    let orders = book
+        .orders
+        .iter()
+        .map(|order| {
+            let own = entries.iter().any(|entry| Rc::ptr_eq(entry, order));
+            match reserved_bracket(book, order) {
+                Some(reserved) if own && !valid_price(order.stop_loss) => {
+                    let shown = Rc::new(Order {
+                        stop_loss: Some(reserved),
+                        ..(**order).clone()
+                    });
+                    originals.push((Rc::clone(&shown), Rc::clone(order)));
+                    shown
+                }
+                _ => Rc::clone(order),
+            }
+        })
+        .collect();
+    if originals.is_empty() {
+        return book.clone();
+    }
+    /// The hooks are keyed by row: a shown row answers as the one it stands for.
+    fn by_row<T: 'static>(
+        hook: &OrderHook<T>,
+        originals: &Rc<Vec<(Rc<Order>, Rc<Order>)>>,
+    ) -> OrderHook<T> {
+        let (hook, originals) = (Rc::clone(hook), Rc::clone(originals));
+        Rc::new(move |order| {
+            let original = originals
+                .iter()
+                .find(|(shown, _)| Rc::ptr_eq(shown, order))
+                .map_or(order, |(_, original)| original);
+            hook(original)
+        })
+    }
+    let originals = Rc::new(originals);
+    Book {
+        orders,
+        native_remaining: by_row(&book.native_remaining, &originals),
+        bracket_stop_of: book.bracket_stop_of.as_ref().map(|h| by_row(h, &originals)),
+        known_stops_of: book.known_stops_of.as_ref().map(|h| by_row(h, &originals)),
+        bracket_unread_of: book
+            .bracket_unread_of
+            .as_ref()
+            .map(|h| by_row(h, &originals)),
+        worst_fill_of: book.worst_fill_of.as_ref().map(|h| by_row(h, &originals)),
+        entry_stop_replacement_of: book
+            .entry_stop_replacement_of
+            .as_ref()
+            .map(|h| by_row(h, &originals)),
+        leg_of: book.leg_of.as_ref().map(|h| by_row(h, &originals)),
+        ..book.clone()
+    }
+}
+
+/// TS: decideEnforcedRiskOpening. [`decide_opening`] for the order's venue. Where it cannot move an
+/// attached stop (TEAL-1004) the send's tighten refuses an order that needs one moved, before the gate
+/// reads a book, so a preview refuses it too. The venue is named only where the same order goes
+/// through once those stops could move: otherwise what refuses it there is the reason.
 #[allow(clippy::too_many_arguments)]
 pub fn decide_enforced_risk_opening(
     state: &AutoStopState,
@@ -314,11 +446,116 @@ pub fn decide_enforced_risk_opening(
         preview,
         account,
         exchange_name,
+        own_stop_under_auto,
     } = options;
-    let side = match candidate.side {
-        OrderSide::Buy => PositionSide::Long,
-        OrderSide::Sell => PositionSide::Short,
+    let decided = decide_opening(
+        state,
+        book,
+        candidate,
+        mode,
+        auto_stop_loss,
+        options,
+        positions,
+        now,
+    );
+    if can_move_attached_stop(exchange_name)
+        || !(auto_stop_loss || own_stop_under_auto)
+        || candidate.reduce_only == Some(true)
+        || candidate.closes_position == Some(true)
+    {
+        return decided;
+    }
+    let market = &book.ctx.market;
+    let side = position_side_of(candidate.side);
+    let priced = match price_auto_stop_opening(
+        state,
+        book,
+        candidate,
+        account,
+        exchange_name,
+        positions,
+        now,
+    ) {
+        AutoStopOpening::Price(at) => Some(at.price),
+        _ => None,
     };
+    let held = priced.is_some_and(|price| {
+        tighten_needs_attached_move(
+            state,
+            &book.orders,
+            account,
+            market,
+            side,
+            price,
+            exchange_name,
+            now,
+        )
+    });
+    if sends(&decided) && !(preview && held) {
+        return decided;
+    }
+    // priced, and no attached stop in the way: something else refuses it. An order with the trader's
+    // own stop is decided at that stop once the tighten let it through
+    if !held && (own_stop_under_auto || priced.is_some()) {
+        return decided;
+    }
+    let entries: Vec<Rc<Order>> =
+        own_working_entries(state, &book.orders, account, &market.symbol, side)
+            .cloned()
+            .collect();
+    if !held
+        && !entries
+            .iter()
+            .any(|o| valid_price(o.stop_loss) || reserved_bracket(book, o).is_some())
+    {
+        return decided;
+    }
+    let if_movable = decide_opening(
+        state,
+        &with_reserved_stops_shown(book, &entries),
+        candidate,
+        mode,
+        true,
+        OpeningOptions {
+            preview: true,
+            account,
+            exchange_name: None,
+            own_stop_under_auto: false,
+        },
+        positions,
+        now,
+    );
+    if !sends(&if_movable) {
+        return if_movable;
+    }
+    let reason = AutoStopRefusalReason::AttachedStop;
+    OpeningDecision::Refuse {
+        reason,
+        message: auto_stop_refusal(reason, &market.symbol, side, None),
+    }
+}
+
+/// TS: decideOpening. TS default: `autoStopLoss` false. `positions` are the book's
+/// rows with their liquidation price, which the crate's `Position` does not carry; `now` is the
+/// clock `ownsAutoStop` reads.
+#[allow(clippy::too_many_arguments)]
+fn decide_opening(
+    state: &AutoStopState,
+    book: &Book,
+    candidate: &Candidate,
+    mode: GateMode,
+    auto_stop_loss: bool,
+    options: OpeningOptions<'_>,
+    positions: &[HostPosition],
+    now: f64,
+) -> OpeningDecision {
+    let OpeningOptions {
+        preview,
+        account,
+        exchange_name,
+        own_stop_under_auto: _,
+    } = options;
+    let side = position_side_of(candidate.side);
     let symbol = book.ctx.market.symbol.as_str();
     let mut auto_stop: Option<AutoStopOpeningAt> = None;
     let mut refused_at: Option<f64> = None;
@@ -328,22 +565,15 @@ pub fn decide_enforced_risk_opening(
         && candidate.reduce_only != Some(true)
         && candidate.closes_position != Some(true)
     {
-        let core_book = state.core_book_of(book, account, symbol, side, exchange_name, now);
-        let owned = state.auto_stop_options_of(account, &book.orders, positions, symbol, side, now);
-        let opening_options = AutoStopOpeningOptions {
-            stop_order_id: owned.stop_order_id,
-            candidate: Some(CandidateHead {
-                side: candidate.side,
-                reduce_only: candidate.reduce_only,
-                closes_position: candidate.closes_position,
-                position_side: candidate.position_side,
-            }),
-            liquidation_price: owned.liquidation_price,
-            liquidation_buffer_bps: owned.liquidation_buffer_bps,
-            owns_stop: owned.owns_stop,
-            owns_entry_bracket: owned.owns_entry_bracket,
-        };
-        match auto_stop_opening(&core_book, side, &candidate.legs, &opening_options) {
+        match price_auto_stop_opening(
+            state,
+            book,
+            candidate,
+            account,
+            exchange_name,
+            positions,
+            now,
+        ) {
             AutoStopOpening::Price(at) => auto_stop = Some(at),
             AutoStopOpening::Refused(refused) => {
                 refused_at = Some(refused.price);
@@ -359,7 +589,15 @@ pub fn decide_enforced_risk_opening(
                 let message = match none.min_stop_distance_percent {
                     Some(percent)
                         if reason == AutoStopRefusalReason::NoFit
-                            && smallest_fits_nearer(state, book, candidate, side, account, now) =>
+                            && smallest_fits_nearer(
+                                state,
+                                book,
+                                candidate,
+                                side,
+                                account,
+                                exchange_name,
+                                now,
+                            ) =>
                     {
                         messages::auto_no_fit_distance(percent)
                     }
@@ -371,8 +609,16 @@ pub fn decide_enforced_risk_opening(
     }
     let stop_at = auto_stop.as_ref().map(|at| at.price).or(refused_at);
     let decision_book = match stop_at {
+        // TS previewBook: entries the venue cannot tighten are priced as the send prices them, at the
+        // stop their row shows
+        Some(stop_at)
+            if refused_at.is_none() && preview && !can_move_attached_stop(exchange_name) =>
+        {
+            let shown = with_own_entry_stops_shown(state, book, account, side, now);
+            tightened_book(state, &shown, account, side, stop_at, exchange_name, now)
+        }
         Some(stop_at) if preview || refused_at.is_some() => {
-            tightened_book(state, book, account, side, stop_at, now)
+            tightened_book(state, book, account, side, stop_at, exchange_name, now)
         }
         _ if auto_stop.is_some() => with_own_entry_stops_shown(state, book, account, side, now),
         _ => book.clone(),
@@ -389,7 +635,7 @@ pub fn decide_enforced_risk_opening(
     // the smallest add fits nearer than it on the real book, the trader's stops back
     let refused_floor = refused_floor.filter(|_| {
         matches!(decided, Outcome::NotSent(_))
-            && smallest_fits_nearer(state, book, &admitted, side, account, now)
+            && smallest_fits_nearer(state, book, &admitted, side, account, exchange_name, now)
     });
     let worded = match &decided {
         Outcome::Sent(sent) => auto_stop
@@ -431,6 +677,7 @@ fn smallest_fits_nearer(
     candidate: &Candidate,
     side: PositionSide,
     account: &str,
+    exchange_name: Option<&str>,
     now: f64,
 ) -> bool {
     let tick = book.ctx.market.precision.price;
@@ -463,7 +710,7 @@ fn smallest_fits_nearer(
     };
     matches!(
         enforce_opening_risk(
-            &tightened_book(state, book, account, side, nearest, now),
+            &tightened_book(state, book, account, side, nearest, exchange_name, now),
             &smallest,
             GateMode::Refuse,
         ),
