@@ -1178,7 +1178,13 @@ impl ChaserBook {
                 return;
             }
         }
-        if chase.options.terminate.is_some() {
+        let symbol = &chase.options.symbol;
+        // Unread, the resting order stays: neither ended nor moved on an old price.
+        let _ = self.cx.fresh_price(symbol).await;
+        if chase.is_stopped() {
+            return;
+        }
+        if chase.options.terminate.is_some() && !self.store().is_stale(symbol) {
             let last = self
                 .store()
                 .tickers
@@ -1246,7 +1252,7 @@ impl ChaserBook {
                 return Ok(());
             }
         }
-        if done {
+        if done || self.store().is_stale(&chase.options.symbol) {
             return Ok(());
         }
         if let Some(price) = order_price {
@@ -1594,7 +1600,16 @@ impl ChaserBook {
         let mut tries = 1;
         let mut last_refusal: Option<String> = None;
         loop {
+            let read = self.cx.fresh_price(&chase.options.symbol).await;
             if chase.is_stopped() {
+                return Vec::new();
+            }
+            if let Err(error) = read {
+                chase.mark_complete(&error.message);
+                self.error(&format!(
+                    "Chaser for {} stopped: {}",
+                    chase.options.symbol, error.message
+                ));
                 return Vec::new();
             }
             if chase.remaining() == 0.0 {

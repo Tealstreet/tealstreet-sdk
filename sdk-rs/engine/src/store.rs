@@ -671,6 +671,19 @@ impl Store {
         self.update_ticker_at(index, update);
     }
 
+    /// The host time rows are dated by, for ages against `reference_seen_at`.
+    pub fn clock(&self) -> f64 {
+        self.clock
+    }
+
+    /// Replace a row with a price just read, which counts as seen now even when unchanged.
+    pub fn read_ticker(&mut self, ticker: Ticker) {
+        const REFERENCES: u16 = 0b11100;
+        if let Some(index) = self.ticker_index(&ticker.symbol) {
+            self.update_ticker_at_observed(index, REFERENCES, |row| *row = ticker);
+        }
+    }
+
     /// Replace a row with a price to show, not to trade on: unlike a live update it never
     /// counts as a fresh reference (`protective_amend::fresh_reference`).
     pub fn show_ticker(&mut self, ticker: Ticker) {

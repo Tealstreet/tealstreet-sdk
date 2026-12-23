@@ -627,6 +627,94 @@ impl Inner {
         request: &TwapOrderRequest,
         refused: &mut Vec<RefusedPlacement>,
     ) -> bool {
+        // A limit slice was quoted from the stored price; an old one is read again first.
+        #[cfg(feature = "ticker-interest")]
+        if request.price.is_some() && cx.port.store().is_stale(&request.symbol) {
+            Self::place_requoted(inner, cx, twap_id, settle_token, element_index, request);
+            return true;
+        }
+        Self::send(
+            inner,
+            cx,
+            twap_id,
+            settle_token,
+            element_index,
+            request,
+            refused,
+        )
+    }
+
+    #[cfg(feature = "ticker-interest")]
+    fn place_requoted(
+        inner: &Rc<Self>,
+        cx: &AlgoCx,
+        twap_id: String,
+        settle_token: Option<u64>,
+        element_index: usize,
+        request: &TwapOrderRequest,
+    ) {
+        let owner = inner.owner_snapshot();
+        inner.placing.set(inner.placing.get() + 1);
+        let (inner, cx, mut request) = (inner.clone(), cx.clone(), request.clone());
+        cx.clone().spawn(async move {
+            let quoted = Self::requote(&inner, &cx, &twap_id, settle_token, &mut request).await;
+            let mut refused = Vec::new();
+            if owner != inner.owner_snapshot() {
+                Self::refresh_owner(&inner, &cx);
+            } else if let Err(message) = quoted {
+                refused.push(RefusedPlacement {
+                    twap_id,
+                    settle_token,
+                    element_index,
+                    message,
+                });
+            } else {
+                Self::send(
+                    &inner,
+                    &cx,
+                    twap_id,
+                    settle_token,
+                    element_index,
+                    &request,
+                    &mut refused,
+                );
+            }
+            inner.placing.set(inner.placing.get() - 1);
+            inner.placed.notify_waiters();
+            Self::settle_refused(&inner, &cx, refused);
+        });
+    }
+
+    /// Reads the slice's old price and quotes it again. An error is why it is not sent.
+    #[cfg(feature = "ticker-interest")]
+    async fn requote(
+        inner: &Rc<Self>,
+        cx: &AlgoCx,
+        twap_id: &str,
+        settle_token: Option<u64>,
+        request: &mut TwapOrderRequest,
+    ) -> Result<(), String> {
+        let read = cx.fresh_price(&request.symbol).await;
+        read.map_err(|error| error.message)?;
+        let quote = crate::instance::slice_quote(ticker_quote(cx, &request.symbol), request.side);
+        request.price = Some(quote.ok_or("The current price isn’t available")?);
+        if let (Some(token), Some(price)) = (settle_token, request.price)
+            && !inner.book.borrow_mut().requoted(twap_id, token, price)
+        {
+            return Err("The TWAP stopped before this slice was sent".into());
+        }
+        Ok(())
+    }
+
+    fn send(
+        inner: &Rc<Self>,
+        cx: &AlgoCx,
+        twap_id: String,
+        settle_token: Option<u64>,
+        element_index: usize,
+        request: &TwapOrderRequest,
+        refused: &mut Vec<RefusedPlacement>,
+    ) -> bool {
         let command = match place_command(cx, request) {
             Ok(command) => command,
             Err(message) => {
@@ -863,6 +951,15 @@ fn place_command(cx: &AlgoCx, request: &TwapOrderRequest) -> Result<Command, Str
     })
 }
 
+fn ticker_quote(cx: &AlgoCx, symbol: &str) -> Option<TickerQuote> {
+    let store = cx.port.store();
+    store.tickers.get(symbol).map(|ticker| TickerQuote {
+        bid: Some(ticker.bid),
+        ask: Some(ticker.ask),
+        last: Some(ticker.last),
+    })
+}
+
 struct CxView<'a> {
     cx: &'a AlgoCx,
     chasers: &'a dyn TwapChasers,
@@ -872,16 +969,7 @@ struct CxView<'a> {
 
 impl TwapMarketView for CxView<'_> {
     fn ticker(&self, symbol: &str) -> Option<TickerQuote> {
-        self.cx
-            .port
-            .store()
-            .tickers
-            .get(symbol)
-            .map(|ticker| TickerQuote {
-                bid: Some(ticker.bid),
-                ask: Some(ticker.ask),
-                last: Some(ticker.last),
-            })
+        ticker_quote(self.cx, symbol)
     }
 
     fn chaser(&self, chaser_id: &str) -> Option<ChaserProgress> {

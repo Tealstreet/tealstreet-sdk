@@ -4,11 +4,14 @@
 //! trades open on. The other rows are read over REST every 30 s, so a reader nobody
 //! declared sees a price at most that old, never one frozen at startup. Hyro keeps its
 //! own capped set, and options keep theirs (`option_stream.rs`).
-use crate::{BybitLinear, Category, Pending, Query, Rest, Then};
+use crate::wire::TickerRow;
+use crate::{BybitLinear, Category, Pending, Query, Rest, Then, Variant};
 use safe_cex_engine::log::code;
-use safe_cex_engine::model::Ticker;
+use safe_cex_engine::model::{StopTriggerType, Ticker};
+use safe_cex_engine::protective_amend::FRESH_TICKER_MS;
+use safe_cex_engine::request_context::{Context, Policy};
 use safe_cex_engine::ticker_interest::{TickerInterest, account_symbols};
-use safe_cex_engine::{Cx, Level, TimerId};
+use safe_cex_engine::{Cx, ErrorKind, Level, Outcome, Response, Store, TimerId, VenueError};
 use std::collections::{HashMap, HashSet};
 
 /// A released ticker keeps streaming this long, so a list opened and closed, or an
@@ -17,6 +20,35 @@ const LINGER_MS: f64 = 30_000.0;
 /// How often the tickers that do not stream are read.
 const REFRESH_MS: f64 = 30_000.0;
 const WANTED: f64 = f64::INFINITY;
+
+const PRICE_READ_TIMEOUT_MS: u32 = 5_000;
+
+/// One price read in flight.
+pub struct Read {
+    context: Context,
+    symbol: String,
+}
+
+/// `symbol`'s own row of a one-symbol ticker read.
+pub(crate) fn ticker_row<T>(
+    response: &Response<'_>,
+    symbol: &str,
+    map: impl FnOnce(&TickerRow<'_>) -> T,
+) -> Option<T> {
+    if crate::venue_error(response).is_some() {
+        return None;
+    }
+    let row = crate::account::raw_first_row(response.body)?;
+    let row: TickerRow<'_> = serde_json::from_str(&row).ok()?;
+    (row.symbol == symbol).then(|| map(&row))
+}
+
+pub(crate) fn unread(symbol: &str) -> VenueError {
+    VenueError::new(format!(
+        "Couldn't read the current {symbol} price from Bybit, so the order wasn't sent. Try again."
+    ))
+    .outcome(Outcome::NotSent)
+}
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -98,6 +130,108 @@ impl BybitLinear {
         self.sync_ticker_feeds(cx);
         // Hundreds of subscribes are paced; the opened list is priced by one read first.
         self.refresh_unstreamed_tickers(cx);
+    }
+
+    /// The stored price is old and nothing streams it. Options keep their own streams.
+    pub(crate) fn ticker_stale(&self, store: &Store, symbol: &str) -> bool {
+        let category = self.category_for(symbol);
+        if !self.tickers_narrowed() || category == Category::Option {
+            return false;
+        }
+        let public = if category == self.category {
+            Some(&self.public)
+        } else {
+            let mut products = self.products.iter();
+            products
+                .find(|product| product.category == category)
+                .map(|product| &product.public)
+        };
+        public.is_some_and(|public| !public.heard_tickers.contains(symbol))
+            && store
+                .reference_seen_at(symbol, StopTriggerType::LastPrice)
+                .is_some_and(|seen| store.clock() - seen > FRESH_TICKER_MS)
+    }
+
+    pub(crate) fn stale_tickers(&self, store: &Store) -> Vec<String> {
+        if !self.tickers_narrowed() {
+            return Vec::new();
+        }
+        let rows = store.tickers().iter().map(|ticker| &ticker.symbol);
+        rows.filter(|symbol| self.ticker_stale(store, symbol))
+            .cloned()
+            .collect()
+    }
+
+    /// An algo prices an order on `symbol` next. The symbol also streams for a while, so
+    /// what follows (a wait, a re-quote) sees every tick.
+    pub(crate) fn read_ticker(&mut self, cx: &mut Cx<'_, Pending>, symbol: String) {
+        let policy = Policy {
+            timeout_ms: PRICE_READ_TIMEOUT_MS,
+            ..crate::policy::read_policy()
+        };
+        // The engine owns an initial admission refusal.
+        let Ok(context) = cx.admit_http_command(policy) else {
+            return;
+        };
+        if !self.ticker_stale(cx.store, &symbol) {
+            let _ = cx.done_context(&context, "null".into());
+            return;
+        }
+        self.stream_for_a_while(cx, &symbol);
+        self.select_category(self.category_for(&symbol));
+        let query = Query::new()
+            .str("category", self.paths.category)
+            .str("symbol", &symbol);
+        let read = Read {
+            context: context.clone(),
+            symbol,
+        };
+        let rest = Rest::get("/v5/market/tickers", query);
+        self.queue_read(cx, context, rest, Then::TickerRead(read));
+    }
+
+    fn stream_for_a_while(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
+        if !self.ticker_interest_named() || cx.frame_fed() {
+            return;
+        }
+        let until = cx.now + LINGER_MS;
+        let streamed = &mut self.ticker_interest.streamed;
+        if let Some(known) = streamed.get_mut(symbol) {
+            *known = known.max(until);
+            return;
+        }
+        streamed.insert(symbol.to_owned(), until);
+        self.sync_ticker_feeds(cx);
+        self.sync_ticker_streams(cx);
+    }
+
+    /// `None`: the read got no answer.
+    pub(crate) fn on_ticker_read(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: Read,
+        response: Option<&Response<'_>>,
+    ) {
+        let Read { context, symbol } = read;
+        self.select_category(self.category_for(&symbol));
+        let inverse = self.variant == Variant::Linear && self.category == Category::Inverse;
+        let ticker = response
+            .and_then(|response| {
+                ticker_row(response, &symbol, |row| {
+                    crate::ticker_as_streamed(row, inverse)
+                })
+            })
+            .filter(|ticker| ticker.last.is_finite() && ticker.last > 0.0)
+            .and_then(|ticker| self.listed_ticker(cx.store, ticker));
+        // The stream may have answered while the read was out, and is newer.
+        if !self.public.heard_tickers.contains(&symbol) {
+            let Some(ticker) = ticker else {
+                let _ = cx.fail_context(&context, unread(&symbol).kind(ErrorKind::Network));
+                return;
+            };
+            cx.store.read_ticker(ticker);
+        }
+        let _ = cx.done_context(&context, "null".into());
     }
 
     /// Every ticker was streaming: each one lingers before the named set takes over.

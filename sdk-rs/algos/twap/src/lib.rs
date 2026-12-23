@@ -515,6 +515,14 @@ impl TwapBook {
         effects
     }
 
+    #[cfg(feature = "ticker-interest")]
+    pub(crate) fn requoted(&mut self, twap_id: &str, token: u64, price: f64) -> bool {
+        let mut entries = self.entries.iter_mut();
+        entries
+            .find(|entry| entry.instance.id == twap_id)
+            .is_some_and(|entry| entry.instance.requoted(token, price))
+    }
+
     pub fn placement_settled(
         &mut self,
         twap_id: &str,

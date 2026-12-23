@@ -1,5 +1,5 @@
 //! CLI buy/sell grammar and the shared TS order preparation policy.
-use crate::{resolve, rows};
+use crate::{priced, resolve, rows};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 
@@ -203,10 +203,7 @@ impl Placement {
             .iter()
             .find(|m| m["symbol"] == *symbol)
             .ok_or_else(|| format!("Market not found for {symbol}"))?;
-        let ticker = rows(store, "tickers")
-            .iter()
-            .find(|t| t["symbol"] == *symbol)
-            .unwrap_or(&Value::Null);
+        let ticker = priced(store, symbol);
         let last = n(ticker, "last");
         let limit_price = if self.best {
             let best = n(ticker, if self.side == "buy" { "bid" } else { "ask" });
@@ -419,10 +416,7 @@ pub(crate) fn prepare_order(mut order: Value, store: &Value) -> Result<Value, St
         .iter()
         .find(|m| m["symbol"] == symbol)
         .ok_or_else(|| format!("Market not found for {symbol}"))?;
-    let ticker = rows(store, "tickers")
-        .iter()
-        .find(|t| t["symbol"] == symbol)
-        .unwrap_or(&Value::Null);
+    let ticker = priced(store, &symbol);
     tradfi_preflight(store, market)?;
     let lot = positive(n(&market["precision"], "amount"), 1e-8);
     let tick = positive(n(&market["precision"], "price"), 0.01);

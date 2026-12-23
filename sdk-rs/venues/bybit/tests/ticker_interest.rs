@@ -5,7 +5,7 @@ mod support;
 use safe_cex_engine::model::{OrderSide, OrderStatus, OrderType};
 use safe_cex_engine::protective_amend::fresh_reference;
 use safe_cex_engine::ticker_interest::TickerInterest;
-use safe_cex_engine::{Command, Event, model::StopTriggerType};
+use safe_cex_engine::{Command, Event, VenueAction, model::StopTriggerType};
 use safe_cex_venue_bybit::Variant;
 use std::collections::BTreeSet;
 use support::{Harness, Options};
@@ -692,4 +692,114 @@ fn a_spot_stop_whose_first_tick_beats_its_order_read_is_still_retyped() {
         h.engine.store().order("stop").unwrap().kind,
         OrderType::StopLoss
     );
+}
+
+fn algo_read(h: &mut Harness, id: u32, symbol: &str) {
+    h.command(Command::Venue {
+        command: id,
+        action: VenueAction::ReadTicker {
+            symbol: symbol.into(),
+        },
+    });
+    h.flush_subscriptions();
+}
+
+fn stale(h: &Harness, symbol: &str) -> bool {
+    h.engine.stale_tickers().iter().any(|stale| stale == symbol)
+}
+
+#[test]
+fn an_algo_reads_a_stale_ticker_into_the_store_and_streams_it_for_a_while() {
+    let v = Variant::Linear;
+    let mut h = ready(v, Some(symbols(&[])));
+    assert_eq!(h.engine.stale_tickers(), Vec::<String>::new(), "just read");
+    run(&mut h, v, 10_000.0);
+    assert!(stale(&h, "SOLUSDT") && stale(&h, "ETHUSDT"));
+    algo_read(&mut h, 40, "SOLUSDT");
+    assert_eq!(streaming(&h, v), BTreeSet::from(["SOL".to_owned()]));
+    assert!(h.result(40).is_none());
+    price(&mut h, "SOLUSDT", "3100");
+    assert!(h.result(40).unwrap().is_ok());
+    assert_eq!(last(&h, "SOLUSDT"), 3100.0);
+    assert!(!stale(&h, "SOLUSDT") && stale(&h, "ETHUSDT"));
+    snapshot(&mut h, v, "SOLUSDT", "3110");
+    run(&mut h, v, 10_000.0);
+    assert!(!stale(&h, "SOLUSDT"), "streamed, so live");
+    run(&mut h, v, 60_000.0);
+    assert_eq!(streaming(&h, v), bases(&[]));
+}
+
+/// A read that repeats the stored price is still news: the price is current.
+#[test]
+fn an_unchanged_read_ends_staleness() {
+    let v = Variant::Linear;
+    let mut h = ready(v, Some(symbols(&[])));
+    run(&mut h, v, 10_000.0);
+    algo_read(&mut h, 40, "SOLUSDT");
+    price(&mut h, "SOLUSDT", "3000.00");
+    assert_eq!(last(&h, "SOLUSDT"), 3000.0);
+    assert!(!stale(&h, "SOLUSDT") && stale(&h, "ETHUSDT"));
+}
+
+#[test]
+fn an_algo_read_without_an_answer_fails_and_stores_nothing() {
+    let v = Variant::Linear;
+    for (status, body) in [(200, EMPTY), (500, "")] {
+        let mut h = ready(v, Some(symbols(&[])));
+        run(&mut h, v, 10_000.0);
+        algo_read(&mut h, 40, "SOLUSDT");
+        h.respond(&format!("{PRICE_READ}SOLUSDT"), status, body);
+        run(&mut h, v, 6_000.0);
+        let error = h.result(40).unwrap().as_ref().unwrap_err();
+        assert!(error.contains("wasn't sent"), "{error}");
+        assert_eq!(last(&h, "SOLUSDT"), 3000.0);
+        assert!(stale(&h, "SOLUSDT"));
+    }
+}
+
+#[test]
+fn a_stream_that_answers_before_an_algo_read_wins() {
+    let v = Variant::Linear;
+    let mut h = ready(v, Some(symbols(&[])));
+    run(&mut h, v, 10_000.0);
+    algo_read(&mut h, 40, "SOLUSDT");
+    snapshot(&mut h, v, "SOLUSDT", "3200");
+    price(&mut h, "SOLUSDT", "3100");
+    assert!(h.result(40).unwrap().is_ok());
+    assert_eq!(last(&h, "SOLUSDT"), 3200.0);
+}
+
+#[test]
+fn an_algo_reads_nothing_for_a_live_ticker_or_without_an_interest() {
+    for variant in VARIANTS {
+        let sol = sym(variant, "SOL");
+        let mut h = ready(variant, None);
+        run(&mut h, variant, 60_000.0);
+        assert_eq!(h.engine.stale_tickers(), Vec::<String>::new());
+        algo_read(&mut h, 40, &sol);
+        assert!(h.result(40).unwrap().is_ok());
+        assert!(!h.has_request("/v5/market/tickers"), "{variant:?}");
+
+        let mut h = ready(variant, Some(symbols(std::slice::from_ref(&sol))));
+        snapshot(&mut h, variant, &sol, "3100");
+        run(&mut h, variant, 10_000.0);
+        algo_read(&mut h, 40, &sol);
+        assert!(h.result(40).unwrap().is_ok());
+        assert!(!h.has_request("symbol="), "{variant:?}");
+    }
+}
+
+/// Inverse contracts are USD over the mark, so an old stored mark would misstate the size.
+#[test]
+fn a_position_opened_on_a_stale_ticker_is_sized_by_its_own_mark() {
+    let v = Variant::Inverse;
+    let mut h = ready(v, Some(symbols(&[])));
+    run(&mut h, v, 10_000.0);
+    h.message(
+        "/v5/private",
+        r#"{"topic":"position","data":[{"category":"inverse","symbol":"SOLUSD","side":"Buy","size":"6000","entryPrice":"3000","avgPrice":"3000","markPrice":"4000","positionValue":"2","unrealisedPnl":"0","leverage":"10","positionIdx":0}]}"#,
+    );
+    h.flush_subscriptions();
+    let positions = h.engine.store().positions();
+    assert_eq!(positions[0].contracts, 1.5);
 }

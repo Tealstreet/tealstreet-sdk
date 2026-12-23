@@ -7,8 +7,8 @@ use crate::types::{
     TwapStatus,
 };
 use crate::{
-    ChaserRequest, OrderKind, SliceFailure, TwapEffect, TwapEnd, TwapEnv, TwapMarketView,
-    TwapOrderRequest,
+    ChaserRequest, OrderKind, SliceFailure, TickerQuote, TwapEffect, TwapEnd, TwapEnv,
+    TwapMarketView, TwapOrderRequest,
 };
 use safe_cex_engine::error::{Outcome, VenueError};
 use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementResult, WritePlan};
@@ -600,11 +600,7 @@ impl TwapInstance {
 
         let symbol = self.options.symbol().to_owned();
         let price = if self.options.use_limit_orders {
-            view.ticker(&symbol)
-                .map_or(0.0, |ticker| match self.options.side {
-                    OrderSide::Buy => truthy(ticker.bid).or(truthy(ticker.last)).unwrap_or(0.0),
-                    OrderSide::Sell => truthy(ticker.ask).or(truthy(ticker.last)).unwrap_or(0.0),
-                })
+            slice_quote(view.ticker(&symbol), self.options.side).unwrap_or(0.0)
         } else {
             0.0
         };
@@ -671,6 +667,23 @@ impl TwapInstance {
             VenueError::new(format!("unconfirmed {} slice", in_flight.size)),
             effects,
         );
+    }
+
+    /// The slice goes out at `price`, not the one it was first quoted at. False once the
+    /// TWAP was stopped: nothing is on the wire yet, so nothing should be sent.
+    #[cfg(feature = "ticker-interest")]
+    pub(crate) fn requoted(&mut self, token: u64, price: f64) -> bool {
+        let mut pending = self.pending.iter_mut();
+        if let Some(slice) = pending.find(|slice| slice.token == token)
+            && let Some((quoted, _)) = &mut slice.limit
+        {
+            *quoted = price;
+        }
+        if let Some(in_flight) = &mut self.state.in_flight {
+            in_flight.price = Some(price);
+            self.state_changed = true;
+        }
+        self.state.status != TwapStatus::Completed
     }
 
     /// The engine's answer to a slice [`TwapEffect::PlaceOrder`]: the order ids,
@@ -1034,6 +1047,16 @@ impl TwapInstance {
         self.state.mark_for_cleanup = Some(true);
         self.state_changed = true;
     }
+}
+
+/// A limit slice's price: its own side of the book, else the last trade.
+pub(crate) fn slice_quote(ticker: Option<TickerQuote>, side: OrderSide) -> Option<f64> {
+    let ticker = ticker?;
+    let own_side = match side {
+        OrderSide::Buy => ticker.bid,
+        OrderSide::Sell => ticker.ask,
+    };
+    truthy(own_side).or(truthy(ticker.last))
 }
 
 /// JS truthiness of an optional number.

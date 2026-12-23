@@ -167,6 +167,11 @@ trait AnyEngine {
         Err(safe_cex_engine::request_context::Error::Revoked)
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities;
+    /// `Engine::stale_tickers`, read by the algo store projection.
+    #[cfg(all(feature = "algos", feature = "ticker-interest"))]
+    fn stale_tickers(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// The venue's `order_minimum` (`Engine::order_minimum`), read by the algo store projection.
     #[cfg(feature = "algos")]
     fn order_minimum(
@@ -354,6 +359,10 @@ impl<V: Venue> AnyEngine for Engine<V> {
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         Engine::capabilities(self)
+    }
+    #[cfg(all(feature = "algos", feature = "ticker-interest"))]
+    fn stale_tickers(&self) -> Vec<String> {
+        Engine::stale_tickers(self)
     }
     #[cfg(feature = "algos")]
     fn order_minimum(

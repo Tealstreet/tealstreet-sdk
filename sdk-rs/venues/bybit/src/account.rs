@@ -1081,6 +1081,7 @@ pub fn map_position(
     store: &Store,
     margin_type: MarginType,
     now: f64,
+    ticker_stale: bool,
 ) -> MappedPosition {
     let entry_price = present(&p.avg_price)
         .or(present(&p.entry_price))
@@ -1089,14 +1090,15 @@ pub fn map_position(
     let inverse = is_inverse_symbol(&p.symbol);
     let option = Category::for_symbol(&p.symbol) == Category::Option;
     let ticker = store.ticker(&p.symbol);
-    let reference = ticker
-        .map(|ticker| ticker.mark)
-        .filter(|mark| mark.is_finite() && *mark > 0.0)
-        .or_else(|| {
-            present(&p.mark_price)
-                .map(float)
-                .filter(|mark| mark.is_finite() && *mark > 0.0)
-        })
+    let priced = |mark: &f64| mark.is_finite() && *mark > 0.0;
+    let stored_mark = ticker.map(|ticker| ticker.mark).filter(priced);
+    let mut valued_at = present(&p.mark_price).map(float).filter(priced);
+    let mark = if ticker_stale {
+        valued_at.or(stored_mark)
+    } else {
+        stored_mark.or(valued_at)
+    };
+    let reference = mark
         .or_else(|| {
             ticker
                 .map(|ticker| ticker.last)
@@ -1122,26 +1124,22 @@ pub fn map_position(
         }
     });
     let mut unrealized = or_zero(&p.unrealised_pnl);
-    let mut valued_at = present(&p.mark_price)
-        .map(float)
-        .filter(|mark| mark.is_finite() && *mark > 0.0);
     let mut marked_on_arrival = false;
     // USDC contracts report PnL settled differently; TS values them at mark.
     if !option
         && valued_at.is_some()
         && !p.symbol.ends_with("USDT")
         && store.market(&p.symbol).is_some_and(|m| m.quote == "USDC")
-        && let Some(ticker) = store.ticker(&p.symbol)
-        && ticker.mark.is_finite()
-        && ticker.mark > 0.0
+        && stored_mark.is_some()
+        && let Some(mark) = mark
     {
         let direction = if side == PositionSide::Long {
             1.0
         } else {
             -1.0
         };
-        unrealized = direction * (ticker.mark * contracts - entry_price * contracts);
-        valued_at = Some(ticker.mark);
+        unrealized = direction * (mark * contracts - entry_price * contracts);
+        valued_at = Some(mark);
         marked_on_arrival = true;
     }
     let margin = or_zero(&p.position_im);
@@ -1595,7 +1593,13 @@ impl BybitLinear {
         store: &Store,
         now: f64,
     ) -> MappedPosition {
-        let mut mapped = map_position(row, store, self.margin_type(), now);
+        let mut mapped = map_position(
+            row,
+            store,
+            self.margin_type(),
+            now,
+            self.ticker_stale(store, &row.symbol),
+        );
         if self.variant.is_hyro() {
             mapped.position.id = row.symbol.to_string();
             mapped.position.position_mode = Some(PositionMode::Oneway);
@@ -4494,7 +4498,7 @@ mod tests {
                     ..Default::default()
                 }]);
             }
-            let mapped = map_position(&native, &store, MarginType::Cross, 1000.0).position;
+            let mapped = map_position(&native, &store, MarginType::Cross, 1000.0, false).position;
             assert_eq!(mapped.contracts, 2.0);
             assert_eq!(
                 mapped.unrealized_pnl,

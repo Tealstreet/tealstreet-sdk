@@ -1,7 +1,10 @@
 //! Store-backed CLI waits; scheduling and disposal belong to the account scope.
 use crate::placement::{n, number};
-use crate::{Evaluation, failed, rows};
+use crate::{Evaluation, failed, priced, rows};
 use serde_json::{Value, json};
+
+/// A price that could not be read is not asked for again sooner.
+const READ_RETRY_MS: f64 = 1000.;
 
 pub(crate) fn duration(text: &str) -> Result<f64, String> {
     let lower = text.trim().to_ascii_lowercase();
@@ -215,6 +218,20 @@ impl Condition {
             _ => Err("Invalid condition".into()),
         }
     }
+    /// The symbols whose ticker decides this condition.
+    fn priced_symbols(&self, focused: &str, out: &mut Vec<String>) {
+        match self {
+            Self::Either(sub) | Self::Both(sub) => {
+                for condition in sub {
+                    condition.priced_symbols(focused, out);
+                }
+            }
+            Self::Compare { kind, symbol, .. } if kind != "pnl" => {
+                out.push(symbol.as_deref().unwrap_or(focused).to_owned());
+            }
+            _ => {}
+        }
+    }
     pub(crate) fn check(&self, store: &Value, focused: &str) -> bool {
         match self {
             Self::Either(sub) => sub.iter().any(|s| s.check(store, focused)),
@@ -276,12 +293,10 @@ impl Condition {
                     }
                     Some(positions.iter().map(|p| n(p, "unrealizedPnl")).sum())
                 } else {
-                    let Some(t) = rows(store, "tickers")
-                        .iter()
-                        .find(|t| t["symbol"] == symbol)
-                    else {
+                    let t = priced(store, symbol);
+                    if t.is_null() {
                         return false;
-                    };
+                    }
                     match kind.as_str() {
                         "price" => {
                             let side = match op.as_str() {
@@ -339,7 +354,22 @@ pub(crate) async fn run(
         } => {
             let start = safe_cex_algos::executor::Instant::now();
             let mut held = None;
+            let mut priced = Vec::new();
+            if crate::READS {
+                condition.priced_symbols(&symbol, &mut priced);
+            }
+            let mut read_at = f64::NEG_INFINITY;
             loop {
+                if crate::READS && start.elapsed().as_secs_f64() * 1000. - read_at >= READ_RETRY_MS
+                {
+                    for symbol in &priced {
+                        if cx.port.store().is_stale(symbol) {
+                            // Unread, the condition stays unmet and the wait times out.
+                            let _ = cx.fresh_price(symbol).await;
+                            read_at = start.elapsed().as_secs_f64() * 1000.;
+                        }
+                    }
+                }
                 let elapsed = start.elapsed().as_secs_f64() * 1000.;
                 if condition.check(&snapshot(), &symbol) {
                     let since = *held.get_or_insert(elapsed);

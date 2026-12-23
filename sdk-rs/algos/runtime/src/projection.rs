@@ -32,6 +32,9 @@ pub struct Snapshot {
     /// The option markets' symbols, read from the engine's derivative products.
     #[cfg(feature = "product-semantics")]
     pub option_symbols: Vec<String>,
+    /// The engine's `stale_tickers`, which the host adds: the venue decides it, not the Store.
+    #[cfg(feature = "ticker-interest")]
+    pub stale_tickers: Vec<String>,
 }
 
 /// `minimum` is the venue's `order_minimum`, which can read venue state the
@@ -58,6 +61,8 @@ pub fn project(
         coins: store.coin_balances().map(<[_]>::to_vec),
         #[cfg(feature = "product-semantics")]
         option_symbols: option_symbols(store),
+        #[cfg(feature = "ticker-interest")]
+        stale_tickers: Vec::new(),
     }
 }
 
@@ -127,6 +132,10 @@ pub fn apply(
     #[cfg(feature = "product-semantics")]
     {
         store.option_symbols = snapshot.option_symbols.into_iter().collect();
+    }
+    #[cfg(feature = "ticker-interest")]
+    {
+        store.stale_tickers = snapshot.stale_tickers.into_iter().collect();
     }
     store.order_minimums = snapshot
         .order_minimums
@@ -216,6 +225,8 @@ mod tests {
             } else {
                 Vec::new()
             },
+            #[cfg(feature = "ticker-interest")]
+            stale_tickers: Vec::new(),
             classifications: classified.then(|| {
                 vec![InstrumentClassification {
                     market: 1,

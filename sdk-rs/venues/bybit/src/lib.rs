@@ -175,6 +175,8 @@ pub enum Then {
     Tickers(Vec<Ticker>),
     /// Tickers that do not stream, read again (`ticker_interest.rs`).
     TickerRefresh(Vec<Ticker>),
+    /// One price an algo is about to trade on (`ticker_interest.rs`).
+    TickerRead(ticker_interest::Read),
     OptionSeed {
         base_coin: String,
         tickers: Vec<Ticker>,
@@ -1151,6 +1153,7 @@ impl BybitLinear {
                         .outcome(safe_cex_engine::Outcome::NotSent);
                     self.leverage_response(cx, read, Err(error));
                 }
+                Then::TickerRead(read) => self.on_ticker_read(cx, read, None),
                 // A page refused before any send keeps the engine's typed error.
                 Then::History(request) => {
                     let error = error
@@ -2741,11 +2744,11 @@ fn on_item_public(
                     return;
                 };
                 let inverse = variant == Variant::Linear && category == Category::Inverse;
-                let mut ticker = ticker_from_rest(&t, inverse);
-                if refresh && !inverse {
-                    ticker.quote_volume = float_of(&t.turnover24h);
-                }
-                tickers.push(ticker);
+                tickers.push(if refresh {
+                    ticker_as_streamed(&t, inverse)
+                } else {
+                    ticker_from_rest(&t, inverse)
+                });
             }
             _ => {}
         }
@@ -2846,6 +2849,7 @@ impl BybitLinear {
                 }
             }
             Then::TickerRefresh(tickers) => self.on_ticker_refresh(cx, tickers, failure),
+            Then::TickerRead(read) => self.on_ticker_read(cx, read, response.as_ref().ok()),
             Then::OptionSeed { base_coin, tickers } => {
                 self.startup.option_tickers_pending.remove(&base_coin);
                 if let Some(error) = failure {
@@ -2975,6 +2979,15 @@ fn ticker_from_rest(t: &TickerRow<'_>, inverse: bool) -> Ticker {
             volume * last
         },
     }
+}
+
+/// A row read after startup, with the quote volume the stream reports.
+fn ticker_as_streamed(t: &TickerRow<'_>, inverse: bool) -> Ticker {
+    let mut ticker = ticker_from_rest(t, inverse);
+    if !inverse {
+        ticker.quote_volume = float_of(&t.turnover24h);
+    }
+    ticker
 }
 
 // Startup and explicit refresh use one decoder without sharing their admission policy.
@@ -3409,6 +3422,7 @@ impl Venue for BybitLinear {
             Then::Candles(read) => Self::candles_failed(cx, read, error),
             Then::Identity(context) => self.identity_response(cx, context, Err(error)),
             Then::Leverage(read) => self.leverage_response(cx, read, Err(error)),
+            Then::TickerRead(read) => self.on_ticker_read(cx, read, None),
             Then::Options(request) => self.on_options_response(cx, request, Err(error)),
             Then::History(request) => self.on_history_failed(cx, request, error),
             Then::Closed(request) => self.on_closed_failed(cx, *request, error),
@@ -3947,6 +3961,10 @@ impl Venue for BybitLinear {
                 self.leverage_response(cx, read, Err(error));
                 return;
             }
+            if let Then::TickerRead(read) = pending.then {
+                self.on_ticker_read(cx, read, None);
+                return;
+            }
             // A page or its re-read keeps the signer's typed error.
             if let Then::History(request) = pending.then {
                 self.on_history_failed(cx, request, error);
@@ -4052,6 +4070,7 @@ impl Venue for BybitLinear {
                 to_ms,
             } => self.start_closed_positions(cx, command, symbol, from_ms, to_ms),
             safe_cex_engine::VenueAction::ReadPositions => self.read_positions(cx),
+            safe_cex_engine::VenueAction::ReadTicker { symbol } => self.read_ticker(cx, symbol),
             safe_cex_engine::VenueAction::FetchBalanceInfo => {
                 // A cached answer still needs this command's own authority.
                 let Ok(context) = cx.admit_http_command(policy::read_policy()) else {
@@ -4062,6 +4081,10 @@ impl Venue for BybitLinear {
             }
             _ => safe_cex_engine::unsupported_venue_action(cx, command),
         }
+    }
+
+    fn stale_tickers(&self, store: &safe_cex_engine::Store) -> Vec<String> {
+        self.stale_tickers(store)
     }
 
     fn on_ticker_interest(

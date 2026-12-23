@@ -2,10 +2,10 @@
 //! price may not be streaming, so it is read before the order is planned.
 use super::{
     BybitLinear, CALL_TIMEOUT_MS, Command, CommandId, Cx, Method, Ordinary, Pending, Query, Stage,
-    VenueError, not_sent,
+    VenueError,
 };
+use crate::ticker_interest::{ticker_row, unread};
 use crate::trading::trigger_by;
-use crate::wire::TickerRow;
 use safe_cex_engine::model::{OrderType, PlaceOrderOpts, StopTriggerType};
 use safe_cex_engine::protective_amend::{FRESH_TICKER_MS, fresh_reference};
 use safe_cex_engine::request_context::plan::{CallTerms, RetryWindow};
@@ -41,12 +41,6 @@ pub(crate) fn reference(order: &PlaceOrderOpts) -> Option<StopTriggerType> {
         "IndexPrice" => StopTriggerType::IndexPrice,
         _ => StopTriggerType::LastPrice,
     })
-}
-
-fn unread(symbol: &str) -> VenueError {
-    not_sent(format!(
-        "Couldn't read the current {symbol} price from Bybit, so the order wasn't sent. Try again."
-    ))
 }
 
 impl BybitLinear {
@@ -161,23 +155,15 @@ impl BybitLinear {
         symbol: &str,
         response: &Response<'_>,
     ) -> bool {
-        if crate::venue_error(response).is_some() {
-            return false;
-        }
-        let row = crate::account::raw_first_row(response.body);
-        let row = row.as_deref().map(serde_json::from_str::<TickerRow>);
-        let Some(Ok(row)) = row else {
-            return false;
-        };
-        if row.symbol != symbol {
-            return false;
-        }
-        let read = PriceRead {
+        let read = ticker_row(response, symbol, |row| PriceRead {
             symbol: symbol.to_owned(),
             last: crate::float_of(&row.last_price),
             mark: crate::float_of(&row.mark_price),
             index: crate::float_of(&row.index_price),
             at: cx.now,
+        });
+        let Some(read) = read else {
+            return false;
         };
         let Command::PlaceOrders { orders, .. } = command else {
             return false;
