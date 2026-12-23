@@ -59,8 +59,8 @@ pub enum AlgoInput {
     AutoStopHolders,
     /// A registration left (TEAL-838): the resident re-reads its writer at once.
     AutoStopHolderLeft,
-    /// A client's take profits, for the resident's Auto SL (`watch_take_profits`).
-    TakeProfits(crate::resident_auto_stop::Input),
+    /// A client's whole orders, for the resident's Auto SL (`watch_whole_orders`).
+    WholeOrders(crate::resident_auto_stop::Input),
     /// The account is going away: settle algos, then dispose the engine.
     /// The reason reaches the order audit log and the client. With no browser
     /// to tell, `stopped` keeps the notice for the account's next init.
@@ -1045,11 +1045,11 @@ impl Port {
             fields,
             write: |line| println!("{line}"),
         });
-        // the resident's own writes carry an authority and place no take profit
+        // the resident's own writes carry an authority and are its own
         let watch = match (&command, self.resident.get()) {
             (Command::PlaceOrders { orders, .. }, Some(resident)) if authority.is_none() => {
                 let resident = resident.clone();
-                crate::resident_auto_stop::watch_take_profits(
+                crate::resident_auto_stop::watch_whole_orders(
                     &self.who.venue,
                     orders,
                     move |input| {
@@ -1091,8 +1091,13 @@ impl Port {
                     None => Ok("null".into()),
                 }
             };
-            if let (Some(watch), Ok(ids)) = (watch, &result) {
-                watch.answered(&serde_json::from_str(ids).unwrap_or_default());
+            if let Some(watch) = watch {
+                match &result {
+                    Ok(ids) => watch.answered(&serde_json::from_str(ids).unwrap_or_default()),
+                    // `settle` drops a rejection's kept orders here, so only this proves nothing rests
+                    Err(error) if error.outcome == Some(Outcome::NotSent) => watch.had_no_effect(),
+                    Err(_) => {}
+                }
             }
             if let Some(audit) = audit {
                 audit.settled(crate::audit::venue_result(&result));
@@ -2380,7 +2385,7 @@ pub(crate) async fn run_with_identity(
                 Some(AlgoInput::RiskPolicy(delivery)) => {
                     tell_resident(crate::resident_auto_stop::Input::Deliver(delivery));
                 }
-                Some(AlgoInput::TakeProfits(input)) => tell_resident(input),
+                Some(AlgoInput::WholeOrders(input)) => tell_resident(input),
                 Some(AlgoInput::AutoStopHolders) => {
                     tell_resident(crate::resident_auto_stop::Input::Joined);
                 }
@@ -2928,7 +2933,7 @@ mod tests {
     /// then the ids its answer names, or none when it failed. The resident's own writes are not.
     #[tokio::test(flavor = "current_thread")]
     async fn the_port_tells_the_resident_of_a_take_profit_and_its_answer() {
-        use crate::resident_auto_stop::Input;
+        use crate::resident_auto_stop::{Input, WholeOrdersAnswer};
         tokio::task::LocalSet::new()
             .run_until(async {
                 let (account, _inbox) = test_account();
@@ -2943,26 +2948,31 @@ mod tests {
                             .unwrap(),
                     ],
                 };
-                for (id, answer, ids) in [
-                    (1, json!({"type":"done","command":1,"result":"[\"88\",\"89\"]"}), vec!["88", "89"]),
-                    (2, json!({"type":"done","command":2,"error":"refused"}), vec![]),
+                let placed = WholeOrdersAnswer::Placed(vec!["88".into(), "89".into()]);
+                for (id, outcome, expected) in [
+                    (1, json!({"result":"[\"88\",\"89\"]"}), placed),
+                    (2, json!({"error":"refused","detail":{"outcome":"notSent"}}), WholeOrdersAnswer::NoEffect),
+                    (3, json!({"error":"refused","detail":{"outcome":"rejected"}}), WholeOrdersAnswer::Unknown),
                 ] {
                     let sent = port.dispatch_command(place(id), false, None, None);
-                    let Input::TakeProfitsSent(key, orders) = told.try_recv().unwrap() else {
+                    let Input::WholeOrdersSent(key, orders) = told.try_recv().unwrap() else {
                         panic!("told before it is sent");
                     };
                     assert_eq!(orders[0].symbol, "BTCUSDT");
+                    let mut answer = outcome;
+                    answer["type"] = "done".into();
+                    answer["command"] = id.into();
                     port.settle(&answer);
                     let _ = sent.await;
-                    let Input::TakeProfitsAnswered(answered, named) = told.try_recv().unwrap()
+                    let Input::WholeOrdersAnswered(answered, heard) = told.try_recv().unwrap()
                     else {
                         panic!("told of the answer");
                     };
-                    assert_eq!((answered, named), (key, ids.iter().map(|id| id.to_string()).collect()));
+                    assert_eq!((answered, heard), (key, expected));
                 }
                 let own: safe_cex_engine::CommandAuthority =
                     Arc::new(|| Some(Box::new(()) as safe_cex_engine::AuthorityGuard));
-                drop(port.dispatch_command(place(3), false, Some(own), None));
+                drop(port.dispatch_command(place(4), false, Some(own), None));
                 assert!(told.try_recv().is_err(), "the resident's own write");
                 account.handle.dispose();
             })

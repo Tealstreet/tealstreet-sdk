@@ -286,6 +286,13 @@ pub fn holds_one_whole_stop(exchange_name: &str) -> bool {
     keeps_full_stop_on(exchange_name) || TRADER_WHOLE_STOP_VENUES.contains(&exchange_name)
 }
 
+/// TS: stopTakesFullSlot. Whether a stop sent by itself takes the side's Full slot: a whole one,
+/// and on Orderly one of any size.
+pub fn stop_takes_full_slot(exchange_name: &str, amount: f64, close: bool) -> bool {
+    holds_one_whole_stop(exchange_name)
+        && (amount == 0.0 || close || ORDERLY_VENUES.contains(&exchange_name))
+}
+
 /// TS: UNMARKED_SLOT_VENUES. One whole stop per position, listed at size 0 with no `stopScope`
 /// (TEAL-939).
 fn is_unmarked_slot_venue(exchange_name: &str) -> bool {
@@ -1292,6 +1299,10 @@ impl AutoStopState {
             .collect();
         let ids: Vec<String> = slot.iter().map(|o| o.id.clone()).collect();
         self.disown_auto_stops(&ids, account, now);
+        // Rust only: a rebuilt account's resident must not take them on again (TEAL-1060)
+        for id in &ids {
+            self.scoped.remove(&scope_key(account, id, symbol, side));
+        }
         // a take profit rebuilds their stop under a new id: no trigger auto stop loss recorded may name it then
         if rebuilds_slot_stop(exchange_name) {
             self.forget_own_auto_stop_legs(account, exchange_name, symbol, side, now);

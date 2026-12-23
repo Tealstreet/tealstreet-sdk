@@ -18,14 +18,16 @@ use std::time::Duration;
 use safe_cex_algos::{AccountPort, AlgoStore, Change, amend_command, cancel_command, executor};
 use safe_cex_enforced_risk::auto_stop_trigger;
 use safe_cex_enforced_risk::cli_gate::read_store_book;
-use safe_cex_enforced_risk::host::client_order_id::tag_auto_stop_client_order_id;
+use safe_cex_enforced_risk::host::client_order_id::{
+    is_auto_stop_client_order_id, tag_auto_stop_client_order_id,
+};
 use safe_cex_enforced_risk::host::maintainer::{
     Action, AmountLimits, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult,
     SidePass, StoreView, side_open,
 };
 use safe_cex_enforced_risk::host::state::{
     AutoStopState, HostPosition, ScopedStop, is_loss_stop_for, pairs_by_replacement,
-    puts_stops_back, shared_order_id_of, stop_row_id,
+    puts_stops_back, shared_order_id_of, stop_row_id, stop_takes_full_slot,
 };
 use safe_cex_enforced_risk::host::telemetry::{
     AutoStopRecord, FailureFields, RecordBody, WindowEnd,
@@ -110,92 +112,119 @@ pub enum Input {
     /// A holder left (released, or parked on a socket close): the next round re-reads the
     /// writer, so a takeover and its settle start now, not at the next idle round.
     Left,
-    /// A client or a script is sending whole take profits (`watch_take_profits`).
-    TakeProfitsSent(u64, Vec<SentTakeProfit>),
-    /// The ids their answer named; none when it failed or never came.
-    TakeProfitsAnswered(u64, Vec<String>),
+    /// Whole orders a client or an algo is sending (`watch_whole_orders`), by their watch's key.
+    WholeOrdersSent(u64, Vec<SentWholeOrder>),
+    WholeOrdersAnswered(u64, WholeOrdersAnswer),
     /// The account is being disposed: write nothing more.
     Stop,
 }
 
-/// A whole take profit on its way to a venue whose engine places a resting whole stop again with
-/// it, under a new id (WOO, BloFin; TS createStopLossOrder and sendTraderFullStops).
+/// An order on its way that changes whose whole stop rests on a side (TS sendTraderFullStops and
+/// createStopLossOrder): the trader's own whole stop, which takes the slot from the resident's, or
+/// a take profit on a venue whose engine places a resting whole stop again beside it (WOO, BloFin).
 #[derive(Clone, Debug, PartialEq)]
-pub struct SentTakeProfit {
+pub struct SentWholeOrder {
     pub symbol: String,
     /// The position side it closes.
     pub side: PositionSide,
     pub amount: f64,
     pub close: bool,
+    /// The trader's stop; else a take profit.
+    pub stop: bool,
 }
 
-/// Tells the resident how take profits it was told of ended: `answered` names their ids, and a
-/// drop says they failed.
-pub struct TakeProfitWatch {
+#[derive(Clone, Debug, PartialEq)]
+pub enum WholeOrdersAnswer {
+    /// The ids the placement's answer named.
+    Placed(Vec<String>),
+    /// Proven to have done nothing (TS: not mayHaveTakenEffect).
+    NoEffect,
+    Unknown,
+}
+
+/// Tells the resident how the whole orders it was told of ended; a drop says nobody knows.
+pub struct WholeOrdersWatch {
     key: u64,
     tell: Box<dyn Fn(Input) + Send>,
-    ids: Vec<String>,
+    answer: WholeOrdersAnswer,
 }
 
-impl TakeProfitWatch {
+impl WholeOrdersWatch {
     /// `ids` is a placement's JSON answer.
     pub fn answered(mut self, ids: &Value) {
-        self.ids = ids
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
+        let ids = ids.as_array().into_iter().flatten();
+        self.answer =
+            WholeOrdersAnswer::Placed(ids.filter_map(Value::as_str).map(str::to_owned).collect());
+    }
+
+    pub fn had_no_effect(mut self) {
+        self.answer = WholeOrdersAnswer::NoEffect;
     }
 }
 
-impl Drop for TakeProfitWatch {
+impl Drop for WholeOrdersWatch {
     fn drop(&mut self) {
-        (self.tell)(Input::TakeProfitsAnswered(
-            self.key,
-            std::mem::take(&mut self.ids),
-        ));
+        let answer = std::mem::replace(&mut self.answer, WholeOrdersAnswer::Unknown);
+        (self.tell)(Input::WholeOrdersAnswered(self.key, answer));
     }
 }
 
-/// Called before `orders` go out on `venue`, by anyone but the resident: it notes which of its
-/// stops they will find, since the venue's row for the stop put back looks like the trader's.
-pub fn watch_take_profits(
+/// Called before `orders` go out on `venue`, by anyone but the resident.
+pub fn watch_whole_orders(
     venue: &str,
     orders: &[PlaceOrderOpts],
     tell: impl Fn(Input) + Send + 'static,
-) -> Option<TakeProfitWatch> {
+) -> Option<WholeOrdersWatch> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if !pairs_by_replacement(venue) {
-        return None;
-    }
-    let sent: Vec<SentTakeProfit> = orders
+    let sent: Vec<SentWholeOrder> = orders
         .iter()
-        .filter(|order| order.kind == engine::OrderType::TakeProfit)
-        .map(|order| SentTakeProfit {
-            symbol: order.symbol.clone(),
-            side: guarded(order.side),
-            amount: order.amount,
-            close: order.close == Some(true),
+        .filter_map(|order| {
+            let close = order.close == Some(true);
+            let stop = match order.kind {
+                engine::OrderType::TakeProfit if pairs_by_replacement(venue) => false,
+                engine::OrderType::StopLoss
+                    if stop_takes_full_slot(venue, order.amount, close)
+                        && !is_auto_stop_client_order_id(order.client_order_id.as_deref()) =>
+                {
+                    true
+                }
+                _ => return None,
+            };
+            Some(SentWholeOrder {
+                symbol: order.symbol.clone(),
+                side: guarded(order.side),
+                amount: order.amount,
+                close,
+                stop,
+            })
         })
         .collect();
     if sent.is_empty() {
         return None;
     }
     let key = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    tell(Input::TakeProfitsSent(key, sent));
-    Some(TakeProfitWatch {
+    tell(Input::WholeOrdersSent(key, sent));
+    Some(WholeOrdersWatch {
         key,
         tell: Box::new(tell),
-        ids: Vec::new(),
+        answer: WholeOrdersAnswer::Unknown,
     })
 }
 
-/// What the store showed when a take profit was sent, for the ownership check at its answer.
-struct BesideTakeProfit {
-    sent: Vec<SentTakeProfit>,
-    orders: Vec<Rc<Order>>,
+/// What a round or a step has yet to note in the policy's state, in the order it was heard.
+enum WholeOrdersNote {
+    /// With the rows the store showed when it was heard.
+    Sent(u64, Vec<SentWholeOrder>, Vec<Rc<Order>>, f64),
+    Answered(u64, WholeOrdersAnswer, f64),
+}
+
+/// The resident's stops that whole orders in flight found, for their answer.
+#[derive(Default)]
+struct WholeOrdersInFlight {
+    /// Those a take profit will have placed again.
+    paired: Vec<Rc<Order>>,
+    /// Those a trader's stop took the slot from, handed back if it is refused.
+    taken: Vec<(String, String, PositionSide)>,
 }
 
 /// What the account lends its maintainer.
@@ -565,10 +594,9 @@ pub(crate) struct Resident {
     published: Option<u64>,
     /// Whether the account's private connection is up.
     connected: Box<dyn Fn() -> bool>,
-    /// Take profits sent and not answered yet, by their watch's key.
-    take_profits: BTreeMap<u64, BesideTakeProfit>,
-    /// Answered ones, with the ids named and when, until a round notes them.
-    answered: Vec<(BesideTakeProfit, Vec<String>, f64)>,
+    /// Clients' whole orders heard of and not noted yet, and those noted and not answered yet.
+    whole_order_notes: Vec<WholeOrdersNote>,
+    whole_orders: BTreeMap<u64, WholeOrdersInFlight>,
 }
 
 /// A write that is or may be in effect but the store has not shown (TEAL-898: amends and cancels
@@ -1036,8 +1064,8 @@ impl Resident {
             taken_on: BTreeSet::new(),
             published: None,
             connected,
-            take_profits: BTreeMap::new(),
-            answered: Vec::new(),
+            whole_orders: BTreeMap::new(),
+            whole_order_notes: Vec::new(),
         }
     }
 
@@ -1142,7 +1170,7 @@ impl Resident {
                 }
             };
             self.inputs = Some(inputs);
-            woken |= self.note_connection();
+            woken |= self.delivered && self.note_connection();
             self.check_unprotected(false);
             // one round for everything already queued: it reads the store as it is now
             while let Ok(change) = changes.try_recv() {
@@ -1160,7 +1188,7 @@ impl Resident {
                 }
                 let delivered = self.apply_queued();
                 self.round(woken || delivered).await;
-                if self.queued.is_empty() && self.answered.is_empty() {
+                if self.queued.is_empty() && self.whole_order_notes.is_empty() {
                     break;
                 }
                 woken = true;
@@ -1193,18 +1221,24 @@ impl Resident {
                 false
             }
             Input::Left => false,
-            Input::TakeProfitsSent(key, sent) => {
-                let orders = self.orders();
-                self.take_profits
-                    .insert(key, BesideTakeProfit { sent, orders });
+            // before the first policy no stop is the resident's, and no round would note these
+            Input::WholeOrdersSent(..) | Input::WholeOrdersAnswered(..)
+                if !self.delivered && self.queued.is_empty() =>
+            {
                 false
             }
-            Input::TakeProfitsAnswered(key, ids) => {
-                let beside = self.take_profits.remove(&key).filter(|_| !ids.is_empty());
-                let noted = beside.is_some();
-                self.answered
-                    .extend(beside.map(|beside| (beside, ids, executor::now_ms())));
-                noted
+            Input::WholeOrdersSent(key, sent) => {
+                let (orders, now) = (self.orders(), executor::now_ms());
+                self.whole_order_notes
+                    .push(WholeOrdersNote::Sent(key, sent, orders, now));
+                false
+            }
+            Input::WholeOrdersAnswered(key, answer) => {
+                let woken = answer != WholeOrdersAnswer::Unknown;
+                let now = executor::now_ms();
+                self.whole_order_notes
+                    .push(WholeOrdersNote::Answered(key, answer, now));
+                woken
             }
             // pages that heard "resident" take Auto SL back now, or once a pending write settles
             Input::Stop => {
@@ -1247,25 +1281,62 @@ impl Resident {
         store.orders.iter().map(|o| Rc::new(order_of(o))).collect()
     }
 
-    /// Remembers the resident's stops that answered take profits had the engine place again: each
-    /// is its own once a row with an answered id shows at the price it held.
-    fn note_placed_again(&mut self, state: &mut AutoStopState) {
-        if self.answered.is_empty() {
+    /// TS sendTraderFullStops: a trader's whole stop takes the slot, and a take profit's answer
+    /// names the resident's stop placed again, its own once that row shows at the price it held.
+    fn note_whole_orders(&mut self, state: &mut AutoStopState) {
+        if self.whole_order_notes.is_empty() {
             return;
         }
         let venue = self.port.store().venue.clone();
-        for (BesideTakeProfit { sent, orders }, ids, at) in std::mem::take(&mut self.answered) {
-            for take_profit in sent {
-                if let Some(own) = state.own_stop_beside_new_take_profit(
-                    &self.account,
-                    &venue,
-                    &orders,
-                    &take_profit.symbol,
-                    take_profit.side,
-                    (take_profit.amount, take_profit.close),
-                    at,
-                ) {
-                    state.note_own_stop_placed_again(&self.account, &venue, &own, &ids, at);
+        let account = &self.account;
+        for note in std::mem::take(&mut self.whole_order_notes) {
+            match note {
+                WholeOrdersNote::Sent(key, sent, orders, at) => {
+                    let (stops, take_profits): (Vec<_>, Vec<_>) =
+                        sent.into_iter().partition(|order| order.stop);
+                    let mut found = WholeOrdersInFlight::default();
+                    for order in take_profits {
+                        let size = (order.amount, order.close);
+                        found.paired.extend(state.own_stop_beside_new_take_profit(
+                            account,
+                            &venue,
+                            &orders,
+                            &order.symbol,
+                            order.side,
+                            size,
+                            at,
+                        ));
+                    }
+                    for order in stops {
+                        let (symbol, side) = (order.symbol, order.side);
+                        let taken = state
+                            .note_trader_full_stop(account, &orders, &symbol, side, &venue, at);
+                        for id in &taken {
+                            self.held().forget_confirmed(id, &symbol, side);
+                        }
+                        found
+                            .taken
+                            .extend(taken.into_iter().map(|id| (id, symbol.clone(), side)));
+                    }
+                    self.whole_orders.insert(key, found);
+                }
+                WholeOrdersNote::Answered(key, answer, at) => {
+                    let Some(found) = self.whole_orders.remove(&key) else {
+                        continue;
+                    };
+                    match answer {
+                        WholeOrdersAnswer::Placed(ids) => {
+                            for own in &found.paired {
+                                state.note_own_stop_placed_again(account, &venue, own, &ids, at);
+                            }
+                        }
+                        WholeOrdersAnswer::NoEffect => {
+                            for (id, symbol, side) in &found.taken {
+                                state.remember_own_auto_stop_on(id, account, symbol, *side, at);
+                            }
+                        }
+                        WholeOrdersAnswer::Unknown => {}
+                    }
                 }
             }
         }
@@ -1310,7 +1381,7 @@ impl Resident {
             );
             // also when not the writer: a predecessor not yet disposed may end a shared hold
             self.take_on_confirmed(&mut policy.state);
-            self.note_placed_again(&mut policy.state);
+            self.note_whole_orders(&mut policy.state);
             self.keep_confirmed(&policy.state);
             self.policy = Some(policy);
         }
@@ -1591,7 +1662,7 @@ impl Resident {
         run: impl FnOnce(&mut SidePass, &mut PassContext<'_, '_>) -> T,
     ) -> T {
         let now = executor::now_ms();
-        self.note_placed_again(&mut policy.state);
+        self.note_whole_orders(&mut policy.state);
         if self.note_connection() {
             self.rechecks.insert(REPLAN_RECHECK.to_owned(), now);
         }

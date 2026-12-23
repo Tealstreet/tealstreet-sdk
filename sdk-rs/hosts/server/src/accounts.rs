@@ -1107,16 +1107,14 @@ impl Account {
         }
     }
 
-    /// TEAL-1060: tells the resident of the take profits an engine command (as JSON) places, before
+    /// TEAL-1060: tells the resident of the whole orders an engine command (as JSON) places, before
     /// it is sent; the watch tells it their answer.
-    pub(crate) fn watch_take_profits(
+    pub(crate) fn watch_whole_orders(
         &self,
         command: &serde_json::Value,
-    ) -> Option<crate::resident_auto_stop::TakeProfitWatch> {
+    ) -> Option<crate::resident_auto_stop::WholeOrdersWatch> {
         let algos = self.algos.as_ref().filter(|_| self.resident_auto_stop)?;
-        if command["op"] != "placeOrders"
-            || !safe_cex_enforced_risk::host::state::pairs_by_replacement(&self.venue)
-        {
+        if command["op"] != "placeOrders" {
             return None;
         }
         let orders: Vec<_> = command["orders"]
@@ -1125,8 +1123,8 @@ impl Account {
             .filter_map(|order| serde_json::from_value(order.clone()).ok())
             .collect();
         let algos = algos.clone();
-        crate::resident_auto_stop::watch_take_profits(&self.venue, &orders, move |input| {
-            let _ = algos.send(crate::algos::AlgoInput::TakeProfits(input));
+        crate::resident_auto_stop::watch_whole_orders(&self.venue, &orders, move |input| {
+            let _ = algos.send(crate::algos::AlgoInput::WholeOrders(input));
         })
     }
 
@@ -5631,10 +5629,10 @@ pub mod testing {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    /// TEAL-1060: a client's whole take profit reaches the algo host, for the resident, only on an
-    /// account that runs one and a venue whose engine places the whole stop again with it.
+    /// TEAL-1060: a client's whole orders reach the algo host, for the resident, only on an account
+    /// that runs one: its whole stop where a side has one, its take profit where it re-places that.
     #[tokio::test(flavor = "current_thread")]
-    async fn a_clients_take_profit_is_told_to_the_resident_only_where_its_stop_is_placed_again() {
+    async fn a_clients_whole_orders_are_told_to_the_resident_where_they_change_the_slot() {
         use crate::{algos::AlgoInput, resident_auto_stop::Input};
         let order = |kind: &str| {
             serde_json::json!({"op": "placeOrders", "command": 7, "orders": [{
@@ -5645,7 +5643,9 @@ pub(crate) mod tests {
             ("blofin", true, "take_profit_market", true),
             ("okx", true, "take_profit_market", false),
             ("woo", false, "take_profit_market", false),
-            ("woo", true, "stop_market", false),
+            ("woo", true, "stop_market", true),
+            ("bybit", true, "stop_market", true),
+            ("hyperliquid", true, "stop_market", false),
         ] {
             tokio::task::LocalSet::new()
                 .run_until(async {
@@ -5663,12 +5663,12 @@ pub(crate) mod tests {
                         ))),
                     );
                     Arc::get_mut(&mut account).unwrap().resident_auto_stop = resident;
-                    let watch = account.watch_take_profits(&order(kind));
+                    let watch = account.watch_whole_orders(&order(kind));
                     assert_eq!(watch.is_some(), told, "{venue} {resident} {kind}");
                     assert_eq!(
                         matches!(
                             inbox.try_recv(),
-                            Ok(AlgoInput::TakeProfits(Input::TakeProfitsSent(..)))
+                            Ok(AlgoInput::WholeOrders(Input::WholeOrdersSent(..)))
                         ),
                         told,
                         "{venue} {resident} {kind}"

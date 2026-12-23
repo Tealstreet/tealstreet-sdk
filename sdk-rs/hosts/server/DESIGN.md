@@ -2008,12 +2008,17 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     (`takesWholeStopAlone`, its put-back wait) are not ported: no host runs the tighten yet. The web's look for an answered stop no list shows
     (`stopMayStillShow`) is a plain 30 s wait in the crate, with no orders read; the resident's
     own hold on that side covers it (TEAL-1060).
-    On WOO and BloFin the engine puts the resident's whole stop back under a new id beside a whole
-    take profit. Sent by a client or a script of this account, the resident notes the stop it finds
-    then, and once the answer names the new id it keeps that row as its own while the price is the
-    same (`watch_take_profits`, TEAL-1060). A take profit set in the venue's app, one whose answer
-    never came, or a stop already put back before the note reads as the trader's, so the resident
-    stands aside.
+    Whole orders sent on the account by anyone but the resident (a client, a script, another algo)
+    are told to it before they go out, with the orders it shows then, and once answered
+    (`watch_whole_orders`, TEAL-1060), as the web's `sendTraderFullStops` does. The trader's own
+    whole stop takes the side's slot: the stop resting there is no longer the resident's, unless
+    the send is proven to have done nothing. An Auto SL stop a page sends without its tag reads as
+    the trader's here. On WOO and BloFin the engine puts the resident's whole stop back under a new
+    id beside a whole take profit; once the answer names that id, the resident keeps the row as its
+    own while the price is the same. A take profit set in the venue's app, one whose answer never
+    came, BloFin's stop put back after a take profit's cancel, or a stop already put back before the
+    note reads as the trader's, so the resident stands aside. Before the first policy arrives no
+    stop is known as the resident's, so what it is told is dropped.
     Orderly, WOO, BloFin and Bitunix never adopt a whole stop as an older build's
     (`NO_LEGACY_ADOPTION_VENUES`). Orderly and Bitunix add a price-based path: a slot stop owned by
     the trigger Auto SL last kept there (`keep_own_slot_trigger_recorded`,

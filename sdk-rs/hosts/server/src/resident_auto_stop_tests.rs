@@ -4689,7 +4689,7 @@ async fn keeps_its_stop_once_a_clients_take_profit_joins_it() {
         // a page that maintains sends it while it is the writer, or one that stands down
         world.held.set(writer);
         let (tell, mut heard) = mpsc::unbounded_channel();
-        let watch = watch_take_profits(venue, &[whole_take_profit()], move |input| {
+        let watch = watch_whole_orders(venue, &[whole_take_profit()], move |input| {
             tell.send(input).ok().unwrap();
         });
         assert_eq!(watch.is_some(), venue != "okx");
@@ -4704,8 +4704,8 @@ async fn keeps_its_stop_once_a_clients_take_profit_joins_it() {
             (watch, _) => drop(watch),
         }
         hear(&mut world, &mut heard);
-        assert!(world.resident.take_profits.is_empty());
         world.resident.round(true).await;
+        assert!(world.resident.whole_orders.is_empty());
         world.held.set(false);
         world.resident.round(false).await;
 
@@ -4754,5 +4754,314 @@ async fn a_stop_refused_offline_is_placed_again_on_the_reconnect() {
         assert_eq!(woken, offline);
         world.resident.round(woken).await;
         assert_eq!(world.placed().len(), 1 + usize::from(offline));
+    }
+}
+
+fn whole_stop(price: f64) -> PlaceOrderOpts {
+    let mut stop = whole_take_profit();
+    stop.kind = engine::OrderType::StopLoss;
+    stop.price = Some(price);
+    stop
+}
+
+fn resting_take_profit(id: &str) -> engine::Order {
+    let mut take_profit = full_stop_at(id, 70_000.0);
+    take_profit.kind = engine::OrderType::TakeProfit;
+    take_profit
+}
+
+/// A resident on `venue` whose own whole stop, returned with its trigger, rests beside a long.
+async fn with_own_stop(venue: &str, holds: Holds) -> (World, f64) {
+    let mut world = world_holding(holds);
+    world.venue.store.borrow_mut().venue = venue.into();
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    let trigger = world.placed()[0].trigger_price.unwrap();
+    rest(
+        &world,
+        vec![full_stop_at(&stop_row_id(venue, "auto-1"), trigger)],
+    );
+    world.resident.round(true).await;
+    (world, trigger)
+}
+
+fn rest(world: &World, orders: Vec<engine::Order>) {
+    world.venue.store.borrow_mut().orders = orders;
+}
+
+/// Tells the resident of `orders` as a client sends them; the returned call tells it the answer.
+fn send_whole(
+    world: &mut World,
+    orders: &[PlaceOrderOpts],
+) -> (WholeOrdersWatch, mpsc::UnboundedReceiver<Input>) {
+    let venue = world.venue.store.borrow().venue.clone();
+    let (tell, mut heard) = mpsc::unbounded_channel();
+    let watch = watch_whole_orders(&venue, orders, move |input| {
+        tell.send(input).ok().unwrap();
+    });
+    hear(world, &mut heard);
+    (watch.unwrap(), heard)
+}
+
+/// Doubles the position, so a stop of the resident's has to move nearer; true when it did.
+async fn moves_its_stop_on_an_add(world: &mut World, clock: &ClockGuard) -> bool {
+    let before = world.writes().len();
+    {
+        let mut store = world.venue.store.borrow_mut();
+        store.positions[0].contracts = 0.2;
+        store.positions[0].notional = 12_000.0;
+    }
+    clock.set(1_100_000.0);
+    world.resident.round(true).await;
+    let writes = world.writes();
+    assert!(
+        writes[before..].iter().all(|write| *write == "amend"),
+        "{writes:?}"
+    );
+    writes.len() > before
+}
+
+/// Review of #4534: with no policy yet, a take profit's answer left the run loop spinning, so it
+/// never read a delivery or `Stop` and starved the account's algo host. Until a policy arrives the
+/// resident does nothing with it, and reads on. On its own thread: a spin never yields to a timer.
+#[test]
+fn whole_orders_before_any_policy_leave_the_resident_reading_its_inputs() {
+    for (venue, order, policy) in [
+        ("woo", whole_take_profit(), false),
+        ("blofin", whole_take_profit(), false),
+        ("bybit", whole_stop(59_000.0), false),
+        ("woo", whole_take_profit(), true),
+        ("blofin", whole_take_profit(), true),
+    ] {
+        let (ended, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            tokio::task::LocalSet::new().block_on(&runtime, async move {
+                let mut world = world();
+                world.venue.store.borrow_mut().venue = venue.into();
+                if !policy {
+                    world.resident.connected = Box::new(|| panic!("work before a policy"));
+                }
+                let sent = world.venue.clone();
+                let (tx, rx) = mpsc::unbounded_channel();
+                let tell = tx.clone();
+                let watch = watch_whole_orders(venue, &[order], move |input| {
+                    tell.send(input).ok().unwrap();
+                });
+                let task = tokio::task::spawn_local(world.resident.run(rx));
+                watch.unwrap().answered(&json!(["88", "89"]));
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                if policy {
+                    tx.send(Input::Deliver(Box::new(delivery(1, true))))
+                        .ok()
+                        .unwrap();
+                    while sent.sent.borrow().is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                tx.send(Input::Stop).ok().unwrap();
+                task.await.unwrap();
+                ended.send(sent.sent.borrow().len()).unwrap();
+            });
+        });
+        let writes = wait.recv_timeout(Duration::from_secs(10));
+        assert_eq!(writes, Ok(usize::from(policy)), "{venue} policy {policy}");
+    }
+}
+
+/// Review of #4534: the trader's own whole stop takes the slot, as the web's sendTraderFullStops
+/// has it, so one sent with a take profit at our price is never adopted from the answer.
+#[tokio::test]
+async fn the_traders_whole_stop_sent_with_a_take_profit_stays_the_traders() {
+    for (venue, answer, row) in [
+        ("woo", json!(["88", "89"]), "89"),
+        ("blofin", json!(["92"]), "92__stop_loss"),
+    ] {
+        for apart in [false, true] {
+            let clock = ClockGuard::at(1_000_000.0);
+            let (mut world, trigger) = with_own_stop(venue, Holds::default()).await;
+            let batch = if apart {
+                vec![whole_take_profit()]
+            } else {
+                vec![whole_take_profit(), whole_stop(trigger)]
+            };
+            let (watch, mut heard) = send_whole(&mut world, &batch);
+            // or as a second order, before the take profit's answer
+            let second = apart.then(|| send_whole(&mut world, &[whole_stop(trigger)]));
+            watch.answered(&answer);
+            hear(&mut world, &mut heard);
+            rest(
+                &world,
+                vec![resting_take_profit("88"), full_stop_at(row, trigger)],
+            );
+            world.resident.round(true).await;
+            assert!(
+                !moves_its_stop_on_an_add(&mut world, &clock).await,
+                "{venue} apart {apart}"
+            );
+            drop(second);
+        }
+    }
+}
+
+/// The trader's whole stop may keep the id of ours it replaced (Bybit): it is theirs, for a rebuilt
+/// account's resident too, unless the send is proven to have done nothing.
+#[tokio::test]
+async fn the_traders_whole_stop_takes_the_slot_unless_it_is_refused() {
+    for venue in ["bybit", "woo", "blofin", "okx"] {
+        for (refused, rebuilt) in [(false, false), (true, false), (false, true), (true, true)] {
+            let clock = ClockGuard::at(1_000_000.0);
+            let holds = Holds::default();
+            let (mut world, trigger) = with_own_stop(venue, holds.clone()).await;
+            if venue == "bybit" {
+                world.venue.store.borrow_mut().orders[0]
+                    .extra
+                    .get_or_insert_default()
+                    .stop_scope = Some(engine::StopScope::Position);
+                world.resident.round(true).await;
+            }
+            let (watch, mut heard) = send_whole(&mut world, &[whole_stop(trigger)]);
+            world.resident.round(false).await;
+            if refused {
+                watch.had_no_effect();
+            } else {
+                watch.answered(&json!(["auto-1"]));
+            }
+            hear(&mut world, &mut heard);
+            world.resident.round(true).await;
+            if rebuilt {
+                let store = world.venue.store.borrow().clone();
+                world = world_holding(holds);
+                *world.venue.store.borrow_mut() = store;
+                world.resident.deliver(&delivery(1, true));
+                world.resident.round(true).await;
+            }
+            assert_eq!(
+                moves_its_stop_on_an_add(&mut world, &clock).await,
+                refused,
+                "{venue} refused {refused} rebuilt {rebuilt}"
+            );
+        }
+    }
+}
+
+/// A take profit that fills in part, before its answer or after, leaves the paired stop ours.
+#[tokio::test]
+async fn keeps_its_stop_while_the_take_profit_fills_in_part() {
+    for (venue, answer, row) in [
+        ("woo", json!(["88", "89"]), "89"),
+        ("blofin", json!(["92"]), "92__stop_loss"),
+    ] {
+        for before_answer in [true, false] {
+            let clock = ClockGuard::at(1_000_000.0);
+            let (mut world, trigger) = with_own_stop(venue, Holds::default()).await;
+            let (watch, mut heard) = send_whole(&mut world, &[whole_take_profit()]);
+            let filled_in_part = |world: &World| {
+                let mut take_profit = resting_take_profit("88");
+                take_profit.filled = 0.04;
+                rest(world, vec![take_profit, full_stop_at(row, trigger)]);
+                let mut store = world.venue.store.borrow_mut();
+                store.positions[0].contracts = 0.06;
+                store.positions[0].notional = 3_600.0;
+            };
+            if before_answer {
+                filled_in_part(&world);
+                world.resident.round(true).await;
+            }
+            watch.answered(&answer);
+            hear(&mut world, &mut heard);
+            rest(
+                &world,
+                vec![resting_take_profit("88"), full_stop_at(row, trigger)],
+            );
+            filled_in_part(&world);
+            world.resident.round(true).await;
+            assert!(
+                moves_its_stop_on_an_add(&mut world, &clock).await,
+                "{venue} before the answer {before_answer}"
+            );
+        }
+    }
+}
+
+/// Cancelling the take profit makes BloFin's engine put the stop back under an id no answer names:
+/// as on the web it reads as the trader's, so it holds the side and nothing is placed beside it. A
+/// stop that keeps its row stays ours.
+#[tokio::test]
+async fn a_stop_put_back_after_the_take_profit_is_cancelled_reads_as_the_traders() {
+    for (left, ours) in [("95__stop_loss", false), ("92__stop_loss", true)] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let (mut world, trigger) = with_own_stop("blofin", Holds::default()).await;
+        let (watch, mut heard) = send_whole(&mut world, &[whole_take_profit()]);
+        watch.answered(&json!(["92"]));
+        hear(&mut world, &mut heard);
+        rest(
+            &world,
+            vec![
+                resting_take_profit("92"),
+                full_stop_at("92__stop_loss", trigger),
+            ],
+        );
+        world.resident.round(true).await;
+        rest(&world, vec![]);
+        clock.set(1_020_000.0);
+        world.resident.round(true).await;
+        assert_eq!(world.writes(), ["place"], "waits for the put-back");
+        rest(&world, vec![full_stop_at(left, trigger)]);
+        clock.set(1_021_000.0);
+        world.resident.round(true).await;
+        assert_eq!(
+            moves_its_stop_on_an_add(&mut world, &clock).await,
+            ours,
+            "{left}"
+        );
+    }
+}
+
+/// A reconnect between the answer and the re-placed row, orders unread meanwhile, forgets nothing.
+#[tokio::test]
+async fn a_reconnect_before_the_placed_again_row_shows_keeps_it_ours() {
+    for (venue, answer, row) in [
+        ("woo", json!(["88", "89"]), "89"),
+        ("blofin", json!(["92"]), "92__stop_loss"),
+    ] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let (mut world, trigger) = with_own_stop(venue, Holds::default()).await;
+        let (watch, mut heard) = send_whole(&mut world, &[whole_take_profit()]);
+        world.connected.set(false);
+        let loaded = |world: &World, orders: bool| {
+            let mut store = world.venue.store.borrow_mut();
+            let loaded = store.loaded.as_mut().unwrap();
+            (loaded.orders, loaded.orders_stale) = (orders, !orders);
+        };
+        loaded(&world, false);
+        rest(&world, vec![]);
+        watch.answered(&answer);
+        hear(&mut world, &mut heard);
+        world.resident.round(true).await;
+        clock.set(1_010_000.0);
+        world.connected.set(true);
+        world.resident.note_connection();
+        world.resident.round(true).await;
+        loaded(&world, true);
+        rest(
+            &world,
+            vec![resting_take_profit("88"), full_stop_at(row, trigger)],
+        );
+        world.resident.round(true).await;
+        assert_eq!(
+            world.writes(),
+            ["place"],
+            "{venue}: nothing placed meanwhile"
+        );
+        assert!(
+            moves_its_stop_on_an_add(&mut world, &clock).await,
+            "{venue}"
+        );
     }
 }

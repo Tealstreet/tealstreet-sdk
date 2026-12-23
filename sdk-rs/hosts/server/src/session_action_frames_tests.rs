@@ -1336,7 +1336,7 @@ async fn grouped_cancel_all_receipt_keeps_only_an_unambiguous_unknown_cause() {
                 group: Some(group.clone()),
                 incomplete: None,
                 audit: None,
-                take_profits: None,
+                whole_orders: None,
             };
             settle(&out, "main", pending, outcome);
             if index + 1 < count {
@@ -1380,7 +1380,7 @@ async fn full_write_leverage_fanout_cannot_refuse_after_another_leg_completed() 
             .unwrap(),
             stages: crate::audit::Stages::default(),
         }),
-        take_profits: None,
+        whole_orders: None,
     };
     let capture = crate::state::log_capture::capture();
     settle(&out, "main", pending(), Ok(Value::Null));
@@ -1542,7 +1542,7 @@ async fn full_write_keeps_local_unit_reply_semantics_after_native_completion() {
         group: None,
         incomplete: None,
         audit: None,
-        take_profits: None,
+        whole_orders: None,
     };
     // Bybit's complete trading plan returns an empty ID array for a setting.
     // The existing method translator maps that native completion to unit.

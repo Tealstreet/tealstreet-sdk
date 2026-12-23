@@ -784,13 +784,8 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
                     }
                     continue;
                 }
-                Ok(Some(actual)) => diff(expected, &actual, "output").map(|found| {
-                    format!(
-                        "{found}
-  rust: {}",
-                        actual.to_json()
-                    )
-                }),
+                Ok(Some(actual)) => diff(expected, &actual, "output")
+                    .map(|found| format!("{found}\n  rust: {}", actual.to_json())),
                 Err(panic) => Some(format!("panicked: {}", panic_text(&panic))),
             }
         };

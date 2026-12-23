@@ -1265,6 +1265,7 @@ impl MaintainerState {
         };
         if positions_loaded && positions_complete && orders_loaded {
             self.blofin_stop_slot_holds.retain(|m, _| !gone(m, 2));
+            // TS prunes it under this same proof, beside sidesSeenOpen (startMaintenance)
             self.unseen_stops.retain(|k, _| !gone(k, 1));
             let live: BTreeSet<String> = symbols.iter().cloned().collect();
             state.forget_frozen_max_loss_beyond(account, &live);
