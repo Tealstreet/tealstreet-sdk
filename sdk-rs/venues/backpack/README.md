@@ -254,8 +254,14 @@ mapping and throttling defects are declared in `../../harness/gate.mjs`.
 
 `refreshes_orders` is true: an accepted [`GET /api/v1/orders`](https://docs.backpack.exchange/)
 commits an account cover. Without a symbol it returns every open order in one unpaged answer, and
-its rows carry the trigger fields. A failed read, a row that does not map, or an order change or
-placement answer while the read was out leaves it without a cover; an overtaken refresh reads
-again after one second. A read that settles a trigger repair commits through the repair path and
-proves no cover, so an ask made during a repair waits for the next orders read. An uncertain
-write starts no extra read, as before.
+its rows carry the trigger fields. The cover speaks only for markets the client carries: an order
+on any other market (spot, hidden, delisted) is skipped, does not block the cover and is never
+claimed as absent. A failed read, a carried row that does not map, a row naming no market, a
+working order on a market whose catalogue row was malformed, or an order change or placement
+answer while the read was out leaves it without a cover; an overtaken refresh reads again after
+one second.
+
+A read that proposes or settles a trigger repair commits its cover first, so uncertain-order holds
+lift while a repair waits. The repair commit then withdraws the causal token, so a causal ask made
+meanwhile stays unanswered until a read with no repair pending. An uncertain write starts no extra
+read, as before.

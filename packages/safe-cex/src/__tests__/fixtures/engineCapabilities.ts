@@ -166,7 +166,6 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
       ...OKX,
       'paradex',
       'phemex',
-      'weex',
     ),
     enforcesReduceOnly: is(
       'bybit', 'bybitdemo', 'bybitinverse', 'cryptocom', 'grvt', 'hyperliquid', 'kraken', 'lighter',

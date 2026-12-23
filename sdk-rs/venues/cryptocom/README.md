@@ -110,8 +110,12 @@ query, body, signed payload, account name or free-form error is projected.
 
 `refreshes_orders` is true: every published order census commits an account cover. A census is
 [`private/get-open-orders`](https://exchange-developer.crypto.com/exchange/v1/docs/api/rest/private-get-open-orders)
-(regular and trigger orders) and then
+and then
 [`private/advanced/get-open-orders`](https://exchange-developer.crypto.com/exchange/v1/docs/api/rest/private-advanced-get-open-orders)
-(OTO/OTOCO legs), both without `instrument_name`, which means all, and neither paged. The cover
-dates from the first list's release. A failed list, a row that does not map, an order that changed
-while either list was out, or a write dispatched or ended meanwhile leaves the census without one.
+(advanced orders), both without `instrument_name`, which means all, and neither paged. The cover
+dates from the first list's release and speaks only for markets the client carries: an order on any
+other market is skipped, does not block the cover and is never claimed as absent. The docs do not
+say which list holds trigger orders, so only both together prove one. A failed list, a carried row
+that does not map, a row naming no market, a working order on a malformed catalogue market, an
+order that changed while either list was out, or a write dispatched or ended meanwhile leaves the
+census without one.

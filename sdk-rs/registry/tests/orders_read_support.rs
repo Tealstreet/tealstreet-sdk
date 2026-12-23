@@ -35,7 +35,6 @@ const COVERS: &[&str] = &[
     "okxeudemo",
     "paradex",
     "phemex",
-    "weex",
 ];
 /// Take the ask and re-read, but advertise no covers.
 const ASK_ONLY: &[&str] = &["txflow"];
@@ -59,6 +58,7 @@ const UNSUPPORTED: &[&str] = &[
     "what",
     "woofi",
     "polymarket",
+    "weex",
     "woo",
 ];
 

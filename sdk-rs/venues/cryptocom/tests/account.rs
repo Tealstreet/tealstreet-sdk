@@ -1681,3 +1681,147 @@ fn an_order_placed_after_the_census_started_leaves_it_without_a_cover() {
     assert!(!covered(&mut h));
     assert!(h.engine.store().order("9007199254740993").is_some());
 }
+/// `ORDER` on a market the client does not carry.
+fn uncarried_order() -> String {
+    ORDER
+        .replace("BTCUSD-PERP", "BTC_USD")
+        .replace("9007199254740993", "77")
+}
+#[test]
+fn an_order_on_an_uncarried_market_leaves_the_carried_ones_covered() {
+    let mut h = settled();
+    ask_for_cover(&mut h);
+    h.reply("get-positions", EMPTY);
+    h.reply("user-balance", BALANCE);
+    h.reply(
+        "private/get-open-orders",
+        &rows(&[ORDER, &uncarried_order()]),
+    );
+    h.reply("advanced/get-open-orders", EMPTY);
+    assert!(covered(&mut h));
+    assert!(h.engine.store().order("9007199254740993").is_some());
+    assert!(
+        h.engine.store().order("77").is_none(),
+        "skipped, never claimed"
+    );
+}
+#[test]
+fn a_row_naming_no_market_never_covers() {
+    for row in [
+        ORDER.replace("BTCUSD-PERP", ""),
+        ORDER.replace(r#""instrument_name":"BTCUSD-PERP","#, ""),
+    ] {
+        let mut h = settled();
+        ask_for_cover(&mut h);
+        h.reply("get-positions", EMPTY);
+        h.reply("user-balance", BALANCE);
+        h.reply("private/get-open-orders", &rows(&[&row]));
+        h.reply("advanced/get-open-orders", EMPTY);
+        assert!(!covered(&mut h), "{row}");
+    }
+}
+#[test]
+fn a_write_sent_during_the_census_or_an_order_known_to_have_ended_never_covers() {
+    let mut h = settled();
+    ask_for_cover(&mut h);
+    h.reply("get-positions", EMPTY);
+    h.reply("user-balance", BALANCE);
+    h.reply("private/get-open-orders", EMPTY);
+    h.event(Event::Command(safe_cex_engine::Command::PlaceOrders {
+        command: 1,
+        orders: serde_json::from_value(serde_json::json!([{
+            "symbol": "BTCUSD-PERP", "type": "limit", "side": "buy", "amount": 0.001, "price": 90.0
+        }]))
+        .unwrap(),
+    }));
+    h.now += 50.0;
+    h.collect();
+    h.http("private/create-order");
+    h.reply("advanced/get-open-orders", EMPTY);
+    assert!(!covered(&mut h), "the placement is still out");
+
+    let mut h = settled();
+    h.ws("user.order", ORDER);
+    h.ws(
+        "user.order",
+        &ORDER
+            .replace("ACTIVE", "CANCELED")
+            .replace("\"update_time\":1", "\"update_time\":2"),
+    );
+    ask_for_cover(&mut h);
+    h.reply("get-positions", EMPTY);
+    h.reply("user-balance", BALANCE);
+    h.reply("private/get-open-orders", &rows(&[ORDER]));
+    h.reply("advanced/get-open-orders", EMPTY);
+    assert!(!covered(&mut h), "the list still shows an ended order");
+}
+/// A page fed by this source holds a market after an unknown placement; the source's next
+/// census lifts the hold although the account has an order on a market nobody carries.
+#[test]
+fn an_uncarried_order_does_not_keep_a_carried_market_held() {
+    let mut source = settled();
+    let mut engine = support::fixture::engine(Harness::options());
+    engine.set_frame_fed().unwrap();
+    engine.set_source_clock_offset(Some(0.0));
+    engine.start(source.now);
+    engine
+        .store_mut()
+        .set_markets(source.engine.store().markets().to_vec());
+    let frame = source.engine.snapshot_frame(source.now).to_vec();
+    engine.apply_frame(source.now, &frame, true).unwrap();
+    let mut page = Harness {
+        engine,
+        actions: vec![],
+        failures: vec![],
+        now: source.now,
+    };
+    page.collect();
+    let place = |page: &mut Harness, command: u32| {
+        page.now += 100.0;
+        page.event(Event::Command(safe_cex_engine::Command::PlaceOrders {
+            command,
+            orders: serde_json::from_value(serde_json::json!([{
+                "symbol": "BTCUSD-PERP", "type": "limit", "side": "buy", "amount": 0.001, "price": 90.0
+            }]))
+            .unwrap(),
+        }));
+        for _ in 0..3 {
+            page.now += 50.0;
+            while let Some(i) = page
+                .actions
+                .iter()
+                .position(|a| matches!(a, Action::SetTimer { at_ms, .. } if *at_ms <= page.now))
+            {
+                let Action::SetTimer { timer, .. } = page.actions.remove(i) else {
+                    unreachable!()
+                };
+                page.event(Event::TimerFired { timer });
+            }
+        }
+        let sent = page
+            .actions
+            .iter()
+            .position(|a| matches!(a, Action::Http(r) if r.url.contains("private/create-order")));
+        sent.map(|i| page.actions.remove(i))
+    };
+    let Some(Action::Http(lost)) = place(&mut page, 1) else {
+        panic!("the first placement leaves");
+    };
+    page.event(Event::HttpFailed {
+        request: lost.id,
+        error: "response lost",
+    });
+    assert!(place(&mut page, 2).is_none(), "the market is held");
+    let refusal = &page.failures.last().unwrap().message;
+    assert!(refusal.contains("hasn’t been confirmed"), "{refusal}");
+    source.now += 60_000.0;
+    page.now = source.now;
+    ask_for_cover(&mut source);
+    source.reply("get-positions", EMPTY);
+    source.reply("user-balance", BALANCE);
+    source.reply("private/get-open-orders", &rows(&[&uncarried_order()]));
+    source.reply("advanced/get-open-orders", EMPTY);
+    let frame = source.engine.snapshot_frame(source.now).to_vec();
+    page.engine.apply_frame(page.now, &frame, false).unwrap();
+    assert!(place(&mut page, 3).is_some(), "the census lifts the hold");
+}

@@ -2925,7 +2925,6 @@ mod tests {
                         "lighter-robinhood",
                         "paradex",
                         "phemex",
-                        "weex",
                     ],
                     venue,
                 ) || any(&OKX, venue),
