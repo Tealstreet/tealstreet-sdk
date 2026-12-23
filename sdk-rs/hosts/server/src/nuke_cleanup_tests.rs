@@ -742,9 +742,27 @@ async fn a_chase_slice_released_by_an_unknown_outcome_is_still_cancelled_when_it
                 assert_eq!(ended.sends("place order-0.05"), 2, "{name}");
                 assert_eq!(ended.late, ["cancel order-0.05-2"], "{name}");
                 assert!(!ended.message().contains("may still be open"), "{name}");
+                if name.ends_with("algos only") {
+                    assert_eq!(ended.receipt["outcome"], "applied", "{}", ended.receipt);
+                }
             }
         })
         .await;
+}
+
+#[test]
+fn a_nukes_audit_text_is_scrubbed_on_every_path() {
+    let text = "These automated orders may still be open: BTCUSDT o1, token=synthetic-secret";
+    for outcome in [
+        Ok(json!({"warning": text})),
+        Err(json!({"message": text, "outcome": "unknown"})),
+    ] {
+        let audited = nuke_audit("algos", &outcome);
+        let audited = audited.as_str().unwrap();
+        assert!(audited.contains("may still be open"), "{audited}");
+        assert!(!audited.contains("synthetic-secret"), "{audited}");
+    }
+    assert_eq!(nuke_audit("all", &Ok(json!({}))), "ok");
 }
 
 #[tokio::test]

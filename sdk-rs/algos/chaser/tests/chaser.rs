@@ -1917,9 +1917,9 @@ async fn a_landed_order_seen_ending_is_left_alone_by_a_nuke_and_an_open_one_by_d
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_chase_halted_while_replacing_still_has_its_new_order_reported_by_a_nuke() {
+async fn a_nuke_settles_the_replacement_of_a_chase_halted_while_placing_it() {
     local(async {
-        // The new order lands, or its placement never gets a confirmed answer.
+        // The replacement lands, or its placement never gets a confirmed answer.
         for lands in [true, false] {
             let port = FakePort::new("bybit");
             port.accept_placements();
@@ -1938,20 +1938,25 @@ async fn a_chase_halted_while_replacing_still_has_its_new_order_reported_by_a_nu
             port.set_ticker(101.0, 101.5);
             settle(1_000).await;
             assert_eq!(port.placements().len(), 2);
+            assert_eq!(port.cancels(), ["o1"]);
+            port.update_order("o1", |row| row.status = OrderStatus::Canceled);
             let book = factory.book();
             book.halt_keep_order(&book.active_chasers()[0].id);
-            port.query_answer_ms.set(60_000);
+            // Still reading its final fills when the nuke arrives.
+            port.query_answer_ms.set(10_000);
             settle(3_000).await;
-            port.update_order("o1", |row| row.status = OrderStatus::Canceled);
-            if lands {
-                cancels_fail_until(&port, VenueError::new("lost").outcome(Outcome::Unknown));
-            }
+            assert_eq!(book.active_chasers().len(), 1);
             let cleanup = Rc::new(safe_cex_algos::cleanup::NukeCleanup::new(port.clone()));
-            let nuke = book.stop_for_hosted_nuke("nuked", &cleanup);
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(90), nuke).await;
+            book.stop_for_hosted_nuke("nuked", &cleanup).await;
             let left = cleanup.left_open();
-            assert_eq!(left.len(), 1, "lands {lands}: {left:?}");
-            assert_eq!(left[0].id.as_deref(), lands.then_some("o2"));
+            if lands {
+                assert_eq!(port.cancels(), ["o1", "o2"]);
+                assert!(left.is_empty(), "{left:?}");
+            } else {
+                assert_eq!(port.cancels(), ["o1"]);
+                assert_eq!(left.len(), 1, "{left:?}");
+                assert_eq!(left[0].id, None);
+            }
         }
     })
     .await;
