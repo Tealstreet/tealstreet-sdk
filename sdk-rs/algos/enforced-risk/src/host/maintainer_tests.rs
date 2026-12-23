@@ -2749,7 +2749,8 @@ fn a_resident_judges_a_pending_side_only_on_what_it_knows() {
             .is_auto_stop_exclusion_pending(ACCOUNT, SYMBOL, PositionSide::Long)
     };
     // unknown is no verdict
-    let unknowns: [(&str, fn(&mut World)); 4] = [
+    type Unknown = fn(&mut World);
+    let unknowns: [(&str, Unknown); 4] = [
         ("price, costs or positions", |world| {
             *world.pricing.answer.borrow_mut() = Some(Box::new(|_| none_for(Reason::Unknown)));
         }),
