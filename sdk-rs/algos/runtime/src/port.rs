@@ -66,6 +66,13 @@ pub trait AccountPort {
             )
         })
     }
+    /// The port an algo stopped by this port's command cancels its own orders through
+    /// (TEAL-1034). Past this port's deadline it still sends a cancel of named orders,
+    /// which only removes risk, and fences everything else as this port does. `None`
+    /// means this port itself.
+    fn cleanup_cancel_port(&self) -> Option<std::rc::Rc<dyn AccountPort>> {
+        None
+    }
     /// The venue's capability record: which cancel and amend forms it accepts.
     fn capabilities(&self) -> Capabilities;
     /// A wire reply to the client that started the algo, under an existing op

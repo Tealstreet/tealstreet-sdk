@@ -552,6 +552,16 @@ impl ActionGuard {
             .map_err(safe_cex_exec::native::ActionFenceError::message)
     }
 
+    /// `check` once the deadline alone has passed: a stopped algo's cleanup cancel still goes
+    /// out then (TEAL-1034). An expired token or a retired registration still refuses it.
+    pub(crate) fn check_past_deadline(&self) -> Result<(), &'static str> {
+        use safe_cex_exec::native::ActionFenceError;
+        match self.exec_fence() {
+            Err(ActionFenceError::Deadline) => Ok(()),
+            fenced => fenced.map_err(ActionFenceError::message),
+        }
+    }
+
     pub(crate) fn exec_fence(&self) -> Result<(), safe_cex_exec::native::ActionFenceError> {
         use safe_cex_exec::native::ActionFenceError;
         crate::auth::Verifier::check_expiry(self.token_expires_at_ms, crate::accounts::now_ms())

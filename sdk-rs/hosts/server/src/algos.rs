@@ -921,6 +921,23 @@ struct GuardedActionPort {
     port: Rc<Port>,
     guard: crate::order_actions::ActionGuard,
     keep_partial_effects: bool,
+    /// The `cleanup_cancel_port` variant: a cancel of named orders passes the deadline.
+    cleanup_cancels: bool,
+}
+
+impl GuardedActionPort {
+    fn new(
+        port: Rc<Port>,
+        guard: crate::order_actions::ActionGuard,
+        keep_partial_effects: bool,
+    ) -> Self {
+        Self {
+            port,
+            guard,
+            keep_partial_effects,
+            cleanup_cancels: false,
+        }
+    }
 }
 
 impl AccountPort for GuardedActionPort {
@@ -934,7 +951,20 @@ impl AccountPort for GuardedActionPort {
         self.port.next_command_id()
     }
     fn command(&self, command: Command) -> CommandFuture {
-        if let Err(message) = self.guard.check() {
+        // Only a cancel of named orders: an account- or symbol-wide cancel also takes stops.
+        let past_deadline = self.cleanup_cancels
+            && matches!(
+                command,
+                Command::CancelOrders { .. } | Command::CancelOrdersWithSymbols { .. }
+            );
+        let check = move |guard: &crate::order_actions::ActionGuard| {
+            if past_deadline {
+                guard.check_past_deadline()
+            } else {
+                guard.check()
+            }
+        };
+        if let Err(message) = check(&self.guard) {
             return Box::pin(
                 async move { Err(VenueError::new(message).outcome(Outcome::Unknown)) },
             );
@@ -944,8 +974,18 @@ impl AccountPort for GuardedActionPort {
             command,
             self.keep_partial_effects,
             None,
-            Some(Arc::new(move || guard.check())),
+            Some(Arc::new(move || check(&guard))),
         )
+    }
+    fn cleanup_cancel_port(&self) -> Option<Rc<dyn AccountPort>> {
+        Some(Rc::new(Self {
+            cleanup_cancels: true,
+            ..Self::new(
+                self.port.clone(),
+                self.guard.clone(),
+                self.keep_partial_effects,
+            )
+        }))
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         self.port.capabilities()
@@ -2142,7 +2182,7 @@ pub(crate) async fn run_with_identity(
                         // and rechecks its fence before deferred factory handoffs.
                         let result = if op == "exec" && let Some(receipt) = action.as_ref() {
                             let guard = receipt.guard();
-                            let command_port = Rc::new(GuardedActionPort { port: port.clone(), guard: guard.clone(), keep_partial_effects: true });
+                            let command_port = Rc::new(GuardedActionPort::new(port.clone(), guard.clone(), true));
                             Some(exec.handle_guarded(&data, &cx, command_port,
                                 Rc::new(move || guard.exec_fence())))
                         } else { registry.dispatch(&op, &data, &cx) };
@@ -2250,7 +2290,7 @@ pub(crate) async fn run_with_identity(
                     let admission = running.user.get().map(|user| user.admit_cleanup());
                     let nuke_cx = match action.as_ref().map(|receipt| receipt.guard()) {
                         Some(guard) => AlgoCx::new(
-                            Rc::new(GuardedActionPort { port: port.clone(), guard, keep_partial_effects: false }),
+                            Rc::new(GuardedActionPort::new(port.clone(), guard, false)),
                             cx.scope.clone(),
                         ),
                         None => cx.clone(),

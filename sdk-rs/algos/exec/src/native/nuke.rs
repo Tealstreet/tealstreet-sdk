@@ -26,14 +26,20 @@ impl Adapter {
         let mut close_failures = Vec::new();
         // Running chasers and TWAPs would place again after the cancels below, so a
         // close-all would not close all: stop them first, waiting for their cancels.
+        // Their cancels only remove risk, so they still go out past the deadline (TEAL-1034).
+        let cleanup = self
+            .cx
+            .port
+            .cleanup_cancel_port()
+            .unwrap_or_else(|| self.cx.port.clone());
         let stopped_twaps = self
             .twap
             .as_ref()
-            .map(|twap| twap.stop_for_nuke_with_port(Some(self.cx.port.clone())))
+            .map(|twap| twap.stop_for_nuke_with_port(Some(cleanup.clone())))
             .unwrap_or_default();
         let stopped_chasers = match &self.chasers {
             Some(book) => {
-                book.stop_for_nuke_with_port(NUKE_STOP_REASON, Some(&self.cx.port))
+                book.stop_for_nuke_with_port(NUKE_STOP_REASON, Some(&cleanup))
                     .await
             }
             None => Vec::new(),

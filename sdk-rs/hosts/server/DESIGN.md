@@ -2148,7 +2148,14 @@ are retained as reconciliation evidence. Break-even warns
 of missing protection if the old stops may have been removed and the new stop
 was unsent or unconfirmed. The initiating guard follows queued commands to
 the final native send, including sequential batches and nuke cleanup cancels.
-Direct HTTP and HOW recheck the guard when the send begins. Exchange replies
+A nuke's cleanup cancels for the chasers and TWAPs it stops are the one
+exception to the deadline (TEAL-1034). They go through the guard's
+`cleanup_cancel_port`, which still sends a cancel of named orders once the
+10 seconds are up, because on a slow venue a placement can land after the limit
+and would otherwise stay open and fill. Everything else on that port is still
+fenced, including the nuke's own symbol cancels, which also take stops, and its
+closes. An expired token or a retired registration still refuses the cleanup
+cancels. Direct HTTP and HOW recheck the guard when the send begins. Exchange replies
 can still settle released work, and reads that settle it are never fenced. The
 typed action receipt still reports admission separately.
 

@@ -723,10 +723,6 @@ fn answer_held(tape: &Tape, next_order: &mut usize) -> Vec<Value> {
 fn cancelled_order_ids(tape: &Tape) -> Vec<String> {
     native_request_rows(tape, "cancel")
         .iter()
-        .flat_map(|row| match row["body"]["request"].as_array() {
-            Some(batch) => batch.clone(),
-            None => vec![row["body"].clone()],
-        })
         .filter_map(|row| row["orderId"].as_str().map(str::to_owned))
         .collect()
 }
@@ -736,57 +732,107 @@ fn cancelled_order_ids(tape: &Tape) -> Vec<String> {
 // remove risk, so they still go out; the nuke's own new writes (its close) still do not.
 #[tokio::test]
 async fn a_nuke_past_its_limit_still_cancels_its_chaser_and_twap_orders() {
-    tokio::task::LocalSet::new().run_until(async {
-        let registry = crate::accounts::tests::registry();
-        let tape = Tape { hold: true, ..Default::default() };
-        let account = delegated_account_with_algos(&registry, "A", "bybit", tape.clone(), true);
-        let (mut session, mut sent) = joined(registry.clone(), "A", account.clone()).await;
-        let mut twap = j6b_options("twap");
-        twap["useLimitOrders"] = true.into();
-        for payload in [
-            json!({"kind":"algo","op":"chaser:start","data":j6b_options("chaser")}),
-            json!({"kind":"algo","op":"twap:start","data":twap}),
-        ] {
-            action(&mut session, payload, 1, false).await;
-            action_frame(&mut sent, "order.actionOutcome").await;
-        }
-        // The slow venue: both placements are on the wire, unanswered.
-        j6b_wait_writes(&tape, 2).await;
-        assert_eq!(account.running.counts(), (1, 1));
-        // 600 ms of the nuke's ten seconds are left when it arrives.
-        j6b_raw_action(&mut session, json!({"kind":"nuke"}), 9_400).await;
-        assert_eq!(action_frame(&mut sent, "order.actionAck").await["d"]["received"], true);
-        tokio::time::sleep(Duration::from_millis(800)).await;
-        // Both placements land after the limit; each algo's cleanup cancels what landed.
-        let mut next_order = 0;
-        let landed = answer_held(&tape, &mut next_order);
-        assert_eq!(landed.len(), 2, "{landed:?}");
-        let cancelled = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let mut cancelled = cancelled_order_ids(&tape);
-                if cancelled.len() >= 2 {
-                    cancelled.sort_unstable();
-                    return cancelled;
-                }
-                tokio::task::yield_now().await;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let tape = Tape {
+                hold: true,
+                ..Default::default()
+            };
+            let account = delegated_account_with_algos(&registry, "A", "bybit", tape.clone(), true);
+            let (mut session, mut sent) = joined(registry.clone(), "A", account.clone()).await;
+            let mut twap = j6b_options("twap");
+            twap["useLimitOrders"] = true.into();
+            for payload in [
+                json!({"kind":"algo","op":"chaser:start","data":j6b_options("chaser")}),
+                json!({"kind":"algo","op":"twap:start","data":twap}),
+            ] {
+                action(&mut session, payload, 1, false).await;
+                action_frame(&mut sent, "order.actionOutcome").await;
             }
+            // The slow venue: both placements are on the wire, unanswered.
+            j6b_wait_writes(&tape, 2).await;
+            assert_eq!(account.running.counts(), (1, 1));
+            // 600 ms of the nuke's ten seconds are left when it arrives.
+            j6b_raw_action(&mut session, json!({"kind":"nuke"}), 9_400).await;
+            assert_eq!(
+                action_frame(&mut sent, "order.actionAck").await["d"]["received"],
+                true
+            );
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            // Both placements land after the limit; each algo's cleanup cancels what landed.
+            let mut next_order = 0;
+            let landed = answer_held(&tape, &mut next_order);
+            assert_eq!(landed.len(), 2, "{landed:?}");
+            // The venue answers each cancel as it comes: one account's writes go out one at a time.
+            let cancelled = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    // A chase's racing supervisor may cancel its order a second time.
+                    let cancelled: std::collections::BTreeSet<_> =
+                        cancelled_order_ids(&tape).into_iter().collect();
+                    if cancelled.len() >= 2 {
+                        return cancelled;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    answer_held(&tape, &mut next_order);
+                }
+            })
+            .await;
+            let cancels = native_request_rows(&tape, "cancel");
+            let cancelled = cancelled.unwrap_or_else(|_| {
+                panic!("cleanup cancels were not sent after the limit: {cancels:?}")
+            });
+            assert_eq!(
+                cancelled.iter().map(String::as_str).collect::<Vec<_>>(),
+                ["held-order-1", "held-order-2"],
+                "{cancels:?}"
+            );
+            // The venue answers every cancel, including a supervisor's repeat, until the nuke settles.
+            let result = tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    answer_held(&tape, &mut next_order);
+                    let outcome = action_frame(&mut sent, "order.actionOutcome");
+                    if let Ok(frame) =
+                        tokio::time::timeout(Duration::from_millis(100), outcome).await
+                    {
+                        return frame;
+                    }
+                }
+            })
+            .await
+            .expect("the nuke settles");
+            assert!(
+                result["d"]["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("expired")),
+                "{result}"
+            );
+            tokio::task::yield_now().await;
+            // Nothing new after the limit: only the two algo placements were ever created.
+            assert_eq!(
+                native_request_rows(&tape, "create").len(),
+                2,
+                "{:?}",
+                tape.writes.lock().unwrap()
+            );
+            // Only the cleanup cancels: the nuke's own account-wide cancel takes stops too, so it
+            // stays fenced at the limit.
+            assert!(
+                cancelled_order_ids(&tape)
+                    .iter()
+                    .all(|id| cancelled.contains(id)),
+                "{:?}",
+                native_request_rows(&tape, "cancel")
+            );
+            assert!(
+                native_request_rows(&tape, "cancel-all").is_empty(),
+                "{:?}",
+                tape.writes.lock().unwrap()
+            );
+            session.close();
+            registry.dispose(&account, Disposal::PageDisposed);
         })
         .await;
-        let writes = tape.writes.lock().unwrap().clone();
-        let cancelled = cancelled.unwrap_or_else(|_| {
-            panic!("cleanup cancels were not sent after the limit: {writes:?}")
-        });
-        assert_eq!(cancelled, ["held-order-1", "held-order-2"], "{writes:?}");
-        answer_held(&tape, &mut next_order);
-        let result = action_frame(&mut sent, "order.actionOutcome").await;
-        assert!(result["d"]["error"]["message"].as_str().is_some_and(|message| message.contains("expired")), "{result}");
-        tokio::task::yield_now().await;
-        // Nothing new after the limit: only the two algo placements were ever created.
-        assert_eq!(native_request_rows(&tape, "create").len(), 2, "{:?}", tape.writes.lock().unwrap());
-        assert_eq!(cancelled_order_ids(&tape).len(), 2, "only the cleanup cancels");
-        session.close();
-        registry.dispose(&account, Disposal::PageDisposed);
-    }).await;
 }
 
 #[tokio::test]
