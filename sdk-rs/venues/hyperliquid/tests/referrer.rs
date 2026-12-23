@@ -284,7 +284,10 @@ fn an_unreferred_account_gets_the_tealstreet_code_once_trading_is_quiet() {
     account.assert_silent();
     assert!(account.logs("referrer.unset").is_empty());
     // The one visible trace that the feature set a code, at Info.
-    assert_eq!(account.logs("referrer.set"), ["Hyperliquid referral code set"]);
+    assert_eq!(
+        account.logs("referrer.set"),
+        ["Hyperliquid referral code set"]
+    );
     assert_eq!(account.ensure_quiet(8).as_deref(), Some(r#""alreadySet""#));
     assert_eq!(account.writes.len(), 1);
 }
@@ -576,7 +579,9 @@ fn remote_account(device: bool) -> (Account, std::sync::Arc<std::sync::atomic::A
         // The browser `remoteSigner`/`payloadSigner` shape: the host signs Action::Sign.
         engine.set_signer(None).unwrap();
         engine
-            .set_host_algorithms(Some(vec![safe_cex_engine::signing::Algorithm::Secp256k1Digest]))
+            .set_host_algorithms(Some(vec![
+                safe_cex_engine::signing::Algorithm::Secp256k1Digest,
+            ]))
             .unwrap();
     }
     engine.set_identities(identities).unwrap();
