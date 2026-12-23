@@ -1491,6 +1491,11 @@ impl BybitLinear {
 
     /// A fresh order read after the venue changed orders no row of ours names.
     pub(crate) fn refresh_order_source(&mut self, cx: &mut Cx<'_, Pending>) {
+        // The data source owns the rows: a read made here would be undone by its next frame.
+        if cx.frame_fed() {
+            cx.ask_source_orders("A Bybit write needs a fresh source orders read");
+            return;
+        }
         if self.variant.is_hyro() {
             if self.account.authed && self.account.handshake.is_none() {
                 if self.account.snapshot.is_some() {
