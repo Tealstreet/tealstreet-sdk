@@ -412,6 +412,7 @@ async fn nuke_mode(mode: &'static str, script: Script, algos: Vec<(&'static str,
         reason: "account disposed".into(),
         server_stopped: None,
         stopped: None,
+        signer_failed: false,
     });
     Ended {
         in_time: texts(in_time),
