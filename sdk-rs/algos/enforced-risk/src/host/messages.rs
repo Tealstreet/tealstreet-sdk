@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use safe_cex_num::js_number_string;
+use safe_cex_num::{js_number_string, js_to_precision, number_from_string};
 use serde::Serialize;
 
 use crate::types::PositionSide;
@@ -131,7 +131,7 @@ pub const AUTO_STOP_LIMIT_CANCEL_DEFAULT: &str = "Cancel your stop-limit on {{sy
 /// Every message the crate can emit, as `(key, English default)`. The English is the web's
 /// `riskText` default; `en/trade.json` holds it only for keys the SDK wrote (the Auto SL distance
 /// copy, TEAL-737 and TEAL-844, and the TEAL-736 bounds). Other locales translate these keys.
-pub const RUNTIME_MESSAGES: [(&str, &str); 39] = [
+pub const RUNTIME_MESSAGES: [(&str, &str); 43] = [
     AUTO_STOP_DISTANCE_CAP,
     (NOT_SENT.0, NOT_SENT.1),
     (AUTO_MARKET.0, AUTO_MARKET.1),
@@ -169,6 +169,10 @@ pub const RUNTIME_MESSAGES: [(&str, &str); 39] = [
     (AUTO_CANCEL_FAILED.0, AUTO_CANCEL_FAILED.1),
     (AUTO_MOVE_FAILED.0, AUTO_MOVE_FAILED.1),
     (AUTO_MOVE_UNANSWERED.0, AUTO_MOVE_UNANSWERED.1),
+    (AUTO_PART_UNCOVERED.0, AUTO_PART_UNCOVERED.1),
+    (AUTO_STOP_TOO_LARGE.0, AUTO_STOP_TOO_LARGE.1),
+    (AUTO_LEFTOVER_STOP.0, AUTO_LEFTOVER_STOP.1),
+    (AUTO_LEFTOVER_STOP_MANUAL.0, AUTO_LEFTOVER_STOP_MANUAL.1),
     (AUTO_TRADER_FULL_STOP_PAST.0, AUTO_TRADER_FULL_STOP_PAST.1),
     (AUTO_TIGHTEN_KEPT.0, AUTO_TIGHTEN_KEPT.1),
     (AUTO_MOVING.0, AUTO_MOVING.1),
@@ -292,6 +296,22 @@ const AUTO_CANCEL_FAILED: Entry = (
 const AUTO_MOVE_FAILED: Entry = (
     "trade.enforced-risk-runtime-auto-move-failed",
     "{{symbol}} {{side}}: auto stop loss could not move the stop to {{price}}{{reason}}. The current stop is kept; it retries on the next update.",
+);
+const AUTO_PART_UNCOVERED: Entry = (
+    "trade.enforced-risk-runtime-auto-part-uncovered",
+    "{{symbol}} {{side}}: {{uncovered}} of {{size}} has no stop loss{{reason}}. Auto stop loss keeps trying.",
+);
+const AUTO_STOP_TOO_LARGE: Entry = (
+    "trade.enforced-risk-runtime-auto-stop-too-large",
+    "{{symbol}} {{side}}: stop orders cover more than the position{{reason}} and could open an opposite position. Auto stop loss keeps trying to reduce them.",
+);
+const AUTO_LEFTOVER_STOP: Entry = (
+    "trade.enforced-risk-runtime-auto-leftover-stop",
+    "{{symbol}} {{side}}: the position is closed, but its stop at {{price}} is still open{{reason}} and could open a new position. Auto stop loss keeps trying to cancel it.",
+);
+const AUTO_LEFTOVER_STOP_MANUAL: Entry = (
+    "trade.enforced-risk-runtime-auto-leftover-stop-manual",
+    "{{symbol}} {{side}}: there is no open position, but an auto stop loss order at {{price}} is still open and could open a new position. Cancel that order yourself.",
 );
 const AUTO_MOVE_UNANSWERED: Entry = (
     "trade.enforced-risk-runtime-auto-move-unanswered",
@@ -541,6 +561,78 @@ pub fn auto_move_failed(
     )
 }
 
+/// TS sizeText. A native size as text, without binary float noise.
+fn size_text(size: f64) -> Param {
+    let digits = js_to_precision(size, 12.0).expect("precision is in 1..=100");
+    Param::Text(js_number_string(number_from_string(&digits)))
+}
+
+/// TS: riskMessages.autoPartUncovered.
+pub fn auto_part_uncovered(
+    symbol: &str,
+    side: PositionSide,
+    uncovered: f64,
+    size: f64,
+    reason: Param,
+) -> RuntimeMessage {
+    runtime(
+        AUTO_PART_UNCOVERED.0,
+        AUTO_PART_UNCOVERED.1,
+        [
+            ("symbol", text(symbol)),
+            ("side", risk_side(side).into()),
+            ("uncovered", size_text(uncovered)),
+            ("size", size_text(size)),
+            ("reason", reason),
+        ],
+    )
+}
+
+/// TS: riskMessages.autoStopTooLarge.
+pub fn auto_stop_too_large(symbol: &str, side: PositionSide, reason: Param) -> RuntimeMessage {
+    runtime(
+        AUTO_STOP_TOO_LARGE.0,
+        AUTO_STOP_TOO_LARGE.1,
+        [
+            ("symbol", text(symbol)),
+            ("side", risk_side(side).into()),
+            ("reason", reason),
+        ],
+    )
+}
+
+/// TS: riskMessages.autoLeftoverStop.
+pub fn auto_leftover_stop(
+    symbol: &str,
+    side: PositionSide,
+    price: f64,
+    reason: Param,
+) -> RuntimeMessage {
+    runtime(
+        AUTO_LEFTOVER_STOP.0,
+        AUTO_LEFTOVER_STOP.1,
+        [
+            ("symbol", text(symbol)),
+            ("side", risk_side(side).into()),
+            ("price", Param::Number(price)),
+            ("reason", reason),
+        ],
+    )
+}
+
+/// TS: riskMessages.autoLeftoverStopManual.
+pub fn auto_leftover_stop_manual(symbol: &str, side: PositionSide, price: f64) -> RuntimeMessage {
+    runtime(
+        AUTO_LEFTOVER_STOP_MANUAL.0,
+        AUTO_LEFTOVER_STOP_MANUAL.1,
+        [
+            ("symbol", text(symbol)),
+            ("side", risk_side(side).into()),
+            ("price", Param::Number(price)),
+        ],
+    )
+}
+
 /// TS: riskMessages.autoMoveUnanswered. The reason [`auto_move_failed`] gives.
 pub fn auto_move_unanswered() -> RuntimeMessage {
     entry(AUTO_MOVE_UNANSWERED)
@@ -683,6 +775,10 @@ mod tests {
             auto_cancel_failed("S", side, 1.0, reason()),
             auto_move_failed("S", side, 1.0, reason()),
             auto_move_unanswered(),
+            auto_part_uncovered("S", side, 0.1, 0.3, reason()),
+            auto_stop_too_large("S", side, reason()),
+            auto_leftover_stop("S", side, 1.0, reason()),
+            auto_leftover_stop_manual("S", side, 1.0),
             auto_trader_full_stop_past(1.0),
             auto_tighten_kept("S", side, 1.0),
             auto_moving(),

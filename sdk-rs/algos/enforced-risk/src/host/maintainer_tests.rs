@@ -1965,6 +1965,7 @@ fn writes(world: &World) -> Vec<&'static str> {
             Action::PlaceStop { .. } => "place",
             Action::Cancel { .. } => "cancel",
             Action::Amend { .. } => "amend",
+            Action::Pause { .. } | Action::ReadOrders { .. } => "wait",
         })
         .collect()
 }
@@ -2980,6 +2981,7 @@ fn the_sides_own_stop_moves_and_the_entrys_is_left_alone() {
             Action::Amend { order, .. } => order.id == "own",
             Action::Cancel { orders } => orders.iter().all(|o| o.id == "own"),
             Action::PlaceStop { amount, .. } => *amount == 0.0,
+            Action::Pause { .. } | Action::ReadOrders { .. } => false,
         }));
         assert_eq!(world.warnings(), vec![entry_stop_warning()]);
     }
@@ -3060,4 +3062,174 @@ fn a_later_error_replaces_the_entry_stops() {
     assert_eq!(refused.warnings().len(), 1);
     assert!(refused.warnings()[0].text.contains("own stop refused"));
     assert!(world_with(SendResult::AccountChanged).warnings().is_empty());
+}
+
+/// Coinbase with own stops `(id, size, trigger)` beside a long of `held`.
+fn coinbase(maintainer: MaintainerState, held: f64, stops: &[(&str, f64, f64)]) -> World {
+    let mut world = World::new();
+    world.exchange = "coinbase".into();
+    world.maintainer = maintainer;
+    world.positions = vec![long(held)];
+    let rows = stops.iter().map(|(id, size, at)| sized(id, *size, *at));
+    world.set_orders(rows.collect());
+    world
+}
+
+fn resident() -> MaintainerState {
+    MaintainerState::arriving_by_id().cancelling_first()
+}
+
+fn wrote(world: &World) -> Vec<&'static str> {
+    writes(world).into_iter().filter(|w| *w != "wait").collect()
+}
+
+// TEAL-1103: the resident places first here too, and cancels only once its list shows the new stop
+#[test]
+fn a_resident_replaces_a_coinbase_stop_only_once_the_new_one_shows() {
+    let mut world = coinbase(resident(), 1.0, &[("old", 1.0, 57_000.0)]);
+    world.pass();
+    assert_eq!(wrote(&world), ["place"]);
+    assert_eq!(world.placed(), [(58_000.0, 1.0)]);
+    world.advance(PART_LOOK_MS + 100.0);
+    world.pass();
+    assert_eq!(wrote(&world), ["place"], "not shown yet");
+
+    let both = vec![sized("old", 1.0, 57_000.0), sized("stop", 1.0, 58_000.0)];
+    world.set_orders(both.clone());
+    world.orders_stale = true;
+    world.pass();
+    assert_eq!(
+        wrote(&world),
+        ["place"],
+        "an out-of-date list proves nothing"
+    );
+    world.orders_stale = false;
+    world.pass();
+    assert_eq!(wrote(&world), ["place", "cancel"]);
+    assert_eq!(world.cancelled(), ["old"]);
+
+    // control: a page, alone on its side, cancels as soon as the new stop is acknowledged
+    let mut page = coinbase(MaintainerState::default(), 1.0, &[("old", 1.0, 57_000.0)]);
+    page.pass();
+    assert_eq!(wrote(&page), ["place", "cancel"]);
+}
+
+// the new stop filled, was cancelled or shrank before the old one's cancel: the old one still covers
+#[test]
+fn a_resident_keeps_a_coinbase_stop_its_replacement_no_longer_covers() {
+    for shown in [None, Some(sized("stop", 0.4, 58_000.0))] {
+        let mut world = coinbase(resident(), 1.0, &[("old", 1.0, 57_000.0)]);
+        world.pass();
+        let mut orders = vec![sized("old", 1.0, 57_000.0)];
+        orders.extend(shown.clone());
+        world.set_orders(orders);
+        world.pass();
+        assert!(world.cancelled().is_empty(), "{shown:?}");
+    }
+    // one that never shows is given up after the frame wait, and placed again
+    let mut world = coinbase(resident(), 1.0, &[("old", 1.0, 57_000.0)]);
+    world.pass();
+    for _ in 0..3 {
+        world.advance(WHOLE_PENDING_MS + 100.0);
+        world.pass();
+    }
+    assert!(world.placed().len() > 1);
+    assert!(world.cancelled().is_empty());
+}
+
+#[test]
+fn a_grown_coinbase_position_gets_one_more_stop_and_no_amend() {
+    let mut world = coinbase(resident(), 1.5, &[("a", 1.0, 58_000.0)]);
+    world.pass();
+    assert_eq!(world.placed(), [(58_000.0, 0.5)]);
+    assert_eq!(wrote(&world), ["place"]);
+}
+
+#[test]
+fn a_shrunk_coinbase_position_replaces_its_stop_at_the_new_size() {
+    let mut world = coinbase(resident(), 0.4, &[("a", 1.0, 58_000.0)]);
+    world.pass();
+    assert!(world.sent.is_empty(), "waits for a settled picture");
+    world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
+    world.pass();
+    assert_eq!(world.placed(), [(58_000.0, 0.4)]);
+    world.set_orders(vec![
+        sized("a", 1.0, 58_000.0),
+        sized("stop", 0.4, 58_000.0),
+    ]);
+    world.pass();
+    assert_eq!(world.cancelled(), ["a"]);
+    assert!(world.amends().is_empty());
+}
+
+/// Coinbase refusing every cancel of `old`, with a proven orders read where `proven`.
+fn refusing_old(old_at: f64, proven: bool) -> World {
+    let mut world = coinbase(MaintainerState::default(), 1.0, &[("old", 1.0, old_at)]);
+    world.venue = Box::new(move |action, orders| match action {
+        Action::Cancel { orders } if orders[0].id == "old" => fail("cancel refused"),
+        Action::ReadOrders { .. } if !proven => fail("no read"),
+        Action::PlaceStop { price, amount, .. } => {
+            orders.push(Rc::new(sized("stop", *amount, *price)));
+            SendResult::Done {
+                ids: vec!["stop".into()],
+            }
+        }
+        _ => SendResult::Done { ids: Vec::new() },
+    });
+    world
+}
+
+// TS cancelAgainOrTakeBack: the new stop goes only where a read shows the old one as near
+#[test]
+fn a_new_coinbase_stop_is_taken_back_only_where_the_old_one_covers_as_tightly() {
+    let mut loosened = refusing_old(59_000.0, true);
+    loosened.pass();
+    assert_eq!(loosened.cancelled(), ["old", "old", "stop"]);
+    for (old_at, proven) in [(57_000.0, true), (59_000.0, false)] {
+        let mut kept = refusing_old(old_at, proven);
+        kept.pass();
+        assert_eq!(kept.cancelled(), ["old", "old"], "{old_at} {proven}");
+        let warning = &kept.warnings()[0];
+        assert_eq!(
+            warning.key,
+            "trade.enforced-risk-runtime-auto-stop-too-large"
+        );
+    }
+}
+
+// ruling D4: only a side seen open has its leftover stops cancelled, and never a resting entry's
+#[test]
+fn a_closed_coinbase_side_loses_its_own_stops_and_keeps_a_resting_entrys() {
+    let closed = |seen_open: bool, symbol: &str| {
+        let mut world = coinbase(resident(), 1.0, &[("own", 1.0, 58_000.0)]);
+        world.market.symbol = symbol.into();
+        if seen_open {
+            world.pass();
+        }
+        let [entry, child] = entry_with_stop("coinbase", OrderStatus::Open, 57_000.0);
+        world.set_orders(vec![sized("own", 1.0, 58_000.0), entry, child]);
+        world.positions = Vec::new();
+        world.pass();
+        assert!(world.sent.is_empty(), "waits for a settled picture");
+        world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
+        world.orders_stale = true;
+        world.pass();
+        assert!(world.sent.is_empty(), "an out-of-date list proves nothing");
+        world.orders_stale = false;
+        world.pass();
+        world
+    };
+    let seen = closed(true, SYMBOL);
+    assert_eq!(seen.cancelled(), ["own"]);
+    assert!(seen.placed().is_empty());
+
+    let unseen = closed(false, SYMBOL);
+    assert!(unseen.sent.is_empty());
+    assert_eq!(
+        unseen.warnings()[0].key,
+        "trade.enforced-risk-runtime-auto-leftover-stop-manual"
+    );
+    // a perp's reduce-only is enforced, so a stop left there opens nothing
+    let perp = closed(false, "BTC_USDC-PERPETUAL");
+    assert!(perp.sent.is_empty() && perp.warnings().is_empty());
 }

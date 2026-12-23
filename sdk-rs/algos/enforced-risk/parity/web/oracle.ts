@@ -592,8 +592,8 @@ const FAMILIES: Record<string, Family> = {
   'web.maintainer': { cases: 400, run: (rng) => maintainerCase(rng, MAINTAINER_VENUES) },
   // the same maintainer, drawn around an entry that rests, fills in parts or goes, beside the side's own stop (TEAL-1076)
   'web.restingEntryStop': { cases: 160, run: (rng) => maintainerCase(rng, ENTRY_STOP_VENUES, ENTRY_KINDS) },
-  // Coinbase's first stop beside one resting entry's: how the web moves or resizes a stop there is not ported (TEAL-1074)
-  'web.coinbaseEntryStop': { cases: 60, run: (rng) => maintainerCase(rng, ['coinbase'], COINBASE_KINDS) },
+  // its venue refuses half the cancels, so the retry and the taking back of a new stop are reached too
+  'web.coinbase': { cases: 400, run: (rng) => maintainerCase(rng, ['coinbase'], COINBASE_KINDS) },
 };
 
 // --- the maintainer: seeded events on a clock ----------------------------------------------------------------
@@ -630,14 +630,22 @@ const KINDS = [
   'putBack',
 ];
 const ENTRY_KINDS = ['frame', 'entry', 'entryStatus', 'partFill', 'fill', 'cancelEntry', 'move', 'resize'];
-const COINBASE_KINDS = ['frame', 'entryStatus'];
+/** Coinbase, where every move and resize is a new stop and a cancel, and a closed side's stops are cleared (TEAL-1103). */
+const COINBASE_KINDS = ['frame', 'move', 'replace', 'entry', 'entryStatus', 'dropEntries', 'grow', 'resize', 'flat', 'reopen'];
 
 /** Seeded events of `kinds` on one of `venues`; the resting-entry family always starts with an entry. */
 const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readonly string[] = KINDS) => {
   const scene = genScene(rng);
-  const market = { ...scene.market, isSpot: undefined, takerFee: 0.0005 } as Market;
   const side = rng.pick([PositionSide.Long, PositionSide.Short]);
   const venue = rng.pick(venues);
+  // Coinbase's perps enforce reduce-only and are told by their symbol
+  const perp = venue === 'coinbase' && rng.chance(0.25);
+  const market = {
+    ...scene.market,
+    isSpot: undefined,
+    takerFee: 0.0005,
+    ...(perp ? { symbol: `${SYMBOL}_USDC-PERPETUAL` } : {}),
+  } as Market;
   /** Bybit's API, the demo account's included: its slot rows carry `stopScope: 'position'`. */
   const bybitRows = venue.startsWith('bybit') || venue === 'paper';
   const mode = { ...genMode(rng), enabled: true, autoStopLoss: true, accountOverrides: undefined };
@@ -745,7 +753,7 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
   };
   const owned = rng.chance(0.4) ? { fresh: true } : rng.chance(0.5) ? undefined : { ids: {}, fresh: true };
   settle(mode, owned, T0);
-  const sized = venue === 'kraken' || venue === 'bitrue' || venue === 'hyperliquid';
+  const sized = ['kraken', 'bitrue', 'hyperliquid', 'coinbase'].includes(venue);
   const echo = rng.chance(0.7);
   const answers: Answer[] = [];
   world.engine = engine;
@@ -754,8 +762,24 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
   world.sends = [];
   world.warnings = [];
   world.infos = [];
+  // the engine proves one orders read just after a refused cancel, where the web may take a new stop back: the reads a
+  // first stop (TEAL-841), an unseen one and an unanswered move ask for have no Rust twin
+  const reader = engine as typeof engine & { requestOrdersRead?: () => Promise<string> };
+  const proves = venue === 'coinbase' && rng.chance(0.7);
+  const withdrawRead = () => {
+    reader.requestOrdersRead = undefined;
+  };
+  const offerRead = () => {
+    Object.assign(engine.store, { hasOrdersReadCover: () => true });
+    reader.requestOrdersRead = async () => {
+      withdrawRead();
+      return 'read';
+    };
+    setTimeout(withdrawRead, 1);
+  };
   world.answer = (kind: Send['kind']) => {
-    const roll = rng.next();
+    const roll = venue === 'coinbase' && kind === 'cancel' ? rng.next() / 6 : rng.next();
+    if (proves && kind === 'cancel' && roll < 0.12) offerRead();
     const answer: Answer =
       roll < 0.08
         ? { error: `${kind} refused`, outcome: 'notSent' }
@@ -793,7 +817,7 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
 
   // the side's first stops, around the price the core gives it now
   const price0 = priced();
-  const first = kinds === COINBASE_KINDS ? 0 : rng.int(0, 3);
+  const first = rng.int(0, 3);
   for (let i = 0; i < first; i += 1) {
     const own = rng.chance(0.7);
     engine.store.orders.push(
@@ -935,12 +959,20 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
       case 'dropEntries':
         store.orders = store.orders.filter((o) => o.type !== OrderType.Limit && o.parentId === undefined);
         break;
+      case 'grow': {
+        const held = (store.positions[0]?.extra as { contractsNative?: number } | undefined)?.contractsNative ?? 0;
+        store.positions = [position(held + size())];
+        break;
+      }
       case 'resize':
         store.positions = [position(size())];
         break;
       case 'flat':
         store.positions = rng.chance(0.5) ? [] : [{ ...position(0), contracts: 0, notional: 0 } as Position];
         if (rng.chance(0.6)) store.orders = [];
+        break;
+      case 'closed':
+        store.positions = [];
         break;
       case 'reopen':
         store.positions = [position(size())];
@@ -951,7 +983,9 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
   };
   const steps = rng.int(4, 10);
   for (let i = 0; i < steps; i += 1) {
-    const kind = i > 0 ? rng.pick(kinds) : kinds === KINDS ? 'frame' : 'entry';
+    // Coinbase starts closed at times: a leftover stop on a side never seen open is named, not cancelled
+    const closed = i === 0 && kinds === COINBASE_KINDS && rng.chance(0.15);
+    const kind = i > 0 ? rng.pick(kinds) : closed ? 'closed' : kinds === ENTRY_KINDS ? 'entry' : 'frame';
     leg = undefined;
     entries = undefined;
     mutate(kind);
@@ -977,6 +1011,7 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
       venue,
       side,
       echo,
+      proves,
       spec: { ...spec, positions: [], orders: [] },
       market,
       owner: ownerNow,

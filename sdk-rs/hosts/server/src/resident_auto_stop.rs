@@ -1625,6 +1625,23 @@ impl Resident {
     }
 
     async fn send(&mut self, state: &mut AutoStopState, action: Action) -> SendResult {
+        match &action {
+            Action::Pause { delay_ms } => {
+                let pause = Duration::from_millis(*delay_ms as u64);
+                let _ = self.await_answer(tokio::time::sleep(pause)).await;
+                self.after_write();
+                return SendResult::Done { ids: Vec::new() };
+            }
+            // only Coinbase asks, and its engine cannot prove an orders read (`refreshes_orders`)
+            Action::ReadOrders { .. } => {
+                return SendResult::Failed {
+                    message: "this venue cannot prove an orders read".into(),
+                    may_have_taken_effect: false,
+                    fields: FailureFields::default(),
+                };
+            }
+            Action::Amend { .. } | Action::PlaceStop { .. } | Action::Cancel { .. } => {}
+        }
         // a newer delivery or a stop that arrived during this round ends it before it writes
         if self.take_inputs()
             || (self.gate.delivered)() > self.round_revision
@@ -1657,6 +1674,7 @@ impl Resident {
                 .map(|order| side_key(&order.symbol, engine_side(order.side)))
                 .collect(),
             Action::PlaceStop { symbol, side, .. } => vec![side_key(symbol, engine_side(*side))],
+            Action::Pause { .. } | Action::ReadOrders { .. } => Vec::new(),
         };
         settle_shown(&self.unresolved, &self.port.store(), &self.account, state);
         // #4464 review H, I: a hold that ended since the round planned, here or in another resident
@@ -1707,7 +1725,7 @@ impl Resident {
                         .insert(order.id.clone());
                 }
             }
-            Action::PlaceStop { .. } => {}
+            Action::PlaceStop { .. } | Action::Pause { .. } | Action::ReadOrders { .. } => {}
         }
         // a write that may be in effect unseen holds its side: nothing there is moved or
         // cancelled, since a stop it cannot tell from its own may be the trader's (Codex r3 2)
@@ -1815,6 +1833,9 @@ impl Resident {
                         .collect(),
                 ),
             ),
+            Action::Pause { .. } | Action::ReadOrders { .. } => {
+                unreachable!("answered above, before any write")
+            }
         };
         let ours: BTreeMap<String, u64> = changes
             .iter()

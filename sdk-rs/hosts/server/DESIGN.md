@@ -1900,7 +1900,15 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   The side is unprotected between the two, never doubled. A refused cancel keeps the old stop and
   places nothing; an unknown one holds the side as above. An untagged placement cut short before
   its answer (its task ended mid-write) is reported as unresolved too; a tagged one is not, since
-  its tag still finds it. The algo port settles the account's pre-dispatch refusals and keeps
+  its tag still finds it. **Coinbase is the exception (TEAL-1103):** its engine refuses every stop
+  amend, so a stop is moved or resized by a new one, always placed first (`cancelling_first` does not
+  apply). The old one is cancelled only once a current order list shows the side covered without it.
+  Its US futures do not enforce reduce-only, so a price that crosses both in between can open the
+  opposite position: that short window is chosen over leaving no stop. A refused cancel is sent once
+  more after 1 s, then backs off with both stops resting; the engine proves no orders read, so the new
+  one is never taken back. An unknown cancel holds the side and is never resent. A closed side's own
+  stops are cancelled only if this resident saw it open; after a restart it logs that one is left.
+  Untested on a live account. The algo port settles the account's pre-dispatch refusals and keeps
   partial-effect evidence only for the resident's own commands, each marked for as long as the
   resident awaits its write (answered, refused before it was queued, timed out or drained on a
   rejoin), so no id stays marked for another algo's later command; other algos' answers are
