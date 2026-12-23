@@ -725,6 +725,7 @@ impl Hyperliquid {
                 self.account.referrer_sealed = true;
             }
             self.trading.active = None;
+            self.trading.retired_unstamped = true;
             self.trading.inflight = false;
             self.trading.builder_wait = None;
             self.trading.amend_wait = None;

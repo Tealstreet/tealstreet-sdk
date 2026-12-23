@@ -111,6 +111,8 @@ pub struct Trading {
     intended_tif: std::collections::HashMap<String, Option<TimeInForce>>,
     /// When a trade job last entered or left the queue: the referral write waits for quiet.
     last_write: f64,
+    /// The engine retired the active job (no Cx there): `last_write` is stamped next turn.
+    retired_unstamped: bool,
 }
 /// A read continuation is bound to one genuine preflight and its original bound.
 #[derive(Clone, Copy, PartialEq)]

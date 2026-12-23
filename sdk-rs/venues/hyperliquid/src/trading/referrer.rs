@@ -171,6 +171,10 @@ impl Hyperliquid {
     /// Engine-owned follow-up outside any command: a read an ask wanted, and the log
     /// of a write the engine sealed on retirement, which has no Cx of its own.
     pub(crate) fn referrer_sealed(&mut self, cx: &mut Cx<'_, Pending>) {
+        // A write the engine retired itself still ends trading now: the quiet window restarts.
+        if std::mem::take(&mut self.trading.retired_unstamped) {
+            self.trading.last_write = cx.now;
+        }
         if self.account.referral == Referral::Wanted && self.referrer_eligible(cx) {
             self.account.referral = Referral::Unread;
             self.read_referral(cx);
@@ -219,11 +223,17 @@ impl Hyperliquid {
             // Any proven refusal, listed or not: an unlisted one must stay visible.
             Some(reason) => reason,
             None => {
-                let message = outcome.as_ref().err().map_or("", |error| &error.message);
+                let error = outcome.as_ref().err();
+                let message = error.map_or("", |error| &error.message);
+                let state = if error.and_then(|error| error.outcome) == Some(Outcome::NotSent) {
+                    "not sent"
+                } else {
+                    "not confirmed"
+                };
                 cx.event(
                     Level::Info,
                     code::REFERRER_UNCONFIRMED,
-                    format!("Hyperliquid referral code not confirmed: {message}"),
+                    format!("Hyperliquid referral code {state}: {message}"),
                     vec![],
                 );
                 return;

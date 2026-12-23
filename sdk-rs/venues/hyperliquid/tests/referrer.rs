@@ -401,6 +401,28 @@ fn a_user_order_behind_an_unanswered_referral_write_waits_only_its_short_bound()
     assert_eq!(referrals, 1, "never resent");
 }
 
+/// Review of #4501: a user write the engine itself seals (a 5xx it never shows the venue)
+/// still counts as trading, so the referral waits a full quiet window after it, behind any
+/// retry the caller makes, instead of going out in the gap.
+#[test]
+fn a_user_write_the_engine_sealed_restarts_the_quiet_window() {
+    let mut account = Account::start(Account::main(), UNREFERRED);
+    account.now += QUIET;
+    account.place(1);
+    assert_eq!(account.writes.len(), 1);
+    // HL answers after more than the quiet window, and the engine seals the write itself.
+    let order = account.writes[0].clone();
+    account.now += QUIET + 1_000.0;
+    account.reply(&order, 503, "unavailable");
+    account.pump();
+    assert_eq!(account.ensure(7).as_deref(), Some(r#""pending""#));
+    assert_eq!(account.writes.len(), 1, "no referral right after the sealed write");
+    // Control: a full quiet window later it goes out.
+    account.ensure_quiet(8);
+    assert_eq!(account.writes.len(), 2);
+    assert_eq!(action(&account.writes[1])["type"], "setReferrer");
+}
+
 #[test]
 fn only_a_present_null_referred_by_sends() {
     for (status, body) in [

@@ -138,7 +138,11 @@ holds four rules; do not relax one without the lead.
   the trade queue has been idle for `QUIET_MS`; hosts ask again (safe-cex `ensureReferrer`,
   the server's `algos::ensure_referrer`, both bounded). It is enqueued only into an empty queue,
   with its own 2 s bound (`referrer::TIMEOUT_MS`): a user write arriving while it is out waits
-  at most that plus the domain's 334 ms write gap, once per engine.
+  at most that plus the domain's 334 ms write gap, once per engine. A write the engine retires
+  itself (a 5xx it seals) restarts the quiet window too (`retired_unstamped`, stamped in
+  `finish_deferred_commands`), so a caller's retry never waits behind the referral. The server's
+  ask goes through `algos::venue_answer`: a pre-dispatch refusal settles it NotSent at once (asked
+  again within the tries, never resent once sent) and a lost answer ends at the backstop limit.
 - **Silent.** Every outcome is quiet: no rejection report (`report_trade_failure`), no
   `order.outcome_unknown` (the engine's `background_write` mark, and the venue's own report is
   skipped for a job with `result`), no order reconcile, no credential evidence and no Warn.

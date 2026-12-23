@@ -908,7 +908,8 @@ struct Port {
     subscribers: RefCell<Vec<mpsc::UnboundedSender<Change>>>,
     next: Cell<CommandId>,
     pending: RefCell<HashMap<CommandId, PendingAlgoCommand>>,
-    /// Resident Auto SL also retains native write evidence and pre-dispatch refusals.
+    /// Commands whose pre-dispatch refusal settles them `NotSent`: Resident Auto SL writes (which
+    /// also retain native write evidence) and the host's own venue reads (`venue_answer`).
     resident_commands: RefCell<std::collections::HashSet<CommandId>>,
     name: String,
     who: crate::audit::Who,
@@ -1707,14 +1708,40 @@ const BALANCE_INFO_RESEND_TICKS: u32 = 15;
 /// One read through the account port: its JSON result, or nothing on failure
 /// (the engine reports read failures itself; the last payload stays).
 async fn venue_read(port: &Port, action: VenueAction) -> Option<Value> {
-    let command = Command::Venue {
-        command: port.next_command_id(),
-        action,
+    venue_answer(port, action).await.ok().flatten()
+}
+
+/// Marked so a refusal before dispatch settles it `NotSent` at once, and bounded past the
+/// engine's own command wait, so a lost answer cannot hold the caller (or its signer hold) forever.
+async fn venue_answer(port: &Port, action: VenueAction) -> Result<Option<Value>, VenueError> {
+    let id = port.next_command_id();
+    port.resident_commands.borrow_mut().insert(id);
+    let _mark = ReadMark(port, id);
+    let reply = tokio::time::timeout(
+        VENUE_READ_LIMIT,
+        port.command(Command::Venue { command: id, action }),
+    )
+    .await;
+    let Ok(reply) = reply else {
+        port.pending.borrow_mut().remove(&id);
+        return Err(VenueError::new("the venue read was not answered").outcome(Outcome::Unknown));
     };
-    let text = port.command(command).await.ok()?;
-    serde_json::from_str::<Value>(&text)
+    Ok(serde_json::from_str::<Value>(&reply?)
         .ok()
-        .filter(|value| !value.is_null())
+        .filter(|value| !value.is_null()))
+}
+
+/// The engine answers every command it accepted within its own wait; this is only the backstop.
+const VENUE_READ_LIMIT: Duration =
+    Duration::from_millis(safe_cex_engine::DEFAULT_COMMAND_WAIT_MS as u64 + 10_000);
+
+/// Unmarks a venue read once it is over, so its id never stays marked for a later command.
+struct ReadMark<'a>(&'a Port, CommandId);
+
+impl Drop for ReadMark<'_> {
+    fn drop(&mut self) {
+        self.0.resident_commands.borrow_mut().remove(&self.1);
+    }
 }
 
 /// `balance.info` as the browser engine composes it: the venue payload, with
@@ -1760,9 +1787,11 @@ async fn ensure_referrer(port: Rc<Port>) {
             continue;
         };
         asked += 1;
-        let answer = venue_read(&port, VenueAction::EnsureReferrer).await;
-        if answer.as_ref().and_then(Value::as_str) != Some("pending") {
-            return;
+        match venue_answer(&port, VenueAction::EnsureReferrer).await {
+            Ok(answer) if answer.as_ref().and_then(Value::as_str) == Some("pending") => {}
+            // Proven never sent (the account was busy): ask again, within the same tries.
+            Err(error) if error.outcome == Some(Outcome::NotSent) => {}
+            _ => return,
         }
     }
     crate::state::Log::info(REFERRER_GAVE_UP);
@@ -2887,6 +2916,49 @@ mod tests {
                 })
                 .await;
         }
+    }
+
+    /// Review of #4501 (CodeRabbit r5037905122): the host's own venue reads (the referral ask,
+    /// balance info) are refused before dispatch when the account is at its pending limit. The
+    /// read settles `NotSent` at once, never waits forever holding the resident signer, and an
+    /// unanswered read ends at its limit with its pending entry gone.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_venue_read_refused_before_dispatch_or_never_answered_ends() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (account, _inbox) = test_account();
+                let port = Rc::new(test_port(&account));
+                let asked = |port: &Rc<Port>| {
+                    let port = port.clone();
+                    tokio::task::spawn_local(async move {
+                        venue_answer(&port, VenueAction::EnsureReferrer).await
+                    })
+                };
+                let sent = |port: &Rc<Port>| loop {
+                    if let Some(id) = port.pending.borrow().keys().next().copied() {
+                        break id;
+                    }
+                };
+                let read = asked(&port);
+                tokio::task::yield_now().await;
+                let id = sent(&port);
+                port.settle(&json!({"type": "error", "command": id, "error": "pending command limit reached"}));
+                let refused = tokio::time::timeout(Duration::from_secs(1), read)
+                    .await
+                    .expect("a refused read settles at once")
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(refused.outcome, Some(Outcome::NotSent));
+                assert!(port.resident_commands.borrow().is_empty());
+                let read = asked(&port);
+                tokio::task::yield_now().await;
+                sent(&port);
+                let unanswered = read.await.unwrap().unwrap_err();
+                assert_ne!(unanswered.outcome, Some(Outcome::NotSent), "never proven unsent");
+                assert!(port.pending.borrow().is_empty(), "no pending entry is left behind");
+                assert!(port.resident_commands.borrow().is_empty());
+            })
+            .await;
     }
 
     /// TEAL-898 (round-6 review of #4417): a resident command's mark lasts only as long as the
