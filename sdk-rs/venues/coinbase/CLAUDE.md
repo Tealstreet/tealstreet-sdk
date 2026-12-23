@@ -131,14 +131,16 @@ a typed ID, and every DELEGATED reduce-only limit or market, which carries the
 intent UUID (`order_contract::client_order_id`).
 Coinbase does not enforce reduce-only, yet enforced risk (exposure and the loss
 walk) now trusts these rows as unable to flip a position. Auto SL's stop is
-sized and cannot be resized here, so after any partial reduction (a take profit
-filling, a close on Coinbase's own site) it is larger than the position and can
-open a reverse position the risk gate does not count (known TEAL-955 trade-off).
+sized and cannot be resized here. The web client keeps it at the position's size
+by placing and cancelling stops instead (TEAL-1074), so it is larger only for the
+moments between; a stop that outsizes the position can still open a reverse
+position the risk gate does not count (known TEAL-955 trade-off). The Rust
+resident maintainer has no such path: do not let it write on Coinbase without one.
 Auto SL stops placed before TEAL-955 keep plain IDs, still read as attached,
 and are neither recognised nor consolidated; cancel them by hand.
 Every row names its client ID as `parent_id`; a reduce-only stop also carries
 `stop_scope: Standalone`, so Auto SL reads it as the position's own stop and the
-parent still marks it protective. Coinbase cannot edit a stop, so Auto SL's move
-is refused NotSent and shown as a warning. DRB rows report native reduce-only
+parent still marks it protective. This engine refuses every stop edit NotSent, so
+never move Auto SL's stop with one: place the new stop, then cancel the old. DRB rows report native reduce-only
 and take a parent only from `primary_order_id`/`trigger_order_id` (OTO and
 triggered children), so a lone DRB stop has none; not yet checked live.
