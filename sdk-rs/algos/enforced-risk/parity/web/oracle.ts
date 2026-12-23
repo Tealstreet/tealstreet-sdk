@@ -114,6 +114,32 @@ const dress = (rng: Rng, orders: readonly Order[]): Order[] =>
     return shared ? [dressed, { ...dressed, id: `${order.id}__${SYMBOL}__sl` } as Order] : [dressed];
   });
 
+/** A stop row as the venues write one: in one unit, in base or coin beside native fields, or with a field missing. */
+const resizeRow = (rng: Rng): Order => {
+  const left = rng.int(0, 40) / rng.pick([1, 10, 1000]);
+  const filled = rng.chance(0.4) ? 0 : rng.int(1, 40) / rng.pick([1, 10, 1000]);
+  const unit = rng.pick([1, 1, 0.01, 0.0001, 10]);
+  // OKX and the inverse venues keep `amount` native beside other units
+  const amountUnit = rng.chance(0.3) ? 1 : unit;
+  return {
+    id: 'stop',
+    status: OrderStatus.Open,
+    symbol: SYMBOL,
+    type: OrderType.StopLoss,
+    side: OrderSide.Sell,
+    price: 100,
+    amount: (left + filled) * amountUnit,
+    filled: rng.chance(0.05) ? Number.NaN : filled * unit,
+    remaining: left * unit,
+    reduceOnly: true,
+    lastUpdate: T0,
+    extra: {
+      ...(rng.chance(0.7) ? { remainingNative: left } : {}),
+      ...(rng.chance(0.6) ? { filledInPlacementUnits: rng.chance(0.05) ? Number.NaN : filled } : {}),
+    },
+  } as Order;
+};
+
 const times = (rng: Rng, ids: readonly string[]) =>
   rng.chance(0.15)
     ? ids.filter(() => rng.chance(0.5))
@@ -418,6 +444,13 @@ const FAMILIES: Record<string, Family> = {
         input,
         output: (exclusion.pastMaxLossAlone as (...a: unknown[]) => boolean)(buildBook(input.book), input.side),
       };
+    },
+  },
+  'web.placementAmountOf': {
+    cases: 800,
+    run: (rng) => {
+      const input = drawn({ order: resizeRow(rng), size: rng.pick([0, 1, 2, 7.5, 20, 0.1 + 0.2, -1, Number.NaN]) });
+      return { input, output: world.placementAmountOf(input.order as Order, input.size) ?? null };
     },
   },
   'web.maintainer': { cases: 400, run: (rng) => maintainerCase(rng) },
@@ -784,6 +817,8 @@ const main = async () => {
     .appSettingsAtom;
   diagnosticLogAtom = ((await import(join(NX, 'apps/web/src/atoms/dev.atoms.ts'))) as { diagnosticLogAtom: unknown })
     .diagnosticLogAtom;
+  const gate = await load('enforcedRiskGate');
+  world.placementAmountOf = gate.placementAmountOf as unknown as typeof world.placementAmountOf;
   createStore = createJotaiStore as unknown as typeof createStore;
   for (const [family, { cases, run }] of Object.entries(FAMILIES)) {
     if (only && !only.includes(family)) continue;
