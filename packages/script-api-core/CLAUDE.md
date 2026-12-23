@@ -984,7 +984,11 @@ entries } }` names every entry the trader can cancel (working rows and
   position-scoped. The admitted venues and resting kinds are
   `attachesStopOnResting` in `enforcedRiskPlannedStopVenues.ts` (TEAL-465),
   which hosts pass as the book's `attachedStopOnResting`; resting limits only:
-  no venue is measured with a stop on a stop entry. Its
+  no venue is measured with a stop on a stop entry. `attachedStopHeldBy` beside
+  it says where auto stop loss cannot move such a stop afterwards, and why
+  (TEAL-1004): a host whose stop follows the order refuses an add that needs one
+  moved there. A venue admitted to the first list goes on the second until its
+  rows are proven to move; the test beside them enforces it. Its
   `placesRealStopWhileFlat` (design Q8) is false everywhere: no venue was
   shown to keep a real full-position stop while flat, so a stop placed while
   flat stays a planned stop. Each entry cites its mainnet evidence; an unknown

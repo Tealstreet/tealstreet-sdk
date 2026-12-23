@@ -724,7 +724,11 @@ async fn blofin_duplicate_whole_stop_waits_for_the_slot_to_be_seen_free() {
         }
         assert_eq!(world.placed().len(), 1);
         assert_eq!(world.placed()[0].amount, 0.0);
-        assert_eq!(world.resident.rechecks.len(), 1, "the refusal's backoff");
+        assert_eq!(
+            world.resident.rechecks.len(),
+            2,
+            "the refusal's backoff, and the pass retry that sends nothing"
+        );
 
         for _ in 0..8 {
             clock.0.set(clock.0.get() + 180_001.0);
@@ -1108,7 +1112,7 @@ fn with_two_own_stops(world: &World) {
     }
 }
 
-// TEAL-1049: a refused move is due again on its own; a recheck the side already has is kept
+// TEAL-1049: a refused move is due again on its own, and a retry already due stays when it was
 #[tokio::test]
 async fn a_refused_move_is_retried_without_a_frame() {
     let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
@@ -1130,7 +1134,96 @@ async fn a_refused_move_is_retried_without_a_frame() {
     assert_eq!(due(&world), vec![1_002_100.0]);
     world.resident.round(true).await;
     assert_eq!(due(&world), vec![1_002_100.0]);
+    // the trade closes: its retry goes with it
+    {
+        let mut store = world.venue.store.borrow_mut();
+        store.orders.clear();
+        store.positions.clear();
+    }
+    world.resident.round(true).await;
+    assert!(due(&world).is_empty());
     executor::set_current(previous);
+}
+
+// TEAL-1049: the side's other recheck (a refused first stop's, up to 180 s) neither delays a retry nor is lost
+#[tokio::test]
+async fn a_long_recheck_never_holds_back_a_moves_retry() {
+    let mut world = world();
+    let after = |event: Event, world: &mut World| world.resident.on_event(event, 0.0);
+    let k = || "k".to_owned();
+    let mut due = Vec::new();
+    for retry_first in [false, true] {
+        world.resident.rechecks.clear();
+        let mut events = vec![
+            Event::RecheckAfter {
+                k: k(),
+                delay_ms: 180_000.0,
+            },
+            Event::RetryAfter {
+                k: k(),
+                delay_ms: 2_000.0,
+            },
+        ];
+        if retry_first {
+            events.reverse();
+        }
+        for event in events {
+            after(event, &mut world);
+        }
+        due.push(
+            world
+                .resident
+                .rechecks
+                .values()
+                .copied()
+                .fold(f64::INFINITY, f64::min),
+        );
+        after(Event::CancelRetry { k: k() }, &mut world);
+        assert_eq!(world.resident.rechecks.get("k"), Some(&180_100.0));
+    }
+    assert_eq!(due, vec![2_100.0, 2_100.0]);
+}
+
+// The same through the resident: a first stop refused until its backoff is 180 s, then a move that fails
+#[tokio::test]
+async fn a_refused_first_stop_never_holds_back_a_failed_move() {
+    for (venue, code) in [("bybit", None), ("blofin", Some("102114"))] {
+        let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+        let previous = executor::set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+        let mut world = world();
+        world.venue.store.borrow_mut().venue = venue.into();
+        *world.venue.answer.borrow_mut() = Some(Box::new(move |_| {
+            let error = refusal(Some(Outcome::Rejected), &[]);
+            Err(match code {
+                Some(code) => error.venue_code(code),
+                None => error,
+            })
+        }));
+        world.resident.deliver(&delivery(1, true));
+        // six refusals, each round run when it is due as `run` does: the last leaves a recheck minutes away
+        while world.placed().len() < 6 {
+            world.venue.store.borrow_mut().account_orders_read_at = Some(clock.0.get());
+            world.resident.round(true).await;
+            clock.0.set(clock.0.get() + 2_200.0);
+            let now = clock.0.get();
+            world.resident.rechecks.retain(|_, at| *at > now);
+            assert!(now < 2_000_000.0, "{venue}: {}", world.placed().len());
+        }
+        world.resident.round(true).await;
+        let now = clock.0.get();
+        with_two_own_stops(&world);
+        let sent = world.venue.sent.borrow().len();
+        world.resident.round(true).await;
+        assert_eq!(world.venue.sent.borrow().len(), sent + 1, "{venue}: a move");
+        let due = world
+            .resident
+            .rechecks
+            .values()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        assert_eq!(due - now, 2_100.0, "{venue}");
+        executor::set_current(previous);
+    }
 }
 
 #[tokio::test]

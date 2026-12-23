@@ -3283,6 +3283,8 @@
     "enforced-risk-precheck-auto-liquidation": "A new entry won’t send: with one more lot, the max-loss stop would sit past liquidation. Lower the leverage to add.",
     "enforced-risk-precheck-over-risked": "A new entry won’t send: this trade already risks more than your max loss.",
     "enforced-risk-precheck-exceeds": "A new entry won’t send: not even one more lot fits within your max loss.",
+    "enforced-risk-precheck-auto-resting-stop": "A new entry won’t send: Auto SL can’t move the stop on a resting entry here. Cancel your resting entries, or add after they fill.",
+    "enforced-risk-runtime-auto-resting-stop": "Not sent. Auto SL can’t move the stop on a resting entry here. Cancel your resting entries, or add after they fill.",
     "enforced-risk-precheck-no-stop-yet": "A new entry won’t send yet: auto stop loss hasn’t placed this trade’s stop.",
     "enforced-risk-precheck-covering-rest": "A new entry won’t send yet: auto stop loss is still covering the rest of the position.",
     "enforced-risk-precheck-needs-attached": "A new entry won’t send: every stop is sized, and auto stop loss can’t give new size its own stop here.",

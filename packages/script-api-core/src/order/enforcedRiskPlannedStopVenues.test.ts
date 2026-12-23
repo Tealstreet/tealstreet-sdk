@@ -3,7 +3,8 @@ import type { ExchangeName } from '@tealstreet/safe-cex/src/types';
 import { describe, expect, it } from 'vitest';
 
 import { exchangeMetadata } from '@tealstreet/safe-cex/src/exchangeMetadata';
-import { attachesStopOnResting, placesRealStopWhileFlat } from './enforcedRiskPlannedStopVenues';
+import { autoStopPlacesBeforeCancel } from './enforcedRiskAutoStopVenues';
+import { attachedStopHeldBy, attachesStopOnResting, placesRealStopWhileFlat } from './enforcedRiskPlannedStopVenues';
 
 const VENUES = Object.keys(exchangeMetadata) as ExchangeName[];
 
@@ -15,11 +16,13 @@ describe('the stop the gate names rides a resting entry only where TEAL-478 meas
         .map((kind) => `${venue}:${kind}`),
     ).sort();
     expect(admitted).toEqual(
-      ['bitunix', 'blofin', 'hyperliquid', 'kucoin', 'lighter', 'mexc'].map((venue) => `${venue}:limit`),
+      ['bitunix', 'blofin', 'bybit', 'bybitinverse', 'hyperliquid', 'kucoin', 'lighter', 'mexc'].map(
+        (venue) => `${venue}:limit`,
+      ),
     );
   });
 
-  it.each(['bybit', 'bybitinverse', 'phemex', 'hyrotrader', 'bitget', 'apexomni', 'binance', 'okx'])(
+  it.each(['bybitdemo', 'phemex', 'hyrotrader', 'bitget', 'apexomni', 'binance', 'okx'])(
     '%s is not admitted',
     (venue) => {
       expect(attachesStopOnResting(venue, false)).toBe(false);
@@ -34,6 +37,35 @@ describe('the stop the gate names rides a resting entry only where TEAL-478 meas
       expect(attachesStopOnResting(venue, true)).toBe(false);
     },
   );
+});
+
+describe("auto stop loss moves a resting entry's attached stop only where that is proven (TEAL-1004)", () => {
+  it('holds every other venue whose resting entries carry one', () => {
+    const movable = VENUES.filter((venue) => attachesStopOnResting(venue, false) && !attachedStopHeldBy(venue));
+    expect(movable.sort()).toEqual(['bybit', 'bybitinverse']);
+  });
+
+  it('says why for exactly the held venues', () => {
+    const held = VENUES.flatMap((venue) => (attachedStopHeldBy(venue) ? [[venue, attachedStopHeldBy(venue)]] : []));
+    expect(Object.fromEntries(held)).toEqual({
+      hyperliquid: 'attachedStop',
+      bitrue: 'attachedStop',
+      lighter: 'attachedStop',
+      mexc: 'attachedStopUnread',
+      bitunix: 'attachedStopUnread',
+      blofin: 'attachedStopUnread',
+      kucoin: 'attachedStopUnread',
+    });
+  });
+
+  it('holds every venue that places a new stop before cancelling the old', () => {
+    for (const venue of VENUES.filter(autoStopPlacesBeforeCancel))
+      expect(attachedStopHeldBy(venue)).toBe('attachedStop');
+  });
+
+  it.each([undefined, '', 'notavenue', '__proto__', 'constructor'])('an unknown name (%j) is not held', (venue) => {
+    expect(attachedStopHeldBy(venue)).toBeUndefined();
+  });
 });
 
 describe('a stop placed while flat stays planned until a venue is proven to hold a real one (Q8)', () => {

@@ -778,6 +778,168 @@ fn an_entry_that_may_carry_two_brackets_keeps_the_farther_one() {
     }
 }
 
+/// NX enforcedRiskAutoStop.attachedMove.test.ts: how an own entry's attached stop reaches the store.
+#[derive(Clone, Copy, Debug)]
+enum AttachedShape {
+    /// A row attached to the entry, beside the entry's own `stop_loss`.
+    Row,
+    /// Only the entry's own row.
+    EntryOnly,
+    /// A row of its own with no parent, as the engine reports Hyperliquid: only the reservation knows.
+    Separate,
+}
+
+fn attached_book(shape: AttachedShape) -> Book {
+    let mut book = own_entries_book(OLD_STOP, &[OLD_STOP]);
+    let child = |id: &str, size| Order {
+        client_order_id: Some(format!("tsaslchild1234567890{id}")),
+        ..stop_order(&format!("{id}-stop"), PositionSide::Long, OLD_STOP, size)
+    };
+    for (id, size) in [("e1", 0.5), ("e2", 0.538)] {
+        match shape {
+            AttachedShape::Row => book.orders.push(Rc::new(Order {
+                parent_id: Some(id.into()),
+                client_order_id: None,
+                ..child(id, size)
+            })),
+            AttachedShape::EntryOnly => {}
+            AttachedShape::Separate => book.orders.push(Rc::new(child(id, size))),
+        }
+    }
+    if matches!(shape, AttachedShape::Separate) {
+        for order in &mut book.orders {
+            if OWN_ENTRIES.contains(&order.id.as_str()) {
+                *order = Rc::new(Order {
+                    stop_loss: None,
+                    ..(**order).clone()
+                });
+            }
+        }
+    }
+    book
+}
+
+fn decide_on(book: &Book, venue: &'static str) -> OpeningDecision {
+    decide_enforced_risk_opening(
+        &mut state(),
+        book,
+        &market_buy(44_535.0, 0.136),
+        GateMode::Cap,
+        true,
+        OpeningOptions {
+            exchange_name: Some(venue),
+            ..options()
+        },
+        &[],
+        T0,
+    )
+}
+
+const HELD: [(&str, AutoStopRefusalReason); 7] = [
+    ("hyperliquid", AutoStopRefusalReason::AttachedStop),
+    ("bitrue", AutoStopRefusalReason::AttachedStop),
+    ("lighter", AutoStopRefusalReason::AttachedStop),
+    ("mexc", AutoStopRefusalReason::AttachedStopUnread),
+    ("bitunix", AutoStopRefusalReason::AttachedStopUnread),
+    ("blofin", AutoStopRefusalReason::AttachedStopUnread),
+    ("kucoin", AutoStopRefusalReason::AttachedStopUnread),
+];
+
+// TS (NX): "refuses the add before anything is sent, as the ticket says"
+#[test]
+fn an_add_is_refused_where_an_entrys_attached_stop_cannot_follow() {
+    for shape in [
+        AttachedShape::Row,
+        AttachedShape::EntryOnly,
+        AttachedShape::Separate,
+    ] {
+        let book = attached_book(shape);
+        for (venue, held_by) in HELD {
+            let decided = decide_on(&book, venue);
+            let OpeningDecision::Refuse { reason, message } = &decided else {
+                panic!("{shape:?} on {venue}: {decided:?}");
+            };
+            assert_eq!(*reason, held_by, "{venue}");
+            assert_eq!(
+                message.text,
+                match held_by {
+                    AutoStopRefusalReason::AttachedStop =>
+                        "Not sent. Auto stop loss could not tighten the stop for this order first (this venue \
+                         cannot move an attached stop without cancelling it first). The stop is unchanged.",
+                    _ =>
+                        "Not sent. Your stop couldn’t be moved, so this add would risk more than your max loss.",
+                }
+            );
+        }
+    }
+    // the control: a venue that moves it admits the same add
+    let movable = decide_on(&attached_book(AttachedShape::EntryOnly), "bybit");
+    assert!(sent_size(&movable).is_some());
+}
+
+// TS (NX): "sends a second market add" / "still refuses it once a limit entry rests beside that row".
+// A market entry's stop is the position's once it fills, so its row before the fill holds nothing.
+#[test]
+fn a_market_order_listed_before_it_fills_holds_no_attached_stop() {
+    let as_market = |book: &mut Book, ids: &[&str]| {
+        for order in &mut book.orders {
+            if ids.contains(&order.id.as_str()) {
+                *order = Rc::new(Order {
+                    order_type: OrderType::Market,
+                    ..(**order).clone()
+                });
+            }
+        }
+    };
+    for shape in [AttachedShape::Row, AttachedShape::EntryOnly] {
+        for (venue, held_by) in HELD {
+            let mut book = attached_book(shape);
+            as_market(&mut book, &OWN_ENTRIES);
+            assert!(
+                own_attached_stops(&state(), &book, options().account, PositionSide::Long, T0)
+                    .is_empty(),
+                "{shape:?} on {venue}"
+            );
+            assert!(
+                !matches!(decide_on(&book, venue), OpeningDecision::Refuse { reason, .. } if reason == held_by),
+                "{shape:?} on {venue}"
+            );
+            // the limit entry left beside it still holds its own
+            let mut mixed = attached_book(shape);
+            as_market(&mut mixed, &OWN_ENTRIES[..1]);
+            assert!(
+                matches!(decide_on(&mixed, venue), OpeningDecision::Refuse { reason, .. } if reason == held_by),
+                "{shape:?} on {venue}"
+            );
+        }
+    }
+}
+
+// TS (NX): "gives the trader's own stop as the reason where a trader's entry is what blocks"
+#[test]
+fn the_venue_is_not_named_where_the_order_is_refused_with_the_stops_moved_too() {
+    for shape in [
+        AttachedShape::Row,
+        AttachedShape::EntryOnly,
+        AttachedShape::Separate,
+    ] {
+        let mut book = attached_book(shape);
+        // the trader's own entry, whose far stop no tighten moves
+        book.orders.push(Rc::new(Order {
+            stop_loss: Some(30_000.0),
+            ..limit_entry("theirs", PositionSide::Long, 44_100.0, 0.2)
+        }));
+        for (venue, held_by) in HELD {
+            let decided = decide_on(&book, venue);
+            assert_eq!(sent_size(&decided), None);
+            assert!(
+                !matches!(decided, OpeningDecision::Refuse { reason, .. } if reason == held_by),
+                "{shape:?} on {venue}"
+            );
+        }
+    }
+}
+
 // TS: AUTO_STOP_REFUSALS — what keeps the stop from sitting nearer (TEAL-736)
 #[test]
 fn names_what_keeps_the_stop_from_sitting_nearer() {
