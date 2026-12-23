@@ -425,12 +425,13 @@ fn stop_order(
     }
 }
 
-/// TEAL-1074: Coinbase refuses every stop amend, and its US futures do not enforce reduce-only. The
-/// maintainer resizes a stop by amending it, so there it would leave a grown position partly
-/// uncovered, or a stop that opens the opposite position. The client maintains instead. Remove
-/// this once the maintainer resizes by placing and cancelling, as the web's does.
+/// TEAL-1074: the Coinbase engine refuses every stop amend, and US futures do not enforce
+/// reduce-only. The maintainer resizes by amending, so there it would leave a grown position partly
+/// uncovered, or a stop that opens the opposite position. A client can place a first stop but its
+/// amends are refused too (TEAL-955, `venues/coinbase/CLAUDE.md`). Remove this once the maintainer
+/// can resize there without an amend.
 fn refuses_stop_amends(venue: &str) -> bool {
-    venue == "coinbase"
+    matches!(venue, "coinbase" | "coinbasespot")
 }
 
 /// The resident's Auto SL maintainer for one account, run on its algo host's thread.
@@ -964,34 +965,37 @@ impl Resident {
         }
     }
 
-    /// Who may write now. Read before every send, so a client that attaches mid-round stops it.
-    fn writer_now(&self) -> Writer {
-        if !self.stopped.get()
+    /// Whether the account leaves the writing to the resident, whatever its venue.
+    fn would_write(&self) -> bool {
+        !self.stopped.get()
             && self.delivered
             && (self.gate.may_write)()
             && !(self.held_live)().writing
-            && !refuses_stop_amends(&self.port.store().venue)
-        {
+    }
+
+    /// Who may write now. Read before every send, so a client that attaches mid-round stops it.
+    fn writer_now(&self) -> Writer {
+        if self.would_write() && !refuses_stop_amends(&self.port.store().venue) {
             Writer::Resident
         } else {
             Writer::Client
         }
     }
 
-    /// What to log, once per account, where a delivered policy finds a venue the resident refuses.
-    fn venue_refusal(&mut self) -> Option<String> {
-        if self.venue_refusal_logged || !self.delivered {
-            return None;
+    /// Logs, once per account host, that the resident would write but its venue is refused.
+    fn log_venue_refusal(&mut self) {
+        if self.venue_refusal_logged || !self.would_write() {
+            return;
         }
-        let store = self.port.store();
-        if !refuses_stop_amends(&store.venue) {
-            return None;
+        let venue = self.port.store().venue.clone();
+        if !refuses_stop_amends(&venue) {
+            return;
         }
         self.venue_refusal_logged = true;
-        Some(format!(
-            "{}: resident auto stop: {} refuses stop amends, so the resident writes nothing and only an open client maintains the stop",
-            self.account, store.venue
-        ))
+        crate::state::Log::warn(&format!(
+            "{}: resident auto stop: {venue} refuses stop amends, so the resident writes nothing; an open client can place a first stop but not amend it (TEAL-955)",
+            self.account
+        ));
     }
 
     fn deliver(&mut self, delivery: &Delivery) {
@@ -1216,9 +1220,7 @@ impl Resident {
         if woken {
             self.note_shared_stops();
         }
-        if let Some(refusal) = self.venue_refusal() {
-            crate::state::Log::warn(&refusal);
-        }
+        self.log_venue_refusal();
         let writer = self.writer_now();
         let became = writer == Writer::Resident && self.acting != Writer::Resident;
         self.note_maintainers();
