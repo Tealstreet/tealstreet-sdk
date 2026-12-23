@@ -922,7 +922,7 @@ impl AutoStopState {
     }
 
     /// TS: isOwnEntry.
-    fn is_own_entry(&self, entry: &Order, account: &str) -> bool {
+    pub(crate) fn is_own_entry(&self, entry: &Order, account: &str) -> bool {
         is_auto_stop_client_order_id(entry.client_order_id.as_deref())
             || recorded_at(&self.owned, OwnedMap::Entries, account, &entry.id).is_some()
     }

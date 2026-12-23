@@ -120,6 +120,12 @@ on the web: that pass sends nothing, since the refusal has its own backoff. The 
 nothing left on it, starts over from 2 s and emits `Event::CancelRetry`. A replacement with
 no answer warns `auto_move_unanswered` and keeps the warning until the stop rests or the side is flat.
 
+An add that needs a resting entry's attached stop moved is refused where no pass can move it (TEAL-1004), since the
+order would be out before its stop could follow. `venues::attached_stop_held_by` is script-api-core's `attachedStopHeldBy`, which
+carries each venue's reason; the `venues` and `web.attachedStopVenues` parity families fail if a copy differs.
+The reason is the venue's only where the same order goes through once those stops could move. The web applies it to a
+send no row shows yet as well, and to an order with the trader's own stop; both rest on the unported parts below.
+
 **Nothing calls `decide_enforced_risk_opening` yet.** Not ported, because they rest on the web page's own memory or I/O and no host of this crate sends openings:
 deciding on the stop where it rests after a failed move (`isStopMoveFailed`, `autoMoveStuck`), a first stop held
 back (`isFirstStopHeldBack`), the page's sends that no row shows yet (`isAutoStopSend`), an order with the
