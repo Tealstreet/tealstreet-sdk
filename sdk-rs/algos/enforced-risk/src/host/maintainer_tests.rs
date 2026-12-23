@@ -333,6 +333,8 @@ fn a_new_trade_never_waits_out_the_last_ones_failed_moves() {
                 true,
                 true,
                 true,
+                false,
+                &|_, _| false,
                 world.now,
             );
             let events = world.maintainer.take_events();
@@ -2242,6 +2244,8 @@ fn a_symbol_left_with_nothing_ends_its_window_and_is_forgotten() {
             true,
             complete,
             true,
+            false,
+            &|_, _| false,
             world.now + 1_000.0,
         );
         world.events.extend(world.maintainer.take_events());

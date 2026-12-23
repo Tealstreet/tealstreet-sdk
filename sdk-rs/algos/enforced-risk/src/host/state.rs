@@ -94,11 +94,15 @@ const NO_LEGACY_ADOPTION_VENUES: [&str; 7] = [
     "woofi", "kodiakfi", "mode", "what", "woo", "blofin", "bitunix",
 ];
 
-/// TS: AutoStopTradeState (`undefined` is `None` at the call).
+/// TS: AutoStopTradeState (`undefined` is `None` at the call: nothing known, the record stays).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AutoStopTradeState {
     Open,
     Resting,
+    /// Entries work and no position shows, but the side is not proven flat.
+    RestingUnproven,
+    /// Nothing works and no position shows, but the side is not proven flat.
+    IdleUnproven,
     Flat,
 }
 
@@ -1936,8 +1940,9 @@ impl AutoStopState {
         }
     }
 
-    /// TS: noteAutoStopTrade. Freeze the side's max loss when it opens, forget it when flat.
-    /// TS default: `renew` false.
+    /// TS: noteAutoStopTrade. Freeze the side's max loss when it opens, forget it when flat. On a side
+    /// not proven flat an open trade's record is never touched: its position may only be missing from
+    /// the list (TEAL-633). TS default: `renew` false.
     #[allow(clippy::too_many_arguments)]
     pub fn note_auto_stop_trade(
         &mut self,
@@ -1950,7 +1955,10 @@ impl AutoStopState {
         renew: bool,
     ) {
         let Some(state) = state else { return };
-        if state == AutoStopTradeState::Flat {
+        let resting_record = self.is_resting_record(account, symbol, side);
+        if state == AutoStopTradeState::Flat
+            || (state == AutoStopTradeState::IdleUnproven && resting_record)
+        {
             if self
                 .frozen_side(account, symbol, side)
                 .is_some_and(js_truthy)
@@ -1959,9 +1967,14 @@ impl AutoStopState {
             }
             return;
         }
-        let resting = state == AutoStopTradeState::Resting;
+        if state == AutoStopTradeState::IdleUnproven {
+            return;
+        }
+        let resting = state != AutoStopTradeState::Open;
         let held = frozen_max_loss_for(Some(&self.frozen), account, symbol, side, current);
-        let resting_record = self.is_resting_record(account, symbol, side);
+        if state == AutoStopTradeState::RestingUnproven && held.is_some() && !resting_record {
+            return;
+        }
         if held.is_some() && resting_record == resting && !renew {
             return;
         }
@@ -1984,25 +1997,33 @@ impl AutoStopState {
         self.patch_frozen(account, symbol, side, Some(Value::Object(record)));
     }
 
-    /// TS: forgetFrozenMaxLossBeyond.
-    pub fn forget_frozen_max_loss_beyond(&mut self, account: &str, live: &BTreeSet<String>) {
+    /// TS: forgetFrozenMaxLossBeyond. `keeps` names a side whose record stays: an opening on its way.
+    /// Unless positions are proven complete only resting records go: an open trade may just not show.
+    pub fn forget_frozen_max_loss_beyond(
+        &mut self,
+        account: &str,
+        live: &BTreeSet<String>,
+        positions_proven: bool,
+        keeps: &dyn Fn(&str, PositionSide) -> bool,
+    ) {
         let Some(row) = object(object(Some(&self.frozen)).and_then(|all| all.get(account))) else {
             return;
         };
-        if row.keys().all(|symbol| live.contains(symbol)) {
-            return;
-        }
-        let kept: Map<String, Value> = row
-            .iter()
-            .filter(|(symbol, _)| live.contains(*symbol))
-            .map(|(symbol, value)| (symbol.clone(), value.clone()))
+        let beyond: Vec<String> = row
+            .keys()
+            .filter(|symbol| !live.contains(*symbol))
+            .cloned()
             .collect();
-        let mut all = self.frozen.as_object().cloned().unwrap_or_default();
-        all.remove(account);
-        if !kept.is_empty() {
-            all.insert(account.to_owned(), Value::Object(kept));
+        for symbol in beyond {
+            for side in [PositionSide::Long, PositionSide::Short] {
+                if self.frozen_side(account, &symbol, side).is_some()
+                    && (positions_proven || self.is_resting_record(account, &symbol, side))
+                    && !keeps(&symbol, side)
+                {
+                    self.patch_frozen(account, &symbol, side, None);
+                }
+            }
         }
-        self.frozen = Value::Object(all);
     }
 
     /// TS: forgetFrozenMaxLoss.
