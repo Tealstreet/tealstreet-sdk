@@ -157,10 +157,27 @@ impl Backpack {
     pub(crate) fn repairs_is_empty(&self) -> bool {
         self.repairs.grants.is_empty() && self.repairs.active.is_empty()
     }
+    /// A receipt only mints a repair for an order without one, or retires one whose order has
+    /// gone. Issuing it withdraws the read's answer, so a repair that just waits asks for none.
+    pub(crate) fn repairs_need_receipt(
+        &self,
+        cx: &Cx<'_, Pending>,
+        candidates: &[Repair],
+        complete: bool,
+    ) -> bool {
+        let held = |id: &str| self.repairs.grants.iter().any(|g| g.subject.key == id);
+        (self.repair_primary().is_ok() && candidates.iter().any(|new| !held(&new.old_id)))
+            || (complete
+                && self
+                    .repairs
+                    .grants
+                    .iter()
+                    .any(|grant| cx.store.order(&grant.subject.key).is_none()))
+    }
     pub(crate) fn repair_snapshot(
         &mut self,
         cx: &mut Cx<'_, Pending>,
-        receipt: &SnapshotReceipt,
+        receipt: Option<&SnapshotReceipt>,
         generation: u64,
         candidates: Vec<Repair>,
         observations: Vec<Observation>,
@@ -172,13 +189,14 @@ impl Backpack {
                     .retire_repair_subject(&grant.entitlement, &grant.subject.key, Retire::Terminal)
                     .is_ok();
             let absent = complete
-                && cx
-                    .retire_repair_subject(
+                && receipt.is_some_and(|receipt| {
+                    cx.retire_repair_subject(
                         &grant.entitlement,
                         &grant.subject.key,
                         Retire::CompleteRead(receipt),
                     )
-                    .is_ok();
+                    .is_ok()
+                });
             !terminal && !absent
         });
         for grant in &mut self.repairs.grants {
@@ -214,6 +232,9 @@ impl Backpack {
                 self.repair_local_refusal(cx, reason);
                 return;
             }
+        };
+        let Some(receipt) = receipt else {
+            return;
         };
         for mut candidate in candidates {
             candidate.observe_snapshot(&observations);

@@ -262,6 +262,6 @@ answer while the read was out leaves it without a cover; an overtaken refresh re
 one second.
 
 A read that proposes or settles a trigger repair commits its cover first, so uncertain-order holds
-lift while a repair waits. The repair commit then withdraws the causal token, so a causal ask made
-meanwhile stays unanswered until a read with no repair pending. An uncertain write starts no extra
-read, as before.
+lift meanwhile. Only a read that starts a repair, or retires one whose order has gone, then withdraws
+its causal token, and the next read answers the ask. A repair that just waits for its order withdraws
+nothing. An uncertain write starts no extra read, as before.

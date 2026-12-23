@@ -892,19 +892,29 @@ impl Backpack {
                         return Ok(());
                     }
                     // The rows are published; this commit only issues the repair receipt.
-                    let accepted =
-                        cx.commit_repair_snapshot(read.context(), [token], None, <[Order]>::to_vec);
-                    if let Some(receipt) = accepted {
-                        self.repair_snapshot(
-                            cx,
-                            &receipt,
-                            read.context().leg(),
-                            native_repairs,
-                            observations,
-                            complete,
+                    let receipt = if self.repairs_need_receipt(cx, &native_repairs, complete) {
+                        let issued = cx.commit_repair_snapshot(
+                            read.context(),
+                            [token],
+                            None,
+                            <[Order]>::to_vec,
                         );
-                        repairs = true;
-                    }
+                        if issued.is_none() {
+                            return Ok(());
+                        }
+                        issued
+                    } else {
+                        None
+                    };
+                    self.repair_snapshot(
+                        cx,
+                        receipt.as_ref(),
+                        read.context().leg(),
+                        native_repairs,
+                        observations,
+                        complete,
+                    );
+                    repairs = true;
                 }
             }
             Ok::<(), String>(())
