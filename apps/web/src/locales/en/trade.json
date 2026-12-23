@@ -2848,6 +2848,7 @@
     "delegated-mode-released-action": "Use on this phone (Delegated)",
     "delegated-mode-released-sending": "Reconnecting…",
     "delegated-mode-released-unavailable": "This account isn't connected on this phone, so nothing was sent.",
+    "cosigned-needs-browser": "Your Hosted Server is set to Cosigned, which only works in a browser. To trade here, switch it to Delegated on the web.",
     "delegated-signing-reason-unknown": "This account couldn't connect.",
     "delegated-signing-resident-mode": "Currently connected in {{mode}} mode.",
     "delegated-signing-retry": "Retrying automatically.",
