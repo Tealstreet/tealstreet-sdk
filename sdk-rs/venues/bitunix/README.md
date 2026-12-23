@@ -65,14 +65,11 @@ orders are still loading"; otherwise it says "isn’t among your open orders". B
 does not answer `CancelOrdersWithSymbols`, so the engine refuses it before it reaches
 the venue.
 
-## Causal open-orders read (TEAL-1006)
+## No causal open-orders read (TEAL-1006)
 
-`refreshes_orders` is true: a refresh ask sends
-[`get_pending_orders`](https://openapidoc.bitunix.com/doc/trade/get_pending_orders.html) and
-[`get_pending_tp_sl_order`](https://openapidoc.bitunix.com/doc/tp_sl/get_pending_tp_sl_order.html)
-together, holds whichever answers first and commits both as one account cover, dated from the
-earlier release. Ordinary polls still commit each list alone and prove nothing. Both endpoints
-document a default of 10 rows and a maximum of 100, so the ask sends `limit=100`, and a list that
-comes back with 100 rows may be cut and never covers. A failed list, a row that does not map, or an
-order change while the pair was out also leaves it without one; the list that did arrive publishes
-as before. Ordinary polls send no limit, so they see at most the documented 10 rows.
+`refreshes_orders` stays false. [`get_pending_orders`](https://www.bitunix.com/api-docs/futures/trade/get_pending_orders.html)
+and [`get_pending_tp_sl_order`](https://www.bitunix.com/api-docs/futures/tp_sl/get_pending_tp_sl_order.html)
+return at most 100 rows and page only by `skip`. The TP/SL list has no cursor, total or stated
+order, so nothing shows that it held still between two pages, and one symbol can hold more than
+100 orders. Such an account would never get a cover, and an uncertain-order hold would then last
+until a reload. Both lists default to 10 rows, and the account polls send no `limit`.

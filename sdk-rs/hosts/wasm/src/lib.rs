@@ -2913,7 +2913,6 @@ mod tests {
                         "bitgetinverse",
                         "bitgetusdc",
                         "bitrue",
-                        "bitunix",
                         "blofin",
                         "bybit",
                         "bybitdemo",

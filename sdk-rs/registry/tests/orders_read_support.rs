@@ -19,7 +19,6 @@ const COVERS: &[&str] = &[
     "bitgetinverse",
     "bitgetusdc",
     "bitrue",
-    "bitunix",
     "blofin",
     "bybit",
     "bybitdemo",
@@ -43,6 +42,7 @@ const COVERS: &[&str] = &[
 const ASK_ONLY: &[&str] = &["txflow"];
 /// Refuse the ask `Unsupported`.
 const UNSUPPORTED: &[&str] = &[
+    "bitunix",
     "hyrotrader",
     "coinbase",
     "coinbasespot",

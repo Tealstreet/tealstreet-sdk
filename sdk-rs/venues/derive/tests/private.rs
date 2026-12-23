@@ -410,3 +410,22 @@ fn an_order_placed_after_the_pair_went_out_is_covered_only_by_the_next_pair() {
     h.reply("/private/get_trigger_orders", NO_STOPS);
     assert!(covered(&mut h));
 }
+/// The cover speaks only for carried markets; a row naming none might be on a carried one.
+#[test]
+fn an_uncarried_market_leaves_the_carried_ones_covered_and_an_unnamed_one_does_not() {
+    for (name, proves) in [
+        ("DOGE-PERP", true),
+        ("ETH-20261225-2000-C", true),
+        ("", false),
+    ] {
+        let mut h = asked();
+        h.reply("/private/get_subaccount", &snapshot(ORDER, ""));
+        h.reply(
+            "/private/get_trigger_orders",
+            &STOP.replace("ETH-PERP", name),
+        );
+        assert_eq!(covered(&mut h), proves, "{name}");
+        assert!(h.e.store().order("o-1").is_some());
+        assert!(h.e.store().order("t-1").is_none(), "never claimed");
+    }
+}

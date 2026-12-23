@@ -729,7 +729,7 @@
     "freshPositions": true,
     "nukeAccountCancel": false,
     "symbolCancelMissesUnseen": false,
-    "orderReadCovers": true,
+    "orderReadCovers": false,
     "enforcesReduceOnly": false,
     "reduceOnlyMarket": true,
     "startup": true,

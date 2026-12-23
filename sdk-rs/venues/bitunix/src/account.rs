@@ -10,7 +10,6 @@ use safe_cex_engine::execution::{Arithmetic, Cursor, ExecutionRounding};
 use safe_cex_engine::history::BackgroundCoverage;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
-use safe_cex_engine::order_read_cover::{OrderReadMark, OrderReadScope};
 use safe_cex_engine::request_context::plan::{CallAuth, CallTerms, RetryWindow, SerialCall, Slot};
 use safe_cex_engine::request_context::{
     Context, Operation, Plan, Policy, Preflight, RetryPolicy, Scope,
@@ -101,10 +100,6 @@ pub struct Read {
     pub native: Vec<(String, NativeOrder)>,
     pub invalid: bool,
     pub baselines: Vec<(String, (f64, f64))>,
-    /// Rows the venue listed, readable or not.
-    pub order_listed: usize,
-    /// Markets of listed rows this client did not take.
-    pub order_dropped: Vec<String>,
     /// A Primary order snapshot after an uncertain write.
     pub reconcile: bool,
     /// `order_read_epoch` at dispatch: a release clears only marks it saw.
@@ -211,23 +206,8 @@ pub struct OrderReadProgress {
     newer: RowAdmission<String>,
     rejected: RowAdmission<String>,
 }
-/// Both lists together are the whole account; stops live only in the second.
-const ORDERS_READ: OrderReadScope<'static> = OrderReadScope::Account {
-    key: "orders",
-    account: &["orders"],
-};
-/// Bitunix lists 10 rows unless asked for more; a full page may leave some out.
-const COVER_ROWS: usize = 100;
-/// The two reads one refresh ask sent: committed together, or neither proves a cover.
-pub struct CoverPair {
-    serials: [u64; 2],
-    held: [Option<(Read, OrderReadMark)>; 2],
-}
 #[derive(Default)]
 pub struct AccountState {
-    /// Set while a refresh ask issues its two reads.
-    pub covering: bool,
-    pub cover: Option<CoverPair>,
     /// A startup read already met one 10007; legacy re-signs once, so the next is final.
     pub signature_retried: bool,
     pub(crate) recovery: crate::recovery::State,
@@ -685,7 +665,6 @@ impl BitunixFutures {
             if after.is_none()
                 && let Some(progress) = self.account.order_reads[slot].as_mut()
                 && cx.now < progress.issued + ORDER_STALL_MS
-                && !self.account.covering
                 && (progress.owed || !self.account.reconcile)
             {
                 progress.dirty = true;
@@ -694,8 +673,6 @@ impl BitunixFutures {
             if let Some(progress) = self.account.order_reads[slot].take() {
                 cx.clear_timer(progress.timer);
             }
-            // A newer read of either list ends the pair; what it holds still publishes.
-            self.release_cover(cx);
         }
         let path = match axis {
             Axis::Balance => ACCOUNT,
@@ -705,8 +682,6 @@ impl BitunixFutures {
         };
         let params = if axis == Axis::Balance {
             Params::default().str("marginCoin", "USDT")
-        } else if self.account.covering {
-            Params::default().str("limit", &COVER_ROWS.to_string())
         } else {
             Params::default()
         };
@@ -737,8 +712,6 @@ impl BitunixFutures {
             order_rejected: Default::default(),
             order_accepted: HashSet::new(),
             order_newer: Default::default(),
-            order_listed: 0,
-            order_dropped: vec![],
             native: vec![],
             invalid: false,
             baselines: vec![],
@@ -764,21 +737,6 @@ impl BitunixFutures {
             self.account.timers[1] = Some(cx.set_timer(POSITION_STALL_MS));
         }
         self.signed_request(cx, path, params, Pending::Private(read));
-    }
-    /// After a refresh ask issued both reads: join them, unless either was not sent.
-    pub(crate) fn begin_cover(&mut self) {
-        let serials = [self.account.serials[2], self.account.serials[3]];
-        let sent = |slot: usize| {
-            self.account.order_reads[slot]
-                .as_ref()
-                .is_some_and(|read| read.serial == serials[slot])
-        };
-        if sent(0) && sent(1) {
-            self.account.cover = Some(CoverPair {
-                serials,
-                held: [None, None],
-            });
-        }
     }
     /// `readPositions`: wait on the next read. One already out may predate the
     /// close, so it is followed by a new read and never answers.
@@ -975,13 +933,7 @@ impl BitunixFutures {
             coverage.reject(raw.clone());
             overflow |= !previous && coverage.overflowed();
         }
-        let held = self
-            .account
-            .cover
-            .as_mut()
-            .and_then(|pair| pair.held[slot].as_mut())
-            .map(|(read, _)| read);
-        if let Some(read) = self.account.initial_orders[slot].as_mut().or(held) {
+        if let Some(read) = self.account.initial_orders[slot].as_mut() {
             let coverage = if newer {
                 &mut read.order_newer
             } else {
@@ -1101,7 +1053,6 @@ impl BitunixFutures {
         false
     }
     pub(crate) fn account_item(&mut self, cx: &mut Cx<'_, Pending>, read: &mut Read, item: &str) {
-        read.order_listed += usize::from(read.axis.order_slot().is_some());
         let result = match read.axis {
             Axis::Positions => serde_json::from_str::<PositionRow<'_>>(item).map(|p| {
                 if p.symbol.is_empty() || !p.has_quantity() {
@@ -1177,7 +1128,6 @@ impl BitunixFutures {
                 }
                 read.order_accepted.insert(o.order_id.to_string());
                 if self.account.terminal.contains_key(o.order_id.as_ref()) {
-                    read.order_dropped.push(o.symbol.to_string());
                     return;
                 }
                 if read.axis == Axis::Orders {
@@ -1195,9 +1145,6 @@ impl BitunixFutures {
                     ));
                 }
                 let (orders, native) = self.map_orders(cx, &o, read.axis == Axis::Tpsl, false);
-                if orders.is_empty() {
-                    read.order_dropped.push(o.symbol.to_string());
-                }
                 read.orders.extend(orders);
                 read.native.extend(native);
             }),
@@ -1276,9 +1223,6 @@ impl BitunixFutures {
                 self.account.fresh_positions.failed(cx, 0, serial, &error);
                 self.read_fresh_positions_again(cx, serial);
             }
-        }
-        if self.cover_slot(&read).is_some() {
-            self.release_cover(cx);
         }
         if let Some(command) = read.after {
             self.prepared(cx, command, false, None);
@@ -1368,9 +1312,6 @@ impl BitunixFutures {
             self.account.balance_answered = self.account.balance_answered.max(read.serial);
         }
         if !self.read_current(cx.store, &read) {
-            if self.cover_slot(&read).is_some() {
-                self.release_cover(cx);
-            }
             self.debounce(cx, read.axis);
             return;
         }
@@ -1553,89 +1494,8 @@ impl BitunixFutures {
                 self.read_axis(cx, Axis::Tpsl);
                 self.read_fresh_positions_again(cx, serial);
             }
-            Axis::Orders | Axis::Tpsl => match self.cover_slot(&read) {
-                Some(slot) => self.hold_cover(cx, slot, read),
-                None => self.commit_orders(cx, read),
-            },
-        }
-    }
-    /// Which half of the outstanding pair this read is.
-    fn cover_slot(&self, read: &Read) -> Option<usize> {
-        let slot = read.axis.order_slot()?;
-        let pair = self.account.cover.as_ref()?;
-        (pair.serials[slot] == read.serial).then_some(slot)
-    }
-    /// The pair ended early: each held list commits alone, proving no cover.
-    fn release_cover(&mut self, cx: &mut Cx<'_, Pending>) {
-        let held = self.account.cover.take().map(|pair| pair.held);
-        for (read, _) in held.into_iter().flatten().flatten() {
-            self.commit_orders(cx, read);
-        }
-    }
-    fn hold_cover(&mut self, cx: &mut Cx<'_, Pending>, slot: usize, read: Read) {
-        let (Some(pair), Some(mark)) = (self.account.cover.as_mut(), cx.order_read_mark()) else {
-            return self.commit_orders(cx, read);
-        };
-        pair.held[slot] = Some((read, mark));
-        let ([Some((regular, _)), Some((tpsl, _))], Some(mark)) = (
-            &pair.held,
-            pair.held
-                .iter()
-                .flatten()
-                .map(|(_, mark)| *mark)
-                .reduce(OrderReadMark::earliest),
-        ) else {
-            return;
-        };
-        let halves = [regular, tpsl];
-        let mut unproven: Vec<String> = halves
-            .iter()
-            .flat_map(|read| {
-                read.order_rejected
-                    .unproven()
-                    .iter()
-                    .chain(&read.order_dropped)
-            })
-            .cloned()
-            .collect();
-        if halves.iter().any(|read| {
-            read.order_listed >= COVER_ROWS
-                || read.order_newer.any()
-                || read.generation != self.account.generations[2]
-        }) {
-            unproven.push(String::new());
-        }
-        let current = halves.iter().all(|read| read.orders_current(cx.store))
-            && cx
-                .orders_read_refusals_from(mark, ORDERS_READ, |_| true, &[])
-                .is_some_and(|refused| refused.is_empty());
-        if !current {
-            self.release_cover(cx);
-            // Refused, and says so: the engine asks once more instead of waiting this one out.
-            let _ = cx.commit_orders_read_from(mark, ORDERS_READ, |_| true, vec![], &unproven);
-            return;
-        }
-        let Some(CoverPair {
-            held: [Some((regular, _)), Some((tpsl, _))],
-            ..
-        }) = self.account.cover.take()
-        else {
-            return;
-        };
-        let paid = [&regular, &tpsl].map(|read| {
-            let mut unproven = read.order_rejected.unproven().to_vec();
-            if read.order_newer.overflowed() {
-                unproven.push(String::new());
-            }
-            (read.reconcile, read.serial, read.epoch, unproven)
-        });
-        let rows = self.apply_orders_snapshot(cx.store.orders(), regular);
-        let rows = self.apply_orders_snapshot(&rows, tpsl);
-        let _ = cx.commit_orders_read_from(mark, ORDERS_READ, |_| true, rows, &unproven);
-        self.prune_lost_protection_ids(cx.store);
-        for (slot, (reconcile, serial, epoch, unproven)) in paid.into_iter().enumerate() {
-            if reconcile {
-                self.order_debt_paid(cx, slot, serial, epoch, unproven);
+            Axis::Orders | Axis::Tpsl => {
+                self.commit_orders(cx, read);
             }
         }
     }
@@ -1667,22 +1527,10 @@ impl BitunixFutures {
             return;
         }
         self.prune_lost_protection_ids(cx.store);
-        if reconcile {
-            self.order_debt_paid(cx, slot, serial, epoch, unproven);
-        }
-    }
-    /// A slot counts only when its own clean snapshot pays the debt. The
-    /// release reports from the earlier slot's dispatch epoch, so a mark
-    /// made after either census began survives it.
-    fn order_debt_paid(
-        &mut self,
-        cx: &mut Cx<'_, Pending>,
-        slot: usize,
-        serial: u64,
-        epoch: u64,
-        unproven: Vec<String>,
-    ) {
-        if self.account.owed[slot].is_some_and(|owed| serial >= owed) {
+        // A slot counts only when its own clean snapshot pays the debt. The
+        // release reports from the earlier slot's dispatch epoch, so a mark
+        // made after either census began survives it.
+        if reconcile && self.account.owed[slot].is_some_and(|owed| serial >= owed) {
             self.account.owed[slot] = None;
             self.account.paid[slot] = Some(epoch);
             self.account.paid_unproven.extend(unproven);

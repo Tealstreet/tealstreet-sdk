@@ -231,8 +231,9 @@ Writes run one at a time through an engine serial plan, in `src/trading.rs`.
   - Untriggered orders are not in `open_orders`, so each snapshot also reads
     `private/get_trigger_orders`; both lists commit together.
     The pair commits one account read cover, dated from `get_subaccount`'s release
-    (TEAL-1006). A failed list, a perp row that does not map, or an order change or write
-    answered while the pair was out proves none; an overtaken pair is read again at once.
+    (TEAL-1006). A failed list, a carried row that does not map, a row naming no market, or an
+    order change or write answered while the pair was out proves none. An order on a market the
+    client does not carry, such as an option, is skipped and never claimed as absent; an overtaken pair is read again at once.
   - They cancel through `private/cancel_trigger_order {order_id, subaccount_id}`.
     Cancel-by-symbol also cancels each stored trigger on that symbol after
     `cancel_by_instrument`, because one left behind can still fire.

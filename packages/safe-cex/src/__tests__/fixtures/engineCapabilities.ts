@@ -154,7 +154,6 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
       'bitgetinverse',
       'bitgetusdc',
       'bitrue',
-      'bitunix',
       'blofin',
       'bybit',
       'bybitdemo',

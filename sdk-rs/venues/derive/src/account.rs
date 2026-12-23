@@ -954,7 +954,7 @@ impl Derive {
         }
     }
 
-    /// The open orders of one list; a perp row that is not one leaves its market unproven.
+    /// The open orders of one list; a carried row that is not one leaves its market unproven.
     fn open_rows(
         &self,
         cx: &Cx<'_, Pending>,
@@ -966,13 +966,14 @@ impl Derive {
                 let order = self
                     .order_row(cx, row)
                     .filter(|order| order.status == OrderStatus::Open);
-                // Options are not ported, so an option order says nothing about a perp.
-                if order.is_none() && row.instrument_name.ends_with("-PERP") {
-                    unproven.push(
-                        cx.store
-                            .market_by_id(&row.instrument_name)
-                            .map_or_else(String::new, |market| market.symbol.clone()),
-                    );
+                if order.is_none() {
+                    // The cover never speaks for a market this client does not carry, such as
+                    // an option; a row naming no market might be on a carried one.
+                    match cx.store.market_by_id(&row.instrument_name) {
+                        Some(market) => unproven.push(market.symbol.clone()),
+                        None if row.instrument_name.is_empty() => unproven.push(String::new()),
+                        None => {}
+                    }
                 }
                 order
             })

@@ -545,10 +545,6 @@ impl Venue for BitunixFutures {
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
         self.reconcile_trading(cx);
     }
-    // A refresh ask's two reads commit one cover (`CoverPair`).
-    fn refreshes_orders(&self) -> bool {
-        true
-    }
     fn account_auth_outcome(
         &self,
         pending: &Pending,
@@ -626,7 +622,6 @@ impl Venue for BitunixFutures {
             position_history: safe_cex_engine::PositionHistory::Bitunix,
             closed_position_format: safe_cex_engine::ClosedPositionFormat::Bitunix,
             fresh_positions: true,
-            order_read_covers: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -1210,8 +1205,6 @@ mod startup_cause_tests {
 
     fn pending(axis: account::Axis, after: Option<u32>) -> Pending {
         Pending::Private(account::Read {
-            order_listed: 0,
-            order_dropped: vec![],
             custody: None,
             axis,
             after,
