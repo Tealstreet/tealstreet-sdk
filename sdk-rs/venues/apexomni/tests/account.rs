@@ -1652,3 +1652,126 @@ fn malformed_account_position_population_revokes_completeness() {
     );
     assert!(!e.store().positions_complete());
 }
+
+const READ_TOKEN: &str = "01234567-89ab-4def-8123-456789abcdef-000000000001";
+const COVER_STOP: &str = r#"{"id":"stop","symbol":"BTC-USDT","status":"UNTRIGGERED","type":"STOP_MARKET","side":"SELL","size":"1","price":"80","triggerPrice":"85","triggerPriceType":"MARKET"}"#;
+
+/// Asks for a causal read of BTCUSDT and returns the requests out afterwards.
+fn ask_for_cover(e: &mut TestEngine, now: f64) -> Vec<HttpRequest> {
+    e.handle(
+        now,
+        Event::Command(Command::Venue {
+            command: 900,
+            action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+                symbols: Some(vec!["BTCUSDT".into()]),
+                token: READ_TOKEN.into(),
+            },
+        }),
+    );
+    requests(e, now)
+}
+fn orders_request(requests: Vec<HttpRequest>) -> HttpRequest {
+    requests
+        .into_iter()
+        .find(|r| r.url.ends_with("/v3/open-orders"))
+        .expect("an open-orders read")
+}
+fn covered(e: &mut TestEngine, now: f64) -> bool {
+    use safe_cex_engine::wire::{section, sections};
+    sections(e.snapshot_frame(now)).any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+}
+
+/// One `/v3/open-orders` answer lists resting and `UNTRIGGERED` orders alike.
+#[test]
+fn a_complete_orders_read_with_its_stops_answers_a_causal_ask() {
+    let (mut e, _) = ready();
+    assert!(!covered(&mut e, 40.0));
+    let read = orders_request(ask_for_cover(&mut e, 50.0));
+    assert!(!covered(&mut e, 50.0), "nothing answered yet");
+    let body = ORDERS.replace("}]}", &format!("}},{COVER_STOP}]}}"));
+    response(&mut e, &read, 60.0, &body);
+    assert!(covered(&mut e, 60.0));
+    assert_eq!(e.store().order("stop").unwrap().kind, OrderType::StopLoss);
+    assert!(e.store().order("parent").is_some());
+}
+
+#[test]
+fn a_read_released_before_the_ask_does_not_answer_it() {
+    let (mut e, _, http) = seeded();
+    let asked = ask_for_cover(&mut e, 20.0);
+    assert!(!asked.iter().any(|r| r.url.ends_with("/v3/open-orders")));
+    for r in http {
+        let body = if r.url.ends_with("/v3/account") {
+            ACCOUNT
+        } else {
+            ORDERS
+        };
+        response(&mut e, &r, 30.0, body);
+    }
+    assert!(e.store().loaded().orders);
+    assert!(!covered(&mut e, 30.0));
+    let read = orders_request(requests(&mut e, 30.0));
+    response(&mut e, &read, 40.0, ORDERS);
+    assert!(covered(&mut e, 40.0));
+}
+
+#[test]
+fn a_failed_or_partly_unreadable_orders_read_never_covers() {
+    let unreadable = ORDERS.replace(
+        "}]}",
+        &format!(
+            "}},{}]}}",
+            COVER_STOP.replace("UNTRIGGERED", "NOT_A_STATUS")
+        ),
+    );
+    for body in [
+        r#"{"code":3,"msg":"unavailable"}"#,
+        r#"{"code":0,"data":{}}"#,
+        unreadable.as_str(),
+    ] {
+        let (mut e, _) = ready();
+        let read = orders_request(ask_for_cover(&mut e, 50.0));
+        response(&mut e, &read, 60.0, body);
+        assert!(!covered(&mut e, 60.0), "{body}");
+    }
+}
+
+#[test]
+fn an_order_placed_after_the_read_started_leaves_it_without_a_cover() {
+    let (mut e, socket) = ready();
+    let read = orders_request(ask_for_cover(&mut e, 50.0));
+    ws(
+        &mut e,
+        socket,
+        55.0,
+        &frame("delta", &format!(r#"{{"orders":[{COVER_STOP}]}}"#)),
+    );
+    assert!(e.store().order("stop").is_some());
+    response(&mut e, &read, 60.0, ORDERS);
+    assert!(!covered(&mut e, 60.0));
+    assert!(e.store().order("stop").is_some(), "the new stop stays");
+}
+
+/// The snapshot publishes on its last reply, but its orders are as old as their own release.
+#[test]
+fn a_snapshot_published_by_its_positions_covers_from_the_orders_release() {
+    let (mut e, socket, http) = seeded();
+    e.handle(20.0, Event::WsOpened { socket });
+    e.prepared(20.0).for_each(drop);
+    let (orders, account): (Vec<_>, Vec<_>) = http
+        .into_iter()
+        .partition(|r| r.url.ends_with("/v3/open-orders"));
+    response(&mut e, &orders[0], 30.0, ORDERS);
+    ws(
+        &mut e,
+        socket,
+        35.0,
+        &frame("delta", &format!(r#"{{"orders":[{COVER_STOP}]}}"#)),
+    );
+    response(&mut e, &account[0], 40.0, ACCOUNT);
+    assert!(e.store().loaded().orders);
+    assert!(
+        e.store().order("stop").is_some(),
+        "the stop the list could not hold stays"
+    );
+}
