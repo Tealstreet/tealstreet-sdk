@@ -250,23 +250,12 @@ pub(crate) fn rpc_error(error: &RpcError, what: &str) -> VenueError {
 /// `"data": "Retry after 3120 ms"`, or a plain HTTP 429.
 /// https://docs.derive.xyz/reference/rate-limits
 fn rate_limit(response: &Response<'_>) -> Option<f64> {
-    #[derive(Deserialize)]
-    struct Refusal {
-        error: Limit,
-    }
-    #[derive(Deserialize)]
-    struct Limit {
-        code: i64,
-        #[serde(default)]
-        data: serde_json::Value,
-    }
-    let refusal = serde_json::from_str::<Refusal>(response.body)
-        .ok()
-        .filter(|refusal| (-32_099..=-32_000).contains(&refusal.error.code));
+    let refusal = crate::trading::reply_error(response.body)
+        .filter(|error| (-32_099..=-32_000).contains(&error.code));
     let Some(refusal) = refusal else {
         return Some(rate_limit_pause_ms(response, REFRESH_MS)).filter(|pause| *pause > 0.);
     };
-    let asked = refusal.error.data.as_str().and_then(|data| {
+    let asked = refusal.text().and_then(|data| {
         let ms = data.strip_prefix("Retry after ")?.strip_suffix(" ms")?;
         ms.parse::<f64>().ok()
     });
