@@ -44,6 +44,8 @@ use crate::{auto_stop_opening, auto_stop_price, read_enforced_risk_budget};
 pub const LOOSEN_HOLD_MS: f64 = 15_000.0;
 /// TS: ORDERS_WAIT_MS. How long an out-of-date order list is waited for before it is all there is.
 pub const ORDERS_WAIT_MS: f64 = 15_000.0;
+/// TS: ORDERS_WAIT_STEADY_MS. A connection up this long before it drops starts that wait over.
+const ORDERS_WAIT_STEADY_MS: f64 = 60_000.0;
 /// TS: OWN_WRITE_MS.
 pub const OWN_WRITE_MS: f64 = 30_000.0;
 /// TS: WHOLE_PENDING_MS.
@@ -71,8 +73,8 @@ pub const REPLACE_CANCEL_RETRY_MS: f64 = 1_000.0;
 
 /// TS: UNSEEN_STOP_LOOK_MS. How soon a side growing by a part looks again for one sent before.
 pub const PART_LOOK_MS: f64 = 1_000.0;
-/// TS: UNSEEN_STOP_READ_MS. How long a stop sent and not seen since is looked for (TEAL-865).
-pub const UNSEEN_STOP_MS: f64 = 30_000.0;
+/// TS: UNSEEN_STOP_READ_MS.
+const UNSEEN_STOP_READ_MS: f64 = 30_000.0;
 
 /// TS: `market.limits.amount`, in the order's amount unit; 0 is no limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -280,6 +282,8 @@ impl SidePlan {
 struct Backoff {
     delay: f64,
     retry_at: f64,
+    /// Refused with the private connection down, so it says nothing about the stop itself.
+    offline: bool,
     said: Option<RuntimeMessage>,
 }
 
@@ -291,6 +295,44 @@ struct ReplaceRetry {
     /// The last pass still needed a replacement, so its warning stays.
     wanted: bool,
     message: Param,
+}
+
+/// An account's private connection: whether it is up, and how often it closed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Connection {
+    pub connected: bool,
+    pub closes: u64,
+}
+
+/// TS: StaleOrders. The time an out-of-date order list has been waited for, with the private
+/// connection up and down counted apart.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StaleOrders {
+    connection: Connection,
+    /// When the connection last came back, or dropped.
+    changed_at: f64,
+    seen_at: f64,
+    up: f64,
+    down: f64,
+    /// An outage started the counts over, and the connection has not been steady since.
+    restarted: bool,
+}
+
+impl StaleOrders {
+    fn waited(&self) -> f64 {
+        if self.connection.connected {
+            self.up
+        } else {
+            self.down
+        }
+    }
+}
+
+/// TS: an `unseenStops` entry. A side stop sent, perhaps taken by the venue, and not seen since.
+#[derive(Clone, Debug, PartialEq)]
+struct UnseenStop {
+    ids: Vec<String>,
+    sent_at: f64,
 }
 
 /// Which backoff the write a pass just had refused began.
@@ -374,9 +416,11 @@ pub struct MaintainerState {
     leftover_retry: BTreeMap<String, (f64, f64)>,
     awaiting_frame: BTreeMap<String, BTreeSet<String>>,
     stop_awaiting_frame: BTreeMap<String, SentStop>,
-    /// TS: unseenStops. The ids of a side stop sent and not seen since, and when it was sent. Its row
-    /// may only be late, so a side growing by a part places none beside it meanwhile.
-    unseen_stops: BTreeMap<String, (Vec<String>, f64)>,
+    /// TS: unseenStops. No host here can ask for the orders read it looks with, so a new placement
+    /// never waits on it; it only keeps `stop_awaiting_frame` past `WHOLE_PENDING_MS`.
+    unseen_stops: BTreeMap<String, UnseenStop>,
+    /// Each account's private connection as last told ([`MaintainerState::note_connection`]).
+    connections: BTreeMap<String, Connection>,
     first_stop_refusals: BTreeMap<String, Backoff>,
     /// TS: partRefusals. A refused growth part backs off apart from the first stop, which a kept
     /// stop clears on every pass (WOO, TEAL-961).
@@ -395,7 +439,7 @@ pub struct MaintainerState {
     /// Sides whose stop the venue's engine may place again (Bitunix, WOO, BloFin, TEAL-939).
     shared_stops: BTreeMap<String, SharedStop>,
     /// Since when each account's order list has been seen out of date (TS `staleOrders`).
-    orders_stale_since: BTreeMap<String, f64>,
+    stale_orders: BTreeMap<String, StaleOrders>,
     events: Vec<Event>,
     /// TEAL-631: what has been recorded of each side.
     telemetry: AutoStopTelemetry,
@@ -691,6 +735,7 @@ pub fn plan_side(
     let book = state.with_frozen_max_loss(live, account, symbol, candidate_legs.is_none());
     state.note_own_attached_legs(account, view.exchange_name, orders, now);
     state.adopt_own_legs_after_fill(account, view.exchange_name, orders, now);
+    state.adopt_own_stops_placed_again(account, view.exchange_name, orders, now);
     state.adopt_legacy_auto_stops(account, view.exchange_name, orders, view.orders_loaded, now);
     let working: Vec<Rc<Order>> = orders.iter().filter(|o| is_working(o)).cloned().collect();
     let stops: Vec<Rc<Order>> = working
@@ -1224,8 +1269,17 @@ impl MaintainerState {
                 && order.last_update > hold.refused_at
         });
         // once a stop sent on "seen taken, then free" was refused, a view that keeps dropping the order is not
-        // believed: only a cancellation skips the backoff then (TEAL-995)
-        let refuted_left = self.blofin_slot_refuted_for(m, now);
+        // believed: only a cancellation skips the backoff then (TEAL-995), or a reconnect that ended the
+        // refusal's own (TS stopSlotHeld's `backingOff`, TEAL-1060)
+        let backing_off = self
+            .first_stop_refusals
+            .get(m)
+            .is_some_and(|refusal| refusal.retry_at > now);
+        let refuted_left = if backing_off {
+            self.blofin_slot_refuted_for(m, now)
+        } else {
+            0.0
+        };
         if !canceled && refuted_left > 0.0 {
             self.recheck_after(k, refuted_left);
             return true;
@@ -1319,6 +1373,7 @@ impl MaintainerState {
             Backoff {
                 delay,
                 retry_at,
+                offline: false,
                 said: None,
             },
         );
@@ -1365,6 +1420,51 @@ impl MaintainerState {
         }
     }
 
+    /// TS: noteConnection and retryOfflineRefusals. What was refused while `account`'s private
+    /// connection was down is tried again at the next pass, with no delay built up, once it is back
+    /// and the order list was read since. True when the host should run one. A host calls it whenever
+    /// it looks at the account: the wait on an out-of-date list only knows the changes it is told of.
+    pub fn note_connection(
+        &mut self,
+        account: &str,
+        connection: Connection,
+        orders_loaded: bool,
+        orders_stale: bool,
+        now: f64,
+    ) -> bool {
+        self.connections.insert(account.to_owned(), connection);
+        self.stale_orders_waited(account, orders_stale, now);
+        if !connection.connected || !orders_loaded || orders_stale {
+            return false;
+        }
+        let mut retry = false;
+        for (m, refusal) in self
+            .first_stop_refusals
+            .iter_mut()
+            .chain(&mut self.part_refusals)
+        {
+            if refusal.offline && m.split('\u{0}').nth(2) == Some(account) {
+                *refusal = Backoff {
+                    delay: WHOLE_PENDING_MS / 2.0,
+                    retry_at: 0.0,
+                    offline: false,
+                    said: refusal.said.take(),
+                };
+                retry = true;
+            }
+        }
+        retry
+    }
+
+    /// TS placeSideStop's `unseenStops.set`. A host whose stops arrive by id has its own hold.
+    fn note_unseen_stop(&mut self, k: &str, ids: &[String], now: f64) {
+        if !self.arrivals_by_id {
+            let (ids, sent_at) = (ids.to_vec(), now);
+            self.unseen_stops
+                .insert(k.to_owned(), UnseenStop { ids, sent_at });
+        }
+    }
+
     /// TS: settleFrameWaits. Drops the waits the store already answers; true while a side stop is
     /// still on its way to a frame.
     #[allow(clippy::too_many_arguments)]
@@ -1398,7 +1498,6 @@ impl MaintainerState {
             {
                 awaiting.remove("?");
             }
-            self.unseen_stops.remove(k); // such a host holds the side itself until its stop shows
             if !self.whole_pending(k, now) {
                 self.stop_awaiting_frame.remove(k);
             }
@@ -1426,10 +1525,10 @@ impl MaintainerState {
                 })
                 .cloned()
         });
-        if self.unseen_stops.get(k).is_some_and(|(ids, sent_at)| {
+        if self.unseen_stops.get(k).is_some_and(|unseen| {
             arrived.is_some()
-                || ids.iter().any(|id| in_store.contains(id.as_str()))
-                || now - sent_at >= UNSEEN_STOP_MS
+                || unseen.ids.iter().any(|id| in_store.contains(id.as_str()))
+                || now - unseen.sent_at >= UNSEEN_STOP_READ_MS
         }) {
             self.unseen_stops.remove(k);
         }
@@ -1443,6 +1542,7 @@ impl MaintainerState {
             }
         }
         let pending = self.whole_pending(k, now);
+        // kept while still looked for: a row with no id and no tag is known as ours by this alone
         if !pending && !self.unseen_stops.contains_key(k) {
             self.stop_awaiting_frame.remove(k);
         }
@@ -1551,6 +1651,7 @@ impl MaintainerState {
         if orders_read && positions_proven {
             self.blofin_stop_slot_holds.retain(|m, _| !gone(m, 2));
             self.blofin_stop_slot_retries.retain(|m, _| !gone(m, 2));
+            self.unseen_stops.retain(|k, _| !gone(k, 1));
             // a side seen open whose symbol now holds nothing: its trade ended
             let ended: Vec<String> = self
                 .sides_seen_open
@@ -1590,7 +1691,6 @@ impl MaintainerState {
             self.forget_consolidation(&m);
         }
         self.near_liquidation_noticed.retain(|m| !gone(m, 2));
-        self.unseen_stops.retain(|k, _| !gone(k, 1));
         let retried: Vec<String> = self
             .move_retries
             .keys()
@@ -1625,24 +1725,78 @@ impl MaintainerState {
         symbols
     }
 
-    /// TS: staleOrdersWaited, on the clock alone: the crate sees no socket health, so a reconnect does
-    /// not start the wait over.
-    fn stale_orders_settled(&mut self, account: &str, stale: bool, now: f64) -> bool {
+    /// As last told; one never told of is up, as the web reads absent socket health.
+    fn connection(&self, account: &str) -> Connection {
+        let up = Connection {
+            connected: true,
+            closes: 0,
+        };
+        self.connections.get(account).copied().unwrap_or(up)
+    }
+
+    /// TS: staleOrdersWaited. `None` when the list is not out of date. An outage is counted apart
+    /// from the time after it: the list asked for on the reconnect gets its own wait.
+    fn stale_orders_waited(&mut self, account: &str, stale: bool, now: f64) -> Option<f64> {
         if !stale {
-            self.orders_stale_since.remove(account);
-            return true;
+            self.stale_orders.remove(account);
+            return None;
         }
-        let since = *self
-            .orders_stale_since
+        let connection = self.connection(account);
+        let wait = self
+            .stale_orders
             .entry(account.to_owned())
-            .or_insert(now);
-        now - since >= ORDERS_WAIT_MS
+            .or_insert(StaleOrders {
+                connection,
+                changed_at: now,
+                seen_at: now,
+                up: 0.0,
+                down: 0.0,
+                restarted: false,
+            });
+        let (was, is) = (wait.connection.connected, connection.connected);
+        let passed = now - wait.seen_at;
+        // dropped and back between two looks: that time was an outage, not a wait for the new list
+        let blinked = was && is && connection.closes != wait.connection.closes;
+        let dropped = blinked || (was && !is);
+        let returned = !was && is;
+        if !was || blinked {
+            wait.down += passed;
+        } else {
+            wait.up += passed;
+        }
+        wait.seen_at = now;
+        // A steady connection, or one outage as long as the wait, starts the counts over. Only one:
+        // outages that kept coming would hold a first stop back for ever.
+        let steady = dropped && now - wait.changed_at >= ORDERS_WAIT_STEADY_MS;
+        let out_for = if blinked {
+            passed
+        } else if returned {
+            now - wait.changed_at
+        } else {
+            0.0
+        };
+        let outage = out_for >= ORDERS_WAIT_MS;
+        if steady || (outage && !wait.restarted) {
+            (wait.up, wait.down) = (0.0, 0.0);
+            wait.restarted = outage;
+        }
+        if dropped || returned {
+            wait.changed_at = now;
+        }
+        wait.connection = connection;
+        Some(wait.waited())
+    }
+
+    fn stale_orders_settled(&mut self, account: &str, stale: bool, now: f64) -> bool {
+        self.stale_orders_waited(account, stale, now)
+            .is_none_or(|waited| waited >= ORDERS_WAIT_MS)
     }
 
     /// When the wait on `account`'s out-of-date order list ends, while it still runs. The web runs a
     /// round on every frame; a host that wakes only on rows runs one more round then.
     pub fn stale_orders_wait_ends(&self, account: &str, now: f64) -> Option<f64> {
-        let ends = self.orders_stale_since.get(account)? + ORDERS_WAIT_MS;
+        let wait = self.stale_orders.get(account)?;
+        let ends = wait.seen_at + ORDERS_WAIT_MS - wait.waited();
         (ends > now).then_some(ends)
     }
 
@@ -3022,9 +3176,7 @@ impl SidePass {
                 } => {
                     if may_have_taken_effect {
                         ctx.maintainer.hold_for_frame(&k, &[], now);
-                        ctx.maintainer
-                            .unseen_stops
-                            .insert(k.clone(), (Vec::new(), now));
+                        ctx.maintainer.note_unseen_stop(&k, &[], now);
                         ctx.maintainer.stop_awaiting_frame.insert(
                             k.clone(),
                             SentStop {
@@ -3036,6 +3188,7 @@ impl SidePass {
                             },
                         );
                     } else {
+                        let offline = !ctx.maintainer.connection(&self.account).connected;
                         // BloFin's 102114: the side's whole TP/SL slot is taken, so wait for it to free
                         let of_slot = ctx.view.exchange_name == "blofin"
                             && amount == 0.0
@@ -3090,6 +3243,7 @@ impl SidePass {
                             Backoff {
                                 delay,
                                 retry_at: now + delay,
+                                offline,
                                 said: None,
                             },
                         );
@@ -3141,9 +3295,7 @@ impl SidePass {
                         );
                     }
                     ctx.maintainer.hold_for_frame(&k, &ids, now);
-                    ctx.maintainer
-                        .unseen_stops
-                        .insert(k.clone(), (ids.clone(), now));
+                    ctx.maintainer.note_unseen_stop(&k, &ids, now);
                     ctx.maintainer.stop_awaiting_frame.insert(
                         k.clone(),
                         SentStop {
@@ -3874,6 +4026,7 @@ impl SidePass {
         if self.pending_before_pass || ctx.maintainer.whole_pending(&k, now) {
             return self.done(ctx);
         }
+        ctx.maintainer.unseen_stops.remove(&k); // TS: stopMayStillShow
         let refused_for = ctx
             .maintainer
             .part_refusals
@@ -4217,18 +4370,19 @@ impl SidePass {
         let view = ctx.view;
         // growth parts belong to a kept stop: none is wanted here
         ctx.maintainer.part_refusals.remove(&m);
-        if !ctx.maintainer.whole_pending(&k, now) {
-            ctx.maintainer.unseen_stops.remove(&k); // a side with no stop at all waits no longer
-        }
         if ctx
             .maintainer
             .wait_for_blofin_stop_slot(&k, &m, view, &symbol, side, now)
             || ctx.maintainer.whole_pending(&k, now)
-            || ctx
-                .maintainer
-                .first_stop_refusals
-                .get(&m)
-                .is_some_and(|refusal| refusal.retry_at > now)
+        {
+            return self.done(ctx);
+        }
+        ctx.maintainer.unseen_stops.remove(&k); // TS: stopMayStillShow
+        if ctx
+            .maintainer
+            .first_stop_refusals
+            .get(&m)
+            .is_some_and(|refusal| refusal.retry_at > now)
         {
             return self.done(ctx);
         }

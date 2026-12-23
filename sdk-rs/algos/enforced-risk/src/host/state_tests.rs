@@ -1289,6 +1289,72 @@ fn blofin_lists_a_stop_under_its_pairs_id() {
     assert_eq!(stop_row_id("woo", "92"), "92");
 }
 
+/// Ours resting whole on `venue` under `id`, as a take profit of `amount` sent now finds it.
+fn beside_take_profit(
+    state: &AutoStopState,
+    venue: &str,
+    orders: &[Rc<Order>],
+    take_profit: (f64, bool),
+) -> Option<String> {
+    let side = PositionSide::Long;
+    state
+        .own_stop_beside_new_take_profit(ACCOUNT, venue, orders, SYMBOL, side, take_profit, T0)
+        .map(|own| own.id.clone())
+}
+
+// TS: "keeps auto stop loss’s whole stop its own once a take profit joins it" (TEAL-939, TEAL-1060)
+#[test]
+fn a_stop_placed_again_with_a_take_profit_stays_ours() {
+    for (venue, id, answer, again) in [
+        ("woo", "slot", vec!["88", "89", "87"], "89"),
+        ("blofin", "91__stop_loss", vec!["92"], "92__stop_loss"),
+    ] {
+        let own = Rc::new(untagged(stop(id, 58_000.0)));
+        let answer: Vec<String> = answer.into_iter().map(str::to_owned).collect();
+        // whether the row that shows `wait` later at `price` is ours, disowned meanwhile or not
+        let ours = |state: AutoStopState, price: f64, wait: f64, disowned: bool| {
+            let mut state = state;
+            state.remember_own_auto_stop_on(id, ACCOUNT, SYMBOL, PositionSide::Long, T0 - 1.0);
+            if disowned {
+                state.disown_auto_stops(&[id.to_owned()], ACCOUNT, T0);
+            }
+            state.note_own_stop_placed_again(ACCOUNT, venue, &own, &answer, T0);
+            let row = [Rc::new(untagged(stop(again, price)))];
+            state.adopt_own_stops_placed_again(ACCOUNT, venue, &row, T0 + wait);
+            state.owns_auto_stop(&row[0], &row, ACCOUNT, T0 + wait)
+        };
+        assert!(ours(state(), 58_000.0, 1_000.0, false), "{venue}");
+        assert!(
+            ours(state().resident(), 58_000.0, 1_000.0, false),
+            "{venue}"
+        );
+        assert!(!ours(state(), 57_000.0, 1_000.0, false), "{venue}: price");
+        assert!(!ours(state(), 58_000.0, 30_000.0, false), "{venue}: late");
+        assert!(!ours(state(), 58_000.0, 1_000.0, true), "{venue}: taken");
+    }
+}
+
+#[test]
+fn only_our_one_whole_stop_joins_a_whole_take_profit() {
+    let own = Rc::new(stop("own", 58_000.0));
+    let theirs = Rc::new(untagged(stop("theirs", 57_000.0)));
+    let whole = (0.0, false);
+    for venue in ["woo", "blofin"] {
+        let beside = |orders: &[Rc<Order>], take_profit| {
+            beside_take_profit(&state(), venue, orders, take_profit)
+        };
+        let ours = std::slice::from_ref(&own);
+        assert_eq!(beside(ours, whole).as_deref(), Some("own"), "{venue}");
+        assert_eq!(beside(ours, (0.5, true)).as_deref(), Some("own"), "{venue}");
+        assert_eq!(beside(ours, (0.5, false)), None, "{venue}: a sized one");
+        assert_eq!(beside(std::slice::from_ref(&theirs), whole), None);
+        assert_eq!(beside(&[own.clone(), theirs.clone()], whole), None);
+    }
+    // OKX rests a take profit beside the stop, which keeps its id
+    let ours = std::slice::from_ref(&own);
+    assert_eq!(beside_take_profit(&state(), "okx", ours, whole), None);
+}
+
 // TS (TEAL-1035): `'pending'` is no exclusion, and any reader sees which mark a side has
 #[test]
 fn a_pending_side_is_marked_but_not_excluded() {

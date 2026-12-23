@@ -166,6 +166,14 @@ struct OwnLeg {
     kind: &'static str,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct PlacedAgain {
+    symbol: String,
+    side: PositionSide,
+    price: f64,
+    at: f64,
+}
+
 /// The store the web host keeps in jotai settings and module memory, as one value.
 #[derive(Clone, Debug)]
 pub struct AutoStopState {
@@ -183,6 +191,9 @@ pub struct AutoStopState {
     /// TS: besideOwnSince. When a whole stop not known as ours was first seen on WOO beside a
     /// working one of ours.
     beside_own_since: BTreeMap<String, f64>,
+    /// TS: placedAgain. Stops a take profit's answer named, by account and row id: ours once seen
+    /// at the price ours held.
+    placed_again: BTreeMap<(String, String), PlacedAgain>,
     first_seen: BTreeMap<String, f64>,
     moved_by_other: BTreeMap<String, f64>,
     has_reader: bool,
@@ -289,6 +300,13 @@ pub fn keeps_full_stop_on(exchange_name: &str) -> bool {
 /// leaves it to that stop.
 pub fn holds_one_whole_stop(exchange_name: &str) -> bool {
     keeps_full_stop_on(exchange_name) || TRADER_WHOLE_STOP_VENUES.contains(&exchange_name)
+}
+
+/// TS: stopTakesFullSlot. Whether a stop sent by itself takes the side's Full slot: a whole one,
+/// and on Orderly one of any size.
+pub fn stop_takes_full_slot(exchange_name: &str, amount: f64, close: bool) -> bool {
+    holds_one_whole_stop(exchange_name)
+        && (amount == 0.0 || close || ORDERLY_VENUES.contains(&exchange_name))
 }
 
 /// TS: takesWholeStopAlone. Orderly's engine refuses an amount-0 stop sent by itself, so there only
@@ -567,6 +585,7 @@ impl AutoStopState {
             seen_flat: AutoStopExcluded::new(),
             own_leg_triggers: BTreeMap::new(),
             beside_own_since: BTreeMap::new(),
+            placed_again: BTreeMap::new(),
             first_seen: BTreeMap::new(),
             moved_by_other: BTreeMap::new(),
             has_reader: false,
@@ -1324,11 +1343,108 @@ impl AutoStopState {
             .collect();
         let ids: Vec<String> = slot.iter().map(|o| o.id.clone()).collect();
         self.disown_auto_stops(&ids, account, now);
+        // Rust only: a rebuilt account's resident must not take them on again (TEAL-1060)
+        for id in &ids {
+            self.scoped.remove(&scope_key(account, id, symbol, side));
+        }
         // a take profit rebuilds their stop under a new id: no trigger auto stop loss recorded may name it then
         if rebuilds_slot_stop(exchange_name) {
             self.forget_own_auto_stop_legs(account, exchange_name, symbol, side, now);
         }
         own_before
+    }
+
+    /// TS: ownStopBesideNewTakeProfit. Auto stop loss's whole stop as a whole take profit about to be
+    /// sent would find it: WOO's and BloFin's engine cancels it and places both as a pair, the stop
+    /// under a new id (TEAL-939). `None` where the side's whole stop is the trader's, or not the only one.
+    #[allow(clippy::too_many_arguments)] // the TS signature
+    pub fn own_stop_beside_new_take_profit(
+        &self,
+        account: &str,
+        exchange_name: &str,
+        orders: &[Rc<Order>],
+        symbol: &str,
+        side: PositionSide,
+        (amount, close): (f64, bool),
+        now: f64,
+    ) -> Option<Rc<Order>> {
+        if !pairs_by_replacement(exchange_name) || (amount != 0.0 && !close) {
+            return None;
+        }
+        let mut whole = orders.iter().filter(|o| {
+            is_working_leg(o)
+                && is_loss_stop_for(o, symbol, side)
+                && is_full_slot_stop(o, exchange_name)
+        });
+        let (stop, None) = (whole.next()?, whole.next()) else {
+            return None;
+        };
+        self.owns_auto_stop(stop, orders, account, now)
+            .then(|| Rc::clone(stop))
+    }
+
+    /// TS: noteOwnStopPlacedAgain. The take profit landed and its answer names the new pair's orders:
+    /// the stop among them is `own` put back, unless the trader took the slot meanwhile. Proof is the
+    /// answered id and the price together, never the price alone (TEAL-645).
+    pub fn note_own_stop_placed_again(
+        &mut self,
+        account: &str,
+        exchange_name: &str,
+        own: &Rc<Order>,
+        answered: &[String],
+        now: f64,
+    ) {
+        let Some(price) = stop_trigger_of(own) else {
+            return;
+        };
+        if !self.owns_auto_stop(own, std::slice::from_ref(own), account, now) {
+            return;
+        }
+        for id in answered {
+            self.placed_again.insert(
+                (account.to_owned(), stop_row_id(exchange_name, id)),
+                PlacedAgain {
+                    symbol: own.symbol.clone(),
+                    side: stop_guards_side(own),
+                    price,
+                    at: now,
+                },
+            );
+        }
+    }
+
+    /// TS: adoptOwnStopsPlacedAgain. Records such a stop as ours when its row first shows. One at
+    /// another price, or first seen after the wait, is the trader's, as is one the record names so.
+    pub fn adopt_own_stops_placed_again(
+        &mut self,
+        account: &str,
+        exchange_name: &str,
+        orders: &[Rc<Order>],
+        now: f64,
+    ) {
+        self.placed_again
+            .retain(|_, again| now - again.at < OWNERSHIP_GIVE_UP_MS);
+        if self.placed_again.is_empty() {
+            return;
+        }
+        for order in orders {
+            let key = (account.to_owned(), order.id.clone());
+            let shown = self.placed_again.get(&key).is_some_and(|again| {
+                is_working_leg(order) && is_loss_stop_for(order, &again.symbol, again.side)
+            });
+            if !shown {
+                continue;
+            }
+            let Some(again) = self.placed_again.remove(&key) else {
+                continue;
+            };
+            if stop_trigger_of(order).is_some_and(|at| same_price_loose(at, again.price))
+                && is_full_slot_stop(order, exchange_name)
+                && self.recorded_ownership(account, order).is_none()
+            {
+                self.remember_own_auto_stop_on(&order.id, account, &order.symbol, again.side, now);
+            }
+        }
     }
 
     /// TS: ownBracketRestsUnderFullSlot.
@@ -1709,6 +1825,7 @@ impl AutoStopState {
         self.owned = self.stored.clone();
         self.own_leg_triggers.clear();
         self.beside_own_since.clear();
+        self.placed_again.clear();
         self.forget_ownership_reads();
     }
 

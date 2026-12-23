@@ -1779,7 +1779,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   price is still chosen against last, so a stop within the mark/last spread may trigger at once. A journal
   line `resident auto stop <kind>` precedes each write's order audit line. Outcomes map as TS
   `mayHaveTakenEffect`: `notSent` and `rejected` with no kept order took no effect (the maintainer
-  backs off); anything else, an unreadable placement answer included, may rest. Hosted completion
+  backs off; a refusal made while the private connection was down is tried again once it is back
+  and the orders were read since, TEAL-1060); anything else, an unreadable placement answer included, may rest. Hosted completion
   retains the refusal kind and venue code. A definite BloFin whole-stop refusal with `102114`
   backs off like any first-stop refusal (10 s doubling to 3 min) and also holds the side until a
   loaded, non-stale order view shows the slot empty. A whole-position take profit on that side fills
@@ -1790,7 +1791,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   the order would draw a refused stop each time. The backoff lasts until an own whole stop is placed
   or kept, or the trade ends: it outlives a sized stop, which is kept until a refuted backoff ends. A complete post-refusal relist that lists no
   blocker explains nothing, so it releases only once the backoff has run out, and repeat refusals keep
-  growing it (TEAL-995; it used to resend at every relist). Keeping an own whole stop ends the hold.
+  growing it (TEAL-995; it used to resend at every relist).
+  One refused with the private connection down is tried again once on the reconnect, refuted or not, and
+  a refusal then backs off from 10 s again, as on the web (TEAL-1060). Keeping an own whole stop ends the hold.
   Each refusal keeps its warning, with BloFin's reason, up while the side is held. A new read cover
   wakes a held side even if the order rows are unchanged (TEAL-969).
   A placement that is or may be resting holds its side (`Unresolved`), reserved inside the admission step before
@@ -2030,8 +2033,20 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     `<id>__stop_loss`, the id its row has. Like the web on every frame, the resident notes those
     stops on every round woken by rows, writer or not, so taking over mid-put-back still waits; a
     stop shared and unshared within one round's sends is missed. No host decides openings
-    with the crate yet, so the put-back wait of one is not ported, and nor is the web's 20-30 s look for an answered stop no
-    list shows (`stopMayStillShow`), which the resident's own hold on that side covers.
+    with the crate yet, so the put-back wait of one is not ported. The web's look for an answered stop no list shows
+    (`stopMayStillShow`) is a plain 30 s wait in the crate, with no orders read; the resident's
+    own hold on that side covers it (TEAL-1060).
+    Whole orders sent on the account by anyone but the resident (a client, a script, another algo)
+    are told to it before they go out, with the orders it shows then, and once answered
+    (`watch_whole_orders`, TEAL-1060), as the web's `sendTraderFullStops` does. The trader's own
+    whole stop takes the side's slot: the stop resting there is no longer the resident's, unless
+    the send is proven to have done nothing. An Auto SL stop a page sends without its tag reads as
+    the trader's here. On WOO and BloFin the engine puts the resident's whole stop back under a new
+    id beside a whole take profit; once the answer names that id, the resident keeps the row as its
+    own while the price is the same. A take profit set in the venue's app, one whose answer never
+    came, BloFin's stop put back after a take profit's cancel, or a stop already put back before the
+    note reads as the trader's, so the resident stands aside. Before the first policy arrives no
+    stop is known as the resident's, so what it is told is dropped.
     Orderly, WOO, BloFin and Bitunix never adopt a whole stop as an older build's
     (`NO_LEGACY_ADOPTION_VENUES`). Orderly and Bitunix add a price-based path: a slot stop owned by
     the trigger Auto SL last kept there (`keep_own_slot_trigger_recorded`,
@@ -2229,9 +2244,20 @@ command behind each one, so a write queued behind a session refresh (Paradex's
 JWT) or later in the same job is refused as `notSent` once that command expires.
 Shared prerequisites such as the refresh itself name no command. A venue that
 adds an unmanaged write must name its owner there. A managed write refused after
-the engine's release claim, between that claim and the transport's own recheck,
-never reaches the venue but is reported as unconfirmed, because the claim has
-already recorded it as released.
+the engine's release claim, at the handoff or by the transport's own recheck, is
+also `notSent` with its reason (`HostEvent::HttpNotSent`): the engine withdraws
+the release and settles it like a refusal before the claim, and a venue that
+recorded the release undoes that in `Venue::on_release_withdrawn`. Everything
+else stays unconfirmed and is never resent: a connection failure, a send that
+began, a timeout while a request waits in the tunnel's queue, a panic, and a
+member of a claimed mutation group, whose siblings may have been sent.
+A `notSent` error may still carry a batch's counts (Bybit names the row that
+stopped it); without an accepted order ID, an effect or an unsettled row they are
+not partial evidence (`order_frames::partial_effects`), for EXEC and typed receipts.
+An EXEC command that reaches its time limit keeps `notSent` as its own outcome only when
+its first step was the only one begun, that step's one reply proves nothing was sent, and
+no earlier request in it was answered or failed. Anything else is `unknown`, always
+including a later step, an `@` step, a swarm and a nuke (`safe_cex_exec` `deadline.rs`).
 
 This deadline guard is separate from a resident write's send authority (TEAL-872):
 the authority is a revocable signing lease that only venues with fenced writes
