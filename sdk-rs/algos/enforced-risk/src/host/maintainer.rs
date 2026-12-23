@@ -27,7 +27,7 @@ use super::telemetry::{
 };
 use crate::attached_legs::is_working_opening_row;
 use crate::currency::{native_position_size, risk_currency_of};
-use crate::settings::{AccountPolicy, resolve_enforced_risk_account};
+use crate::settings::{AccountPolicy, MaxLoss, resolve_enforced_risk_account};
 use crate::types::{
     AutoStopAt, AutoStopNoneReason, AutoStopOpening, AutoStopOpeningOptions, AutoStopOptions,
     AutoStopOrRefused, Book, Budget, Leg, Market, Order, OrderSide, OrderStatus, OrderType,
@@ -79,6 +79,8 @@ pub struct StoreView<'a> {
     pub positions: &'a [HostPosition],
     /// `store.loaded?.positions === true`.
     pub positions_loaded: bool,
+    /// `store.loaded?.balance !== false`: false while `live_book`'s adjusted balance is no balance.
+    pub balance_loaded: bool,
     /// `store.loaded?.positionsComplete === true`.
     pub positions_complete: bool,
     /// `store.loaded?.orders !== false`.
@@ -434,6 +436,42 @@ pub fn side_open(view: &StoreView<'_>, symbol: &str, side: PositionSide) -> Opti
     rows.iter()
         .all(|row| row.contracts == 0.0 && row.notional == Some(0.0))
         .then_some(false)
+}
+
+/// TS: waitsForBalance (TEAL-1035). The side's max loss is a share of a balance not read yet, which
+/// prices as 0. Only the open trade's own frozen max loss needs none; a flat side has nothing to price.
+pub fn waits_for_balance(
+    state: &AutoStopState,
+    account: &str,
+    view: &StoreView<'_>,
+    symbol: &str,
+    side: PositionSide,
+) -> bool {
+    if view.balance_loaded {
+        return false;
+    }
+    let AccountPolicy::Enforced(policy) = resolve_enforced_risk_account(&state.mode, account)
+    else {
+        return false;
+    };
+    if !matches!(policy.max_loss, MaxLoss::PercentOfAdjustedBalance { .. }) {
+        return false;
+    }
+    let open = side_open(view, symbol, side);
+    let orders = view.orders;
+    if open == Some(false)
+        && !orders.iter().any(|o| {
+            o.symbol == symbol && is_working_opening_row(o, entry_side(side), orders, None)
+        })
+    {
+        return false;
+    }
+    let frozen = state.frozen_max_loss_of(account, symbol, &policy.max_loss, false);
+    let frozen = match side {
+        PositionSide::Long => frozen.long,
+        PositionSide::Short => frozen.short,
+    };
+    open != Some(true) || !frozen.is_some_and(is_positive_finite)
 }
 
 /// TS: isOwnedStopLimit. Any own exit-side trigger order that closes, on the loss side of
@@ -1787,6 +1825,26 @@ impl SidePass {
         if let Some(hold) = ctx.maintainer.blofin_stop_slot_holds.get_mut(&m) {
             hold.seen_occupied |= has_whole_position_tpsl(view, &symbol, side);
         }
+        // TEAL-1039: a side not judged yet is left alone until it is, or is seen flat
+        if side_open(&view, &symbol, side) == Some(false) {
+            ctx.state
+                .forget_auto_stop_exclusion(&account, &symbol, side);
+        }
+        // nothing is priced, frozen or written; the host rounds again once the balance loads
+        if waits_for_balance(ctx.state, &account, &view, &symbol, side)
+            || ctx
+                .state
+                .is_auto_stop_exclusion_pending(&account, &symbol, side)
+        {
+            ctx.maintainer.record_protection(
+                &k,
+                &m,
+                &view,
+                Some(UnprotectedReason::BalanceUnread),
+                now,
+            );
+            return Some(PassStep::Finished);
+        }
         let plan = plan_side(
             ctx.pricing,
             ctx.state,
@@ -1917,9 +1975,13 @@ impl SidePass {
         if !ctx
             .state
             .auto_stop_active(&self.account, view.market, view.exchange_name)
+            // stricter than TS, which refuses only an excluded side here: a pending one is nobody's
             || ctx
                 .state
-                .is_auto_stop_excluded(&self.account, &self.symbol, self.side)
+                .exclusion_mark(&self.account, &self.symbol, self.side)
+                .is_some()
+            || (self.candidate_legs.is_none()
+                && waits_for_balance(ctx.state, &self.account, &view, &self.symbol, self.side))
         {
             return None;
         }
