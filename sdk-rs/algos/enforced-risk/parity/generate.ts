@@ -175,18 +175,27 @@ const genOrders = (rng: Rng, scene: Scene, side: PositionSide, anchor: number): 
         ...(rng.chance(0.4) ? { stopLoss: priceAt(scene, anchor, rng.range(1, 12), lossSign(side)) } : {}),
         ...(rng.chance(0.2) ? { takeProfit: priceAt(scene, anchor, rng.range(1, 12), -lossSign(side)) } : {}),
       });
-      out.push(entry);
-      if (entry.stopLoss !== undefined && rng.chance(0.3)) {
+      const leg = entry.stopLoss !== undefined && rng.chance(0.4);
+      // some venues report the attached stop only as its own row
+      const childOnly = leg && rng.chance(0.4);
+      out.push(childOnly ? { ...entry, stopLoss: undefined } : entry);
+      if (leg) {
+        const drift = rng.chance(0.25);
         out.push(
           order(scene, {
             id: `${entry.id}__stop_loss`,
             parentId: entry.id,
-            type: OrderType.StopLoss,
+            type: rng.chance(0.08) ? OrderType.TakeProfit : OrderType.StopLoss,
             side: exitSide(side),
-            price: entry.stopLoss,
+            price: rng.chance(0.08)
+              ? rng.pick([0, NaN])
+              : drift
+                ? priceAt(scene, anchor, rng.range(1, 12), lossSign(side))
+                : entry.stopLoss,
             amount,
             reduceOnly: false,
-            status: OrderStatus.Open,
+            status: rng.chance(0.15) ? rng.pick(STATUSES) : OrderStatus.Open,
+            ...(rng.chance(0.05) ? { symbol: 'OTHER' } : {}),
           }),
         );
       }
@@ -263,17 +272,23 @@ export const genBook = (rng: Rng, scene: Scene = genScene(rng)): BookSpec => {
   const stopFor = (side: PositionSide) => priceAt(scene, scene.center, rng.range(1, 10), lossSign(side));
   const table = <T>(p: number, value: () => T): Record<string, T> | undefined =>
     rng.chance(p) ? Object.fromEntries(ids.filter(() => rng.chance(0.5)).map((id) => [id, value()])) : undefined;
+  const bracketStopOf = rng.chance(0.25)
+    ? table(1, () => (rng.chance(0.25) ? null : stopFor(rng.pick([PositionSide.Long, PositionSide.Short]))))
+    : undefined;
+  // repeated evidence of the entry's own bracket, which the exact walk accepts, beside distinct alternatives
+  const knownStopsFor = (o: Order) => {
+    const bracket = bracketStopOf && Object.hasOwn(bracketStopOf, o.id) ? bracketStopOf[o.id] : o.stopLoss;
+    return typeof bracket === 'number' && rng.chance(0.6)
+      ? rng.pick([[bracket], [bracket, bracket]])
+      : [stopFor(PositionSide.Long), stopFor(PositionSide.Short)];
+  };
   const hooks = {
     nativeRemaining: Object.fromEntries(
       orders.map((o) => [o.id, rng.chance(0.05) ? 0 : rng.chance(0.1) ? o.remaining + scene.lot : o.remaining]),
     ),
-    ...(rng.chance(0.25) && {
-      bracketStopOf: table(1, () =>
-        rng.chance(0.25) ? null : stopFor(rng.pick([PositionSide.Long, PositionSide.Short])),
-      ),
-    }),
-    ...(rng.chance(0.15) && {
-      knownStopsOf: table(1, () => [stopFor(PositionSide.Long), stopFor(PositionSide.Short)]),
+    ...(bracketStopOf && { bracketStopOf }),
+    ...(rng.chance(0.2) && {
+      knownStopsOf: Object.fromEntries(orders.filter(() => rng.chance(0.6)).map((o) => [o.id, knownStopsFor(o)])),
     }),
     ...(rng.chance(0.15) && { bracketUnreadOf: table(1, () => rng.chance(0.5)) }),
     ...(hedged && rng.chance(0.5) && { legOf: table(1, () => rng.pick([PositionSide.Long, PositionSide.Short])) }),
