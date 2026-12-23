@@ -47,7 +47,8 @@ pub fn options(options: &TwapOptions) -> Result<(), String> {
 /// step and the venue's order minimum) would refuse every such slice (AGT-286). The
 /// smallest slice is the worst randomness can draw, floored to the step as
 /// `whole_steps` sends it; the web preflight checks the same amount.
-/// The reason is static because every venue's wasm carries it; hosts add numbers.
+/// The reason is static in wasm because every venue carries it and the web preflight has
+/// the numbers; a hosted server's reason is all a DELEGATED client sees, so it names them.
 pub fn slice_minimum(options: &TwapOptions, view: &dyn TwapMarketView) -> Result<(), String> {
     let Some((step, minimum)) = view
         .amount_rules(
@@ -70,6 +71,14 @@ pub fn slice_minimum(options: &TwapOptions, view: &dyn TwapMarketView) -> Result
         smallest = (smallest / step + 1e-9).floor() * step;
     }
     if smallest / minimum + 1e-9 < 1.0 {
+        #[cfg(not(target_arch = "wasm32"))]
+        return Err(crate::refusal::slice_minimum(
+            options,
+            step,
+            minimum,
+            view.refusal_market(options.symbol()),
+        ));
+        #[cfg(target_arch = "wasm32")]
         return Err(
             "a slice is below the market minimum; use fewer slices or a larger size".to_owned(),
         );

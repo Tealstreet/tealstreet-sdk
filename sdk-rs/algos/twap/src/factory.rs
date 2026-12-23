@@ -925,6 +925,18 @@ impl TwapMarketView for CxView<'_> {
         ))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn refusal_market(&self, symbol: &str) -> Option<crate::RefusalMarket> {
+        let store = self.cx.port.store();
+        let market = store.markets.get(symbol)?;
+        Some(crate::RefusalMarket {
+            contract: market.contract_size,
+            inverse: market.is_inverse == Some(true),
+            quote: market.quote.clone(),
+            price: store.tickers.get(symbol).map_or(0.0, |ticker| ticker.last),
+        })
+    }
+
     /// As the chaser's: only the account's markets, never an order the venue would split.
     fn client_order_id(&self, request: &TwapOrderRequest) -> Option<String> {
         let store = self.cx.port.store();

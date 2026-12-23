@@ -1637,9 +1637,6 @@ fn port_with_minimums(
     port
 }
 
-const BELOW_MINIMUM: &str =
-    "TWAP BTCUSDT rejected: a slice is below the market minimum; use fewer slices or a larger size";
-
 #[tokio::test(start_paused = true)]
 async fn the_start_gate_reads_the_venues_minimum_in_contracts() {
     // OKX/BloFin `limits.amount.min` keeps `minSz * ctVal` in base while orders count
@@ -1667,7 +1664,7 @@ async fn the_start_gate_reads_the_venues_minimum_in_contracts() {
             let below = serde_json::from_str(&twap_options(json!({ "size": 1 }))).unwrap();
             assert_eq!(
                 factory.start(below).unwrap_err().message,
-                BELOW_MINIMUM,
+                "TWAP BTCUSDT rejected: each slice would be 500, below the minimum 1000; use 1 slice or a larger size",
                 "half a contract per slice is still below one contract"
             );
         })
@@ -1735,7 +1732,7 @@ async fn the_start_gate_holds_slices_to_the_minimum_order_value() {
                 below["size"] = json!(0.08);
                 assert_eq!(
                     factory.start(plan(below)).unwrap_err().message,
-                    BELOW_MINIMUM
+                    "TWAP BTCUSDT rejected: each slice would be 0.04, below the minimum 0.05; use 1 slice or a larger size. Slices average about $4.00; the minimum is about $5.00"
                 );
             }
             assert!(port.commands.borrow().is_empty(), "nothing was sent");
@@ -1779,7 +1776,7 @@ async fn a_reduce_plan_is_held_to_the_value_only_where_the_venue_holds_partial_r
             };
             assert_eq!(
                 factory.start(reduce(0.24, 3)).unwrap_err().message,
-                BELOW_MINIMUM
+                "TWAP BTCUSDT rejected: each slice would be 0.08, below the minimum 0.1; use at most 2 slices or a larger size. Slices average about $8.00; the minimum is about $10.00"
             );
             factory.start(reduce(0.08, 1)).unwrap();
             factory.start(reduce(0.3, 3)).unwrap();
@@ -1809,7 +1806,7 @@ async fn market_slices_are_gated_on_the_market_order_minimum() {
             let market_plan = serde_json::from_str(&twap_options(json!({ "size": 0.01 }))).unwrap();
             assert_eq!(
                 factory.start(market_plan).unwrap_err().message,
-                BELOW_MINIMUM
+                "TWAP BTCUSDT rejected: each slice would be 0.005, below the minimum 0.01; use 1 slice or a larger size"
             );
             assert!(
                 port.commands.borrow().is_empty(),

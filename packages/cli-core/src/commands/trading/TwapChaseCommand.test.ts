@@ -449,7 +449,8 @@ describe('TwapCommand — slices the venue would refuse (TEAL-121)', () => {
     );
     expect(result.success).toBe(false);
     expect(result.error).toBe(
-      'TWAP BTCUSDT rejected: each slice would be 0.0002, below the minimum 0.001; use at most 20 slices or a larger size',
+      'TWAP BTCUSDT rejected: each slice would be 0.0002, below the minimum 0.001; use at most 20 slices or a larger size. ' +
+        'Slices average about $10.00; the minimum is about $50.00',
     );
     expect(result.taskAction).toBeUndefined();
     expect(sliceMinimum).toHaveBeenCalledWith('BTCUSDT', { market: true, reduceOnly: false, slices: 100 });

@@ -1,0 +1,298 @@
+[
+  {
+    "plan": {
+      "symbol": "BTCUSDT",
+      "size": 0.001,
+      "ordersCount": 1000,
+      "randomnessPercentage": 0,
+      "step": 0.001,
+      "minimum": 0.001
+    },
+    "refusal": "TWAP BTCUSDT rejected: each slice would be 0.000001, below the minimum 0.001; use 1 slice or a larger size"
+  },
+  {
+    "plan": {
+      "symbol": "BTCUSDT",
+      "size": 0.05,
+      "ordersCount": 50,
+      "randomnessPercentage": 0,
+      "step": 0.001,
+      "minimum": 0.001
+    },
+    "refusal": null
+  },
+  {
+    "plan": {
+      "symbol": "BTCUSDT",
+      "size": 0.05,
+      "ordersCount": 10,
+      "randomnessPercentage": 0,
+      "step": 0.001,
+      "minimum": 0.01
+    },
+    "refusal": "TWAP BTCUSDT rejected: each slice would be 0.005, below the minimum 0.01; use at most 5 slices or a larger size"
+  },
+  {
+    "plan": {
+      "symbol": "BTCUSDT",
+      "size": 0.16,
+      "ordersCount": 10,
+      "randomnessPercentage": 0,
+      "step": 0.01,
+      "minimum": 0.015
+    },
+    "refusal": "TWAP BTCUSDT rejected: each slice would be 0.016, below the minimum 0.02; use at most 8 slices or a larger size"
+  },
+  {
+    "plan": {
+      "symbol": "BTCUSDT",
+      "size": 0.16,
+      "ordersCount": 8,
+      "randomnessPercentage": 0,
+      "step": 0.01,
+      "minimum": 0.015
+    },
+    "refusal": null
+  },
+  {
+    "plan": {
+      "symbol": "BTCUSDT",
+      "size": 0.0005,
+      "ordersCount": 3,
+      "randomnessPercentage": 0,
+      "step": 0.001,
+      "minimum": 0.001
+    },
+    "refusal": "TWAP BTCUSDT rejected: each slice would be 0.000166666667, below the minimum 0.001; use a total size of at least 0.003 for 3 slices"
+  },
+  {
+    "plan": {
+      "symbol": "BTCUSDT",
+      "size": 0.0005,
+      "ordersCount": 1,
+      "randomnessPercentage": 0,
+      "step": 0.001,
+      "minimum": 0.001
+    },
+    "refusal": "TWAP BTCUSDT rejected: each slice would be 0.0005, below the minimum 0.001; use a total size of at least 0.001 for 1 slice"
+  },
+  {
+    "plan": {
+      "symbol": "BTCUSDT",
+      "size": 0.0005,
+      "ordersCount": 3,
+      "randomnessPercentage": 20,
+      "step": 0.001,
+      "minimum": 0.001
+    },
+    "refusal": "TWAP BTCUSDT rejected: the smallest slice could be 0.000133333333, below the minimum 0.001; use a total size of at least 0.004 for 3 slices"
+  },
+  {
+    "plan": {
+      "symbol": "BTCUSDT",
+      "size": 10,
+      "ordersCount": 10,
+      "randomnessPercentage": 20,
+      "step": 1,
+      "minimum": 1
+    },
+    "refusal": "TWAP BTCUSDT rejected: the smallest slice could be 0.8, below the minimum 1; use at most 8 slices or a larger size"
+  },
+  {
+    "plan": {
+      "symbol": "BTCUSDT",
+      "size": 0.01,
+      "ordersCount": 10,
+      "randomnessPercentage": 100,
+      "step": 0.001,
+      "minimum": 0.001
+    },
+    "refusal": "TWAP BTCUSDT rejected: the smallest slice could be 0, below the minimum 0.001; use 1 slice or reduce randomness"
+  },
+  {
+    "plan": {
+      "symbol": "BTCUSDT",
+      "size": 0.0001,
+      "ordersCount": 10,
+      "randomnessPercentage": 100,
+      "step": 0.001,
+      "minimum": 0.001
+    },
+    "refusal": "TWAP BTCUSDT rejected: the smallest slice could be 0, below the minimum 0.001; use 1 slice with a total size of at least 0.001"
+  },
+  {
+    "plan": {
+      "symbol": "BTCUSDT",
+      "size": 0.001,
+      "ordersCount": 1000,
+      "randomnessPercentage": 0,
+      "step": 0,
+      "minimum": 0
+    },
+    "refusal": null
+  },
+  {
+    "plan": {
+      "symbol": "BTCUSDT",
+      "size": 0.004,
+      "ordersCount": 2,
+      "randomnessPercentage": 0,
+      "step": 0,
+      "minimum": 0.0025
+    },
+    "refusal": "TWAP BTCUSDT rejected: each slice would be 0.002, below the minimum 0.0025; use 1 slice or a larger size"
+  },
+  {
+    "plan": {
+      "symbol": "XRPUSDT",
+      "size": 16,
+      "ordersCount": 10,
+      "randomnessPercentage": 0,
+      "step": 0.1,
+      "minimum": 2.5,
+      "market": {
+        "quote": "USDT"
+      },
+      "price": 2
+    },
+    "refusal": "TWAP XRPUSDT rejected: each slice would be 1.6, below the minimum 2.5; use at most 6 slices or a larger size. Slices average about $3.20; the minimum is about $5.00"
+  },
+  {
+    "plan": {
+      "symbol": "XRPUSDT",
+      "size": 25,
+      "ordersCount": 10,
+      "randomnessPercentage": 0,
+      "step": 0.1,
+      "minimum": 2.5,
+      "market": {
+        "quote": "USDT"
+      },
+      "price": 2
+    },
+    "refusal": null
+  },
+  {
+    "plan": {
+      "symbol": "XRPUSDT",
+      "size": 16,
+      "ordersCount": 10,
+      "randomnessPercentage": 0,
+      "step": 0.1,
+      "minimum": 2.5,
+      "market": {
+        "quote": "USDT"
+      },
+      "price": 0
+    },
+    "refusal": "TWAP XRPUSDT rejected: each slice would be 1.6, below the minimum 2.5; use at most 6 slices or a larger size"
+  },
+  {
+    "plan": {
+      "symbol": "XRPUSDT",
+      "size": 0.01,
+      "ordersCount": 10,
+      "randomnessPercentage": 0,
+      "step": 0.1,
+      "minimum": 2.5,
+      "market": {
+        "quote": "USDT"
+      },
+      "price": 2
+    },
+    "refusal": "TWAP XRPUSDT rejected: each slice would be 0.001, below the minimum 2.5; use a total size of at least 25 for 10 slices. Slices average less than $0.01; the minimum is about $5.00"
+  },
+  {
+    "plan": {
+      "symbol": "BTCUSDT",
+      "size": 0.5,
+      "ordersCount": 50,
+      "randomnessPercentage": 0,
+      "step": 0.001,
+      "minimum": 0.0205,
+      "market": {
+        "quote": "USDT"
+      },
+      "price": 87654.3
+    },
+    "refusal": "TWAP BTCUSDT rejected: each slice would be 0.01, below the minimum 0.021; use at most 23 slices or a larger size. Slices average about $876.54; the minimum is about $1,796.91"
+  },
+  {
+    "plan": {
+      "symbol": "DOGEUSDT",
+      "size": 0.05,
+      "ordersCount": 10,
+      "randomnessPercentage": 0,
+      "step": 0.01,
+      "minimum": 0.01,
+      "market": {
+        "quote": "USDT",
+        "contractSize": 1000
+      },
+      "price": 0.1
+    },
+    "refusal": "TWAP DOGEUSDT rejected: each slice would be 5, below the minimum 10; use at most 5 slices or a larger size. Slices average about $0.50; the minimum is about $1.00"
+  },
+  {
+    "plan": {
+      "symbol": "BTCUSD",
+      "size": 5,
+      "ordersCount": 10,
+      "randomnessPercentage": 0,
+      "step": 1,
+      "minimum": 1,
+      "market": {
+        "quote": "USD",
+        "contractSize": 100,
+        "isInverse": true
+      },
+      "price": 50000
+    },
+    "refusal": "TWAP BTCUSD rejected: each slice would be 0.5, below the minimum 1; use at most 5 slices or a larger size. Slices average about $50.00; the minimum is about $100.00"
+  },
+  {
+    "plan": {
+      "symbol": "ETHBTC",
+      "size": 0.05,
+      "ordersCount": 10,
+      "randomnessPercentage": 0,
+      "step": 0.001,
+      "minimum": 0.01,
+      "market": {
+        "quote": "BTC"
+      },
+      "price": 0.04
+    },
+    "refusal": "TWAP ETHBTC rejected: each slice would be 0.005, below the minimum 0.01; use at most 5 slices or a larger size. Slices average about 0.000200 BTC; the minimum is about 0.000400 BTC"
+  },
+  {
+    "plan": {
+      "symbol": "BTCEUR",
+      "size": 0.001,
+      "ordersCount": 10,
+      "randomnessPercentage": 10,
+      "step": 0.0001,
+      "minimum": 0.0001,
+      "market": {
+        "quote": "EUR"
+      },
+      "price": 80000.5
+    },
+    "refusal": "TWAP BTCEUR rejected: the smallest slice could be 0.00009, below the minimum 0.0001; use at most 9 slices or a larger size. Slices average about 8.0001 EUR; the minimum is about 8.0001 EUR"
+  },
+  {
+    "plan": {
+      "symbol": "BTCEUR",
+      "size": 0.0005,
+      "ordersCount": 10,
+      "randomnessPercentage": 10,
+      "step": 0.0001,
+      "minimum": 0.0001,
+      "market": {
+        "quote": "EUR"
+      },
+      "price": 80000.5
+    },
+    "refusal": "TWAP BTCEUR rejected: the smallest slice could be 0.000045, below the minimum 0.0001; use at most 4 slices or a larger size. Slices average about 4.0000 EUR; the minimum is about 8.0001 EUR"
+  }
+]
