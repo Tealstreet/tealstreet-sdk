@@ -17,7 +17,7 @@ You also need the address of an exchange server and an access token it accepts.
 Connect a Hyperliquid account and place a limit order:
 
 ```ts
-import { createCosignedClient, OrderSide, OrderType } from '@tealstreet/cosigned-client';
+import { type BaseExchange, createCosignedClient, OrderSide, OrderType } from '@tealstreet/cosigned-client';
 import { hyperliquid } from '@tealstreet/cosigned-client/hyperliquid';
 
 export async function connect(server: {
@@ -44,9 +44,7 @@ export async function connect(server: {
   return { client, exchange };
 }
 
-type Exchange = Awaited<ReturnType<typeof connect>>['exchange'];
-
-export async function buyLimit(exchange: Exchange, symbol: string, amount: number, price: number) {
+export async function buyLimit(exchange: BaseExchange, symbol: string, amount: number, price: number) {
   return exchange.placeOrder({
     symbol,
     side: OrderSide.Buy,

@@ -7,6 +7,7 @@ import {
   type CosignedAccountOptions,
   type CosignedClientOptions as ClientOptions,
 } from '../../src/cosigned/cosignedClient';
+import { refusesCosignedInit } from '../../src/cosigned/hostedVenues';
 import { requireVenue, useVenues } from './engine';
 
 export interface CosignedClientOptions extends ClientOptions {
@@ -22,11 +23,12 @@ export interface CosignedClient {
 
 /** Opens the socket. One client per page: add every account to it. */
 export function createCosignedClient({ venues, ...options }: CosignedClientOptions): CosignedClient {
-  useVenues(venues);
   const client = createClient(options);
+  useVenues(venues);
   return {
     async addAccount(account) {
-      requireVenue(account.exchangeName);
+      // The client says why it refuses a venue; only ask for one it would run.
+      if (!refusesCosignedInit(account.exchangeName)) requireVenue(account.exchangeName);
       return client.addAccount(account);
     },
     close: client.close,
@@ -34,6 +36,17 @@ export function createCosignedClient({ venues, ...options }: CosignedClientOptio
 }
 
 export type { CosignedAccount, CosignedAccountOptions, CosignedVenue };
+export type { HostSignRefusalReport } from '../../src/cosigned/signRefusal';
+export type { BaseExchange } from '@tealstreet/safe-cex/src/exchanges/base';
 export { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
 export { OrderSide, OrderStatus, OrderTimeInForce, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
-export type { Balance, Market, Order, PlaceOrderOpts, Position, Ticker } from '@tealstreet/safe-cex/src/types';
+export type {
+  Balance,
+  ExchangeName,
+  ExchangeOptions,
+  Market,
+  Order,
+  PlaceOrderOpts,
+  Position,
+  Ticker,
+} from '@tealstreet/safe-cex/src/types';
