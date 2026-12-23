@@ -2230,7 +2230,10 @@ Disposal waits only for its 10-second deadline, so an order landing after that c
 A chase let go before the nuke stays in the book until its placement answers, so the nuke
 finds it too; an order whose cancel was already unknown is named, not cancelled again. With no
 nuke, the order that lands is named and left, but the book remembers it until it is seen to
-end (in memory only), so a later nuke cancels it once. Disposal does not. `stopAlgos` settles unknown with the same words; the legacy
+end (in memory only), so a later nuke cancels it once, an algos-only stop included, even though
+the notice told the trader to cancel it themselves. Disposal does not. If a reconnect drops the
+order's row without showing its end, that nuke still tries to cancel it and, when the refusal
+proves nothing, names it as possibly open. `stopAlgos` settles unknown with the same words; the legacy
 reply, whose browser goes on to cancel, carries them as `warning`, and its audit line
 records those words instead of `ok`.
 

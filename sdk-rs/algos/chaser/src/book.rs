@@ -570,18 +570,30 @@ impl ChaserBook {
         self.chases
             .borrow_mut()
             .retain(|other| !Rc::ptr_eq(other, chase));
+        if self.landed_rests(chase) {
+            // Only a nuke during the chase's own finish names what it had let go.
+            #[cfg(not(target_arch = "wasm32"))]
+            chase.take_released();
+            self.left_resting.borrow_mut().push(chase.clone());
+        } else {
+            chase.end_watch.dispose();
+        }
+    }
+
+    fn landed_rests(&self, chase: &Chase) -> bool {
+        let landed = chase.landed();
+        landed.iter().any(|id| !self.known_closed(chase, id))
+    }
+
+    /// Whether a finished chase's landed orders have all ended, so nothing keeps it.
+    fn forget_if_ended(&self, chase: &Rc<Chase>) -> bool {
         let mut left = self.left_resting.borrow_mut();
-        left.push(chase.clone());
-        left.retain(|chase| {
-            let rests = chase
-                .landed()
-                .iter()
-                .any(|id| !self.known_closed(chase, id));
-            if !rests {
-                chase.end_watch.dispose();
-            }
-            rests
-        });
+        let kept = left.iter().position(|other| Rc::ptr_eq(other, chase));
+        let Some(index) = kept.filter(|_| !self.landed_rests(chase)) else {
+            return false;
+        };
+        left.remove(index);
+        true
     }
 
     fn store(&self) -> std::cell::Ref<'_, AlgoStore> {
@@ -615,6 +627,7 @@ impl ChaserBook {
     /// order seen finished, and its size where rows are known to be in placement units.
     /// A lot venue's first row can be in base units, so its size is never taken (MEXC).
     fn observe_rows(&self, chase: &Chase) {
+        self.adopt_venue_ids(chase, chase.landed());
         let ever = chase.ever();
         let store = self.store();
         let base_rows = safe_cex_algos::base_quantity_units(&self.cx.port.capabilities())
@@ -646,28 +659,33 @@ impl ChaserBook {
             while let Some(change) = changes.recv().await {
                 if change.orders {
                     book.observe_rows(&watched);
+                    if book.forget_if_ended(&watched) {
+                        break;
+                    }
                 }
             }
         });
     }
 
     fn set_current(&self, chase: &Chase, ids: Vec<String>) {
-        if !chase.set_current(ids.clone()) {
-            let open: Vec<_> = ids
-                .into_iter()
-                .filter(|id| !self.known_closed(chase, id))
-                .collect();
+        let kept = chase.set_current(ids.clone());
+        if !kept {
+            chase.set_landed(ids);
+        }
+        // A fill frame can beat the placement answer, before the chase knew the id.
+        self.observe_rows(chase);
+        if !kept {
+            let mut open = chase.landed();
+            open.retain(|id| !self.known_closed(chase, id));
             if !open.is_empty() {
                 self.error(&format!(
                     "Chase stopped, but its {} order {} may still be open. {CANCEL_WAY_OUT}",
                     chase.options.symbol,
                     open.join(", ")
                 ));
-                chase.note_landed(open);
             }
+            chase.set_landed(open);
         }
-        // A fill frame can beat the placement answer, before the chase knew the id.
-        self.observe_rows(chase);
     }
 
     /// A stopping chase's cancel the venue refused leaves the order open: say so,
@@ -713,11 +731,10 @@ impl ChaserBook {
 
     /// A venue that answers a placement with its client id (Lighter) later shows
     /// the order under its own id; the chase follows it there.
-    fn adopt_venue_ids(&self, chase: &Chase) {
+    fn adopt_venue_ids(&self, chase: &Chase, placed: Vec<String>) {
         let adopted: Vec<(String, String)> = {
             let store = self.store();
-            chase
-                .current()
+            placed
                 .into_iter()
                 .filter_map(|placed| {
                     let row = store.orders.iter().find(|order| {
@@ -1130,7 +1147,7 @@ impl ChaserBook {
                     }
                 }
                 if change.orders {
-                    book.adopt_venue_ids(&chase);
+                    book.adopt_venue_ids(&chase, chase.current());
                     book.apply_replaced_fills(&chase);
                     if chase.placements() != placements {
                         placements = chase.placements();

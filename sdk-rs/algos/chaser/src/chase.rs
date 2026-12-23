@@ -541,8 +541,8 @@ impl Chase {
         state.current.clear();
     }
 
-    pub fn note_landed(&self, ids: Vec<String>) {
-        self.state.borrow_mut().landed.extend(ids);
+    pub fn set_landed(&self, ids: Vec<String>) {
+        self.state.borrow_mut().landed = ids;
     }
 
     pub fn landed(&self) -> Vec<String> {

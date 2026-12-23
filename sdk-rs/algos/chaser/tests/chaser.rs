@@ -2964,6 +2964,133 @@ async fn a_chase_follows_its_order_to_the_venue_id_a_snapshot_shows() {
     .await;
 }
 
+/// Lighter: a landed order's row, under the venue's own id.
+fn show_venue_row(port: &Rc<FakePort>, status: Option<OrderStatus>) {
+    {
+        let mut store = port.store.borrow_mut();
+        store.orders = Vec::from_iter(status.map(|status| {
+            let mut row = order("n1", 100.0, 1.0, 0.0, status);
+            row.client_order_id = Some("o1".into());
+            row
+        }));
+        store.update_ids.orders += 1;
+    }
+    port.publish(Change {
+        orders: true,
+        ..Change::default()
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landed_order_that_ends_under_its_venue_id_is_forgotten() {
+    local(async {
+        for finished in [true, false] {
+            let port = FakePort::new("lighter");
+            port.rows_lag.set(true);
+            let book = halted_then_landed(&port, finished).await;
+            show_venue_row(&port, Some(OrderStatus::Open));
+            settle(10).await;
+            show_venue_row(&port, Some(OrderStatus::Closed));
+            settle(10).await;
+            port.query_answer_ms.set(0);
+            let watchers = port.subscribers.borrow().len();
+            show_venue_row(&port, None);
+            settle(10).await;
+            if finished {
+                let left = port.subscribers.borrow().len();
+                assert!(left < watchers, "its order watch ends with the order");
+            }
+            cancels_fail_until(&port, VenueError::new("lost").outcome(Outcome::Unknown));
+            let cleanup = Rc::new(safe_cex_algos::cleanup::NukeCleanup::new(port.clone()));
+            book.stop_for_hosted_nuke("nuked", &cleanup).await;
+            assert!(port.cancels().is_empty(), "finished {finished}");
+            assert!(cleanup.left_open().is_empty(), "{:?}", cleanup.left_open());
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landed_order_is_cancelled_once_under_its_venue_id() {
+    local(async {
+        for finished in [true, false] {
+            let port = FakePort::new("lighter");
+            port.rows_lag.set(true);
+            let book = halted_then_landed(&port, finished).await;
+            show_venue_row(&port, Some(OrderStatus::Open));
+            settle(10).await;
+            port.query_answer_ms.set(0);
+            let cleanup = Rc::new(safe_cex_algos::cleanup::NukeCleanup::new(port.clone()));
+            for _ in 0..2 {
+                book.stop_for_hosted_nuke("nuked", &cleanup).await;
+            }
+            assert_eq!(port.cancels(), ["n1"], "finished {finished}");
+            assert!(cleanup.left_open().is_empty(), "{:?}", cleanup.left_open());
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_that_ended_before_its_placement_answered_is_not_called_open() {
+    local(async {
+        let port = FakePort::new("lighter");
+        port.accept_placements();
+        port.rows_lag.set(true);
+        port.place_answer_ms.set(2_000);
+        let (factory, _cx) = start(&port, BUY_ONE);
+        settle(500).await;
+        let book = factory.book();
+        book.halt_keep_order(&book.active_chasers()[0].id);
+        show_venue_row(&port, Some(OrderStatus::Closed));
+        settle(5_000).await;
+        assert!(port.errors().is_empty(), "{:?}", port.errors());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_nuke_names_no_replaced_order_once_its_halted_chase_has_finished() {
+    local(async {
+        let port = FakePort::new("bybit");
+        port.accept_placements();
+        let (factory, _cx) = start(&port, BUY_ONE);
+        settle(1100).await;
+        port.place_answer_ms.set(2_000);
+        port.set_ticker(101.0, 101.5);
+        settle(1_000).await;
+        // The replaced order's cancel was accepted, and its row left without showing an end.
+        port.store.borrow_mut().orders.retain(|row| row.id != "o1");
+        let book = factory.book();
+        book.halt_keep_order(&book.active_chasers()[0].id);
+        settle(5_000).await;
+        assert!(book.active_chasers().is_empty());
+        let cleanup = Rc::new(safe_cex_algos::cleanup::NukeCleanup::new(port.clone()));
+        book.stop_for_hosted_nuke("nuked", &cleanup).await;
+        assert_eq!(port.cancels(), ["o1", "o2"]);
+        assert!(cleanup.left_open().is_empty(), "{:?}", cleanup.left_open());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_kept_by_the_user_is_never_cancelled_by_a_later_nuke() {
+    local(async {
+        let port = FakePort::new("bybit");
+        port.accept_placements();
+        let (factory, _cx) = start(&port, BUY_ONE);
+        settle(1100).await;
+        let book = factory.book();
+        book.remove_keep_order(&book.active_chasers()[0].id);
+        settle(1_000).await;
+        let cleanup = Rc::new(safe_cex_algos::cleanup::NukeCleanup::new(port.clone()));
+        book.stop_for_hosted_nuke("nuked", &cleanup).await;
+        assert!(port.cancels().is_empty());
+        assert!(cleanup.left_open().is_empty(), "{:?}", cleanup.left_open());
+    })
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unknown_placement_outcome_stops_without_placing_again() {
     local(async {
