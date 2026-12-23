@@ -16877,7 +16877,7 @@
     },
     {
       "venue": "hyperliquid",
-      "tapeSha256": "7b13a769157f3523faf2f64109c8594ffaca9e681561e43b59ae7f426d1aeb2e",
+      "tapeSha256": "f46ae0d235713de3afce674d2bed60b1727344d8fc14a8cf44f1eabffac5552e",
       "tape": "sdk-rs/harness/tapes/hyperliquid-private.jsonl",
       "diagnostics": [
         {
@@ -16910,7 +16910,7 @@
     },
     {
       "venue": "hyperliquid",
-      "tapeSha256": "7b2e2323e0e367eaf716b9a80dc458cf6d3f2e00643cc021504dd3e8e7590f46",
+      "tapeSha256": "c96a52768a8e5e57baffe724d02822e7c8939850906a5aadd35203a0d4e73400",
       "tape": "sdk-rs/harness/tapes/hyperliquid-spot-private.jsonl",
       "diagnostics": [
         {

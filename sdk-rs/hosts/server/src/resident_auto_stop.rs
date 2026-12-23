@@ -20,11 +20,12 @@ use safe_cex_enforced_risk::auto_stop_trigger;
 use safe_cex_enforced_risk::cli_gate::read_store_book;
 use safe_cex_enforced_risk::host::client_order_id::tag_auto_stop_client_order_id;
 use safe_cex_enforced_risk::host::maintainer::{
-    Action, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult, SidePass,
-    StoreView, side_open,
+    Action, AmountLimits, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult,
+    SidePass, StoreView, side_open,
 };
 use safe_cex_enforced_risk::host::state::{
     AutoStopState, HostPosition, ScopedStop, is_loss_stop_for, puts_stops_back, shared_order_id_of,
+    stop_row_id,
 };
 use safe_cex_enforced_risk::host::telemetry::{
     AutoStopRecord, FailureFields, RecordBody, WindowEnd,
@@ -264,11 +265,13 @@ struct Snapshot {
     positions: Vec<HostPosition>,
     native: BTreeMap<String, f64>,
     positions_loaded: bool,
+    balance_loaded: bool,
     positions_complete: bool,
     orders_loaded: bool,
     orders_stale: bool,
     account_orders_read_at: Option<f64>,
     market: Option<Market>,
+    amount_limits: AmountLimits,
     book: Option<Book>,
 }
 
@@ -317,10 +320,17 @@ impl Snapshot {
                 .filter_map(|o| Some((o.id.clone(), o.extra.as_ref()?.remaining_native?)))
                 .collect(),
             positions_loaded: loaded.positions,
+            balance_loaded: loaded.balance,
             positions_complete: loaded.positions_complete,
             orders_loaded: loaded.orders,
             orders_stale: loaded.orders_stale,
             account_orders_read_at: store.account_orders_read_at,
+            amount_limits: symbol
+                .and_then(|symbol| store.markets.get(symbol))
+                .map_or_else(AmountLimits::default, |market| AmountLimits {
+                    min: market.limits.amount.min,
+                    max: market.limits.amount.max,
+                }),
             market: trade.map(|trade| trade.market),
             book,
         }
@@ -439,6 +449,8 @@ pub(crate) struct Resident {
     /// Symbols holding a position that had no positive price at the last round: the ticker that
     /// first prices one wakes the maintainer, which otherwise ignores tickers.
     unpriced: BTreeSet<String>,
+    /// The last round read no balance: the frame that brings one wakes the next (TEAL-1039).
+    awaits_balance: bool,
     writer: Writer,
     /// Who the last round acted as: `writer` can change between rounds, when a joiner is answered.
     acting: Writer,
@@ -754,11 +766,13 @@ impl Unresolved {
             orders: &[],
             positions: &positions,
             positions_loaded: loaded.positions,
+            balance_loaded: loaded.balance,
             positions_complete: loaded.positions_complete,
             orders_loaded: loaded.orders,
             orders_stale: loaded.orders_stale,
             account_orders_read_at: store.account_orders_read_at,
             market: None,
+            amount_limits: AmountLimits::default(),
             live_book: None,
             remaining_native: &remaining_native,
         };
@@ -919,6 +933,7 @@ impl Resident {
             rechecks: BTreeMap::new(),
             planned_held: BTreeSet::new(),
             unpriced: BTreeSet::new(),
+            awaits_balance: false,
             writer: Writer::Client,
             acting: Writer::Client,
             client_may_write: false,
@@ -1122,12 +1137,23 @@ impl Resident {
         !queued.is_empty()
     }
 
-    /// Rows wake the maintainer; tickers only once they first price a held symbol.
+    /// Rows wake the maintainer; tickers only once they first price a held symbol, and the
+    /// balance only once it first loads.
     fn wakes(&self, change: &Change) -> bool {
         if change.orders
             || change.positions
             || change.resync
             || (change.orders_read && self.maintainer.has_blofin_stop_slot_hold())
+        {
+            return true;
+        }
+        // a balance changes no row, so its first read is looked for only while one is awaited
+        if self.awaits_balance
+            && self
+                .port
+                .store()
+                .loaded
+                .is_some_and(|loaded| loaded.balance)
         {
             return true;
         }
@@ -1341,11 +1367,13 @@ impl Resident {
             orders: &orders,
             positions: &positions,
             positions_loaded: loaded.positions,
+            balance_loaded: loaded.balance,
             positions_complete: loaded.positions_complete,
             orders_loaded: loaded.orders,
             orders_stale: loaded.orders_stale,
             account_orders_read_at: store.account_orders_read_at,
             market: None,
+            amount_limits: AmountLimits::default(),
             live_book: None,
             remaining_native: &remaining,
         };
@@ -1371,6 +1399,13 @@ impl Resident {
                 .collect()
         };
         let all = self.snapshot(policy, None, now);
+        if !all.balance_loaded && !self.awaits_balance {
+            crate::state::Log::warn(&format!(
+                "{}: resident auto stop: balance not loaded, sides whose max loss needs it wait",
+                self.account
+            ));
+        }
+        self.awaits_balance = !all.balance_loaded;
         let symbols = self.maintainer.begin_account_round(
             &mut policy.state,
             &self.account,
@@ -1433,11 +1468,13 @@ impl Resident {
             orders: &snapshot.orders,
             positions: &snapshot.positions,
             positions_loaded: snapshot.positions_loaded,
+            balance_loaded: snapshot.balance_loaded,
             positions_complete: snapshot.positions_complete,
             orders_loaded: snapshot.orders_loaded,
             orders_stale: snapshot.orders_stale,
             account_orders_read_at: snapshot.account_orders_read_at,
             market: snapshot.market.as_ref(),
+            amount_limits: snapshot.amount_limits,
             live_book: snapshot.book.as_ref(),
             remaining_native: &remaining,
         };
@@ -1460,6 +1497,9 @@ impl Resident {
         match event {
             Event::RecheckAfter { k, delay_ms } => {
                 self.rechecks.insert(k, now + delay_ms + 100.0);
+            }
+            Event::RetryAfter { k, delay_ms } => {
+                self.rechecks.entry(k).or_insert(now + delay_ms + 100.0);
             }
             Event::CancelRecheck { k } => {
                 self.rechecks.remove(&k);
@@ -1839,7 +1879,10 @@ impl Resident {
         };
         let result = match answer {
             Ok(reply) if placement.is_some() => match serde_json::from_str::<Vec<String>>(&reply) {
-                Ok(ids) => SendResult::Done { ids },
+                // held under the id its row will have (BloFin, TEAL-959)
+                Ok(ids) => SendResult::Done {
+                    ids: ids.iter().map(|id| stop_row_id(&venue, id)).collect(),
+                },
                 // a placement whose ids cannot be read may rest
                 Err(_) => SendResult::Failed {
                     message: "the placement's answer could not be read".into(),
@@ -1852,10 +1895,13 @@ impl Resident {
                 SendResult::Done { ids: Vec::new() }
             }
             Err(error) => {
-                placed_ids = error
-                    .partial
-                    .as_ref()
-                    .map(|partial| partial.order_ids.iter().cloned().collect());
+                placed_ids = error.partial.as_ref().map(|partial| {
+                    partial
+                        .order_ids
+                        .iter()
+                        .map(|id| stop_row_id(&venue, id))
+                        .collect()
+                });
                 SendResult::Failed {
                     may_have_taken_effect: may_have_taken_effect(&error),
                     fields: failure_fields(&error),

@@ -233,6 +233,11 @@ shutdown deadline, so an unanswered cancel names its slices before the scope is
 disposed, provided its slice's placement answered inside that deadline; a later
 answer finds the scope gone. A TWAP started afterwards, by any path, is in no window.
 
+A hosted nuke (`stop_for_hosted_nuke`, TEAL-1034) differs: its cancels go through
+`NukeCleanup`, each try bounded by `CANCEL_BOUND_MS` on its own, with at most three tries and
+another only when the last provably did nothing. A slice landing late therefore still gets
+its cancel and answer. A later disposal closes that window with its own.
+
 No refusal proves an order gone. A venue's own not-found or already-filled answer
 makes its cancel succeed: Bybit 110001/170213 and OKX 51400 are `Satisfied(Cancel)`
 in their code tables, Hyperliquid treats "never placed, already canceled, or
