@@ -97,8 +97,16 @@ enum Restore {
         stop: Option<f64>,
         take: Option<f64>,
     },
-    /// It is the put-back, or a cancel's surviving leg: if it fails the side may have no stop.
-    Protection,
+    /// It is the put-back, or a cancel's surviving legs: if it fails, those legs are gone.
+    Protection { stop: bool, take: bool },
+}
+/// The legs a failed positional write took away, as a notice names them.
+fn legs_named(stop: bool, take: bool) -> (&'static str, &'static str) {
+    match (stop, take) {
+        (true, true) => ("stop and take profit", "stop or take profit"),
+        (false, true) => ("take profit", "take profit"),
+        _ => ("stop", "stop"),
+    }
 }
 struct Job {
     command: CommandId,
@@ -737,7 +745,10 @@ impl Orderly {
                 if stop.is_some() || take.is_some() {
                     let mut post = self.pair(cx, &order.symbol, order.side, mode_, stop, take)?;
                     if let Effect::Pair { restore, .. } = &mut post.effect {
-                        *restore = Restore::Protection;
+                        *restore = Restore::Protection {
+                            stop: stop.is_some(),
+                            take: take.is_some(),
+                        };
                     }
                     steps.push_back(post);
                 }
@@ -1375,7 +1386,7 @@ impl Orderly {
                         }
                     }
                     let job = self.trading.active.as_mut().unwrap();
-                    if *restore == Restore::Protection && job.error.is_some() {
+                    if matches!(restore, Restore::Protection { .. }) && job.error.is_some() {
                         // The put-back restores what was there; the command still failed.
                         cx.notice(
                             Level::Warn,
@@ -1678,22 +1689,29 @@ impl Orderly {
                         match self.pair(cx, symbol, side, mode, stop, take) {
                             Ok(mut step) => {
                                 if let Effect::Pair { restore, .. } = &mut step.effect {
-                                    *restore = Restore::Protection;
+                                    *restore = Restore::Protection {
+                                        stop: stop.is_some(),
+                                        take: take.is_some(),
+                                    };
                                 }
                                 put_back = Some(step);
                             }
-                            Err(e) => unprotected = Some((symbol.clone(), e)),
+                            Err(e) => {
+                                unprotected =
+                                    Some((symbol.clone(), stop.is_some(), take.is_some(), e))
+                            }
                         }
                     }
-                    Restore::Prior { .. } => {
+                    Restore::Prior { stop, take } => {
+                        let (legs, _) = legs_named(stop.is_some(), take.is_some());
                         cx.notice(
                             Level::Error,
                             code::CHILD_LEG_FAILED,
-                            format!("Orderly cancelled the previous stop on {symbol}, and the new stop may still be open. Check open orders"),
+                            format!("Orderly cancelled the previous {legs} on {symbol}, and the new stop may still be open. Check open orders"),
                         );
                     }
-                    Restore::Protection => {
-                        unprotected = Some((symbol.clone(), error.message.clone()));
+                    Restore::Protection { stop, take } => {
+                        unprotected = Some((symbol.clone(), stop, take, error.message.clone()));
                     }
                     Restore::Nothing => {}
                 }
@@ -1731,18 +1749,21 @@ impl Orderly {
             }
             _ => {}
         }
-        if let Some((symbol, detail)) = &unprotected {
+        if let Some((symbol, stop, take, detail)) = &unprotected {
+            let (legs, gone) = legs_named(*stop, *take);
             // A lost put-back keeps the venue's words in `venue_message` (ambiguous_write).
             let (what, detail) = if lost {
                 (
                     format!(
-                        "Orderly could not confirm the stop on {symbol} was put back, so it may have no stop"
+                        "Orderly could not confirm it put back the {legs} on {symbol}, so it may have no {gone}"
                     ),
                     "",
                 )
             } else {
                 (
-                    format!("Orderly could not put back the stop on {symbol}, so it has no stop"),
+                    format!(
+                        "Orderly could not put back the {legs} on {symbol}, so it has no {gone}"
+                    ),
                     detail.trim_end_matches('.'),
                 )
             };

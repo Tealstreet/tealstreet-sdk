@@ -2083,8 +2083,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     `TP_SL` stays beside it, and unproven provenance blocks the placement. If that re-post is
     refused, the adapter re-posts the cancelled pair at its own prices once, warns
     `orders.replaced`, and still fails the command. If the put-back (or the surviving stop a
-    take-profit cancel re-posts) fails too, it raises `child_leg.failed` at error level and the
-    command's error says the side has no stop. An Unknown outcome is never resent or put back: it
+    take-profit cancel re-posts) fails too, it raises `child_leg.failed` at error level, and the
+    notice and the command's error name every leg lost, the trader's take-profit included. An Unknown outcome is never resent or put back: it
     warns to check open orders instead.
 - **Holders.** Any live socket that does not stand down makes the client the writer. A client that
   stands down (TEAL-838) keeps the resident writing beside it; one that maintains no Auto SL and

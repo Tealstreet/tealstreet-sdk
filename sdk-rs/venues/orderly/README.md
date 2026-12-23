@@ -51,8 +51,8 @@ remain independent and are neither canceled nor rewritten. Mixed or contradictor
 parents fail before any write. A rebuild whose POST is refused after its old pair was
 cancelled re-posts that pair at its own prices once (`orders.replaced` warning; the
 command still fails). A refused put-back, or a refused re-post of the leg surviving a
-partial cancel, raises error-level `child_leg.failed` and the command error says the side
-has no stop. An Unknown rebuild is never put back (TEAL-956). SDK `cancelAllOrders`
+partial cancel, raises error-level `child_leg.failed`, and the notice and command error
+name every leg it lost (the trader's take profit too). An Unknown rebuild is never put back (TEAL-956). SDK `cancelAllOrders`
 uses both native account-wide DELETE paths for every broker, including when
 the latest SDK store frame has no orders.
 

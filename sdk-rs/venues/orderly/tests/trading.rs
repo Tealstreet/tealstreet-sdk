@@ -2384,10 +2384,10 @@ fn a_refused_rebuild_puts_the_previous_pair_back() {
     assert_eq!(e.store().order("201").unwrap().price, 49000.0);
 }
 
-/// TEAL-956 hold 1: when the put-back is refused too, the side has no stop, and both the notice
-/// and the command's error say so. Nothing is sent a third time.
+/// TEAL-956: when the put-back is refused too, the cancelled pair is gone. The notice and the
+/// command's error name both legs, the trader's take profit included. Nothing is sent a third time.
 #[test]
-fn a_refused_put_back_says_the_side_has_no_stop() {
+fn a_refused_put_back_names_the_stop_and_take_profit_it_lost() {
     let (mut e, s) = ready_with(ORDER, ALGO, POSITIONS);
     let post = rebuild_until_post(&mut e, s);
     reply(&mut e, &post, 400, REFUSED);
@@ -2399,11 +2399,11 @@ fn a_refused_put_back_says_the_side_has_no_stop() {
     assert_eq!(
         loud,
         vec![
-            "Orderly could not put back the stop on BTCUSDC, so it has no stop. Check open orders"
+            "Orderly could not put back the stop and take profit on BTCUSDC, so it has no stop or take profit. Check open orders"
         ]
     );
     let error = done(out, 1).unwrap_err();
-    assert!(error.contains("so it has no stop"), "{error}");
+    assert!(error.contains("so it has no stop or take profit"), "{error}");
     assert!(error.contains("trigger price refused"), "{error}");
 }
 
@@ -2425,7 +2425,7 @@ fn an_unknown_put_back_is_never_resent() {
     assert_eq!(
         events(&out, safe_cex_engine::log::code::CHILD_LEG_FAILED),
         vec![
-            "Orderly could not confirm the stop on BTCUSDC was put back, so it may have no stop. Check open orders"
+            "Orderly could not confirm it put back the stop and take profit on BTCUSDC, so it may have no stop or take profit. Check open orders"
         ]
     );
     let error = done(out, 1).unwrap_err();
@@ -2443,7 +2443,7 @@ fn an_unknown_rebuild_puts_nothing_back() {
     assert_eq!(
         events(&out, safe_cex_engine::log::code::CHILD_LEG_FAILED),
         vec![
-            "Orderly cancelled the previous stop on BTCUSDC, and the new stop may still be open. Check open orders"
+            "Orderly cancelled the previous stop and take profit on BTCUSDC, and the new stop may still be open. Check open orders"
         ]
     );
     assert!(done(out, 1).is_err());
