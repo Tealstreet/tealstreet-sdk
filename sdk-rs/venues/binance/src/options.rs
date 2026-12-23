@@ -798,14 +798,20 @@ impl BinanceFutures {
                     .token
                     .take()
                     .ok_or_else(|| error("Missing order snapshot token"))?;
+                // Every row above mapped, so a read no row changed under covers the account.
+                let scope = safe_cex_engine::order_read_cover::OrderReadScope::Account {
+                    key: "options",
+                    account: &["options"],
+                };
                 // The token spans the entire response; no older read can clear a new mark.
                 if cx.store.orders_snapshot_current(&token)
                     && !self.option_state.orders_owed
-                    && cx.store.commit_orders_snapshot([token], |_| {
-                        self.account.observe_snapshot_orders(&orders);
-                        orders
-                    })
+                    && cx
+                        .orders_read_refusals(scope, |_| true, &orders)
+                        .is_some_and(|refused| refused.is_empty())
                 {
+                    self.account.observe_snapshot_orders(&orders);
+                    let _ = cx.commit_orders_read(scope, |_| true, orders, &[]);
                     cx.orders_reconciled_since(None, request.read_epoch);
                 }
             }

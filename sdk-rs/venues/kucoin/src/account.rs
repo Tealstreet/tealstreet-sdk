@@ -1201,7 +1201,9 @@ impl Kucoin {
                 }
                 self.account.initial_order_books |= if stop { 2 } else { 1 };
                 if cx.store.loaded().orders || self.account.initial_order_books == 3 {
-                    cx.store.set_orders(orders);
+                    let part = if stop { "stop" } else { "regular" };
+                    cx.store
+                        .set_orders_part(orders, Some((part, &["regular", "stop"])));
                 } else {
                     // Publish the valid book without claiming the other book was read.
                     let removed: Vec<_> = cx

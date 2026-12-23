@@ -141,3 +141,12 @@ optional HTTP `status` in 100–599. Both lists stop at 16 entries. Native IDs a
 1–32 decimal digits and stay whole under the 512-byte log field limit; indices
 are 0–65535. URLs, query strings, bodies and signed payloads never enter the
 projection. NX FIELD_RULES #9262 must be merged and shipped before publication.
+
+## Causal open-orders read (TEAL-1006)
+
+`refreshes_orders` is true: every published `/v3/open-orders` read commits an account cover.
+[Its documentation](https://api-docs.pro.apex.exchange/) lists `STOP_*` and `TAKE_PROFIT_*`
+types and the `UNTRIGGERED` status under open orders, with an optional symbol filter and no
+paging. The cover dates from the orders reply's own release, also when the positions reply
+publishes the snapshot later. An order accepted, or left unconfirmed, while the read was out
+leaves it without a cover, because its row arrives after the acknowledgement.

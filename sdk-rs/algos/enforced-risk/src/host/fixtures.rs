@@ -7,7 +7,8 @@ use std::rc::Rc;
 use serde_json::{Value, json};
 
 use super::maintainer::{
-    Action, Event, MaintainerState, PassContext, PassStep, Pricing, SendResult, SidePass, StoreView,
+    Action, AmountLimits, Event, MaintainerState, PassContext, PassStep, Pricing, SendResult,
+    SidePass, StoreView,
 };
 use super::state::{AutoStopState, HostPosition};
 use crate::currency::RiskCurrencyContext;
@@ -164,6 +165,7 @@ pub fn book(orders: &[Rc<Order>], max_loss: MaxLoss) -> Book {
         policy: AccountPolicy::Enforced(EnforcedPolicy {
             max_loss,
             buffer_bps: 5.0,
+            min_stop_distance_percent: None,
         }),
         adjusted_balance: 10_000.0,
         positions: Vec::new(),
@@ -239,6 +241,7 @@ impl Pricing for FixedPrice {
     ) -> AutoStopOpening {
         let at = self.at();
         AutoStopOpening::Price(AutoStopOpeningAt {
+            min_stop_distance_percent: None,
             price: at.price,
             clamped_by_liquidation: at.clamped_by_liquidation,
             clamped_by_venue_band: false,
@@ -274,9 +277,14 @@ pub struct World {
     pub orders: Vec<Rc<Order>>,
     pub positions: Vec<HostPosition>,
     pub positions_complete: bool,
+    pub balance_loaded: bool,
     pub market: Market,
+    pub amount_limits: AmountLimits,
     pub pricing: FixedPrice,
     pub settings_current: bool,
+    /// `StoreView::orders_stale` and `account_orders_read_at`, as the venue's census sets them.
+    pub orders_stale: bool,
+    pub orders_read_at: Option<f64>,
     pub now: f64,
     pub sent: Vec<Action>,
     pub events: Vec<Event>,
@@ -303,7 +311,9 @@ impl World {
             orders: vec![Rc::new(stop("a", 57_000.0)), Rc::new(stop("b", 57_000.0))],
             positions: vec![long(1.0)],
             positions_complete: true,
+            balance_loaded: true,
             market: market(),
+            amount_limits: AmountLimits::default(),
             pricing: FixedPrice {
                 price: Cell::new(58_000.0),
                 clamped: Cell::new(false),
@@ -312,6 +322,8 @@ impl World {
                 answer: RefCell::new(None),
             },
             settings_current: true,
+            orders_stale: false,
+            orders_read_at: None,
             now: T0,
             sent: Vec::new(),
             events: Vec::new(),
@@ -350,9 +362,13 @@ impl World {
             orders: &self.orders,
             positions: &self.positions,
             positions_loaded: true,
+            balance_loaded: self.balance_loaded,
             positions_complete: self.positions_complete,
             orders_loaded: true,
+            orders_stale: self.orders_stale,
+            account_orders_read_at: self.orders_read_at,
             market: Some(&self.market),
+            amount_limits: self.amount_limits,
             live_book: Some(&book),
             remaining_native: &remaining_native,
         };
@@ -367,6 +383,19 @@ impl World {
         let step = run(pass, &mut ctx);
         self.events.extend(self.maintainer.take_events());
         step
+    }
+
+    /// The pass's plan alone, before any write.
+    pub fn plan(&mut self, pass: &mut SidePass) -> Option<PassStep> {
+        let mut out = None;
+        self.step(
+            |pass, ctx| {
+                out = pass.plan(ctx);
+                PassStep::Finished
+            },
+            pass,
+        );
+        out
     }
 
     pub fn amends(&self) -> Vec<(String, Option<f64>, Option<f64>)> {
@@ -409,6 +438,17 @@ impl World {
             .iter()
             .filter_map(|event| match event {
                 Event::Warn { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The telemetry records so far, as the web's `AutoStopRecord` JSON (TEAL-631).
+    pub fn records(&self) -> Vec<Value> {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Record(record) => Some(serde_json::to_value(record).unwrap()),
                 _ => None,
             })
             .collect()

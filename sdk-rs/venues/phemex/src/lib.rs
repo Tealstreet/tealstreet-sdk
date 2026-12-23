@@ -514,6 +514,10 @@ impl Venue for PhemexPerpetuals {
         true
     }
 
+    fn refreshes_account_orders(&self) -> bool {
+        false
+    }
+
     fn guard_pending_placements(&self) -> bool {
         true
     }
