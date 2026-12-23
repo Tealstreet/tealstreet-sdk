@@ -34,8 +34,6 @@ struct Account {
     actions: Vec<Action>,
     /// What startup emitted, before `actions` is cleared for the test proper.
     startup: Vec<Action>,
-    /// Timers already fired by `advance`, by id and due time.
-    fired: Vec<(u64, u64)>,
     now: f64,
 }
 
@@ -63,7 +61,6 @@ impl Account {
             writes: Vec::new(),
             actions: Vec::new(),
             startup: Vec::new(),
-            fired: Vec::new(),
             now: 1000.0,
         };
         account.pump();
@@ -201,30 +198,6 @@ impl Account {
         let write = self.writes.last().cloned().expect("an exchange write");
         self.now += 1.0;
         self.reply(&write, status, body);
-        self.pump();
-    }
-
-    /// Fires every timer due by `until`, in order, as the host would.
-    fn advance(&mut self, until: f64) {
-        loop {
-            let due = self
-                .actions
-                .iter()
-                .filter_map(|action| match action {
-                    Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
-                    _ => None,
-                })
-                .filter(|(timer, at)| {
-                    *at <= until && !self.fired.contains(&(timer.0, at.to_bits()))
-                })
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            let Some((timer, at)) = due else { break };
-            self.fired.push((timer.0, at.to_bits()));
-            self.now = self.now.max(at);
-            self.engine.handle(self.now, Event::TimerFired { timer });
-            self.pump();
-        }
-        self.now = self.now.max(until);
         self.pump();
     }
 
@@ -411,6 +384,7 @@ fn a_user_order_behind_an_unanswered_referral_write_waits_only_its_short_bound()
     assert_ne!(error.outcome, Some(Outcome::Rejected));
     account.assert_silent();
     assert!(account.logs("referrer.unset").is_empty());
+    assert_eq!(account.info_logs("referrer.unconfirmed").len(), 1);
     assert_eq!(
         account.writes.len(),
         2,
@@ -605,7 +579,6 @@ fn a_frame_fed_page_engine_never_reads_or_sends_it() {
         writes: Vec::new(),
         actions: Vec::new(),
         startup: Vec::new(),
-        fired: Vec::new(),
         now: 1000.0,
     };
     account.pump();
@@ -717,7 +690,6 @@ fn remote_account(device: bool) -> (Account, std::sync::Arc<std::sync::atomic::A
         writes: Vec::new(),
         actions: Vec::new(),
         startup: Vec::new(),
-        fired: Vec::new(),
         now: 1000.0,
     };
     account.pump();
@@ -761,47 +733,6 @@ fn a_remote_signer_is_never_asked_to_sign_the_referral() {
         "the device signer admits the user's own order"
     );
     assert!(account.failed(1).is_none());
-}
-
-/// The write's own 2 s bound (`referrer::TIMEOUT_MS`): a user order arriving while an
-/// unanswered referral write is out waits at most that long, and the write ends silently.
-#[test]
-fn an_unanswered_referral_write_holds_the_user_order_for_at_most_two_seconds() {
-    const TIMEOUT_MS: f64 = 2_000.0;
-    let mut account = Account::start(Account::main(), UNREFERRED);
-    account.ensure_quiet(7);
-    let sent_at = account.now;
-    assert_eq!(account.writes.len(), 1);
-    assert_eq!(action(&account.writes[0])["type"], "setReferrer");
-    account.place(1);
-    account.advance(sent_at + TIMEOUT_MS - 50.0);
-    assert_eq!(account.writes.len(), 1, "the order waits behind the write");
-    assert!(account.failed(7).is_none());
-    account.advance(sent_at + TIMEOUT_MS + 50.0);
-    assert_eq!(
-        account.writes.len(),
-        2,
-        "the order goes out once the bound passes"
-    );
-    assert_eq!(action(&account.writes[1])["type"], "order");
-    let error = account
-        .failed(7)
-        .expect("the unanswered write fails its command");
-    assert_ne!(error.outcome, Some(Outcome::Rejected));
-    account.assert_silent();
-    assert!(account.logs("referrer.unset").is_empty());
-    assert_eq!(account.info_logs("referrer.unconfirmed").len(), 1);
-    assert!(
-        account.failed(1).is_none(),
-        "the user's order is unaffected"
-    );
-    assert_eq!(account.ensure_quiet(8).as_deref(), Some(r#""skipped""#));
-    let referrals = account
-        .writes
-        .iter()
-        .filter(|write| action(write)["type"] == "setReferrer")
-        .count();
-    assert_eq!(referrals, 1, "never sent again");
 }
 
 /// The box's COSIGNED `EngineSigner` follows its installed provider: a browser link, then
@@ -879,7 +810,6 @@ fn an_account_switched_in_place_to_its_own_key_reads_then_sets_the_code_once() {
         writes: Vec::new(),
         actions: Vec::new(),
         startup: Vec::new(),
-        fired: Vec::new(),
         now: 1000.0,
     };
     account.pump();
