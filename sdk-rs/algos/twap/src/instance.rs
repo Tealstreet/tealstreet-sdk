@@ -75,9 +75,11 @@ pub struct TwapInstance {
     end: Option<TwapEnd>,
     /// Definite slice refusals since the last placed slice; see [`REFUSALS_BEFORE_PAUSE`].
     consecutive_refusals: u32,
-    /// A due slice is waiting for its price ([`TwapEffect::ReadPrice`]).
+    /// The read a due slice waits on ([`TwapEffect::ReadPrice`]); any other's answer is late.
     #[cfg(feature = "ticker-interest")]
-    awaiting_price: bool,
+    awaiting_price: Option<u64>,
+    #[cfg(feature = "ticker-interest")]
+    price_reads: u64,
 }
 
 /// Definite refusals in a row that pause a running TWAP (AGT-286): a plan that cannot
@@ -137,7 +139,9 @@ impl TwapInstance {
             end: None,
             consecutive_refusals: 0,
             #[cfg(feature = "ticker-interest")]
-            awaiting_price: false,
+            awaiting_price: None,
+            #[cfg(feature = "ticker-interest")]
+            price_reads: 0,
         }
     }
 
@@ -536,14 +540,20 @@ impl TwapInstance {
         // Read before the slice leaves the schedule: until then it is plainly unsent, for a
         // pause, a stop or a restore alike.
         #[cfg(feature = "ticker-interest")]
+        {
+            self.awaiting_price = None;
+        }
+        #[cfg(feature = "ticker-interest")]
         if unread.is_none()
             && self.options.use_limit_orders
             && !self.options.use_chaser_orders
             && view.is_stale(self.options.symbol())
         {
-            self.awaiting_price = true;
+            self.price_reads += 1;
+            self.awaiting_price = Some(self.price_reads);
             effects.push(TwapEffect::ReadPrice {
                 twap_id: self.id.clone(),
+                read: self.price_reads,
                 symbol: self.options.symbol().to_owned(),
             });
             return;
@@ -723,13 +733,14 @@ impl TwapInstance {
     #[cfg(feature = "ticker-interest")]
     pub(crate) fn price_read(
         &mut self,
+        read: u64,
         outcome: Result<(), String>,
         env: &mut dyn TwapEnv,
         view: &dyn TwapMarketView,
         effects: &mut Vec<TwapEffect>,
     ) {
-        let waited = std::mem::take(&mut self.awaiting_price);
-        if waited && self.state.status == TwapStatus::Running && self.slice_due_at.is_none() {
+        let awaited = self.awaiting_price == Some(read);
+        if awaited && self.state.status == TwapStatus::Running && self.slice_due_at.is_none() {
             self.start_slice(outcome.err(), env, view, effects);
         }
     }
@@ -1059,6 +1070,10 @@ impl TwapInstance {
         if self.state.status == TwapStatus::Running {
             self.set_status(TwapStatus::Paused);
             self.slice_due_at = None;
+            #[cfg(feature = "ticker-interest")]
+            {
+                self.awaiting_price = None;
+            }
         }
     }
 

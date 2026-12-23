@@ -36,8 +36,8 @@ are easy to break:
   one into the store and streams it for 30 s (`AlgoCx::fresh_price`). Any new algo code that
   prices or sizes from a ticker must await it and refuse on its error.
   Two exceptions: ending a chase still runs on the last known price when a read fails, and a
-  TWAP start checks its slices against the minimum order value at the stored price, up to
-  30 s old. That check sizes nothing, and every slice still reads before it is sent.
+  TWAP start checks its slices against the minimum order value at the stored price, however
+  old. That check sizes nothing, and every slice still reads before it is sent.
   A slice waiting for that read stays in the schedule: once taken out it is saved as in
   flight, which a restore must treat as possibly sent.
 - A symbol wanted again while its unsubscribe is still queued is resubscribed: without a

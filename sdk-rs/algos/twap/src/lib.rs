@@ -230,7 +230,11 @@ pub enum TwapEffect {
     /// A limit slice is due and its stored price is old: read it, then report to
     /// `TwapBook::price_read`. The slice stays scheduled until then.
     #[cfg(feature = "ticker-interest")]
-    ReadPrice { twap_id: String, symbol: String },
+    ReadPrice {
+        twap_id: String,
+        read: u64,
+        symbol: String,
+    },
     /// Stop the chaser and cancel its open order.
     RemoveChaser { twap_id: String, chaser_id: String },
     /// The TWAP ended: cancel whatever of its direct limit slices still rests. A
@@ -536,6 +540,7 @@ impl TwapBook {
     pub(crate) fn price_read(
         &mut self,
         twap_id: &str,
+        read: u64,
         outcome: Result<(), String>,
         env: &mut dyn TwapEnv,
         view: &dyn TwapMarketView,
@@ -543,7 +548,9 @@ impl TwapBook {
         let mut effects = Vec::new();
         let mut entries = self.entries.iter_mut();
         if let Some(entry) = entries.find(|entry| entry.instance.id == twap_id) {
-            entry.instance.price_read(outcome, env, view, &mut effects);
+            entry
+                .instance
+                .price_read(read, outcome, env, view, &mut effects);
         }
         self.settle(&mut effects);
         effects

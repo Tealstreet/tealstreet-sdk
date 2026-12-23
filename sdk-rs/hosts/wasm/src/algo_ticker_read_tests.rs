@@ -31,11 +31,32 @@ fn answer_price(cx: &mut Cx<'_, ()>, command: CommandId, last: f64) {
     cx.done(command, "null".into());
 }
 
-pub(super) fn answer_held(cx: &mut Cx<'_, ()>, last: f64) {
-    let Some(PriceRead::Held(Some(command))) = UNSTREAMED.get() else {
-        panic!("no price read is waiting");
-    };
-    answer_price(cx, command, last);
+/// `price <last>` answers the held read, `unpriced <command>` fails that one and
+/// `long <symbol>` opens a position.
+pub(super) fn message(cx: &mut Cx<'_, ()>, text: &str) -> bool {
+    if let Some(last) = text.strip_prefix("price ") {
+        let Some(PriceRead::Held(Some(command))) = UNSTREAMED.get() else {
+            panic!("no price read is waiting");
+        };
+        answer_price(cx, command, last.parse().unwrap());
+    } else if let Some(command) = text.strip_prefix("unpriced ") {
+        fail_read(cx, command.parse().unwrap());
+    } else if let Some(symbol) = text.strip_prefix("long ") {
+        let mut position = cx.store.positions()[0].clone();
+        position.id = symbol.into();
+        position.symbol = symbol.into();
+        cx.store.set_positions(vec![position]);
+    } else {
+        return false;
+    }
+    true
+}
+
+fn fail_read(cx: &mut Cx<'_, ()>, command: CommandId) {
+    cx.fail(
+        command,
+        VenueError::new("Couldn't read the price").outcome(safe_cex_engine::Outcome::NotSent),
+    );
 }
 
 pub(super) fn stale(now: f64) -> Vec<String> {
@@ -46,10 +67,7 @@ pub(super) fn stale(now: f64) -> Vec<String> {
 pub(super) fn read(cx: &mut Cx<'_, ()>, command: CommandId) {
     match UNSTREAMED.get() {
         Some(PriceRead::At(last)) => answer_price(cx, command, last),
-        Some(PriceRead::Fails) => cx.fail(
-            command,
-            VenueError::new("Couldn't read the price").outcome(safe_cex_engine::Outcome::NotSent),
-        ),
+        Some(PriceRead::Fails) => fail_read(cx, command),
         Some(PriceRead::Held(_)) => UNSTREAMED.set(Some(PriceRead::Held(Some(command)))),
         None => panic!("a live price is never read"),
     }
@@ -351,6 +369,44 @@ fn a_twap_started_after_a_quiet_spell_reads_the_price_first() {
     );
 }
 
+/// The read asked for before the pause fails after the resume has asked for its own.
+#[test]
+fn a_twap_ignores_the_answer_to_a_read_it_no_longer_waits_on() {
+    let (mut engine, commands, said) =
+        unstreamed(PriceRead::Held(None), "twap:start", &limit_twap());
+    let Some(PriceRead::Held(Some(first))) = UNSTREAMED.get() else {
+        panic!("no read is out");
+    };
+    let id = twap_id(&said);
+    for (op, now) in [("twap:pause", 50.0), ("twap:resume", 60.0)] {
+        engine.algo_op(op, &id, now, WALL + now).unwrap();
+    }
+    engine.algo_advance(100.0, WALL + 100.0);
+    assert_eq!(reads(&commands), 2);
+    engine
+        .ws_message(1.0, &format!("unpriced {first}"), 150.0)
+        .unwrap();
+    engine.algo_advance(150.0, WALL + 150.0);
+    engine.ws_message(1.0, "price 200", 200.0).unwrap();
+    engine.algo_advance(200.0, WALL + 200.0);
+    assert_eq!(
+        placed(&commands),
+        [(OrderType::Limit, Some(200.0), None, 0.5)]
+    );
+    let sent = saved_twap(&emits(&mut engine)).to_string();
+    assert!(sent.contains(r#""ordersSizes":[0.5]"#), "{sent}");
+}
+
+/// The only TWAP's id, as an op takes it.
+fn twap_id(emits: &[Value]) -> String {
+    let id = emits
+        .iter()
+        .filter(|emit| emit["op"] == "twap:stateUpdate")
+        .find_map(|emit| emit["data"].as_object()?.keys().next().cloned())
+        .unwrap_or_else(|| panic!("no TWAP: {emits:?}"));
+    Value::from(id).to_string()
+}
+
 /// The last saved row of the only TWAP.
 fn saved_twap(emits: &[Value]) -> Value {
     emits
@@ -387,6 +443,21 @@ fn an_exec_wait_already_met_ends_without_a_price() {
     // The buy then sizes itself, so the one unanswered read is its own.
     let steps = |emit: &Value| emit["data"]["completedSteps"].as_f64();
     assert_eq!(said.iter().rev().find_map(steps), Some(1.0), "{said:?}");
+}
+
+/// Another branch met while the price is still being read ends the wait in time.
+#[cfg(feature = "algos-exec")]
+#[test]
+fn an_exec_wait_sees_a_position_open_while_its_price_read_stalls() {
+    let wait = exec("wait either (position ATUSDT) or (price > 150) timeout=1s; cancel all");
+    let (mut engine, commands, _) = unstreamed(PriceRead::Held(None), "exec", &wait);
+    assert_eq!(reads(&commands), 1);
+    engine.ws_message(1.0, "long ATUSDT", 200.0).unwrap();
+    for now in (300..=1_500).step_by(100) {
+        engine.algo_advance(f64::from(now), WALL + f64::from(now));
+    }
+    let said = Value::from(emits(&mut engine)).to_string();
+    assert!(!said.contains("timed out"), "{said}");
 }
 
 /// An expired wait never sends, even when the price it was reading then meets it.
@@ -474,12 +545,7 @@ fn a_price_that_grew_old_during_a_quiet_wait_is_read_before_the_order() {
 fn a_twap_paused_while_its_price_is_read_sends_after_the_resume_at_a_new_price() {
     let (mut engine, commands, said) =
         unstreamed(PriceRead::Held(None), "twap:start", &limit_twap());
-    let id = said
-        .iter()
-        .filter(|emit| emit["op"] == "twap:stateUpdate")
-        .find_map(|emit| emit["data"].as_object()?.keys().next().cloned())
-        .unwrap_or_else(|| panic!("no TWAP: {said:?}"));
-    let id = Value::from(id).to_string();
+    let id = twap_id(&said);
     engine
         .algo_op("twap:pause", &id, 50.0, WALL + 50.0)
         .unwrap();

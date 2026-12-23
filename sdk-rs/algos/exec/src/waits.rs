@@ -350,33 +350,40 @@ pub(crate) async fn run(
             describe,
             timeout,
             sustain,
-            symbol,
+            symbol: focused,
         } => {
             let start = safe_cex_algos::executor::Instant::now();
             let mut held = None;
             let mut priced = Vec::new();
             if crate::READS {
-                condition.priced_symbols(&symbol, &mut priced);
+                condition.priced_symbols(&focused, &mut priced);
             }
             let elapsed_ms = || start.elapsed().as_secs_f64() * 1000.;
             let mut read_at = f64::NEG_INFINITY;
             let mut expired = false;
             loop {
                 // Checked before any read: a branch that needs no price is met without one.
-                let mut met = !expired && condition.check(&snapshot(), &symbol);
+                let mut met = !expired && condition.check(&snapshot(), &focused);
                 let unread = crate::READS && !met && !expired;
                 if unread && elapsed_ms() - read_at >= READ_RETRY_MS {
                     for symbol in &priced {
-                        if !expired && cx.port.store().is_stale(symbol) {
-                            // Unread, the condition stays unmet and the wait times out.
-                            let left = (timeout - elapsed_ms()).max(0.).ceil() as u64;
-                            let read = cx.fresh_price(symbol);
-                            let _ = safe_cex_algos::executor::timeout(left, read).await;
+                        if met || expired || !cx.port.store().is_stale(symbol) {
+                            continue;
+                        }
+                        // Unread, a price never meets the condition; another branch still can.
+                        let mut read = std::pin::pin!(cx.fresh_price(symbol));
+                        loop {
+                            let left = (timeout - elapsed_ms()).clamp(0., 100.).ceil() as u64;
+                            let read = safe_cex_algos::executor::timeout(left, read.as_mut());
+                            let answered = read.await.is_ok();
                             read_at = elapsed_ms();
                             expired = read_at >= timeout;
+                            met = !expired && condition.check(&snapshot(), &focused);
+                            if answered || met || expired {
+                                break;
+                            }
                         }
                     }
-                    met = !expired && condition.check(&snapshot(), &symbol);
                 }
                 let elapsed = elapsed_ms();
                 // A late wake or a late price never meets a wait that has run out.

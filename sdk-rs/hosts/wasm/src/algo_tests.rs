@@ -46,8 +46,8 @@ impl Venue for TestVenue {
             return;
         }
         #[cfg(feature = "ticker-interest")]
-        if let Some(last) = text.strip_prefix("price ") {
-            return ticker_reads::answer_held(cx, last.parse().unwrap());
+        if ticker_reads::message(cx, text) {
+            return;
         }
         let Some(id) = text.strip_prefix("fill ") else {
             return;

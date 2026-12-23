@@ -227,12 +227,12 @@ impl BybitLinear {
         symbol: &str,
         reference: StopTriggerType,
     ) -> Option<f64> {
-        let ticker = cx.store.ticker(symbol)?;
         let seen = cx.store.reference_seen_at(symbol, reference);
         let read = self.price_read(cx, symbol, reference);
         if let Some(read) = read.filter(|read| seen.is_none_or(|seen| read.at > seen)) {
             return Some(read.price(reference));
         }
+        let ticker = cx.store.ticker(symbol)?;
         Some(match reference {
             StopTriggerType::LastPrice => ticker.last,
             StopTriggerType::MarkPrice => ticker.mark,

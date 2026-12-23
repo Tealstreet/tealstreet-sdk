@@ -527,17 +527,17 @@ impl Inner {
     }
 
     #[cfg(feature = "ticker-interest")]
-    fn read_price(inner: &Rc<Self>, cx: &AlgoCx, twap_id: String, symbol: String) {
+    fn read_price(inner: &Rc<Self>, cx: &AlgoCx, twap_id: String, read: u64, symbol: String) {
         let owner = inner.owner_snapshot();
         let (inner, cx) = (inner.clone(), cx.clone());
         cx.clone().spawn(async move {
-            let read = cx.fresh_price(&symbol).await;
-            let outcome = read.map_err(|error| error.message);
+            let outcome = cx.fresh_price(&symbol).await;
+            let outcome = outcome.map_err(|error| error.message);
             if Self::refresh_owner(&inner, &cx) | (inner.owner_snapshot() != owner) {
                 return;
             }
             let effects = Self::drive(&inner, &cx, cx.now_ms(), |book, host, view| {
-                book.price_read(&twap_id, outcome, host, view)
+                book.price_read(&twap_id, read, outcome, host, view)
             });
             Self::run(&inner, &cx, effects);
             inner.rescheduled.notify_one();
@@ -613,8 +613,12 @@ impl Inner {
                     );
                 }
                 #[cfg(feature = "ticker-interest")]
-                TwapEffect::ReadPrice { twap_id, symbol } => {
-                    Self::read_price(inner, cx, twap_id, symbol);
+                TwapEffect::ReadPrice {
+                    twap_id,
+                    read,
+                    symbol,
+                } => {
+                    Self::read_price(inner, cx, twap_id, read, symbol);
                     dispatched = true;
                 }
                 TwapEffect::RemoveChaser { chaser_id, .. } => inner.chasers.remove(cx, &chaser_id),

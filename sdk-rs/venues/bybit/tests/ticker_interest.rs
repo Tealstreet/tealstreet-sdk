@@ -870,6 +870,19 @@ fn a_limit_or_market_order_with_a_trigger_reads_its_price_first() {
     }
 }
 
+/// The price just read decides the side even when no row was ever stored.
+#[test]
+fn a_trigger_is_priced_by_its_own_read_when_the_store_has_no_row() {
+    let v = Variant::Linear;
+    let mut h = ready(v, Some(symbols(&[])));
+    h.engine.store_mut().set_tickers(Vec::new());
+    h.command(conditional("SOLUSDT", 3050.0));
+    h.respond(&format!("{POSITION_READ}SOLUSDT"), 200, ONE_WAY);
+    price(&mut h, "SOLUSDT", "3100");
+    let body = h.take("/v5/order/create").body.unwrap();
+    assert!(body.contains(r#""triggerDirection":"2""#), "{body}");
+}
+
 /// A read that repeats the stored price is still news: the price is current.
 #[test]
 fn an_unchanged_read_ends_staleness() {
