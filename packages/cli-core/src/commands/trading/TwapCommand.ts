@@ -448,7 +448,7 @@ export class TwapCommand extends TradingBaseCommand {
 
     // The CLI runs the TypeScript TWAP, which has no start gate of its own (TEAL-121).
     const chases = useChaserOrders || chasePolicy?.useChaserOrders === true;
-    const rules = exchange.sliceMinimum?.(symbol, { market: !chases, reduceOnly });
+    const rules = exchange.sliceMinimum?.(symbol, { market: !chases, reduceOnly, slices });
     const unplaceable =
       rules &&
       twapSliceMinimumError({ symbol, size: totalSize, ordersCount: slices, randomnessPercentage: 0, ...rules });

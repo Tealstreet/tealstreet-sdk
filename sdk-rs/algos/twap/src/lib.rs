@@ -73,12 +73,13 @@ pub trait TwapMarketView {
     /// is refused when a slice is below the larger of the two (AGT-286). One lookup
     /// for both: a second market read costs every venue's wasm budget.
     /// The minimum includes the venue's minimum order value at the current price,
-    /// which a `reduce_only` slice is not held to (TEAL-121).
+    /// which most venues do not hold a `reduce_only` slice to (TEAL-121).
     fn amount_rules(
         &self,
         _symbol: &str,
         _kind: OrderKind,
         _reduce_only: bool,
+        _slices: u32,
     ) -> Option<(f64, f64)> {
         None
     }

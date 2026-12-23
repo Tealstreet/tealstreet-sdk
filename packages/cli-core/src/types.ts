@@ -87,7 +87,7 @@ export interface ExchangeLike {
   /** The amount step and smallest order the venue takes now, in order units. */
   sliceMinimum?: (
     symbol: string,
-    order?: { market?: boolean; reduceOnly?: boolean },
+    order?: { market?: boolean; reduceOnly?: boolean; slices?: number },
   ) => { step: number; minimum: number } | undefined;
   placeOrder?: (opts: PlaceOrderOpts) => Promise<string[]>;
   placeOrders?: (opts: PlaceOrderOpts[]) => Promise<string[]>;

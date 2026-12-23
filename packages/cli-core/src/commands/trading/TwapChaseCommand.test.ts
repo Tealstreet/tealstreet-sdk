@@ -452,7 +452,7 @@ describe('TwapCommand — slices the venue would refuse (TEAL-121)', () => {
       'TWAP BTCUSDT rejected: each slice would be 0.0002, below the minimum 0.001; use at most 20 slices or a larger size',
     );
     expect(result.taskAction).toBeUndefined();
-    expect(sliceMinimum).toHaveBeenCalledWith('BTCUSDT', { market: true, reduceOnly: false });
+    expect(sliceMinimum).toHaveBeenCalledWith('BTCUSDT', { market: true, reduceOnly: false, slices: 100 });
   });
 
   it('checks a chase and passes reduce through to the venue rule', async () => {
@@ -460,7 +460,7 @@ describe('TwapCommand — slices the venue would refuse (TEAL-121)', () => {
     const chase = ['twap', 'chase', 'buy', '$1000', 'into', '100', 'over', '10'];
     expect((await new TwapCommand().execute(ctx(chase, exchange))).success).toBe(false);
     await new TwapCommand().execute(ctx([...chase, 'reduce'], exchange));
-    expect(sliceMinimum).toHaveBeenLastCalledWith('BTCUSDT', { market: false, reduceOnly: true });
+    expect(sliceMinimum).toHaveBeenLastCalledWith('BTCUSDT', { market: false, reduceOnly: true, slices: 100 });
   });
 
   it('starts a plan the venue accepts, and one whose limits are unknown', async () => {

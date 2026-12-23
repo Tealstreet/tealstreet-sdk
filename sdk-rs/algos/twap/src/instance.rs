@@ -351,6 +351,7 @@ impl TwapInstance {
                 self.options.symbol(),
                 self.options.slice_kind(),
                 self.options.reduce_only,
+                self.options.orders_count,
             )
             .map(|(step, _)| step)
             .filter(|step| step.is_finite() && *step > 0.0)

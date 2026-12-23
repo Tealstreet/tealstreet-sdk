@@ -102,8 +102,10 @@ A 1000-slice plan of sub-step slices used to start and refuse, and toast, every
 slice. The minimum also covers the venue's minimum order value (TEAL-121):
 `OrderMinimum::required` turns `OrderMinimum::value` into order units at the last
 price when the plan starts, because Bybit refuses a $4 slice that clears its 0.001
-BTC amount minimum. Reduce-only plans are exempt, as venues let small positions close,
-and with no price nothing is refused on value. Binance (Spot too), Bybit, Bitget
+BTC amount minimum. Reduce-only plans are exempt unless the venue states
+`value_binds_reduces`: Hyperliquid refused each $8 slice of a reduce-only plan but closed a
+whole $8 position (live, 2026-12-22), so only its single-slice reduces are exempt. With no
+price nothing is refused on value. Binance (Spot too), Bybit, Bitget
 (except coin-margined), BingX futures, GRVT, AsterDEX, Hyperliquid and Lighter's resting
 orders state a value; on other venues it is still left to the venue and to the pause
 above. The browser and CLI read the same number through the wasm `sliceMinimum`. Restores and amendments are not gated; their sub-step slices take

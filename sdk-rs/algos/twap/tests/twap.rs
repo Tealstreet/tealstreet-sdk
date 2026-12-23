@@ -92,6 +92,7 @@ impl TwapMarketView for View {
         _symbol: &str,
         _kind: safe_cex_algo_twap::OrderKind,
         _reduce_only: bool,
+        _slices: u32,
     ) -> Option<(f64, f64)> {
         if self.skip_admission.replace(false) {
             return None;

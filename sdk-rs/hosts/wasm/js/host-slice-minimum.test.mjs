@@ -14,10 +14,10 @@ test('the slice minimum passes the order kind through and names both numbers', (
     sliceMinimum: (...args) => (seen.push(args), args[0] === 'BTCUSDT' ? new Float64Array([0.001, 0.05]) : undefined),
   });
   assert.deepEqual(host.sliceMinimum('BTCUSDT'), { step: 0.001, minimum: 0.05 });
-  assert.equal(host.sliceMinimum('NOPE', { market: false, reduceOnly: true }), undefined);
+  assert.equal(host.sliceMinimum('NOPE', { market: false, reduceOnly: true, slices: 3 }), undefined);
   assert.deepEqual(seen, [
-    ['BTCUSDT', true, false],
-    ['NOPE', false, true],
+    ['BTCUSDT', true, false, 1],
+    ['NOPE', false, true, 3],
   ]);
 });
 

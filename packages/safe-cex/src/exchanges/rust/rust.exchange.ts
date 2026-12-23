@@ -1906,7 +1906,7 @@ export class RustEngineExchange extends BaseExchange {
 
   /** The amount step and smallest order the venue takes for `symbol` now, in order units, as a
    * Rust TWAP start is gated on them; undefined before the engine loads or on an older build. */
-  sliceMinimum = (symbol: string, order?: { market?: boolean; reduceOnly?: boolean }) =>
+  sliceMinimum = (symbol: string, order?: { market?: boolean; reduceOnly?: boolean; slices?: number }) =>
     this.host?.sliceMinimum(symbol, order);
 
   /** Start the engine's algos under the worker's account name; false on a build

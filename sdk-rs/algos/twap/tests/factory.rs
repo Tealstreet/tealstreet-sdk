@@ -1751,6 +1751,43 @@ async fn the_start_gate_holds_slices_to_the_minimum_order_value() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_reduce_plan_is_held_to_the_value_only_where_the_venue_holds_partial_reduces() {
+    // Hyperliquid, live: three $8 reduce-only slices were each refused; one $8 whole close filled.
+    LocalSet::new()
+        .run_until(async {
+            let port = port_with_minimums(
+                |_| {},
+                |market, _| OrderMinimum {
+                    value: 10.0,
+                    value_binds_reduces: true,
+                    ..OrderMinimum::of_market(market)
+                },
+            );
+            port.store.borrow_mut().tickers.insert(
+                "BTCUSDT".to_owned(),
+                safe_cex_engine::model::Ticker {
+                    symbol: "BTCUSDT".into(),
+                    last: 100.0,
+                    ..Default::default()
+                },
+            );
+            let cx = AlgoCx::new(port.clone(), Scope::new());
+            let factory = TwapFactory::new("a", cx, Rc::new(Chasers::default()));
+            let reduce = |size: f64, count: u32| {
+                let extra = json!({ "size": size, "ordersCount": count, "reduceOnly": true });
+                serde_json::from_str(&twap_options(extra)).unwrap()
+            };
+            assert_eq!(
+                factory.start(reduce(0.24, 3)).unwrap_err().message,
+                BELOW_MINIMUM
+            );
+            factory.start(reduce(0.08, 1)).unwrap();
+            factory.start(reduce(0.3, 3)).unwrap();
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn market_slices_are_gated_on_the_market_order_minimum() {
     // Binance futures: limit orders hold to LOT_SIZE (0.001), market orders to the
     // merged MARKET_LOT_SIZE minimum (0.01). 0.005-BTC slices pass only as limits.

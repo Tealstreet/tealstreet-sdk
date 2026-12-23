@@ -18,6 +18,9 @@ pub struct OrderMinimum {
     /// publishes none. The engine does not refuse on it (the venue prices the order
     /// itself): it is for algo start gates, through [`Self::required`] (TEAL-121).
     pub value: f64,
+    /// Reducing part of a position is held to `value` too, as on Hyperliquid (live,
+    /// 2026-12-22: an $8 partial reduce was refused, closing the whole $8 was not).
+    pub value_binds_reduces: bool,
 }
 
 impl OrderMinimum {
@@ -28,14 +31,16 @@ impl OrderMinimum {
             amount: market.limits.amount.min,
             contracts: market.is_inverse == Some(true),
             value: 0.0,
+            value_binds_reduces: false,
         }
     }
 
     /// The smallest order the venue takes at `price`, in order-amount units: the largest
-    /// of the step, the amount minimum and the value minimum. Venues let small positions
-    /// close below the value minimum, so a `reduce_only` order is not held to it.
-    pub fn required(&self, market: &Market, price: f64, reduce_only: bool) -> f64 {
-        let worth = if reduce_only {
+    /// of the step, the amount minimum and the value minimum. A `reduce_only` order is
+    /// held to the value only where [`Self::value_binds_reduces`], and then only as one of
+    /// several `slices`: a single one may close the whole position.
+    pub fn required(&self, market: &Market, price: f64, reduce_only: bool, slices: u32) -> f64 {
+        let worth = if reduce_only && !(self.value_binds_reduces && slices > 1) {
             0.0
         } else {
             self.amount_at(market, price)
@@ -432,9 +437,15 @@ mod tests {
         let mut m = market(0.001, 0.001);
         assert_eq!(five(&m).amount_at(&m, 100.0), 0.05);
         assert_eq!(OrderMinimum::of_market(&m).amount_at(&m, 100.0), 0.0);
-        assert_eq!(five(&m).required(&m, 100.0, false), 0.05);
-        assert_eq!(five(&m).required(&m, 100.0, true), 0.001, "closing");
-        assert_eq!(five(&m).required(&m, 1e6, false), 0.001, "amount binds");
+        assert_eq!(five(&m).required(&m, 100.0, false, 1), 0.05);
+        assert_eq!(five(&m).required(&m, 100.0, true, 9), 0.001, "reducing");
+        assert_eq!(five(&m).required(&m, 1e6, false, 1), 0.001, "amount binds");
+        let binds = OrderMinimum {
+            value_binds_reduces: true,
+            ..five(&m)
+        };
+        assert_eq!(binds.required(&m, 100.0, true, 2), 0.05, "partial reduces");
+        assert_eq!(binds.required(&m, 100.0, true, 1), 0.001, "a whole close");
         for unknown in [0.0, f64::NAN, -1.0] {
             assert_eq!(five(&m).amount_at(&m, unknown), 0.0, "{unknown}");
         }

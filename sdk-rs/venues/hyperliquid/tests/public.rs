@@ -1039,4 +1039,5 @@ fn the_minimum_order_value_reaches_the_order_minimum() {
     let market = e.store().market("BTC-PERP").unwrap();
     let minimum = e.order_minimum(market, safe_cex_engine::model::OrderType::Market);
     assert_eq!(minimum.value, 10.0);
+    assert!(minimum.value_binds_reduces, "partial reduces are refused");
 }
