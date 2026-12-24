@@ -38,7 +38,7 @@ function record(extra = {}) {
     finiteCommandNumbers: false, finiteHistoryBounds: false, rejectOrderHistoryFilters: false,
     publicCatalogueValidation: false, isolatedBookSubscriptions: false,
     inverseClosedPositions: false, scheduleCancel: false, orderHistoryNeedsSymbol: false, freshPositions: false,
-    nukeAccountCancel: false, symbolCancelMissesUnseen: false, orderReadCovers: false, enforcesReduceOnly: false, reduceOnlyMarket: false,
+    nukeAccountCancel: false, symbolCancelMissesUnseen: false, orderReadCovers: false, enforcesReduceOnly: false, reduceOnlyMarket: false, refusesRestingEntryLegs: false,
     ...extra,
   };
 }
@@ -47,7 +47,7 @@ test('only runtime-advertised commands are selected; policy fields add no ops', 
   assert.deepEqual(advertisedCommands(record()).map((probe) => probe.command.op), ['cancelSymbolOrders']);
   const probes = advertisedCommands(record({
     orderBookQuery: true, scheduleCancel: true, options: true, optionCapabilities: {},
-    bybitExecutionControls: true, quantityUnits: 'contractCount', orderReadCovers: true, enforcesReduceOnly: true, reduceOnlyMarket: true,
+    bybitExecutionControls: true, quantityUnits: 'contractCount', orderReadCovers: true, enforcesReduceOnly: true, reduceOnlyMarket: true, refusesRestingEntryLegs: true,
   }));
   assert.deepEqual(probes.map((probe) => probe.command.op), [
     'cancelSymbolOrders', 'fetchOrderBook', 'fetchOptionChain', 'fetchOptionChains', 'fetchAccountGreeks',

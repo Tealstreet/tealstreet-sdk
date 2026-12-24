@@ -73,6 +73,14 @@ fn check_quote(
     }
 }
 
+/// The order a modify was accepted as, under its new oid.
+fn record_with(record: &crate::account::Placement, oid: u64) -> Order {
+    let mut order = record.order.clone();
+    order.id = oid.to_string();
+    order.status = OrderStatus::Open;
+    order
+}
+
 impl Hyperliquid {
     /// Native modify cancels first even for GTC; compare the exact wire price before release.
     pub(super) fn amend_quote_check(
@@ -340,6 +348,9 @@ impl Hyperliquid {
         if self.spot {
             self.refresh_account(cx);
         }
+        if moved && self.read_final_fills(cx, &request.context, Some(record_with(record, oid))) {
+            return;
+        }
         self.pump_trades(cx);
     }
 
@@ -418,6 +429,10 @@ impl Hyperliquid {
             .retain(|p| p.order.symbol != source.symbol || p.order.side != source.side);
         self.account.pending.remove(&source.id);
         self.trading.intended_tif.remove(&source.id);
+        // A cut's source is this amend's own replacement, which no longer rests.
+        if let Some(job) = self.trading.active.as_mut() {
+            job.ids.retain(|id| *id != source.id);
+        }
     }
 
     /// Refused before the cancel, leaving the order as it was, or an unproven refusal.

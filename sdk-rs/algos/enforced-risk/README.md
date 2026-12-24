@@ -128,6 +128,16 @@ stop). Once a move lands its warning goes, and a stop still refused is warned ab
 kept on its backoff. A replacement with
 no answer warns `auto_move_unanswered` and keeps the warning until the stop rests or the side is flat.
 
+**A side has one recheck, and its earliest wait wins** (`Event::RecheckAfter`, TEAL-1086). A host never lets a later one put off a
+nearer one, and nothing cancels it, since another wait may rest on it. In turn every pass, as it ends, asks again for the waits it may
+have returned on without asking (`rearm_waits`: the hold for a sent stop's row and the refusal backoffs), because a nearer wait may have
+used the recheck up. A new kind of wait asks on every pass or joins that list.
+
+Bybit refuses every move of a part-filled entry's stop until the entry fills further, completes or is cancelled (TEAL-1086).
+After that refusal the move is not sent again until the entry's filled size or status changes; the warning stays, and the side's own
+stop is still placed, moved and retried. The other half of the web's TEAL-1086, `settlesAll`, has no twin: it clears the web's records of
+stop moves in flight, and no host of this crate keeps any.
+
 An add that needs a resting entry's attached stop moved is refused where no pass can move it (TEAL-1004), since the
 order would be out before its stop could follow. `venues::attached_stop_held_by` is script-api-core's `attachedStopHeldBy`, which
 carries each venue's reason; the `venues` and `web.attachedStopVenues` parity families fail if a copy differs.
