@@ -5,6 +5,8 @@ import { OrderSide, OrderType, PlaceOrderOpts, PositionSide } from '@tealstreet/
 import { assertCloseLikeOrderAmount } from '@tealstreet/script-api-core/src/order/orderPricing';
 import { closeSelectorOf, isSizeToken } from '../../order/orderTokens';
 
+const MAY_BE_OPEN = "but the position list isn't complete, so one may still be open";
+
 /**
  * Close command - closes positions, optionally partial.
  *
@@ -162,11 +164,24 @@ export class CloseCommand extends TradingBaseCommand {
       }
     }
 
-    const missing = `No ${held} open on ${unmatched.join(', ')}`;
-    if (unmatched.length === possibleSymbols.length) return this.error(`${missing}. Nothing was closed.`);
+    const proven = this.positionsProven(exchange);
+    const on = unmatched.join(', ');
+    const missing = proven ? `No ${held} open on ${on}` : `No ${held} is listed on ${on}, ${MAY_BE_OPEN}`;
+    if (unmatched.length === possibleSymbols.length) {
+      return this.error(`${missing}. Nothing was closed.${proven ? '' : ' Check your positions.'}`);
+    }
     this.printSuccess(ctx, sizeArg ? 'Partial close placed' : 'Positions closed');
+    if (unmatched.length > 0 && !proven) {
+      const message = `${missing}. Check your positions.`;
+      return { ...this.error(message), errorDetails: { message, outcome: 'unknown' } };
+    }
     if (unmatched.length > 0) this.printWarning(ctx, missing);
     return this.success();
+  }
+
+  /** A row can drop out of a loaded list for a moment; only the engine's complete list shows there is no position. */
+  private positionsProven(exchange: NonNullable<CommandContext['exchange']>): boolean {
+    return exchange.store?.loaded?.positionsComplete === true;
   }
 
   /** Returns the first arg that looks like a USD size or percent. */
@@ -235,10 +250,13 @@ export class CloseCommand extends TradingBaseCommand {
     if (targets.length === 0) {
       const skippedNote =
         skipped.length > 0 ? ` (skipped whitelisted: ${[...new Set(skipped)].sort().join(', ')})` : '';
-      this.printInfo(
-        ctx,
-        `(no ${head === 'allpos' || head === 'all' ? 'open' : head} positions to close)${skippedNote}`,
-      );
+      const kind = head === 'allpos' || head === 'all' ? 'open' : head === 'longs' ? 'long' : 'short';
+      if (!this.positionsProven(exchange)) {
+        return this.error(
+          `No ${kind} positions are listed, ${MAY_BE_OPEN}. Nothing was closed. Check your positions.${skippedNote}`,
+        );
+      }
+      this.printInfo(ctx, `(no ${kind === 'open' ? kind : head} positions to close)${skippedNote}`);
       return this.success();
     }
     if (skipped.length > 0) {

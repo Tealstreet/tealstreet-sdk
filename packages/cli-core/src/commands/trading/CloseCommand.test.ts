@@ -31,6 +31,7 @@ function createMockExchange(
       ],
       orders: [],
       positions,
+      loaded: { positions: true, positionsComplete: true },
     },
     emitter: {
       on: vi.fn(),
@@ -371,6 +372,40 @@ describe('CloseCommand', () => {
       expect((await command.execute(ctx)).success).toBe(true);
       expect(exchange.placeOrder).toHaveBeenCalledTimes(1);
       expect(ctx.adapter.printWarning).toHaveBeenCalledWith('No position open on BTCUSDT');
+    });
+
+    // A loaded table alone proves nothing: a row can be missing from it for a moment.
+    describe.each([[{ positions: true, positionsComplete: false }], [{ positions: true }]])('while %j', (loaded) => {
+      const incomplete = (positions: Parameters<typeof createMockExchange>[0]) => {
+        const exchange = createMockExchange(positions);
+        exchange.store!.loaded = loaded as never;
+        return exchange;
+      };
+
+      it.each([
+        [['close'], [], 'No position is listed on BTCUSDT'],
+        [['close', 'long'], short, 'No long position is listed on BTCUSDT'],
+        [['close', 'all'], [], 'No open positions are listed'],
+        [['close', 'longs'], short, 'No long positions are listed'],
+      ])('%j does not call it closed', async (args, positions, says) => {
+        const exchange = incomplete(positions);
+        const ctx = createMockContext(args, exchange, 'BTCUSDT');
+        const result = await command.execute(ctx);
+        expect(result.success).toBe(false);
+        expect(result.error).toContain(says);
+        expect(result.error).toContain('may still be open. Nothing was closed. Check your positions.');
+        expect(exchange.placeOrder).not.toHaveBeenCalled();
+      });
+
+      it('closes what is listed, then fails for the rest', async () => {
+        const exchange = incomplete([{ symbol: 'ETHUSDT', side: PositionSide.Long, contracts: 1 }]);
+        const ctx = createMockContext(['close', 'BTCUSDT,ETHUSDT'], exchange, 'BTCUSDT');
+        const result = await command.execute(ctx);
+        expect(exchange.placeOrder).toHaveBeenCalledTimes(1);
+        expect(ctx.adapter.printSuccess).toHaveBeenCalledWith('Positions closed');
+        expect(result).toMatchObject({ success: false, errorDetails: { outcome: 'unknown' } });
+        expect(result.error).toContain('No position is listed on BTCUSDT');
+      });
     });
   });
 

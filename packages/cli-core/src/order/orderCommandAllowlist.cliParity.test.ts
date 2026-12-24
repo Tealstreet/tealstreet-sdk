@@ -97,6 +97,7 @@ function makeExchange(positions: Position[]): ExchangeLike {
       tickers: Object.values(TICKERS),
       orders: [],
       positions,
+      loaded: { positions: true, positionsComplete: true },
       balance: { free: 1000, used: 0, total: 1000, upnl: 0 },
     },
     emitter: { on: vi.fn(), off: vi.fn(), emit: vi.fn() },
