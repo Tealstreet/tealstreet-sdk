@@ -1047,43 +1047,54 @@ export class ChaserOrderManager {
     } catch (error) {
       if (isPhemexTradingCapacityRefusal(error)) {
         if (!exchange.isDisposed) {
+          for (const order of pending) this.phemexSettlements.get(instance)?.reportedOpen.add(order.id);
           exchange.emitter.emit(
             'warning',
             `The chase stopped. ${instance.options.symbol} orders ${pending.map((order) => order.id).join(', ')} may still be open. Cancel them from your open orders.`,
           );
         }
       } else if (exchange.name === 'phemex' && instance.isStopped && !exchange.isDisposed) {
-        exchange.emitter.emit(
-          'warning',
-          `The chase could not confirm cancellation. ${instance.options.symbol} orders ${pending.map((order) => order.id).join(', ')} may still be open. Check your open orders.`,
-        );
+        this.warnUnconfirmedCancel(instance, pending.map((order) => order.id));
       }
       throw error;
     }
   }
 
+  private warnUnconfirmedCancel(instance: ChaserOrderInstance, ids: string[]) {
+    for (const id of ids) this.phemexSettlements.get(instance)?.reportedOpen.add(id);
+    instance.exchange.emitter.emit(
+      'warning',
+      `The chase could not confirm cancellation. ${instance.options.symbol} orders ${ids.join(', ')} may still be open. Check your open orders.`,
+    );
+  }
+
   /** Cancels a stopped Phemex chase's orders, one request each, and reports any it cannot settle. */
   private async settleStoppedOrders(instance: ChaserOrderInstance, phemex: PhemexChaseSettlement, ids: string[]) {
     const { exchange, options } = instance;
+    const hasEnded = (id: string) =>
+      exchange.store.orders.some(
+        (order) => order.id === id && (order.status === OrderStatus.Closed || order.status === OrderStatus.Canceled),
+      );
     const settle = async (id: string) => {
-      // A repricing cancel in flight answers first. Only an ordinary failure is retried.
+      // A repricing cancel in flight answers first. Only a refused or unsent cancel is retried.
       const inFlight = phemex.pendingCancel(id);
       if (inFlight) await inFlight.catch(() => {});
       try {
         if (await phemex.cancel(instance, [id], (orders) => this.cancelChaseOrders(instance, orders))) return;
       } catch {
-        // cancelChaseOrders has already said the order may still be open.
         phemex.cancelUnconfirmed = true;
-        return;
+        if (exchange.isDisposed || phemex.reportedOpen.has(id)) return;
+        // A repricing cancel that failed before the chase stopped has not named its order yet.
+        if (!hasEnded(id)) {
+          this.warnUnconfirmedCancel(instance, [id]);
+          return;
+        }
       }
       phemex.cancelUnconfirmed = true;
       if (exchange.isDisposed || phemex.stoppedExternally) return;
-      const ended = exchange.store.orders.some(
-        (order) => order.id === id && (order.status === OrderStatus.Closed || order.status === OrderStatus.Canceled),
-      );
       exchange.emitter.emit(
         'error',
-        ended
+        hasEnded(id)
           ? `Couldn’t confirm the final fills of chase order ${id} on ${options.symbol}. Check your position.`
           : `Couldn’t confirm the cancellation and final fills of chase order ${id} on ${options.symbol}. The order may still be open. Check open orders.`,
       );

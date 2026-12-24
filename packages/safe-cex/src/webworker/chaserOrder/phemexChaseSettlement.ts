@@ -37,6 +37,8 @@ export class PhemexChaseSettlement {
   placementRefused = false;
   cancelUnconfirmed = false;
   stoppedExternally = false;
+  /** Orders the user was already told may still be open. */
+  readonly reportedOpen = new Set<string>();
   private readonly cancellations = new Map<string, Promise<boolean>>();
 
   pendingCancel(orderId: string): Promise<boolean> | undefined {
@@ -49,7 +51,8 @@ export class PhemexChaseSettlement {
 
   /**
    * Cancels what is not already being cancelled in one request. Resolves true once every order's
-   * final fills are counted, and rejects when a cancel failed. A capacity refusal is never resent.
+   * final fills are counted, and rejects when a cancel failed. A capacity refusal or a cancel whose
+   * outcome is unknown is never resent.
    */
   async cancel(instance: ChaserOrderInstance, orderIds: string[], cancelOrders: CancelOrders): Promise<boolean> {
     const { exchange } = instance;
@@ -67,7 +70,7 @@ export class PhemexChaseSettlement {
       this.cancellations.set(
         id,
         settlement.catch((error) => {
-          if (!isPhemexTradingCapacityRefusal(error)) this.cancellations.delete(id);
+          if (!isPhemexTradingCapacityRefusal(error) && !isUnknownOutcome(error)) this.cancellations.delete(id);
           throw error;
         }),
       );

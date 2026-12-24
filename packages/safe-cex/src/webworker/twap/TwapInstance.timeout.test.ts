@@ -464,6 +464,52 @@ describe('Phemex CLI chaser settlement', () => {
     );
   });
 
+  it.each([false, true])('never resends a cancel whose outcome is unknown, and names its order (STOP: %s)', async (stop) => {
+    vi.mocked(exchange.cancelOrders).mockRejectedValue(
+      Object.assign(new Error('cancel reply lost'), { outcome: 'unknown' }),
+    );
+    exchange.store.orders.push(venueOrder(OrderStatus.Open));
+    await twap.placeOrder(0.3);
+    await vi.advanceTimersByTimeAsync(1_000);
+    Object.assign(exchange.store.tickersBySymbol[market.symbol], { bid: 49996 });
+    const update = vi.mocked(exchange.on).mock.calls.find(([event]) => event === 'update')?.[1] as (
+      data: StoreData,
+    ) => Promise<void>;
+    void update(exchange.store as unknown as StoreData).catch(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+    // The cancel has already failed; its fill lookups are still running.
+    if (stop) chaserOrderManagerInstance.remove(chaserOrderManagerInstance.instances[0].id);
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(exchange.cancelOrders).toHaveBeenCalledTimes(1);
+    expect(marketCalls(exchange)).toHaveLength(0);
+    const named = vi.mocked(exchange.emitter.emit).mock.calls.filter(
+      ([event, message]) => event === 'warning' && /maker may still be open/.test(String(message)),
+    );
+    expect(named).toHaveLength(1);
+  });
+
+  it('reports missing fills, not an open order, when an unanswered cancel took effect', async () => {
+    vi.mocked(exchange.cancelOrders).mockImplementation(async () => {
+      exchange.store.orders.splice(0, 1, venueOrder(OrderStatus.Canceled));
+      throw Object.assign(new Error('cancel reply lost'), { outcome: 'unknown' });
+    });
+    exchange.store.orders.push(venueOrder(OrderStatus.Open));
+    await twap.placeOrder(0.3);
+    await vi.advanceTimersByTimeAsync(1_000);
+    Object.assign(exchange.store.tickersBySymbol[market.symbol], { bid: 49996 });
+    const update = vi.mocked(exchange.on).mock.calls.find(([event]) => event === 'update')?.[1] as (
+      data: StoreData,
+    ) => Promise<void>;
+    void update(exchange.store as unknown as StoreData).catch(() => {});
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(marketCalls(exchange)).toHaveLength(0);
+    const messages = vi.mocked(exchange.emitter.emit).mock.calls.map(([, message]) => String(message));
+    expect(messages.filter((message) => /maker may still be open/.test(message))).toHaveLength(0);
+    expect(messages.filter((message) => message.startsWith('Couldn’t confirm the final fills'))).toHaveLength(1);
+  });
+
   it.each([true, false])('does not size from a status-only cancel (final history available: %s)', async (found) => {
     await twap.placeOrder(0.2);
     exchange.store.orders.push(venueOrder(OrderStatus.Open));
