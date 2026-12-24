@@ -97,7 +97,8 @@ const owned = <T extends { ownership?: Ownership }>(book: EnforcedRiskBook, opti
 /**
  * Order terms `genBook` never draws but hosts send: venue-proven position stops (`extra.stopScope`), whose sized set
  * `autoStopBook` completes with a remainder stop, stop-limits (`extra.conditionalOrderPrice`), which auto stop loss
- * cannot price, and a fine lot step, where `readEnforcedRiskBudget`'s billion-lot probe fits.
+ * answers `stopLimit` for where a market stop would fit, and a fine lot step, where `readEnforcedRiskBudget`'s
+ * billion-lot probe fits.
  */
 const withHostTerms = (rng: Rng, book: BookSpec): BookSpec => {
   const allPosition = rng.chance(0.6);
@@ -573,7 +574,11 @@ export const CORE_FAMILIES: Record<string, Family> = {
         ];
         const partial = rng.chance(0.7);
         const orders = [
-          stopOrder(side, 43_463.1, 0, { id: 'whole', close: true }),
+          stopOrder(side, 43_463.1, 0, {
+            id: 'whole',
+            close: true,
+            ...(rng.chance(0.2) && { extra: { conditionalOrderPrice: 43_400 } }),
+          }),
           ...entries
             .filter((order) => terms !== 'reserved' || order.id !== 'e2')
             .map((order) => (terms === 'childOnly' && order.id === partly ? { ...order, stopLoss: undefined } : order))
