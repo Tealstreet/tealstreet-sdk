@@ -440,7 +440,8 @@ async fn signing_mode_refusals_report_a_closed_reason_without_claiming_key_failu
                 "identity_namespace_conflict" => {
                     let collision = InitPayload {
                         account_name: crate::accounts::identity::digest("alice", &init).unwrap().unwrap(),
-                        exchange_name: "bybitinverse".into(),
+                        // A label-keyed venue registered under the identity digest.
+                        exchange_name: "txflow".into(),
                         ..init.clone()
                     };
                     Some(crate::accounts::testing::trading_account(&f.registry, "alice", &collision))
@@ -493,7 +494,17 @@ async fn assert_refusal_reason_class(code: usize, reason: &str, transient: bool)
         .unwrap();
     session.verification_completed(completed).await.unwrap();
     let raw = sent.try_recv().unwrap();
-    let frame: Value = serde_json::from_str(&raw).unwrap();
+    let mut frame: Value = serde_json::from_str(&raw).unwrap();
+    let venue_message = frame["d"]["data"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("venue_message");
+    assert_eq!(
+        venue_message,
+        private_read_metadata(code as i64)
+            .venue_message
+            .map(Value::String)
+    );
     assert_eq!(
         frame["d"]["data"][1],
         json!({
@@ -510,8 +521,8 @@ async fn assert_refusal_reason_class(code: usize, reason: &str, transient: bool)
         "Could not verify your key; account not attached"
     );
     assert!(
-        !raw.contains("synthetic"),
-        "raw venue messages and credential material must remain private"
+        !raw.contains("synthetic-key") && !raw.contains("synthetic-secret"),
+        "credential material must remain private"
     );
     assert!(session.joined.is_empty());
     assert_eq!(f.private_writes.load(Ordering::SeqCst), 0);

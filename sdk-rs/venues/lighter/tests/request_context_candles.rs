@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Drive actual preparation and claim boundaries; no immediate fixture claim.
 #[path = "../../../engine/tests/support/request_stats_frame.rs"]
 mod request_stats_frame;
@@ -492,7 +493,10 @@ fn command_entry_capacity_is_typed_before_native_validation_and_preserves_peers(
                 let error = result[0].as_ref().unwrap_err();
                 assert_eq!(error.kind, Some(ErrorKind::Internal));
                 assert_eq!(error.outcome, None, "Read refusal has no financial outcome");
-                assert_eq!(error.message, "Engine request capacity reached");
+                assert_eq!(
+                    error.message,
+                    "The account’s request queue is full. Try again shortly."
+                );
                 assert_eq!(
                     actions.len(),
                     1,
@@ -548,9 +552,77 @@ fn invalid_command_entry_clock_has_one_typed_read_refusal_and_no_owner() {
         let error = result[0].as_ref().unwrap_err();
         assert_eq!(error.kind, Some(ErrorKind::InvalidInput));
         assert_eq!(error.outcome, None);
-        assert_eq!(error.message, "Invalid request context");
+        assert_eq!(error.message, "This request couldn’t be prepared");
         assert_eq!(actions.len(), 1, "invalid entry allocates no HTTP or timer");
         fetch(&mut engine, NOW + 1., 701);
         preparation(&engine.drain_actions().collect::<Vec<_>>());
     }
+}
+
+/// TEALSTREET-NEXT-E81/EX2: Lighter's edge (CloudFront/WAF) answers a candle read with a
+/// 405 or 429 page, not API JSON. It is throttling, typed RateLimited like the account
+/// and trading paths, never an unclassified chart failure.
+#[test]
+fn an_edge_throttle_page_on_a_candle_read_is_rate_limited() {
+    for status in [405, 429] {
+        let (mut engine, _) = started(Options::default());
+        fetch(&mut engine, NOW, 501);
+        let actions: Vec<_> = engine.drain_actions().collect();
+        let (token, _) = preparation(&actions);
+        let request = release(&mut engine, token, NOW + 1.);
+        reply_at(
+            &mut engine,
+            NOW + 2.,
+            &request,
+            status,
+            "<html>Human Verification</html>",
+        );
+        let results = terminal(&engine.drain_actions().collect::<Vec<_>>(), 501);
+        let [Err(error)] = results.as_slice() else {
+            panic!("{status}: {results:?}")
+        };
+        assert_eq!(
+            error.kind,
+            Some(ErrorKind::RateLimited),
+            "{status}: {error:?}"
+        );
+        assert_eq!(error.message, format!("Lighter HTTP {status}"));
+    }
+    // A Lighter JSON refusal on a 405 is the API's own answer, not the edge's page.
+    let (mut engine, _) = started(Options::default());
+    fetch(&mut engine, NOW, 503);
+    let actions: Vec<_> = engine.drain_actions().collect();
+    let (token, _) = preparation(&actions);
+    let request = release(&mut engine, token, NOW + 1.);
+    reply_at(
+        &mut engine,
+        NOW + 2.,
+        &request,
+        405,
+        r#"{"code":20001,"message":"invalid param"}"#,
+    );
+    let results = terminal(&engine.drain_actions().collect::<Vec<_>>(), 503);
+    let [Err(error)] = results.as_slice() else {
+        panic!("{results:?}")
+    };
+    assert_ne!(error.kind, Some(ErrorKind::RateLimited), "{error:?}");
+    assert_eq!(error.message, "Lighter 20001: invalid param");
+    // Other statuses keep their own classification.
+    let (mut engine, _) = started(Options::default());
+    fetch(&mut engine, NOW, 502);
+    let actions: Vec<_> = engine.drain_actions().collect();
+    let (token, _) = preparation(&actions);
+    let request = release(&mut engine, token, NOW + 1.);
+    reply_at(
+        &mut engine,
+        NOW + 2.,
+        &request,
+        500,
+        "<html>Bad gateway</html>",
+    );
+    let results = terminal(&engine.drain_actions().collect::<Vec<_>>(), 502);
+    let [Err(error)] = results.as_slice() else {
+        panic!("{results:?}")
+    };
+    assert_ne!(error.kind, Some(ErrorKind::RateLimited), "{error:?}");
 }

@@ -40,6 +40,8 @@ export function readMarketFrame(frame: Frame, markets = frame.markets()): Market
       isPerpetual: flag(MARKET_FLAG.PERPETUAL),
       isExpiring: flag(MARKET_FLAG.EXPIRING),
       isReadOnly: flag(MARKET_FLAG.READ_ONLY),
+      isolatedOnly: flag(MARKET_FLAG.ISOLATED_ONLY),
+      reduceOnlyMarket: (flags & MARKET_FLAG.REDUCE_ONLY_MARKET) !== 0,
       takerFee: readOptionalNumber(markets.takerFee[i]),
       makerFee: readOptionalNumber(markets.makerFee[i]),
     });
@@ -107,14 +109,22 @@ export function readMarketFrame(frame: Frame, markets = frame.markets()): Market
         expiry,
         strike,
       };
+      if (kind !== 2 && kind !== 3) continue;
+      // A coin-settled option is a fixed size of the underlying, never a fixed-value inverse contract.
+      market.isInverse = false;
+      // An older producer sends no chain columns; its options stay without terms rather than guessed ones.
+      const chain = products.chain(i);
+      const index = products.index(i);
+      const settlementPrice = products.settlementPrice ? readOptionalNumber(products.settlementPrice[i]) : undefined;
       if (
-        (kind === 2 || kind === 3) &&
         expiry !== undefined &&
         strike !== undefined &&
         style === 'european' &&
         settlement === 'cash' &&
         settleAsset &&
-        premiumAsset
+        premiumAsset &&
+        chain &&
+        index
       ) {
         market.option = {
           underlying: products.underlying(i),
@@ -125,6 +135,9 @@ export function readMarketFrame(frame: Frame, markets = frame.markets()): Market
           settlement,
           settleAsset,
           premiumAsset,
+          chain,
+          index,
+          settlementPrice: settlementPrice ?? null,
         };
       }
     }

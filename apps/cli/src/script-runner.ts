@@ -32,7 +32,7 @@ import {
   type ScriptRecord,
 } from '@tealstreet/script-api-core';
 
-import type { CoreAdapter } from '@tealstreet/script-api-core';
+import { ownerChangedDuringRun, type CoreAdapter } from '@tealstreet/script-api-core';
 import type { CLIPlatformAdapter, CLISession } from '@tealstreet/cli-core';
 import type { ExchangeManager } from './exchange-manager';
 import { createStandaloneCoreAdapter } from './script-adapter';
@@ -139,8 +139,18 @@ export const runScriptFromHostWithAdapter = async (
     }
   }
 
+  const selectedOwners = new Map<string, () => void>();
   const ctx: RunContext = {
-    adapter: inner.adapter,
+    adapter: {
+      ...inner.adapter,
+      captureAccountOwners: () => {
+        const checkAccountOwner = inner.adapter.captureAccountOwners();
+        return (account) => {
+          checkAccountOwner(account);
+          selectedOwners.set(account, () => checkAccountOwner(account));
+        };
+      },
+    },
     transpile: inner.transpile,
     runtime: CLI_RUNTIME_DESCRIPTOR,
     invokedFrom,
@@ -149,6 +159,14 @@ export const runScriptFromHostWithAdapter = async (
 
   const result = await runScript(record, rawArgs, ctx);
   ownerSession.assertCurrent();
+  // A failed run already skips capture-writeback and keeps its own error.
+  for (const [account, checkOwner] of result.ok ? selectedOwners : []) {
+    try {
+      checkOwner();
+    } catch {
+      return { ok: false, output: [], error: ownerChangedDuringRun(account).message };
+    }
+  }
 
   // 2. Capture-writeback per SPEC §7.4. Only applies when the chain
   //    step opted in via `captureTo: …` and the script returned

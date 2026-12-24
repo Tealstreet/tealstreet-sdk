@@ -14,6 +14,7 @@ const createExchange = (options: Record<string, any> = {}) => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'BTC-USDT-SWAP',
             symbol: 'BTCUSDT',
             base: 'BTC',

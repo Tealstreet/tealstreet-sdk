@@ -95,7 +95,10 @@ async fn fixture_with_auth(authenticate: bool) -> Fixture {
                     return axum::Json(json!({"retCode":10003,"retMsg":"synthetic refusal","result":{}})).into_response();
                 }
                 let code = codes.load(Ordering::SeqCst);
-                if code != 0 { return axum::Json(json!({"retCode":code,"retMsg":"synthetic refusal","result":{}})).into_response(); }
+                if code != 0 {
+                    let message = if code == 33004 { "Your api key has expired." } else { "synthetic refusal" };
+                    return axum::Json(json!({"retCode":code,"retMsg":message,"result":{}})).into_response();
+                }
             }
             let result = if uri.path().contains("wallet-balance") {
                 json!({"list":[{"accountType":"UNIFIED","totalEquity":"1000","totalWalletBalance":"1000","totalMarginBalance":"1000","totalAvailableBalance":"1000","totalPerpUPL":"0","coin":[]}]})
@@ -277,7 +280,7 @@ async fn apply_settings_allows_verified_delegated_settings_reinitialization() {
     assert_eq!(f.registry.account_count(), 0);
     assert_eq!(
         original.handle.disposal_cause(),
-        Some(safe_cex_native::DisposalCause::Stopped)
+        Some(safe_cex_native::DisposalCause::Replaced)
     );
     let mut replacement = payload(&mut session, Some("replacement"));
     replacement.enable_spot_markets = Some(true);
@@ -373,7 +376,17 @@ async fn verified_pair_starts_then_reuses_the_resident_account() {
     let mut results = session.take_verified();
     let init = payload(&mut session, Some("first"));
     session.init(init).await.unwrap();
+    session
+        .msg(AccountMsg {
+            op: "subscribeOHLCV".into(),
+            data: json!({"symbol":"BTCUSDT","interval":"1m"}),
+            account_name: Some("acct".into()),
+        })
+        .await;
+    assert_eq!(session.early["acct"].len(), 1);
     finish(&mut session, &mut results).await;
+    assert!(session.early.is_empty());
+    assert_eq!(session.joined["acct"].subscriptions.len(), 1);
     let original = f
         .registry
         .held("alice", "acct", session.socket)
@@ -393,7 +406,26 @@ async fn verified_pair_starts_then_reuses_the_resident_account() {
     let reads = f.private_reads.load(Ordering::SeqCst);
     let init = payload(&mut session, Some("second"));
     session.init(init).await.unwrap();
+    for (op, interval) in [
+        ("unsubscribeOHLCV", "1m"),
+        ("unsubscribeOHLCV", "1m"),
+        ("subscribeOHLCV", "5m"),
+    ] {
+        session
+            .msg(AccountMsg {
+                op: op.into(),
+                data: json!({"symbol":"BTCUSDT","interval":interval}),
+                account_name: Some("acct".into()),
+            })
+            .await;
+    }
+    assert_eq!(session.early["acct"].len(), 3);
+    assert_eq!(session.joined["acct"].subscriptions, subscriptions);
     finish(&mut session, &mut results).await;
+    assert!(
+        session.early.is_empty(),
+        "successful same-resident re-init replays pending topics"
+    );
     assert!(Arc::ptr_eq(
         &original,
         &f.registry.held("alice", "acct", session.socket).unwrap()
@@ -403,7 +435,13 @@ async fn verified_pair_starts_then_reuses_the_resident_account() {
         "a running account still requires a fresh probe"
     );
     assert!(original.handle.disposal_cause().is_none());
-    assert_eq!(session.joined["acct"].subscriptions, subscriptions);
+    assert_eq!(
+        session.joined["acct"].subscriptions,
+        HashMap::from([(
+            json!({"op":"subscribeCandles","symbol":"BTCUSDT","interval":"5m"}).to_string(),
+            1
+        )])
+    );
     session.close();
 }
 
@@ -452,6 +490,7 @@ async fn classified_probe_refusals_keep_current_registration_and_metadata() {
             false,
             envelope::InitRefusalReasonClass::KeyRejectedIpOrPermissions,
         ),
+        (33004, false, envelope::InitRefusalReasonClass::KeyInvalid),
         (
             10006,
             true,
@@ -558,9 +597,13 @@ async fn handover_binding_negatives_never_start_a_private_probe() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn init_unverified_propagates_classified_private_read_metadata() {
-    for (code, transient, kind) in [(10003, false, "authInvalid"), (10006, true, "rateLimited")] {
+    for (code, transient, kind) in [
+        (10003, false, "authInvalid"),
+        (10006, true, "rateLimited"),
+        (33004, false, "authExpired"),
+    ] {
         let f = fixture().await;
-        f.code.store(code, Ordering::SeqCst);
+        f.code.store(code as usize, Ordering::SeqCst);
         let (mut session, mut sent) = user_session(f.registry.clone(), "alice");
         let mut results = session.take_verified();
         let init = payload(&mut session, Some("metadata-registration"));
@@ -569,14 +612,16 @@ async fn init_unverified_propagates_classified_private_read_metadata() {
         let frame: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert_eq!(frame["d"]["accountName"], "acct");
         assert_eq!(frame["d"]["instanceId"], "metadata-registration");
-        assert_eq!(
-            frame["d"]["data"][1],
-            json!({
-                "forceToast":true, "initRefused":true, "kind":"unverified", "transient":transient,
-                "error_kind":kind, "venue_code":code, "stage":"private_read",
-                "reason_class":if transient { "venue_unavailable" } else { "key_rejected_ip_or_permissions" }
-            })
-        );
+        let metadata = &frame["d"]["data"][1];
+        assert_eq!(metadata["initRefused"], true);
+        assert_eq!(metadata["transient"], transient);
+        assert_eq!(metadata["error_kind"], kind);
+        assert_eq!(metadata["venue_code"], code);
+        assert_eq!(metadata["stage"], "private_read");
+        if code == 33004 {
+            assert_eq!(metadata["reason_class"], "key_invalid");
+            assert_eq!(metadata["venue_message"], "Your api key has expired.");
+        }
         assert!(f.private_reads.load(Ordering::SeqCst) > 0);
         assert_eq!(f.private_writes.load(Ordering::SeqCst), 0);
         assert!(session.joined.is_empty());
@@ -590,9 +635,75 @@ fn private_read_metadata(code: i64) -> envelope::InitRefusalMetadata {
             10003 | 10004 => safe_cex_engine::ErrorKind::AuthInvalid,
             10005 | 10010 => safe_cex_engine::ErrorKind::AuthPermission,
             10006 => safe_cex_engine::ErrorKind::RateLimited,
+            33004 => safe_cex_engine::ErrorKind::AuthExpired,
             _ => panic!("unexpected synthetic refusal code"),
         }),
         venue_code: Some(code),
+        venue_message: match code {
+            33004 => Some("Your api key has expired.".into()),
+            10004 => Some("Bybit request signature rejected (retCode 10004)".into()),
+            10003 | 10005 | 10010 => Some("synthetic refusal".into()),
+            _ => None,
+        },
         stage: Some(RefusalStage::PrivateRead),
     }
+}
+
+// Every client instance is barred alike: a fresh exchange mints a fresh instanceId.
+#[tokio::test]
+async fn a_released_account_refuses_any_quiet_delegated_init_but_an_explicit_choice_proves() {
+    let f = fixture().await;
+    let (mut session, mut sent) = user_session(f.registry.clone(), "alice");
+    let stale = payload(&mut session, Some("released-registration"));
+    f.registry.bar_for_test("alice", &stale);
+    for instance in ["released-registration", "fresh-registration"] {
+        let init = payload(&mut session, Some(instance));
+        session.init(init).await.unwrap();
+        assert!(
+            !session.pending_verifications.contains_key("acct"),
+            "{instance}: no proof, no handover"
+        );
+        let refused = std::iter::from_fn(|| sent.try_recv().ok())
+            .map(|text| serde_json::from_str::<Value>(&text).unwrap())
+            .any(|frame| frame["d"]["data"][1]["reason"] == "mode_released");
+        assert!(refused, "{instance}: told why");
+    }
+    let mut chosen = payload(&mut session, Some("fresh-registration"));
+    chosen.claim_delegated = Some(true);
+    session.init(chosen).await.unwrap();
+    assert!(
+        session.pending_verifications.contains_key("acct"),
+        "an explicit Delegated choice still proves and joins"
+    );
+}
+
+// Review B on #3844 (round 4): a bar met after the proof (a release during it) used to reach
+// the client as a generic transient refusal. It is the same `mode_released` as on arrival.
+#[tokio::test]
+async fn a_release_during_the_proof_is_answered_mode_released() {
+    let f = fixture().await;
+    let (mut session, mut sent) = user_session(f.registry.clone(), "alice");
+    let mut results = session.take_verified();
+    let mut chosen = payload(&mut session, Some("fresh-registration"));
+    chosen.claim_delegated = Some(true);
+    session.init(chosen.clone()).await.unwrap();
+    let completed = tokio::time::timeout(Duration::from_secs(5), results.recv())
+        .await
+        .expect("probe settles")
+        .unwrap();
+    f.registry.bar_for_test("alice", &chosen);
+    while sent.try_recv().is_ok() {}
+    session.verification_completed(completed).await.unwrap();
+    let replies: Vec<Value> = std::iter::from_fn(|| sent.try_recv().ok())
+        .map(|text| serde_json::from_str::<Value>(&text).unwrap())
+        .collect();
+    assert!(
+        replies
+            .iter()
+            .any(|frame| frame["d"]["data"][1]["reason"] == "mode_released"
+                && frame["d"]["data"][1]["transient"] == false),
+        "{replies:?}"
+    );
+    assert!(!session.joined.contains_key("acct"));
+    session.close();
 }

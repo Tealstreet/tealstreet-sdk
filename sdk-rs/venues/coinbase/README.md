@@ -9,7 +9,7 @@ automatic resend. `KNOWN-ISSUE: TS sends above-max; venue refuses`.
 
 Reference: `packages/safe-cex/src/__tests__/reference/coinbase/coinbase.exchange.ts:1659`
 (normalization), `:1772` (single request) and `:1573` (native edit maximum).
-Native edit and INTX replacement checks retain their existing bounds.
+Native edits retain their existing bounds.
 Placement batches dispatch serially and stop on the first refusal or uncertain
 response, matching `packages/safe-cex/src/exchanges/base.ts:1111-1114` and the
 Coinbase reference's `placeOrder` at `:1612-1641`. A terminal failure preserves
@@ -17,11 +17,30 @@ accepted prefix IDs and an indexed outcome journal: accepted rows are `placed`,
 a documented refusal is `notSent` with the venue message, and the untouched
 suffix remains `notSent`. Uncertain rows say exactly "The outcome is unknown.
 Check Open Orders", retain diagnostic text in `venueMessage` and emit an
-`order.outcome_unknown` event attributed to the command and client order ID.
+`order.outcome_unknown` event attributed to the command and internal request ID.
 `tests/trading.rs::above_max_batch_*` pins `[1,26,1]` at max 5 / step 1,
 including both refusal envelopes and a native rate-limit Unknown response.
 `tests/trading.rs::legacy_ts_above_max_create_is_one_payload_and_surfaces_venue_refusal`
 pins the six above-max cases and refusal propagation.
+
+## Unknown telemetry
+
+Coinbase registers the engine's static Unknown hook and uses the same closed
+projection for native terminal Unknowns. Advanced Trade keeps its existing
+legacy dispatch; a managed engine probe tests the hook without migrating it.
+DRB transport and 408/429/5xx failures report through the hook; a DRB write
+the venue itself leaves unproven (an unlisted RPC error or an unproven ack)
+reports natively, with an empty `unknownIndices`.
+Each terminal Unknown emits once; definite refusals emit no Unknown event.
+
+Fields match NX #9262: `command` is `coinbase.<command ID>`, `request` is only
+the internal decimal request ID (`^[0-9]{1,20}$`), and `outcome` is `unknown`.
+`placedOrderIds` admits decimal native IDs of 1–32 digits; UUIDs remain in the
+command result and are omitted from this telemetry list. `unknownIndices`
+admits indices through 65535. Lists have at most 16 entries, preserving whole
+entries below the engine's string cap. Numeric `status` is present only for
+HTTP responses in 100–599. The projection never reads URL, body, signing data,
+client IDs or diagnostic text. Tests check every emitted field for such content.
 
 ## Transport foundation
 
@@ -223,10 +242,13 @@ closed classifier rather than a second local table. HTTP bearer tokens are excha
 before expiry, and attached only by the engine's session callbacks.
 
 Market and limit entry support IOC/FOK; limits also support GTC and post-only
-with `reject_post_only`, so the gateway cannot silently move a post-only price.
+with `reject_post_only`, so the gateway cannot silently move a post-only price;
+a proven `11054` post_only_reject's message ends with `POST_ONLY_REFUSED` (TEAL-209).
 `amount` is in base-coin units for these linear USDC perpetuals. Native
 `reduce_only` also implements explicit closes. Amend uses `private/edit`,
-preserving the native ID and cumulative fills. Cancel supports one or more IDs,
+preserving the native ID and cumulative fills. Every amend on an INTX account
+takes this path or is refused before I/O; the Advanced Trade cancel-then-replace
+amend was unreachable and was removed (TEAL-248). Cancel supports one or more IDs,
 all orders on an instrument, and `VenueAction::CancelAccountOrders` for the
 gateway account. Bulk cancellation acknowledgements prove a count; they do not
 invent per-order terminal states.
@@ -252,11 +274,14 @@ snapshot readmission independently of displayed exit prices. A queued amendment
 rechecks linked identity and instrument uncertainty after authentication.
 
 Client IDs map to `label` (at most 64 bytes). **The gateway does not guarantee
-label uniqueness or server-side idempotency.** This engine reserves each label
-once, including after a rejection or loss, and never repeats a released write.
-Reservations are bounded to 4096 labels per engine lifetime; reaching the bound
-requires an engine restart and fresh IDs. This does not deduplicate submissions
-made by another client or a previous engine instance.
+label uniqueness or server-side idempotency.** This engine refuses a label
+that is among its 4096 most recent placement labels (kept through rejection or
+loss), still awaiting read-back, or on any live order in the account store, and
+never repeats a released write. A full window evicts its oldest label rather
+than refusing new placements, so a long-running engine never runs out of IDs.
+An evicted label whose order is terminal may be reused. This does not
+deduplicate submissions by another client or a previous engine instance beyond
+the live orders it can see.
 
 Timeouts, transport loss, mismatched acknowledgements and unlisted RPC errors
 finish as Unknown. Reconciliation reads the primary account by label/native ID,
@@ -336,7 +361,7 @@ HTTP tokens bind the DRB auth URI; WebSocket tokens omit it. Both retain the
 existing `coinbase-jws` host format and the gateway's CDP issuer claims through
 the shared private-session and trading transport.
 Engine-owned signer slots select by request purpose: account/history reads can
-use the read key; catalogue, permission checks, amend proofs and private socket
+use the read key; catalogue, permission checks and private socket
 authentication use the primary key. A refused read key pins subsequent reads to
 the primary signer and egress through the same selection boundary.
 See `docs/plans/callers/coinbase-hosted-signing.md` at the repository root for

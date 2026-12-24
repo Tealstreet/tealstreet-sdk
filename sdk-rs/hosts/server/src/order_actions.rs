@@ -386,14 +386,25 @@ pub(crate) fn decode_request(text: &str) -> Result<Request, serde_json::Error> {
 /// Schema rejection is terminal but never fabricates replay/no-handoff brands.
 /// Only the bound, authenticated pre-dispatch path may emit this outcome.
 pub fn unsupported(out: &Out, name: &str, id: &Value, seq: u64) {
+    unsupported_message(
+        out,
+        name,
+        id,
+        seq,
+        "This action isn’t supported by this version",
+    );
+}
+
+pub fn unsupported_message(out: &Out, name: &str, id: &Value, seq: u64, message: &'static str) {
     out.action_outcome(
         name,
         json!({"version":1,"intentId":id,"seq":seq,
         "outcome":"unsupported","result":null,
-        "error":{"message":"Unsupported v1 action schema","outcome":"unsupported"}}),
+        "error":{"message":message,"outcome":"unsupported"}}),
     );
 }
 
+/// Sends the typed outcome; `false` when the output did not take it.
 pub fn settle(
     out: &Out,
     name: &str,
@@ -401,9 +412,9 @@ pub fn settle(
     seq: u64,
     kind: &str,
     answer: Result<Value, Value>,
-) {
+) -> bool {
     let mut data = json!({"version":1,"intentId":id,"seq":seq,"outcome":"unknown","result":null,
-        "error":{"message":"Action result is not yet known","outcome":"unknown"}});
+        "error":{"message":"We couldn’t confirm this action. Check your open orders and positions before trying again.","outcome":"unknown"}});
     match answer {
         Ok(result) => {
             let applied = match kind {
@@ -451,25 +462,23 @@ pub fn settle(
             }
         }
         Err(error) => {
-            // A later unsent leg cannot erase earlier native effects in a batch.
-            let partial = error["partialOrderIds"]
-                .as_array()
-                .is_some_and(|v| !v.is_empty())
-                || error["partialOrderCount"].as_u64().is_some_and(|v| v > 0)
-                || error["elements"].as_array().is_some_and(|v| !v.is_empty());
-            let not_sent = error["outcome"] == "notSent" && !partial;
+            // The engine's `notSent`, or its `rejected` (every released leg definitively
+            // refused, AGT-68), proves no effect unless some leg or side effect landed.
+            let not_sent = matches!(error["outcome"].as_str(), Some("notSent" | "rejected"))
+                && !crate::session::order_frames::partial_effects(&error);
             data["outcome"] = if not_sent { "refused" } else { "unknown" }.into();
             let message: String = error["message"]
                 .as_str()
-                .unwrap_or("Action result is not yet known")
+                .unwrap_or("We couldn’t confirm this action. Check your open orders and positions before trying again.")
                 .chars()
                 .take(512)
                 .collect();
             data["error"] =
                 json!({"message":message,"outcome":if not_sent {"notSent"} else {"unknown"}});
+            crate::order_contract::copy_error_classification(&error, &mut data["error"]);
         }
     }
-    out.action_outcome(name, data);
+    out.action_outcome(name, data)
 }
 
 /// Capture both expiry bounds at arrival. Neither actor queues nor private-load
@@ -498,10 +507,18 @@ impl ActionDeadline {
         })
     }
     pub(crate) fn expired(self) -> bool {
-        std::time::Instant::now() >= self.monotonic
-            || crate::accounts::now_ms() >= self.key_expires_at_ms
+        self.expired_by(std::time::Duration::ZERO)
+    }
+    /// Both bounds passed by `extra`: an action is over once either is.
+    fn expired_by(self, extra: std::time::Duration) -> bool {
+        std::time::Instant::now() >= self.monotonic + extra
+            || crate::accounts::now_ms() >= self.key_expires_at_ms + extra.as_millis() as u64
     }
 }
+
+/// How long past its limit a nuke may still send cancels that only remove risk (TEAL-1034):
+/// long enough for a placement answering at the algos' own 16 s bound.
+pub(crate) const CLEANUP_WINDOW: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(Clone)]
 pub(crate) struct ActionGuard {
@@ -523,20 +540,43 @@ impl ActionGuard {
         }
     }
     pub(crate) fn check(&self) -> Result<(), &'static str> {
-        crate::auth::Verifier::check_expiry(self.token_expires_at_ms, crate::accounts::now_ms())?;
-        if self.deadline.expired() {
-            Err("Action expired; no further action command was sent")
-        } else if !self.registration.action_active() {
-            Err("Action registration retired; no further action command was sent")
-        } else {
-            Ok(())
+        self.exec_fence()
+            .map_err(safe_cex_exec::native::ActionFenceError::message)
+    }
+
+    /// The fence of a cancel that only removes risk: the same token and registration rules,
+    /// with [`CLEANUP_WINDOW`] more time. Never for a placement, amend or protective cancel.
+    pub(crate) fn check_cleanup(&self) -> Result<(), &'static str> {
+        self.fence(CLEANUP_WINDOW)
+            .map_err(safe_cex_exec::native::ActionFenceError::message)
+    }
+
+    pub(crate) fn exec_fence(&self) -> Result<(), safe_cex_exec::native::ActionFenceError> {
+        self.fence(std::time::Duration::ZERO)
+    }
+
+    fn fence(
+        &self,
+        extra: std::time::Duration,
+    ) -> Result<(), safe_cex_exec::native::ActionFenceError> {
+        use safe_cex_exec::native::ActionFenceError;
+        crate::auth::Verifier::check_expiry(self.token_expires_at_ms, crate::accounts::now_ms())
+            .map_err(ActionFenceError::Closed)?;
+        if !self.registration.action_active() {
+            return Err(ActionFenceError::Closed(
+                "The account connection changed before this action could finish. Check your open orders and positions before trying again.",
+            ));
         }
+        if self.deadline.expired_by(extra) {
+            return Err(ActionFenceError::Deadline);
+        }
+        Ok(())
     }
 }
 
 pub(crate) fn expired_outcome() -> Value {
     // Expiry is a dispatch fence, not whole-intent evidence of non-forwarding.
-    json!({"message":"Action expired; check orders and positions","outcome":"unknown"})
+    json!({"message":"This action expired. Check your open orders and positions before trying again.","outcome":"unknown"})
 }
 
 /// An actor-queued nuke owns its original registration and expiry, including
@@ -590,13 +630,14 @@ impl Drop for NukeReceipt {
                 seq,
                 self.kind,
                 Err(
-                    json!({"message":"Action interrupted; check orders and positions","outcome":"unknown"}),
+                    json!({"message":"This action was interrupted. Check your open orders and positions before trying again.","outcome":"unknown"}),
                 ),
             );
         }
     }
 }
 
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -707,6 +748,34 @@ mod tests {
             .expired()
         );
     }
+    #[test]
+    fn a_cleanup_cancel_gets_a_fixed_window_after_the_limit_and_no_more() {
+        use std::time::{Duration, Instant};
+        let (out, _receipts, _) = Out::channel(4);
+        let guard = |over_by: Duration, token| {
+            ActionGuard::new(
+                out.clone(),
+                ActionDeadline {
+                    monotonic: Instant::now() - over_by,
+                    key_expires_at_ms: crate::accounts::now_ms() - over_by.as_millis() as u64,
+                },
+                token,
+            )
+        };
+        let late = guard(Duration::from_secs(5), None);
+        assert!(late.check().is_err());
+        assert!(late.exec_fence().is_err());
+        assert!(late.check_cleanup().is_ok());
+        assert!(guard(CLEANUP_WINDOW, None).check_cleanup().is_err());
+        // The extra time never outlives the token or the registration.
+        assert!(
+            guard(Duration::from_secs(5), Some(1))
+                .check_cleanup()
+                .is_err()
+        );
+        out.retire_order_receipts();
+        assert!(late.check_cleanup().is_err());
+    }
     #[tokio::test]
     async fn typed_action_results_preserve_uncertainty_and_not_sent() {
         for (kind, answer, expected) in [
@@ -724,7 +793,7 @@ mod tests {
             ),
             (
                 "cancelAll",
-                Err(json!({"message":"ambiguous","outcome":"unknown"})),
+                Err(json!({"message":"ambiguous","outcome":"unknown","causeCode":"WRITE_TIMEOUT"})),
                 "unknown",
             ),
             (
@@ -741,9 +810,25 @@ mod tests {
             if expected == "unknown" {
                 assert_eq!(frame["d"]["error"]["outcome"], "unknown");
                 assert!(frame["d"]["result"].is_null());
+                if kind == "cancelAll" {
+                    assert_eq!(frame["d"]["error"]["causeCode"], "WRITE_TIMEOUT");
+                }
             }
         }
     }
+    #[tokio::test]
+    async fn phemex_capacity_receipt_keeps_its_classification_for_actions() {
+        let error = json!({"message":"Trading is busy","kind":"rateLimited","outcome":"notSent",
+            "causeCode":"PHEMEX_TRADING_CAPACITY"});
+        for kind in ["place", "cancelOrders", "amend"] {
+            let (out, mut sent, _) = Out::channel(4);
+            settle(&out, "main", &json!("intent"), 1, kind, Err(error.clone()));
+            let frame: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
+            assert_eq!(frame["d"]["outcome"], "refused", "{kind}");
+            assert_eq!(frame["d"]["error"], error, "{kind}");
+        }
+    }
+
     #[tokio::test]
     async fn full_write_results_require_completion_and_preserve_partial_uncertainty() {
         for (kind, answer, expected) in [
@@ -766,12 +851,87 @@ mod tests {
                 Err(json!({"outcome":"notSent","message":"unsupported"})),
                 "refused",
             ),
+            // TEAL-1015: a wholly unsent batch still names its rows.
+            (
+                "cancelOrders",
+                Err(json!({"outcome":"notSent","message":"refused before send",
+                    "partial":{"orderIds":[],"total":1,"failedIndex":0},
+                    "elements":[{"index":0,"status":"notSent"}]})),
+                "refused",
+            ),
+            (
+                "place",
+                Err(json!({"outcome":"notSent","partial":{"orderIds":["native-first"]}})),
+                "unknown",
+            ),
+            (
+                "cancelOrders",
+                Err(json!({"outcome":"notSent","elements":[
+                    {"index":0,"status":"notSent"},{"index":1,"status":"unknown"}]})),
+                "unknown",
+            ),
             ("algo", Ok(Value::Null), "unknown"),
         ] {
             let (out, mut sent, _) = Out::channel(4);
             settle(&out, "main", &json!("intent"), 1, kind, answer);
             let frame: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
             assert_eq!(frame["d"]["outcome"], expected, "{kind}: {frame}");
+        }
+    }
+
+    /// AGT-68: OKX 51088 was logged unknown and left a sticky "still
+    /// unconfirmed" toast. A whole-action venue rejection is no-effect proof,
+    /// exactly as `order_frames::settle_intent` already treats placements.
+    #[tokio::test]
+    async fn a_whole_action_venue_rejection_is_refused_not_unknown() {
+        let reason = "You can only place 1 TP/SL order to close an entire position (code 51088)";
+        for (kind, answer, expected) in [
+            (
+                "place",
+                Err(
+                    json!({"name":"ExchangeError","message":reason,"outcome":"rejected","venueCode":"51088"}),
+                ),
+                "refused",
+            ),
+            (
+                "place",
+                Err(json!({"message":reason,"outcome":"rejected",
+                    "elements":[{"index":0,"status":"notSent"}]})),
+                "refused",
+            ),
+            (
+                "place",
+                Err(
+                    json!({"message":reason,"outcome":"rejected","partialOrderIds":["native-first"]}),
+                ),
+                "unknown",
+            ),
+            (
+                "place",
+                Err(json!({"message":reason,"outcome":"rejected","partial":{"orderIds":[]}})),
+                "unknown",
+            ),
+            (
+                "cancelOrders",
+                Err(json!({"message":reason,"outcome":"rejected",
+                    "elements":[{"index":0,"status":"applied","effect":"cancel"}]})),
+                "unknown",
+            ),
+            (
+                "amend",
+                Err(json!({"message":reason,"outcome":"rejected","protection":"unprotected"})),
+                "unknown",
+            ),
+        ] {
+            let (out, mut sent, _) = Out::channel(4);
+            settle(&out, "main", &json!("intent"), 1, kind, answer);
+            let frame: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
+            assert_eq!(frame["d"]["outcome"], expected, "{kind}: {frame}");
+            if expected == "refused" {
+                assert_eq!(frame["d"]["error"]["outcome"], "notSent", "{frame}");
+                assert_eq!(frame["d"]["error"]["message"], reason);
+                assert!(frame["d"]["result"].is_null());
+            }
         }
     }
 

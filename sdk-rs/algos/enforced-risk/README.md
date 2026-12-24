@@ -1,0 +1,269 @@
+# Enforced risk and Auto SL (`safe-cex-enforced-risk`)
+
+The one implementation of enforced risk mode and the Auto SL maintainer's policy
+(TEAL-657, `docs/plans/REALTIME_EVENTS_v1.md` §14–15 in the monorepo). It is pure
+(no clock, threads or I/O: callers pass `now`), builds for wasm32, and reaches
+the engine only through `safe-cex-algos`' account port (`port.rs` builds the
+policy book from an `AlgoStore`). The hosted server links it for the DELEGATED
+resident's Auto SL maintainer (TEAL-835, off by default; `hosts/server/DESIGN.md`
+"Resident Auto SL"). Wiring it into the venue wasm and deleting the TypeScript
+happen in later TEAL-657 rows.
+
+| Module                                                                                  | TypeScript it ports                                                                                      |
+| --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `core/`                                                                                 | `packages/script-api-core/src/order/enforcedRisk.ts` (gate, budgets, Auto SL pricing, entry-stop amends) |
+| `reservations.rs`                                                                       | `enforcedRiskReservations.ts`                                                                            |
+| `settings.rs`, `currency.rs`, `walk.rs`, `messages.rs`, `attached_legs.rs`, `venues.rs` | the matching `enforcedRisk*.ts` / `riskCurrency.ts` leaves                                               |
+| `cli_gate.rs`, `port.rs`                                                                | `packages/cli-core/src/order/enforcedRisk/` (`gateCliAlgoStart` and its book)                            |
+| `host/`                                                                                 | the web host's `apps/web/src/order/enforcedRisk{Opening,AutoStop,AutoStopState,AutoStopExclusion}.ts`    |
+
+`stop_trigger::auto_stop_trigger` is the one choice of an Auto SL stop's trigger source (TEAL-755):
+mark wherever the venue's exchange metadata lists it, else none, keeping the venue's default
+(after safe-cex `resolveEnforcedRiskStopTrigger`). Hosts send it as `sl_trigger_type`.
+KuCoin Futures is excepted (`MARK_UNMAINTAINABLE`): its mark goes stale without an open book, which a
+mark stop's amend refuses. The TypeScript resolver has no such exception and still picks mark there. Auto SL prices still reference last (`ticker_last`), not the trigger source.
+
+`decide_stop_edit` and `decide_opening_amend` judge captured stop terms and resting-entry amends.
+Both preserve the TypeScript decisions, including snap prices, capped sizes, cancellation advice
+and warning metadata. The `decideStopEdit` and `decideOpeningAmend` parity families exercise
+seeded general books and small books with stop-limits, tied prices and partial coverage;
+`tests/amends.rs` keeps their functional contracts independent of the temporary oracle.
+
+Same-size closer edits also ask the exact venue listing about independent resting
+reservations at one known set of terms. Beside an immediate stop, indivisible at-once
+fills are interleaved with stops at the reference, preserving each world's relative
+fill order, bracket scopes and flat-drop behavior. Split at-once fills, tied partial
+fills, unread brackets, shared reservation identities and multi-term reservations stay
+outside this proof. The `decideStopCloser` parity family and long/short functional
+regressions cover admissions and the stranding refusals that must remain.
+
+The maintenance pass keeps a standing stop up to 5 bps closer to the market
+than the target. Clamped targets and pre-entry tightening use tick equality.
+
+## Parity: the TypeScript is the oracle
+
+Until the TypeScript is deleted, every output must match it exactly: floats bit
+for bit, strings byte for byte, and members present or absent exactly as TS
+leaves them (JSON drops `undefined`; `null` is kept). The workspace crate `safe-cex-num` holds
+the JS number semantics (`Math.max` NaN propagation, `toFixed`/`toPrecision` ties, `String(x)`)
+the `@tealstreet/math` step rounding and the safe-cex `sizing.ts` conversions this crate calls;
+its `Market` implements `safe_cex_num::sizing::SizingMarket` for the latter.
+
+`tests/parity.rs` spawns `node --import tsx parity/oracle.ts` from the repo
+root. The oracle draws each family's cases from a fixed seed, runs the real
+TypeScript on them and prints one JSON line per case. The test runs every case
+through the crate and fails on any divergence, or on a family that one side
+runs and the other does not. No case or expected value is stored anywhere:
+add a family to `parity/*Families.ts` and give it a runner arm in
+`tests/parity/*.rs`, and never copy an expected value by hand.
+
+```
+cargo test -p safe-cex-enforced-risk --test parity -- --nocapture
+ENFORCED_RISK_PARITY_ONLY=autoStopPrice,autoStopOpening   # some families only
+ENFORCED_RISK_PARITY_SCALE=4                              # more cases per family
+ENFORCED_RISK_PARITY_SEED=1                               # another draw (default 657)
+```
+
+The oracle also reruns every case whose book has `autoStopLoss` without it
+(`parity/autoStopInvariance.ts`, TEAL-615) and fails if more than the wording
+changed, or if a flagged answer offers `addStopAt` or asks the trader for a stop.
+
+When a divergence comes from an input no host can produce, fix the generator
+and say why in a comment there. Never loosen the comparison.
+
+`autoStopOpening` also draws scaled TEAL-736 books with trader brackets or partly
+filled entries and large, sometimes multi-leg adds. A no-fit refusal names its
+bound only if even one lot per leg fails there with every bracket tightened;
+blaming the full request would misidentify a stuck bracket as an entry bound.
+Diagnostic books project reserved entry brackets too and retain reservation identity;
+admission never moves those reservations. Exact worlds accept repeated evidence of
+one resolved bracket and reject distinct alternatives. An entry shown
+only by a child stop row, or with two distinct known stops, keeps its own terms, as the
+hosts' sends price it.
+
+**The web host's oracle lives in the monorepo.** Its TypeScript (`apps/web/src/order/`) is not on this
+mirror, so `tests/parity_web.rs` runs `parity/web/oracle.ts` from an NX checkout named by
+`ENFORCED_RISK_NX_ROOT` and holds `host/` to the real web modules the same way: the opening decision,
+ownership, `coreBookOf`, `autoStopOptionsOf`, `pastMaxLossAlone`, the owned record and the maintainer's
+holds over seeded clock sequences, comparing message keys and params as well as text.
+
+CI runs it on every SDK PR in `.github/workflows/nx-integration.yml`, against NX master with the PR
+overlaid, through `harness/run-all-checks.mjs` like every CI cargo test. Elsewhere its checks are `#[ignore]`d,
+and run without `ENFORCED_RISK_NX_ROOT` they fail rather than pass. There is one test per family, and the
+maintainer family runs as four shards (`ENFORCED_RISK_PARITY_SHARD=k/n` in the oracle) so each stays under the
+120 s per-test cap. `web.restingEntryStop` is the same maintainer drawn around resting entries. `web.coinbaseEntryStop` holds only a first Coinbase stop beside a resting entry's to the web: how the web moves, resizes and clears a stop there without an amend (TEAL-1074) is not ported. `web_families_match` holds the oracle's family list to `FAMILIES` in both directions. The
+oracle's stderr and the full divergent cases go to files under `target/tmp/enforced-risk-web-parity/`, never to
+the log, because CI runs in a public mirror's job and the oracle is private NX code. The shared core resolves
+from the checkout that holds this crate, so that checkout needs its own `yarn install` as well as the NX one:
+
+```
+yarn install   # at this checkout's root, then:
+ENFORCED_RISK_NX_ROOT=<nx checkout with node_modules> \
+  cargo test -p safe-cex-enforced-risk --test parity_web -- --include-ignored [web_maintainer]
+```
+
+`ENFORCED_RISK_PARITY_SCALE` and `_SEED` work as for the mirror tier. Each case starts with an empty diagnostic
+ring: `autoStopTelemetry` only records, but the ring re-redacts all of its entries on every write.
+
+A change to the web TS in NX is caught by the next SDK PR's run. NX's own path-filtered job for that direction
+needs this crate imported there first, so it lands after the import (TEAL-657).
+
+`host/*_tests.rs` are functional tests ported from the web suites, each naming the TS test it comes from.
+
+### An opening is not held for its stop (TEAL-1049)
+
+`decide_enforced_risk_opening` judges a send and a preview alike, on the book with Auto SL's stops where
+they go once the order is sent, moved yet or not. A side whose first stop has not shown yet counts it as still
+to come, except where the venue's engine places none by itself (Orderly), where the trader's whole stop
+holds the slot, or while a stop's owner is unknown.
+
+A move that fails is the maintainer's to finish: it warns and emits `Event::RetryAfter`, 2 s after the first
+failure and doubling to 60 s, which a host keeps on a timer of its own: the side's other recheck can be 180 s away, and must neither hold a
+retry back nor be lost to it. A refused first stop asks for one too, as
+on the web: that pass sends nothing, since the refusal has its own backoff. The wait ends with the trade: a side seen to open or close, or a symbol with
+nothing left on it, starts over from 2 s and emits `Event::CancelRetry`; so does turning Auto SL off, which a
+host reports as it lands (`follow_move_retry_settings`). A trade
+closed and reopened too fast to be seen flat still keeps the old wait (TEAL-1063 is that gap for a refused first
+stop). Once a move lands its warning goes, and a stop still refused is warned about in its own words,
+kept on its backoff. A replacement with
+no answer warns `auto_move_unanswered` and keeps the warning until the stop rests or the side is flat.
+
+An add that needs a resting entry's attached stop moved is refused where no pass can move it (TEAL-1004), since the
+order would be out before its stop could follow. `venues::attached_stop_held_by` is script-api-core's `attachedStopHeldBy`, which
+carries each venue's reason; the `venues` and `web.attachedStopVenues` parity families fail if a copy differs.
+
+A resting entry's stop never holds up the position's own (TEAL-1076). `AutoStopState::is_resting_entry_stop` is the one test
+for such a row, not `parent_id`: KuCoin lists it as `<entry>__stop_loss` with the entry's client id, Hyperliquid as a sized stop
+with our tag that names no entry, so every own sized stop there counts while an own entry rests. The entry counts while it is
+open, creating, updating or canceling, so pass the full order list. Where `venues::leaves_entry_stops`, a pass skips the row, does the side's own stop, and
+warns only while the row sits past the auto price. Elsewhere a refused move of one is raised after the side's own stop is done.
+The "resting before this send" snapshots keep to `is_attached`: a row that names no entry outlives it, and must not be taken for
+the stop just placed.
+The reason is the venue's only where the same order goes through once those stops could move. The web applies it to a
+send no row shows yet as well, and to an order with the trader's own stop; both rest on the unported parts below.
+
+**Nothing calls `decide_enforced_risk_opening` yet.** Not ported, because they rest on the web page's own memory or I/O and no host of this crate sends openings:
+deciding on the stop where it rests after a failed move (`isStopMoveFailed`, `autoMoveStuck`), a first stop held
+back (`isFirstStopHeldBack`), the page's sends that no row shows yet (`isAutoStopSend`), an order with the
+trader's own stop (`autoStopFollows`), the 15 s answer deadline, the orders read after an unknown answer, and
+the hand-over to another session. A host that sends openings on this decision needs the first four. The first matters most:
+without it, every add after a failed or timed-out move is judged as if the stop had moved, so several adds
+together can risk many times the max loss.
+
+Host messages are `host::messages::RuntimeMessage`: the web's `trade.enforced-risk-runtime-*` key, its
+params, and the English default, so a host translates them as the web does today.
+
+### Auto SL telemetry (TEAL-631)
+
+`host::telemetry` records every Auto SL decision, write, lifecycle event, unprotected window and gate
+refusal, so a support engineer can say why a position had no stop or why an add was refused. It only
+records: nothing in it changes what the maintainer does. The maintainer emits each record as
+`Event::Record`, beside its other events, so every host reports the same records through its own
+existing diagnostic path. No host builds them.
+
+- **Shape.** An `AutoStopRecord` serializes to NX `autoStopTelemetry.ts`'s `AutoStopRecord` JSON
+  (`account`, `exchange`, `symbol`, `side`, `at`, `type`, ...). `diagnostic_line()` is the one
+  `auto-sl <type> key=value` text with dotted keys and no braces. A host logs that line.
+- **Decision.** The plan's core answer, how its price was reached (`maxLoss`, `liquidation`,
+  `venueBand`), position size and entry, max loss, committed loss (left out when unbounded), stop
+  state, buffer and stop count. A decision is recorded only when it changes: a mark tick, a
+  balance-driven max loss or a moving liquidation clamp is not a change.
+- **Writes.** Each place, replace, amend, resize and cancel is recorded as `sent`, then `acked`
+  (with ids), `rejected` or `unknown` (with `SendResult::Failed`'s `fields`: outcome, kind, SDK
+  cause code, venue code), or `accountChanged`. A refusal's backoff is recorded as `retryScheduled`.
+- **Lifecycle.** `tightened` and `loosened` (from and to), `resized`, `adopted` (a stop the
+  maintainer did not place, once, even when it leaves the maintainer's stops and comes back),
+  `stopGone` (gone without the maintainer's cancel: the venue cancelled it, it triggered or it
+  filled) and `warning`. Stops are observed only on a loaded, current order list: one still
+  loading or stale records nothing.
+- **Unprotected windows.** An open side with no working standalone loss stop starts a window with
+  its reason: the core's, `placementRejected`, `moveFailed`, `awaitingConfirmation`, `placing` or
+  `balanceUnread`.
+  It ends with `stopLive`, `flat`, `inactive`, `excluded` or `handedOver`. A window still open after
+  `UNPROTECTED_REPORT_AFTER_MS` (20 s) is recorded `overdue` once per episode, carrying its decision
+  and the last venue error. The crate has no clock: the host calls
+  `MaintainerState::check_unprotected` from its timer (`next_unprotected_overdue`), and
+  `end_unprotected_windows` when it stops maintaining an account.
+- **Gate refusals.** A failed pre-entry tighten records the refusal with its candidate decision.
+  A host's own gate records its refusals with `record_gate_refusal`.
+- **No secrets.** Venue and warning text passes `safe_cex_engine::diagnostic::scrub` and is cut to
+  300 characters before it enters a record. The account in a record is the host's label, never a
+  credential. A host's Sentry event carries closed fields only.
+
+The server's resident (`hosts/server/src/resident_auto_stop.rs`) journals every record and sends
+one `resident_auto_stop.unprotected` Sentry event per overdue window. The web keeps its own
+`autoStopTelemetry.ts` until it runs this crate's maintainer (TEAL-657), and then forwards these
+records instead.
+
+### Auto SL add sizing
+
+For an add to an open position, Auto SL caps size using a stop at least
+`minStopDistancePct` away from the current reference price. The field is
+optional in enforced risk settings and in governed account overrides. Missing
+or invalid overrides inherit the global setting, and the effective default is
+0.5%. Values must be greater than zero and less than 75, Auto SL's band
+(`MAX_MIN_STOP_DISTANCE_PERCENT`, TEAL-844). When the floor falls
+between ticks, the stop rounds away from market. The max-loss and liquidation
+checks still apply, and closes and reduce-only orders bypass add sizing.
+
+Where no whole lot fits under the floor, and the smallest size fits without it, the
+opening carries `minStopDistancePct` (TEAL-844): on `noFit`, or on the gate's
+trade-room `refused` at the floor's own price, where the floor puts the open trade
+past its max loss. That `refused` is still decided on the real book, the trader's
+stops put back, and the host words it `auto_no_fit_distance` only where the gate
+refuses there. A floor `noFit` is final and worded the same; without the field,
+`auto_no_fit` and the gate's own wording stay. Either way the host first checks that
+one lot fits on the real book with its stop one tick past every entry the search walks
+past (`auto_stop_entry_prices`: working entries, extra entries and the order's legs),
+so a resting entry deeper than the order cannot hide the floor (TEAL-858).
+Where one lot fails without the floor too, `noFit` carries `blockedBy` instead (TEAL-736): the
+market or the deepest entry binds, and the two fields never appear together. The host words the
+floor first, then `blockedBy`.
+
+The seeded Auto SL parity cases explicitly use the legacy tick bound. Both
+harnesses supply a positive distance small enough to leave that bound in force.
+The `autoStopOpeningFloor` and `autoStopPriceFloor` families keep the floor live
+(TEAL-828): default, configured and invalid floors, with the reference set so the
+floor lands exactly on a tick or between ticks. They compare the floor price, every
+result field, and `minStopDistancePct`, which is present only when the floor
+lowered the admitted whole-lot count. At the default seed and scale the suite
+fails if a draw stops reaching any of these: a floor-caused cap; an at-floor size
+that keeps its lots; a cap on a tick or between ticks; the short-side reference
+2.2 at tick 0.001, whose floor is 2.211; a floor past a learned venue band; a
+floor past the liquidation buffer; or a no-fit or a refusal that names the floor
+(TEAL-844).
+
+Floors beyond the venue band or liquidation follow the TypeScript. The band
+clamps to the floor. An add that fits its max loss at the floor, but whose
+floor lies past the liquidation buffer, answers `liquidation` and is not sized
+down. An add too large for its max loss at the floor is a `noFit` first and is
+capped as usual.
+
+### A resting entry's max loss
+
+While only entries rest on a side, their own stops keep the max loss the entry was placed at; a balance
+move never amends them (TEAL-633). The rule and its cases are the web's (NX `apps/web/src/order/CLAUDE.md`):
+a side not proven flat freezes too without touching an open trade's record, a percentage max loss is read
+without the walk when the walk cannot price the entries, and an opening the live book holds, in its
+`extra_entries` or its own rows, counts as an entry until the venue's list shows it.
+`host/flat_side_tests.rs` holds the cases; the web parity never moves the balance or drops
+`positionsComplete`, so it does not.
+
+The wait on an out-of-date order list is the web's (`staleOrdersWaited`): 15 s, counted apart while the
+private connection is up and down, and started over once by an outage that long or by a drop after a
+steady minute. The host tells the connection with `note_connection`; without it the wait runs on the
+clock alone. A host that runs no round on every frame runs one when the wait ends
+(`stale_orders_wait_ends`).
+
+### Auto SL resize amounts
+
+`host::maintainer::placement_amount_of` converts a sized stop's native target back to the amount
+its amend sends. On KuCoin Futures that amount is the replacement's total contracts, so the
+order's filled contracts (`filled / contract_size`, as the venue's replacement subtracts them) are
+added back. A stop with fills and no known multiplier refuses the resize (TEAL-866). The web's
+`placementAmountOf` can still convert there from `filledInPlacementUnits`, which the crate's
+`Order` does not carry. Every other venue scales by the row's own native ratio.
+
+KuCoin auto stops are Whole today, so the maintainer never computes this amount for KuCoin. If
+they become Sized, the venue's protective preflight still refuses to replace a partly filled stop
+before cancelling it; this keeps the amount right for the stops it does replace.

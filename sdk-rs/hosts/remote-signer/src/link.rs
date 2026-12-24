@@ -44,6 +44,9 @@ pub enum Failure {
     Aborted,
     /// Another request with the same id is still waiting.
     Duplicate,
+    /// A read never sent: the browser left a request unanswered on a live socket,
+    /// and another is still waiting on it (TEAL-824, a hidden page).
+    Held,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +76,9 @@ struct State {
     suspended: bool,
     server_owned: bool,
     unavailable_since: Option<Instant>,
+    /// A request timed out on this socket while it was heard: the worker is there
+    /// but its page signs nothing. Reads then go one at a time until it answers.
+    silent: bool,
     /// The last frame of any kind from the signing socket.
     heard_at: Instant,
     /// The last frame from each recent socket, signing or not.
@@ -90,8 +96,9 @@ const HEARD_SOCKETS: usize = 16;
 pub struct SignerLink {
     state: Mutex<State>,
     timeout_observer: Mutex<Option<TimeoutObserver>>,
-    /// Wakes requests waiting out a suspension on `attach` or `mark_unavailable`.
-    reattached: Notify,
+    /// Wakes requests waiting out a suspension (`attach`, `mark_unavailable`) or a
+    /// silent browser (an answer, or a request leaving the pending map).
+    wake: Notify,
 }
 
 impl SignerLink {
@@ -105,6 +112,7 @@ impl SignerLink {
                 suspended: false,
                 server_owned: false,
                 unavailable_since: None,
+                silent: false,
                 heard_at: Instant::now(),
                 heard_by: HashMap::new(),
                 pending: HashMap::new(),
@@ -114,7 +122,7 @@ impl SignerLink {
                 echo_seq: 0,
             }),
             timeout_observer: Mutex::new(None),
-            reattached: Notify::new(),
+            wake: Notify::new(),
         })
     }
 
@@ -187,8 +195,31 @@ impl SignerLink {
         }
         state.server_owned = true;
         state.suspended = false;
+        state.silent = false;
         state.unavailable_since = None;
         state.echo = None;
+        true
+    }
+
+    /// Undo `promote_to_server_owned`: browser signing resumes on `socket`. Nothing can be
+    /// pending, since promotion required that and a server-owned link refuses requests.
+    pub fn return_to_browser(&self, socket: SocketId, out: Outbox) -> bool {
+        let mut state = self.state();
+        if !state.available || !state.server_owned || !state.pending.is_empty() {
+            return false;
+        }
+        if state.socket != socket {
+            state.attached_at = Instant::now();
+        }
+        state.server_owned = false;
+        state.suspended = false;
+        state.silent = false;
+        state.unavailable_since = None;
+        state.socket = socket;
+        state.out = out;
+        state.heard_at = Instant::now();
+        drop(state);
+        self.wake.notify_waiters();
         true
     }
 
@@ -242,7 +273,21 @@ impl SignerLink {
     /// session is parked it waits for the browser to come back, all within one
     /// `SIGN_TIMEOUT`, then fails as Suspended: never queued past the timeout.
     pub(crate) async fn round_trip(&self, id: &str, request: &Value) -> Result<Value, Failure> {
-        match self.request(id, request, false).await? {
+        match self.request(id, request, false, false).await? {
+            Reply::Signing(value) => Ok(value),
+            Reply::JoinProof(_, _) => Err(Failure::Aborted),
+        }
+    }
+
+    /// `round_trip` for a read. While the browser is silent a read is sent only
+    /// when nothing else waits on it; otherwise it waits within its own
+    /// `SIGN_TIMEOUT` for an answer and fails `Held`, never sent.
+    pub(crate) async fn read_round_trip(
+        &self,
+        id: &str,
+        request: &Value,
+    ) -> Result<Value, Failure> {
+        match self.request(id, request, false, true).await? {
             Reply::Signing(value) => Ok(value),
             Reply::JoinProof(_, _) => Err(Failure::Aborted),
         }
@@ -255,60 +300,72 @@ impl SignerLink {
         id: &str,
         request: &Value,
     ) -> Result<(SocketId, String), Failure> {
-        match self.request(id, request, true).await? {
+        match self.request(id, request, true, false).await? {
             Reply::JoinProof(socket, raw) => Ok((socket, raw)),
             Reply::Signing(_) => Err(Failure::Aborted),
         }
     }
 
-    async fn request(&self, id: &str, request: &Value, pinned: bool) -> Result<Reply, Failure> {
+    async fn request(
+        &self,
+        id: &str,
+        request: &Value,
+        pinned: bool,
+        read: bool,
+    ) -> Result<Reply, Failure> {
         let started = tokio::time::Instant::now();
         let deadline = started + SIGN_TIMEOUT;
-        loop {
-            let reattached = self.reattached.notified();
-            {
-                let state = self.state();
-                if !(state.available && state.suspended) {
-                    break;
-                }
-                if pinned {
-                    return Err(Failure::Suspended);
-                }
-            }
-            if tokio::time::timeout_at(deadline, reattached).await.is_err() {
-                self.note_timeout(id, started, None, Failure::Suspended);
-                return Err(Failure::Suspended);
-            }
-        }
         let (sender, receiver) = oneshot::channel();
-        let (out, frame, token, sent_socket) = {
-            let mut state = self.state();
-            if state.available && state.suspended {
-                return Err(Failure::Suspended);
+        let mut sender = Some(sender);
+        let (out, frame, token, sent_socket) = loop {
+            let wake = self.wake.notified();
+            let waiting = {
+                let mut state = self.state();
+                if state.available && state.suspended {
+                    if pinned {
+                        return Err(Failure::Suspended);
+                    }
+                    Failure::Suspended
+                } else if read
+                    && state.available
+                    && !state.server_owned
+                    && state.silent
+                    && !state.pending.is_empty()
+                {
+                    Failure::Held
+                } else {
+                    if !state.available || state.server_owned {
+                        return Err(Failure::Unavailable);
+                    }
+                    if state.pending.contains_key(id) {
+                        return Err(Failure::Duplicate);
+                    }
+                    state.next_token += 1;
+                    let token = state.next_token;
+                    let socket = state.socket;
+                    // `t` first: the browser recognises frames by prefix.
+                    let frame = format!(r#"{{"t":"sign-req","d":{request}}}"#);
+                    state.last_sign_req_bytes = frame.len();
+                    state.pending.insert(
+                        id.to_owned(),
+                        PendingWork {
+                            token,
+                            socket,
+                            frame: frame.clone(),
+                            waiter: sender.take().expect("one request is queued once"),
+                            pinned,
+                        },
+                    );
+                    break (state.out.clone(), frame, token, socket);
+                }
+            };
+            // A wake at the deadline itself leaves no time to sign: never send then.
+            if tokio::time::timeout_at(deadline, wake).await.is_err()
+                || tokio::time::Instant::now() >= deadline
+            {
+                self.note_timeout(id, started, None, waiting);
+                return Err(waiting);
             }
-            if !state.available || state.server_owned {
-                return Err(Failure::Unavailable);
-            }
-            if state.pending.contains_key(id) {
-                return Err(Failure::Duplicate);
-            }
-            state.next_token += 1;
-            let token = state.next_token;
-            let socket = state.socket;
-            // `t` first: the browser recognises frames by prefix.
-            let frame = format!(r#"{{"t":"sign-req","d":{request}}}"#);
-            state.last_sign_req_bytes = frame.len();
-            state.pending.insert(
-                id.to_owned(),
-                PendingWork {
-                    token,
-                    socket,
-                    frame: frame.clone(),
-                    waiter: sender,
-                    pinned,
-                },
-            );
-            (state.out.clone(), frame, token, socket)
         };
         let guard = Pending {
             link: self,
@@ -326,12 +383,15 @@ impl SignerLink {
             // silent since the send) is a suspension, not a slow signer.
             Err(_) => {
                 let diagnostic = {
-                    let state = self.state();
+                    let mut state = self.state();
                     let failure = if state.suspended || state.heard_at < sent_at {
                         Failure::Suspended
                     } else {
                         Failure::TimedOut
                     };
+                    if failure == Failure::TimedOut && state.socket == sent_socket {
+                        state.silent = true;
+                    }
                     self.timeout_snapshot(&state, id, started, Some(sent_socket), failure)
                 };
                 (Err(diagnostic.failure), Some(diagnostic))
@@ -357,6 +417,7 @@ impl SignerLink {
         };
         let sender = {
             let mut state = self.state();
+            self.answered_by(&mut state, socket);
             if !state
                 .pending
                 .get(&id)
@@ -390,6 +451,7 @@ impl SignerLink {
         };
         let sender = {
             let mut state = self.state();
+            self.answered_by(&mut state, socket);
             if !state
                 .pending
                 .get(id)
@@ -406,6 +468,15 @@ impl SignerLink {
                 .send(Ok(Reply::JoinProof(socket, raw.into())))
                 .is_ok()
         })
+    }
+
+    /// Any answer from the signing socket, even one past its deadline, shows its
+    /// page is signing again: held reads go out.
+    fn answered_by(&self, state: &mut State, socket: SocketId) {
+        if state.silent && state.socket == socket {
+            state.silent = false;
+            self.wake.notify_waiters();
+        }
     }
 
     /// The socket dropped but the session is parked for a resume. Requests
@@ -443,6 +514,7 @@ impl SignerLink {
         state.socket = socket;
         state.out = out.clone();
         state.suspended = false;
+        state.silent = false;
         state.unavailable_since = None;
         state.heard_at = Instant::now();
         drop(state);
@@ -454,7 +526,7 @@ impl SignerLink {
                 }
             }
         }
-        self.reattached.notify_waiters();
+        self.wake.notify_waiters();
     }
 
     /// The session is over: abort everything; every later request fails.
@@ -466,7 +538,7 @@ impl SignerLink {
         state.available = false;
         abort_all(&mut state);
         drop(state);
-        self.reattached.notify_waiters();
+        self.wake.notify_waiters();
     }
 
     /// Send one echo probe, alternating bare and padded to the last sign-req.
@@ -545,6 +617,9 @@ impl Drop for Pending<'_> {
         {
             state.pending.remove(self.id);
         }
+        drop(state);
+        // A read held behind this one may now be the one asked.
+        self.link.wake.notify_waiters();
     }
 }
 
@@ -589,6 +664,54 @@ mod server_owned_tests {
         link.mark_unavailable();
         assert!(!link.is_available());
         assert!(!link.promote_to_server_owned());
+    }
+
+    #[tokio::test]
+    async fn a_returned_link_signs_through_the_new_browser_only() {
+        let (old, mut old_frames) = tokio::sync::mpsc::unbounded_channel();
+        let link = SignerLink::new(1, Arc::new(move |frame| old.send(frame).is_ok()));
+        let (new, mut new_frames) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let returned: Outbox = Arc::new(move |frame| new.send(frame).is_ok());
+        assert!(
+            !link.return_to_browser(2, returned.clone()),
+            "only a server-owned link returns"
+        );
+        assert!(link.promote_to_server_owned());
+        link.suspend();
+        assert!(link.return_to_browser(2, returned.clone()));
+        assert_eq!(link.socket(), 2);
+        assert!(link.is_available());
+        assert!(link.absent_for().is_none());
+        let request = serde_json::json!({"id":"after"});
+        let work = link.round_trip("after", &request);
+        tokio::pin!(work);
+        assert!(
+            std::future::poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        assert!(
+            new_frames
+                .try_recv()
+                .unwrap()
+                .starts_with(r#"{"t":"sign-req""#)
+        );
+        assert!(old_frames.try_recv().is_err());
+        assert!(!link.resolve(1, serde_json::json!({"id":"after"})));
+        assert!(link.resolve(2, serde_json::json!({"id":"after"})));
+        assert!(work.await.is_ok());
+        assert!(!link.return_to_browser(3, returned.clone()));
+        link.suspend();
+        assert!(
+            link.absent_for().is_some(),
+            "a returned link parks like any COSIGNED link"
+        );
+        assert!(link.promote_to_server_owned());
+        link.mark_unavailable();
+        assert!(
+            !link.return_to_browser(3, returned),
+            "an ended session never returns"
+        );
     }
 }
 

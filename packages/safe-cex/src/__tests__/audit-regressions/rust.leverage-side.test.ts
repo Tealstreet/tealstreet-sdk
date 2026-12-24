@@ -15,6 +15,18 @@ vi.mock('../../exchanges/rust/betaVenues', async (importOriginal) => {
   return retainedRustPolicy(await importOriginal<typeof import('../../exchanges/rust/betaVenues')>());
 });
 
+/** The native table these fixtures publish is the account's whole census. */
+const proveComplete = (store: FrameStore) =>
+  applyReferenceFixture(
+    store,
+    {
+      orders: [],
+      balance: { free: 0, used: 0, total: 0, upnl: 0 },
+      loaded: { orders: true, balance: true, positions: true, positionsComplete: true },
+    },
+    store.markets.map((row) => row.symbol),
+  );
+
 describe('Rust leverage command side boundary', () => {
   const exchanges: RustEngineExchange[] = [];
   afterEach(() => exchanges.splice(0).forEach((exchange) => exchange.dispose()));
@@ -49,6 +61,7 @@ describe('Rust leverage command side boundary', () => {
           store.markets.map((row) => row.symbol),
         );
       })();
+      proveComplete(store);
       const exchange = new RustEngineExchange('bingx', { key: '', secret: '' }, store);
       exchanges.push(exchange);
       const command = vi.fn().mockResolvedValue(null);
@@ -117,6 +130,7 @@ describe('Rust leverage command side boundary', () => {
           store.markets.map((row) => row.symbol),
         );
       })();
+      proveComplete(store);
       const ownerA = new RustEngineExchange('bingx', { key: '', secret: '' }, store);
       exchanges.push(ownerA);
       let release!: () => void;
@@ -177,6 +191,7 @@ describe('Rust leverage command side boundary', () => {
   it.each(independentVenues)('keeps confirmed %s leg settings when leverage is read', async (name) => {
     const store = new FrameStore();
     const market: Market = {
+      reduceOnlyMarket: false,
       id: 'BTCUSDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -243,6 +258,7 @@ describe('Rust leverage command side boundary', () => {
       },
       store.markets.map((row) => row.symbol),
     );
+    proveComplete(store);
     const exchange = new RustEngineExchange('bingx', { key: '', secret: '' }, store);
     exchanges.push(exchange);
     const command = vi.fn().mockResolvedValue(null);
@@ -258,6 +274,7 @@ describe('Rust leverage command side boundary', () => {
   it.each([false, true])('checks market membership after native readiness (market remains=%s)', async (remains) => {
     const store = new FrameStore();
     const market = {
+      reduceOnlyMarket: false,
       id: 'BTCUSDT',
       symbol: 'BTCUSDT',
       base: 'BTC',

@@ -45,6 +45,24 @@ fn documented_null_unused_tpsl_fields_preserve_active_protection() {
     assert_eq!(order.price, 65000.0);
 }
 
+/// BloFin sizes a whole-position stop and take profit -1. Both are listed at 0, the size they
+/// are placed with, so clients can tell them from a sized leg (TEAL-939).
+#[test]
+fn whole_position_tpsl_is_listed_at_size_zero_and_a_sized_one_keeps_its_size() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","tpTriggerPrice":"65000","slTriggerPrice":"55000","state":"live"},{"instId":"BTC-USDT","tpslId":"92","side":"sell","size":"2","slTriggerPrice":"54000","state":"live"}]}"#);
+    let size = |id: &str| {
+        let store = h.e.store();
+        let row = store.orders().iter().find(|o| o.id == id).unwrap();
+        (row.amount, row.remaining)
+    };
+    assert_eq!(size("91__take_profit"), (0.0, 0.0));
+    assert_eq!(size("91__stop_loss"), (0.0, 0.0));
+    assert_eq!(size("92__stop_loss"), (0.002, 0.002));
+}
+
 #[test]
 fn null_position_metadata_reuses_known_leverage_and_liquidation_price() {
     let mut h = Harness::new();

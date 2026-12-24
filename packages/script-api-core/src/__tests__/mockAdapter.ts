@@ -112,6 +112,7 @@ export type MockWriteCall =
       patch: UpdateOrderPatch;
       account: string;
     }
+  | { kind: 'amendEntryStop'; entryOrderId: string; stopPrice: number; account: string }
   | {
       kind: 'closePosition';
       opts: Omit<ClosePositionOpts, 'account'>;
@@ -161,6 +162,8 @@ export const createMockAdapter = (seed: MockSeed): MockAdapter => {
   };
 
   return {
+    // This fixture has immutable owners and no connection-replacement operation.
+    captureAccountOwners: () => () => undefined,
     getActiveAccount: () => seed.activeAccount,
     getActiveAccounts: () => seed.streamingAccounts,
     getActiveSymbol: () => seed.activeSymbol,
@@ -216,6 +219,9 @@ export const createMockAdapter = (seed: MockSeed): MockAdapter => {
     },
     updateOrder: (orderId, patch, account) => {
       logs.writes.push({ kind: 'updateOrder', orderId, patch, account });
+    },
+    amendEntryStop: (entryOrderId, stopPrice, account) => {
+      logs.writes.push({ kind: 'amendEntryStop', entryOrderId, stopPrice, account });
     },
     closePosition: (opts, account) => {
       logs.writes.push({ kind: 'closePosition', opts, account });

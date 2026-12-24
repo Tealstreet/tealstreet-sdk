@@ -32,12 +32,15 @@ impl ContextRegistry {
         let previous = self.commands.insert(
             command,
             CommandOwner {
+                #[cfg(not(target_arch = "wasm32"))]
+                budget_read_only: false,
                 request_class: crate::request_budget::RequestClass::OrderWrite,
                 generation,
                 phase: CommandPhase::LocalSetting,
                 last_deadline: now,
                 writes: None,
                 engine_unknown: None,
+                independent: None,
                 mutation_declared: true,
                 pending: 0,
                 deliveries: 0,
@@ -49,6 +52,8 @@ impl ContextRegistry {
             },
         );
         assert!(previous.is_none());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.bind_authority(command, generation);
         PreparedLocalSetting {
             issuer: self.issuer.clone(),
             owner: Owner::Command {

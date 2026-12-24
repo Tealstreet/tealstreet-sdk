@@ -31,6 +31,8 @@ const CUTOVER_FLOORS = Object.freeze({
   kucoinspot: 2_680_832, lighter: 2_354_176, mexc: 2_084_864, okx: 2_192_384,
   orderly: 1_914_880, paradex: 2_442_240, phemex: 2_253_824, polymarket: 1_797_120,
   txflow: 2_298_880, weex: 2_161_664, woo: 2_885_632,
+  // Derive postdates the cutover; its floor is its first cap (wasm-caps-history.md, 2026-12-09).
+  derive: 1_751_040,
 });
 const COMBINED_CUTOVER_FLOOR = 18_087_936;
 

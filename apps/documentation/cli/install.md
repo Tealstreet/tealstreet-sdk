@@ -135,10 +135,6 @@ or add the account from inside the REPL with Tealstreet proxy routing:
 > accounts add -n mybybit -e bybit -k <KEY> -s <SECRET> --tealstreet-proxy --proxy-region SG
 ```
 
-This only changes how the CLI reaches the exchange. TradingView webhooks
-are set up separately — see
-[Webhook from TradingView](./recipes/webhook-from-tradingview.md).
-
 ---
 
 ## Logging in
@@ -152,7 +148,7 @@ From your shell, or as `login` inside the REPL:
 tealstreet login
 ```
 
-Your browser opens, you sign in, the CLI prints `Logged in as <email>`,
+Your browser opens, you sign in and click **Sign in the CLI**, the CLI prints `Successfully logged in as <email>`,
 and writes the token to `~/.tealstreet/config.json`. `tealstreet logout` clears it, and
 `tealstreet whoami` (alias `auth`) shows the current user.
 

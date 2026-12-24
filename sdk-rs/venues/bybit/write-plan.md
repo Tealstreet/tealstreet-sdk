@@ -38,7 +38,7 @@ Genuine Unknown halts every affected action, including suffixes and batch fallba
 This is the recorded stop-after-UNKNOWN parity exception (Sean/daxx, 2026-11-08):
 TS continues in Spot payload catches and Linear/Inverse special/batch catches, but
 Rust preserves the duplicate-write fence. Errors retain placed and unknown rows
-and the canonical text "The outcome is unknown. Check Open Orders". The journal
+and the canonical text "We couldn’t confirm this change. Check your open orders before trying again.". The journal
 reports these decisions without making them.
 
 | Accepted effect | Correlation |
@@ -49,14 +49,44 @@ reports these decisions without making them.
 | Trading-stop, partial-stop replacement | Native category, symbol and position index |
 | Leverage, margin mode, position mode | Native symbol/coin scope or setting endpoint |
 
-Partial TP/SL edits cancel then replace. Replacement payloads use native default
-Market execution and omit conditional Limit fields for Full and Partial modes.
+Linear Market Partial TP/SL trigger moves that retain the same kind and quantity
+first use `/v5/order/amend` with the existing `orderId` and `triggerPrice` (TEAL-312).
+The native trigger is rounded to the market tick and validated again at release;
+the fallback retains its existing raw-trigger payload and validation.
+The ack retains the existing row and requests the normal amend census; it never
+cancels or synthesizes a replacement. Price/input refusals, gone orders, auth
+errors and uncertain replies end the edit without cancellation. Only a definite,
+uncontradicted `110060` unsupported-TP/SL-modification reply enables the guarded
+cancel/replace fallback. Echoing only its own `orderId` does not contradict it;
+any other ID or field does. Its cancellation repeats the original order, position
+and reference checks at release. Limit stops, inverse, HyroTrader, quantity changes
+and conversion between SL and TP retain their existing replacement semantics.
+Trigger-only native amendments would leave a Limit stop's execution price unchanged,
+and inverse native amendments have not been verified live.
+
+The live probe on 2026-12-03 used minimum-notional DOGEUSDT positions through the
+shared Tealstreet transport. Both Partial and Full LastPrice market SLs kept their
+IDs on accepted trigger edits. An immediately triggering price returned `10001`
+and left the same untriggered stop at its previous price. After natural execution,
+amend returned `110001` (`order not exists or too late to replace`); history kept
+the filled stop and the position was flat. This verifies trigger edits, not native
+quantity editing or SL/TP conversion. Full stops keep their position-update path.
+
+Replacement payloads use native default Market execution and omit conditional
+Limit fields for Full and Partial modes.
 
 **Exactly one stop (AGT-34).** Once the cancel has landed, the plan ends with
 exactly one live stop (the replacement or the old stop put back) or says plainly
 that there is none; it never places a second stop. The orderId proof read ignores
 `nextPageCursor`: an orderId names at most one order, and live Bybit returns a
-cursor beside the single row, which used to fail every edit. Proof failures are
+cursor beside the single row, which used to fail every edit. The frame-fed
+readiness read before the cancel follows the same rule (AGT-108: it kept the
+cursor refusal, so every LOCAL/COSIGNED page-engine edit was refused before its
+cancel). A readiness refusal sends nothing and says which case it is: the
+edited order's own row showing it executed, ended, triggered (`Active`/`Created`), or still live with a field
+Bybit sent that differs means it changed or already triggered (refresh before
+editing; retrying cannot help). Any other mismatch, including a field Bybit left
+out, is missing or unreadable evidence: it could not be confirmed (try again). Proof failures are
 classified. A row showing the old stop still live, or triggered/filled, ends the
 edit definitely with no replacement (two reduce-only stops could over-close).
 Missing or unreadable evidence gets one final orderId read on realtime. If that
@@ -71,17 +101,35 @@ backoff, the outcome is explicitly Unprotected. A definitive replacement refusal
 always puts the old stop back. So does a replacement the guard would refuse,
 checked before sending and again at release. A replacement refused before release
 (veto, signing, pacing) sent nothing, so the engine lets the plan follow it with
-the put-back. If both guards refuse (for example, a stale reference), the outcome
-is explicitly Unprotected without a venue call. Lineage and the peer census only
+the put-back. After the landed cancel the guards no longer require a fresh
+reference: a quiet price outlived the 5 s window during the proof and both were
+refused, leaving an inverse BTCUSD long with no stop (TEALSTREET-NEXT-EGG,
+2026-11-27). Bybit judges the trigger, so only a last known price that would fire
+the replacement at once refuses it. The put-back has no local price guard: it is the
+stop Bybit already held, so it is tried on a best-effort basis and Bybit judges its
+trigger. Refusing both on the local price left a live BTCUSDT long with no stop in a
+fast market (TEALSTREET-NEXT-EVZ, 2026-12-03). It is not equivalent to the old stop
+never having been cancelled: one accepted after a crossing that recovered triggers on
+its own later crossing, a put-back Bybit refuses ends explicitly Unprotected, and one
+of unknown outcome is never resent and claims no protection. Without a venue call,
+the edit ends Unprotected only on a changed position or order, on proof reads lost
+for the whole backoff, or when the plan cannot continue. Lineage and the peer census only
 word the put-back (standalone when unproven). An already-gone cancel still never
 puts back, and an Unknown cancel, replacement or put-back still never resends. The
-post-cancel order check forgives only what our own cancel changes: Bybit's terminal
-row zeroes `leavesQty` and, on inverse, its `remaining_native`/`remaining_notional`
-mirrors (M54, 2026-11-19: comparing them vetoed every replacement and
-put-back); `filled` and every other field still compare.
+post-cancel order check vetoes only on positive evidence that the old stop changed:
+a fill, a Filled status, another symbol, side or kind, or a positive size, trigger
+price, trigger source or limit price that differs. Our own cancel's frame zeroes
+`leavesQty` (M54, 2026-11-19) and may carry other fields differently or zeroed; a full
+row comparison vetoed every replacement and put-back on Demo (TEALSTREET-NEXT-ETD,
+2026-12-03). The pre-cancel check still compares the whole row, so a real change
+before the cancel keeps the old stop.
 Put-back preserves the original
 native size, trigger source and conditional execution fields. Its passive report
 appends an Applied TradingStop or failure row without erasing the refused replacement.
+Demo and HyroTrader retire the old stop's row from the store once the proof reads it
+cancelled; the post-cancel check then reads the row as it stood when retired, so a
+fill or changed qty the private stream showed before the proof still refuses the
+replacement and the put-back (AGT-57: both were sent at the original size).
 
 The legacy TS cancel/replace context is `bybit.exchange.ts:3221–3224`, and its batch
 catch is at `:3015–3042`. Those TS paths lack this put-back and catch more batch
@@ -95,7 +143,7 @@ journal when the engine seals before venue decoding. Reporting errors emit
 diagnostics without refusing or terminating native dispatch.
 An HTTP-200 mutation decoded by the venue as Unknown also emits the warning
 event `order.outcome_unknown`, correlated by command ID. Its message and the
-journal's Unknown row use "The outcome is unknown. Check Open Orders".
+journal's Unknown row use "We couldn’t confirm this change. Check your open orders before trying again.".
 
 Known legacy issue: ordinary missing/zero prices and below-minimum notionals can
 follow accepted rows. Native batch errors can be followed by later writes. This

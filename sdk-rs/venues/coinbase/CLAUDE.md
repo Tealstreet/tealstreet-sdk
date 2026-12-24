@@ -16,7 +16,7 @@ Native `RESOURCE_EXHAUSTED` / `rate_limit_exceeded` codes also remain unknown;
 only native code fields count, not message substrings. Status uncertainty takes
 precedence over native refusal text. Preserve confirmed siblings in batch cancels.
 
-Unknown writes say "Check Open Orders", retain placement reconciliation state
+Unknown writes say to check open orders before trying again, retain placement reconciliation state
 and never resend automatically. Genuine documented refusals remain `Rejected`.
 Account settings and protective amendments are unsupported before dispatch and
 remain `NotSent`; they have no HTTP failure matrix.
@@ -108,3 +108,37 @@ exact observed timestamps and cannot prove ordering between REST and streams.
 Queued edits retain caller field presence and resolve omitted size/price from the
 current ordinary order immediately before dispatch. Placement-label exhaustion
 must not prevent cancellations, edits or account reads.
+**Placement labels are a recent window, not a lifetime budget.** `Labels` keeps
+the newest `MAX_LABELS` and evicts the oldest; it never refuses for capacity.
+The lifetime cap it replaced refused every placement after 4096 orders, which
+stopped a quoting bot about 90 minutes after each start. Eviction is safe only
+because `drb_next` refuses a label with a `recovery` key and `drb_place` refuses
+a label on a live store order or still queued unsent (`unsent`, released at send or
+when its job ends); keep all three if the window changes. Releasing a
+label on a terminal event instead was rejected: an IOC is terminal in its own
+ACK, so a host resending that ID would get through, and a missed event leaks.
+
+## Reduce-only and stop scope (TEAL-955)
+
+Advanced Trade has no reduce-only field on create, order reads or the user
+feed. A reduce-only or close order gets the client ID prefix `tealstreet-ro-`
+(`trading::REDUCE_ONLY_ID_PREFIX`), minted by the engine, or for a reduce-only
+order by the SDK's `mintClientOrderId`; every derivative row with that ID reads
+`reduce_only`, so it survives stream updates and reloads. Spot rows never do. A
+caller ID with the prefix on an order not asking for reduce-only is refused
+NotSent. Any other caller ID keeps reduce-only only until its first row update:
+a typed ID, and every DELEGATED reduce-only limit or market, which carries the
+intent UUID (`order_contract::client_order_id`).
+Coinbase does not enforce reduce-only, yet enforced risk (exposure and the loss
+walk) now trusts these rows as unable to flip a position. Auto SL's stop is
+sized and cannot be resized here, so after any partial reduction (a take profit
+filling, a close on Coinbase's own site) it is larger than the position and can
+open a reverse position the risk gate does not count (known TEAL-955 trade-off).
+Auto SL stops placed before TEAL-955 keep plain IDs, still read as attached,
+and are neither recognised nor consolidated; cancel them by hand.
+Every row names its client ID as `parent_id`; a reduce-only stop also carries
+`stop_scope: Standalone`, so Auto SL reads it as the position's own stop and the
+parent still marks it protective. Coinbase cannot edit a stop, so Auto SL's move
+is refused NotSent and shown as a warning. DRB rows report native reduce-only
+and take a parent only from `primary_order_id`/`trigger_order_id` (OTO and
+triggered children), so a lone DRB stop has none; not yet checked live.

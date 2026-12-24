@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! AGT-34: an edit of a partial reduce-only TP/SL (price or size) must never end
 //! with neither the old order nor its replacement. Live Bybit answers the orderId
 //! proof read with its single row AND a non-empty `nextPageCursor`.
@@ -34,6 +35,10 @@ fn edit_to(h: &mut Harness, command: u32, id: &str, price: Option<f64>, amount: 
         price,
         amount,
     });
+    if price.is_some() && amount.is_none() {
+        h.await_request("/v5/order/amend");
+    }
+    h.refuse_native_amend();
     h.respond(
         "/v5/order/cancel-batch",
         200,
@@ -212,15 +217,16 @@ fn any_proof_failure_after_a_landed_cancel_still_places_the_replacement() {
         // The command's own result (what a client shows) says a second stop may exist.
         let result = h.result(91).unwrap().as_ref().unwrap_err();
         assert!(
-            result.contains("a second stop may exist") && result.contains("Open Orders"),
+            result.contains("Check your open orders for a second stop")
+                && result.contains("open orders"),
             "{shape}: {result}"
         );
         assert!(
             h.command_errors
                 .iter()
                 .any(|(command, message)| *command == 91
-                    && message.contains("Open Orders")
-                    && message.contains("[proof: axis=")),
+                    && message.contains("open orders")
+                    && message.contains("cancellation was confirmed")),
             "{shape}: the unconfirmed cancel is named: {:?}",
             h.command_errors
         );
@@ -519,22 +525,32 @@ fn a_replacement_vetoed_at_release_puts_the_old_stop_back() {
     );
 }
 
-/// A stale reference fails both guards: nothing is asked of the venue and the
-/// outcome says plainly that the position has no stop.
+/// A reference gone stale after the landed cancel no longer refuses: this test asserted
+/// the opposite until TEALSTREET-NEXT-EGG (2026-11-27), when that path left an inverse
+/// BTCUSD long with no stop. Bybit judges the trigger; see `validate_after_cancel`.
 #[test]
-fn a_stale_reference_ends_explicitly_unprotected_without_asking_the_venue() {
+fn a_stale_reference_after_the_landed_cancel_still_sends_the_replacement() {
     let mut h = ready(PROFILES[0]);
     let preparation = replacement_held_in_preparation(&mut h);
     h.advance(10_000.0);
     release(&mut h, preparation);
-    assert!(stop_writes(&h).is_empty(), "{:?}", h.result(91));
-    let error = failure(&h, 91);
-    assert_eq!(
-        error.protection,
-        Some(safe_cex_engine::error::Protection::Unprotected),
-        "{error:?}"
-    );
-    assert!(error.message.contains("re-place"), "{error:?}");
+    let writes = stop_writes(&h);
+    assert_eq!(writes.len(), 1, "{:?}", h.result(91));
+    assert_eq!(writes[0]["stopLoss"], "95");
+}
+
+/// The last known price, stale or not, still vetoes a replacement it would fire at once;
+/// the old stop goes back instead.
+#[test]
+fn a_stale_reference_through_the_replacement_puts_the_old_stop_back() {
+    let mut h = ready(PROFILES[0]);
+    let preparation = replacement_held_in_preparation(&mut h);
+    set_reference_prices(&mut h, 94.0, 94.0);
+    h.advance(10_000.0);
+    release(&mut h, preparation);
+    let writes = stop_writes(&h);
+    assert_eq!(writes.len(), 1, "{:?}", h.result(91));
+    assert_eq!(writes[0]["stopLoss"], "90");
 }
 
 fn assert_not_doubled(h: &mut Harness, said: &str) {
@@ -690,7 +706,7 @@ fn the_second_stop_warning_survives_a_long_venue_refusal() {
     );
     let shown: String = message.chars().take(512).collect();
     assert!(
-        shown.contains("a second stop may exist") && shown.contains("Open Orders"),
+        shown.contains("Check your open orders for a second stop") && shown.contains("open orders"),
         "{shown}"
     );
     assert!(
@@ -701,7 +717,7 @@ fn the_second_stop_warning_survives_a_long_venue_refusal() {
             .chars()
             .take(512)
             .collect::<String>()
-            .contains("a second stop may exist")
+            .contains("Check your open orders for a second stop")
     );
 }
 

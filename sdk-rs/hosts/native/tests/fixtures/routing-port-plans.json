@@ -5052,12 +5052,8 @@
         "headers": {}
       },
       "ws": {
-        "public": {
-          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
-        },
-        "private": {
-          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/private"
-        },
+        "public": {},
+        "private": {},
         "business": {}
       },
       "wsHeaders": {
@@ -5094,15 +5090,11 @@
       "publicWsRoutes": [
         {
           "contains": "/v5/public/inverse",
-          "route": {
-            "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/inverse"
-          }
+          "route": {}
         },
         {
           "contains": "/v5/public/spot",
-          "route": {
-            "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/spot"
-          }
+          "route": {}
         },
         {
           "contains": "/v5/public/option",
@@ -6134,12 +6126,8 @@
         "headers": {}
       },
       "ws": {
-        "public": {
-          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/inverse"
-        },
-        "private": {
-          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/private"
-        },
+        "public": {},
+        "private": {},
         "business": {}
       },
       "wsHeaders": {
@@ -7098,12 +7086,8 @@
         "headers": {}
       },
       "ws": {
-        "public": {
-          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/spot"
-        },
-        "private": {
-          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/private"
-        },
+        "public": {},
+        "private": {},
         "business": {}
       },
       "wsHeaders": {
@@ -7546,7 +7530,9 @@
         "tunnelUrl": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel"
       },
       "ws": {
-        "public": {},
+        "public": {
+          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
+        },
         "private": {},
         "business": {}
       },
@@ -7607,7 +7593,9 @@
         "tunnelUrl": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel"
       },
       "ws": {
-        "public": {},
+        "public": {
+          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
+        },
         "private": {},
         "business": {}
       },
@@ -7669,7 +7657,9 @@
         "tunnelUrl": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel"
       },
       "ws": {
-        "public": {},
+        "public": {
+          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
+        },
         "private": {},
         "business": {}
       },
@@ -7731,7 +7721,9 @@
         "tunnelUrl": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel"
       },
       "ws": {
-        "public": {},
+        "public": {
+          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
+        },
         "private": {},
         "business": {}
       },
@@ -7791,7 +7783,9 @@
         "tunnelUrl": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel"
       },
       "ws": {
-        "public": {},
+        "public": {
+          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
+        },
         "private": {},
         "business": {}
       },
@@ -7851,7 +7845,9 @@
         "tunnelUrl": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel"
       },
       "ws": {
-        "public": {},
+        "public": {
+          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
+        },
         "private": {},
         "business": {}
       },
@@ -7914,7 +7910,9 @@
         "tunnelUrl": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel"
       },
       "ws": {
-        "public": {},
+        "public": {
+          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
+        },
         "private": {},
         "business": {}
       },
@@ -7975,7 +7973,9 @@
         "tunnelUrl": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel"
       },
       "ws": {
-        "public": {},
+        "public": {
+          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
+        },
         "private": {},
         "business": {}
       },
@@ -8092,7 +8092,9 @@
         "headers": {}
       },
       "ws": {
-        "public": {},
+        "public": {
+          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
+        },
         "private": {},
         "business": {}
       },
@@ -8202,7 +8204,9 @@
         "tunnelUrl": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel"
       },
       "ws": {
-        "public": {},
+        "public": {
+          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
+        },
         "private": {},
         "business": {}
       },
@@ -8270,7 +8274,9 @@
         "headers": {}
       },
       "ws": {
-        "public": {},
+        "public": {
+          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
+        },
         "private": {},
         "business": {}
       },
@@ -8386,7 +8392,9 @@
         }
       },
       "ws": {
-        "public": {},
+        "public": {
+          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
+        },
         "private": {},
         "business": {}
       },
@@ -9923,15 +9931,9 @@
         "headers": {}
       },
       "ws": {
-        "public": {
-          "fallback": "wss://okx-proxy-ja.tealstreet.io/ws/v5/public"
-        },
-        "private": {
-          "fallback": "wss://okx-proxy-ja.tealstreet.io/ws/v5/private"
-        },
-        "business": {
-          "fallback": "wss://okx-proxy-ja.tealstreet.io/ws/v5/business"
-        }
+        "public": {},
+        "private": {},
+        "business": {}
       },
       "wsHeaders": {
         "Origin": "https://preview.tealstreet.io",
@@ -24854,7 +24856,7 @@
           "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
         },
         "private": {
-          "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+          "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
         },
         "business": {
           "fallback": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"
@@ -24921,7 +24923,7 @@
           "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
         },
         "private": {
-          "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+          "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
         },
         "business": {
           "fallback": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"
@@ -24989,7 +24991,7 @@
           "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
         },
         "private": {
-          "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+          "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
         },
         "business": {
           "fallback": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"
@@ -25057,7 +25059,7 @@
           "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
         },
         "private": {
-          "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+          "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
         },
         "business": {
           "fallback": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"
@@ -25123,7 +25125,7 @@
           "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
         },
         "private": {
-          "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+          "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
         },
         "business": {
           "fallback": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"
@@ -25189,7 +25191,7 @@
           "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
         },
         "private": {
-          "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+          "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
         },
         "business": {
           "fallback": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"
@@ -25258,7 +25260,7 @@
           "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
         },
         "private": {
-          "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+          "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
         },
         "business": {
           "fallback": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"
@@ -25325,7 +25327,7 @@
           "host": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
         },
         "private": {
-          "host": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+          "host": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
         },
         "business": {
           "host": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"
@@ -25393,7 +25395,7 @@
           "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
         },
         "private": {
-          "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+          "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
         },
         "business": {
           "fallback": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"
@@ -25454,7 +25456,7 @@
           "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
         },
         "private": {
-          "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+          "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
         },
         "business": {
           "fallback": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"
@@ -25570,7 +25572,7 @@
           "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
         },
         "private": {
-          "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+          "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
         },
         "business": {
           "fallback": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"
@@ -25644,7 +25646,7 @@
           "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
         },
         "private": {
-          "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+          "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
         },
         "business": {
           "fallback": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"
@@ -25766,7 +25768,7 @@
           "host": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
         },
         "private": {
-          "host": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+          "host": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
         },
         "business": {
           "host": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"
@@ -27821,6 +27823,1016 @@
       "payloadSigner": false
     },
     "error": "[grvt] tealstreetProxy/tealstreetTunnel requested but the direct transport is active. Register a transport with setDefaultTransport() or pass ExchangeOptions.transport."
+  },
+  {
+    "exchange": "derive",
+    "baseURL": "https://api.derive.xyz",
+    "account": {},
+    "provider": "tealstreet",
+    "options": {
+      "tealstreetProxy": false,
+      "hasKey": true,
+      "payloadSigner": false
+    },
+    "plan": {
+      "http": {
+        "mode": "direct",
+        "prefix": "",
+        "authorize": false,
+        "authorizationHeader": "Authorization",
+        "headers": {}
+      },
+      "publicCorsHttp": {
+        "mode": "direct",
+        "prefix": "https://fsjnpy143pbz-tyo.tealstreet.io/api/public_proxy",
+        "authorize": false,
+        "authorizationHeader": "Authorization",
+        "headers": {}
+      },
+      "ws": {
+        "public": {},
+        "private": {},
+        "business": {}
+      },
+      "wsHeaders": {
+        "Origin": "https://preview.tealstreet.io",
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+      },
+      "venueWsHeaders": {},
+      "socketChannels": [
+        {
+          "contains": "/business",
+          "channel": "business"
+        },
+        {
+          "contains": "/ws-futures",
+          "channel": "business"
+        },
+        {
+          "contains": "/private",
+          "channel": "private"
+        },
+        {
+          "contains": "/user",
+          "channel": "private"
+        },
+        {
+          "contains": "/account",
+          "channel": "private"
+        },
+        {
+          "contains": "listenKey=",
+          "channel": "private"
+        }
+      ]
+    }
+  },
+  {
+    "exchange": "derive",
+    "baseURL": "https://api.derive.xyz",
+    "account": {
+      "tealstreetProxy": true
+    },
+    "provider": "tealstreet",
+    "options": {
+      "tealstreetProxy": true,
+      "proxyRegion": "SG",
+      "hasKey": true,
+      "payloadSigner": false
+    },
+    "plan": {
+      "http": {
+        "mode": "direct",
+        "prefix": "https://fsjnpy143pbz-tyo.tealstreet.io/api/exchange_proxy",
+        "authorize": true,
+        "authorizationHeader": "Authorization",
+        "headers": {
+          "Origin": "https://trade.tealstreet.io",
+          "Referer": "https://trade.tealstreet.io/",
+          "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          "sec-fetch-mode": "cors",
+          "sec-fetch-site": "cross-site",
+          "sec-fetch-dest": "empty"
+        }
+      },
+      "publicCorsHttp": {
+        "mode": "direct",
+        "prefix": "https://fsjnpy143pbz-tyo.tealstreet.io/api/public_proxy",
+        "authorize": false,
+        "authorizationHeader": "Authorization",
+        "headers": {}
+      },
+      "ws": {
+        "public": {},
+        "private": {},
+        "business": {}
+      },
+      "wsHeaders": {
+        "Origin": "https://preview.tealstreet.io",
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+      },
+      "venueWsHeaders": {},
+      "socketChannels": [
+        {
+          "contains": "/business",
+          "channel": "business"
+        },
+        {
+          "contains": "/ws-futures",
+          "channel": "business"
+        },
+        {
+          "contains": "/private",
+          "channel": "private"
+        },
+        {
+          "contains": "/user",
+          "channel": "private"
+        },
+        {
+          "contains": "/account",
+          "channel": "private"
+        },
+        {
+          "contains": "listenKey=",
+          "channel": "private"
+        }
+      ]
+    }
+  },
+  {
+    "exchange": "derive",
+    "baseURL": "https://api.derive.xyz",
+    "account": {
+      "tealstreetProxy": true,
+      "proxyRegion": "JA"
+    },
+    "provider": "tealstreet",
+    "options": {
+      "tealstreetProxy": true,
+      "proxyRegion": "JA",
+      "hasKey": true,
+      "payloadSigner": false
+    },
+    "plan": {
+      "http": {
+        "mode": "direct",
+        "prefix": "https://fsjnpy143pbz-tyo.tealstreet.io/api/exchange_proxy",
+        "authorize": true,
+        "authorizationHeader": "Authorization",
+        "headers": {
+          "Origin": "https://trade.tealstreet.io",
+          "Referer": "https://trade.tealstreet.io/",
+          "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          "sec-fetch-mode": "cors",
+          "sec-fetch-site": "cross-site",
+          "sec-fetch-dest": "empty"
+        }
+      },
+      "publicCorsHttp": {
+        "mode": "direct",
+        "prefix": "https://fsjnpy143pbz-tyo.tealstreet.io/api/public_proxy",
+        "authorize": false,
+        "authorizationHeader": "Authorization",
+        "headers": {}
+      },
+      "ws": {
+        "public": {},
+        "private": {},
+        "business": {}
+      },
+      "wsHeaders": {
+        "Origin": "https://preview.tealstreet.io",
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+      },
+      "venueWsHeaders": {},
+      "socketChannels": [
+        {
+          "contains": "/business",
+          "channel": "business"
+        },
+        {
+          "contains": "/ws-futures",
+          "channel": "business"
+        },
+        {
+          "contains": "/private",
+          "channel": "private"
+        },
+        {
+          "contains": "/user",
+          "channel": "private"
+        },
+        {
+          "contains": "/account",
+          "channel": "private"
+        },
+        {
+          "contains": "listenKey=",
+          "channel": "private"
+        }
+      ]
+    }
+  },
+  {
+    "exchange": "derive",
+    "baseURL": "https://api.derive.xyz",
+    "account": {
+      "tealstreetProxy": true,
+      "proxyRegion": "SG"
+    },
+    "provider": "tealstreet",
+    "options": {
+      "tealstreetProxy": true,
+      "proxyRegion": "SG",
+      "hasKey": true,
+      "payloadSigner": false
+    },
+    "plan": {
+      "http": {
+        "mode": "direct",
+        "prefix": "https://fsjnpy143pbz-tyo.tealstreet.io/api/exchange_proxy",
+        "authorize": true,
+        "authorizationHeader": "Authorization",
+        "headers": {
+          "Origin": "https://trade.tealstreet.io",
+          "Referer": "https://trade.tealstreet.io/",
+          "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          "sec-fetch-mode": "cors",
+          "sec-fetch-site": "cross-site",
+          "sec-fetch-dest": "empty"
+        }
+      },
+      "publicCorsHttp": {
+        "mode": "direct",
+        "prefix": "https://fsjnpy143pbz-tyo.tealstreet.io/api/public_proxy",
+        "authorize": false,
+        "authorizationHeader": "Authorization",
+        "headers": {}
+      },
+      "ws": {
+        "public": {},
+        "private": {},
+        "business": {}
+      },
+      "wsHeaders": {
+        "Origin": "https://preview.tealstreet.io",
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+      },
+      "venueWsHeaders": {},
+      "socketChannels": [
+        {
+          "contains": "/business",
+          "channel": "business"
+        },
+        {
+          "contains": "/ws-futures",
+          "channel": "business"
+        },
+        {
+          "contains": "/private",
+          "channel": "private"
+        },
+        {
+          "contains": "/user",
+          "channel": "private"
+        },
+        {
+          "contains": "/account",
+          "channel": "private"
+        },
+        {
+          "contains": "listenKey=",
+          "channel": "private"
+        }
+      ]
+    }
+  },
+  {
+    "exchange": "derive",
+    "baseURL": "https://api.derive.xyz",
+    "account": {
+      "tealstreetTunnel": true
+    },
+    "provider": "tealstreet",
+    "options": {
+      "tealstreetProxy": false,
+      "tealstreetTunnel": true,
+      "hasKey": true,
+      "payloadSigner": false
+    },
+    "plan": {
+      "http": {
+        "mode": "how",
+        "prefix": "",
+        "authorize": false,
+        "authorizationHeader": "Authorization",
+        "headers": {},
+        "tunnelUrl": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel"
+      },
+      "publicCorsHttp": {
+        "mode": "direct",
+        "prefix": "https://fsjnpy143pbz-tyo.tealstreet.io/api/public_proxy",
+        "authorize": false,
+        "authorizationHeader": "Authorization",
+        "headers": {}
+      },
+      "ws": {
+        "public": {},
+        "private": {},
+        "business": {}
+      },
+      "wsHeaders": {
+        "Origin": "https://preview.tealstreet.io",
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+      },
+      "venueWsHeaders": {},
+      "socketChannels": [
+        {
+          "contains": "/business",
+          "channel": "business"
+        },
+        {
+          "contains": "/ws-futures",
+          "channel": "business"
+        },
+        {
+          "contains": "/private",
+          "channel": "private"
+        },
+        {
+          "contains": "/user",
+          "channel": "private"
+        },
+        {
+          "contains": "/account",
+          "channel": "private"
+        },
+        {
+          "contains": "listenKey=",
+          "channel": "private"
+        }
+      ]
+    }
+  },
+  {
+    "exchange": "derive",
+    "baseURL": "https://api.derive.xyz",
+    "account": {
+      "tealstreetTunnel": false
+    },
+    "provider": "tealstreet",
+    "options": {
+      "tealstreetProxy": false,
+      "tealstreetTunnel": false,
+      "hasKey": true,
+      "payloadSigner": false
+    },
+    "plan": {
+      "http": {
+        "mode": "direct",
+        "prefix": "",
+        "authorize": false,
+        "authorizationHeader": "Authorization",
+        "headers": {}
+      },
+      "publicCorsHttp": {
+        "mode": "direct",
+        "prefix": "https://fsjnpy143pbz-tyo.tealstreet.io/api/public_proxy",
+        "authorize": false,
+        "authorizationHeader": "Authorization",
+        "headers": {}
+      },
+      "ws": {
+        "public": {},
+        "private": {},
+        "business": {}
+      },
+      "wsHeaders": {
+        "Origin": "https://preview.tealstreet.io",
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+      },
+      "venueWsHeaders": {},
+      "socketChannels": [
+        {
+          "contains": "/business",
+          "channel": "business"
+        },
+        {
+          "contains": "/ws-futures",
+          "channel": "business"
+        },
+        {
+          "contains": "/private",
+          "channel": "private"
+        },
+        {
+          "contains": "/user",
+          "channel": "private"
+        },
+        {
+          "contains": "/account",
+          "channel": "private"
+        },
+        {
+          "contains": "listenKey=",
+          "channel": "private"
+        }
+      ]
+    }
+  },
+  {
+    "exchange": "derive",
+    "baseURL": "https://api.derive.xyz",
+    "account": {
+      "tealstreetProxy": true,
+      "tealstreetTunnel": true,
+      "proxyRegion": "JA"
+    },
+    "provider": "tealstreet",
+    "options": {
+      "tealstreetProxy": true,
+      "tealstreetTunnel": true,
+      "proxyRegion": "JA",
+      "hasKey": true,
+      "payloadSigner": false
+    },
+    "plan": {
+      "http": {
+        "mode": "how",
+        "prefix": "",
+        "authorize": false,
+        "authorizationHeader": "Authorization",
+        "headers": {},
+        "tunnelUrl": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel"
+      },
+      "publicCorsHttp": {
+        "mode": "direct",
+        "prefix": "https://fsjnpy143pbz-tyo.tealstreet.io/api/public_proxy",
+        "authorize": false,
+        "authorizationHeader": "Authorization",
+        "headers": {}
+      },
+      "ws": {
+        "public": {},
+        "private": {},
+        "business": {}
+      },
+      "wsHeaders": {
+        "Origin": "https://preview.tealstreet.io",
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+      },
+      "venueWsHeaders": {},
+      "socketChannels": [
+        {
+          "contains": "/business",
+          "channel": "business"
+        },
+        {
+          "contains": "/ws-futures",
+          "channel": "business"
+        },
+        {
+          "contains": "/private",
+          "channel": "private"
+        },
+        {
+          "contains": "/user",
+          "channel": "private"
+        },
+        {
+          "contains": "/account",
+          "channel": "private"
+        },
+        {
+          "contains": "listenKey=",
+          "channel": "private"
+        }
+      ]
+    }
+  },
+  {
+    "exchange": "derive",
+    "baseURL": "https://api.derive.xyz",
+    "account": {
+      "tealstreetWsRoute": true
+    },
+    "provider": "tealstreet",
+    "options": {
+      "tealstreetProxy": false,
+      "tealstreetWsRoute": true,
+      "hasKey": true,
+      "payloadSigner": false
+    },
+    "plan": {
+      "http": {
+        "mode": "direct",
+        "prefix": "",
+        "authorize": false,
+        "authorizationHeader": "Authorization",
+        "headers": {}
+      },
+      "publicCorsHttp": {
+        "mode": "direct",
+        "prefix": "https://fsjnpy143pbz-tyo.tealstreet.io/api/public_proxy",
+        "authorize": false,
+        "authorizationHeader": "Authorization",
+        "headers": {}
+      },
+      "ws": {
+        "public": {},
+        "private": {},
+        "business": {}
+      },
+      "wsHeaders": {
+        "Origin": "https://preview.tealstreet.io",
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+      },
+      "venueWsHeaders": {},
+      "socketChannels": [
+        {
+          "contains": "/business",
+          "channel": "business"
+        },
+        {
+          "contains": "/ws-futures",
+          "channel": "business"
+        },
+        {
+          "contains": "/private",
+          "channel": "private"
+        },
+        {
+          "contains": "/user",
+          "channel": "private"
+        },
+        {
+          "contains": "/account",
+          "channel": "private"
+        },
+        {
+          "contains": "listenKey=",
+          "channel": "private"
+        }
+      ]
+    }
+  },
+  {
+    "exchange": "derive",
+    "baseURL": "https://api.derive.xyz",
+    "account": {
+      "testnet": true,
+      "tealstreetProxy": true
+    },
+    "provider": "tealstreet",
+    "options": {
+      "tealstreetProxy": false,
+      "testnet": true,
+      "hasKey": true,
+      "payloadSigner": false
+    },
+    "plan": {
+      "http": {
+        "mode": "direct",
+        "prefix": "",
+        "authorize": false,
+        "authorizationHeader": "Authorization",
+        "headers": {}
+      },
+      "publicCorsHttp": {
+        "mode": "direct",
+        "prefix": "https://fsjnpy143pbz-tyo.tealstreet.io/api/public_proxy",
+        "authorize": false,
+        "authorizationHeader": "Authorization",
+        "headers": {}
+      },
+      "ws": {
+        "public": {},
+        "private": {},
+        "business": {}
+      },
+      "wsHeaders": {
+        "Origin": "https://preview.tealstreet.io",
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+      },
+      "venueWsHeaders": {},
+      "socketChannels": [
+        {
+          "contains": "/business",
+          "channel": "business"
+        },
+        {
+          "contains": "/ws-futures",
+          "channel": "business"
+        },
+        {
+          "contains": "/private",
+          "channel": "private"
+        },
+        {
+          "contains": "/user",
+          "channel": "private"
+        },
+        {
+          "contains": "/account",
+          "channel": "private"
+        },
+        {
+          "contains": "listenKey=",
+          "channel": "private"
+        }
+      ]
+    }
+  },
+  {
+    "exchange": "derive",
+    "baseURL": "https://api.derive.xyz",
+    "provider": "tealstreet",
+    "options": {
+      "publicDataOnly": true,
+      "hasKey": true,
+      "payloadSigner": false
+    },
+    "plan": {
+      "http": {
+        "mode": "direct",
+        "prefix": "",
+        "authorize": false,
+        "authorizationHeader": "Authorization",
+        "headers": {}
+      },
+      "publicCorsHttp": {
+        "mode": "direct",
+        "prefix": "https://fsjnpy143pbz-tyo.tealstreet.io/api/public_proxy",
+        "authorize": false,
+        "authorizationHeader": "Authorization",
+        "headers": {}
+      },
+      "ws": {
+        "public": {},
+        "private": {},
+        "business": {}
+      },
+      "wsHeaders": {
+        "Origin": "https://preview.tealstreet.io",
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+      },
+      "venueWsHeaders": {},
+      "socketChannels": [
+        {
+          "contains": "/business",
+          "channel": "business"
+        },
+        {
+          "contains": "/ws-futures",
+          "channel": "business"
+        },
+        {
+          "contains": "/private",
+          "channel": "private"
+        },
+        {
+          "contains": "/user",
+          "channel": "private"
+        },
+        {
+          "contains": "/account",
+          "channel": "private"
+        },
+        {
+          "contains": "listenKey=",
+          "channel": "private"
+        }
+      ]
+    }
+  },
+  {
+    "exchange": "derive",
+    "baseURL": "https://api.derive.xyz",
+    "provider": "direct",
+    "options": {
+      "publicDataOnly": true,
+      "hasKey": true,
+      "payloadSigner": false
+    },
+    "plan": {
+      "http": {
+        "mode": "direct",
+        "prefix": "",
+        "authorize": false,
+        "authorizationHeader": "Authorization",
+        "headers": {}
+      },
+      "ws": {
+        "public": {},
+        "private": {},
+        "business": {}
+      },
+      "wsHeaders": {},
+      "venueWsHeaders": {},
+      "socketChannels": [
+        {
+          "contains": "/business",
+          "channel": "business"
+        },
+        {
+          "contains": "/ws-futures",
+          "channel": "business"
+        },
+        {
+          "contains": "/private",
+          "channel": "private"
+        },
+        {
+          "contains": "/user",
+          "channel": "private"
+        },
+        {
+          "contains": "/account",
+          "channel": "private"
+        },
+        {
+          "contains": "listenKey=",
+          "channel": "private"
+        }
+      ]
+    }
+  },
+  {
+    "exchange": "derive",
+    "baseURL": "https://api.derive.xyz",
+    "provider": "tealstreet",
+    "options": {
+      "tealstreetProxy": true,
+      "tealstreetTunnel": true,
+      "publicDataOnly": true,
+      "hasKey": true,
+      "payloadSigner": false
+    },
+    "plan": {
+      "http": {
+        "mode": "how",
+        "prefix": "",
+        "authorize": false,
+        "authorizationHeader": "Authorization",
+        "headers": {},
+        "tunnelUrl": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel"
+      },
+      "publicCorsHttp": {
+        "mode": "direct",
+        "prefix": "https://fsjnpy143pbz-tyo.tealstreet.io/api/public_proxy",
+        "authorize": false,
+        "authorizationHeader": "Authorization",
+        "headers": {}
+      },
+      "ws": {
+        "public": {},
+        "private": {},
+        "business": {}
+      },
+      "wsHeaders": {
+        "Origin": "https://preview.tealstreet.io",
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+      },
+      "venueWsHeaders": {},
+      "socketChannels": [
+        {
+          "contains": "/business",
+          "channel": "business"
+        },
+        {
+          "contains": "/ws-futures",
+          "channel": "business"
+        },
+        {
+          "contains": "/private",
+          "channel": "private"
+        },
+        {
+          "contains": "/user",
+          "channel": "private"
+        },
+        {
+          "contains": "/account",
+          "channel": "private"
+        },
+        {
+          "contains": "listenKey=",
+          "channel": "private"
+        }
+      ]
+    }
+  },
+  {
+    "exchange": "derive",
+    "baseURL": "https://api.derive.xyz",
+    "provider": "direct",
+    "options": {
+      "tealstreetProxy": true,
+      "tealstreetTunnel": true,
+      "publicDataOnly": true,
+      "hasKey": true,
+      "payloadSigner": false
+    },
+    "error": "[derive] tealstreetProxy/tealstreetTunnel requested but the direct transport is active. Register a transport with setDefaultTransport() or pass ExchangeOptions.transport."
+  },
+  {
+    "exchange": "derive",
+    "baseURL": "https://api.derive.xyz",
+    "provider": "tealstreet",
+    "options": {
+      "bybitSiteId": "BRA_BTL",
+      "hasKey": true,
+      "payloadSigner": false
+    },
+    "plan": {
+      "http": {
+        "mode": "direct",
+        "prefix": "",
+        "authorize": false,
+        "authorizationHeader": "Authorization",
+        "headers": {}
+      },
+      "publicCorsHttp": {
+        "mode": "direct",
+        "prefix": "https://fsjnpy143pbz-tyo.tealstreet.io/api/public_proxy",
+        "authorize": false,
+        "authorizationHeader": "Authorization",
+        "headers": {}
+      },
+      "ws": {
+        "public": {},
+        "private": {},
+        "business": {}
+      },
+      "wsHeaders": {
+        "Origin": "https://preview.tealstreet.io",
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+      },
+      "venueWsHeaders": {},
+      "socketChannels": [
+        {
+          "contains": "/business",
+          "channel": "business"
+        },
+        {
+          "contains": "/ws-futures",
+          "channel": "business"
+        },
+        {
+          "contains": "/private",
+          "channel": "private"
+        },
+        {
+          "contains": "/user",
+          "channel": "private"
+        },
+        {
+          "contains": "/account",
+          "channel": "private"
+        },
+        {
+          "contains": "listenKey=",
+          "channel": "private"
+        }
+      ]
+    }
+  },
+  {
+    "exchange": "derive",
+    "baseURL": "https://api.derive.xyz",
+    "provider": "direct",
+    "options": {
+      "bybitSiteId": "BRA_BTL",
+      "hasKey": true,
+      "payloadSigner": false
+    },
+    "plan": {
+      "http": {
+        "mode": "direct",
+        "prefix": "",
+        "authorize": false,
+        "authorizationHeader": "Authorization",
+        "headers": {}
+      },
+      "ws": {
+        "public": {},
+        "private": {},
+        "business": {}
+      },
+      "wsHeaders": {},
+      "venueWsHeaders": {},
+      "socketChannels": [
+        {
+          "contains": "/business",
+          "channel": "business"
+        },
+        {
+          "contains": "/ws-futures",
+          "channel": "business"
+        },
+        {
+          "contains": "/private",
+          "channel": "private"
+        },
+        {
+          "contains": "/user",
+          "channel": "private"
+        },
+        {
+          "contains": "/account",
+          "channel": "private"
+        },
+        {
+          "contains": "listenKey=",
+          "channel": "private"
+        }
+      ]
+    }
+  },
+  {
+    "exchange": "derive",
+    "baseURL": "https://api.derive.xyz",
+    "provider": "tealstreet",
+    "options": {
+      "tealstreetProxy": true,
+      "tealstreetWsRoute": true,
+      "proxyRegion": "JA",
+      "hasKey": true,
+      "payloadSigner": false
+    },
+    "plan": {
+      "http": {
+        "mode": "direct",
+        "prefix": "https://fsjnpy143pbz-tyo.tealstreet.io/api/exchange_proxy",
+        "authorize": true,
+        "authorizationHeader": "Authorization",
+        "headers": {
+          "Origin": "https://trade.tealstreet.io",
+          "Referer": "https://trade.tealstreet.io/",
+          "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          "sec-fetch-mode": "cors",
+          "sec-fetch-site": "cross-site",
+          "sec-fetch-dest": "empty"
+        }
+      },
+      "publicCorsHttp": {
+        "mode": "direct",
+        "prefix": "https://fsjnpy143pbz-tyo.tealstreet.io/api/public_proxy",
+        "authorize": false,
+        "authorizationHeader": "Authorization",
+        "headers": {}
+      },
+      "ws": {
+        "public": {},
+        "private": {},
+        "business": {}
+      },
+      "wsHeaders": {
+        "Origin": "https://preview.tealstreet.io",
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+      },
+      "venueWsHeaders": {},
+      "socketChannels": [
+        {
+          "contains": "/business",
+          "channel": "business"
+        },
+        {
+          "contains": "/ws-futures",
+          "channel": "business"
+        },
+        {
+          "contains": "/private",
+          "channel": "private"
+        },
+        {
+          "contains": "/user",
+          "channel": "private"
+        },
+        {
+          "contains": "/account",
+          "channel": "private"
+        },
+        {
+          "contains": "listenKey=",
+          "channel": "private"
+        }
+      ]
+    }
+  },
+  {
+    "exchange": "derive",
+    "baseURL": "https://api.derive.xyz",
+    "provider": "direct",
+    "options": {
+      "tealstreetProxy": true,
+      "tealstreetWsRoute": true,
+      "proxyRegion": "JA",
+      "hasKey": true,
+      "payloadSigner": false
+    },
+    "error": "[derive] tealstreetProxy/tealstreetTunnel requested but the direct transport is active. Register a transport with setDefaultTransport() or pass ExchangeOptions.transport."
   },
   {
     "exchange": "woo",

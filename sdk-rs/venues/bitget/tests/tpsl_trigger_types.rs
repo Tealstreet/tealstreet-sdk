@@ -113,6 +113,51 @@ fn classic_presets_refuse_every_explicit_selector_while_default_is_unproven() {
 }
 
 #[test]
+fn uta_websocket_lowercase_presets_survive_entry_amend() {
+    let mut h = ready(Product::Usdt, true);
+    h.private_message(
+        &json!({"arg":{"instType":"UTA","topic":"order"},"data":[{
+            "category":"usdt-futures","symbol":"BTCUSDT","orderId":"preset","clientOid":"entry",
+            "price":"90","qty":"1","holdMode":"one_way_mode","holdSide":"long",
+            "orderType":"limit","timeInForce":"gtc","side":"buy","marginMode":"crossed",
+            "reduceOnly":"no","cumExecQty":"0","orderStatus":"new",
+            "tpTriggerBy":"market","slTriggerBy":"mark","takeprofit":"120","stoploss":"80"
+        }]})
+        .to_string(),
+    );
+    let parent = h.engine.store().order("preset").unwrap();
+    assert_eq!(parent.take_profit, Some(120.0));
+    assert_eq!(parent.stop_loss, Some(80.0));
+    assert!(h.engine.store().order("preset__take_profit").is_some());
+    assert!(h.engine.store().order("preset__stop_loss").is_some());
+    let socket = h
+        .sockets
+        .iter()
+        .find(|(_, url)| url.ends_with("/public"))
+        .unwrap()
+        .0;
+    h.event(Event::WsMessage { socket, text: r#"{"arg":{"channel":"ticker","instId":"BTCUSDT"},"data":[{"instId":"BTCUSDT","lastPr":"100","markPrice":"100"}]}"# });
+    h.command(Command::AmendOrder {
+        command: 502,
+        id: "preset".into(),
+        price: Some(95.0),
+        amount: None,
+    });
+    let cancel = h.take("/cancel-order");
+    h.reply(
+        cancel.id,
+        200,
+        r#"{"code":"00000","data":{"orderId":"preset"}}"#,
+    );
+    let replacement = h.take("/api/v3/trade/place-order");
+    let payload: Value = serde_json::from_str(replacement.body.as_deref().unwrap()).unwrap();
+    assert_eq!(payload["takeProfit"], "120");
+    assert_eq!(payload["stopLoss"], "80");
+    assert_eq!(payload["tpTriggerBy"], "market");
+    assert_eq!(payload["slTriggerBy"], "mark");
+}
+
+#[test]
 fn uta_entries_serialize_each_leg_and_refuse_index_before_io() {
     for product in [Product::Usdt, Product::Usdc] {
         for (tp, sl, expected_tp, expected_sl) in [
@@ -233,6 +278,60 @@ fn classic_preset_reads_use_returned_trigger_fields_and_never_invent_a_default()
                     expected,
                     "{wire}/{suffix}"
                 );
+            }
+        }
+    }
+}
+
+// AGT-115, live on Bitget 2026-11-21: a stop_market with legs placed only the position
+// stop. Stop, take-profit and trailing payloads never carry legs, so on every product a
+// bracketed one refuses the whole command before any I/O, a plain limit beside it too.
+#[test]
+fn a_stop_entry_with_attached_legs_is_refused_before_any_io() {
+    let stop_refusal = stop_entry_legs_refusal("Bitget");
+    // AGT-120: a reduce-only one is refused by the engine first, with its own copy.
+    for reduce in [false, true] {
+        let refusal = if reduce {
+            safe_cex_engine::model::REDUCE_ONLY_LEGS_REFUSAL.to_owned()
+        } else {
+            stop_refusal.clone()
+        };
+        for (product, uta) in [
+            (Product::Usdt, false),
+            (Product::Usdt, true),
+            (Product::Usdc, false),
+            (Product::Usdc, true),
+            (Product::Inverse, false),
+        ] {
+            for kind in ["stop_market", "take_profit_market", "trailing_stop_market"] {
+                for legs in [
+                    json!({"stopLoss":80}),
+                    json!({"takeProfit":110}),
+                    json!({"stopLoss":0,"takeProfit":110}),
+                ] {
+                    let mut h = ready(product, uta);
+                    let symbol = h.engine.store().markets()[0].symbol.clone();
+                    let mut stop = json!({"symbol":symbol,"type":kind,"side":"sell","amount":0.01,"price":85,"reduceOnly":reduce});
+                    for (k, v) in legs.as_object().unwrap() {
+                        stop[k] = v.clone();
+                    }
+                    let plain = json!({"symbol":symbol,"type":"limit","side":"buy","amount":0.01,"price":90});
+                    h.command(Command::PlaceOrders {
+                        command: 501,
+                        orders: vec![
+                            serde_json::from_value(plain).unwrap(),
+                            serde_json::from_value(stop).unwrap(),
+                        ],
+                    });
+                    assert!(h.requests.is_empty(), "{product:?} {uta} {kind} {legs}");
+                    let error = h.failures.last().expect("refused before send");
+                    assert_eq!(
+                        error.legacy_text(),
+                        refusal,
+                        "{product:?} {uta} {kind} {legs}"
+                    );
+                    assert_eq!(error.outcome, Some(Outcome::NotSent));
+                }
             }
         }
     }

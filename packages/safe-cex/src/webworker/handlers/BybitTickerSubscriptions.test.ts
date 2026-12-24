@@ -8,6 +8,7 @@ import { FrameStore } from '../../store/frameStore';
 import { Market } from '../../types';
 
 const market = (symbol: string, quote: string): Market => ({
+  reduceOnlyMarket: false,
   id: symbol,
   symbol,
   base: '',

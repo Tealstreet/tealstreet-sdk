@@ -16,8 +16,18 @@ trip, normalizer or per-frame deep clone.
 `subscribe(section, listener)` observes a typed value, version and snapshot.
 `version(section)` advances only when the section's value changes. Equal
 sections retain identity. Ticker deltas copy their array and changed rows;
-other sections remain shared. Reentrant notifications are delivered in order.
+other sections remain shared. Each changed row is copied once per frame, and
+same-frame observations fill those unpublished copies in place: Hermes (mobile)
+pays per allocation, and per-field spreads made ticker ingest twice as slow
+(AGT-91). Reentrant notifications are delivered in order.
 A failing listener does not prevent peers from running or trigger recovery.
+ORDERS rows survive across frames (TEAL-388): an account re-sends its whole table on
+any order change, so `OrderFrameReader` (wire `OrderRows`) keeps a row whose bytes and
+text match the last table's, and reuses the text of a row whose numbers alone changed.
+An unchanged table keeps its array. Equality is exact bytes, so rows, errors, proofs and
+receipts are what a fresh read gives. **Order rows are shared across frames: replace them,
+never write into them.** A caller that reorders the returned array gets a fresh copy on
+the next read. `yarn bench:orders` measures it (`NODE_OPTIONS=--jitless` for Hermes).
 
 `reset()` releases stream baselines and restores generated unloaded defaults.
 Defaults never establish decoded readiness. Generated `updateIds` advance only
@@ -40,13 +50,62 @@ Worker recovery creates a fresh native source; it does not ship reset objects.
 
 A page mirror applies source frames once through `applyWorkerFrame`. Its
 optional page write engine consumes those bytes for signing and write fences;
-that engine's output cannot overwrite the source's account state. Public-only
+that engine's output cannot overwrite the source's account state. The page
+engine keeps its own baseline: a frame whose books, candles or fills the UI
+rejects (the UI still publishes its ORDERS) still feeds it, as do later deltas
+while the UI waits for its snapshot. A delta a live page engine skips for want
+of its own baseline returns false and asks again for a snapshot, so the host
+never takes it as proven and stops re-asking. Withholding it showed Open Orders rows the
+page engine refused to cancel (TEAL-290, TEALSTREET-NEXT-DZG). The mirror's own
+frame-recovery snapshot also feeds the page engine. In the engine, a frame (snapshot
+or delta) that fails one section still applies the rest (ORDERS above all) and then
+refuses; a failed ORDERS, POSITIONS or BALANCE section clears its loaded bit, and a
+failed MARKETS section still refuses the whole frame. A snapshot it cannot parse, or
+whose MARKETS fails, unloads orders, positions and balance, keeping their rows and kept
+lost-order copies. Page order cancels and amends
+wait up to `PAGE_ORDERS_WAIT_MS` while the page engine's orders are unloaded, or once it
+refused or skipped a delta carrying orders (or too malformed to tell), until its next
+snapshot. A cancel then sends for the
+engine to answer; an amend, which those rows would size, is refused `PAGE_ORDERS_LOADING`; symbol cancels (a nuke sends one per symbol) never wait. Public-only
 mirrors accept source frames without constructing a page engine.
 
 Derived sections replace socketHealth, activeChasers, activeTWAPs, ordersRisk,
 displayedPositions, displayedMargin and balance.info. Absence preserves state;
-explicit empty values clear it. Unknown displayed-margin values remain null.
+explicit empty values clear it. A connection that sent `scxfSectionDeltas: 2`
+receives them as revision-2 patches (TEAL-406): FrameStore reads every section
+through one `NativeSectionState`, resets it on each snapshot and on `reset()`, and
+reads managed orders even when markets failed so the chain stays whole. Unchanged
+rows keep their identity. A patch it cannot apply rejects the frame like any
+section error, and recovery asks for a snapshot. Unknown displayed-margin values remain null.
 Native subscription diagnostics retain their existing table protocol. Section 33 joins Rust-authored managed-order ownership by exact order ID; TypeScript only copies those facts and clears previous tags on empty replacement.
+
+## Orders read covers
+
+`ordersReadCover(symbol)` estimates when a source orders read was sent (AGT-426).
+It reads SCXF `ORDERS_READ` (section 23, docs/plans/RUST_FRAME_FED_READ_COVER.md §4.2):
+the send time of the source's last orders read that spoke for `symbol` (the newer of its
+own and the account's; `''` is the account alone), on this realm's `Date.now()`. Covers
+commit only with the ORDERS rows beside them; ORDERS or a snapshot without the section, or
+`reset()`, clears them, so undefined means "unproven", never "no orders". Section 23 is read
+leniently: a malformed or unknown revision withholds covers and never fails the frame.
+The source clock offset is the largest recent `frame.time - Date.now()`. A read sent at
+2,999 ms with 100 ms transit can project to 3,099 ms and appear to follow an ask at 3,000 ms.
+
+For causal absence checks, call `exchange.requestOrdersRead([symbol])` after the ask and
+keep its returned token. Check after the frame ingestion call returns; synchronous
+store listeners run before causal proof becomes visible. Wait for `store.hasOrdersReadCover(symbol, token)` and inspect
+`store.orders` in the same tick. Use an empty string to check account-wide coverage.
+On a transport sequence gap or baseline loss, call `store.invalidateOrdersReadProof()`
+before dropping frames. A fresh snapshot re-establishes eligibility. A throwing observer
+leaves proof intact when the frame commits. Missing coverage means the result is unknown.
+Phemex accepts symbol-scoped token requests and rejects account-wide token requests.
+Both worker and hosted sources receive
+the token through `refreshAccountOrders` and echo it beside committed ORDERS in SCXF
+section 36. A frame can carry several section 36 covers. `Frame.ordersReadTokens()`
+returns them newest first and `Frame.ordersReadToken()` returns the first.
+A token covers only the requested scope, even when an account census supplies the
+evidence. The source retains recent tokens independently across page namespaces and refuses
+new tokens when its retention limit is reached.
 
 ## Baselines and recovery
 
@@ -70,13 +129,21 @@ book batch invalidates baselines until fresh full books arrive. Full books
 replace both sides, including an empty reset. Deltas upsert absolute amounts
 and delete amount-zero levels; finite zero prices remain valid. Consumers get
 sorted, cumulative levels without mutating previously published books. Numeric
-baselines are copied off source buffers before transfer. Reset discards cached
-frame ingestion as well as numeric baselines, allowing a snapshot to be reused.
+baselines are copied off source buffers before transfer. Delta baselines are
+sorted nonzero levels, merged per section rather than copied and re-sorted; a
+later row for the same price in one section wins, as with the Map it replaced.
+Reset discards cached frame ingestion as well as numeric baselines, allowing a
+snapshot to be reused.
 
 Apply errors request bounded native snapshots. Snapshots contain no executions,
 so valid original FILLS must be delivered once. FrameStore exposes book,
 candle and fill readers; BaseExchange owns worker subscription dispatch and
 bounded RPC recovery. Failing listeners are separate from protocol errors.
+Before a recovery RPC reply reaches either FrameStore or the page engine, its
+source write time must not precede the newest frame seen by either consumer,
+including partially rejected frames. An older reply leaves both untouched and
+re-requests through the existing bounded backoff: newer orders alone cannot
+prove that every failed section recovered. Equal-time snapshots remain eligible.
 
 ## Native quantities and identity
 
@@ -147,3 +214,9 @@ under NX strict language options. Native-unit, nullability, transfer, sequence,
 structural-sharing and recovery fixtures must exercise the real wire reader.
 Test producers may encode generated DTOs as SCXF; they must not recreate a
 mutable store API or bypass native decoding with object patches.
+
+The wire reader reuses short decoded text across frames only on an exact byte match
+(TEAL-391). After changing it, run `yarn --cwd sdk-rs/hosts/wasm test-wire`: its
+equivalence test diffs every decode and error against the frozen pre-change reader,
+`wire-reference.fixture.mjs`. `bench-wire` times both readers on the torture
+harness's 200-order account stream; Hermes, not Node, is the number that matters.

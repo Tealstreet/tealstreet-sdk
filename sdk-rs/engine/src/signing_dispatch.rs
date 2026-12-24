@@ -903,7 +903,7 @@ impl Dispatch {
 pub(crate) fn wipe(action: &mut Action) {
     use zeroize::Zeroize;
     match action {
-        Action::Http(http) => wipe_http(http),
+        Action::Http(http) | Action::BoundedHttp { request: http, .. } => wipe_http(http),
         // A Bind may carry the Session Bearer, the engine's one token copy, or
         // a release domain's held signed request.
         Action::ManagedHttp(managed) => match managed.as_mut() {

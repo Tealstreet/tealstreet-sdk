@@ -42,6 +42,11 @@ fn classic_startup_signs_and_structural_login_subscribes_all_channels() {
         (balance.used, balance.free, balance.total, balance.upnl),
         (110.0, 900.0, 1000.0, 10.0)
     );
+    // AGT-391 control: linear PnL is already quote-valued, so it is published unchanged with no native coin PnL.
+    let store = h.engine.store();
+    assert_eq!(store.positions()[0].unrealized_pnl, 10.0);
+    assert_eq!(store.public_unrealized_pnl(0), Some(10.0));
+    assert_eq!(store.position_output_extras(0).unwrap()[1], None);
     assert_eq!(h.engine.store().setting("BTCUSDT").unwrap().leverage, 20.0);
 }
 
@@ -374,6 +379,64 @@ fn uta_fill_topic_emits_exact_executions_and_order_snapshot_does_not_duplicate()
     h.private_message(fill);
     assert_eq!(fill_count(h.engine.take_frame(h.now).unwrap()), 1);
     assert!(h.sent.iter().any(|(_, t)| t.contains("\"topic\":\"fill\"")));
+}
+
+fn fill_identities(h: &mut Harness) -> Vec<(Option<String>, String, f64)> {
+    safe_cex_engine::wire::fills(h.engine.take_frame(h.now).unwrap())
+        .unwrap()
+        .into_iter()
+        .map(|fill| (fill.id, fill.order_id, fill.amount))
+        .collect()
+}
+
+// AGT-83: a last-fill row's tradeId is the fill identity; a cumulative delta keeps the order id.
+#[test]
+fn classic_trade_id_is_the_fill_identity_and_equal_partials_stay_distinct() {
+    let mut h = Harness::classic();
+    delivered_fills(&mut h);
+    let execution = r#"{"arg":{"channel":"orders"},"action":"update","data":[{"orderId":"1","symbol":"BTCUSDT","size":"2","baseVolume":"0.4","accBaseVolume":"0.4","fillPrice":"99","price":"90","side":"buy","orderType":"limit","status":"partially_filled","tradeId":"t1"}]}"#;
+    h.private_message(execution);
+    h.private_message(
+        &execution
+            .replace("\"accBaseVolume\":\"0.4\"", "\"accBaseVolume\":\"0.8\"")
+            .replace("\"t1\"", "\"t2\""),
+    );
+    h.private_message(
+        &execution
+            .replace("\"baseVolume\":\"0.4\",", "")
+            .replace("\"accBaseVolume\":\"0.4\"", "\"accBaseVolume\":\"1.2\"")
+            .replace("\"t1\"", "\"cumulative\""),
+    );
+    let identities = fill_identities(&mut h);
+    // The frame writes the order id where `Fill.id` is None (`fill_output::event_id`).
+    assert_eq!(
+        identities
+            .iter()
+            .map(|(id, order, _)| (id.as_deref(), order.as_str()))
+            .collect::<Vec<_>>(),
+        [(Some("t1"), "1"), (Some("t2"), "1"), (Some("1"), "1")]
+    );
+    assert!(
+        identities
+            .iter()
+            .all(|(_, _, amount)| (amount - 0.4).abs() < 1e-12)
+    );
+}
+
+// AGT-83: the UTA fill topic's execId is the fill identity.
+#[test]
+fn uta_exec_id_is_the_fill_identity_and_equal_partials_stay_distinct() {
+    let mut h = uta(r#"{"code":"00000","data":[]}"#);
+    h.engine.take_frame(h.now);
+    for exec in ["e1", "e2"] {
+        h.private_message(&format!(
+            r#"{{"arg":{{"topic":"fill"}},"action":"snapshot","data":[{{"category":"usdt-futures","symbol":"BTCUSDT","orderId":"1","execId":"{exec}","execPrice":"200","execQty":"1","side":"buy"}}]}}"#
+        ));
+    }
+    assert_eq!(
+        fill_identities(&mut h),
+        ["e1", "e2"].map(|id| (Some(id.to_owned()), "1".to_owned(), 1.0))
+    );
 }
 
 #[test]
@@ -1255,5 +1318,106 @@ fn an_invalid_uta_settings_reply_is_not_optional_leverage_absence() {
         assert!(result.is_err(), "{status}: {body}");
         assert!(h.engine.store().setting("BTCUSDT").is_none());
         assert!(h.engine.store().loaded().balance);
+    }
+}
+
+/// A relay/tunnel that never prepares an account read is a transport timeout,
+/// not a refusal: its `request.failed` event keeps the engine's typed kind so
+/// hosts can treat it as a transient read (Sentry TEALSTREET-NEXT-E4E).
+#[test]
+fn an_account_read_preparation_timeout_keeps_its_timeout_kind() {
+    use safe_cex_engine::log::Level;
+    use safe_cex_engine::request_context::{Error, HttpAction};
+    use safe_cex_engine::{Action, ErrorKind, Notice, Response, VenueError};
+    let mut h = Harness::private_started();
+    let settings = h.take("/account/settings");
+    h.engine.handle(
+        h.now,
+        Event::HttpResponse {
+            request: settings.id,
+            response: Response {
+                status: 200,
+                headers: "",
+                body: r#"{"code":"40084","msg":"Classic Account mode","data":null}"#,
+            },
+        },
+    );
+    h.engine.prepare_dispatch(h.now);
+    let preparation = h
+        .engine
+        .drain_actions()
+        .find_map(|action| match action {
+            Action::ManagedHttp(http) => match *http {
+                HttpAction::Prepare {
+                    preparation,
+                    request,
+                    ..
+                } if request.url.contains("/account/accounts") => Some(preparation),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("managed account balance preparation");
+    // As the wasm host's `preparation_failure("timedOut")` reports it.
+    h.engine.http_preparation_failed(
+        h.now,
+        preparation,
+        Error::TimedOut,
+        VenueError::new("Relay or network request timed out").kind(ErrorKind::Timeout),
+    );
+    let event = h
+        .engine
+        .drain_actions()
+        .find_map(|action| match action {
+            Action::Notice(Notice::Event(event))
+                if event.code == "request.failed"
+                    && event
+                        .message
+                        .starts_with("Relay or network request timed out") =>
+            {
+                Some(event)
+            }
+            _ => None,
+        })
+        .expect("the failed account read is reported");
+    assert_eq!(event.level, Level::Error);
+    assert!(
+        event.fields.contains(&("kind", "timeout".into())),
+        "typed kind dropped: {:?}",
+        event.fields
+    );
+}
+
+#[test]
+fn rejected_first_stream_population_fences_an_older_empty_census() {
+    for unified in [false, true] {
+        for data in [
+            None,
+            Some(serde_json::json!("bad")),
+            Some(serde_json::json!([{"bad":1}])),
+        ] {
+            let mut h = row_engine(unified);
+            let mut message = serde_json::json!({"arg":{"channel":"positions","topic":"position"},"action":"snapshot"});
+            if let Some(data) = data {
+                message["data"] = data;
+            }
+            h.private_message(&message.to_string());
+            assert!(!h.engine.store().positions_complete());
+            position_census(&mut h, unified, serde_json::json!([]));
+            assert!(h.engine.store().loaded().positions);
+            assert!(!h.engine.store().positions_complete());
+        }
+    }
+}
+
+#[test]
+fn unreadable_total_or_locked_exposure_cannot_fall_through_to_available_zero() {
+    for total in ["bad", "0"] {
+        let mut h = row_engine(false);
+        let mut row = hedge_row("long", serde_json::json!(total));
+        row["available"] = serde_json::json!("0");
+        row["locked"] = serde_json::json!("0.552");
+        position_census(&mut h, false, serde_json::json!([row]));
+        assert!(!h.engine.store().positions_complete());
     }
 }

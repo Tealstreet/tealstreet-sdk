@@ -9,6 +9,10 @@ export function historyFailureOf(value) {
   try {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
     const { operation, kind, venueCode } = value;
+    if (operation === 'requestBudget') {
+      return kind === 'rateLimited' && value.outcome === 'notSent' && venueCode === undefined
+        ? { operation, kind, outcome: 'notSent' } : undefined;
+    }
     if (!OPERATIONS.has(operation) || !KINDS.has(kind) || (venueCode !== undefined && !CODES.has(venueCode))) return undefined;
     return { operation, kind, ...(venueCode === undefined ? {} : { venueCode }) };
   } catch {

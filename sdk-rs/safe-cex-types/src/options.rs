@@ -56,7 +56,7 @@ pub enum ExchangeAccountConfigHealthStatus {
     StartupFailed,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[derive(Clone, PartialEq, Serialize, TS)]
 #[ts(optional_fields)]
 pub struct ExchangeAccountConfig {
     /// @ts-mutable
@@ -375,7 +375,13 @@ pub struct ExchangeAccountConfig {
     pub sync_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+impl std::fmt::Debug for ExchangeAccountConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ExchangeAccountConfig { .. }")
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, TS)]
 #[ts(optional_fields)]
 pub struct ExchangeOptionsAuth {
     /// @ts-mutable
@@ -402,6 +408,12 @@ pub struct ExchangeOptionsAuth {
         skip_serializing_if = "Option::is_none"
     )]
     pub private_key: Option<String>,
+}
+
+impl std::fmt::Debug for ExchangeOptionsAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ExchangeOptionsAuth { .. }")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
@@ -608,6 +620,22 @@ pub struct ExchangeOptionsExtra {
     )]
     #[ts(inline)]
     pub kucoin_broker: Option<ExchangeOptionsExtraKucoinBroker>,
+    /// @ts-mutable
+    #[serde(rename = "okxBrokerId")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub okx_broker_id: Option<String>,
+    /// @ts-mutable
+    #[serde(rename = "blofinBrokerId")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub blofin_broker_id: Option<String>,
 }
 
 /// @ts-union
@@ -617,7 +645,7 @@ pub enum ExchangeOptionsExternalPublicDataVariant0Type {
     Websocket,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[derive(Clone, PartialEq, Serialize, TS)]
 #[ts(optional_fields)]
 pub struct ExchangeOptionsExternalPublicDataVariant0 {
     /// @ts-mutable
@@ -638,6 +666,12 @@ pub struct ExchangeOptionsExternalPublicDataVariant0 {
         skip_serializing_if = "Option::is_none"
     )]
     pub auth_token: Option<String>,
+}
+
+impl std::fmt::Debug for ExchangeOptionsExternalPublicDataVariant0 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ExchangeOptionsExternalPublicDataVariant0 { .. }")
+    }
 }
 
 /// @ts-union
@@ -668,7 +702,7 @@ pub enum ExchangeOptionsExternalPublicData {
     Variant1(#[ts(inline)] ExchangeOptionsExternalPublicDataVariant1),
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, TS)]
+#[derive(Clone, Default, PartialEq, Serialize, TS)]
 #[ts(optional_fields)]
 pub struct ExchangeOptions {
     #[serde(rename = "key")]
@@ -800,6 +834,15 @@ pub struct ExchangeOptions {
     )]
     #[ts(inline)]
     pub hyperliquid_builder: Option<ExchangeOptionsHyperliquidBuilder>,
+    /// Builder-fee exempt: venues that attach a builder or integrator fee omit it.
+    /// Hosted servers ignore this field and take the value from the verified session token.
+    #[serde(rename = "builderFeeExempt")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub builder_fee_exempt: Option<bool>,
     #[serde(rename = "testnet")]
     #[serde(
         default,
@@ -1017,6 +1060,12 @@ pub struct ExchangeOptions {
     pub public_feed: Option<RustPublicFeedCapability>,
 }
 
+impl std::fmt::Debug for ExchangeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ExchangeOptions { .. }")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[ts(optional_fields)]
 pub struct ExchangeAccount {
@@ -1049,7 +1098,7 @@ pub enum ExchangeOptionsEngine {
 /// Typed account extension consumed by the Polymarket source constructor.
 /// Unlike the venue's retained UTF-16 record, this uses the shared account
 /// UTF-8 string boundary. signerType retains source numeric values verbatim.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, TS)]
+#[derive(Clone, Default, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(optional_fields)]
 pub struct ExchangeOptionsPolymarket {
@@ -1090,6 +1139,12 @@ pub struct ExchangeOptionsPolymarket {
         skip_serializing_if = "Option::is_none"
     )]
     pub funder_address: Option<String>,
+}
+
+impl std::fmt::Debug for ExchangeOptionsPolymarket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ExchangeOptionsPolymarket { .. }")
+    }
 }
 
 mod strict_codecs {
@@ -1738,6 +1793,20 @@ mod strict_codecs {
             skip_serializing_if = "Option::is_none"
         )]
         kucoin_broker: Option<ExchangeOptionsExtraKucoinBroker>,
+        #[serde(rename = "okxBrokerId")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        okx_broker_id: Option<String>,
+        #[serde(rename = "blofinBrokerId")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        blofin_broker_id: Option<String>,
     }
 
     impl<'de> serde::Deserialize<'de> for super::ExchangeOptionsExtra {
@@ -1947,6 +2016,13 @@ mod strict_codecs {
             skip_serializing_if = "Option::is_none"
         )]
         hyperliquid_builder: Option<ExchangeOptionsHyperliquidBuilder>,
+        #[serde(rename = "builderFeeExempt")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        builder_fee_exempt: Option<bool>,
         #[serde(rename = "testnet")]
         #[serde(
             default,

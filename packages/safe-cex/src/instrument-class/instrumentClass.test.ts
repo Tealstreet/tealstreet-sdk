@@ -8,6 +8,7 @@ import { classifyMarket, isNonCryptoInstrument, venuesWithInstrumentClassFn } fr
  * fields this module reads, captured from the live linear category 2026-09-29.
  */
 const market = (info: Record<string, unknown>): Market => ({
+  reduceOnlyMarket: false,
   id: String(info.symbol), symbol: String(info.symbol), base: '', quote: '', active: true, info,
   precision: { amount: 1, price: 1 },
   limits: { amount: { min: 0, max: 0 }, leverage: { min: 1, max: 1 } },

@@ -62,6 +62,33 @@ fn signing_mode_is_optional_closed_and_preserved_in_both_models() {
 }
 
 #[test]
+fn builder_fee_exempt_is_an_optional_boolean_preserved_through_the_model() {
+    for exempt in [None, Some(false), Some(true)] {
+        let mut wire = serde_json::json!({"key":"", "secret":""});
+        if let Some(exempt) = exempt {
+            wire["builderFeeExempt"] = exempt.into();
+        }
+        let output = serde_json::to_value(
+            serde_json::from_value::<contract::ExchangeOptions>(wire.clone()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(output.get("builderFeeExempt"), wire.get("builderFeeExempt"));
+    }
+    for invalid in [
+        serde_json::Value::Null,
+        serde_json::json!("true"),
+        serde_json::json!(1),
+    ] {
+        assert!(
+            serde_json::from_value::<contract::ExchangeOptions>(serde_json::json!({
+                "key":"", "secret":"", "builderFeeExempt":invalid
+            }))
+            .is_err()
+        );
+    }
+}
+
+#[test]
 fn account_identity_retains_absent_null_and_empty_strings() {
     for value in [
         None,

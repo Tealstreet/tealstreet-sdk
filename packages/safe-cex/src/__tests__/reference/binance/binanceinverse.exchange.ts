@@ -60,6 +60,8 @@ import { uuid } from '../../../utils/uuid';
 import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { inverseUnrealizedPnlInQuote } from '../inverseUnrealizedPnl';
+import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs, replacing } from '../stopEntryLegs';
 import { createAPI, createPublicAPI } from './binanceinverse.api';
 import { BinanceInversePrivateWebsocket } from './binanceinverse.ws-private';
 import { BinanceInversePublicWebsocket } from './binanceinverse.ws-public';
@@ -408,6 +410,7 @@ export class BinanceInverseExchange extends BaseExchange {
           const marginAsset = v(m, 'marginAsset') || baseAsset;
           const contractSize = parseFloat(v(m, 'contractSize') || '1');
           return {
+            reduceOnlyMarket: true,
             id: `${baseAsset}/${quoteAsset}:${marginAsset}`,
             symbol: m.symbol,
             base: baseAsset,
@@ -511,6 +514,10 @@ export class BinanceInverseExchange extends BaseExchange {
         : leverage > 0 && (markPrice || entryPrice) > 0
           ? this.nativeContractsToBase(p.symbol, nativeContracts, markPrice || entryPrice) / leverage
           : undefined;
+    const contracts = this.nativeContractsToBase(p.symbol, nativeContracts, markPrice || entryPrice);
+    // COIN-M PnL is in the margin coin; the published value is its quote value (AGT-391).
+    const unrealizedPnlNative = parseFloat(p.unRealizedProfit || '0');
+    const ticker = this.store.tickersBySymbol[p.symbol];
     return {
       id: createPositionId(p.symbol, side, positionMode || mode),
       symbol: p.symbol,
@@ -518,8 +525,9 @@ export class BinanceInverseExchange extends BaseExchange {
       entryPrice,
       notional,
       leverage,
-      unrealizedPnl: parseFloat(p.unRealizedProfit || '0'),
-      contracts: this.nativeContractsToBase(p.symbol, nativeContracts, markPrice || entryPrice),
+      unrealizedPnl: inverseUnrealizedPnlInQuote(unrealizedPnlNative, notional, contracts, ticker?.mark),
+      extra: { unrealizedPnlNative },
+      contracts,
       liquidationPrice: nativeLiquidationPrice(parseFloat(p.liquidationPrice || '0')),
       marginSize,
       marginType: String(p.marginType || '').toLowerCase() === 'isolated' ? MarginType.Isolated : MarginType.Cross,
@@ -909,15 +917,19 @@ export class BinanceInverseExchange extends BaseExchange {
     if ('price' in update) newOrder.price = update.price;
     if ('amount' in update) newOrder.amount = update.amount;
     await this.cancelOrders([order]);
-    return await this.placeOrder(newOrder);
+    return await replacing(this, () => this.placeOrder(newOrder));
   };
 
   placeOrder = async (opts: PlaceOrderOpts) => {
+    // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
+    if (refusesReduceOnlyLegs(this, opts)) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     const payloads = this.formatCreateOrder(opts);
     return await this.placeOrderPayloads(payloads);
   };
 
   placeOrders = async (orders: PlaceOrderOpts[]) => {
+    // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
+    if (orders.some((order) => refusesReduceOnlyLegs(this, order))) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     const payloads = orders.flatMap((order) => this.formatCreateOrder(order));
     return await this.placeOrderPayloads(payloads);
   };

@@ -1,4 +1,7 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 mod support;
+#[path = "trading/unknown_hook.rs"]
+mod unknown_hook;
 use safe_cex_crypto::signer::{
     LocalExtra, LocalExtras, LocalIdentity, LocalSetup, LocalSigner, Secret,
 };
@@ -1097,7 +1100,9 @@ fn a_limit_whose_replacement_is_refused_says_the_order_is_gone() {
         })
         .expect("a failure");
     assert!(
-        error.message.contains("Your BTCUSDT order is gone"),
+        error
+            .message
+            .contains("Your BTCUSDT order was cancelled and its replacement was declined"),
         "{}",
         error.message
     );
@@ -1301,6 +1306,168 @@ fn p0_write_unlisted_native_code_is_explicitly_unknown() {
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].venue_code.as_deref(), Some("987654"));
     assert_eq!(failures[0].outcome, Some(safe_cex_engine::Outcome::Unknown));
+}
+
+/// ApeX's answer to a reduce-only order on a flat account, captured live (TEAL-42).
+fn captured_reduce_only_refusal() -> (serde_json::Value, String) {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/reduce-only-refusal.json")).unwrap();
+    let body = fixture["response"]["body"].as_str().unwrap().to_owned();
+    (fixture, body)
+}
+
+fn place_failure(body: &str) -> (safe_cex_engine::VenueError, Vec<HttpRequest>) {
+    let mut e = ready();
+    let first = http(place(
+        &mut e,
+        vec![order(serde_json::json!({"reduceOnly": true}))],
+    ))
+    .remove(0);
+    assert_eq!(form(&first)["reduceOnly"], "true");
+    response(&mut e, &first, NOW + 11.0, body);
+    let actions = actions(&mut e);
+    let failures: Vec<_> = actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Notice(Notice::CommandFailed { command: 42, error }) => Some(error.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures.len(), 1, "{actions:?}");
+    (failures[0].clone(), http(actions))
+}
+
+#[test]
+fn a_reduce_only_order_with_nothing_to_reduce_is_the_engine_refusal() {
+    let (fixture, body) = captured_reduce_only_refusal();
+    assert_eq!(fixture["response"]["status"], 200);
+    assert!(
+        fixture["request"]["form"]
+            .as_str()
+            .unwrap()
+            .contains("reduceOnly=true")
+    );
+    let (error, requests) = place_failure(&body);
+    assert_eq!(error.message, safe_cex_engine::error::REDUCE_ONLY_REFUSED);
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Rejected));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert_eq!(
+        error.venue_code.as_deref(),
+        Some("ORDER_WITH_THIS_PRICE_CANNOT_REDUCE_POSITION_ONLY")
+    );
+    assert_eq!(
+        error.venue_message.as_deref(),
+        Some("Order with this price 0.8347 cannot be Reduce-Only.")
+    );
+    // A proven refusal owes no reconciliation read and is never resent.
+    assert!(requests.is_empty(), "{requests:?}");
+}
+
+#[test]
+fn only_the_exact_reduce_only_key_under_code_3_is_the_refusal() {
+    const KEY: &str = "\"ORDER_WITH_THIS_PRICE_CANNOT_REDUCE_POSITION_ONLY\"";
+    let (_, body) = captured_reduce_only_refusal();
+    let message = "Order with this price 0.8347 cannot be Reduce-Only.";
+    for (other, code) in [
+        (body.replace(KEY, "\"ORDER_PRICE_OUT_OF_RANGE\""), "3"),
+        // Keys sharing a prefix with it, either way.
+        (
+            body.replace(
+                KEY,
+                "\"ORDER_WITH_THIS_PRICE_CANNOT_REDUCE_POSITION_ONLY_X\"",
+            ),
+            "3",
+        ),
+        (
+            body.replace(KEY, "\"ORDER_WITH_THIS_PRICE_CANNOT_REDUCE\""),
+            "3",
+        ),
+        // A key of another JSON type keeps the code and message.
+        (body.replace(KEY, "42"), "3"),
+        (body.replace(KEY, "null"), "3"),
+        // The key under another code.
+        (body.replace("\"code\":3,", "\"code\":4,"), "4"),
+    ] {
+        let (error, _) = place_failure(&other);
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "{other}"
+        );
+        assert_eq!(error.venue_code.as_deref(), Some(code), "{other}");
+        assert_eq!(error.venue_message.as_deref(), Some(message), "{other}");
+        assert_ne!(
+            error.message,
+            safe_cex_engine::error::REDUCE_ONLY_REFUSED,
+            "{other}"
+        );
+    }
+}
+
+/// ApeX's answer to an order the account lacks the margin for, captured live (TEAL-29).
+fn captured_margin_refusal() -> String {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/margin-refusal.json")).unwrap();
+    assert_eq!(fixture["response"]["status"], 200);
+    fixture["response"]["body"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn an_order_without_the_margin_is_the_engine_refusal() {
+    let mut e = ready();
+    let first = http(place(&mut e, vec![order(serde_json::json!({}))])).remove(0);
+    response(&mut e, &first, NOW + 11.0, &captured_margin_refusal());
+    let actions = actions(&mut e);
+    let error = actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Notice(Notice::CommandFailed { command: 42, error }) => Some(error.clone()),
+            _ => None,
+        })
+        .expect("a failure");
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert_eq!(
+        error.kind,
+        Some(safe_cex_engine::ErrorKind::InsufficientBalance)
+    );
+    assert_eq!(
+        error.venue_code.as_deref(),
+        Some("ORDER_THERE_IS_NOT_ENOUGH_MARGIN_TO_OPEN_POSITION")
+    );
+    // A proven refusal owes no reconciliation read and is never resent.
+    assert!(http(actions).is_empty());
+}
+
+#[test]
+fn a_limit_whose_replacement_lacks_the_margin_says_it_was_declined() {
+    let (mut e, socket) = ready_with_socket();
+    parent_update(&mut e, socket, NOW + 5.0, 6.0, "OPEN", true);
+    e.drain_actions().for_each(drop);
+    let cancel = amend(&mut e, "parent", None).remove(0);
+    response(&mut e, &cancel, NOW + 15.0, REAL_CANCEL);
+    prove_cancel(&mut e);
+    let replacement = requests(&mut e).remove(0);
+    response(&mut e, &replacement, NOW + 16.0, &captured_margin_refusal());
+    let error = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 99, error }) => Some(error),
+            _ => None,
+        })
+        .expect("a failure");
+    // The cancel landed, so the amend as a whole is not Rejected; the replacement's refusal is proven.
+    assert!(
+        !error.message.contains("wasn’t confirmed"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error
+            .message
+            .contains("Your BTCUSDT order was cancelled and its replacement was declined"),
+        "{}",
+        error.message
+    );
 }
 
 fn hmac_write_failure_is_unknown(command: Command, status: u16, body: &str, code: &str) {
@@ -1939,7 +2106,7 @@ fn an_unknown_placement_fences_its_symbol_until_a_fresh_order_read() {
     fn refused_uncertain(actions: &[Action]) -> bool {
         actions.iter().any(|a| {
             matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
-                if error.message.contains("Placement outcome is uncertain"))
+                if error.message.contains("An earlier order hasn’t been confirmed"))
         })
     }
     fn open_orders_read(actions: Vec<Action>) -> HttpRequest {
@@ -2063,7 +2230,7 @@ fn engine_re_asks_join_the_fresh_read_in_flight_and_its_clean_answer_releases() 
     let refused = |actions: &[Action]| {
         actions.iter().any(|a| {
             matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
-                if error.message.contains("Placement outcome is uncertain"))
+                if error.message.contains("An earlier order hasn’t been confirmed"))
         })
     };
     let place =
@@ -2216,7 +2383,7 @@ fn an_unknown_placement_fences_cancel_all_until_the_fresh_order_read_releases() 
     assert!(
         fenced.iter().any(
             |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 43, error })
-            if error.message.contains("reconcile before cancel-all")
+            if error.message.contains("before cancelling all orders")
                 && error.outcome == Some(safe_cex_engine::Outcome::NotSent))
         ),
         "cancel-all is refused NotSent while the placement is uncertain"
@@ -2280,7 +2447,7 @@ fn unlisted_coded_placement_fence_clears_on_the_next_read() {
     assert!(
         fenced.iter().any(|a| matches!(a,
         Action::Notice(Notice::CommandFailed { command: 43, error })
-            if error.message.contains("uncertain"))),
+            if error.message.contains("confirm"))),
         "{fenced:?}"
     );
     response(&mut e, &read, NOW + 12.0, r#"{"code":0,"data":[]}"#);
@@ -2501,7 +2668,8 @@ fn a_refused_put_back_is_unprotected_and_never_retried() {
     let out = actions(&mut e);
     let error = failure_of(&out);
     assert!(
-        error.message.contains("both refused") && error.message.contains("re-place"),
+        error.message.contains("the put-back was refused too")
+            && error.message.contains("re-place"),
         "{}",
         error.message
     );
@@ -2534,8 +2702,11 @@ fn an_unknown_stop_replacement_or_put_back_is_never_resent() {
         );
         if unknown_put_back {
             assert!(
-                error.message.contains("put-back's outcome is unknown")
-                    && error.message.contains("Check Open Orders"),
+                error.message.contains("confirm")
+                    && error
+                        .message
+                        .replace("Check your open orders", "Check Open Orders")
+                        .contains("Check Open Orders"),
                 "{}",
                 error.message
             );
@@ -2585,7 +2756,7 @@ fn a_stop_that_filled_during_its_cancel_or_a_partly_filled_entry_leg_is_not_put_
         let out = actions(&mut e);
         let error = failure_of(&out);
         assert!(
-            error.message.contains("was removed") && error.message.contains("please re-place it"),
+            error.message.contains("has no stop") && error.message.contains("please re-place it"),
             "leg {leg}: {}",
             error.message
         );
@@ -2635,9 +2806,12 @@ fn an_unproven_cancel_sends_no_replacement_or_put_back() {
         let out = actions(&mut e);
         let error = failure_of(&out);
         assert!(
-            error.message.contains("could not be confirmed")
-                && error.message.contains("unknown")
-                && error.message.contains("Check Open Orders"),
+            error.message.contains("wasn’t confirmed")
+                && error.message.contains("confirm")
+                && error
+                    .message
+                    .replace("Check your open orders", "Check Open Orders")
+                    .contains("Check Open Orders"),
             "lost {lost}: {}",
             error.message
         );
@@ -2714,7 +2888,11 @@ fn a_put_back_is_one_attempt_on_the_wire() {
     let out = actions(&mut e);
     assert!(placements(&http(out.clone())).is_empty(), "never resent");
     let error = failure_of(&out);
-    assert!(error.message.contains("both refused"), "{}", error.message);
+    assert!(
+        error.message.contains("the put-back was refused too"),
+        "{}",
+        error.message
+    );
     assert_eq!(error.protection, Some(Protection::Unprotected));
 }
 
@@ -2732,8 +2910,11 @@ fn a_put_back_sealed_on_a_5xx_says_its_outcome_is_unknown() {
         let out = actions(&mut e);
         let error = failure_of(&out);
         assert!(
-            error.message.contains("put-back's outcome is unknown")
-                && error.message.contains("Check Open Orders")
+            error.message.contains("confirm")
+                && error
+                    .message
+                    .replace("Check your open orders", "Check Open Orders")
+                    .contains("Check Open Orders")
                 && !error.message.contains("too many requests"),
             "{status}: {}",
             error.message
@@ -2768,9 +2949,9 @@ fn a_put_back_refused_before_sending_says_the_stop_was_removed() {
     let out = actions(&mut e);
     let error = failure_of(&out);
     assert!(
-        error.message.contains("was removed")
+        error.message.contains("has no stop")
             && error.message.contains("please re-place it")
-            && !error.message.contains("both refused"),
+            && !error.message.contains("the put-back was refused too"),
         "{}",
         error.message
     );
@@ -2960,7 +3141,13 @@ fn ambiguous_put_back_cannot_claim_unprotected_or_resend() {
             "{status}/{code}: {error:?}"
         );
         assert_eq!(error.protection, None, "{status}/{code}: {error:?}");
-        assert!(error.message.contains("Check Open Orders"), "{error:?}");
+        assert!(
+            error
+                .message
+                .replace("Check your open orders", "Check Open Orders")
+                .contains("Check Open Orders"),
+            "{error:?}"
+        );
     }
 }
 
@@ -3005,4 +3192,107 @@ fn engine_ambiguity_429_signature_code_cannot_resend() {
         "ambiguous status resends: {:?}",
         out
     );
+}
+
+/// A released 20016 grants one resend; when its signature is then refused, the
+/// engine journal alone seals the placement Unknown and reports it exactly once.
+#[test]
+fn a_refused_resend_signature_after_a_signature_rejection_reports_unknown_once() {
+    use safe_cex_engine::Outcome;
+    use safe_cex_engine::test_support::{RefusingSigner, outcome_unknown_events};
+    let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (mut e, _) = ready_with_signer(false, |inner| {
+        Arc::new(RefusingSigner {
+            inner,
+            refuse: refuse.clone(),
+        })
+    });
+    let first = http(place(&mut e, vec![order(serde_json::json!({}))])).remove(0);
+    refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    e.handle(
+        NOW + 11.0,
+        Event::HttpResponse {
+            request: first.id,
+            response: Response {
+                status: 200,
+                headers: "",
+                body: r#"{"code":20016,"msg":"signature invalid"}"#,
+            },
+        },
+    );
+    let failed = actions(&mut e);
+    assert!(
+        without_reconcile_read(http(failed.clone())).is_empty(),
+        "the resend was refused unsigned"
+    );
+    let error = failed
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 42, error }) => Some(error),
+            _ => None,
+        })
+        .expect("one terminal");
+    assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+    let events = outcome_unknown_events(&failed);
+    assert_eq!(events.len(), 1, "{events:?}");
+    let fields = &events[0].fields;
+    assert!(
+        fields.contains(&("request", first.id.0.to_string().into())),
+        "{fields:?}"
+    );
+    assert!(fields.contains(&("status", 200u16.into())), "{fields:?}");
+    e.now += 1_000.0;
+    assert!(outcome_unknown_events(&actions(&mut e)).is_empty());
+}
+
+#[test]
+fn trade_dispatch_has_no_panic_arm() {
+    // venues/apexomni/tests
+    assert!(!include_str!("../src/trading.rs").contains("Err(_) => unreachable!(),"));
+}
+
+/// The accepted order reaches the stream later than its ack, so a list read out meanwhile
+/// may lack it: that read covers nothing, and the next one does.
+#[test]
+fn a_placement_acked_while_an_orders_read_is_out_leaves_that_read_without_a_cover() {
+    fn ask(e: &mut TestEngine, serial: u8) -> HttpRequest {
+        e.handle(
+            NOW + 5.0,
+            Event::Command(Command::Venue {
+                command: 900 + u32::from(serial),
+                action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+                    symbols: Some(vec!["BTCUSDT".into()]),
+                    token: format!("01234567-89ab-4def-8123-456789abcdef-00000000000{serial}"),
+                },
+            }),
+        );
+        requests(e)
+            .into_iter()
+            .find(|r| r.url.ends_with("/v3/open-orders"))
+            .expect("an open-orders read")
+    }
+    fn covered(e: &mut TestEngine) -> bool {
+        use safe_cex_engine::wire::{section, sections};
+        sections(e.snapshot_frame(NOW + 40.0)).any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+    }
+    const EMPTY: &str = r#"{"code":0,"data":[]}"#;
+    let mut control = ready();
+    let read = ask(&mut control, 1);
+    response(&mut control, &read, NOW + 30.0, EMPTY);
+    assert!(covered(&mut control));
+
+    let mut e = ready();
+    let read = ask(&mut e, 1);
+    let write = http(place(&mut e, vec![order(serde_json::json!({}))]))
+        .into_iter()
+        .find(|r| r.url.ends_with("/v3/order"))
+        .expect("the placement write");
+    response(
+        &mut e,
+        &write,
+        NOW + 20.0,
+        r#"{"code":0,"data":{"id":"accepted"}}"#,
+    );
+    response(&mut e, &read, NOW + 30.0, EMPTY);
+    assert!(!covered(&mut e));
 }

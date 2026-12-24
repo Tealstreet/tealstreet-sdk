@@ -27,7 +27,7 @@ import { finishCryptocomRequest, prepareCryptocomRequest } from './cryptocomHost
 import { finishOkxRequest, isOkxPublicSigningRequest, isOkxUnsignedSigningRequest, prepareOkxRequest } from '../okx/okx.signing';
 
 const BINANCE = new Set<ExchangeName>(['binance', 'binancepm', 'binanceinverse', 'binancespot', 'binanceoptions']);
-const BYBIT = new Set<ExchangeName>(['bybit', 'bybitinverse', 'bybitspot', 'bybitdemo', 'hyrotrader']);
+const BYBIT = new Set<ExchangeName>(['bybit', 'bybitinverse', 'bybitspot', 'bybitdemo', 'hyrotrader', 'paper']);
 const OKX = new Set<ExchangeName>(['okx', 'okxeu', 'okxdemo', 'okxeudemo']);
 const BITGET = new Set<ExchangeName>(['bitget', 'bitgetusdc', 'bitgetinverse']);
 
@@ -268,7 +268,7 @@ export const signHostedHttp = async (
   const cryptocom = name === 'cryptocom';
   const blofin = name === 'blofin';
   if (!BINANCE.has(name) && !BYBIT.has(name) && !okx && !bitget && !bitunix && !bingx && !phemex && !blofin && !aster && !woo && !cryptocom && !mexc)
-    return { id: request.id, error: 'Hosted HTTP signing is not supported for this venue yet' };
+    return { id: request.id, error: 'Server signing isn’t available for this exchange yet' };
   const binance = BINANCE.has(name);
   // The legacy Bitget and Phemex interceptors sign every request once credentials exist.
   const unsigned = mexc ? options.publicDataOnly === true || isMexcUnsignedRequest(request.config.url)
@@ -326,14 +326,14 @@ export const signHostedHttp = async (
     } : bingx ? {
       'X-BX-APIKEY': credential,
       'X-SOURCE-KEY': 'Tealstreet',
-      'Content-Type': 'application/json; charset=utf-8',
     } : mexc || cryptocom ? { 'Content-Type': 'application/json' } : woo ? { 'cache-control': 'no-cache' } : phemex ? {} : blofin ? {
       'Content-Type': 'application/json',
     } : binance ? {
       'X-MBX-APIKEY': credential,
       'Content-Type': 'application/json; charset=utf-8',
     } : {
-      'X-Referer': BROKER_ID,
+      // Bybit's broker attribution; Hyro's CORS allowlist refuses it (TEAL-22).
+      ...(name === 'hyrotrader' || name === 'paper' ? {} : { 'X-Referer': BROKER_ID }),
       'X-BAPI-RECV-WINDOW': options.extra?.recvWindow ?? RECV_WINDOW,
       'Content-Type': 'application/json; charset=utf-8',
       ...siteHeaders,

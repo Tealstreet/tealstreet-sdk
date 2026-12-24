@@ -13,7 +13,8 @@ const DISCOVERY_DEADLINE_MS: f64 = 90_000.0;
 const NOW: f64 = 1_700_000_000_000.;
 const CATALOG: &str = r#"{"r":[{"i":"BTC_USDT_Perp","ih":"0x030501","b":"BTC","q":"USDT","k":"PERPETUAL","ts":"0.1","ms":"0.001","mp":"1000","bd":9,"qd":6}]}"#;
 const SUMMARY: &str = r#"{"r":{"te":"100","ts2":"80","tu":"2","sas":[{"si":"777"}]}}"#;
-const OPEN: &str = r#"{"oi":"0xabcd","im":false,"ro":false,"po":false,"ti":"GOOD_TILL_TIME","l":[{"i":"BTC_USDT_Perp","s":"2","lp":"100","ib":true}],"m":{"co":"9223372036854775807","ct":"1700000000000000000"},"s1":{"s":"OPEN","ts":["0"],"ut":"1700000000001000000"}}"#;
+/// GRVT's documented lite order row (`trading_api.md`): `s` is its signature, `s1` its state.
+const OPEN: &str = r#"{"oi":"0xabcd","sa":"777","im":false,"ro":false,"po":false,"ti":"GOOD_TILL_TIME","l":[{"i":"BTC_USDT_Perp","s":"2","lp":"100","ib":true}],"s":{"s":"0xc73c0c2538fd9b833d20933ccc88fdaa74fcb0d0","r":"0xb788d96fee91c7cdc35918e0441b756d4000ec1d07d900c73347d9abbc20acc8","s1":"0x3d786193125f7c29c958647da64d0e2875ece2c3f845a591bdd7dae8c475e26d","v":28,"e":"1697788800000000000","n":1234567890,"ci":"325"},"m":{"co":"9223372036854775807","ct":"1700000000000000000","b":"UNSPECIFIED"},"s1":{"s":"OPEN","rr":"UNSPECIFIED","bs":["2"],"ts":["0"],"ut":"1700000000001000000","af":["0"]}}"#;
 struct Harness {
     engine: Engine<Grvt>,
     requests: Vec<HttpRequest>,
@@ -614,6 +615,59 @@ fn private_sequence_snapshot_ack_duplicates_and_gap_reconcile() {
     assert!(h.requests.iter().any(|r| r.url.ends_with("positions")));
 }
 
+/// TEAL-933: only a list that arrives after the stream is back ends the gap.
+#[test]
+fn a_failed_order_read_leaves_orders_stale_after_a_reopen() {
+    let mut h = Harness::new(true);
+    h.authenticate();
+    let stale = |h: &Harness| h.engine.store().loaded().orders_stale;
+    h.open();
+    h.reply("open_orders", r#"{"r":[]}"#, "");
+    let socket = h.socket.unwrap();
+    h.now += 1.;
+    h.engine
+        .handle(h.now, Event::WsClosed { socket, code: 1006 });
+    h.actions.clear();
+    h.collect();
+    assert!(h.engine.store().loaded().orders && stale(&h));
+    let (timer, at) = h
+        .actions
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+            _ => None,
+        })
+        .unwrap();
+    h.timer(timer, at);
+    h.socket = h.actions.iter().rev().find_map(|a| match a {
+        Action::WsConnect {
+            socket,
+            channel: Some(SocketChannel::Private),
+            ..
+        } => Some(*socket),
+        _ => None,
+    });
+    assert_ne!(h.socket, Some(socket));
+    h.open();
+    h.reply("open_orders", r#"{"message":"unavailable"}"#, "");
+    assert!(stale(&h), "a failed read lists nothing");
+    assert!(h.engine.store().loaded().orders);
+    let due = h.now + 5_000.;
+    let timer = h
+        .actions
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms == due => Some(*timer),
+            _ => None,
+        })
+        .expect("the failed list is retried");
+    h.timer(timer, due);
+    h.reply("open_orders", r#"{"r":[]}"#, "");
+    assert!(!stale(&h));
+}
+
 #[test]
 fn missing_expected_order_array_preserves_good_state() {
     let mut h = Harness::new(true);
@@ -657,16 +711,85 @@ fn each_native_fill_emits_one_execution_and_duplicate_trade_ids_are_suppressed()
     let mut h = Harness::new(true);
     h.authenticate();
     h.open();
-    let fill = r#"{"s":"v1.fill","f":{"i":"BTC_USDT_Perp","ti":"9007199254740993","co":"9223372036854775807","oi":"0xabcd","ib":true,"s":"0.2","p":"100"}}"#;
+    let fill = r#"{"s":"v1.fill","f":{"et":"1700000000002000000","i":"BTC_USDT_Perp","ti":"9007199254740993","co":"9223372036854775807","oi":"0xabcd","ib":true,"it":true,"s":"0.2","p":"100","mp":"100","ip":"100","ir":0.0003,"fp":"100","rp":"0","f":"0.006","fr":0.0003,"v":"ORDERBOOK","s1":"0xc73c0c2538fd9b833d20933ccc88fdaa74fcb0d0","b":"UNSPECIFIED","ir1":false}}"#;
     h.ws(fill);
     h.ws(fill);
-    h.ws(r#"{"s":"v1.fill","f":{"i":"BTC_USDT_Perp","ti":"9007199254740994","co":"9223372036854775807","ib":true,"s":"0.3","p":"110"}}"#);
-    h.ws(r#"{"s":"v1.fill","f":{"i":"BTC_USDT_Perp","ti":"9007199254740995","ib":"false","s":"2","p":"100"}}"#);
+    h.ws(r#"{"s":"v1.fill","f":{"et":"1700000000002000000","i":"BTC_USDT_Perp","ti":"9007199254740994","co":"9223372036854775807","ib":true,"it":true,"s":"0.3","p":"110","mp":"100","ip":"100","ir":0.0003,"fp":"100","rp":"0","f":"0.006","fr":0.0003,"v":"ORDERBOOK","s1":"0xc73c0c2538fd9b833d20933ccc88fdaa74fcb0d0","b":"UNSPECIFIED","ir1":false}}"#);
+    h.ws(r#"{"s":"v1.fill","f":{"et":"1700000000002000000","i":"BTC_USDT_Perp","ti":"9007199254740995","ib":"false","it":true,"s":"2","p":"100","mp":"100","ip":"100","ir":0.0003,"fp":"100","rp":"0","f":"0.006","fr":0.0003,"v":"ORDERBOOK","s1":"0xc73c0c2538fd9b833d20933ccc88fdaa74fcb0d0","b":"UNSPECIFIED","ir1":false}}"#);
     let frame = h.engine.take_frame(h.now).unwrap();
     let (_, fills) = sections(frame)
         .find(|(kind, _)| *kind == section::FILLS)
         .unwrap();
     assert_eq!(u32::from_le_bytes(fills[..4].try_into().unwrap()), 2);
+}
+
+/// AGT-196 review B (10e8ae20c6): GRVT keys orders by a client id a later
+/// order may reuse once the first is terminal. Each order's fills name its own
+/// native id (`oi`), which the fill claim keys on, so two orders reusing `123`
+/// never share a claim. Fill frames in GRVT's `v1.fill` shape, as above.
+#[test]
+fn fills_of_orders_reusing_a_client_id_name_each_native_id() {
+    let mut h = Harness::new(true);
+    h.authenticate();
+    h.open();
+    let mut named = Vec::new();
+    for (trade, native) in [
+        ("9007199254740993", "0xaaa1"),
+        ("9007199254740994", "0xbbb2"),
+    ] {
+        h.actions.clear();
+        h.ws(&format!(
+            r#"{{"s":"v1.fill","f":{{"et":"1700000000002000000","i":"BTC_USDT_Perp","ti":"{trade}","co":"123","oi":"{native}","ib":true,"it":true,"s":"0.2","p":"100","mp":"100","ip":"100","ir":0.0003,"fp":"100","rp":"0","f":"0.006","fr":0.0003,"v":"ORDERBOOK","s1":"0xc73c0c2538fd9b833d20933ccc88fdaa74fcb0d0","b":"UNSPECIFIED","ir1":false}}}}"#
+        ));
+        named.extend(h.actions.iter().filter_map(|action| match action {
+            Action::Notice(safe_cex_engine::Notice::OrderNativeId {
+                symbol,
+                order_id,
+                native_id,
+                fill_id,
+            }) => {
+                assert_eq!(fill_id.as_deref(), Some(trade), "the fill's own trade id");
+                Some((symbol.clone(), order_id.clone(), native_id.clone()))
+            }
+            _ => None,
+        }));
+    }
+    let symbol = h.engine.store().markets()[0].symbol.clone();
+    assert_eq!(
+        named,
+        [
+            (symbol.clone(), "123".to_owned(), "0xaaa1".to_owned()),
+            (symbol, "123".to_owned(), "0xbbb2".to_owned()),
+        ]
+    );
+}
+
+// AGT-83: the native trade id is the fill identity; the order id is kept for attribution.
+#[test]
+fn trade_id_is_the_fill_identity_and_equal_partials_stay_distinct() {
+    let mut h = Harness::new(true);
+    h.authenticate();
+    h.open();
+    h.engine.take_frame(h.now);
+    for trade in ["9007199254740993", "9007199254740994"] {
+        h.ws(&format!(
+            r#"{{"s":"v1.fill","f":{{"et":"1700000000002000000","i":"BTC_USDT_Perp","ti":"{trade}","co":"42","oi":"0xabcd","ib":true,"it":true,"s":"0.2","p":"100","mp":"100","ip":"100","ir":0.0003,"fp":"100","rp":"0","f":"0.006","fr":0.0003,"v":"ORDERBOOK","s1":"0xc73c0c2538fd9b833d20933ccc88fdaa74fcb0d0","b":"UNSPECIFIED","ir1":false}}}}"#
+        ));
+    }
+    let frame = h.engine.take_frame(h.now).unwrap();
+    let identities: Vec<_> = safe_cex_engine::wire::fills(frame)
+        .unwrap()
+        .into_iter()
+        .map(|fill| (fill.id, fill.order_id, fill.amount))
+        .collect();
+    assert_eq!(
+        identities,
+        ["9007199254740993", "9007199254740994"].map(|trade| (
+            Some(trade.to_owned()),
+            "42".to_owned(),
+            0.2
+        ))
+    );
 }
 
 #[test]
@@ -1179,7 +1302,7 @@ fn undiscovered_product_events_cannot_mutate_perpetual_account_or_consume_its_fi
     let position = r#"{"i":"BTC_USDT_Perp","s":"1","ep":"100","n":"100","l":"20","el":"50","up":"0","mt":"CROSS","et":"1700000000100000000"}"#;
     h.ws(&format!("{{\"s\":\"v1.position\",\"f\":{position}}}"));
     h.ws(&format!("{{\"s\":\"v1.order\",\"f\":{OPEN}}}"));
-    let fill = r#"{"i":"BTC_USDT_Perp","ti":"77","co":"9223372036854775807","oi":"0xabcd","ib":true,"s":"0.2","p":"100"}"#;
+    let fill = r#"{"et":"1700000000002000000","i":"BTC_USDT_Perp","ti":"77","co":"9223372036854775807","oi":"0xabcd","ib":true,"it":true,"s":"0.2","p":"100","mp":"100","ip":"100","ir":0.0003,"fp":"100","rp":"0","f":"0.006","fr":0.0003,"v":"ORDERBOOK","s1":"0xc73c0c2538fd9b833d20933ccc88fdaa74fcb0d0","b":"UNSPECIFIED","ir1":false}"#;
     h.engine.take_frame(h.now);
 
     // Deliberately share the supported market's base, quote, client ID and
@@ -1565,6 +1688,7 @@ fn unidentified_position_row_keeps_stored_positions_and_commits_its_peers() {
     let mut h = Harness::new(true);
     h.authenticate();
     h.open();
+    h.reply("positions", r#"{"r":[]}"#, "");
     let btc = r#"{"i":"BTC_USDT_Perp","s":"-2","ep":"100","n":"200","l":"20","el":"140","up":"-2","mt":"CROSS","et":"1700000000000000900"}"#;
     h.ws(r#"{"s":"v1.position","f":{}}"#);
     let timer = |h: &Harness| {
@@ -1599,6 +1723,7 @@ fn rejected_position_row_logs_an_error_only_when_no_stored_copy_is_kept() {
     let mut h = Harness::new(true);
     h.authenticate();
     h.open();
+    h.reply("positions", r#"{"r":[]}"#, "");
     let btc = r#"{"i":"BTC_USDT_Perp","s":"-2","ep":"100","n":"200","l":"20","el":"140","up":"-2","mt":"CROSS","et":"1700000000000000900"}"#;
     let timer = |h: &Harness| {
         h.actions
@@ -1811,6 +1936,7 @@ fn reporter_position_duplicate_filters_rearm_but_older_mapped_row_rearms_before_
     let mut h = Harness::new(true);
     h.authenticate();
     h.open();
+    h.reply("positions", r#"{"r":[]}"#, "");
     let old = r#"{"i":"BTC_USDT_Perp","s":"-2","ep":"100","n":"200","l":"20","el":"140","up":"-2","mt":"CROSS","et":"1700000000000000900"}"#;
     let newer = old
         .replace("1700000000000000900", "1700000001000000900")
@@ -1847,4 +1973,38 @@ fn reporter_position_duplicate_filters_rearm_but_older_mapped_row_rearms_before_
     assert_eq!(h.engine.store().positions()[0].contracts, 3.);
     reporter_reconcile(&mut h, "v1.position", "positions", 500., &rejected);
     assert_eq!(skip_warnings(&h, "position"), 3);
+}
+
+#[test]
+fn missing_position_feed_revokes_completeness() {
+    for held in [false, true] {
+        let mut h = Harness::new(false);
+        h.authenticate();
+        h.open();
+        if !held {
+            h.reply("positions", r#"{"r":[]}"#, "");
+        }
+        assert!(h.engine.store().positions_complete());
+        h.ws(r#"{"s":"v1.position"}"#);
+        assert!(!h.engine.store().positions_complete());
+        if held {
+            h.reply("positions", r#"{"r":[]}"#, "");
+            assert!(!h.engine.store().positions_complete());
+        }
+    }
+}
+
+#[test]
+fn completeness_review_zero_size_census_requires_native_notional() {
+    for value in ["", r#","n":"0""#] {
+        let mut h = Harness::new(true);
+        h.authenticate();
+        h.open();
+        h.reply(
+            "positions",
+            &format!(r#"{{"r":[{{"i":"BTC_USDT_Perp","s":"0"{value}}}]}}"#),
+            "",
+        );
+        assert_eq!(h.engine.store().positions_complete(), !value.is_empty());
+    }
 }

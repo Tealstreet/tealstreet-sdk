@@ -47,6 +47,23 @@ pub struct Filter<'a> {
     pub max_qty: Option<Str<'a>>,
     #[serde(borrow, default, alias = "minNotional")]
     pub notional: Option<Str<'a>>,
+    /// PERCENT_PRICE: USD-M against the mark price, Spot against its reference price.
+    #[serde(borrow, default)]
+    pub multiplier_up: Option<Str<'a>>,
+    #[serde(borrow, default)]
+    pub multiplier_down: Option<Str<'a>>,
+    /// Spot PERCENT_PRICE_BY_SIDE: bid bounds buys, ask bounds sells.
+    #[serde(borrow, default)]
+    pub bid_multiplier_up: Option<Str<'a>>,
+    #[serde(borrow, default)]
+    pub bid_multiplier_down: Option<Str<'a>>,
+    #[serde(borrow, default)]
+    pub ask_multiplier_up: Option<Str<'a>>,
+    #[serde(borrow, default)]
+    pub ask_multiplier_down: Option<Str<'a>>,
+    /// Spot's fallback averaging window in minutes; 0 means the last price.
+    #[serde(default, deserialize_with = "lenient_optional_number")]
+    pub avg_price_mins: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +90,9 @@ pub struct Daily<'a> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BookTickerRest<'a> {
+    /// Same order-book update id as the stream's `u`; only PM compares it.
+    #[serde(default)]
+    pub last_update_id: u64,
     #[serde(borrow)]
     pub symbol: Str<'a>,
     #[serde(borrow)]
@@ -143,6 +163,9 @@ pub struct MarkPriceEvent<'a> {
 
 #[derive(Deserialize)]
 pub struct BookTickerEvent<'a> {
+    /// Order-book update id; only PM book symbols compare it.
+    #[serde(default)]
+    pub u: u64,
     #[serde(borrow)]
     pub s: Str<'a>,
     #[serde(borrow)]
@@ -334,6 +357,8 @@ pub struct OpenOrder<'a> {
     pub orig_qty: Str<'a>,
     #[serde(borrow)]
     pub executed_qty: Str<'a>,
+    #[serde(borrow, default)]
+    pub status: Option<Str<'a>>,
     #[serde(default)]
     pub reduce_only: bool,
     #[serde(default)]
@@ -391,6 +416,11 @@ pub struct PlacedOrder {
     pub order_id: Option<Id>,
     #[serde(default)]
     pub algo_id: Option<Id>,
+    /// Native only: spot and portfolio margin claim the order by its native
+    /// id, on this symbol (AGT-196 `Notice::PlacementNativeId`).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(default)]
+    pub symbol: Option<String>,
 }
 
 /// One element of a `batchOrders` response: an order or an error.
@@ -409,6 +439,13 @@ pub struct BatchItem<'a> {
 pub struct OrderUpdateEvent<'a> {
     #[serde(borrow)]
     pub o: OrderUpdate<'a>,
+}
+
+/// An `ORDER_TRADE_UPDATE` that fails to decode whole: its order, read for its execution alone.
+#[derive(Deserialize)]
+pub struct OrderReportEvent<'a> {
+    #[serde(borrow)]
+    pub o: &'a serde_json::value::RawValue,
 }
 
 /// `ORDER_TRADE_UPDATE.o`.
@@ -480,6 +517,12 @@ pub struct AlgoUpdate<'a> {
     pub aid: Id,
     #[serde(borrow, default)]
     pub caid: Option<Str<'a>>,
+    /// The order the trigger placed in the matching engine; empty before it
+    /// fires. Raw, so an unexpected shape never drops the whole update.
+    /// Native only: it feeds `Notice::OrderTriggered`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(borrow, default)]
+    pub ai: Option<&'a serde_json::value::RawValue>,
     #[serde(borrow, default)]
     pub aq: Option<Str<'a>>,
     #[serde(borrow, default)]
@@ -586,6 +629,9 @@ pub struct HistoricalOrderRow<'a> {
     pub order_id: Id,
     #[serde(borrow)]
     pub symbol: Str<'a>,
+    /// A lookup reads it beside this row instead.
+    #[serde(borrow, default)]
+    pub client_order_id: Option<Str<'a>>,
     #[serde(borrow)]
     pub status: Str<'a>,
     #[serde(borrow)]

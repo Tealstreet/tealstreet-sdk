@@ -36,6 +36,7 @@ const fixture = (initial = instruments.map((instrument, i) => order(instrument, 
     nativeFixture(
       {
         markets: instruments.map((id): Market => ({
+          reduceOnlyMarket: true,
           id,
           symbol: id.toUpperCase(),
           base: 'BTC',

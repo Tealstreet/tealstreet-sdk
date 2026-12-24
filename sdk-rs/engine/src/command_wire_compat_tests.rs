@@ -30,9 +30,8 @@ mod legacy {
             query: crate::model::OptionChainQuery,
         },
         #[cfg(feature = "command-options")]
-        FetchOptionExpiries {
+        FetchOptionChains {
             command: u32,
-            underlying: String,
         },
         #[cfg(feature = "command-options")]
         FetchAccountGreeks {
@@ -65,6 +64,10 @@ mod legacy {
         CancelOrders {
             command: u32,
             ids: Vec<String>,
+        },
+        CancelVisibleOrder {
+            command: u32,
+            order: Box<crate::model::Order>,
         },
         #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
         CancelOrdersWithSymbols {
@@ -270,13 +273,7 @@ mod legacy {
                     Self::FetchOptionChain { command, query }
                 }
                 #[cfg(feature = "command-options")]
-                CommandIn::FetchOptionExpiries {
-                    command,
-                    underlying,
-                } => Self::FetchOptionExpiries {
-                    command,
-                    underlying,
-                },
+                CommandIn::FetchOptionChains { command } => Self::FetchOptionChains { command },
                 #[cfg(feature = "command-options")]
                 CommandIn::FetchAccountGreeks { command } => Self::FetchAccountGreeks { command },
                 CommandIn::FindOrderByClientOrderId {
@@ -302,9 +299,16 @@ mod legacy {
                 CommandIn::RepairSubscription { topic } => Self::RepairSubscription(topic),
                 CommandIn::PlaceOrders { command, orders } => Self::PlaceOrders { command, orders },
                 CommandIn::CancelOrders { command, ids } => Self::CancelOrders { command, ids },
+                CommandIn::CancelVisibleOrder { command, order } => {
+                    Self::CancelVisibleOrder { command, order }
+                }
                 #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
                 CommandIn::CancelOrdersWithSymbols { command, orders } => {
-                    Self::CancelOrdersWithSymbols { command, orders }
+                    Self::CancelOrdersWithSymbols {
+                        command,
+                        orders,
+                        own_orders: false,
+                    }
                 }
                 CommandIn::AmendOrder {
                     command,
@@ -576,6 +580,14 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
             ("orders", Box::leak(format!("[{order}]").into_boxed_str())),
         ],
         vec![
+            ("op", r#""cancelVisibleOrder""#),
+            ("command", "29"),
+            (
+                "order",
+                r#"{"id":"visible","symbol":"BTCUSDT","status":"open","type":"limit","side":"buy","price":90,"amount":1,"filled":0,"remaining":1,"reduceOnly":false,"lastUpdate":0}"#,
+            ),
+        ],
+        vec![
             ("op", r#""cancelOrders""#),
             ("command", "3"),
             ("ids", r#"["a","b"]"#),
@@ -708,8 +720,8 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
     ];
     #[cfg(feature = "command-options")]
     all.extend([
-        vec![("op", r#""fetchOptionChain""#), ("command", "22"), ("query", r#"{"underlying":"BTC","expiry":1800000000000,"right":"put","strikeMin":90000,"strikeMax":110000}"#)],
-        vec![("op", r#""fetchOptionExpiries""#), ("command", "23"), ("underlying", r#""BTC""#)],
+        vec![("op", r#""fetchOptionChain""#), ("command", "22"), ("query", r#"{"underlying":"BTC","chain":"BTCUSDT","expiry":1800000000000,"right":"put","strikeMin":90000,"strikeMax":110000}"#)],
+        vec![("op", r#""fetchOptionChains""#), ("command", "23")],
         vec![("op", r#""fetchAccountGreeks""#), ("command", "24")],
     ]);
     #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
@@ -1004,6 +1016,7 @@ fn nested_corpus(values: &[&str]) -> Vec<String> {
         ("bybitBbo", r#"{"sideType":"Queue","level":1}"#),
         ("bybitSlippageToleranceTicks", "2"),
         ("impliedVolatility", "0.5"),
+        ("attachedStopScope", r#""position""#),
     ];
     #[allow(unused_mut)]
     let mut nests: Vec<Nest> = vec![(
@@ -1153,4 +1166,31 @@ fn ignored_values_are_validated_like_every_other_value() {
             );
         }
     }
+}
+
+#[test]
+fn visible_cancel_decodes_the_ui_frame_store_row() {
+    let row = include_str!("../tests/fixtures/visible-cancel-order.json");
+    let json = format!(r#"{{"op":"cancelVisibleOrder","command":303,"order":{row}}}"#);
+    let Command::CancelVisibleOrder { command, order } = decode_command(&json).unwrap() else {
+        panic!("expected visible cancel");
+    };
+    assert_eq!(command, 303);
+    assert_eq!(order.id, "resting");
+    assert_eq!(order.symbol, "BTCUSDT");
+    assert_eq!(order.kind, crate::model::OrderType::Limit);
+}
+
+#[test]
+fn refresh_orders_keeps_positional_symbols_and_accepts_a_named_read_token() {
+    assert!(matches!(
+        decode_command(r#" ["refreshOrders",12,["BTCUSDT"]]"#).unwrap(),
+        Command::Venue { command: 12, action: crate::VenueAction::RefreshOrders { symbols: Some(symbols) } }
+            if symbols == ["BTCUSDT"]
+    ));
+    assert!(matches!(
+        decode_command(r#"{"op":"refreshOrders","command":12,"symbols":["BTCUSDT"],"readToken":"page-token"}"#).unwrap(),
+        Command::Venue { command: 12, action: crate::VenueAction::RefreshOrdersWithToken { symbols: Some(symbols), token } }
+            if symbols == ["BTCUSDT"] && token == "page-token"
+    ));
 }

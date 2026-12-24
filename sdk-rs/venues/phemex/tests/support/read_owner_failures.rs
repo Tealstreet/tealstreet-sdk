@@ -843,6 +843,29 @@ fn pressure() -> (
         .unwrap();
     (e, ids, timer, socket)
 }
+fn status_complete(frame: &[u8]) -> bool {
+    use safe_cex_engine::wire::{loaded_flag, section, sections};
+    sections(frame).any(|(kind, payload)| {
+        kind == section::STATUS
+            && u32::from_le_bytes(payload[..4].try_into().unwrap())
+                & loaded_flag::POSITIONS_COMPLETE
+                != 0
+    })
+}
+fn sections_without_completeness(frame: &[u8]) -> Vec<(u16, Vec<u8>)> {
+    use safe_cex_engine::wire::{loaded_flag, section, sections};
+    sections(frame)
+        .map(|(kind, payload)| {
+            let mut payload = payload.to_vec();
+            if kind == section::STATUS {
+                let flags = u32::from_le_bytes(payload[..4].try_into().unwrap())
+                    & !loaded_flag::POSITIONS_COMPLETE;
+                payload[..4].copy_from_slice(&flags.to_le_bytes());
+            }
+            (kind, payload)
+        })
+        .collect()
+}
 #[test]
 fn partial_context_admission_and_real_queue_refusal_release_slots_then_poll_recovers() {
     for queue_full in [false, true] {
@@ -886,7 +909,14 @@ fn partial_context_admission_and_real_queue_refusal_release_slots_then_poll_reco
             .filter(|r| r.url.contains("accountPositions"))
             .collect();
         assert_eq!(reads.len(), usize::from(!queue_full));
-        assert_eq!(e.account_snapshot_frame(NOW + 2000.), before);
+        // A refused leg is a failed read: it revokes completeness and changes nothing else.
+        let after = e.account_snapshot_frame(NOW + 2000.).to_vec();
+        assert!(status_complete(&before) && !status_complete(&after));
+        assert_eq!(after.len(), before.len());
+        assert_eq!(
+            sections_without_completeness(&after),
+            sections_without_completeness(&before)
+        );
         let mut output = out;
         if !queue_full {
             output.extend(pressure_answer(

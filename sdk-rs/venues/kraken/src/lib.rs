@@ -8,6 +8,7 @@ mod public_context;
 mod public_trades;
 pub mod sign;
 mod trading;
+mod unknown_outcome;
 mod wire;
 use safe_cex_engine::ControlFrame;
 use safe_cex_engine::Level;
@@ -583,6 +584,21 @@ fn resolution(interval: Interval) -> Option<&'static str> {
     matches!(interval, M1 | M5 | M15 | M30 | H1 | H4 | H12 | D1 | W1).then(|| interval.as_str())
 }
 impl Venue for Kraken {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
+        match pending {
+            Pending::Signing(pending, _) => self.http_budget_write_owned(pending),
+            Pending::Trade(request) => Some(request.budget_write_owned()),
+            _ => Some(false),
+        }
+    }
+    fn display_name(&self) -> Option<&str> {
+        Some("Kraken")
+    }
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(unknown_outcome::telemetry)
+    }
+
     fn unproven_http_evidence(
         &self,
         pending: &Pending,
@@ -642,9 +658,6 @@ impl Venue for Kraken {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
-        true
-    }
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
         self.reconcile_orders(cx);
     }
@@ -663,6 +676,14 @@ impl Venue for Kraken {
     }
 
     type Pending = Pending;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
+        match pending {
+            Pending::Signing(pending, _) => self.http_write_command(pending),
+            Pending::Trade(request) if request.budget_write_owned() => self.trading.command(),
+            _ => None,
+        }
+    }
     fn on_signing_receipt(
         &mut self,
         target: safe_cex_engine::SigningTarget<'_, Pending>,
@@ -685,7 +706,17 @@ impl Venue for Kraken {
         }
         cx.with_startup_request_failure(pending, error, |cx, pending, error| match pending {
             Pending::Trade(request) => self.trading_sign_failed(cx, request, error),
-            pending => self.on_request_failed(cx, pending, &error.message),
+            Pending::History(request)
+                if error.kind == Some(safe_cex_engine::ErrorKind::RateLimited)
+                    && error.outcome == Some(safe_cex_engine::Outcome::NotSent) =>
+            {
+                self.history_refused(cx, *request, error)
+            }
+            pending => {
+                let previous = self.account.read_error.replace(error.clone());
+                self.on_request_failed(cx, pending, &error.message);
+                self.account.read_error = previous;
+            }
         });
     }
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
@@ -701,10 +732,15 @@ impl Venue for Kraken {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             position_history: safe_cex_engine::PositionHistory::FillsAccount,
             fill_history_time: safe_cex_engine::FillHistoryTime::SecondsOrMilliseconds,
             leverage_query: safe_cex_engine::LeverageQuery::OnMetadata,
             fresh_positions: true,
+            // `prepare_order` sends reduceOnly on every shape; "Any order which increases an existing
+            // position will be rejected" (futures send-order) and "it cannot increase or open new
+            // positions" (futures websocket open_orders), docs.kraken.com (TEAL-486).
+            enforces_reduce_only: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -990,6 +1026,8 @@ impl Venue for Kraken {
                         is_spot: Some(false),
                         is_perpetual: None,
                         is_read_only: None,
+                        isolated_only: None,
+                        reduce_only_market: true,
                         taker_fee: None,
                         maker_fee: None,
                     });

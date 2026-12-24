@@ -1,0 +1,14 @@
+{
+  "captured": "2026-12-01: KuCoin Futures mainnet through the Tokyo tradetunnel, team test account with no XRPUSDTM position and CROSS margin (TEAL-42); signature headers not recorded",
+  "request": {
+    "method": "POST",
+    "url": "https://api-futures.kucoin.com/api/v1/orders",
+    "body": "{\"symbol\":\"XRPUSDTM\",\"type\":\"limit\",\"side\":\"buy\",\"clientOid\":\"teal42-1796087102\",\"price\":\"0.6519\",\"size\":\"1\",\"leverage\":1,\"reduceOnly\":true,\"marginMode\":\"CROSS\",\"timeInForce\":\"GTC\"}"
+  },
+  "response": {
+    "status": 200,
+    "body": "{\"msg\":\"No open positions to close.\",\"code\":\"300009\"}"
+  },
+  "orderLookupAfter": "{\"msg\":\"error.getOrder.orderNotExist\",\"code\":\"100001\"}",
+  "openOrdersAfter": "{\"code\":\"200000\",\"data\":{\"currentPage\":1,\"pageSize\":50,\"totalNum\":0,\"totalPage\":0,\"items\":[]}}"
+}

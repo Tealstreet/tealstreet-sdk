@@ -15,6 +15,10 @@ serde_json.workspace = true
 [lints]
 workspace = true
 
+[features]
+# TEAL-426 option refusals (see safe-cex-chaser's `options`).
+options = ["safe-cex-algos/product-semantics", "safe-cex-chaser/options"]
+
 [dev-dependencies]
 # Native tests run on the tokio executor.
 safe-cex-algos = { path = "../runtime" }

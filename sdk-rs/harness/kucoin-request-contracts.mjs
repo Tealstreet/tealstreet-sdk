@@ -100,6 +100,19 @@ function kucoinRequestContract(records) {
             && other.status === 200 && dataOf(other).cancelledOrderIds?.includes(command.id))) fail('cancel proof does not bind the canceled order');
         break;
       }
+      case 'price-band': {
+        if (!Number.isInteger(declaration.command) || command?.op !== 'amendOrder'
+          || record.afterCommand !== declaration.command || typeof command.price !== 'number') fail('price band needs its limit amend command stage');
+        const data = dataOf(record);
+        exact(url, `/api/v1/contracts/${encodeURIComponent(data.symbol)}`, {});
+        const placed = records.find((other) => other.type === 'http' && other.method === 'POST'
+          && other.status === 200 && new URL(other.url).pathname === '/api/v1/orders'
+          && dataOf(other).orderId === command.id);
+        const order = placed && JSON.parse(placed.requestBody);
+        if (!order || order.type !== 'limit' || order.symbol !== data.symbol
+          || !(order.side === 'buy' ? command.price <= data.buyLimit : command.price >= data.sellLimit)) fail('price band does not admit the amended limit');
+        break;
+      }
       case 'position-mode': {
         if (declaration.command !== undefined || stageOf(record) !== '[0,0]') fail('position mode is an authoritative startup read');
         exact(url, '/api/v2/position/getPositionMode', {});

@@ -7,6 +7,7 @@ mod identity;
 mod public;
 mod sbe;
 pub mod sign;
+mod telemetry;
 mod trading;
 mod venue_state;
 mod wire;
@@ -90,6 +91,25 @@ impl Paradex {
 }
 
 impl Venue for Paradex {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
+        // JWT renewal serves queued writes even when a polling read triggered it.
+        Some(matches!(
+            pending,
+            Pending::Trade(_) | Pending::Account(account::Request::Auth { .. })
+        ))
+    }
+    fn display_name(&self) -> Option<&str> {
+        Some("Paradex")
+    }
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(telemetry::engine_unknown)
+    }
+
+    /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
+    fn answers_cancel_with_symbols(&self) -> bool {
+        true
+    }
     fn http_plans() -> bool {
         false
     }
@@ -107,6 +127,13 @@ impl Venue for Paradex {
     }
 
     type Pending = Pending;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
+        match pending {
+            Pending::Trade(request) => self.trading.request_command(request),
+            _ => None,
+        }
+    }
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
         use safe_cex_engine::startup::Sections as S;
         match pending {
@@ -153,6 +180,7 @@ impl Venue for Paradex {
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             position_history: safe_cex_engine::PositionHistory::FillsSymbol,
             fill_history_time: safe_cex_engine::FillHistoryTime::SecondsOrMilliseconds,
             client_order_lookup: true,
@@ -162,6 +190,9 @@ impl Venue for Paradex {
             fresh_positions: true,
             symbol_cancel_misses_unseen: true,
             order_read_covers: true,
+            // `prepare` sends the REDUCE_ONLY flag, children included; reduce-only orders larger than
+            // the position are cancelled (docs.paradex.trade order-instructions, TEAL-486).
+            enforces_reduce_only: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -207,9 +238,6 @@ impl Venue for Paradex {
     }
     // reconcile_uncertain starts an order read dispatched after the write.
     fn fence_uncertain_placements(&self) -> bool {
-        true
-    }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
         true
     }
     // Private reads bind the account's JWT Session; the engine copies the Bearer
@@ -354,6 +382,15 @@ impl Venue for Paradex {
         error: safe_cex_engine::VenueError,
     ) {
         cx.with_startup_request_failure(pending, error, |cx, pending, error| match pending {
+            Pending::Trade(request) => {
+                self.trading
+                    .on_refused(cx, &mut self.account, request, error)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Pending::Account(account::Request::Auth { .. }) => {
+                self.account.auth_failed(cx, error);
+                self.failures(cx);
+            }
             Pending::BookQuery(context) => {
                 let _ = cx.fail_context(&context, error);
             }

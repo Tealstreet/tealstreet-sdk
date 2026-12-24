@@ -198,7 +198,7 @@ impl Default for Limiter {
 }
 
 impl Limiter {
-    /// Per-user DO alarms share the cloudflared peer: bounded separately from proofs.
+    /// Refused heartbeat requests stay separate from authenticated per-user budgets and proofs.
     pub fn router_heartbeats() -> Self {
         Self(Default::default(), 1024., 512.)
     }

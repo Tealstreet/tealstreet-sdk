@@ -10,6 +10,9 @@ import { fileURLToPath } from 'node:url';
 import { prepareCollection, beforeCpuCase, afterCpuCase, readSourceTree, selectCollectionRuntimeInputs, resetCollectionCache, capturePublicRaw } from './cpu-collection.mjs';
 import { expectedGateCases } from './ci-gate-suites.mjs';
 import { PUBLIC_REPLAY_PAIRS, performanceOrder } from './performance-policy.mjs';
+import { isolateGitEnvironment } from './git-fixture-isolation.mjs';
+
+isolateGitEnvironment();
 
 // Fixture workspaces deliberately have no ambient module/loader overrides.
 const ambient = Object.fromEntries(['NODE_OPTIONS', 'NODE_PATH', 'TSX_DISABLE_CACHE', 'TSX_TSCONFIG_PATH'].map(key => [key, process.env[key]]));

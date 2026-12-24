@@ -4,6 +4,7 @@
 //! Oracle: official clob-client-v2 v1.1.0 src/types/ordersV2.ts and client.ts.
 use crate::account::OrderRow;
 use crate::sign::{self, OrderSigning};
+use crate::wire::Number;
 use crate::{Pending, Polymarket, encode, success};
 use safe_cex_engine::model::*;
 use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementResult, WritePlan};
@@ -48,6 +49,13 @@ pub enum Request {
         command: CommandId,
         scope: CancelScope,
     },
+    /// Polymarket has no order modify, so a replacement needing more than the
+    /// order frees is checked against the balance before the cancel (TEAL-243).
+    ReplaceBalance {
+        command: CommandId,
+        replacement: Box<Replacement>,
+        need: u64,
+    },
     ReplaceCancel {
         command: CommandId,
         replacement: Box<Replacement>,
@@ -58,10 +66,17 @@ pub enum Request {
     },
 }
 impl Request {
-    fn command(&self) -> CommandId {
+    pub(crate) fn is_write(&self) -> bool {
+        matches!(
+            self,
+            Self::Place { .. } | Self::Cancel { .. } | Self::ReplaceCancel { .. }
+        )
+    }
+    pub(crate) fn command(&self) -> CommandId {
         match self {
             Self::Place { command, .. }
             | Self::Cancel { command, .. }
+            | Self::ReplaceBalance { command, .. }
             | Self::ReplaceCancel { command, .. }
             | Self::ReplaceRead { command, .. } => *command,
         }
@@ -81,7 +96,8 @@ struct Job {
     writes: Option<WritePlan>,
     next_write: usize,
     pending_write: Option<usize>,
-    unknown_request: Option<String>,
+    request_id: Option<safe_cex_engine::RequestId>,
+    status: Option<u16>,
 }
 impl Job {
     // Optional reporting never authorizes, blocks or repeats a native write.
@@ -185,7 +201,63 @@ fn decimal_size(amount: f64, precision: f64) -> Result<f64, String> {
     }
 }
 
+/// Replacement shares: the target less every known fill, floored to whole cents of a
+/// share so it never exceeds the unfilled target. Compares integer token base units.
+fn unfilled_shares(target: f64, filled: f64) -> f64 {
+    let target_units = (target * 1e6).round() as u64;
+    let filled_units = (filled * 1e6).round() as u64;
+    (target_units.saturating_sub(filled_units) / 10_000) as f64 / 100.0
+}
+
+/// What an open order holds, in base units: collateral for a buy, shares for a sell.
+/// The published rule: `maxOrderSize = balance - Σ(openOrderSize - filledAmount)`.
+fn held_units(side: OrderSide, amount: f64, filled: f64, price: f64) -> u64 {
+    let shares = (amount - filled).max(0.0);
+    let held = if side == OrderSide::Buy {
+        shares * price
+    } else {
+        shares
+    };
+    (held * 1e6).round() as u64
+}
+
+fn from_units(units: u64) -> f64 {
+    units as f64 / 1e6
+}
+
+fn unchanged(symbol: &str, reason: impl std::fmt::Display) -> String {
+    format!("Your {symbol} order was not changed: {reason}")
+}
+
 impl Polymarket {
+    /// A replacement of `shares`, refused by the minimum the venue publishes before
+    /// `prepare` refuses it in generic words.
+    fn prepare_replacement(
+        &self,
+        cx: &Cx<'_, Pending>,
+        options: &PlaceOrderOpts,
+        shares: f64,
+    ) -> Result<Prepared, String> {
+        let min = cx
+            .store
+            .market(&options.symbol)
+            .ok_or("Unknown Polymarket symbol")?
+            .limits
+            .amount
+            .min;
+        if shares < min {
+            return Err(format!(
+                "its unfilled {shares} shares are below Polymarket's minimum of {min}"
+            ));
+        }
+        self.prepare(
+            cx,
+            PlaceOrderOpts {
+                amount: shares,
+                ..options.clone()
+            },
+        )
+    }
     fn prepare(&self, cx: &Cx<'_, Pending>, options: PlaceOrderOpts) -> Result<Prepared, String> {
         // Caller identity rejection is first, including present-but-empty IDs.
         if options.client_order_id.is_some() {
@@ -397,7 +469,6 @@ impl Polymarket {
             match result {
                 Ok(result) => cx.done(command, result),
                 Err(mut error) => {
-                    let pending = job.pending_write;
                     let unknown = error.outcome == Some(Outcome::Unknown);
                     job.record(
                         cx,
@@ -413,26 +484,6 @@ impl Polymarket {
                     );
                     if unknown {
                         cx.command_error(command, UNKNOWN_OUTCOME_TEXT);
-                        let mut fields = vec![
-                            ("command", command.into()),
-                            ("placedCount", (job.ids.len() as f64).into()),
-                            (
-                                "unknownRequest",
-                                job.unknown_request
-                                    .clone()
-                                    .unwrap_or_else(|| "replacement state read".into())
-                                    .into(),
-                            ),
-                        ];
-                        if let Some(index) = pending {
-                            fields.push(("elementIndex", (index as f64).into()));
-                        }
-                        cx.event(
-                            safe_cex_engine::Level::Warn,
-                            "order.outcome_unknown",
-                            UNKNOWN_OUTCOME_TEXT,
-                            fields,
-                        );
                     }
                     // A later refusal after a step took effect cannot mean nothing happened.
                     if (job.effective || !job.ids.is_empty())
@@ -443,16 +494,21 @@ impl Polymarket {
                     if let Some(writes) = &job.writes {
                         error = writes.attach(error);
                     }
+                    if unknown && let Some(request) = job.request_id {
+                        let event = crate::telemetry::unknown(
+                            command, request, job.status, &error, &job.ids,
+                        );
+                        cx.event(event.level, event.code, event.message, event.fields);
+                    }
                     cx.fail(command, error.partial(&job.ids, job.total, job.ids.len()));
                 }
             }
         }
     }
-    fn reporting_write(&mut self, command: CommandId, identity: String) {
+    fn reporting_write(&mut self, command: CommandId) {
         if let Some(job) = self.trading.jobs.get_mut(&command) {
             job.pending_write = Some(job.next_write);
             job.next_write += 1;
-            job.unknown_request = Some(identity);
         }
     }
     fn reporting_applied(
@@ -463,7 +519,6 @@ impl Polymarket {
     ) {
         if let Some(job) = self.trading.jobs.get_mut(&command) {
             job.record(cx, result);
-            job.unknown_request = None;
         }
     }
     fn trading_next(&mut self, cx: &mut Cx<'_, Pending>, command: CommandId) {
@@ -480,19 +535,19 @@ impl Polymarket {
             self.trading_finish(cx, command, result);
             return;
         };
-        self.reporting_write(command, format!("place {}", placement.options.symbol));
+        self.reporting_write(command);
         // Market tick/activation may change while an earlier batch element is in flight.
         let result = self.prepare(cx, placement.options).and_then(|placement| {
             let body = self.placement_body(cx, &placement)?;
-            self.signed_request(
+            self.trading_request(
                 cx,
                 Method::Post,
                 "/order",
                 Some(body),
-                Pending::Trade(Request::Place {
+                Request::Place {
                     command,
                     placement: Box::new(placement),
-                }),
+                },
             )
             .map(|_| ())
         });
@@ -534,6 +589,7 @@ impl Polymarket {
             .map(|index| Element {
                 index,
                 client_order_id: None,
+                role: None,
             })
             .collect();
         self.trading.jobs.insert(
@@ -550,7 +606,8 @@ impl Polymarket {
                 writes: Some(WritePlan::new(elements)),
                 next_write: 0,
                 pending_write: None,
-                unknown_request: None,
+                request_id: None,
+                status: None,
             },
         );
         Ok(())
@@ -612,16 +669,16 @@ impl Polymarket {
                         return Ok(());
                     }
                     let body = serde_json::to_string(&ids).map_err(|e| e.to_string())?;
-                    self.reporting_write(command, format!("cancel {}", ids.join(",")));
-                    self.signed_request(
+                    self.reporting_write(command);
+                    self.trading_request(
                         cx,
                         Method::Delete,
                         "/orders",
                         Some(body),
-                        Pending::Trade(Request::Cancel {
+                        Request::Cancel {
                             command,
                             scope: CancelScope::Ids(ids),
-                        }),
+                        },
                     )?;
                 }
                 Command::CancelSymbolOrders { command, symbol } => {
@@ -640,16 +697,16 @@ impl Polymarket {
                             HashSet::new(),
                             Some(String::new()),
                         )?;
-                        self.reporting_write(command, "cancel all".into());
-                        self.signed_request(
+                        self.reporting_write(command);
+                        self.trading_request(
                             cx,
                             Method::Delete,
                             "/cancel-all",
                             None,
-                            Pending::Trade(Request::Cancel {
+                            Request::Cancel {
                                 command,
                                 scope: CancelScope::All { expected },
-                            }),
+                            },
                         )?;
                         return Ok(());
                     }
@@ -679,16 +736,16 @@ impl Polymarket {
                     }
                     let body = serde_json::to_string(&Scope { asset_id: &token })
                         .map_err(|e| e.to_string())?;
-                    self.reporting_write(command, format!("cancel {symbol}"));
-                    self.signed_request(
+                    self.reporting_write(command);
+                    self.trading_request(
                         cx,
                         Method::Delete,
                         "/cancel-market-orders",
                         Some(body),
-                        Pending::Trade(Request::Cancel {
+                        Request::Cancel {
                             command,
                             scope: CancelScope::Token { symbol, expected },
-                        }),
+                        },
                     )?;
                 }
                 Command::AmendOrder {
@@ -727,10 +784,44 @@ impl Polymarket {
                         bybit_bbo: None,
                         bybit_slippage_tolerance_ticks: None,
                         implied_volatility: None,
+                        attached_stop_scope: None,
                     };
                     let prepared = self.prepare(cx, options.clone())?;
                     options.amount = prepared.amount;
                     options.price = Some(prepared.price);
+                    let filled = old.filled.max(self.account_filled(&id));
+                    // Polymarket has no order modify (TEAL-243). Known fills shrink the
+                    // replacement, so check what will actually be re-placed before the cancel.
+                    let shares = unfilled_shares(options.amount, filled);
+                    let need = if shares > 0.0 {
+                        let placement = self
+                            .prepare_replacement(cx, &options, shares)
+                            .map_err(|reason| unchanged(&old.symbol, reason))?;
+                        placement
+                            .maker_amount
+                            .parse::<u64>()
+                            .map_err(|_| "Invalid Polymarket amount")?
+                    } else {
+                        0
+                    };
+                    let balance = (need > held_units(old.side, old.amount, filled, old.price))
+                        .then(|| {
+                            let signer = self
+                                .options
+                                .polymarket
+                                .as_ref()
+                                .map_or(0, |p| p.signer_type);
+                            if old.side == OrderSide::Buy {
+                                format!(
+                                    "/balance-allowance?asset_type=COLLATERAL&signature_type={signer}"
+                                )
+                            } else {
+                                format!(
+                                    "/balance-allowance?asset_type=CONDITIONAL&token_id={}&signature_type={signer}",
+                                    encode(&prepared.token)
+                                )
+                            }
+                        });
                     self.start_job(
                         command,
                         VecDeque::new(),
@@ -745,34 +836,33 @@ impl Polymarket {
                                 .map(|index| Element {
                                     index,
                                     client_order_id: None,
+                                    role: None,
                                 })
                                 .collect(),
                         ));
                     }
-                    #[derive(Serialize)]
-                    struct Cancel<'a> {
-                        #[serde(rename = "orderID")]
-                        id: &'a str,
+                    let replacement = Box::new(Replacement {
+                        old,
+                        options,
+                        filled,
+                        reads: 0,
+                    });
+                    match balance {
+                        Some(path) => {
+                            self.trading_request(
+                                cx,
+                                Method::Get,
+                                &path,
+                                None,
+                                Request::ReplaceBalance {
+                                    command,
+                                    replacement,
+                                    need,
+                                },
+                            )?;
+                        }
+                        None => self.replace_cancel(cx, command, replacement)?,
                     }
-                    let body =
-                        serde_json::to_string(&Cancel { id: &id }).map_err(|e| e.to_string())?;
-                    let filled = old.filled.max(self.account_filled(&id));
-                    self.reporting_write(command, format!("cancel {id}"));
-                    self.signed_request(
-                        cx,
-                        Method::Delete,
-                        "/order",
-                        Some(body),
-                        Pending::Trade(Request::ReplaceCancel {
-                            command,
-                            replacement: Box::new(Replacement {
-                                old,
-                                options,
-                                filled,
-                                reads: 0,
-                            }),
-                        }),
-                    )?;
                 }
                 _ => unreachable!(),
             }
@@ -786,6 +876,115 @@ impl Polymarket {
             }
         }
     }
+    fn trading_request(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        method: Method,
+        path: &str,
+        body: Option<String>,
+        pending: Request,
+    ) -> Result<safe_cex_engine::RequestId, String> {
+        let command = pending.command();
+        let request_id = self.signed_request(cx, method, path, body, Pending::Trade(pending))?;
+        if let Some(job) = self.trading.jobs.get_mut(&command) {
+            job.request_id = Some(request_id);
+            job.status = None;
+        }
+        Ok(request_id)
+    }
+
+    fn replace_cancel(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        replacement: Box<Replacement>,
+    ) -> Result<(), String> {
+        #[derive(Serialize)]
+        struct Cancel<'a> {
+            #[serde(rename = "orderID")]
+            id: &'a str,
+        }
+        let body = serde_json::to_string(&Cancel {
+            id: &replacement.old.id,
+        })
+        .map_err(|e| e.to_string())?;
+        self.reporting_write(command);
+        self.trading_request(
+            cx,
+            Method::Delete,
+            "/order",
+            Some(body),
+            Request::ReplaceCancel {
+                command,
+                replacement,
+            },
+        )
+        .map(|_| ())
+    }
+
+    /// Answers the pre-cancel balance read. Every outcome but enough free balance
+    /// leaves the order untouched and nothing sent.
+    fn replace_balance(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        replacement: Box<Replacement>,
+        need: u64,
+        response: Option<Response<'_>>,
+    ) {
+        #[derive(Deserialize)]
+        struct Row {
+            balance: Number,
+        }
+        if !self.trading.jobs.contains_key(&command) {
+            return;
+        }
+        let old = &replacement.old;
+        let balance = response
+            .filter(|response| success(*response).is_ok())
+            .and_then(|response| serde_json::from_str::<Row>(response.body).ok())
+            .map(|row| row.balance.0)
+            .filter(|balance| balance.is_finite() && *balance >= 0.0);
+        let Some(balance) = balance else {
+            let reason = "Polymarket's balance couldn't be read. Try again.";
+            self.trading_finish(cx, command, Err(not_sent(unchanged(&old.symbol, reason))));
+            return;
+        };
+        let held: u64 = cx
+            .store
+            .orders()
+            .iter()
+            .filter(|o| {
+                o.id != old.id
+                    && o.status == OrderStatus::Open
+                    && o.side == old.side
+                    && (old.side == OrderSide::Buy || o.symbol == old.symbol)
+            })
+            .map(|o| {
+                let filled = o.filled.max(self.account_filled(&o.id));
+                held_units(o.side, o.amount, filled, o.price)
+            })
+            .sum();
+        let free = (balance.round() as u64).saturating_sub(held);
+        if need > free {
+            let (unit, verb) = if old.side == OrderSide::Buy {
+                ("pUSD", "is")
+            } else {
+                ("shares", "are")
+            };
+            let reason = format!(
+                "its replacement needs {} {unit} and {} {verb} free",
+                from_units(need),
+                from_units(free)
+            );
+            self.trading_finish(cx, command, Err(not_sent(unchanged(&old.symbol, reason))));
+            return;
+        }
+        if let Err(error) = self.replace_cancel(cx, command, replacement) {
+            self.trading_finish(cx, command, Err(not_sent(error)));
+        }
+    }
+
     fn replace_read(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -793,15 +992,15 @@ impl Polymarket {
         replacement: Box<Replacement>,
     ) -> Result<(), String> {
         let path = format!("/data/order/{}", encode(&replacement.old.id));
-        self.signed_request(
+        self.trading_request(
             cx,
             Method::Get,
             &path,
             None,
-            Pending::Trade(Request::ReplaceRead {
+            Request::ReplaceRead {
                 command,
                 replacement,
-            }),
+            },
         )
         .map(|_| ())
     }
@@ -812,11 +1011,19 @@ impl Polymarket {
         response: Response<'_>,
     ) {
         let command = request.command();
-        let placing = matches!(request, Request::Place { .. });
-        let write = !matches!(request, Request::ReplaceRead { .. });
-        if !self.trading.jobs.contains_key(&command) {
+        if let Request::ReplaceBalance {
+            replacement, need, ..
+        } = request
+        {
+            self.replace_balance(cx, command, replacement, need, Some(response));
             return;
         }
+        let placing = matches!(request, Request::Place { .. });
+        let write = !matches!(request, Request::ReplaceRead { .. });
+        let Some(job) = self.trading.jobs.get_mut(&command) else {
+            return;
+        };
+        job.status = Some(response.status);
         // Set before a step whose failure happens before any request is sent.
         let mut before_send = false;
         let mut refused = false;
@@ -971,6 +1178,7 @@ impl Polymarket {
                     before_send = true;
                     self.replace_read(cx, command, replacement)?;
                 }
+                Request::ReplaceBalance { .. } => unreachable!("answered before the generic path"),
                 Request::ReplaceRead {
                     mut replacement, ..
                 } => {
@@ -1011,20 +1219,25 @@ impl Polymarket {
                         .filled
                         .max(order.filled)
                         .max(self.account_filled(&replacement.old.id));
-                    // Partial executions may have six decimal places. Replacement
-                    // shares must round DOWN to 2dp, never exceed the unfilled target.
-                    // Compare/subtract integer token base units before the cent floor.
-                    let target_units = (replacement.options.amount * 1e6).round() as u64;
-                    let filled_units = (replacement.filled * 1e6).round() as u64;
-                    let remaining =
-                        (target_units.saturating_sub(filled_units) / 10_000) as f64 / 100.0;
+                    // Partial executions may have six decimal places.
+                    let remaining = unfilled_shares(replacement.options.amount, replacement.filled);
                     if remaining == 0.0 {
                         self.trading_finish(cx, command, Ok("[]".into()));
                         return Ok(());
                     }
-                    replacement.options.amount = remaining;
                     before_send = true;
-                    let placement = self.prepare(cx, replacement.options)?;
+                    // Fills since the pre-cancel check can still leave too little to re-place.
+                    let placement = self
+                        .prepare_replacement(cx, &replacement.options, remaining)
+                        .map_err(|reason| {
+                            format!(
+                                "{}: {reason}",
+                                safe_cex_engine::error::order_gone_text(
+                                    &replacement.old.symbol,
+                                    false
+                                )
+                            )
+                        })?;
                     self.trading
                         .jobs
                         .get_mut(&command)
@@ -1069,11 +1282,32 @@ impl Polymarket {
         request: Request,
         error: &str,
     ) {
+        if let Request::ReplaceBalance {
+            command,
+            replacement,
+            need,
+        } = request
+        {
+            self.replace_balance(cx, command, replacement, need, None);
+            return;
+        }
         let error = VenueError::new(error)
             .kind(ErrorKind::Network)
             .outcome(Outcome::Unknown);
         let placing = matches!(request, Request::Place { .. });
         let error = self.note_replacement_lost(request.command(), placing, error);
+        self.trading_finish(cx, request.command(), Err(error));
+    }
+    /// This write never left the host; what the job did before it still counts.
+    pub(crate) fn trading_unsent(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        error: VenueError,
+    ) {
+        let placing = matches!(request, Request::Place { .. });
+        let error =
+            self.note_replacement_lost(request.command(), placing, error.outcome(Outcome::NotSent));
         self.trading_finish(cx, request.command(), Err(error));
     }
     /// Normalize uncertainty before describing an amend whose cancel already landed.

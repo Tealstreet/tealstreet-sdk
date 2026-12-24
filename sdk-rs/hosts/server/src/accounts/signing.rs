@@ -15,7 +15,7 @@ pub(crate) struct AccountSigner {
     original: Option<safe_cex_engine::signing::Provider>,
     identities: Identities,
     link: Option<Arc<SignerLink>>,
-    resident: Mutex<Option<Arc<ResidentCopy>>>,
+    resident: LabelState<Option<Arc<ResidentCopy>>>,
     binding: Option<safe_cex_remote_signer::PublicBindingSource>,
 }
 // Engine handles retain dispatch access, never the account's erasure authority.
@@ -72,16 +72,84 @@ impl AccountSigner {
             original: provider,
             identities,
             link,
-            resident: Mutex::new(resident),
+            resident: LabelState::new(resident),
             binding,
         })
+    }
+    pub(super) fn label_version(&self) -> u64 {
+        self.resident.version()
+    }
+    pub(super) fn live_activity_delegated(&self) -> Option<bool> {
+        Some(self.resident.lock().ok()?.is_some())
+    }
+    #[cfg(test)]
+    pub(super) fn poison_label_state(&self) {
+        let _guard = self.resident.lock().unwrap();
+        panic!("poison signing mode for Live Activity test");
+    }
+    #[cfg(test)]
+    pub(super) fn clear_label_poison(&self) {
+        self.resident.clear_poison();
+    }
+    /// The authority a resident's command signs and sends under (TEAL-872). Each guard is a
+    /// signing lease taken under the signer lock while the resident key can still sign. Every
+    /// change of signer (`return_to_browser`) revokes that key under the same lock and refuses
+    /// `Busy` while a lease is held, so none lands between check and use. Once it returns,
+    /// nothing of the command is claimed or still signing (the native sign task keeps its
+    /// attempt's lease); a request claimed before may still reach the wire, as its transport
+    /// runs after the claim with no lease.
+    pub(crate) fn resident_authority(&self) -> Option<safe_cex_engine::CommandAuthority> {
+        // a poisoned lock cannot sign, as in `resident_available` (#4464 review F)
+        let resident = Arc::downgrade(self.resident.lock().ok()?.as_ref()?);
+        let state = Arc::downgrade(&self.state);
+        Some(Arc::new(move || {
+            let state = state.upgrade()?;
+            let mut held = state.lock().ok()?;
+            if !resident.upgrade()?.available() {
+                return None;
+            }
+            held.active += 1;
+            drop(held);
+            Some(Box::new(Lease(state)) as safe_cex_engine::AuthorityGuard)
+        }))
     }
     pub(super) fn resident(&self) -> Option<Arc<ResidentCopy>> {
         self.resident.lock().unwrap().clone()
     }
+    /// A resident key that can still sign: false once revoked or wiped, and on a poisoned lock.
+    pub(super) fn resident_available(&self) -> bool {
+        self.resident
+            .lock()
+            .ok()
+            .and_then(|resident| resident.clone())
+            .is_some_and(|resident| resident.available())
+    }
+    /// TEAL-835: holds the resident key for one resident Auto SL write, from before it is queued
+    /// until it settles. `return_to_browser` refuses Busy meanwhile, as for a signature in flight,
+    /// so the browser never signs it. None once the resident key cannot sign.
+    pub(super) fn hold_resident(&self) -> Option<Box<dyn std::any::Any>> {
+        let mut state = self.state.lock().ok()?;
+        let signs = self
+            .resident
+            .lock()
+            .ok()?
+            .as_ref()
+            .is_some_and(|resident| resident.available());
+        if !signs {
+            return None;
+        }
+        state.active += 1;
+        Some(Box::new(Lease(self.state.clone())))
+    }
     #[cfg(test)]
     pub(crate) fn set_test_resident(&self, resident: Arc<ResidentCopy>) {
         *self.resident.lock().unwrap() = Some(resident);
+    }
+    /// An in-flight signature, held until the returned guard drops.
+    #[cfg(test)]
+    pub(crate) fn hold_signing_for_test(&self) -> Box<dyn std::any::Any> {
+        self.state.lock().unwrap().active += 1;
+        Box::new(Lease(self.state.clone()))
     }
 
     pub(super) fn public_binding(
@@ -227,6 +295,36 @@ impl AccountSigner {
         state.aliases = Some(aliases);
         *owner = Some(resident);
         Ok(true)
+    }
+
+    /// The reverse of `upgrade_proven` (AGT-383): browser signing resumes on `socket` and
+    /// the resident key is erased, in one step under the state lock, so no signature
+    /// acquired afterwards reaches it. A signature in flight refuses transiently instead.
+    pub(super) fn return_to_browser(
+        &self,
+        socket: u64,
+        out: Outbox,
+    ) -> Result<(), ModeTransitionRefusal> {
+        use ModeTransitionRefusal::{Busy, Unavailable};
+        let mut state = self.state.lock().unwrap();
+        let mut owner = self.resident.lock().unwrap();
+        if owner.is_none() {
+            return Err(Unavailable);
+        }
+        if state.active != 0 {
+            return Err(Busy);
+        }
+        let original = self.original.clone().ok_or(Unavailable)?;
+        let link = self.link.as_ref().ok_or(Unavailable)?;
+        if !link.return_to_browser(socket, out) {
+            return Err(Unavailable);
+        }
+        state.provider = Some(original);
+        state.aliases = None;
+        if let Some(resident) = owner.take() {
+            resident.revoke();
+        }
+        Ok(())
     }
 }
 impl EngineSigner {
@@ -739,6 +837,7 @@ mod tests {
                     Arc::new(|_| true),
                     Some(("token".into(), u64::MAX)),
                     "acct",
+                    crate::envelope::AccountSigningMode::Cosigned,
                 );
                 registry.park("old-session".into(), "alice", vec![(account.clone(), 1)]);
                 assert!(link.absent_for().is_some());
@@ -763,6 +862,7 @@ mod tests {
                     Arc::new(|_| true),
                     Some(("token".into(), u64::MAX)),
                     "acct",
+                    crate::envelope::AccountSigningMode::Cosigned,
                 );
                 assert!(Arc::ptr_eq(
                     &registry.held("alice", "acct", 2).unwrap(),
@@ -812,24 +912,28 @@ mod registration_tests {
                     a_registration.outbox(),
                     Some(("token".into(), u64::MAX)),
                     "alias-A",
+                    crate::envelope::AccountSigningMode::Cosigned,
                 );
                 account.hold_registration(
                     2,
                     b_registration.outbox(),
                     Some(("token".into(), u64::MAX)),
                     "alias-B",
+                    crate::envelope::AccountSigningMode::Cosigned,
                 );
                 account.confirm_signing_mode(
                     1,
                     "alias-A",
                     AccountSigningMode::Cosigned,
                     a_registration.outbox(),
+                    a_registration.instance_id(),
                 );
                 account.confirm_signing_mode(
                     2,
                     "alias-B",
                     AccountSigningMode::Cosigned,
                     b_registration.outbox(),
+                    b_registration.instance_id(),
                 );
                 assert!(a_rx.try_recv().is_ok());
                 assert!(b_rx.try_recv().is_ok());
@@ -838,6 +942,7 @@ mod registration_tests {
                     pending.account("pending").outbox(),
                     Some(("token".into(), u64::MAX)),
                     "pending",
+                    crate::envelope::AccountSigningMode::Cosigned,
                 );
                 account
                     .signing

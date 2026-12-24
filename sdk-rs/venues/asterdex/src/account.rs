@@ -1,4 +1,5 @@
 //! Account reconciliation is split by state domain; failed or stale reads never clear it.
+use crate::request::nonce_refusal;
 use crate::sign::Query;
 use crate::{AsterDex, Pending};
 use safe_cex_engine::ControlFrame;
@@ -91,6 +92,18 @@ enum ModeLoad {
     Unrequested,
     Loading,
     Known,
+    SignatureRejected,
+}
+
+const SIGNATURE_REJECTED: &str = "Aster API key signature rejected: re-create the key (V3)";
+pub(crate) const V1_ROUTE_RETIRED: &str = "Aster no longer serves V1 API key order routes: create an Aster V3 API wallet key and update this account";
+
+fn signature_rejected(code: i64, message: &str) -> bool {
+    code == -1022
+        || code == -1000
+            && message
+                .trim()
+                .eq_ignore_ascii_case("Signature check failed")
 }
 
 impl AccountState {
@@ -135,18 +148,30 @@ pub enum Request {
         rows: SnapshotBuilder<String, Order>,
     },
 }
+impl Request {
+    fn is_orders(&self) -> bool {
+        matches!(self, Self::Orders { .. })
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OrderRow<'a> {
     #[serde(flatten, borrow)]
     pub row: OpenOrder<'a>,
-    #[serde(default = "new_status", borrow)]
-    pub status: Cow<'a, str>,
+    /// Absent from some rows; the store reads it as `NEW`, the cascade as no state.
+    /// An explicit `null` is malformed.
+    #[serde(default, deserialize_with = "present_status")]
+    pub status: Option<Cow<'a, str>>,
     #[serde(default)]
     pub time: f64,
     #[serde(default, borrow)]
     pub position_side: Option<Cow<'a, str>>,
+}
+fn present_status<'de, 'a, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Cow<'a, str>>, D::Error> {
+    String::deserialize(deserializer).map(|status| Some(Cow::Owned(status)))
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -157,9 +182,6 @@ struct ProtectionFlags {
     reduce_only: Option<bool>,
     #[serde(alias = "cp")]
     close_position: Option<bool>,
-}
-fn new_status<'a>() -> Cow<'a, str> {
-    Cow::Borrowed("NEW")
 }
 
 #[derive(Deserialize)]
@@ -328,6 +350,12 @@ fn trigger(kind: OrderType, text: Option<&str>) -> Option<StopTriggerType> {
         _ => None,
     }
 }
+/// `openOrders` without a symbol lists the whole account in one answer, stops included.
+const ORDERS_READ: safe_cex_engine::order_read_cover::OrderReadScope<'static> =
+    safe_cex_engine::order_read_cover::OrderReadScope::Account {
+        key: "openOrders",
+        account: &["openOrders"],
+    };
 pub(crate) fn order_from_wire(row: &OrderRow<'_>) -> Option<Order> {
     let o = &row.row;
     let kind = order_type(&o.kind)?;
@@ -341,7 +369,7 @@ pub(crate) fn order_from_wire(row: &OrderRow<'_>) -> Option<Order> {
     Some(Order {
         id: o.order_id.to_string(),
         parent_id: None,
-        status: status(&row.status)?,
+        status: status(row.status.as_deref().unwrap_or("NEW"))?,
         symbol: o.symbol.to_string(),
         kind,
         side: order_side(&o.side),
@@ -423,6 +451,9 @@ impl AsterDex {
         self.account.tick = Some(cx.set_poll_timer(3_000.0));
     }
     fn request_mode(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.mode == ModeLoad::SignatureRejected {
+            return;
+        }
         let path = self.path("positionSide/dual");
         self.signed(
             cx,
@@ -437,7 +468,10 @@ impl AsterDex {
     }
     /// Placements are refused until the startup position-mode read lands.
     pub(crate) fn position_mode_pending(&self) -> bool {
-        self.account.mode == ModeLoad::Loading
+        matches!(
+            self.account.mode,
+            ModeLoad::Loading | ModeLoad::SignatureRejected
+        )
     }
     fn remember_protection(
         &mut self,
@@ -673,6 +707,10 @@ impl AsterDex {
         );
     }
     pub(crate) fn mark_order_canceled(&mut self, cx: &mut Cx<'_, Pending>, id: &str) {
+        // Aster already reported it ended: nothing provisional for a revive to undo.
+        if self.account.terminal.contains_key(id) && !self.account.canceled_ids.contains_key(id) {
+            return;
+        }
         self.account.order_revision += 1;
         self.account.canceled_ids.insert(id.into(), cx.now);
         if cx
@@ -690,6 +728,27 @@ impl AsterDex {
                 .insert(id.into(), (cx.now, order.clone()));
             cx.store.upsert_order(order);
         }
+    }
+    /// An order this client marked cancelled that Aster later reports live: stream
+    /// frames and snapshots reach it again, and it shows open until they do. Returns
+    /// whether this client had marked it cancelled.
+    pub(crate) fn revive_order(&mut self, cx: &mut Cx<'_, Pending>, id: &str) -> bool {
+        if self.account.canceled_ids.remove(id).is_none() {
+            return false;
+        }
+        self.account.order_revision += 1;
+        self.account.terminal.remove(id);
+        if let Some(mut order) = cx
+            .store
+            .order(id)
+            .filter(|o| o.status == OrderStatus::Canceled)
+            .cloned()
+        {
+            order.status = OrderStatus::Open;
+            order.last_update = cx.now;
+            cx.store.upsert_order(order);
+        }
+        true
     }
     pub(crate) fn on_account_item(
         &mut self,
@@ -743,6 +802,7 @@ impl AsterDex {
                 }
             }
             Request::Positions { rows, settings, .. } => {
+                cx.store.invalidate_positions();
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase")]
                 struct Identity<'a> {
@@ -807,6 +867,9 @@ impl AsterDex {
                     },
                 ));
                 if amount == 0.0 {
+                    if parse_decimal(&r.notional) != Some(0.0) {
+                        rows.reject(None);
+                    }
                     return;
                 }
                 let values = [
@@ -866,22 +929,59 @@ impl AsterDex {
         request: Request,
         response: Result<Response<'_>, &str>,
     ) {
+        let nonce_error = self.account.read_error.clone().filter(|error| {
+            error.kind == Some(ErrorKind::Rejected)
+                && error.venue_code.as_deref() == Some("-1000")
+                && error.venue_message.as_deref().is_some_and(nonce_refusal)
+        });
+        let mut terminal_signature = nonce_error.is_some();
+        let mut signature_reported = false;
         let error = match &response {
-            Ok(r) => venue_error(r).map(|(code, m)| {
-                // Aster's whitelist refusal does not always carry a key code; its words do.
-                if matches!(code, -2014 | -2015)
-                    || safe_cex_engine::error::ip_whitelist_text(&m, None)
-                        .is_some_and(|(_, named)| named)
-                {
-                    cx.startup_read_refused(
-                        &safe_cex_engine::VenueError::new(m.clone())
-                            .kind(safe_cex_engine::ErrorKind::AuthInvalid)
-                            .venue_code(code.to_string())
-                            .venue_message(m.clone()),
-                    );
+            Ok(r) => match venue_error(r) {
+                Some((code, m)) => {
+                    if signature_rejected(code, &m) {
+                        terminal_signature = true;
+                        match &request {
+                            Request::ListenKey { .. } | Request::Keepalive { .. } => {}
+                            _ => {
+                                signature_reported = cx.startup_read_refused(
+                                    &VenueError::new(SIGNATURE_REJECTED)
+                                        .kind(ErrorKind::AuthInvalid)
+                                        .venue_code(code.to_string())
+                                        .venue_message(m),
+                                );
+                            }
+                        }
+                        Some(SIGNATURE_REJECTED.into())
+                    } else {
+                        // Aster removed only its V1 order routes (HTML 404, no envelope): the
+                        // orders read can never load, so end startup with the cause. V1 balance,
+                        // position and settings routes still serve, so their 404s keep retrying.
+                        let retired = code == 0
+                            && r.status == 404
+                            && self.version == crate::sign::Version::V1
+                            && request.is_orders();
+                        // Aster's whitelist refusal does not always carry a key code; its words do.
+                        if retired
+                            || matches!(code, -2014 | -2015)
+                            || safe_cex_engine::error::ip_whitelist_text(&m, None)
+                                .is_some_and(|(_, named)| named)
+                        {
+                            cx.startup_read_refused(&if retired {
+                                safe_cex_engine::VenueError::new(V1_ROUTE_RETIRED)
+                                    .kind(safe_cex_engine::ErrorKind::AuthInvalid)
+                            } else {
+                                safe_cex_engine::VenueError::new(m.clone())
+                                    .kind(safe_cex_engine::ErrorKind::AuthInvalid)
+                                    .venue_code(code.to_string())
+                                    .venue_message(m.clone())
+                            });
+                        }
+                        Some(m)
+                    }
                 }
-                m
-            }),
+                None => None,
+            },
             Err(e) => Some((*e).into()),
         };
         let body = response.as_ref().map_or("", |r| r.body);
@@ -987,7 +1087,9 @@ impl AsterDex {
                 }
             }
             Request::Mode { version } => {
-                if version != self.account.mode_version {
+                if version != self.account.mode_version
+                    || self.account.mode == ModeLoad::SignatureRejected
+                {
                     return;
                 }
                 if valid
@@ -996,6 +1098,20 @@ impl AsterDex {
                 {
                     cx.store.set_hedged(value);
                     self.mode_known(cx);
+                } else if terminal_signature {
+                    self.account.mode = ModeLoad::SignatureRejected;
+                    if let Some(timer) = self.account.mode_timer.take() {
+                        cx.clear_timer(timer);
+                    }
+                    if !signature_reported {
+                        cx.notice_error(
+                            Level::Error,
+                            code::REQUEST_FAILED,
+                            &nonce_error.unwrap_or_else(|| {
+                                VenueError::new(SIGNATURE_REJECTED).kind(ErrorKind::AuthInvalid)
+                            }),
+                        );
+                    }
                 } else {
                     let delay = cx.jittered(
                         Backoff::new(1_000.0, 5, f64::INFINITY).delay(self.account.mode_failures),
@@ -1004,7 +1120,7 @@ impl AsterDex {
                     let reason = error.as_deref().unwrap_or("unrecognized dualSidePosition");
                     cx.retried_failure("asterdex.account:778",
                         format!(
-                            "Aster position mode read failed ({reason}); order placement is held until it loads, retrying in {:.1}s",
+                            "Aster’s position mode couldn’t be loaded ({reason}); trying again in {:.1}s. Orders will be available once it loads.",
                             delay / 1_000.0
                         ));
                     if self.account.mode_timer.is_none() {
@@ -1075,6 +1191,7 @@ impl AsterDex {
                     // A skipped row cannot prove its leg flat; keep what the store knows.
                     let rows = rows.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                     cx.store.set_positions(rows);
+                    cx.store.reconcile_positions(!rejected);
                     for (symbol, setting) in settings {
                         cx.store.update_setting(&symbol, |s| *s = setting);
                     }
@@ -1116,9 +1233,35 @@ impl AsterDex {
                         if self.account.orders_timer.is_none() {
                             self.account.orders_timer = Some(cx.set_timer(1_000.0));
                         }
+                    } else if !cx
+                        .orders_read_refusals(ORDERS_READ, |_| true, rows.rows())
+                        .is_some_and(|refused| refused.is_empty())
+                    {
+                        // A row changed after this read went out: read again rather than
+                        // apply native order state for half a list.
+                        if self.account.orders_timer.is_none() {
+                            self.account.orders_timer = Some(cx.set_timer(1_000.0));
+                        }
                     } else {
                         // Only a clean snapshot can prove an uncertain placement absent.
                         let unproven = rows.unproven().to_vec();
+                        // Aster still lists an order this client holds as ended, so the list and
+                        // the store disagree about that market and neither proves its absences.
+                        let mut cover_unproven = unproven.clone();
+                        // The cover never speaks for a market this client does not carry.
+                        cover_unproven.retain(|symbol| {
+                            symbol.is_empty() || cx.store.market(symbol).is_some()
+                        });
+                        cover_unproven.extend(
+                            rows.rows()
+                                .iter()
+                                .filter(|order| {
+                                    order.status == OrderStatus::Open
+                                        && (self.account.canceled_ids.contains_key(&order.id)
+                                            || self.account.terminal.contains_key(&order.id))
+                                })
+                                .map(|order| order.symbol.clone()),
+                        );
                         let mut rows =
                             rows.commit(cx.store.orders().iter().cloned(), |o| o.id.clone());
                         self.account
@@ -1161,7 +1304,8 @@ impl AsterDex {
                             rows.iter()
                                 .any(|o| &o.id == id && o.status == OrderStatus::Open)
                         });
-                        cx.store.set_orders(rows);
+                        let _ = cx.commit_orders_read(ORDERS_READ, |_| true, rows, &cover_unproven);
+                        cx.store.set_orders_loaded();
                         cx.orders_reconciled_except(&unproven, u64::MAX);
                     }
                 }
@@ -1171,11 +1315,16 @@ impl AsterDex {
             }
         }
         if let Some(error) = error {
-            cx.notice(
-                Level::Warn,
-                code::REQUEST_FAILED,
-                format!("Aster account read: {error}"),
-            );
+            if let Some(mut typed) = self.account.read_error.clone() {
+                typed.message = format!("Aster account read: {error}");
+                cx.notice_error(Level::Warn, code::REQUEST_FAILED, &typed);
+            } else {
+                cx.notice(
+                    Level::Warn,
+                    code::REQUEST_FAILED,
+                    format!("Aster account read: {error}"),
+                );
+            }
         }
     }
     fn mode_known(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -1391,6 +1540,8 @@ impl AsterDex {
                 self.on_legacy_balance(cx, text);
             }
             Some("ACCOUNT_UPDATE") => {
+                cx.store.invalidate_positions();
+                self.account.position_version += 1;
                 cx.record_socket_topic(&["private"]);
                 self.on_account_event(cx, text);
             }
@@ -1445,9 +1596,11 @@ impl AsterDex {
         }
         let head = serde_json::from_str::<TradeHead>(text).ok();
         let position_side = head.as_ref().and_then(|h| hedge_side(h.o.ps.as_deref()));
+        // A non-trade update carries `t = 0`; it is no execution identity.
         let execution = head
             .and_then(|h| h.o.t)
-            .or_else(|| serde_json::from_str::<TradeIdentity>(text).ok()?.t);
+            .or_else(|| serde_json::from_str::<TradeIdentity>(text).ok()?.t)
+            .filter(|t| *t > 0);
         let fill = matches!(o.status.as_ref(), "PARTIALLY_FILLED" | "FILLED")
             .then(|| {
                 let qty =
@@ -1474,7 +1627,7 @@ impl AsterDex {
                     }
                 }
                 cx.fill(Fill {
-                    id: None,
+                    id: Some(execution.to_string()),
                     order_id: id.clone(),
                     symbol: o.s.to_string(),
                     side: order_side(&o.side),
@@ -1601,6 +1754,7 @@ impl AsterDex {
                 stop_price: o.sp.clone(),
                 orig_qty: o.q.clone(),
                 executed_qty: o.z.clone(),
+                status: None,
                 reduce_only: o.reduce_only,
                 close_position: o.close_position,
                 working_type: o.wt.clone(),
@@ -1616,6 +1770,8 @@ impl AsterDex {
             cx.store.upsert_order(order.clone());
         }
         if status != OrderStatus::Open {
+            // Aster's own terminal frame supersedes this client's provisional cancel.
+            self.account.canceled_ids.remove(&id);
             self.account.terminal.insert(id.clone(), (cx.now, order));
         }
         if let Some(t) = self.account.orders_timer.take() {

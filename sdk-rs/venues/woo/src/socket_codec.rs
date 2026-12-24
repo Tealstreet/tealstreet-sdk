@@ -47,6 +47,8 @@ struct AuthMessage {
     message: Option<AuthValue>,
 }
 
+const UNCLASSIFIED: &str = "unclassified auth refusal";
+
 fn auth_refusal(reply: AuthReply, frame: &str) -> VenueError {
     let code = reply.code.as_ref().and_then(AuthValue::integer);
     // https://docs.woox.io/#error-codes: -1002 covers several causes, not specifically IP.
@@ -62,7 +64,13 @@ fn auth_refusal(reply: AuthReply, frame: &str) -> VenueError {
         }) => {
             "invalid signature"
         }
-        _ => "unclassified auth refusal",
+        _ if serde_json::from_str::<AuthMessage>(frame).is_ok_and(|reply| {
+            matches!(reply.message, Some(AuthValue::Text(message)) if message == "timestamp invalid")
+        }) =>
+        {
+            "timestamp rejected (check this device's clock)"
+        }
+        _ => UNCLASSIFIED,
     };
     let mut message = "WOO X private websocket authentication failed".to_owned();
     if let Some(code) = code {
@@ -357,16 +365,33 @@ impl Woo {
             LifecycleEvent::Authenticated { epoch, first: true } => {
                 cx.send_after_socket_interests(epoch.feed(), r#"{"event":"ping"}"#.into())?;
             }
-            LifecycleEvent::AuthFailure { evidence, .. } => match evidence {
-                AuthEvidence::Rejected(error) => {
-                    cx.notice_error(Level::Error, code::AUTH_REJECTED, &error)
+            LifecycleEvent::AuthFailure { evidence, .. } => {
+                let unclassified = match evidence {
+                    AuthEvidence::Rejected(error) => {
+                        cx.notice_error(Level::Error, code::AUTH_REJECTED, &error);
+                        error.message.ends_with(UNCLASSIFIED)
+                    }
+                    _ => {
+                        cx.notice(
+                            Level::Error,
+                            code::AUTH_REJECTED,
+                            "WOO X private websocket authentication failed",
+                        );
+                        true
+                    }
+                };
+                // A refusal no closed reason covers is likely ours or a WOO change, not
+                // the user's key: report it once, closed fields only (TEAL-192).
+                if unclassified && !self.account.unclassified_auth_reported {
+                    self.account.unclassified_auth_reported = true;
+                    cx.event(
+                        Level::Error,
+                        code::STREAM_UNAVAILABLE,
+                        "WOO X refused private stream authentication for an unrecognized reason; live order updates are unavailable",
+                        vec![("kind", "internal".into()), ("venue", "woo".into())],
+                    );
                 }
-                _ => cx.notice(
-                    Level::Error,
-                    code::AUTH_REJECTED,
-                    "WOO X private websocket authentication failed",
-                ),
-            },
+            }
             LifecycleEvent::Retired { epoch, .. } => {
                 if self.private_feed(epoch.feed())? {
                     self.account_close(cx, epoch.socket());

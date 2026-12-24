@@ -141,6 +141,84 @@ fn failure(h: &Harness, id: u32) -> (Option<ErrorKind>, Option<Outcome>) {
 const PLAIN: [Variant; 2] = [Variant::Linear, Variant::Inverse];
 
 #[test]
+fn completeness_unreadable_first_snapshot_never_proves_flat() {
+    let mut h = Harness::started(options(Variant::Linear));
+    catalogue(&mut h, false);
+    hyro_or_plain_snapshot(&mut h, &sized("BTCUSDT", "unreadable"));
+    assert!(h.engine.store().loaded().positions);
+    assert!(h.engine.store().positions().is_empty());
+    assert!(!h.engine.store().positions_complete());
+    read(&mut h, 300);
+    answer_all(&mut h, POSITIONS, EMPTY);
+    assert!(h.engine.store().positions_complete());
+    assert!(matches!(h.result(300), Some(Ok(answer)) if answer == FLAT_ANSWER));
+    let socket = h.socket("/v5/private").unwrap();
+    h.event(Event::WsOpened { socket });
+    h.message(
+        "/v5/private",
+        r#"{"topic":"position","data":[{"symbol":"BTCUSDT","size":{}}]}"#,
+    );
+    assert!(
+        !h.engine.store().positions_complete(),
+        "a rejected stream row revokes a clean census"
+    );
+}
+
+#[test]
+fn completeness_review_inactive_notification_fences_an_older_census() {
+    let (mut h, symbol) = ready(Variant::Linear);
+    assert!(h.engine.store().positions_complete());
+    read(&mut h, 303);
+    h.message("/v5/private", &format!(r#"{{"topic":"position","data":[{{"symbol":"{symbol}","positionIdx":0,"side":"Buy","size":"1","positionValue":"51000","positionStatus":"Inactive"}}]}}"#));
+    assert!(!h.engine.store().positions_complete());
+    answer_all(&mut h, POSITIONS, EMPTY);
+    assert!(!h.engine.store().positions_complete());
+    read(&mut h, 304);
+    answer_all(&mut h, POSITIONS, EMPTY);
+    assert!(h.engine.store().positions_complete());
+}
+
+#[test]
+fn completeness_review_foreign_zero_requires_a_known_zero_value() {
+    let (mut h, _) = ready(Variant::Linear);
+    read(&mut h, 305);
+    let unknown_value = foreign_row("0").replace(r#","positionValue":"0""#, "");
+    answer_all(&mut h, POSITIONS, &unknown_value);
+    assert!(!h.engine.store().positions_complete());
+    assert!(matches!(h.result(305), Some(Ok(answer)) if answer.contains("BTC-27JUN25-100000-C")));
+}
+
+#[test]
+fn completeness_zero_size_with_notional_survives_snapshot_and_stream() {
+    for stream in [false, true] {
+        let (mut h, symbol) = ready(Variant::Linear);
+        if stream {
+            h.message("/v5/private", &format!(
+                r#"{{"topic":"position","data":[{{"symbol":"{symbol}","positionIdx":0,"side":"Buy","size":"0","entryPrice":"50000","markPrice":"51000","positionValue":"51000","leverage":"10","unrealisedPnl":"0","positionIM":"0"}}]}}"#
+            ));
+        } else {
+            read(&mut h, 301);
+            answer_all(&mut h, POSITIONS, &sized(symbol, "0"));
+        }
+        let row = h
+            .engine
+            .store()
+            .positions()
+            .iter()
+            .find(|p| p.symbol == symbol)
+            .expect("nonzero positionValue must survive zero size");
+        assert_eq!(row.contracts, 0.0);
+        assert_eq!(row.notional, 51000.0);
+        if !stream {
+            assert!(
+                matches!(h.result(301), Some(Err(_))),
+                "unknown exposure cannot be a flat read answer"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_read_issued_after_the_command_commits_then_it_succeeds() {
     for variant in PLAIN {
         let (mut h, symbol) = ready(variant);
@@ -392,9 +470,18 @@ fn spot_and_a_public_engine_send_nothing() {
     assert!(!h.has_request(POSITIONS));
 }
 
+/// A closed row: zero size and zero native value (`sized` keeps its value).
+fn closed(symbol: &str) -> String {
+    sized(symbol, "0").replace(r#""positionValue":"51000""#, r#""positionValue":"0""#)
+}
+
 fn foreign_row(size: &str) -> String {
-    sized("BTC-27JUN25-100000-C", size)
-        .replace("\"positionIdx\"", "\"category\":\"option\",\"positionIdx\"")
+    let row = if size == "0" {
+        closed("BTC-27JUN25-100000-C")
+    } else {
+        sized("BTC-27JUN25-100000-C", size)
+    };
+    row.replace("\"positionIdx\"", "\"category\":\"option\",\"positionIdx\"")
 }
 
 #[test]
@@ -419,6 +506,21 @@ fn an_owned_row_this_product_cannot_hold_is_named_and_a_flat_one_is_not() {
             Some(&Ok(FLAT_ANSWER.to_owned())),
             "{variant:?}"
         );
+
+        // Zero size beside a nonzero native value is unproven exposure, not flat.
+        let valued = sized("BTC-27JUN25-100000-C", "0")
+            .replace("\"positionIdx\"", "\"category\":\"option\",\"positionIdx\"");
+        let (mut h, _) = ready(variant);
+        read(&mut h, 72);
+        answer_all(&mut h, POSITIONS, &valued);
+        assert_eq!(
+            h.result(72),
+            Some(&Ok(
+                r#"{"skipped":["BTC-27JUN25-100000-C"],"open":[]}"#.to_owned()
+            )),
+            "{variant:?}"
+        );
+        assert!(!h.engine.store().positions_complete());
     }
 }
 
@@ -431,7 +533,12 @@ fn hyro_names_an_owned_row_outside_its_usdt_catalogue_only_on_the_snapshot() {
         let (mut h, _) = ready(Variant::Hyrotrader);
         read(&mut h, 72);
         answer_all(&mut h, "/v5/order/realtime", EMPTY);
-        answer_all(&mut h, POSITIONS, &sized("BTCUSDC", size));
+        let row = if size == "0" {
+            closed("BTCUSDC")
+        } else {
+            sized("BTCUSDC", size)
+        };
+        answer_all(&mut h, POSITIONS, &row);
         assert_eq!(h.result(72), None, "the wallet leg is out");
         answer_all(&mut h, "/v5/account/wallet-balance", WALLET);
         assert_eq!(h.result(72), Some(&Ok(body.to_owned())), "size {size}");

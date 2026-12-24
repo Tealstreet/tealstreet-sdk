@@ -5,10 +5,18 @@ use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementResult, WritePl
 pub(super) struct Journals {
     plan: WritePlan,
     next: usize,
+    markets: HashMap<String, String>,
 }
 
+/// A cascade's reads and leg cancels are reported through its notes, not rows.
 fn count(call: &Call) -> usize {
     match call {
+        Call::Read { .. }
+        | Call::Reprove { .. }
+        | Call::Cancel {
+            link: Some(cascade::Link::Leg(..)),
+            ..
+        } => 0,
         Call::Replace { .. } => 2,
         Call::Cancel { ids, .. } => ids.len().max(1),
         _ => 1,
@@ -29,6 +37,7 @@ fn elements(step: &Step, start: usize) -> Vec<Element> {
             } else {
                 client.clone()
             },
+            role: step.role,
         })
         .collect()
 }
@@ -108,6 +117,8 @@ fn results(
             vec![applied(AppliedEffect::Settings, None, Some(symbol.clone()))]
         }
         (Call::Mode { .. }, Ok(_)) => vec![applied(AppliedEffect::Settings, None, None)],
+        // Reads have no rows (`count`), so `settle` never asks for them.
+        (Call::Read { .. } | Call::Reprove { .. }, Ok(_)) => Vec::new(),
         (Call::Place, Ok(ids)) => vec![ElementResult::Placed {
             order_ids: ids.clone(),
         }],
@@ -127,6 +138,16 @@ impl Journals {
         Self {
             plan: WritePlan::new(rows),
             next: 0,
+            markets: steps
+                .iter()
+                .filter(|step| matches!(step.call, Call::Place))
+                .filter_map(|step| {
+                    Some((
+                        step.params.text_value("clientOrderId")?.to_owned(),
+                        step.params.text_value("symbol")?.to_owned(),
+                    ))
+                })
+                .collect(),
         }
     }
 
@@ -137,25 +158,15 @@ impl Journals {
         start
     }
 
-    pub(super) fn restore(&mut self, step: &Step) {
-        let rows = self.plan.outcomes();
-        let mut all = rows
-            .iter()
-            .map(|row| row.element.clone())
-            .collect::<Vec<_>>();
-        all.extend(elements(step, all.len()));
-        self.plan = WritePlan::new(all);
-        for row in rows {
-            let _ = self.plan.record(row.element.index, row.result);
-        }
-    }
-
     pub(super) fn settle(
         &mut self,
         request: &Request,
         result: &Result<Vec<String>, VenueError>,
         canceled: bool,
     ) {
+        if count(&request.call) == 0 {
+            return;
+        }
         for (offset, result) in results(&request.call, result, canceled)
             .into_iter()
             .enumerate()
@@ -176,10 +187,55 @@ impl Journals {
         self.plan.attach(error)
     }
 
+    /// A placement with this client ID was sent and its outcome isn't proven yet.
+    pub(super) fn unresolved(&self, client: &str) -> bool {
+        self.plan.outcomes().iter().any(|row| {
+            row.element.client_order_id.as_deref() == Some(client)
+                && matches!(row.result, ElementResult::Unknown { .. })
+        })
+    }
+
+    pub(super) fn market(&self, client: &str) -> Option<&str> {
+        self.markets.get(client).map(String::as_str)
+    }
+
+    pub(super) fn unresolved_clients(&self) -> impl Iterator<Item = String> {
+        self.plan.outcomes().into_iter().filter_map(|row| {
+            matches!(row.result, ElementResult::Unknown { .. })
+                .then_some(row.element.client_order_id)
+                .flatten()
+        })
+    }
+
+    /// Some call was sent and its outcome isn't proven yet.
+    pub(super) fn any_unresolved(&self) -> bool {
+        self.plan
+            .outcomes()
+            .iter()
+            .any(|row| matches!(row.result, ElementResult::Unknown { .. }))
+    }
+
     pub(super) fn placed_count(&self, end: usize) -> usize {
         self.plan.outcomes().into_iter().take(end).filter(|row| {
             matches!(&row.result, ElementResult::Placed { order_ids } if !order_ids.is_empty())
         }).count()
+    }
+
+    /// This journal with `steps`, not yet begun, recorded as never sent.
+    pub(super) fn with_unsent(&self, steps: &[&Step], error: &VenueError) -> WritePlan {
+        let outcomes = self.plan.outcomes();
+        let mut plan = WritePlan::new(outcomes.iter().map(|row| row.element.clone()).collect());
+        for (index, row) in outcomes.into_iter().enumerate() {
+            let _ = plan.record(index, row.result);
+        }
+        let mut next = self.next;
+        for step in steps {
+            for index in next..next + count(&step.call) {
+                let _ = plan.record(index, failed(error));
+            }
+            next += count(&step.call);
+        }
+        plan
     }
 
     pub(super) fn evidence(

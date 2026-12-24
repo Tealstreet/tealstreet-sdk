@@ -5,6 +5,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 
 import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
 import { LOADED_FLAG } from '@tealstreet/safe-cex-wasm/wire';
+import { CandleCache } from '../../candleCache/CandleCache';
+import { enforcesReduceOnly } from '../../exchanges/base';
 import { RustEngineExchange } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
 import { OrderSide, OrderType } from '../../types';
@@ -118,6 +120,34 @@ it('enforces finite command numbers and history bounds from the record', async (
   expect(command).not.toHaveBeenCalled();
 });
 
+it.each([
+  { name: 'coinbase', finiteCommandNumbers: true },
+  { name: 'hyperliquid', finiteCommandNumbers: false },
+] as const)('lets the record decide a non-finite CandleCache window: %j', async ({ name, finiteCommandNumbers }) => {
+  const { exchange, command } = make(name, { finiteCommandNumbers });
+  const read = new CandleCache().fetchWithExchange({
+    exchange,
+    symbol: 'BTCUSDT',
+    useWorker: false,
+    cacheKey: `${name}-BTCUSDT-1m`,
+    interval: '1m',
+    fromMs: NaN,
+    toMs: 1_700_000_060_000,
+    limit: 2,
+    usePersistentBackend: false,
+  });
+  if (finiteCommandNumbers) await expect(read).rejects.toThrow('command numbers must be finite');
+  else await expect(read).resolves.toEqual([]);
+  expect(command).not.toHaveBeenCalled();
+});
+
+it('reads a zero candle bound as unset rather than an inverted window', async () => {
+  const { exchange, command } = make('binance', {});
+  await exchange.fetchOHLCV({ symbol: 'BTCUSDT', interval: '1m', from: 1_700_000_000_000, to: 0 });
+  expect(command).toHaveBeenCalledOnce();
+  expect(command.mock.calls[0]?.[0]).toMatchObject({ op: 'fetchCandles' });
+});
+
 it('uses execution-control and client-slippage policies independently of the venue name', async () => {
   const refused = make('bybit', { bybitExecutionControls: false });
   const controlledOrder = { ...order, bybitBbo: {} };
@@ -153,6 +183,7 @@ it.each([true, false])('preserves the complete authoritative capability record w
     nukeAccountCancel: enabled,
     symbolCancelMissesUnseen: enabled,
     orderReadCovers: enabled,
+    enforcesReduceOnly: enabled,
     finiteHistoryBounds: enabled,
   });
   for (const [key, value] of Object.entries(exchange.engineCapabilities!)) {
@@ -166,5 +197,18 @@ it('keeps native policy unknown before a record arrives and retains the base met
   expect(exchange.engineCapabilities).toBeUndefined();
   expect(exchange.capabilities).not.toHaveProperty('orderHistoryNeedsSymbol');
   expect(exchange.capabilities).toHaveProperty('startup', true);
-  expect(exchange.capabilities).toMatchObject({ optionChain: false, optionExpiries: false, accountGreeks: false });
+  expect(exchange.capabilities).toMatchObject({ optionChain: false, optionChains: false, accountGreeks: false });
+});
+
+it('reads venue reduce-only enforcement as false until a record says otherwise (TEAL-486)', () => {
+  const unloaded = new RustEngineExchange('bybit', { key: 'fixture', secret: 'fixture' }, new FrameStore());
+  running.push(unloaded);
+  expect(enforcesReduceOnly(unloaded.capabilities)).toBe(false);
+  expect(enforcesReduceOnly(undefined)).toBe(false);
+  expect(unloaded.capabilities.reduceOnlyMarket).toBeUndefined();
+  expect(make('bybit', { reduceOnlyMarket: true }).exchange.capabilities.reduceOnlyMarket).toBe(true);
+  // An older engine's record has no such flag.
+  expect(enforcesReduceOnly({ orderReadCovers: true })).toBe(false);
+  expect(enforcesReduceOnly(make('bybit', { enforcesReduceOnly: false }).exchange.capabilities)).toBe(false);
+  expect(enforcesReduceOnly(make('bybit', { enforcesReduceOnly: true }).exchange.capabilities)).toBe(true);
 });

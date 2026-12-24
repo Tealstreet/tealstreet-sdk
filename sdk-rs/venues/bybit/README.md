@@ -41,21 +41,63 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
 - Cross margin and one-way positions only. Isolated/hedged mode changes return
   typed `unsupported` / `notSent` errors before any network write; selecting the
   already-supported modes is a local success.
+- Hyro requests carry no `X-Referer`. That header is Bybit's broker
+  attribution, and Hyro's CORS allowlist (Content-Type plus the four `X-BAPI-*`
+  headers, checked 2026-11-28) omits it, so a browser refused every Hyro REST
+  call that carried it (TEAL-22). Bybit aliases keep it on public and signed
+  requests alike.
 - Signed writes use exact JSON bytes and `Content-Type: application/json`.
   Conditional `triggerDirection` is a JSON number. Bybit variants retain their
   existing wire representation.
 - Public subscribe/unsubscribe frames contain at most 10 topics per request.
-  This is a request batching limit, not certification of unlimited topics on one
-  physical simulator connection; confirm the deployed simulator's connection cap
-  with Hyro before a large beta workload.
+- One public connection holds at most 32 topics: the simulator refuses the
+  subscribe that crosses it, and every one after it (live 2026-11-28,
+  TEAL-20): `at most 32 topics per connection`. The desired set is capped at 32:
+  books, klines and trades newest-opened first, each book or kline with its own
+  symbol's ticker beside it, so opening one more evicts the oldest stream and
+  never the one just opened. A book resubscribing after a sequence gap keeps
+  its ticker and its held slot, so the gap sends only that book's unsubscribe
+  and subscribe. Tickers for other symbols in use (position or order), then
+  idle markets, fill the rest. What is left out is reported once as an Info
+  notice rather than a warning.
 - Flat position clears can omit side/leverage. Live positions still require a
   valid side and positive leverage, and accept `entryPrice` when `avgPrice` is
   absent/empty. Flat rows with missing, empty or nonpositive leverage retain the
   known position/setting leverage, defaulting to 1 when unknown, so unchanged
   leverage requests remain local. Supplied non-finite numbers still refuse.
+- Untriggered stops and position stops report `"price":""` (Bybit sends
+  `"0"`), without `triggerDirection`, `closeOnTrigger` or `cumExecValue`. On a
+  live row an empty or absent price is admitted only beside a positive trigger,
+  which prices the order, and never on a stop-limit, which executes at its own
+  price; a present non-numeric price still refuses the snapshot. A live Hyro stop, take-profit or conditional mapped at price zero is
+  refused too: a refused protective edit puts the stop back at that price, and
+  `stopLoss:"0"` would clear the position's protection. Rows that are not
+  resting (terminal, Triggered, PendingCancel) are never edited and need
+  neither; one with no price keeps the stored order's price, or zero. Before this, one such row made the whole orders snapshot malformed and
+  froze every write (TEAL-21).
 - A native `110001` cancel answer satisfies the cancellation intent without a
   resend. Existing fresh-read, fill-retention and unknown-outcome protections
   remain authoritative; it does not invent a cancellation or fill event.
+- `CancelOrdersWithSymbols` cancels an id the store holds no row for only when
+  the command carries `own_orders`: the chaser or a TWAP naming an order it placed,
+  so the symbol is proven. Any other caller's rowless id is refused NotSent before
+  sending (TEAL-25), since `110001` on a wrong symbol would satisfy the cancel while
+  the order rests on its real one. A listed row's own symbol routes its cancel.
+- A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or
+  a page engine's later source snapshot) is cancelled from that kept copy, by its
+  own symbol, in `CancelOrders` and `CancelOrdersWithSymbols` alike (AGT-394,
+  TEAL-289). An accepted cancel or a `110001`/`170213` answer ends the copy, and
+  the kept copies of its attached `<id>__stop_loss` / `<id>__take_profit` legs
+  that name it as parent; an Unknown answer keeps them all and is never resent.
+  `110001` still leaves listed rows for the order read, since it may be a fill.
+  Unknown includes a parseable HTTP 5xx body with a `110001`/`170213` row: the
+  [error codes](https://bybit-exchange.github.io/docs/v5/error) and
+  [batch cancel contract](https://bybit-exchange.github.io/docs/v5/order/batch-cancel)
+  give no guarantee that an absence code overrides a server error (TEAL-300).
+  An id with no row or kept copy is refused NotSent unless
+  `CancelOrdersWithSymbols` carries `own_orders`, and is otherwise never guessed
+  onto a symbol: "Open orders are still loading" while the store's orders are
+  unloaded, otherwise "isn’t among your open orders".
 - Protective-edit proof pages can contain ordinary orders without a trigger
   source. The edited/cancelled stop still requires its exact known `triggerBy`;
   missing/changed target evidence fails the proof. A live or executed old stop
@@ -65,15 +107,176 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
   and REST snapshots. A timeout/transport failure is not proof of a rejected
   order; retain the existing identity-based reconciliation before retrying.
 
+## Unknown public topics
+
+A public `success:false` frame whose `ret_msg` reads `handler not found, topic:<topic>`
+(an expired dated contract's ticker still in the catalogue, TEALSTREET-NEXT-EW1)
+retires each named topic the feed currently wants: it is unsubscribed, not
+replayed on that category's reconnects, and reported once as a warning. The warning
+uses a stable message across symbols, with native text in `venueMessage` and the
+operation in `op`, so unavailable topics group together. A repeat
+refusal of a retired topic is not reported. A refusal naming no wanted topic stays
+an error.
+
+A retired topic lasts as long as the catalogue keeps its market. When a completed
+market refresh drops the market, its retired topics go with it, so a later
+refresh that lists it again (a relisted perpetual) subscribes afresh. While it
+stays listed, its retired topics stay retired rather than being refused again on
+each refresh. The retired set is therefore bounded by the current catalogue's
+topics. An open book, chart or trades view on a market the catalogue no longer
+lists is never subscribed: it waits, unsubscribed, until a refresh lists the
+market again, so a dropped contract is never refused once per refresh.
+
+Before publishing a catalogue or synchronizing public interests (including after
+sleep/reconnect), native derivative `deliveryTime` expiry removes delivered dated
+futures from the market and ticker tables and cached ticker seeds. A delivered
+option instead goes inactive in its market slot (see Option listing below) and
+leaves the listed catalogue, so it no longer streams.
+Open book, candle and trade views therefore cannot restore those subscriptions.
+A stale refresh still listing the delivered row cannot reintroduce or reactivate it. Expiry uses
+the existing calibrated protocol clock; no polling or additional requests are added.
+Contracts without usable native expiry keep the unknown-topic retirement behavior
+above. Perpetuals and contracts whose delivery time is still ahead keep streaming.
+
+## Option listing (TEAL-425)
+
+With options enabled, the option listing refreshes while the account runs, with no
+restart of the account or the shared public feed:
+
+- at startup; two minutes after the next listed expiry; at most an hour after the
+  last listing; and when `fetchOptionChain` opens a chain on a listing older than a
+  minute (at most once a minute while listings keep failing). The schedule uses
+  the calibrated protocol clock for expiries.
+- It walks only `category=option`, as a background read. Perp, spot and inverse rows,
+  their metadata and the explicit `refreshMarkets` contract are untouched, so a
+  `Shared` public-feed account runs it too; `refreshMarkets` still refuses there.
+  A frame-fed engine (the page engine that signs LOCAL and COSIGNED writes) keeps
+  its own market rows from its own instrument read, so it runs it as well.
+- A scheduled refresh that finds a `refreshMarkets` walk in flight retries a minute
+  later; that walk re-arms the schedule when it commits.
+- A walk that expires before HTTP preparation finishes releases its context;
+  option discovery retries a minute later, including after a retired full refresh.
+  Expiry removes public interests before the listing completes, even if it fails.
+- Each listed option turns inactive at its own expiry on a separate wake that sends
+  no request, so a failed listing's one-minute retry never delays it.
+- An option-only walk leaves delivered dated futures in place: they leave on the
+  interest syncs and reconnects above, as before, because removing a non-option
+  row would close every shared-feed client on the option schedule.
+- Rows merge in place (`safe_cex_engine::option_listing`): a listed row keeps its
+  slot, a new one appends, and a row the listing dropped, or whose expiry passed,
+  stays inactive with its terms, so positions, orders and history keep resolving
+  it. Slots are never reused in a session. Chain listings skip inactive rows,
+  including when a ticker response still contains an expired symbol.
+- An empty or failed listing changes nothing and retries a minute later; `refreshMarkets`
+  likewise refuses an empty option listing once the session has listed any option,
+  even an already expired one, rather than expire every option. A catalogue with
+  options but no other rows still lists options. A
+  `refreshMarkets` arriving mid-walk supersedes it and lists every category.
+
+## Balance between wallet events
+
+Bybit's `wallet` and `position` topics push on fills, fees and transfers, never on
+mark moves. While a position is open (and for 30 s after), positions and the wallet
+are re-read over REST every 5 s tick; flat accounts keep the 60 s safety reconcile.
+
+- PnL: a linear position's unrealized PnL moves from the mark its row was valued
+  at to a ticker mark observed strictly after that row (a REST row dates from when
+  its read was sent). Rows without a valid positive `markPrice` keep the venue's
+  PnL and contribute no mark adjustment to `free`, including USDC rows. Inverse,
+  option and HyroTrader rows also keep the venue's figure.
+- Base: when a wallet arrives (and once positions have loaded), each open row's
+  PnL and mark are captured as that wallet saw them. A positions read sent within
+  1 s of a REST wallet read and landing after it recaptures its own rows at the
+  read's own marks and PnL (never a later tick); a push is newer than any read in
+  flight and keeps its own. A USDC row valued at the store's ticker dates from its
+  arrival, so it is never recaptured. A wallet pushed before positions loaded takes
+  its base from the first positions read; rows a snapshot removed leave the base. A position opened after its wallet joins the
+  base at its first mark and PnL.
+- `total` is equity less the captured PnL of the same rows `upnl` covers, so
+  `total + upnl` is the wallet's equity when it arrives and no later read moves
+  `total`. Before positions load, and on HyroTrader, it stays `equity − PnL`.
+- Unified `free` carries the mark adjustment of the remaining open linear
+  contracts since capture. On a size increase, the existing contracts retain their
+  adjustment and the added contracts start at the new row's valuation mark; later
+  marks apply to the combined size. A reduction retains the remaining size's
+  proportional share, and a close or side reversal drops the old adjustment.
+  These rules apply to position pushes and REST rows alike. Missing anchors drop
+  the adjustment; a later anchored row starts at its own mark. Fills' realized
+  PnL, fees and margin changes wait for their wallet push or the next successful
+  wallet read (scheduled every 5 s while open); network delay or failure can extend
+  that wait. They are not inferred from a size change. If that push
+  beats the fill's position frame, `total` keeps the closed row's PnL until the
+  next successful wallet read. Classic and coin-only `free` and
+  `used` wait for the next wallet.
+- A wallet push drops any wallet read still in flight, so an older read never
+  overwrites it.
+
+## Amend acknowledgements (TEAL-226)
+
+Before a Partial TP/SL edit, the guard still requires the captured order (apart
+from its update time), zero execution, and a positive position on the protected
+side. Frame-fed readiness checks these again after each HTTP read; its native
+order proof also checks quantity, trigger, source, position index and Partial
+kind. Changed or triggered originals end the command without a mutation or an
+automatic retry and ask for a refresh. They carry `PROTECTIVE_AMEND_REFUSED`
+with `invalidInput` / `notSent` for warning presentation (TEALSTREET-NEXT-EQT,
+TEALSTREET-NEXT-EYP). Missing proof stays a network failure; these guards do not
+infer that a missing position actually closed during a reconnect.
+
+A `/v5/order/amend` ack (`retCode` 0) only means Bybit accepted the edit, so on
+every variant it answers the command and moves no row. Amending an order's
+price, size or trigger, and clearing an attached `stopLoss`/`takeProfit` (an
+amend to `0`), both ask for an order census (a reconciliation snapshot on
+HyroTrader). The census goes out 250 ms after the last ack, past the replica lag
+a write can leave, and one confirming census follows 2 s after it, for a replica
+that lagged past the first: frames never remove a cleared leg. A burst of acks
+shares both, so it costs two reads. That census and the private
+order frames are the only things that move order rows or their legs, under the
+existing census ordering: the fresh-row merge and the engine's per-symbol refusal
+keep anything written after the census went out. Frames keep master's rule: they add or
+update rows and never remove a leg, since a delayed frame could otherwise remove a
+newer one. A cleared leg goes when the census lands.
+
+Those times are when the ask goes out. An engine that owns its rows, which HyroTrader's
+always does (it has no frame-fed page), reads then. A HyroTrader source asked from
+outside (`RefreshOrders`) also reads at once, but starts such a snapshot no sooner than
+1 s after its previous one: HyroTrader publishes no rate limit, and a snapshot is three
+reads. Asks waiting together share one snapshot, always one started after them
+(TEAL-1061; it used to answer without reading, leaving the change to the 5 s poll).
+
+The census belongs to the engine that owns the rows. A frame-fed page engine makes no
+census itself: it emits `orders.refresh`, and its data source (the LOCAL worker or the
+hosted server) makes the read. A page-side read removed a cleared stop only until the
+source's next frame, such as the parent's own amend, put it back (TEAL-1054).
+
+Clearing a leg its parent no longer has answers `10001` "order not modified". A clean
+2xx answer of exactly that is not yet a cancel: the command waits for one read of the
+parent by id (`/v5/order/realtime`). It is done only if that shows the open parent
+without the leg. A leg still shown, a parent not open or not returned, or a failed read
+ends it `unknown`, never done (TEAL-1061). That read moves no row, on a page or a source: the same
+censuses then remove the leg, or keep it if Bybit still lists it. A clear refused because the parent is
+gone stays an error and asks for the censuses too.
+
+On Linear the amended price usually shows from its private frame. Demo,
+HyroTrader and Brazil have no reliable private order stream, so they show it one
+REST round trip after the ack, when the census lands, instead of at the ack.
+
 ## Bybit REST write pacing
 
 Ordinary writes share the engine's mutation release domain across commands.
 Single writes have a 200ms floor, restoring the legacy transport's five-request
-budget. A plan using create-batch or cancel-batch also shares a 1200ms floor:
+budget. A plan using create-batch or cancel-batch also shares a batch floor of
+120ms per order in its largest batch, so a full ten-order batch keeps 1200ms:
 Bybit counts orders within a batch, so two commands cannot each release ten
-orders in the same second. Smaller batches and single-order fallbacks in such
-a plan conservatively use that same batch floor. Existing per-plan batch waits
-remain; unrelated reads and history's separate pacing remain unchanged.
+orders in the same second. Charging every batch the whole 1200ms paced a burst
+of one-order placements (each a one-order create-batch) at one per 1.2s, which
+users saw as DELEGATED capping their clicks (AGT-124); they now run at the 200ms
+single-write floor. A floor is set by the batch just released, so small batches
+followed at once by a full batch can briefly exceed a 10/s budget; Bybit then
+refuses only the excess orders with native `10006`, a known rejection. Single-order
+fallbacks in a batch plan share that plan's floor; an unrecognised batch leg is
+charged the full 1200ms. Existing per-plan batch waits remain; unrelated reads
+and history's separate pacing remain unchanged.
 
 The floors advance only on actual engine Claim release, not queueing or a
 response. Held work retains its original owner, credential, deadline and
@@ -89,12 +292,18 @@ may already have cancelled a stop retain Unknown and Open Orders guidance.
 This per-engine budget cannot account for another app or engine using the same UID.
 
 Create-batch may acknowledge a reduce-only peer resize alongside the new order.
+Any order whose fill shrinks the position does this, reduce-only or not (live,
+2026-12-03: a marketable plain sell listed the new order, then the resized peer).
 Immediately before dispatch, the native plan snapshots bounded open, nonvirtual,
-same-symbol/same-side reduce-only peer IDs, only for an entirely reduce-only batch.
+same-symbol/same-side reduce-only peer IDs for every create-batch, each with the
+request rows that could resize it. In hedge mode only a row closing that leg
+counts (Sell on `positionIdx` 1, Buy on 2); an opening row never shrinks a position.
 Aligned response/status rows may subtract those known peers; requested echoes
 match their targets, and a single remaining unnamed identity is unambiguous.
 Multiple unnamed new identities, foreign/duplicate IDs, conflicting echoes,
-misaligned arrays or a rejected peer remain Unknown without resending. The peer
+misaligned arrays, a rejected peer, or a peer without an accepted caller row on
+its own symbol and side (nothing else could have resized it) remain Unknown
+without resending. The peer
 is never a caller result or algo-owned order; its private stream owns its state.
 Scope decoding shares the acknowledgement field codec, and duplicate checks
 borrow identities before moving caller results. Membership checks copy no ID strings.
@@ -179,7 +388,6 @@ Frequent reads while an authenticated engine exists can collect those terminal
 rows before expiry. This does not recover expired rows or provide durable capture
 while no engine is running; deeper backfill cannot close that retention gap.
 
-
 ## Later-page history failure diagnostics
 
 Closed-PnL and query history capture their closed native operation when binding
@@ -198,15 +406,59 @@ from an auxiliary order-history failure without treating a retained prefix as
 complete coverage. An earlier missing-coverage reason remains authoritative;
 first-page failures and serialization failures still reject. These diagnostics
 do not change requests, deadlines, retry policy, pacing or writes.
+
+## Private auth refusal without a code
+
+Bybit refuses every private-WS `auth` with `success:false` and no code, live and
+Demo alike, so its words decide (probed 2026-12-16):
+
+- "Params Error" means the `expires` lapsed. Bybit checks it before reading the
+  key, so it says nothing about the key, even on a re-auth signed on Bybit's own
+  clock. An auth signed before a frozen page or a stalled relay arrives that way
+  (TEALSTREET-NEXT-ERM: an iOS freeze held it ~20 s against a 10 s expiry;
+  TEALSTREET-NEXT-ERT: Demo pages waking from sleep). It is
+  `stream.unavailable` at warn while the clock read and reconnect re-auth. The
+  third refusal in a row is reported once at error, still as
+  `stream.unavailable`, so a stream that stays down is never silent. A key that
+  is truly bad is still refused by REST with its code (10003).
+- "API key is invalid." is `auth.rejected` at once, with kind `authInvalid` and
+  no `venueCode`.
+- Any other code-less refusal is `stream.unavailable` at warn until it becomes
+  `auth.rejected`. That happens when the read after the previous refusal answered
+  with Bybit's time (each refusal consumes that read, whichever product's traffic
+  was selected when it settled), or on the third such refusal in a row whatever
+  the reads did: a failed read re-auths on the same clock, which is no evidence
+  against the key.
+
+Each code-less refusal's event carries `authRefusal` (`lapsed`, `keyInvalid` or
+`unrecognised`), never the key or account. safe-cex tags it `auth_refusal`, so
+Sentry tells the cases apart without reading the venue's words.
+
+An accepted auth resets the count. A refusal carrying a code stays
+`auth.rejected` at once, with its `venueCode`. HyroTrader keeps its own
+handshake rules below.
+
 ## HyroTrader auth refusal during admission
 
-A current, correlated `auth` acknowledgement with explicit `success:false` and
-native `10003` reports a generic typed `rejected` event. Hosted admission can
-refuse that attempt promptly without guessing a key/IP cause, disabling the
-credential, changing resident ownership, or authorizing any write. The numeric
-code is retained without interpreting its cause; raw reply text is not copied.
-Missing/null success, other codes, subscription responses, stale request IDs and
-transport/handshake timeouts retain their existing uncertainty and retry behavior.
+A current, correlated `auth` acknowledgement with explicit `success:false` that
+refuses the key is the account's key rejection: `auth.rejected`, kind
+`authInvalid`, "HyroTrader rejected your API key…", as a REST 10003 already is.
+Live Hyro (2026-12-01) sends no code for it:
+`{"conn_id":"…","op":"auth","req_id":"<the sent req_id>","ret_msg":"invalid api key","success":false}`,
+so the key denial is native `10003`, or no code field and exactly that text. A
+null, malformed or conflicting code keeps the denial uncertain, and the reply must
+still echo the current request ID. `venueCode` is reported only when the frame
+carried one. Until TEALSTREET-NEXT-EC3 only a coded 10003 was typed, so every
+live refusal was an untyped `stream.unavailable`: a network badge on the web and
+a Sentry error. `auth.rejected` gives the web's HyroTrader challenge-key message
+and a warning. Hyro also refuses an unchanged valid key whose challenge was
+disabled, so the text points at the challenge, credentials are not deactivated,
+and the hosted `reason_class` for Hyro 10003 stays `unknown` (`envelope.rs`).
+Hosted admission refuses that attempt promptly without changing resident
+ownership or authorizing any write. Raw reply text is not copied.
+Other denial texts, missing/null success, other codes, subscription responses,
+stale request IDs and transport/handshake timeouts retain their existing
+uncertainty and retry behavior.
 
 ## Execution-history fees
 
@@ -214,3 +466,74 @@ Historical fills preserve the signed `execFee`: positive is a cost and negative
 is a maker rebate. The transaction-log income row uses the opposite cash-flow
 sign. Missing, empty or invalid execution fees stay absent; an explicitly
 reported zero remains zero. Timestamps, pagination and order identity are unchanged.
+
+## Stop-entry brackets (AGT-115)
+
+A trailing stop, and a stop/take-profit that closes a covering position, go to
+`/v5/position/trading-stop` with only their own price, so attached legs were dropped (both
+live, 2026-11-21). `plan_place` (and `hyro_stop`) now refuse those routes when the order
+carries a non-zero leg, failing the whole command before any write with the engine's shared
+`stop_entry_legs_refusal` copy (`HyroTrader` names Hyro). The check sits at the routing point,
+so it sees the same position the route does. A stop with no covering position goes through
+order create and keeps its legs (live: a `__stop_loss` row came back), as does `conditional`.
+
+## Attached stops are order-scoped (TEAL-478)
+
+A linear or inverse entry that carries a stop-loss or take-profit sends `tpslMode: Partial`
+with `slOrderType`/`tpOrderType: Market`, and every split lot carries its own legs. Without
+`tpslMode`, Bybit applied the attached stop Full: on mainnet (2026-12-09, DOGEUSDT one-way) a
+150 entry with SL 0.044 and a 150 add with SL 0.046 left one `StopLoss` for 300 at 0.046, so
+the add moved the first entry's stop. With `Partial` the same pair left two `PartialStopLoss`
+orders, 150 at 0.044 and 150 at 0.046 (BTCUSD inverse alike). A resting entry gets its leg
+only on fill, and a fill's leg is a Partial position stop, so later edits take the Partial
+stop path (`plan_partial_stop_amend`; TEAL-159).
+
+Spot keeps its own attached-leg fields, and HyroTrader keeps first-and-remainder Full legs:
+the Hyro simulator ignores `tpslMode` and still replaced the first stop with a 300 one at 0.046.
+
+A caller can ask for the opposite with `attachedStopScope: 'position'` (TEAL-644, Auto stop
+loss): the legs then go without `tpslMode`, so Bybit applies them Full and each fill replaces the
+side's one whole-position stop, and a split brackets only the first lot and the remainder, as
+HyroTrader does. Absent or `'order'` keeps the Partial legs above; spot and HyroTrader ignore it.
+
+## Normalized stop scope (TEAL-528)
+
+Protective derivatives orders carry `extra.stopScope` as their lifetime: both
+`Full` and `Partial` position TP/SL are `position` and cancel when the position
+goes flat. Their quantities stay distinct: Full closes the position, while
+Partial retains its sized quantity. `closeOnTrigger` supplies reduce-only intent,
+not whole-position size; only Full mode or zero-quantity protection normalizes as `close`.
+Native standalone conditional stops are
+`standalone`. Virtual attached legs retain their parent's position lifetime.
+A TP/SL row with a missing or unrecognized mode, or a HyroTrader row, leaves
+the scope unknown. The order frame preserves this field for the enforced-risk
+walk, so a position stop cannot protect an entry that fills after a sized stop
+has flattened the position. See Bybit's [trading-stop contract](https://bybit-exchange.github.io/docs/v5/position/trading-stop).
+The TS reference adapters (`bybitStopScopes` in `packages/safe-cex/src/__tests__/reference/bybit`)
+normalize the same scopes, and `enforcedRisk.bybitStopScope.test.ts` feeds their rows to the gate.
+
+Measured live 2026-12-14 (XRPUSDT, one-way, TEAL-575/TEAL-587): a reduce-only market close
+larger than the position flattened it, and in the same millisecond Bybit deactivated with
+`cancelType: CancelByTpSlTsClear` the `PartialStopLoss` a filled market add's attached stop
+became, a Partial stop set through trading-stop and the Full `StopLoss`. A standalone
+reduce-only `Stop` survived, as did both resting limit buys, one of them still carrying its
+attached Partial stop: an unfilled entry's stop is an order attribute until it fills.
+
+## No stop-loss on an order (TEAL-963)
+
+Bybit sends an order's `stopLoss` as `""` or `"0"` when it has none. The mapper marks
+that row `OrderExtra::stop_loss_absent` (ORDERS trigger-word bit 19), and the frame
+reader publishes it as an own `stopLoss: undefined`, which Max loss per trade's venue
+read takes as "this entry has no stop" rather than "not reported". An absent field, a
+priced stop (which becomes the `__stop_loss` leg) and every HyroTrader row stay unmarked.
+The writer never sends the bit beside a stop price or a working `__stop_loss` leg: a
+clearing frame may be an older one, and only a census removes the leg. It covers Bybit linear, inverse, spot, Demo and
+the `paper` venue, which share this mapper. Web's `orderWithStopEvidence` read the same
+fact from `info.stopLoss`, which Rust rows do not carry.
+
+## HyroTrader: no causal open-orders read (TEAL-1006)
+
+`refreshes_orders` stays false for HyroTrader. It publishes no API documentation, so nothing says
+its `/v5/order/realtime` lists every conditional and position stop, or how far a read may lag a
+write. Bybit's own documentation does not speak for Hyro's simulator, which already differs from it
+in the rows above. Its snapshots keep publishing rows as before.

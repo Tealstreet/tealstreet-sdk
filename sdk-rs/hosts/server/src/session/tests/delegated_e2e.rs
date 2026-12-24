@@ -1,3 +1,4 @@
+// Rule 5: pin the refusal wording; NotSent and zero venue writes remain required.
 //! Exercises the wire handover, native probe, account admission and manual write together.
 use super::*;
 use crate::delegated::probe::RefusalStage;
@@ -10,11 +11,11 @@ use hpke::{
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-const USER: &str = "synthetic-tenant:alice";
-const ACCOUNT: &str = "synthetic-e2e";
-const INSTANCE: &str = "e2e-registration";
+pub(super) const USER: &str = "synthetic-tenant:alice";
+pub(super) const ACCOUNT: &str = "synthetic-e2e";
+pub(super) const INSTANCE: &str = "e2e-registration";
 
-fn vectors() -> Vec<Value> {
+pub(super) fn vectors() -> Vec<Value> {
     let data: Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/delegated-handover-vectors.json"
     ))
@@ -23,7 +24,7 @@ fn vectors() -> Vec<Value> {
 }
 
 /// Use the S5 fixture bytes before sealing the same plaintext to a fresh server offer.
-fn plaintext(vector: &Value) -> Vec<u8> {
+pub(super) fn plaintext(vector: &Value) -> Vec<u8> {
     let input = &vector["input"];
     let sealed: Sealed = serde_json::from_value(vector["sealed"].clone()).unwrap();
     let private = <X25519HkdfSha256 as hpke::Kem>::PrivateKey::from_bytes(
@@ -76,6 +77,8 @@ fn connection(registry: Arc<Registry>) -> (Session, crate::out::Receiver) {
                 token: Some(("synthetic-proxy-token".into(), u64::MAX)),
                 resume_from: None,
                 resumable: false,
+                builder_fee_exempt: false,
+                blofin_broker_id: None,
             },
             out,
         ),
@@ -83,7 +86,7 @@ fn connection(registry: Arc<Registry>) -> (Session, crate::out::Receiver) {
     )
 }
 
-async fn wire(session: &mut Session, message: Value) {
+pub(super) async fn wire(session: &mut Session, message: Value) {
     session.handle(&message.to_string()).await.unwrap();
 }
 
@@ -105,11 +108,11 @@ async fn next_text(sent: &mut crate::out::Receiver, op: &str) -> String {
     .expect("bounded test reply")
 }
 
-async fn next(sent: &mut crate::out::Receiver, op: &str) -> Value {
+pub(super) async fn next(sent: &mut crate::out::Receiver, op: &str) -> Value {
     serde_json::from_str(&next_text(sent, op).await).unwrap()
 }
 
-async fn snapshot(session: &mut Session, sent: &mut crate::out::Receiver) -> Value {
+pub(super) async fn snapshot(session: &mut Session, sent: &mut crate::out::Receiver) -> Value {
     let mut loaded = session.take_loaded();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -127,7 +130,7 @@ async fn snapshot(session: &mut Session, sent: &mut crate::out::Receiver) -> Val
     .expect("loaded snapshot reaches the connection")
 }
 
-async fn sealed_init(
+pub(super) async fn sealed_init(
     session: &mut Session,
     sent: &mut crate::out::Receiver,
     vector: &Value,
@@ -166,7 +169,9 @@ async fn sealed_init_for_offer(
     json!({"t":"init","d":{"accountName":ACCOUNT,"exchangeName":venue,"key":key,"instanceId":INSTANCE,"signingMode":"delegated","sealed":sealed}})
 }
 
-async fn completed(results: &mut mpsc::UnboundedReceiver<JoinCompletion>) -> JoinCompletion {
+pub(super) async fn completed(
+    results: &mut mpsc::UnboundedReceiver<JoinCompletion>,
+) -> JoinCompletion {
     tokio::time::timeout(Duration::from_secs(5), results.recv())
         .await
         .expect("native probe settles")
@@ -194,7 +199,7 @@ async fn assert_empty(session: &Session, registry: &Registry) {
     .expect("temporary probe is released");
 }
 
-fn mock(vector: &Value) -> MockVenue {
+pub(super) fn mock(vector: &Value) -> MockVenue {
     MockVenue::new(
         vector["input"]["key"].as_str().unwrap().into(),
         vector["input"]["secret"].as_str().unwrap().into(),
@@ -272,9 +277,10 @@ async fn delegated_refusal_case(case: &str) {
         fields["secret"] = "synthetic-other-material".into();
         bytes = serde_json::to_vec(&fields).unwrap();
     }
-    // Hyro is now hosted; compiled Bitrue retains the missing-origin refusal control.
+    // Hyro and Bitrue are now hosted, leaving no compiled remote-signing venue
+    // without an origin; compiled, admitted Kraken Spot keeps the hosted-gate refusal.
     let name = if case == "other-venue" {
-        "bitrue"
+        "krakenspot"
     } else {
         "bybit"
     };
@@ -319,6 +325,7 @@ async fn delegated_refusal_case(case: &str) {
                 "wrong-pair" => envelope::InitRefusalMetadata {
                     error_kind: Some(safe_cex_engine::ErrorKind::AuthInvalid),
                     venue_code: Some(10003),
+                    venue_message: Some("synthetic refusal".into()),
                     stage: Some(RefusalStage::PrivateRead),
                 },
                 "replay" => envelope::InitRefusalMetadata {
@@ -362,7 +369,7 @@ async fn delegated_e2e_wrong_pair_replay_and_disabled_venue_leave_no_account() {
 }
 
 #[tokio::test]
-async fn delegated_e2e_unhosted_bitrue_refuses_without_native_setup() {
+async fn delegated_e2e_unhosted_krakenspot_refuses_without_native_setup() {
     delegated_refusal_case("other-venue").await;
 }
 
@@ -640,6 +647,12 @@ async fn delegated_hyperliquid_place_action_derives_the_caller_cloid() {
 
 #[cfg(all(target_os = "linux", feature = "delegated-order-frames"))]
 async fn protected_text_venue_placement(name: &'static str) {
+    protected_text_venue_placement_with(name, json!({})).await;
+}
+
+/// One DELEGATED placement with `init_fields` added to the init; returns the venue write.
+#[cfg(all(target_os = "linux", feature = "delegated-order-frames"))]
+async fn protected_text_venue_placement_with(name: &'static str, init_fields: Value) -> Value {
     let (venue, seen) = MockVenue::for_placement(name);
     let registry = crate::accounts::testing::e2e_registry(USER, venue.clone());
     let (mut session, mut sent) = connection(registry.clone());
@@ -647,7 +660,11 @@ async fn protected_text_venue_placement(name: &'static str) {
     let mut results = session.take_verified();
     let vector = json!({"input":{"key":"synthetic-key"}});
     let bytes = serde_json::to_vec(&json!({"key":"synthetic-key","secret":"synthetic-material","passphrase":"synthetic-passphrase"})).unwrap();
-    let init = sealed_init_for_offer(&mut session, &mut sent, &vector, &bytes, name, name).await;
+    let mut init =
+        sealed_init_for_offer(&mut session, &mut sent, &vector, &bytes, name, name).await;
+    for (field, value) in init_fields.as_object().unwrap() {
+        init["d"][field] = value.clone();
+    }
     wire(&mut session, init).await;
     let result = completed(&mut results).await;
     assert!(result.candidate.is_ok());
@@ -697,8 +714,13 @@ async fn protected_text_venue_placement(name: &'static str) {
     assert_eq!(outcome["d"]["intentId"], intent);
     assert_eq!(outcome["d"]["clientOrderId"], intent.replace('-', ""));
     assert_eq!(outcome["d"]["instanceId"], INSTANCE);
-    assert_eq!(venue.observed.lock().unwrap().writes.len(), 1);
+    let write = {
+        let observed = venue.observed.lock().unwrap();
+        assert_eq!(observed.writes.len(), 1);
+        observed.writes[0].clone()
+    };
     session.close();
+    write
 }
 
 #[cfg(all(target_os = "linux", feature = "delegated-order-frames"))]
@@ -711,6 +733,41 @@ async fn delegated_text_bitget_protected_placement() {
 async fn delegated_text_okx_protected_placement() {
     protected_text_venue_placement("okx").await;
 }
+/// The tag of the one OKX create a DELEGATED placement sends.
+#[cfg(all(target_os = "linux", feature = "delegated-order-frames"))]
+async fn delegated_okx_tag(init_fields: Value) -> Value {
+    let write = protected_text_venue_placement_with("okx", init_fields).await;
+    let rows = write.as_array().cloned().unwrap_or_else(|| vec![write]);
+    rows[0]["tag"].clone()
+}
+
+#[cfg(all(target_os = "linux", feature = "delegated-order-frames"))]
+#[tokio::test]
+async fn delegated_okx_placement_carries_a_valid_sub_broker_code() {
+    assert_eq!(
+        delegated_okx_tag(json!({"okxBrokerId":"9ab882ede824SUDE"})).await,
+        "9ab882ede824SUDE"
+    );
+}
+
+#[cfg(all(target_os = "linux", feature = "delegated-order-frames"))]
+#[tokio::test]
+async fn delegated_okx_placement_keeps_the_main_code_without_a_valid_sub_broker_code() {
+    for fields in [
+        json!({}),
+        json!({"okxBrokerId":null}),
+        json!({"okxBrokerId":"9ab882ede824SUDE0"}),
+        json!({"okxBrokerId":"9ab8-2ede824SUDE"}),
+        json!({"okxBrokerId":7}),
+    ] {
+        assert_eq!(
+            delegated_okx_tag(fields.clone()).await,
+            "4415b2ef965e42BC",
+            "{fields}"
+        );
+    }
+}
+
 #[cfg(all(target_os = "linux", feature = "delegated-order-frames"))]
 #[tokio::test]
 async fn delegated_text_blofin_protected_placement() {
@@ -845,7 +902,7 @@ async fn bybit_mobile_receipt(case: &str) {
         } else if case == "missing-type" {
             "invalid command"
         } else {
-            "not admitted"
+            "Order changes aren’t available on this account connection"
         }));
         assert!(venue.observed.lock().unwrap().writes.is_empty());
     } else {

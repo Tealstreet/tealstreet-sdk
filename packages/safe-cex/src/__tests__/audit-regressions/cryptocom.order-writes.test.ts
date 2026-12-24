@@ -12,6 +12,7 @@ import { generateSignature } from '../reference/cryptocom/cryptocom.signing';
 import { ENDPOINTS } from '../reference/cryptocom/cryptocom.types';
 
 const MARKET: Market = {
+  reduceOnlyMarket: true,
   id: 'BTCUSD-PERP',
   symbol: 'BTCUSD-PERP',
   base: 'BTC',

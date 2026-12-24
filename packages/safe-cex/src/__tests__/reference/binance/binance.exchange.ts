@@ -75,6 +75,13 @@ import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { compareClosedPnlTimes } from '../closed-pnl-sort';
+import {
+  REDUCE_ONLY_LEGS_REFUSAL,
+  refusesReduceOnlyLegs,
+  replacing,
+  stopEntryLegsRefusal,
+  stopEntryWithAttachedLegs,
+} from '../stopEntryLegs';
 import { createAPI, createPublicAPI } from './binance.api';
 import { deriveBinanceClosedPositions } from './binance.closed-pnl';
 import { mapBinanceHistoricalOrder } from './binance.order-history';
@@ -164,7 +171,7 @@ export class BinanceExchange extends BaseExchange {
     mint: () => 'x-s3vFFRQp' + uuid(),
   });
 
-  // Query order sees filled and cancelled orders too, so Binance can say an ID was never placed.
+  // Query order sees filled and cancelled orders too; only a found refusal says it was never placed.
   findOrderByClientOrderId = async (symbol: string, clientOrderId: string): Promise<ClientOrderLookup> => {
     const inStore = this.store.orders.find(
       (order) => order.symbol === symbol && orderCarriesClientOrderId(order, clientOrderId),
@@ -199,7 +206,8 @@ export class BinanceExchange extends BaseExchange {
         },
       };
     } catch (error: any) {
-      if (error?.response?.data?.code === BINANCE_ORDER_DOES_NOT_EXIST) return { found: false, definitive: true };
+      // Never proof: Binance documents no bound on when an accepted order shows here (TEAL-43).
+      if (error?.response?.data?.code === BINANCE_ORDER_DOES_NOT_EXIST) return { found: false, definitive: false };
       throw error;
     }
   };
@@ -590,6 +598,7 @@ export class BinanceExchange extends BaseExchange {
           const marginAsset = v(m, 'marginAsset');
 
           return {
+            reduceOnlyMarket: true,
             id: `${baseAsset}/${quoteAsset}:${marginAsset}`,
             symbol: m.symbol,
             base: baseAsset,
@@ -1689,10 +1698,12 @@ export class BinanceExchange extends BaseExchange {
     if ('amount' in update) newOrder.amount = update.amount;
 
     await this.cancelOrders([order]);
-    return await this.placeOrder(newOrder);
+    return await replacing(this, () => this.placeOrder(newOrder));
   };
 
   placeOrder = async (opts: PlaceOrderOpts) => {
+    // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
+    if (refusesReduceOnlyLegs(this, opts)) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     this.resolveCallerClientOrderId(opts);
     // Cancel existing closePosition orders if placing a new closePosition order
     // Binance only allows ONE closePosition order per direction per symbol
@@ -1757,6 +1768,8 @@ export class BinanceExchange extends BaseExchange {
   };
 
   placeOrders = async (orders: PlaceOrderOpts[]) => {
+    // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
+    if (orders.some((order) => refusesReduceOnlyLegs(this, order))) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     this.assertCallerClientOrderIds(orders);
     const allRegular: any[] = [];
     const allAlgo: any[] = [];
@@ -1803,6 +1816,15 @@ export class BinanceExchange extends BaseExchange {
   };
 
   private formatCreateOrder = (opts: PlaceOrderOpts): { regular: any[]; algo: any[] } => {
+    // AGT-115: a trailing entry returns below before its legs are formatted; refuse, as
+    // Rust does for trailing and conditional entries. Every caller formats before writing.
+    if (
+      (opts.type === OrderType.TrailingStopLoss || opts.type === OrderType.Conditional) &&
+      stopEntryWithAttachedLegs(opts)
+    ) {
+      this.rejectPreflight(stopEntryLegsRefusal('Binance'));
+    }
+
     // Use O(1) hashmap lookup instead of O(n) find
     const market = this.store.marketsBySymbol[opts.symbol];
 

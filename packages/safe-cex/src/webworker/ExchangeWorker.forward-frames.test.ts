@@ -14,6 +14,7 @@ import { setTwapLockManager } from './twap/twapLock';
 // A frame-fed page engine ingests account sections only: a worker forwarding
 // its frames must keep posting the books and candles its subscriptions asked for.
 const market: Market = {
+  reduceOnlyMarket: false,
   id: 'BTCUSDT',
   symbol: 'BTCUSDT',
   base: 'BTC',

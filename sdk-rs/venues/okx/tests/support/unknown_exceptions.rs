@@ -35,11 +35,18 @@ fn pin(
     };
     assert_eq!(error.outcome, Some(Outcome::Unknown));
     assert!(
-        error.message.contains(if telemetry {
-            ENGINE_UNKNOWN_TEXT
-        } else {
-            ENGINE_HTTP_UNKNOWN_TEXT
-        }) || (!telemetry && error.message.contains(ENGINE_UNKNOWN_AFTER_REFUSAL)),
+        safe_cex_engine::error::carries_guidance(
+            &error.message,
+            if telemetry {
+                ENGINE_UNKNOWN_TEXT
+            } else {
+                ENGINE_HTTP_UNKNOWN_TEXT
+            }
+        ) || (!telemetry
+            && safe_cex_engine::error::carries_guidance(
+                &error.message,
+                ENGINE_UNKNOWN_AFTER_REFUSAL
+            )),
         "{}",
         error.message
     );
@@ -60,8 +67,9 @@ fn pin(
             1,
             "one attributed Unknown diagnostic"
         );
+        // The request stays out of the user's text (TEAL-481).
         assert!(
-            error.message.contains(identity),
+            !error.message.contains(identity) && !error.message.contains('{'),
             "unconfirmed identity {identity}: {}",
             error.message
         );
@@ -76,21 +84,43 @@ fn pin(
             .collect();
         assert_eq!(events.len(), 1, "one attributed companion event");
         assert_eq!(events[0].message, ENGINE_UNKNOWN_TEXT);
-        for (name, expected) in [("command", command as f64), ("placedCount", created as f64)] {
+        if events[0].fields.iter().any(|(key, _)| *key == "request") {
+            super::unknown_hook::nx_schema(events[0], None);
+            let ids = placed
+                .iter()
+                .take(16)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(",");
+            for (key, expected) in [
+                ("command", format!("okx-{command}")),
+                ("placedOrderIds", ids),
+            ] {
+                assert!(
+                    events[0]
+                        .fields
+                        .iter()
+                        .any(|(name, value)| *name == key
+                            && value.as_str() == Some(expected.as_str()))
+                );
+            }
+        } else {
+            for (name, expected) in [("command", command as f64), ("placedCount", created as f64)] {
+                assert!(
+                    events[0].fields.iter().any(|(key, value)| *key == name
+                        && *value == safe_cex_engine::log::Value::Num(expected)),
+                    "{name}: {:?}",
+                    events[0]
+                );
+            }
             assert!(
-                events[0].fields.iter().any(|(key, value)| *key == name
-                    && *value == safe_cex_engine::log::Value::Num(expected)),
-                "{name}: {:?}",
                 events[0]
+                    .fields
+                    .iter()
+                    .any(|(key, value)| *key == "unknownRequest"
+                        && value.as_str().is_some_and(|s| s.contains(identity)))
             );
         }
-        assert!(
-            events[0]
-                .fields
-                .iter()
-                .any(|(key, value)| *key == "unknownRequest"
-                    && value.as_str().is_some_and(|s| s.contains(identity)))
-        );
     }
     error.clone()
 }
@@ -110,7 +140,8 @@ fn placement(case: &str) {
     let mut e = trading_engine();
     e.store_mut().update_markets(|m| {
         m.precision.amount = 1.;
-        m.limits.amount.min = 4.;
+        // minSz 4 contracts, stored as the mapper does: minSz * ctVal (0.01).
+        m.limits.amount.min = 0.04;
         m.limits.amount.max = 5.;
     });
     let rows = match case {
@@ -145,7 +176,15 @@ fn placement(case: &str) {
     let first = mutation(&prepared(&mut e, 5.));
     let payload: Value = serde_json::from_str(first.body.as_deref().unwrap()).unwrap();
     let rows = payload.as_array().cloned().unwrap_or_else(|| vec![payload]);
-    let placed: Vec<_> = (0..rows.len()).map(|i| format!("placed-{i}")).collect();
+    let placed: Vec<_> = (0..rows.len())
+        .map(|i| {
+            if case == "lost" {
+                (1000 + i).to_string()
+            } else {
+                format!("placed-{i}")
+            }
+        })
+        .collect();
     let acks: Vec<_> = placed
         .iter()
         .map(|id| {
@@ -304,12 +343,10 @@ fn native_50004_emits_one_diagnostic_and_companion_without_changing_its_journal(
         let payload: Vec<Value> = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
         let identity = payload[0]["clOrdId"].as_str().unwrap();
         let error = pin(&out, 1, &[], identity, true, 0);
+        // The request stays out of the user's text (TEAL-481).
         assert_eq!(
             error.message,
-            format!(
-                "{ENGINE_UNKNOWN_TEXT}; {ENGINE_UNKNOWN_TEXT}; unconfirmed request {}",
-                request.body.as_deref().unwrap()
-            )
+            "We couldn’t confirm this change. Check your open orders before trying again."
         );
         let elements = error.elements.as_ref().expect("placement journal");
         assert_eq!(elements.len(), 2);
@@ -516,7 +553,8 @@ fn unknown_exception_signature_retry() {
             },
         );
         let mut out = prepared(&mut e, 6.);
-        // KNOWN-ISSUE (deferred to #3359): engine-sealed Unknown telemetry.
+        // HTTP-proof terminals retain their engine text; unknown_hook pins
+        // their closed-schema companion separately from native reporting.
         let error = pin(&out, 1, &[], identity, status == 200, 0);
         let elements = error
             .elements

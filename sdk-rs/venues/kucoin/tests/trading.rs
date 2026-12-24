@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Oracles: KuCoin Classic Futures Add Order, Add TP/SL Order, Cancel Order,
 //! Switch Position Mode; safe-cex native-lot and client-ID contracts.
 use safe_cex_engine::error::Protection;
@@ -11,6 +12,11 @@ use support::credentials::Options;
 
 #[path = "trading/allocation.rs"]
 mod allocation;
+#[path = "trading/limit_band.rs"]
+mod limit_band;
+
+#[path = "trading/unknown_hook.rs"]
+mod unknown_hook;
 
 struct Harness {
     engine: Engine<Kucoin>,
@@ -73,6 +79,8 @@ impl Harness {
             is_spot: None,
             is_perpetual: None,
             is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         }]);
@@ -313,6 +321,29 @@ impl Harness {
             r#"{{"code":"200000","data":{{"id":"{id}","isActive":false,"cancelExist":true,"status":"done","size":{size},"filledSize":{filled}}}}}"#
         ));
         self.pace();
+    }
+    /// KuCoin's live band, read before a limit amend's cancel, admits its replacement.
+    fn in_band(&mut self) {
+        self.band(
+            200,
+            r#"{"code":"200000","data":{"symbol":"XBTUSDTM","buyLimit":1000000,"sellLimit":0.1}}"#,
+        );
+    }
+    fn band(&mut self, status: u16, body: &str) {
+        assert!(
+            !self.has("/api/v1/orders/"),
+            "nothing is cancelled before the band read"
+        );
+        let request = self.take("/api/v1/contracts/XBTUSDTM");
+        assert_eq!(request.method, Method::Get);
+        self.response(&request, status, body);
+        if self
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::SetTimer { at_ms, .. } if *at_ms == self.now + 20.0))
+        {
+            self.advance(20.0);
+        }
     }
 }
 fn order() -> PlaceOrderOpts {
@@ -582,6 +613,281 @@ fn explicit_signature_rejection_retries_only_once() {
     assert!(!h.has("/api/v1/orders"));
     assert!(h.done(1).is_err());
 }
+fn outcome_unknown_events(h: &Harness) -> Vec<&safe_cex_engine::LogEvent> {
+    h.actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown" => {
+                Some(event)
+            }
+            _ => None,
+        })
+        .collect()
+}
+fn refuse_writes(h: &mut Harness) {
+    let provider = h.engine.signer().unwrap();
+    h.engine
+        .set_signer(Some(std::sync::Arc::new(
+            support::credentials::RefuseWrites(provider),
+        )))
+        .unwrap();
+}
+/// Drives one legacy write type up to its first released write.
+fn first_write(h: &mut Harness, write: &str) -> HttpRequest {
+    match write {
+        "place" => {
+            place(h, vec![order()]);
+            h.metadata(false, "CROSS");
+            h.take("/api/v1/orders")
+        }
+        "cancel" => {
+            h.command(Command::CancelOrders {
+                command: 1,
+                ids: vec!["one".into()],
+            });
+            h.take("/api/v1/orders/one")
+        }
+        "amend cancel" | "amend replacement" => {
+            h.set_order("old", OrderType::Limit, 6.0);
+            h.command(Command::AmendOrder {
+                command: 1,
+                id: "old".into(),
+                price: Some(101.0),
+                amount: None,
+            });
+            h.metadata(false, "CROSS");
+            h.in_band();
+            let cancel = h.take("/api/v1/orders/old");
+            if write == "amend cancel" {
+                return cancel;
+            }
+            h.response(
+                &cancel,
+                200,
+                r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
+            );
+            h.pace();
+            h.confirm_cancel("old", 10.0, 4.0);
+            h.take("/api/v1/orders")
+        }
+        "leverage" => {
+            h.command(Command::SetLeverage {
+                command: 1,
+                symbol: "BTCUSDT".into(),
+                leverage: 5.0,
+                side: None,
+            });
+            h.metadata(false, "CROSS");
+            h.take("changeCrossUserLeverage")
+        }
+        "margin" => {
+            h.command(Command::SetMarginType {
+                command: 1,
+                symbol: "BTCUSDT".into(),
+                isolated: true,
+            });
+            h.take("changeMarginMode")
+        }
+        "mode" => {
+            h.command(Command::SetPositionMode {
+                command: 1,
+                hedged: true,
+                symbol: None,
+            });
+            h.reply("/api/v1/positions", r#"{"code":"200000","data":[]}"#);
+            h.pace();
+            h.take("switchPositionMode")
+        }
+        _ => unreachable!(),
+    }
+}
+const LEGACY_WRITES: [&str; 7] = [
+    "place",
+    "cancel",
+    "amend cancel",
+    "amend replacement",
+    "leverage",
+    "margin",
+    "mode",
+];
+
+/// KuCoin's docs never say 400005 precedes order acceptance. A released
+/// write's resend that the signer refuses leaves the command Unknown, not
+/// NotSent, and reports that once with closed fields.
+#[test]
+fn released_signature_refusal_then_signer_refused_resend_is_unknown() {
+    for write in LEGACY_WRITES {
+        for status in [200u16, 400] {
+            let mut h = Harness::new();
+            let first = first_write(&mut h, write);
+            refuse_writes(&mut h);
+            h.now += 1.0;
+            h.response(
+                &first,
+                status,
+                r#"{"code":"400005","msg":"Invalid KC-API-SIGN"}"#,
+            );
+            h.pace();
+            assert!(
+                !h.actions
+                    .iter()
+                    .any(|a| matches!(a, Action::Http(r) if r.method != Method::Get)),
+                "{write} at {status}: the refused resend never sends: {:?}",
+                h.actions
+            );
+            assert!(h.done(1).is_err(), "{write} at {status}");
+            let error = h.failures.last().unwrap();
+            assert_eq!(error.outcome, Some(Outcome::Unknown), "{write} at {status}");
+            // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+            let guidance = if matches!(write, "leverage" | "margin" | "mode") {
+                "Check the setting before trying again"
+            } else {
+                "Check your open orders"
+            };
+            assert!(
+                error.message.contains(guidance),
+                "{write} at {status}: {}",
+                error.message
+            );
+            let events = outcome_unknown_events(&h);
+            assert_eq!(events.len(), 1, "{write} at {status}: {events:?}");
+            let keys: Vec<_> = events[0].fields.iter().map(|(key, _)| *key).collect();
+            assert_eq!(keys, ["command", "outcome", "request", "status"], "{write}");
+            let fields = &events[0].fields;
+            assert!(fields.contains(&("command", 1u32.into())), "{fields:?}");
+            assert!(
+                fields.contains(&("request", first.id.0.to_string().into())),
+                "{write}: {fields:?}"
+            );
+            assert!(fields.contains(&("status", status.into())), "{fields:?}");
+        }
+    }
+}
+
+/// The control: a write the signer refuses before any release stays NotSent
+/// and reports no Unknown outcome.
+#[test]
+fn signer_refusal_without_a_prior_release_stays_not_sent_and_silent() {
+    for write in ["place", "cancel", "leverage", "margin"] {
+        let mut h = Harness::new();
+        refuse_writes(&mut h);
+        match write {
+            "place" => {
+                place(&mut h, vec![order()]);
+                h.metadata(false, "CROSS");
+            }
+            "cancel" => h.command(Command::CancelOrders {
+                command: 1,
+                ids: vec!["one".into()],
+            }),
+            "leverage" => {
+                h.command(Command::SetLeverage {
+                    command: 1,
+                    symbol: "BTCUSDT".into(),
+                    leverage: 5.0,
+                    side: None,
+                });
+                h.metadata(false, "CROSS");
+            }
+            _ => h.command(Command::SetMarginType {
+                command: 1,
+                symbol: "BTCUSDT".into(),
+                isolated: true,
+            }),
+        }
+        h.pace();
+        assert!(h.done(1).is_err(), "{write}");
+        assert_eq!(
+            h.failures.last().unwrap().outcome,
+            Some(Outcome::NotSent),
+            "{write}"
+        );
+        assert!(outcome_unknown_events(&h).is_empty(), "{write}");
+    }
+}
+
+/// Refuses every request, reads included.
+struct RefuseAll(safe_cex_engine::signing::Provider);
+impl safe_cex_engine::signing::Signer for RefuseAll {
+    fn sign(
+        &self,
+        _: safe_cex_engine::signing::SignRequest,
+    ) -> safe_cex_engine::signing::SignFuture {
+        Box::pin(std::future::ready(Err(
+            safe_cex_engine::signing::SignError::Refused,
+        )))
+    }
+    fn sign_ready(
+        &self,
+        _: &safe_cex_engine::signing::SignRequest,
+    ) -> Option<Result<safe_cex_engine::signing::SignResult, safe_cex_engine::signing::SignError>>
+    {
+        Some(Err(safe_cex_engine::signing::SignError::Refused))
+    }
+    fn can_sign(
+        &self,
+        key: &safe_cex_engine::signing::KeyRef,
+        algorithm: safe_cex_engine::signing::Algorithm,
+    ) -> safe_cex_engine::signing::Capability {
+        self.0.can_sign(key, algorithm)
+    }
+}
+
+/// A read's 400005 resend refused by the signer marks no released write:
+/// the mode switch was never sent, so it stays NotSent and reports nothing.
+#[test]
+fn a_refused_read_resend_after_400005_stays_not_sent_and_silent() {
+    for status in [200u16, 400] {
+        let mut h = Harness::new();
+        h.command(Command::SetPositionMode {
+            command: 1,
+            hedged: true,
+            symbol: None,
+        });
+        let positions = h.take("/api/v1/positions");
+        let provider = h.engine.signer().unwrap();
+        h.engine
+            .set_signer(Some(std::sync::Arc::new(RefuseAll(provider))))
+            .unwrap();
+        h.now += 1.0;
+        h.response(
+            &positions,
+            status,
+            r#"{"code":"400005","msg":"Invalid KC-API-SIGN"}"#,
+        );
+        if !h
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 1, .. })))
+        {
+            h.pace();
+        }
+        assert!(!h.has("switchPositionMode"), "at {status}");
+        assert!(h.done(1).is_err(), "at {status}");
+        assert_eq!(
+            h.failures.last().unwrap().outcome,
+            Some(Outcome::NotSent),
+            "at {status}"
+        );
+        assert!(outcome_unknown_events(&h).is_empty(), "at {status}");
+    }
+}
+
+/// A resend that is released and refused again is a definitive answer: no Unknown.
+#[test]
+fn a_released_resend_refused_again_reports_no_unknown() {
+    let mut h = Harness::new();
+    let first = first_write(&mut h, "place");
+    h.now += 1.0;
+    let refusal = r#"{"code":"400005","msg":"Invalid KC-API-SIGN"}"#;
+    h.response(&first, 400, refusal);
+    let second = h.take("/api/v1/orders");
+    h.response(&second, 400, refusal);
+    h.pace();
+    assert!(h.done(1).is_err());
+    assert_eq!(h.failures.last().unwrap().outcome, Some(Outcome::Rejected));
+    assert!(outcome_unknown_events(&h).is_empty());
+}
 
 #[test]
 fn timestamp_refusal_does_not_resend_a_placement_or_cancel() {
@@ -626,6 +932,7 @@ fn cancel_replace_uses_remaining_native_once_and_a_new_client_id() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     let cancel = h.take("/api/v1/orders/old");
     assert_eq!(cancel.method, Method::Delete);
     assert!(!h.has("/api/v1/orders"));
@@ -653,6 +960,7 @@ fn a_limit_whose_replacement_is_refused_says_the_order_is_gone() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     let cancel = h.take("/api/v1/orders/old");
     h.response(
         &cancel,
@@ -669,7 +977,10 @@ fn a_limit_whose_replacement_is_refused_says_the_order_is_gone() {
     );
     h.pace();
     let error = h.done(1).unwrap_err();
-    assert!(error.contains("order is gone"), "{error}");
+    assert!(
+        error.contains("order was cancelled and its replacement was declined"),
+        "{error}"
+    );
 }
 #[test]
 fn a_partly_filled_standalone_stop_is_refused_before_any_cancel() {
@@ -697,6 +1008,7 @@ fn ambiguous_cancel_prevents_replacement() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     let cancel = h.take("/api/v1/orders/old");
     h.event(Event::HttpFailed {
         request: cancel.id,
@@ -729,6 +1041,7 @@ fn virtual_leg_amend_keeps_both_protections_and_uses_st_orders() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     h.reply(
         "/api/v1/orders/parent",
         r#"{"code":"200000","data":{"cancelledOrderIds":["parent"]}}"#,
@@ -1041,6 +1354,7 @@ fn cancel_replace_waits_for_terminal_proof_and_subtracts_intervening_fills() {
             amount,
         });
         h.metadata(false, "CROSS");
+        h.in_band();
         h.reply(
             "/orders/old",
             r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
@@ -1076,6 +1390,7 @@ fn fully_filled_order_during_cancel_is_not_replaced_by_price_only_amend() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     h.reply(
         "/orders/old",
         r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
@@ -1097,6 +1412,7 @@ fn failed_confirmation_reads_retry_without_sending_a_replacement() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     h.reply(
         "/orders/old",
         r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
@@ -1130,6 +1446,7 @@ fn active_cancellation_proof_has_a_bounded_poll_count() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     h.reply(
         "/orders/old",
         r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
@@ -1164,6 +1481,7 @@ fn explicit_active_flag_overrides_a_contradictory_canceled_status() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     h.reply(
         "/orders/old",
         r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
@@ -1283,19 +1601,19 @@ fn write_failures_preserve_definitive_refusals_and_explain_ambiguity() {
             503,
             "<html>",
             (Some(ErrorKind::VenueUnavailable), Some(Outcome::Unknown)),
-            "KuCoin write outcome is unknown. Check Open Orders",
+            "KuCoin didn’t confirm this change. Check your open orders before trying again.",
         ),
         (
             503,
             r#"{"code":"500000","msg":"busy"}"#,
             (Some(ErrorKind::VenueUnavailable), Some(Outcome::Unknown)),
-            "KuCoin write outcome is unknown. Check Open Orders",
+            "KuCoin didn’t confirm this change. Check your open orders before trying again.",
         ),
         (
             429,
             r#"{"code":"429000","msg":"too many"}"#,
             (Some(ErrorKind::RateLimited), Some(Outcome::Unknown)),
-            "KuCoin write outcome is unknown. Check Open Orders",
+            "KuCoin didn’t confirm this change. Check your open orders before trying again.",
         ),
         (
             200,
@@ -1326,7 +1644,7 @@ fn write_failures_preserve_definitive_refusals_and_explain_ambiguity() {
             200,
             r#"{"code":"200000","data":{}}"#,
             unknown,
-            "KuCoin write outcome is unknown. Check Open Orders",
+            "KuCoin didn’t confirm this change. Check your open orders before trying again.",
         ),
     ] {
         let mut h = Harness::new();
@@ -1365,6 +1683,135 @@ fn write_failures_preserve_definitive_refusals_and_explain_ambiguity() {
     invalid.client_order_id = Some("bad id!".into());
     place(&mut h, vec![invalid]);
     assert_eq!(h.failures[0].outcome, Some(Outcome::NotSent));
+}
+
+/// KuCoin's answer to a reduce-only order on a flat symbol, captured live (TEAL-42).
+fn reduce_only_capture() -> (u16, String) {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/reduce-only-refusal.json")).unwrap();
+    (
+        fixture["response"]["status"].as_u64().unwrap() as u16,
+        fixture["response"]["body"].as_str().unwrap().to_owned(),
+    )
+}
+fn reduce_only_failure(status: u16, body: &str) -> (safe_cex_engine::VenueError, Harness) {
+    let mut h = Harness::new();
+    let mut reducing = order();
+    reducing.reduce_only = Some(true);
+    place(&mut h, vec![reducing]);
+    h.metadata(false, "CROSS");
+    let request = h.take("/api/v1/orders");
+    assert!(
+        request
+            .body
+            .as_deref()
+            .unwrap()
+            .contains(r#""reduceOnly":true"#)
+    );
+    h.response(&request, status, body);
+    h.pace();
+    let [error] = std::mem::take(&mut h.failures).try_into().unwrap();
+    (error, h)
+}
+
+#[test]
+fn a_reduce_only_order_with_nothing_to_reduce_is_the_engine_refusal() {
+    use safe_cex_engine::{ErrorKind, Outcome, error::REDUCE_ONLY_REFUSED};
+    let (status, body) = reduce_only_capture();
+    let (error, h) = reduce_only_failure(status, &body);
+    assert_eq!(error.message, REDUCE_ONLY_REFUSED);
+    assert_eq!(error.kind, Some(ErrorKind::Rejected));
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(error.venue_code.as_deref(), Some("300009"));
+    assert_eq!(
+        error.venue_message.as_deref(),
+        Some("No open positions to close.")
+    );
+    // A proven refusal is never resent.
+    assert!(!h.has("/api/v1/orders"));
+    // Without the exact captured pair (HTTP 200, string code 300009, this message)
+    // the answer keeps master's verdict and text.
+    for (status, body, outcome) in [
+        (
+            200,
+            body.replace("No open positions to close.", "Some other 300009 refusal"),
+            Outcome::Rejected,
+        ),
+        (200, body.replace("300009", "300010"), Outcome::Rejected),
+        (200, body.replace("\"300009\"", "300009"), Outcome::Unknown),
+        (400, body.clone(), Outcome::Rejected),
+        (503, body.clone(), Outcome::Unknown),
+    ] {
+        let (error, _) = reduce_only_failure(status, &body);
+        assert_eq!(error.outcome, Some(outcome), "{status} {body}");
+        assert_ne!(error.message, REDUCE_ONLY_REFUSED, "{status} {body}");
+    }
+}
+
+/// Cancel-then-replace with the replacement refused by `body`; the cancel took effect.
+fn refused_amend_replacement(status: u16, body: &str) -> (String, safe_cex_engine::VenueError) {
+    let mut h = Harness::new();
+    h.set_order("old", OrderType::Limit, 6.0);
+    h.command(Command::AmendOrder {
+        command: 1,
+        id: "old".into(),
+        price: Some(101.0),
+        amount: None,
+    });
+    h.metadata(false, "CROSS");
+    h.in_band();
+    let cancel = h.take("/api/v1/orders/old");
+    h.response(
+        &cancel,
+        200,
+        r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
+    );
+    h.pace();
+    h.confirm_cancel("old", 10.0, 4.0);
+    let create = h.take("/api/v1/orders");
+    h.response(&create, status, body);
+    h.pace();
+    assert!(!h.has("/api/v1/orders"));
+    let text = h.done(1).unwrap_err();
+    let [error] = std::mem::take(&mut h.failures).try_into().unwrap();
+    (text, error)
+}
+
+#[test]
+fn a_reduce_only_refusal_of_an_amend_replacement_says_the_order_is_gone() {
+    use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+    let (status, body) = reduce_only_capture();
+    let (text, error) = refused_amend_replacement(status, &body);
+    assert!(
+        text.contains("order was cancelled and its replacement was declined"),
+        "{text}"
+    );
+    assert!(text.contains(REDUCE_ONLY_REFUSED), "{text}");
+    assert_eq!(error.venue_code.as_deref(), Some("300009"));
+    // The outcome is whatever master gives any refused replacement after an
+    // effective cancel; only the reason text changes.
+    let (_, master) =
+        refused_amend_replacement(200, r#"{"code":"300003","msg":"Balance insufficient"}"#);
+    assert_eq!((error.kind, error.outcome), (master.kind, master.outcome));
+}
+
+#[test]
+fn the_reduce_only_body_on_a_cancel_keeps_the_ordinary_verdict() {
+    use safe_cex_engine::{Outcome, error::REDUCE_ONLY_REFUSED};
+    let (status, body) = reduce_only_capture();
+    let mut h = Harness::new();
+    h.set_order("old", OrderType::Limit, 6.0);
+    h.command(Command::CancelOrders {
+        command: 1,
+        ids: vec!["old".into()],
+    });
+    let cancel = h.take("/api/v1/orders/old");
+    assert_eq!(cancel.method, Method::Delete);
+    h.response(&cancel, status, &body);
+    h.pace();
+    let [error] = std::mem::take(&mut h.failures).try_into().unwrap();
+    assert_ne!(error.message, REDUCE_ONLY_REFUSED, "{error:?}");
+    assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
 }
 
 #[test]
@@ -1426,7 +1873,7 @@ fn cancel_legs_combine_outcomes_without_overclaiming() {
         assert_eq!(
             h.done(1).as_ref().unwrap_err(),
             if outcome.1 == Some(Outcome::Unknown) {
-                "KuCoin write outcome is unknown. Check Open Orders"
+                "KuCoin didn’t confirm this change. Check your open orders before trying again."
             } else {
                 "KuCoin API Error 100001: Unknown order (HTTP 400)"
             }
@@ -1567,6 +2014,10 @@ fn writes(h: &Harness) -> Vec<String> {
 /// replacement is the next write.
 fn to_replacement(h: &mut Harness, id: &str, filled: f64) -> HttpRequest {
     h.metadata(false, "CROSS");
+    // A limit replacement's band read admits it; stops read none.
+    if h.has("/api/v1/contracts/") {
+        h.in_band();
+    }
     let cancel = h.take(&format!("/api/v1/orders/{id}"));
     assert_eq!(cancel.method, Method::Delete);
     h.response(
@@ -1724,7 +2175,7 @@ fn assert_unknown_stop(h: &Harness) {
     assert!(
         error
             .message
-            .contains("outcome is unknown. Check Open Orders"),
+            .contains("wasn’t confirmed. Check your open orders"),
         "{}",
         error.message
     );
@@ -1874,8 +2325,8 @@ fn a_lost_cancel_confirmation_is_unknown_with_no_put_back_or_resend() {
         );
         assert_eq!(error.protection, None);
         assert!(
-            error.message.contains("could not be confirmed")
-                && error.message.contains("unknown")
+            error.message.contains("wasn’t confirmed")
+                && error.message.contains("confirm")
                 && error.message.contains("no replacement was sent"),
             "{}",
             error.message
@@ -2228,6 +2679,7 @@ fn an_ordinary_limit_amend_keeps_the_original_close_order_wire_shape() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     h.reply(
         "/api/v1/orders/old",
         r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
@@ -2425,7 +2877,7 @@ fn managed_stop_ambiguous_writes_never_restore_or_resend() {
             assert_eq!(failure(&h).outcome, Some(Outcome::Unknown));
             assert_eq!(failure(&h).protection, None);
             assert!(writes(&h).is_empty());
-            assert!(failure(&h).message.contains("outcome is unknown"));
+            assert!(failure(&h).message.contains("confirm"));
         }
     }
 }
@@ -3036,18 +3488,18 @@ fn protective_failure_words_keep_the_kind_and_protected_position_side() {
                     }
                     "refused" => format!("Your BTCUSDT {position} position has no {label}"),
                     "unknown_cancel" => format!(
-                        "Your BTCUSDT {position} position's {label} edit outcome is unknown"
+                        "The {label} edit for your BTCUSDT {position} position wasn’t confirmed"
                     ),
                     "unknown_proof" => format!(
-                        "Your BTCUSDT {position} position's {label} cancel was sent but could not be confirmed"
+                        "The {label} cancellation for your BTCUSDT {position} position wasn’t confirmed"
                     ),
                     "unknown_place" => {
                         format!(
-                            "Your BTCUSDT {position} position's {label} replacement outcome is unknown"
+                            "The replacement {label} for your BTCUSDT {position} position wasn’t confirmed"
                         )
                     }
                     _ => format!(
-                        "Your BTCUSDT {position} position's {label} put-back outcome is unknown"
+                        "Restoring the original {label} for your BTCUSDT {position} position wasn’t confirmed"
                     ),
                 };
                 assert!(
@@ -3056,7 +3508,7 @@ fn protective_failure_words_keep_the_kind_and_protected_position_side() {
                     error.message
                 );
                 assert_eq!(
-                    error.message.matches("Your BTCUSDT").count(),
+                    error.message.matches("BTCUSDT").count(),
                     1,
                     "{}",
                     error.message
@@ -3149,6 +3601,9 @@ fn dispatched_write_ambiguity_matrix() {
                         }
                     } else {
                         h.metadata(false, "CROSS");
+                        if operation == "amend_cancel" {
+                            h.in_band();
+                        }
                         h.take("/api/v1/orders/old")
                     }
                 }
@@ -3191,10 +3646,15 @@ fn dispatched_write_ambiguity_matrix() {
             let case = format!("{operation} {status} {body}: {error:?}");
             assert_eq!(error.outcome, Some(Outcome::Unknown), "{case}");
             let text = error.legacy_text().to_lowercase();
-            assert!(
-                text.contains("unknown") && text.contains("check open orders"),
-                "{case}"
-            );
+            // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+            let guidance = if operation == "setting" {
+                text.contains("check the setting before trying again")
+                    && !text.contains("open orders")
+            } else {
+                text.replace("check your open orders", "check open orders")
+                    .contains("check open orders")
+            };
+            assert!(text.contains("confirm") && guidance, "{case}");
             assert!(
                 !text.contains("refused") && !text.contains("no stop"),
                 "{case}"
@@ -3220,7 +3680,13 @@ fn review_3259_futures_business_rate_create_is_unknown() {
     assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
     assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
     assert_eq!(error.venue_code.as_deref(), Some("200002"));
-    assert!(error.message.contains("unknown") && error.message.contains("Check Open Orders"));
+    assert!(
+        error.message.contains("confirm")
+            && error
+                .message
+                .replace("Check your open orders", "Check Open Orders")
+                .contains("Check Open Orders")
+    );
     assert!(writes(&h).is_empty());
 }
 
@@ -3242,7 +3708,13 @@ fn review_3259_futures_business_rate_cancel_never_falls_back() {
     let error = failure(&h);
     assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
     assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
-    assert!(error.message.contains("unknown") && error.message.contains("Check Open Orders"));
+    assert!(
+        error.message.contains("confirm")
+            && error
+                .message
+                .replace("Check your open orders", "Check Open Orders")
+                .contains("Check Open Orders")
+    );
     assert!(writes(&h).is_empty());
 }
 
@@ -3271,7 +3743,11 @@ fn review_3259_cancel_job_keeps_the_unknown_legs_text() {
         assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
         assert_eq!(error.venue_code.as_deref(), Some("429000"));
         assert!(
-            error.message.contains("unknown") && error.message.contains("Check Open Orders"),
+            error.message.contains("confirm")
+                && error
+                    .message
+                    .replace("Check your open orders", "Check Open Orders")
+                    .contains("Check Open Orders"),
             "{error:?}"
         );
         assert!(!error.message.contains("refused"), "{error:?}");
@@ -3333,8 +3809,17 @@ fn review_3259_futures_warning_is_normalized_before_the_terminal() {
             .collect();
         assert_eq!(warnings.len(), 1, "{operation}: {:?}", h.actions);
         let (warning_at, message) = warnings[0];
+        // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+        let guidance = if operation == "setting" {
+            message.contains("Check the setting before trying again")
+                && !message.contains("open orders")
+        } else {
+            message
+                .replace("Check your open orders", "Check Open Orders")
+                .contains("Check Open Orders")
+        };
         assert!(
-            message.contains("unknown") && message.contains("Check Open Orders"),
+            message.contains("confirm") && guidance,
             "{operation}: {message}"
         );
         assert!(!message.contains("refused"), "{operation}: {message}");
@@ -3404,7 +3889,11 @@ fn postmerge_two_cancel_unknown_native_message_stays_actionable() {
     assert_eq!(error.venue_code.as_deref(), Some("500000"));
     assert_eq!(error.venue_message.as_deref(), Some("system error"));
     assert!(
-        error.message.contains("unknown") && error.message.contains("Check Open Orders"),
+        error.message.contains("confirm")
+            && error
+                .message
+                .replace("Check your open orders", "Check Open Orders")
+                .contains("Check Open Orders"),
         "{error:?}"
     );
 }
@@ -3414,6 +3903,7 @@ fn postmerge_accepted_cancel_proof_warning_explains_uncertainty() {
     h.set_order("old", OrderType::Limit, 6.0);
     amend_stop(&mut h, "old", 120.0);
     h.metadata(false, "CROSS");
+    h.in_band();
     let cancel = h.take("/api/v1/orders/old");
     h.response(
         &cancel,
@@ -3445,9 +3935,298 @@ fn postmerge_accepted_cancel_proof_warning_explains_uncertainty() {
         .collect();
     assert!(!warnings.is_empty());
     assert!(
-        warnings
-            .iter()
-            .all(|text| text.contains("unknown") && text.contains("Check Open Orders")),
+        warnings.iter().all(|text| text.contains("confirm")
+            && text
+                .replace("Check your open orders", "Check Open Orders")
+                .contains("Check Open Orders")),
         "{warnings:?}"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_trade_refusal_keeps_write_reserve_and_typed_reason() {
+    let mut h = Harness::new();
+    h.command(Command::PlaceOrders {
+        command: 91,
+        orders: vec![order()],
+    });
+    h.metadata(true, "CROSS");
+    let request = h.take("/orders");
+    assert_eq!(
+        h.engine.legacy_http_budget_class(request.id, &request.url),
+        safe_cex_engine::request_budget::RequestClass::OrderWrite
+    );
+    assert_eq!(h.engine.http_write_commands(request.id), [91]);
+    h.engine
+        .legacy_http_budget_refused(h.now, request.id, "Allowance reached. Try again shortly.");
+    h.engine.drain_actions().for_each(|action| {
+        let action = plain(action, &mut h.failures);
+        h.actions.push(action);
+    });
+    h.pace();
+    assert_eq!(h.failures.len(), 1);
+    assert_eq!(
+        h.failures[0].kind,
+        Some(safe_cex_engine::ErrorKind::RateLimited)
+    );
+    assert_eq!(h.failures[0].outcome, Some(Outcome::NotSent));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn metadata_prerequisites_use_write_reserve_before_any_order() {
+    use safe_cex_engine::request_context::HttpAction;
+    let mut h = Harness::new();
+    h.engine.handle(
+        h.now,
+        Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![order()],
+        }),
+    );
+    h.engine.prepare_dispatch(h.now);
+    let actions: Vec<_> = h.engine.drain_actions().collect();
+    let mut reads = 0;
+    for action in actions {
+        if let Action::ManagedHttp(action) = action
+            && let HttpAction::Prepare {
+                preparation,
+                request,
+                ..
+            } = *action
+        {
+            assert_eq!(request.method, Method::Get);
+            assert!(
+                h.engine.http_request_write_owned(preparation),
+                "{}",
+                request.url
+            );
+            reads += 1;
+        }
+    }
+    assert_eq!(reads, 2);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn refused_metadata_settles_waiting_placement_without_retry_or_timeout() {
+    use safe_cex_engine::request_context::{Error, HttpAction};
+    let mut h = Harness::new();
+    h.engine.handle(
+        h.now,
+        Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![order()],
+        }),
+    );
+    h.engine.prepare_dispatch(h.now);
+    let token = h
+        .engine
+        .drain_actions()
+        .find_map(|action| match action {
+            Action::ManagedHttp(a) => match *a {
+                HttpAction::Prepare {
+                    preparation,
+                    request,
+                    ..
+                } if request.url.contains("getMarginMode") => Some(preparation),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    h.engine.http_preparation_failed(
+        h.now,
+        token,
+        Error::Invalid,
+        safe_cex_engine::VenueError::new("Allowance reached. Try again shortly.")
+            .kind(safe_cex_engine::ErrorKind::RateLimited)
+            .outcome(Outcome::NotSent),
+    );
+    let actions: Vec<_> = h.engine.drain_actions().collect();
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 1, error }) => Some(error),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("immediate typed metadata refusal: {actions:?}"));
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn refused_mode_metadata_leaves_unrelated_cancel_queued() {
+    use safe_cex_engine::request_context::{Error, HttpAction};
+    let mut h = Harness::new();
+    h.set_order("old", OrderType::Limit, 1.);
+    h.engine.handle(
+        h.now,
+        Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![order()],
+        }),
+    );
+    h.engine.handle(
+        h.now,
+        Event::Command(Command::CancelOrders {
+            command: 2,
+            ids: vec!["old".into()],
+        }),
+    );
+    h.engine.prepare_dispatch(h.now);
+    let actions: Vec<_> = h.engine.drain_actions().collect();
+    let token = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::ManagedHttp(a) => match a.as_ref() {
+                HttpAction::Prepare {
+                    preparation,
+                    request,
+                    ..
+                } if request.url.contains("getPositionMode") => Some(*preparation),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    let (timer, at_ms) = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms == h.now + 20. => Some((*timer, *at_ms)),
+            _ => None,
+        })
+        .unwrap();
+    let margin = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::ManagedHttp(a) => match a.as_ref() {
+                HttpAction::Prepare {
+                    preparation,
+                    request,
+                    ..
+                } if request.url.contains("getMarginMode") => Some(*preparation),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    h.actions.extend(actions);
+    h.engine.http_prepared(
+        h.now,
+        margin,
+        safe_cex_engine::request_context::Prepared {
+            id: margin.attempt().request.0,
+            expires_at: None,
+        },
+    );
+    let actions: Vec<_> = h.engine.drain_actions().collect();
+    let margin = actions
+        .into_iter()
+        .find_map(|a| match a {
+            Action::ManagedHttp(a) => match *a {
+                HttpAction::Bind {
+                    permit, request, ..
+                } => {
+                    h.engine.claim_http(h.now, permit).unwrap();
+                    Some(request)
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    h.response(
+        &margin,
+        200,
+        r#"{"code":"200000","data":{"marginMode":"ISOLATED"}}"#,
+    );
+    h.engine.http_preparation_failed(
+        h.now,
+        token,
+        Error::Invalid,
+        safe_cex_engine::VenueError::new("Allowance reached. Try again shortly.")
+            .kind(safe_cex_engine::ErrorKind::RateLimited)
+            .outcome(Outcome::NotSent),
+    );
+    let actions: Vec<_> = h.engine.drain_actions().collect();
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 1, .. })))
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 2, .. })))
+    );
+    h.actions.extend(actions);
+    h.now = at_ms;
+    h.event(Event::TimerFired { timer });
+    let cancel = h.take("/orders/old");
+    h.response(
+        &cancel,
+        200,
+        r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
+    );
+    h.pace();
+    assert!(h.done(2).is_ok());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn protective_metadata_refusal_keeps_original_and_typed_error() {
+    use safe_cex_engine::request_context::{Error, HttpAction};
+    let mut h = Harness::new();
+    let price = protective_kind(&mut h, OrderType::StopLoss, OrderSide::Sell);
+    h.engine.handle(
+        h.now,
+        Event::Command(Command::AmendOrder {
+            command: 91,
+            id: "old".into(),
+            price: Some(price),
+            amount: None,
+        }),
+    );
+    h.engine.prepare_dispatch(h.now);
+    let token = h
+        .engine
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::ManagedHttp(a) => match *a {
+                HttpAction::Prepare {
+                    preparation,
+                    request,
+                    ..
+                } if request.url.contains("getMarginMode") => Some(preparation),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    assert!(h.engine.http_request_write_owned(token));
+    h.engine.http_preparation_failed(
+        h.now,
+        token,
+        Error::Invalid,
+        safe_cex_engine::VenueError::new("Allowance reached. Try again shortly.")
+            .kind(safe_cex_engine::ErrorKind::RateLimited)
+            .outcome(Outcome::NotSent),
+    );
+    let actions: Vec<_> = h.engine.drain_actions().collect();
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 91, error }) => Some(error),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert_eq!(
+        h.engine.store().order("old").unwrap().status,
+        OrderStatus::Open
     );
 }

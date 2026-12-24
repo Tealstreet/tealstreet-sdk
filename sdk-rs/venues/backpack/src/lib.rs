@@ -7,6 +7,7 @@ mod repair;
 pub mod sign;
 mod socket_codec;
 mod trading;
+mod unknown_telemetry;
 mod wire;
 
 use safe_cex_engine::book::{Book, BookSide};
@@ -62,6 +63,7 @@ pub enum Pending {
     Markets {
         context: Context,
         rows: Vec<Market>,
+        price_limits: HashMap<String, PriceFilter>,
         skipped: Vec<String>,
     },
     Daily {
@@ -219,6 +221,7 @@ impl Backpack {
                 Pending::Markets {
                     context: context.clone(),
                     rows: vec![],
+                    price_limits: HashMap::new(),
                     skipped: vec![],
                 },
             ),
@@ -307,6 +310,7 @@ impl Backpack {
             Pending::Markets {
                 context,
                 rows,
+                price_limits,
                 skipped,
             } => {
                 if rows.is_empty() {
@@ -321,6 +325,7 @@ impl Backpack {
                     rows
                 };
                 cx.store.set_markets(rows);
+                self.trading.price_limits.extend(price_limits);
                 let previous = std::mem::take(&mut self.skipped_markets);
                 self.skipped_markets = skipped
                     .into_iter()
@@ -785,6 +790,18 @@ impl Backpack {
 }
 
 impl Venue for Backpack {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
+    fn display_name(&self) -> Option<&str> {
+        Some("Backpack")
+    }
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(unknown_telemetry::engine)
+    }
+
     fn managed_sockets() -> bool {
         true
     }
@@ -808,10 +825,22 @@ impl Venue for Backpack {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             account: safe_cex_engine::AccountLookup::Query,
             order_book_query: true,
+            order_read_covers: true,
             ..safe_cex_engine::Capabilities::BASE
         }
+    }
+    fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
+        // An uncertain write keeps waiting for the next poll, as before; only a refresh ask reads.
+        if cx.orders_refresh_pending() {
+            self.refresh_orders(cx);
+        }
+    }
+    // Every accepted `/api/v1/orders` read commits its cover (`ORDERS_READ`).
+    fn refreshes_orders(&self) -> bool {
+        true
     }
     fn start(&mut self, cx: &mut Cx<'_, Pending>) {
         if let Some(Err(error)) = self.options.read_credentials_status {
@@ -915,7 +944,12 @@ impl Venue for Backpack {
                 self.account_item(cx, request, item);
                 return;
             }
-            Pending::Markets { rows, skipped, .. } => {
+            Pending::Markets {
+                rows,
+                price_limits,
+                skipped,
+                ..
+            } => {
                 let r = serde_json::from_str::<MarketRow<'_>>(item).map(|r| {
                     if r.visible == Some(false)
                         || r.market_type != "PERP"
@@ -969,11 +1003,14 @@ impl Venue for Backpack {
                         is_spot: Some(false),
                         is_perpetual: Some(true),
                         is_read_only: None,
+                        isolated_only: None,
+                        reduce_only_market: true,
                         taker_fee: None,
                         maker_fee: None,
                     };
                     let tradable = market.precision.is_tradable();
                     if tradable {
+                        price_limits.insert(market.symbol.clone(), r.filters.price);
                         rows.push(market);
                     }
                     tradable
@@ -1138,6 +1175,18 @@ impl Venue for Backpack {
             ),
         }
     }
+    fn http_release_veto(
+        &self,
+        _store: &safe_cex_engine::Store,
+        pending: &Pending,
+        _release: &safe_cex_engine::request_context::HttpRelease,
+    ) -> Result<(), safe_cex_engine::VenueError> {
+        match pending {
+            Pending::Trade(request) => self.trade_attachment_veto(request),
+            Pending::Repair(request) => self.repair_attachment_veto(request),
+            _ => Ok(()),
+        }
+    }
     fn unproven_http_evidence(
         &self,
         pending: &Pending,
@@ -1148,6 +1197,19 @@ impl Venue for Backpack {
             self.trade_unproven_evidence(request, response, evidence);
         }
     }
+    fn independent_write_plans() -> bool {
+        true
+    }
+
+    fn independent_write_expired(
+        &mut self,
+        _cx: &Cx<'_, Pending>,
+        owner: safe_cex_engine::request_context::Owner,
+        error: safe_cex_engine::VenueError,
+    ) -> safe_cex_engine::VenueError {
+        self.independent_cleanup_expired(owner, error)
+    }
+
     fn on_http_failed(
         &mut self,
         cx: &mut Cx<'_, Pending>,

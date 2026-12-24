@@ -37,6 +37,47 @@
           "category": "rust-better",
           "rationale": "K7: Rust moves a stop with the native editorder and keeps its id; TS cancels and replaces it under a new id, leaving a moment with no stop.",
           "evidence": "sdk-rs/harness/private-tape-kraken.mjs amendOrder 202, tagged impl rust and ts (#2742)."
+        },
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"fill-1\"",
+            "checkpoint 1 account.fills[0].executionId: ts=null rust=\"fill-1\"",
+            "checkpoint 10 account.fills[0].executionId: ts=null rust=\"fill-1\"",
+            "checkpoint 11 account.fills[0].executionId: ts=null rust=\"fill-1\"",
+            "checkpoint 12 account.fills[0].executionId: ts=null rust=\"fill-1\"",
+            "checkpoint 13 account.fills[0].executionId: ts=null rust=\"fill-1\"",
+            "checkpoint 14 account.fills[0].executionId: ts=null rust=\"fill-1\"",
+            "checkpoint 15 account.fills[0].executionId: ts=null rust=\"fill-1\"",
+            "checkpoint 16 account.fills[0].executionId: ts=null rust=\"fill-1\"",
+            "checkpoint 2 account.fills[0].executionId: ts=null rust=\"fill-1\"",
+            "checkpoint 3 account.fills[0].executionId: ts=null rust=\"fill-1\"",
+            "checkpoint 4 account.fills[0].executionId: ts=null rust=\"fill-1\"",
+            "checkpoint 5 account.fills[0].executionId: ts=null rust=\"fill-1\"",
+            "checkpoint 6 account.fills[0].executionId: ts=null rust=\"fill-1\"",
+            "checkpoint 7 account.fills[0].executionId: ts=null rust=\"fill-1\"",
+            "checkpoint 8 account.fills[0].executionId: ts=null rust=\"fill-1\"",
+            "checkpoint 9 account.fills[0].executionId: ts=null rust=\"fill-1\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The kraken TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/kraken-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        }
+      ]
+    },
+    {
+      "venue": "krakenspot",
+      "tape": "sdk-rs/harness/tapes/krakenspot-private.jsonl",
+      "tapeSha256": "871a2a0c44aa9c767425308a6825bbd321c8e27af2e0bb65d8e99d231c3fed64",
+      "diagnostics": [
+        {
+          "failures": [
+            "checkpoint 7 account.orders[0].amount: ts=2 rust=3",
+            "checkpoint 7 account.orders[0].price: ts=90 rust=91",
+            "checkpoint 7 account.orders[0].remaining: ts=2 rust=3"
+          ],
+          "category": "rust-better",
+          "rationale": "TEAL-219: a proven AmendOrder (an ack carrying a non-empty amend_id) moves the stored row at once, so a down private socket does not leave the old price and size on screen. TS waits for the amended execution frame or the next OpenOrders poll; Rust shows the edit as soon as the venue acknowledges it.",
+          "evidence": "sdk-rs/harness/private-tape-krakenspot.mjs: amendOrder O-100 to 91 x 3 at t=3000, AmendOrder ack amend-1, checkpoint 7 before the amended frame at t=3200; venues/kraken/tests/native_amend_stored_row.rs pins the move (#4024)."
         }
       ]
     },
@@ -7665,7 +7706,7 @@
     {
       "venue": "blofin",
       "tape": "sdk-rs/harness/tapes/blofin-private.jsonl",
-      "tapeSha256": "94dd6921a0c3e5f3ac734348ba5a423018cb36ab7f61bdfc42521fe091a3e795",
+      "tapeSha256": "32f9c493240cf07f5465e3c0833f07afd1a7eb8634d5d6e1798f4892ba062a85",
       "diagnostics": [
         {
           "failures": [
@@ -7737,6 +7778,38 @@
           "category": "rust-better",
           "rationale": "min_notional is dollars, not a size. TS publishes it as the minimum amount, so SOL shows a minimum of 10 contracts, about 940 dollars, and an order defaulting to the minimum sends that.",
           "evidence": "Live SOL market row from deaws2; venues/paradex/tests/public.rs."
+        },
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"fill-3001-a\"",
+            "account fills[1].executionId: ts=null rust=\"fill-3001-b\"",
+            "account fills[2].executionId: ts=null rust=\"fill-1\"",
+            "checkpoint 10 account.fills[0].executionId: ts=null rust=\"fill-3001-a\"",
+            "checkpoint 10 account.fills[1].executionId: ts=null rust=\"fill-3001-b\"",
+            "checkpoint 11 account.fills[0].executionId: ts=null rust=\"fill-3001-a\"",
+            "checkpoint 11 account.fills[1].executionId: ts=null rust=\"fill-3001-b\"",
+            "checkpoint 12 account.fills[0].executionId: ts=null rust=\"fill-3001-a\"",
+            "checkpoint 12 account.fills[1].executionId: ts=null rust=\"fill-3001-b\"",
+            "checkpoint 13 account.fills[0].executionId: ts=null rust=\"fill-3001-a\"",
+            "checkpoint 13 account.fills[1].executionId: ts=null rust=\"fill-3001-b\"",
+            "checkpoint 14 account.fills[0].executionId: ts=null rust=\"fill-3001-a\"",
+            "checkpoint 14 account.fills[1].executionId: ts=null rust=\"fill-3001-b\"",
+            "checkpoint 15 account.fills[0].executionId: ts=null rust=\"fill-3001-a\"",
+            "checkpoint 15 account.fills[1].executionId: ts=null rust=\"fill-3001-b\"",
+            "checkpoint 16 account.fills[0].executionId: ts=null rust=\"fill-3001-a\"",
+            "checkpoint 16 account.fills[1].executionId: ts=null rust=\"fill-3001-b\"",
+            "checkpoint 17 account.fills[0].executionId: ts=null rust=\"fill-3001-a\"",
+            "checkpoint 17 account.fills[1].executionId: ts=null rust=\"fill-3001-b\"",
+            "checkpoint 17 account.fills[2].executionId: ts=null rust=\"fill-1\"",
+            "checkpoint 7 account.fills[0].executionId: ts=null rust=\"fill-3001-a\"",
+            "checkpoint 8 account.fills[0].executionId: ts=null rust=\"fill-3001-a\"",
+            "checkpoint 8 account.fills[1].executionId: ts=null rust=\"fill-3001-b\"",
+            "checkpoint 9 account.fills[0].executionId: ts=null rust=\"fill-3001-a\"",
+            "checkpoint 9 account.fills[1].executionId: ts=null rust=\"fill-3001-b\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The paradex TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/paradex-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
         }
       ]
     },
@@ -8153,7 +8226,7 @@
     {
       "venue": "lighter",
       "tape": "sdk-rs/harness/tapes/lighter-private.jsonl",
-      "tapeSha256": "f63e97022245a0f232bb73e34bf535e642c3886b92268e08453f8d44f5be10b9",
+      "tapeSha256": "8859c723994614c56507de71258a424e3b0b0cf24ad6ac8529466550bff1807a",
       "diagnostics": [
         {
           "failures": [
@@ -8165,9 +8238,9 @@
             "checkpoint 11 account.orders[2].clientOrderId: ts=null rust=\"7004\"",
             "checkpoint 7 account.orders[1].clientOrderId: ts=null rust=\"7003\"",
             "checkpoint 7 account.orders[2].clientOrderId: ts=null rust=\"7004\"",
-            "checkpoint 8 account.orders[0].clientOrderId: ts=null rust=\"179245440400091\"",
-            "checkpoint 8 account.orders[1].clientOrderId: ts=null rust=\"179245440400092\"",
-            "checkpoint 8 account.orders[2].clientOrderId: ts=null rust=\"179245440400093\"",
+            "checkpoint 8 account.orders[0].clientOrderId: ts=null rust=\"179245440400039\"",
+            "checkpoint 8 account.orders[1].clientOrderId: ts=null rust=\"179245440400071\"",
+            "checkpoint 8 account.orders[2].clientOrderId: ts=null rust=\"179245440400072\"",
             "checkpoint 9 account.orders[1].clientOrderId: ts=null rust=\"7003\""
           ],
           "category": "rust-better",
@@ -8256,13 +8329,22 @@
           "category": "rust-better",
           "rationale": "AGT-45: Rust edits a resting limit in place with the native ModifyOrder (tx 17), so 7002 keeps its id at the new price and size; TS cancels it and places a replacement under a new index, which its later snapshot omits. Every later row shifts by that one retained order.",
           "evidence": "sdk-rs/harness/private-tape-lighter.mjs amendOrder 7002, tagged impl rust (tx 17) and ts (cancel and replace); sdk-rs/venues/lighter/tests/trading.rs a_limit_amend_is_one_native_modify_that_keeps_the_order."
+        },
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"execution-1\"",
+            "checkpoint 11 account.fills[0].executionId: ts=null rust=\"execution-1\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The lighter TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/lighter-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
         }
       ]
     },
     {
       "venue": "lighter",
       "tape": "sdk-rs/harness/tapes/lighter-testnet-private.jsonl",
-      "tapeSha256": "a5adb892f8b4a7af8b4309bdff7b0893fdaf75d0447e51921d0779b42d21125b",
+      "tapeSha256": "665dd97881a0109227397fff5a92e6a879ad62fc3196f91f6ee71b30bb277ee4",
       "diagnostics": [
         {
           "failures": [
@@ -8274,9 +8356,9 @@
             "checkpoint 11 account.orders[2].clientOrderId: ts=null rust=\"7004\"",
             "checkpoint 7 account.orders[1].clientOrderId: ts=null rust=\"7003\"",
             "checkpoint 7 account.orders[2].clientOrderId: ts=null rust=\"7004\"",
-            "checkpoint 8 account.orders[0].clientOrderId: ts=null rust=\"179245440400099\"",
-            "checkpoint 8 account.orders[1].clientOrderId: ts=null rust=\"179245440400100\"",
-            "checkpoint 8 account.orders[2].clientOrderId: ts=null rust=\"179245440400101\"",
+            "checkpoint 8 account.orders[0].clientOrderId: ts=null rust=\"179245440400085\"",
+            "checkpoint 8 account.orders[1].clientOrderId: ts=null rust=\"179245440400086\"",
+            "checkpoint 8 account.orders[2].clientOrderId: ts=null rust=\"179245440400087\"",
             "checkpoint 9 account.orders[1].clientOrderId: ts=null rust=\"7003\""
           ],
           "category": "rust-better",
@@ -8365,13 +8447,22 @@
           "category": "rust-better",
           "rationale": "AGT-45: Rust edits a resting limit in place with the native ModifyOrder (tx 17), so 7002 keeps its id at the new price and size; TS cancels it and places a replacement under a new index, which its later snapshot omits. Every later row shifts by that one retained order.",
           "evidence": "sdk-rs/harness/private-tape-lighter.mjs amendOrder 7002, tagged impl rust (tx 17) and ts (cancel and replace); sdk-rs/venues/lighter/tests/trading.rs a_limit_amend_is_one_native_modify_that_keeps_the_order."
+        },
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"execution-1\"",
+            "checkpoint 11 account.fills[0].executionId: ts=null rust=\"execution-1\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The lighter TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/lighter-testnet-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
         }
       ]
     },
     {
       "venue": "lighter-robinhood",
       "tape": "sdk-rs/harness/tapes/lighter-robinhood-private.jsonl",
-      "tapeSha256": "dbc5d9e90429ad47040acbacf7cd50bc3c8f04517f599897c37d427e4def9d93",
+      "tapeSha256": "6d58c24f0e76ea23bc3298b5ccb221c613710024896484703731133c76aa853e",
       "diagnostics": [
         {
           "failures": [
@@ -8383,9 +8474,9 @@
             "checkpoint 11 account.orders[2].clientOrderId: ts=null rust=\"7004\"",
             "checkpoint 7 account.orders[1].clientOrderId: ts=null rust=\"7003\"",
             "checkpoint 7 account.orders[2].clientOrderId: ts=null rust=\"7004\"",
-            "checkpoint 8 account.orders[0].clientOrderId: ts=null rust=\"179245440400049\"",
-            "checkpoint 8 account.orders[1].clientOrderId: ts=null rust=\"179245440400050\"",
-            "checkpoint 8 account.orders[2].clientOrderId: ts=null rust=\"179245440400051\"",
+            "checkpoint 8 account.orders[0].clientOrderId: ts=null rust=\"179245440400093\"",
+            "checkpoint 8 account.orders[1].clientOrderId: ts=null rust=\"179245440400094\"",
+            "checkpoint 8 account.orders[2].clientOrderId: ts=null rust=\"179245440400095\"",
             "checkpoint 9 account.orders[1].clientOrderId: ts=null rust=\"7003\""
           ],
           "category": "rust-better",
@@ -8474,13 +8565,22 @@
           "category": "rust-better",
           "rationale": "AGT-45: Rust edits a resting limit in place with the native ModifyOrder (tx 17), so 7002 keeps its id at the new price and size; TS cancels it and places a replacement under a new index, which its later snapshot omits. Every later row shifts by that one retained order.",
           "evidence": "sdk-rs/harness/private-tape-lighter.mjs amendOrder 7002, tagged impl rust (tx 17) and ts (cancel and replace); sdk-rs/venues/lighter/tests/trading.rs a_limit_amend_is_one_native_modify_that_keeps_the_order."
+        },
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"execution-1\"",
+            "checkpoint 11 account.fills[0].executionId: ts=null rust=\"execution-1\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The lighter-robinhood TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/lighter-robinhood-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
         }
       ]
     },
     {
       "venue": "lighter-robinhood",
       "tape": "sdk-rs/harness/tapes/lighter-testnet-private.jsonl",
-      "tapeSha256": "342d57bb2129595559d85c51ad3e23e9db8979bcc01dd4276abc94583d20831e",
+      "tapeSha256": "97fc3b5b9a0b4a5c216fc8058cd24846041e441e23c8030382363a69ceb0557d",
       "diagnostics": [
         {
           "failures": [
@@ -8492,9 +8592,9 @@
             "checkpoint 11 account.orders[2].clientOrderId: ts=null rust=\"7004\"",
             "checkpoint 7 account.orders[1].clientOrderId: ts=null rust=\"7003\"",
             "checkpoint 7 account.orders[2].clientOrderId: ts=null rust=\"7004\"",
-            "checkpoint 8 account.orders[0].clientOrderId: ts=null rust=\"179245440400061\"",
-            "checkpoint 8 account.orders[1].clientOrderId: ts=null rust=\"179245440400062\"",
-            "checkpoint 8 account.orders[2].clientOrderId: ts=null rust=\"179245440400063\"",
+            "checkpoint 8 account.orders[0].clientOrderId: ts=null rust=\"179245440400050\"",
+            "checkpoint 8 account.orders[1].clientOrderId: ts=null rust=\"179245440400051\"",
+            "checkpoint 8 account.orders[2].clientOrderId: ts=null rust=\"179245440400052\"",
             "checkpoint 9 account.orders[1].clientOrderId: ts=null rust=\"7003\""
           ],
           "category": "rust-better",
@@ -8583,13 +8683,22 @@
           "category": "rust-better",
           "rationale": "AGT-45: Rust edits a resting limit in place with the native ModifyOrder (tx 17), so 7002 keeps its id at the new price and size; TS cancels it and places a replacement under a new index, which its later snapshot omits. Every later row shifts by that one retained order.",
           "evidence": "sdk-rs/harness/private-tape-lighter.mjs amendOrder 7002, tagged impl rust (tx 17) and ts (cancel and replace); sdk-rs/venues/lighter/tests/trading.rs a_limit_amend_is_one_native_modify_that_keeps_the_order."
+        },
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"execution-1\"",
+            "checkpoint 11 account.fills[0].executionId: ts=null rust=\"execution-1\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The lighter-robinhood TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/lighter-testnet-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
         }
       ]
     },
     {
       "venue": "hyperliquid",
       "tape": "sdk-rs/harness/tapes/hyperliquid-private.jsonl",
-      "tapeSha256": "7b13a769157f3523faf2f64109c8594ffaca9e681561e43b59ae7f426d1aeb2e",
+      "tapeSha256": "f46ae0d235713de3afce674d2bed60b1727344d8fc14a8cf44f1eabffac5552e",
       "diagnostics": [
         {
           "failures": [
@@ -8605,7 +8714,7 @@
     {
       "venue": "hyperliquid",
       "tape": "sdk-rs/harness/tapes/hyperliquid-spot-private.jsonl",
-      "tapeSha256": "7b2e2323e0e367eaf716b9a80dc458cf6d3f2e00643cc021504dd3e8e7590f46",
+      "tapeSha256": "c96a52768a8e5e57baffe724d02822e7c8939850906a5aadd35203a0d4e73400",
       "diagnostics": [
         {
           "failures": [
@@ -10476,14 +10585,14 @@
     {
       "venue": "okx",
       "tape": "sdk-rs/harness/tapes/okx-private.jsonl",
-      "tapeSha256": "ee67147610af9e7027fe4f9bbe8bff84ee90c046654a20f983e30edfd55d145a",
+      "tapeSha256": "4e9c2e6dd39a393c993c3c4e3b8f9a628f29a34cc4ec85ddbba3bd465eee23bb",
       "diagnostics": [
         {
           "failures": [
             "account orders[9].price: ts=200 rust=100",
             "checkpoint 0 account.orders[6].price: ts=200 rust=100",
             "checkpoint 1 account.orders[6].price: ts=200 rust=100",
-            "checkpoint 10 account.orders[7].price: ts=200 rust=100",
+            "checkpoint 10 account.orders[8].price: ts=200 rust=100",
             "checkpoint 11 account.orders[8].price: ts=200 rust=100",
             "checkpoint 12 account.orders[8].price: ts=200 rust=100",
             "checkpoint 13 account.orders[8].price: ts=200 rust=100",
@@ -10493,35 +10602,117 @@
             "checkpoint 17 account.orders[9].price: ts=200 rust=100",
             "checkpoint 18 account.orders[9].price: ts=200 rust=100",
             "checkpoint 19 account.orders[9].price: ts=200 rust=100",
-            "checkpoint 2 account.orders[6].price: ts=200 rust=100",
+            "checkpoint 2 account.orders[7].price: ts=200 rust=100",
             "checkpoint 20 account.orders[9].price: ts=200 rust=100",
             "checkpoint 21 account.orders[9].price: ts=200 rust=100",
             "checkpoint 22 account.orders[9].price: ts=200 rust=100",
             "checkpoint 3 account.orders[7].price: ts=200 rust=100",
             "checkpoint 4 account.orders[7].price: ts=200 rust=100",
-            "checkpoint 5 account.orders[7].price: ts=200 rust=100",
-            "checkpoint 6 account.orders[7].price: ts=200 rust=100",
-            "checkpoint 7 account.orders[7].price: ts=200 rust=100",
-            "checkpoint 8 account.orders[7].price: ts=200 rust=100",
-            "checkpoint 9 account.orders[7].price: ts=200 rust=100"
+            "checkpoint 5 account.orders[8].price: ts=200 rust=100",
+            "checkpoint 6 account.orders[8].price: ts=200 rust=100",
+            "checkpoint 7 account.orders[8].price: ts=200 rust=100",
+            "checkpoint 8 account.orders[8].price: ts=200 rust=100",
+            "checkpoint 9 account.orders[8].price: ts=200 rust=100"
           ],
           "category": "rust-better",
           "rationale": "A trailing stop's row price is where Tealstreet draws and drags its line. OKX documents moveTriggerPx as the move_order_stop trigger price, so Rust shows it (100) once published; with activePx pending it sits a callback behind activePx, otherwise behind the current last (#3174). TS shows last + (min(entry, callbackSpread) - max(entry, callbackSpread)) for a sell with a position, where last is the algo row's placement-time fill price: 3000 + (100 - 2900) = 200, a level mixed with a distance.",
           "evidence": "sdk-rs/harness/private-tape-okx.mjs trailing algo 204 (ETH sell, callbackSpread 100, moveTriggerPx 100, last 3000, no activePx) with the ETH position avgPx 2900; venues/okx/tests/trailing_display.rs."
+        },
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"13011\"",
+            "account fills[1].executionId: ts=null rust=\"7001\"",
+            "account fills[2].executionId: ts=null rust=\"7002\"",
+            "checkpoint 10 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 11 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 11 account.fills[1].executionId: ts=null rust=\"7001\"",
+            "checkpoint 11 account.fills[2].executionId: ts=null rust=\"7002\"",
+            "checkpoint 12 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 12 account.fills[1].executionId: ts=null rust=\"7001\"",
+            "checkpoint 12 account.fills[2].executionId: ts=null rust=\"7002\"",
+            "checkpoint 13 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 13 account.fills[1].executionId: ts=null rust=\"7001\"",
+            "checkpoint 13 account.fills[2].executionId: ts=null rust=\"7002\"",
+            "checkpoint 14 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 14 account.fills[1].executionId: ts=null rust=\"7001\"",
+            "checkpoint 14 account.fills[2].executionId: ts=null rust=\"7002\"",
+            "checkpoint 15 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 15 account.fills[1].executionId: ts=null rust=\"7001\"",
+            "checkpoint 15 account.fills[2].executionId: ts=null rust=\"7002\"",
+            "checkpoint 16 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 16 account.fills[1].executionId: ts=null rust=\"7001\"",
+            "checkpoint 16 account.fills[2].executionId: ts=null rust=\"7002\"",
+            "checkpoint 17 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 17 account.fills[1].executionId: ts=null rust=\"7001\"",
+            "checkpoint 17 account.fills[2].executionId: ts=null rust=\"7002\"",
+            "checkpoint 18 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 18 account.fills[1].executionId: ts=null rust=\"7001\"",
+            "checkpoint 18 account.fills[2].executionId: ts=null rust=\"7002\"",
+            "checkpoint 19 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 19 account.fills[1].executionId: ts=null rust=\"7001\"",
+            "checkpoint 19 account.fills[2].executionId: ts=null rust=\"7002\"",
+            "checkpoint 20 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 20 account.fills[1].executionId: ts=null rust=\"7001\"",
+            "checkpoint 20 account.fills[2].executionId: ts=null rust=\"7002\"",
+            "checkpoint 21 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 21 account.fills[1].executionId: ts=null rust=\"7001\"",
+            "checkpoint 21 account.fills[2].executionId: ts=null rust=\"7002\"",
+            "checkpoint 22 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 22 account.fills[1].executionId: ts=null rust=\"7001\"",
+            "checkpoint 22 account.fills[2].executionId: ts=null rust=\"7002\"",
+            "checkpoint 8 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 9 account.fills[0].executionId: ts=null rust=\"13011\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The okx TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/okx-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        },
+        {
+          "failures": [
+            "checkpoint 6 account.balance.currencies.USDT.free: ts=3585.664769 rust=3538.727648",
+            "checkpoint 6 account.balance.currencies.USDT.used: ts=414.335231 rust=461.272352",
+            "checkpoint 6 account.balance.free: ts=44330.66 rust=44283.73",
+            "checkpoint 7 account.balance.currencies.USDT.free: ts=3585.664769 rust=3538.727648",
+            "checkpoint 7 account.balance.currencies.USDT.used: ts=414.335231 rust=461.272352",
+            "checkpoint 7 account.balance.free: ts=44330.66 rust=44283.73"
+          ],
+          "category": "rust-better",
+          "rationale": "TEAL-226: an OKX amend ack answers the command and moves no row; Rust asks for an order census 250 ms after it. When that census lands, Rust recomputes the margin the amended orders reserve, and in these checkpoints it also holds the census-proven amended row where no order frame has reached TS yet. The TypeScript reference recomputes order margin only on its own later events, so between the census and those events Rust's balance matches the venue's open orders and TS's does not.",
+          "evidence": "sdk-rs/harness/tapes/okx-private.jsonl answers each amend's census with the venue's open set after that amend; sdk-rs/venues/okx/tests/amend_census.rs pins the ack moving no row and the census landing it. The leverage-change balance differences keep their own known-failure label."
+        },
+        {
+          "failures": [
+            "checkpoint 17 account.balance.currencies.BTC.free: ts=0.997925 rust=0.997265",
+            "checkpoint 17 account.balance.currencies.BTC.used: ts=0.002075 rust=0.002735",
+            "checkpoint 17 account.balance.free: ts=44600.33 rust=44567.33",
+            "checkpoint 5 account.balance.currencies.BTC.free: ts=0.997925 rust=0.997375",
+            "checkpoint 5 account.balance.currencies.BTC.used: ts=0.002075 rust=0.002625",
+            "checkpoint 5 account.balance.free: ts=44352.66 rust=44330.66",
+            "checkpoint 8 account.balance.currencies.BTC.free: ts=0.997375 rust=0.9973763715710723",
+            "checkpoint 8 account.balance.currencies.BTC.used: ts=0.002625 rust=0.002623628428927681",
+            "checkpoint 9 account.balance.currencies.BTC.free: ts=0.997375 rust=0.9973763715710723",
+            "checkpoint 9 account.balance.currencies.BTC.used: ts=0.002625 rust=0.002623628428927681",
+            "checkpoint 9 account.balance.currencies.USDT.free: ts=3538.727648 rust=3674.6",
+            "checkpoint 9 account.balance.currencies.USDT.used: ts=461.272352 rust=325.4",
+            "checkpoint 9 account.balance.free: ts=44283.73 rust=44419.6"
+          ],
+          "category": "rust-better",
+          "rationale": "TEAL-271: Rust recomputes the margin that open limits reserve as soon as an order frame applies a row (a placement, an amend, a partial fill, a cancel or a fill). The TypeScript reference recomputes it later, on its own balance cycle, from the orders it held then. At these checkpoints both engines hold the same open orders; Rust's balance is the reserve for exactly those orders, while TS's still reflects an earlier set.",
+          "evidence": "sdk-rs/harness/tapes/okx-private.jsonl places each of these checkpoints after an orders frame; both engines' orders[] match there, and Rust's used equals remaining × price / leverage × 1.1 over them (the partial fills reserve their remaining size at the amended price). sdk-rs/venues/okx/tests/account.rs an_order_frame_recomputes_the_margin_its_order_reserves pins the recompute."
         }
       ]
     },
     {
       "venue": "okxdemo",
       "tape": "sdk-rs/harness/tapes/okxdemo-private.jsonl",
-      "tapeSha256": "24f0e9b69933d6959dabf689d5008584c7f20aa7c8b757ac08b5e78c5ae285fd",
+      "tapeSha256": "e49ccb561dedc9816cc7f94cc20765f4a7ea814100583f7fd1a9139a1679fa3c",
       "diagnostics": [
         {
           "failures": [
             "account orders[9].price: ts=200 rust=100",
             "checkpoint 0 account.orders[6].price: ts=200 rust=100",
             "checkpoint 1 account.orders[6].price: ts=200 rust=100",
-            "checkpoint 10 account.orders[7].price: ts=200 rust=100",
+            "checkpoint 10 account.orders[8].price: ts=200 rust=100",
             "checkpoint 11 account.orders[8].price: ts=200 rust=100",
             "checkpoint 12 account.orders[8].price: ts=200 rust=100",
             "checkpoint 13 account.orders[8].price: ts=200 rust=100",
@@ -10531,38 +10722,120 @@
             "checkpoint 17 account.orders[9].price: ts=200 rust=100",
             "checkpoint 18 account.orders[9].price: ts=200 rust=100",
             "checkpoint 19 account.orders[9].price: ts=200 rust=100",
-            "checkpoint 2 account.orders[6].price: ts=200 rust=100",
+            "checkpoint 2 account.orders[7].price: ts=200 rust=100",
             "checkpoint 20 account.orders[9].price: ts=200 rust=100",
             "checkpoint 21 account.orders[9].price: ts=200 rust=100",
             "checkpoint 22 account.orders[9].price: ts=200 rust=100",
             "checkpoint 3 account.orders[7].price: ts=200 rust=100",
             "checkpoint 4 account.orders[7].price: ts=200 rust=100",
-            "checkpoint 5 account.orders[7].price: ts=200 rust=100",
-            "checkpoint 6 account.orders[7].price: ts=200 rust=100",
-            "checkpoint 7 account.orders[7].price: ts=200 rust=100",
-            "checkpoint 8 account.orders[7].price: ts=200 rust=100",
-            "checkpoint 9 account.orders[7].price: ts=200 rust=100"
+            "checkpoint 5 account.orders[8].price: ts=200 rust=100",
+            "checkpoint 6 account.orders[8].price: ts=200 rust=100",
+            "checkpoint 7 account.orders[8].price: ts=200 rust=100",
+            "checkpoint 8 account.orders[8].price: ts=200 rust=100",
+            "checkpoint 9 account.orders[8].price: ts=200 rust=100"
           ],
           "category": "rust-better",
           "rationale": "A trailing stop's row price is where Tealstreet draws and drags its line. OKX documents moveTriggerPx as the move_order_stop trigger price, so Rust shows it (100) once published; with activePx pending it sits a callback behind activePx, otherwise behind the current last (#3174). TS shows last + (min(entry, callbackSpread) - max(entry, callbackSpread)) for a sell with a position, where last is the algo row's placement-time fill price: 3000 + (100 - 2900) = 200, a level mixed with a distance.",
           "evidence": "sdk-rs/harness/private-tape-okx.mjs trailing algo 204 (ETH sell, callbackSpread 100, moveTriggerPx 100, last 3000, no activePx) with the ETH position avgPx 2900; venues/okx/tests/trailing_display.rs."
+        },
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"13011\"",
+            "account fills[1].executionId: ts=null rust=\"7001\"",
+            "account fills[2].executionId: ts=null rust=\"7002\"",
+            "checkpoint 10 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 11 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 11 account.fills[1].executionId: ts=null rust=\"7001\"",
+            "checkpoint 11 account.fills[2].executionId: ts=null rust=\"7002\"",
+            "checkpoint 12 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 12 account.fills[1].executionId: ts=null rust=\"7001\"",
+            "checkpoint 12 account.fills[2].executionId: ts=null rust=\"7002\"",
+            "checkpoint 13 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 13 account.fills[1].executionId: ts=null rust=\"7001\"",
+            "checkpoint 13 account.fills[2].executionId: ts=null rust=\"7002\"",
+            "checkpoint 14 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 14 account.fills[1].executionId: ts=null rust=\"7001\"",
+            "checkpoint 14 account.fills[2].executionId: ts=null rust=\"7002\"",
+            "checkpoint 15 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 15 account.fills[1].executionId: ts=null rust=\"7001\"",
+            "checkpoint 15 account.fills[2].executionId: ts=null rust=\"7002\"",
+            "checkpoint 16 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 16 account.fills[1].executionId: ts=null rust=\"7001\"",
+            "checkpoint 16 account.fills[2].executionId: ts=null rust=\"7002\"",
+            "checkpoint 17 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 17 account.fills[1].executionId: ts=null rust=\"7001\"",
+            "checkpoint 17 account.fills[2].executionId: ts=null rust=\"7002\"",
+            "checkpoint 18 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 18 account.fills[1].executionId: ts=null rust=\"7001\"",
+            "checkpoint 18 account.fills[2].executionId: ts=null rust=\"7002\"",
+            "checkpoint 19 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 19 account.fills[1].executionId: ts=null rust=\"7001\"",
+            "checkpoint 19 account.fills[2].executionId: ts=null rust=\"7002\"",
+            "checkpoint 20 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 20 account.fills[1].executionId: ts=null rust=\"7001\"",
+            "checkpoint 20 account.fills[2].executionId: ts=null rust=\"7002\"",
+            "checkpoint 21 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 21 account.fills[1].executionId: ts=null rust=\"7001\"",
+            "checkpoint 21 account.fills[2].executionId: ts=null rust=\"7002\"",
+            "checkpoint 22 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 22 account.fills[1].executionId: ts=null rust=\"7001\"",
+            "checkpoint 22 account.fills[2].executionId: ts=null rust=\"7002\"",
+            "checkpoint 8 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 9 account.fills[0].executionId: ts=null rust=\"13011\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The okxdemo TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/okxdemo-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        },
+        {
+          "failures": [
+            "checkpoint 6 account.balance.currencies.USDT.free: ts=3585.664769 rust=3538.727648",
+            "checkpoint 6 account.balance.currencies.USDT.used: ts=414.335231 rust=461.272352",
+            "checkpoint 6 account.balance.free: ts=44330.66 rust=44283.73",
+            "checkpoint 7 account.balance.currencies.USDT.free: ts=3585.664769 rust=3538.727648",
+            "checkpoint 7 account.balance.currencies.USDT.used: ts=414.335231 rust=461.272352",
+            "checkpoint 7 account.balance.free: ts=44330.66 rust=44283.73"
+          ],
+          "category": "rust-better",
+          "rationale": "TEAL-226: an OKX amend ack answers the command and moves no row; Rust asks for an order census 250 ms after it. When that census lands, Rust recomputes the margin the amended orders reserve, and in these checkpoints it also holds the census-proven amended row where no order frame has reached TS yet. The TypeScript reference recomputes order margin only on its own later events, so between the census and those events Rust's balance matches the venue's open orders and TS's does not.",
+          "evidence": "sdk-rs/harness/tapes/okxdemo-private.jsonl answers each amend's census with the venue's open set after that amend; sdk-rs/venues/okx/tests/amend_census.rs pins the ack moving no row and the census landing it. The leverage-change balance differences keep their own known-failure label."
+        },
+        {
+          "failures": [
+            "checkpoint 17 account.balance.currencies.BTC.free: ts=0.997925 rust=0.997265",
+            "checkpoint 17 account.balance.currencies.BTC.used: ts=0.002075 rust=0.002735",
+            "checkpoint 17 account.balance.free: ts=44600.33 rust=44567.33",
+            "checkpoint 5 account.balance.currencies.BTC.free: ts=0.997925 rust=0.997375",
+            "checkpoint 5 account.balance.currencies.BTC.used: ts=0.002075 rust=0.002625",
+            "checkpoint 5 account.balance.free: ts=44352.66 rust=44330.66",
+            "checkpoint 8 account.balance.currencies.BTC.free: ts=0.997375 rust=0.9973763715710723",
+            "checkpoint 8 account.balance.currencies.BTC.used: ts=0.002625 rust=0.002623628428927681",
+            "checkpoint 9 account.balance.currencies.BTC.free: ts=0.997375 rust=0.9973763715710723",
+            "checkpoint 9 account.balance.currencies.BTC.used: ts=0.002625 rust=0.002623628428927681",
+            "checkpoint 9 account.balance.currencies.USDT.free: ts=3538.727648 rust=3674.6",
+            "checkpoint 9 account.balance.currencies.USDT.used: ts=461.272352 rust=325.4",
+            "checkpoint 9 account.balance.free: ts=44283.73 rust=44419.6"
+          ],
+          "category": "rust-better",
+          "rationale": "TEAL-271: Rust recomputes the margin that open limits reserve as soon as an order frame applies a row (a placement, an amend, a partial fill, a cancel or a fill). The TypeScript reference recomputes it later, on its own balance cycle, from the orders it held then. At these checkpoints both engines hold the same open orders; Rust's balance is the reserve for exactly those orders, while TS's still reflects an earlier set.",
+          "evidence": "sdk-rs/harness/tapes/okxdemo-private.jsonl places each of these checkpoints after an orders frame; both engines' orders[] match there, and Rust's used equals remaining × price / leverage × 1.1 over them (the partial fills reserve their remaining size at the amended price). sdk-rs/venues/okx/tests/account.rs an_order_frame_recomputes_the_margin_its_order_reserves pins the recompute."
         }
       ]
     },
     {
       "venue": "okxeu",
       "tape": "sdk-rs/harness/tapes/okxeu-private.jsonl",
-      "tapeSha256": "c1012ef3433fb78a2faa1604bfdc28d1fc0121f5bd3ab9b2ac4f2e017d0ceb0a",
+      "tapeSha256": "a84ce9cb0c9d67d6cc83d12d93df6c5278faf713e1e18da70a4147bc7a90afb2",
       "diagnostics": [
         {
           "failures": [
             "account orders[12].price: ts=200 rust=100",
             "checkpoint 0 account.orders[7].price: ts=200 rust=100",
             "checkpoint 1 account.orders[7].price: ts=200 rust=100",
-            "checkpoint 10 account.orders[9].price: ts=200 rust=100",
-            "checkpoint 11 account.orders[9].price: ts=200 rust=100",
-            "checkpoint 12 account.orders[9].price: ts=200 rust=100",
-            "checkpoint 13 account.orders[9].price: ts=200 rust=100",
+            "checkpoint 10 account.orders[10].price: ts=200 rust=100",
+            "checkpoint 11 account.orders[10].price: ts=200 rust=100",
+            "checkpoint 12 account.orders[10].price: ts=200 rust=100",
+            "checkpoint 13 account.orders[10].price: ts=200 rust=100",
             "checkpoint 14 account.orders[10].price: ts=200 rust=100",
             "checkpoint 15 account.orders[10].price: ts=200 rust=100",
             "checkpoint 16 account.orders[10].price: ts=200 rust=100",
@@ -10583,33 +10856,191 @@
             "checkpoint 3 account.orders[8].price: ts=200 rust=100",
             "checkpoint 30 account.orders[12].price: ts=200 rust=100",
             "checkpoint 31 account.orders[12].price: ts=200 rust=100",
-            "checkpoint 4 account.orders[8].price: ts=200 rust=100",
-            "checkpoint 5 account.orders[8].price: ts=200 rust=100",
-            "checkpoint 6 account.orders[8].price: ts=200 rust=100",
-            "checkpoint 7 account.orders[8].price: ts=200 rust=100",
-            "checkpoint 8 account.orders[8].price: ts=200 rust=100",
-            "checkpoint 9 account.orders[8].price: ts=200 rust=100"
+            "checkpoint 4 account.orders[9].price: ts=200 rust=100",
+            "checkpoint 5 account.orders[10].price: ts=200 rust=100",
+            "checkpoint 6 account.orders[10].price: ts=200 rust=100",
+            "checkpoint 7 account.orders[10].price: ts=200 rust=100",
+            "checkpoint 8 account.orders[10].price: ts=200 rust=100",
+            "checkpoint 9 account.orders[10].price: ts=200 rust=100"
           ],
           "category": "rust-better",
           "rationale": "A trailing stop's row price is where Tealstreet draws and drags its line. OKX documents moveTriggerPx as the move_order_stop trigger price, so Rust shows it (100) once published; with activePx pending it sits a callback behind activePx, otherwise behind the current last (#3174). TS shows last + (min(entry, callbackSpread) - max(entry, callbackSpread)) for a sell with a position, where last is the algo row's placement-time fill price: 3000 + (100 - 2900) = 200, a level mixed with a distance.",
           "evidence": "sdk-rs/harness/private-tape-okx.mjs trailing algo 204 (ETH sell, callbackSpread 100, moveTriggerPx 100, last 3000, no activePx) with the ETH position avgPx 2900; venues/okx/tests/trailing_display.rs."
+        },
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"13011\"",
+            "account fills[1].executionId: ts=null rust=\"23011\"",
+            "account fills[2].executionId: ts=null rust=\"7001\"",
+            "account fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 10 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 10 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 11 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 11 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 12 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 12 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 13 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 13 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 14 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 14 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 14 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 14 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 15 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 15 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 15 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 15 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 16 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 16 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 16 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 16 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 17 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 17 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 17 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 17 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 18 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 18 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 18 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 18 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 19 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 19 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 19 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 19 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 20 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 20 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 20 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 20 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 21 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 21 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 21 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 21 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 22 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 22 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 22 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 22 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 23 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 23 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 23 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 23 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 24 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 24 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 24 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 24 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 25 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 25 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 25 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 25 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 26 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 26 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 26 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 26 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 27 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 27 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 27 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 27 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 28 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 28 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 28 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 28 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 29 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 29 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 29 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 29 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 30 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 30 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 30 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 30 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 31 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 31 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 31 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 31 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 9 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 9 account.fills[1].executionId: ts=null rust=\"23011\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The okxeu TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/okxeu-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        },
+        {
+          "failures": [
+            "checkpoint 6 account.balance.currencies.USD.free: ts=92.48 rust=91.6",
+            "checkpoint 6 account.balance.currencies.USD.used: ts=7.52 rust=8.4",
+            "checkpoint 6 account.balance.currencies.USDT.free: ts=3585.664769 rust=3538.727648",
+            "checkpoint 6 account.balance.currencies.USDT.used: ts=414.335231 rust=461.272352",
+            "checkpoint 6 account.balance.free: ts=44423.14 rust=44375.33",
+            "checkpoint 8 account.balance.currencies.BTC.free: ts=0.997375 rust=0.9971020573566085",
+            "checkpoint 8 account.balance.currencies.BTC.used: ts=0.002625 rust=0.002897942643391521",
+            "checkpoint 8 account.balance.free: ts=44375.33 rust=44364.33",
+            "checkpoint 8 account.orders[0].amount: ts=2 rust=3",
+            "checkpoint 8 account.orders[0].price: ts=40000 rust=40100",
+            "checkpoint 8 account.orders[0].remaining: ts=0.005 rust=0.007481296758104738"
+          ],
+          "category": "rust-better",
+          "rationale": "TEAL-226: an OKX amend ack answers the command and moves no row; Rust asks for an order census 250 ms after it. When that census lands, Rust recomputes the margin the amended orders reserve, and in these checkpoints it also holds the census-proven amended row where no order frame has reached TS yet. The TypeScript reference recomputes order margin only on its own later events, so between the census and those events Rust's balance matches the venue's open orders and TS's does not.",
+          "evidence": "sdk-rs/harness/tapes/okxeu-private.jsonl answers each amend's census with the venue's open set after that amend; sdk-rs/venues/okx/tests/amend_census.rs pins the ack moving no row and the census landing it. The leverage-change balance differences keep their own known-failure label."
+        },
+        {
+          "failures": [
+            "checkpoint 10 account.balance.currencies.USD.free: ts=91.6 rust=91.5978",
+            "checkpoint 10 account.balance.currencies.USD.used: ts=8.4 rust=8.4022",
+            "checkpoint 10 account.balance.currencies.USDT.free: ts=3538.727648 rust=3674.6",
+            "checkpoint 10 account.balance.currencies.USDT.used: ts=461.272352 rust=325.4",
+            "checkpoint 10 account.balance.free: ts=44375.33 rust=44511.2",
+            "checkpoint 12 account.balance.currencies.BTC.free: ts=0.9973763715710723 rust=0.997925",
+            "checkpoint 12 account.balance.currencies.BTC.used: ts=0.002623628428927681 rust=0.002075",
+            "checkpoint 12 account.balance.free: ts=44511.2 rust=44533.2",
+            "checkpoint 13 account.balance.currencies.BTC.free: ts=0.9973763715710723 rust=0.997925",
+            "checkpoint 13 account.balance.currencies.BTC.used: ts=0.002623628428927681 rust=0.002075",
+            "checkpoint 13 account.balance.free: ts=44511.2 rust=44533.2",
+            "checkpoint 14 account.balance.currencies.USDT.free: ts=3716.4 rust=3800",
+            "checkpoint 14 account.balance.currencies.USDT.used: ts=283.6 rust=200",
+            "checkpoint 14 account.balance.free: ts=44575.88 rust=44659.48",
+            "checkpoint 2 account.balance.currencies.USDT.free: ts=3674.6 rust=3585.664769",
+            "checkpoint 2 account.balance.currencies.USDT.used: ts=325.4 rust=414.335231",
+            "checkpoint 2 account.balance.free: ts=44534.08 rust=44445.14",
+            "checkpoint 21 account.balance.currencies.BTC.free: ts=0.997265 rust=0.997925",
+            "checkpoint 21 account.balance.currencies.BTC.used: ts=0.002735 rust=0.002075",
+            "checkpoint 21 account.balance.free: ts=44659.81 rust=44692.81",
+            "checkpoint 22 account.balance.currencies.BTC.free: ts=0.997265 rust=0.997925",
+            "checkpoint 22 account.balance.currencies.BTC.used: ts=0.002735 rust=0.002075",
+            "checkpoint 22 account.balance.free: ts=44659.81 rust=44692.81",
+            "checkpoint 23 account.balance.currencies.BTC.free: ts=0.997265 rust=0.997925",
+            "checkpoint 23 account.balance.currencies.BTC.used: ts=0.002735 rust=0.002075",
+            "checkpoint 23 account.balance.free: ts=44659.81 rust=44692.81",
+            "checkpoint 24 account.balance.currencies.BTC.free: ts=0.997265 rust=0.997925",
+            "checkpoint 24 account.balance.currencies.BTC.used: ts=0.002735 rust=0.002075",
+            "checkpoint 24 account.balance.free: ts=44659.81 rust=44692.81",
+            "checkpoint 26 account.balance.currencies.USD.free: ts=92.48 rust=91.16",
+            "checkpoint 26 account.balance.currencies.USD.used: ts=7.52 rust=8.84",
+            "checkpoint 26 account.balance.free: ts=44692.81 rust=44691.49",
+            "checkpoint 3 account.balance.currencies.USDT.free: ts=3674.6 rust=3585.664769",
+            "checkpoint 3 account.balance.currencies.USDT.used: ts=325.4 rust=414.335231",
+            "checkpoint 3 account.balance.free: ts=44534.08 rust=44445.14",
+            "checkpoint 5 account.balance.currencies.USD.free: ts=92.48 rust=91.6",
+            "checkpoint 5 account.balance.currencies.USD.used: ts=7.52 rust=8.4",
+            "checkpoint 5 account.balance.free: ts=44423.14 rust=44422.26",
+            "checkpoint 9 account.balance.currencies.USD.free: ts=91.6 rust=91.5978",
+            "checkpoint 9 account.balance.currencies.USD.used: ts=8.4 rust=8.4022"
+          ],
+          "category": "rust-better",
+          "rationale": "TEAL-271: Rust recomputes the margin that open limits reserve as soon as an order frame applies a row (a placement, an amend, a partial fill, a cancel or a fill). The TypeScript reference recomputes it later, on its own balance cycle, from the orders it held then. At these checkpoints both engines hold the same open orders; Rust's balance is the reserve for exactly those orders, while TS's still reflects an earlier set.",
+          "evidence": "sdk-rs/harness/tapes/okxeu-private.jsonl places each of these checkpoints after an orders frame; both engines' orders[] match there, and Rust's used equals remaining × price / leverage × 1.1 over them (the partial fills reserve their remaining size at the amended price). sdk-rs/venues/okx/tests/account.rs an_order_frame_recomputes_the_margin_its_order_reserves pins the recompute."
         }
       ]
     },
     {
       "venue": "okxeudemo",
       "tape": "sdk-rs/harness/tapes/okxeudemo-private.jsonl",
-      "tapeSha256": "551bd79f10955800128c2cd3f5bcd7345cb791a88f00ffa40117b15d94cfdcd8",
+      "tapeSha256": "638679cd39bb4de15e53690312595ef6166ac0e621695fb41fca7f87cbfedd42",
       "diagnostics": [
         {
           "failures": [
             "account orders[12].price: ts=200 rust=100",
             "checkpoint 0 account.orders[7].price: ts=200 rust=100",
             "checkpoint 1 account.orders[7].price: ts=200 rust=100",
-            "checkpoint 10 account.orders[9].price: ts=200 rust=100",
-            "checkpoint 11 account.orders[9].price: ts=200 rust=100",
-            "checkpoint 12 account.orders[9].price: ts=200 rust=100",
-            "checkpoint 13 account.orders[9].price: ts=200 rust=100",
+            "checkpoint 10 account.orders[10].price: ts=200 rust=100",
+            "checkpoint 11 account.orders[10].price: ts=200 rust=100",
+            "checkpoint 12 account.orders[10].price: ts=200 rust=100",
+            "checkpoint 13 account.orders[10].price: ts=200 rust=100",
             "checkpoint 14 account.orders[10].price: ts=200 rust=100",
             "checkpoint 15 account.orders[10].price: ts=200 rust=100",
             "checkpoint 16 account.orders[10].price: ts=200 rust=100",
@@ -10630,16 +11061,677 @@
             "checkpoint 3 account.orders[8].price: ts=200 rust=100",
             "checkpoint 30 account.orders[12].price: ts=200 rust=100",
             "checkpoint 31 account.orders[12].price: ts=200 rust=100",
-            "checkpoint 4 account.orders[8].price: ts=200 rust=100",
-            "checkpoint 5 account.orders[8].price: ts=200 rust=100",
-            "checkpoint 6 account.orders[8].price: ts=200 rust=100",
-            "checkpoint 7 account.orders[8].price: ts=200 rust=100",
-            "checkpoint 8 account.orders[8].price: ts=200 rust=100",
-            "checkpoint 9 account.orders[8].price: ts=200 rust=100"
+            "checkpoint 4 account.orders[9].price: ts=200 rust=100",
+            "checkpoint 5 account.orders[10].price: ts=200 rust=100",
+            "checkpoint 6 account.orders[10].price: ts=200 rust=100",
+            "checkpoint 7 account.orders[10].price: ts=200 rust=100",
+            "checkpoint 8 account.orders[10].price: ts=200 rust=100",
+            "checkpoint 9 account.orders[10].price: ts=200 rust=100"
           ],
           "category": "rust-better",
           "rationale": "A trailing stop's row price is where Tealstreet draws and drags its line. OKX documents moveTriggerPx as the move_order_stop trigger price, so Rust shows it (100) once published; with activePx pending it sits a callback behind activePx, otherwise behind the current last (#3174). TS shows last + (min(entry, callbackSpread) - max(entry, callbackSpread)) for a sell with a position, where last is the algo row's placement-time fill price: 3000 + (100 - 2900) = 200, a level mixed with a distance.",
           "evidence": "sdk-rs/harness/private-tape-okx.mjs trailing algo 204 (ETH sell, callbackSpread 100, moveTriggerPx 100, last 3000, no activePx) with the ETH position avgPx 2900; venues/okx/tests/trailing_display.rs."
+        },
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"13011\"",
+            "account fills[1].executionId: ts=null rust=\"23011\"",
+            "account fills[2].executionId: ts=null rust=\"7001\"",
+            "account fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 10 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 10 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 11 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 11 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 12 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 12 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 13 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 13 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 14 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 14 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 14 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 14 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 15 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 15 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 15 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 15 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 16 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 16 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 16 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 16 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 17 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 17 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 17 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 17 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 18 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 18 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 18 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 18 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 19 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 19 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 19 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 19 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 20 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 20 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 20 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 20 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 21 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 21 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 21 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 21 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 22 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 22 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 22 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 22 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 23 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 23 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 23 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 23 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 24 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 24 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 24 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 24 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 25 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 25 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 25 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 25 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 26 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 26 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 26 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 26 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 27 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 27 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 27 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 27 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 28 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 28 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 28 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 28 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 29 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 29 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 29 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 29 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 30 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 30 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 30 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 30 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 31 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 31 account.fills[1].executionId: ts=null rust=\"23011\"",
+            "checkpoint 31 account.fills[2].executionId: ts=null rust=\"7001\"",
+            "checkpoint 31 account.fills[3].executionId: ts=null rust=\"7002\"",
+            "checkpoint 9 account.fills[0].executionId: ts=null rust=\"13011\"",
+            "checkpoint 9 account.fills[1].executionId: ts=null rust=\"23011\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The okxeudemo TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/okxeudemo-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        },
+        {
+          "failures": [
+            "checkpoint 6 account.balance.currencies.USD.free: ts=92.48 rust=91.6",
+            "checkpoint 6 account.balance.currencies.USD.used: ts=7.52 rust=8.4",
+            "checkpoint 6 account.balance.currencies.USDT.free: ts=3585.664769 rust=3538.727648",
+            "checkpoint 6 account.balance.currencies.USDT.used: ts=414.335231 rust=461.272352",
+            "checkpoint 6 account.balance.free: ts=44423.14 rust=44375.33",
+            "checkpoint 8 account.balance.currencies.BTC.free: ts=0.997375 rust=0.9971020573566085",
+            "checkpoint 8 account.balance.currencies.BTC.used: ts=0.002625 rust=0.002897942643391521",
+            "checkpoint 8 account.balance.free: ts=44375.33 rust=44364.33",
+            "checkpoint 8 account.orders[0].amount: ts=2 rust=3",
+            "checkpoint 8 account.orders[0].price: ts=40000 rust=40100",
+            "checkpoint 8 account.orders[0].remaining: ts=0.005 rust=0.007481296758104738"
+          ],
+          "category": "rust-better",
+          "rationale": "TEAL-226: an OKX amend ack answers the command and moves no row; Rust asks for an order census 250 ms after it. When that census lands, Rust recomputes the margin the amended orders reserve, and in these checkpoints it also holds the census-proven amended row where no order frame has reached TS yet. The TypeScript reference recomputes order margin only on its own later events, so between the census and those events Rust's balance matches the venue's open orders and TS's does not.",
+          "evidence": "sdk-rs/harness/tapes/okxeudemo-private.jsonl answers each amend's census with the venue's open set after that amend; sdk-rs/venues/okx/tests/amend_census.rs pins the ack moving no row and the census landing it. The leverage-change balance differences keep their own known-failure label."
+        },
+        {
+          "failures": [
+            "checkpoint 10 account.balance.currencies.USD.free: ts=91.6 rust=91.5978",
+            "checkpoint 10 account.balance.currencies.USD.used: ts=8.4 rust=8.4022",
+            "checkpoint 10 account.balance.currencies.USDT.free: ts=3538.727648 rust=3674.6",
+            "checkpoint 10 account.balance.currencies.USDT.used: ts=461.272352 rust=325.4",
+            "checkpoint 10 account.balance.free: ts=44375.33 rust=44511.2",
+            "checkpoint 12 account.balance.currencies.BTC.free: ts=0.9973763715710723 rust=0.997925",
+            "checkpoint 12 account.balance.currencies.BTC.used: ts=0.002623628428927681 rust=0.002075",
+            "checkpoint 12 account.balance.free: ts=44511.2 rust=44533.2",
+            "checkpoint 13 account.balance.currencies.BTC.free: ts=0.9973763715710723 rust=0.997925",
+            "checkpoint 13 account.balance.currencies.BTC.used: ts=0.002623628428927681 rust=0.002075",
+            "checkpoint 13 account.balance.free: ts=44511.2 rust=44533.2",
+            "checkpoint 14 account.balance.currencies.USDT.free: ts=3716.4 rust=3800",
+            "checkpoint 14 account.balance.currencies.USDT.used: ts=283.6 rust=200",
+            "checkpoint 14 account.balance.free: ts=44575.88 rust=44659.48",
+            "checkpoint 2 account.balance.currencies.USDT.free: ts=3674.6 rust=3585.664769",
+            "checkpoint 2 account.balance.currencies.USDT.used: ts=325.4 rust=414.335231",
+            "checkpoint 2 account.balance.free: ts=44534.08 rust=44445.14",
+            "checkpoint 21 account.balance.currencies.BTC.free: ts=0.997265 rust=0.997925",
+            "checkpoint 21 account.balance.currencies.BTC.used: ts=0.002735 rust=0.002075",
+            "checkpoint 21 account.balance.free: ts=44659.81 rust=44692.81",
+            "checkpoint 22 account.balance.currencies.BTC.free: ts=0.997265 rust=0.997925",
+            "checkpoint 22 account.balance.currencies.BTC.used: ts=0.002735 rust=0.002075",
+            "checkpoint 22 account.balance.free: ts=44659.81 rust=44692.81",
+            "checkpoint 23 account.balance.currencies.BTC.free: ts=0.997265 rust=0.997925",
+            "checkpoint 23 account.balance.currencies.BTC.used: ts=0.002735 rust=0.002075",
+            "checkpoint 23 account.balance.free: ts=44659.81 rust=44692.81",
+            "checkpoint 24 account.balance.currencies.BTC.free: ts=0.997265 rust=0.997925",
+            "checkpoint 24 account.balance.currencies.BTC.used: ts=0.002735 rust=0.002075",
+            "checkpoint 24 account.balance.free: ts=44659.81 rust=44692.81",
+            "checkpoint 26 account.balance.currencies.USD.free: ts=92.48 rust=91.16",
+            "checkpoint 26 account.balance.currencies.USD.used: ts=7.52 rust=8.84",
+            "checkpoint 26 account.balance.free: ts=44692.81 rust=44691.49",
+            "checkpoint 3 account.balance.currencies.USDT.free: ts=3674.6 rust=3585.664769",
+            "checkpoint 3 account.balance.currencies.USDT.used: ts=325.4 rust=414.335231",
+            "checkpoint 3 account.balance.free: ts=44534.08 rust=44445.14",
+            "checkpoint 5 account.balance.currencies.USD.free: ts=92.48 rust=91.6",
+            "checkpoint 5 account.balance.currencies.USD.used: ts=7.52 rust=8.4",
+            "checkpoint 5 account.balance.free: ts=44423.14 rust=44422.26",
+            "checkpoint 9 account.balance.currencies.USD.free: ts=91.6 rust=91.5978",
+            "checkpoint 9 account.balance.currencies.USD.used: ts=8.4 rust=8.4022"
+          ],
+          "category": "rust-better",
+          "rationale": "TEAL-271: Rust recomputes the margin that open limits reserve as soon as an order frame applies a row (a placement, an amend, a partial fill, a cancel or a fill). The TypeScript reference recomputes it later, on its own balance cycle, from the orders it held then. At these checkpoints both engines hold the same open orders; Rust's balance is the reserve for exactly those orders, while TS's still reflects an earlier set.",
+          "evidence": "sdk-rs/harness/tapes/okxeudemo-private.jsonl places each of these checkpoints after an orders frame; both engines' orders[] match there, and Rust's used equals remaining × price / leverage × 1.1 over them (the partial fills reserve their remaining size at the amended price). sdk-rs/venues/okx/tests/account.rs an_order_frame_recomputes_the_margin_its_order_reserves pins the recompute."
+        }
+      ]
+    },
+    {
+      "venue": "bybit",
+      "tape": "sdk-rs/harness/tapes/bybit-private.jsonl",
+      "tapeSha256": "793bd01bc9fde94878ff461785282407d8bcfa16680554b7aa198a3cd891407c",
+      "diagnostics": [
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"exec-0.40\"",
+            "account fills[1].executionId: ts=null rust=\"exec-0.60\"",
+            "checkpoint 6 account.fills[0].executionId: ts=null rust=\"exec-0.40\"",
+            "checkpoint 6 account.fills[1].executionId: ts=null rust=\"exec-0.60\"",
+            "checkpoint 7 account.fills[0].executionId: ts=null rust=\"exec-0.40\"",
+            "checkpoint 7 account.fills[1].executionId: ts=null rust=\"exec-0.60\"",
+            "checkpoint 8 account.fills[0].executionId: ts=null rust=\"exec-0.40\"",
+            "checkpoint 8 account.fills[1].executionId: ts=null rust=\"exec-0.60\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The bybit TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/bybit-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        }
+      ]
+    },
+    {
+      "venue": "bybitinverse",
+      "tape": "sdk-rs/harness/tapes/bybitinverse-private.jsonl",
+      "tapeSha256": "0b122a4401c543bca09614d4379f95d1e44c907fa2b8684efff002b226eb4c55",
+      "diagnostics": [
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"exec-1\"",
+            "account fills[1].executionId: ts=null rust=\"exec-2\"",
+            "checkpoint 6 account.fills[0].executionId: ts=null rust=\"exec-1\"",
+            "checkpoint 6 account.fills[1].executionId: ts=null rust=\"exec-2\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The bybitinverse TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/bybitinverse-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        }
+      ]
+    },
+    {
+      "venue": "bybitspot",
+      "tape": "sdk-rs/harness/tapes/bybitspot-private.jsonl",
+      "tapeSha256": "82d065a3c23c310d0cba854f9e590a28e54a3b86a191ecbdecc6e8f7362ee223",
+      "diagnostics": [
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"exec-1\"",
+            "account fills[1].executionId: ts=null rust=\"exec-2\"",
+            "checkpoint 4 account.fills[0].executionId: ts=null rust=\"exec-1\"",
+            "checkpoint 5 account.fills[0].executionId: ts=null rust=\"exec-1\"",
+            "checkpoint 5 account.fills[1].executionId: ts=null rust=\"exec-2\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The bybitspot TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/bybitspot-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        }
+      ]
+    },
+    {
+      "venue": "bybitdemo",
+      "tape": "sdk-rs/harness/tapes/bybitdemo-private.jsonl",
+      "tapeSha256": "8a8f049e1a1c31dfbbd4b7b89a6a92eed31f100b479c1a695dbd390cfd8f38aa",
+      "diagnostics": [
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"exec-1\"",
+            "account fills[1].executionId: ts=null rust=\"exec-2\"",
+            "checkpoint 6 account.fills[0].executionId: ts=null rust=\"exec-1\"",
+            "checkpoint 6 account.fills[1].executionId: ts=null rust=\"exec-2\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The bybitdemo TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/bybitdemo-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        },
+        {
+          "failures": [
+            "checkpoint 2 account.orders[1].price: ts=2810 rust=2800"
+          ],
+          "category": "rust-better",
+          "rationale": "TEAL-226: a Bybit amend ack only means the venue accepted the edit, so Rust answers the command and keeps the stored price until the order census it asks for 250 ms later shows the edit. The TypeScript reference moves the row at the ack. Demo and HyroTrader have no reliable private order stream, so at the checkpoint right after the ack Rust still shows the venue-proven 2800.",
+          "evidence": "sdk-rs/harness/tapes/bybitdemo-private.jsonl answers that census with the amended row; the final checkpoints match. sdk-rs/venues/bybit/tests/trading_variants.rs pins the ack moving no row and the census landing it (TEAL-226)."
+        }
+      ]
+    },
+    {
+      "venue": "hyrotrader",
+      "tape": "sdk-rs/harness/tapes/hyrotrader-private.jsonl",
+      "tapeSha256": "fda841cb48d50607465f2fcc3e49276600ad9407bc71861edd6bdecb14281976",
+      "diagnostics": [
+        {
+          "failures": [
+            "checkpoint 3 account.orders[1].price: ts=2810 rust=2800"
+          ],
+          "category": "rust-better",
+          "rationale": "TEAL-226: a Bybit amend ack only means the venue accepted the edit, so Rust answers the command and keeps the stored price until the order census it asks for 250 ms later shows the edit. The TypeScript reference moves the row at the ack. Demo and HyroTrader have no reliable private order stream, so at the checkpoint right after the ack Rust still shows the venue-proven 2800.",
+          "evidence": "sdk-rs/harness/tapes/hyrotrader-private.jsonl answers that census with the amended row; the final checkpoints match. sdk-rs/venues/bybit/tests/trading_variants.rs pins the ack moving no row and the census landing it (TEAL-226)."
+        }
+      ]
+    },
+    {
+      "venue": "cryptocom",
+      "tape": "sdk-rs/harness/tapes/cryptocom-private.jsonl",
+      "tapeSha256": "62119668def8c4b62d86061205ad9ab8fdc37cfe184ccb18e22f8903139b170f",
+      "diagnostics": [
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"9007199254740997\"",
+            "account fills[1].executionId: ts=null rust=\"9007199254740998\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The cryptocom TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/cryptocom-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        },
+        {
+          "failures": [
+            "checkpoint 4 account.balance.upnl: ts=10 rust=12.5",
+            "checkpoint 5 account.balance.upnl: ts=10 rust=12.5",
+            "checkpoint 6 account.balance.upnl: ts=10 rust=12.5",
+            "checkpoint 7 account.balance.upnl: ts=10 rust=12.5"
+          ],
+          "category": "rust-better",
+          "rationale": "TEAL-226: the amend ack asks Rust for a census, which on Crypto.com is the full reconcile cycle (positions, balance, then order lists), as master's 10 s poll already runs. After it, Rust reports unrealized PnL from the positions it holds, 12.5 from the newer user.positions frame. The TypeScript reference keeps the startup balance figure, 10, until the user.balance frame, although its own position row already shows 12.5.",
+          "evidence": "sdk-rs/harness/tapes/cryptocom-private.jsonl streams the BTCUSD-PERP position at open_position_pnl 12.5 before the amend; both implementations show that position row at these checkpoints, and both converge on the user.balance frame (20) at the final checkpoint."
+        }
+      ]
+    },
+    {
+      "venue": "apexomni",
+      "tape": "sdk-rs/harness/tapes/apexomni-private.jsonl",
+      "tapeSha256": "8899fbc5cf7240971668e11e7a10333988ff627673317b4299a06fff3c3d81fe",
+      "diagnostics": [
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"exec-a\"",
+            "account fills[1].executionId: ts=null rust=\"exec-b\"",
+            "checkpoint 10 account.fills[0].executionId: ts=null rust=\"exec-a\"",
+            "checkpoint 10 account.fills[1].executionId: ts=null rust=\"exec-b\"",
+            "checkpoint 11 account.fills[0].executionId: ts=null rust=\"exec-a\"",
+            "checkpoint 11 account.fills[1].executionId: ts=null rust=\"exec-b\"",
+            "checkpoint 12 account.fills[0].executionId: ts=null rust=\"exec-a\"",
+            "checkpoint 12 account.fills[1].executionId: ts=null rust=\"exec-b\"",
+            "checkpoint 13 account.fills[0].executionId: ts=null rust=\"exec-a\"",
+            "checkpoint 13 account.fills[1].executionId: ts=null rust=\"exec-b\"",
+            "checkpoint 14 account.fills[0].executionId: ts=null rust=\"exec-a\"",
+            "checkpoint 14 account.fills[1].executionId: ts=null rust=\"exec-b\"",
+            "checkpoint 15 account.fills[0].executionId: ts=null rust=\"exec-a\"",
+            "checkpoint 15 account.fills[1].executionId: ts=null rust=\"exec-b\"",
+            "checkpoint 16 account.fills[0].executionId: ts=null rust=\"exec-a\"",
+            "checkpoint 16 account.fills[1].executionId: ts=null rust=\"exec-b\"",
+            "checkpoint 17 account.fills[0].executionId: ts=null rust=\"exec-a\"",
+            "checkpoint 17 account.fills[1].executionId: ts=null rust=\"exec-b\"",
+            "checkpoint 18 account.fills[0].executionId: ts=null rust=\"exec-a\"",
+            "checkpoint 18 account.fills[1].executionId: ts=null rust=\"exec-b\"",
+            "checkpoint 19 account.fills[0].executionId: ts=null rust=\"exec-a\"",
+            "checkpoint 19 account.fills[1].executionId: ts=null rust=\"exec-b\"",
+            "checkpoint 20 account.fills[0].executionId: ts=null rust=\"exec-a\"",
+            "checkpoint 20 account.fills[1].executionId: ts=null rust=\"exec-b\"",
+            "checkpoint 21 account.fills[0].executionId: ts=null rust=\"exec-a\"",
+            "checkpoint 21 account.fills[1].executionId: ts=null rust=\"exec-b\"",
+            "checkpoint 22 account.fills[0].executionId: ts=null rust=\"exec-a\"",
+            "checkpoint 22 account.fills[1].executionId: ts=null rust=\"exec-b\"",
+            "checkpoint 23 account.fills[0].executionId: ts=null rust=\"exec-a\"",
+            "checkpoint 23 account.fills[1].executionId: ts=null rust=\"exec-b\"",
+            "checkpoint 24 account.fills[0].executionId: ts=null rust=\"exec-a\"",
+            "checkpoint 24 account.fills[1].executionId: ts=null rust=\"exec-b\"",
+            "checkpoint 25 account.fills[0].executionId: ts=null rust=\"exec-a\"",
+            "checkpoint 25 account.fills[1].executionId: ts=null rust=\"exec-b\"",
+            "checkpoint 26 account.fills[0].executionId: ts=null rust=\"exec-a\"",
+            "checkpoint 26 account.fills[1].executionId: ts=null rust=\"exec-b\"",
+            "checkpoint 27 account.fills[0].executionId: ts=null rust=\"exec-a\"",
+            "checkpoint 27 account.fills[1].executionId: ts=null rust=\"exec-b\"",
+            "checkpoint 3 account.fills[0].executionId: ts=null rust=\"exec-a\"",
+            "checkpoint 3 account.fills[1].executionId: ts=null rust=\"exec-b\"",
+            "checkpoint 4 account.fills[0].executionId: ts=null rust=\"exec-a\"",
+            "checkpoint 4 account.fills[1].executionId: ts=null rust=\"exec-b\"",
+            "checkpoint 5 account.fills[0].executionId: ts=null rust=\"exec-a\"",
+            "checkpoint 5 account.fills[1].executionId: ts=null rust=\"exec-b\"",
+            "checkpoint 6 account.fills[0].executionId: ts=null rust=\"exec-a\"",
+            "checkpoint 6 account.fills[1].executionId: ts=null rust=\"exec-b\"",
+            "checkpoint 7 account.fills[0].executionId: ts=null rust=\"exec-a\"",
+            "checkpoint 7 account.fills[1].executionId: ts=null rust=\"exec-b\"",
+            "checkpoint 8 account.fills[0].executionId: ts=null rust=\"exec-a\"",
+            "checkpoint 8 account.fills[1].executionId: ts=null rust=\"exec-b\"",
+            "checkpoint 9 account.fills[0].executionId: ts=null rust=\"exec-a\"",
+            "checkpoint 9 account.fills[1].executionId: ts=null rust=\"exec-b\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The apexomni TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/apexomni-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        }
+      ]
+    },
+    {
+      "venue": "asterdex",
+      "tape": "sdk-rs/harness/tapes/asterdex-private.jsonl",
+      "tapeSha256": "95e896f61f9b3241aafbad544706d97ec8e2cd34e35f3c70acb3dc0474381d8c",
+      "diagnostics": [
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"1\"",
+            "account fills[1].executionId: ts=null rust=\"2\"",
+            "checkpoint 7 account.fills[0].executionId: ts=null rust=\"1\"",
+            "checkpoint 8 account.fills[0].executionId: ts=null rust=\"1\"",
+            "checkpoint 8 account.fills[1].executionId: ts=null rust=\"2\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The asterdex TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/asterdex-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        }
+      ]
+    },
+    {
+      "venue": "asterdex",
+      "tape": "sdk-rs/harness/tapes/asterdex-v3-private.jsonl",
+      "tapeSha256": "640f2c41b533279f49a3cdc91341491e30ed3105f44f80221f2a9b649c2ba644",
+      "diagnostics": [
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"1\"",
+            "account fills[1].executionId: ts=null rust=\"2\"",
+            "checkpoint 7 account.fills[0].executionId: ts=null rust=\"1\"",
+            "checkpoint 8 account.fills[0].executionId: ts=null rust=\"1\"",
+            "checkpoint 8 account.fills[1].executionId: ts=null rust=\"2\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The asterdex TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/asterdex-v3-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        }
+      ]
+    },
+    {
+      "venue": "txflow",
+      "tape": "sdk-rs/harness/tapes/txflow-private.jsonl",
+      "tapeSha256": "85e711ab02327f1c678c4bc935e2d7e3e85e456aca97a87d4fda649f45338226",
+      "diagnostics": [
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"9001\"",
+            "checkpoint 10 account.fills[0].executionId: ts=null rust=\"9001\"",
+            "checkpoint 11 account.fills[0].executionId: ts=null rust=\"9001\"",
+            "checkpoint 12 account.fills[0].executionId: ts=null rust=\"9001\"",
+            "checkpoint 13 account.fills[0].executionId: ts=null rust=\"9001\"",
+            "checkpoint 14 account.fills[0].executionId: ts=null rust=\"9001\"",
+            "checkpoint 15 account.fills[0].executionId: ts=null rust=\"9001\"",
+            "checkpoint 16 account.fills[0].executionId: ts=null rust=\"9001\"",
+            "checkpoint 17 account.fills[0].executionId: ts=null rust=\"9001\"",
+            "checkpoint 6 account.fills[0].executionId: ts=null rust=\"9001\"",
+            "checkpoint 7 account.fills[0].executionId: ts=null rust=\"9001\"",
+            "checkpoint 8 account.fills[0].executionId: ts=null rust=\"9001\"",
+            "checkpoint 9 account.fills[0].executionId: ts=null rust=\"9001\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The txflow TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/txflow-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        }
+      ]
+    },
+    {
+      "venue": "kucoin",
+      "tape": "sdk-rs/harness/tapes/kucoin-private.jsonl",
+      "tapeSha256": "45adc71fb25ae37e94f52bc25310863d7d369070a3117c519751edc3bcb85a45",
+      "diagnostics": [
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"1794175373644\"",
+            "checkpoint 1 account.fills[0].executionId: ts=null rust=\"1794175373644\"",
+            "checkpoint 10 account.fills[0].executionId: ts=null rust=\"1794175373644\"",
+            "checkpoint 11 account.fills[0].executionId: ts=null rust=\"1794175373644\"",
+            "checkpoint 12 account.fills[0].executionId: ts=null rust=\"1794175373644\"",
+            "checkpoint 13 account.fills[0].executionId: ts=null rust=\"1794175373644\"",
+            "checkpoint 14 account.fills[0].executionId: ts=null rust=\"1794175373644\"",
+            "checkpoint 15 account.fills[0].executionId: ts=null rust=\"1794175373644\"",
+            "checkpoint 16 account.fills[0].executionId: ts=null rust=\"1794175373644\"",
+            "checkpoint 17 account.fills[0].executionId: ts=null rust=\"1794175373644\"",
+            "checkpoint 18 account.fills[0].executionId: ts=null rust=\"1794175373644\"",
+            "checkpoint 2 account.fills[0].executionId: ts=null rust=\"1794175373644\"",
+            "checkpoint 3 account.fills[0].executionId: ts=null rust=\"1794175373644\"",
+            "checkpoint 4 account.fills[0].executionId: ts=null rust=\"1794175373644\"",
+            "checkpoint 5 account.fills[0].executionId: ts=null rust=\"1794175373644\"",
+            "checkpoint 6 account.fills[0].executionId: ts=null rust=\"1794175373644\"",
+            "checkpoint 7 account.fills[0].executionId: ts=null rust=\"1794175373644\"",
+            "checkpoint 8 account.fills[0].executionId: ts=null rust=\"1794175373644\"",
+            "checkpoint 9 account.fills[0].executionId: ts=null rust=\"1794175373644\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The kucoin TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/kucoin-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        }
+      ]
+    },
+    {
+      "venue": "bitget",
+      "tape": "sdk-rs/harness/tapes/bitget-private.jsonl",
+      "tapeSha256": "bfcd32b911c929b80471d265d037dde0e9e2a698ce9e6e482a2c8c5a901c0567",
+      "diagnostics": [
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"execution-1\"",
+            "checkpoint 5 account.fills[0].executionId: ts=null rust=\"execution-1\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The bitget TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/bitget-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        }
+      ]
+    },
+    {
+      "venue": "bitgetinverse",
+      "tape": "sdk-rs/harness/tapes/bitgetinverse-private.jsonl",
+      "tapeSha256": "20bed551d2e369ef2b3e21c9b40f1e4add8c2a0a7c2bf5b36d2c3e04493fa28a",
+      "diagnostics": [
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"inverse-native-execution\"",
+            "checkpoint 6 account.fills[0].executionId: ts=null rust=\"inverse-native-execution\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The bitgetinverse TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/bitgetinverse-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        }
+      ]
+    },
+    {
+      "venue": "bitgetusdc",
+      "tape": "sdk-rs/harness/tapes/bitgetusdc-private.jsonl",
+      "tapeSha256": "88f8f994e249dbb96eaeb9390d4703bf9761ac4cb9b1385f5815115aa01f9928",
+      "diagnostics": [
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"usdc-execution-1\"",
+            "checkpoint 6 account.fills[0].executionId: ts=null rust=\"usdc-execution-1\"",
+            "checkpoint 7 account.fills[0].executionId: ts=null rust=\"usdc-execution-1\"",
+            "checkpoint 8 account.fills[0].executionId: ts=null rust=\"usdc-execution-1\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The bitgetusdc TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/bitgetusdc-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        }
+      ]
+    },
+    {
+      "venue": "backpack",
+      "tape": "sdk-rs/harness/tapes/backpack-private.jsonl",
+      "tapeSha256": "f95174bf4bfff348fed06b8b101e5ebccf93a96b59255c44b4f1d97a6e3867c5",
+      "diagnostics": [
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"999\"",
+            "account fills[1].executionId: ts=null rust=\"1000\"",
+            "checkpoint 1 account.fills[0].executionId: ts=null rust=\"999\"",
+            "checkpoint 1 account.fills[1].executionId: ts=null rust=\"1000\"",
+            "checkpoint 10 account.fills[0].executionId: ts=null rust=\"999\"",
+            "checkpoint 10 account.fills[1].executionId: ts=null rust=\"1000\"",
+            "checkpoint 2 account.fills[0].executionId: ts=null rust=\"999\"",
+            "checkpoint 2 account.fills[1].executionId: ts=null rust=\"1000\"",
+            "checkpoint 3 account.fills[0].executionId: ts=null rust=\"999\"",
+            "checkpoint 3 account.fills[1].executionId: ts=null rust=\"1000\"",
+            "checkpoint 4 account.fills[0].executionId: ts=null rust=\"999\"",
+            "checkpoint 4 account.fills[1].executionId: ts=null rust=\"1000\"",
+            "checkpoint 5 account.fills[0].executionId: ts=null rust=\"999\"",
+            "checkpoint 5 account.fills[1].executionId: ts=null rust=\"1000\"",
+            "checkpoint 6 account.fills[0].executionId: ts=null rust=\"999\"",
+            "checkpoint 6 account.fills[1].executionId: ts=null rust=\"1000\"",
+            "checkpoint 7 account.fills[0].executionId: ts=null rust=\"999\"",
+            "checkpoint 7 account.fills[1].executionId: ts=null rust=\"1000\"",
+            "checkpoint 8 account.fills[0].executionId: ts=null rust=\"999\"",
+            "checkpoint 8 account.fills[1].executionId: ts=null rust=\"1000\"",
+            "checkpoint 9 account.fills[0].executionId: ts=null rust=\"999\"",
+            "checkpoint 9 account.fills[1].executionId: ts=null rust=\"1000\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The backpack TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/backpack-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        }
+      ]
+    },
+    {
+      "venue": "phemex",
+      "tape": "sdk-rs/harness/tapes/phemex-private.jsonl",
+      "tapeSha256": "cc64e261274127d3ac79ec328a872a30a6bb9ea814432adef90c397ba81cd25f",
+      "diagnostics": [
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"8718cae0-0000-4000-8000-000000000001\"",
+            "account fills[1].executionId: ts=null rust=\"8b8a8a00-0000-4000-8000-000000000002\"",
+            "checkpoint 1 account.fills[0].executionId: ts=null rust=\"8718cae0-0000-4000-8000-000000000001\"",
+            "checkpoint 1 account.fills[1].executionId: ts=null rust=\"8b8a8a00-0000-4000-8000-000000000002\"",
+            "checkpoint 2 account.fills[0].executionId: ts=null rust=\"8718cae0-0000-4000-8000-000000000001\"",
+            "checkpoint 2 account.fills[1].executionId: ts=null rust=\"8b8a8a00-0000-4000-8000-000000000002\"",
+            "checkpoint 3 account.fills[0].executionId: ts=null rust=\"8718cae0-0000-4000-8000-000000000001\"",
+            "checkpoint 3 account.fills[1].executionId: ts=null rust=\"8b8a8a00-0000-4000-8000-000000000002\"",
+            "checkpoint 4 account.fills[0].executionId: ts=null rust=\"8718cae0-0000-4000-8000-000000000001\"",
+            "checkpoint 4 account.fills[1].executionId: ts=null rust=\"8b8a8a00-0000-4000-8000-000000000002\"",
+            "checkpoint 5 account.fills[0].executionId: ts=null rust=\"8718cae0-0000-4000-8000-000000000001\"",
+            "checkpoint 5 account.fills[1].executionId: ts=null rust=\"8b8a8a00-0000-4000-8000-000000000002\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The phemex TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/phemex-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        }
+      ]
+    },
+    {
+      "venue": "binance",
+      "tape": "sdk-rs/harness/tapes/binance-private.jsonl",
+      "tapeSha256": "8066c3b4de3742be5345977c9f66d270898b1b8ebbf220f1cffc384f433f6ba8",
+      "diagnostics": [
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"10001\"",
+            "account fills[1].executionId: ts=null rust=\"10002\"",
+            "checkpoint 1 account.fills[0].executionId: ts=null rust=\"10001\"",
+            "checkpoint 2 account.fills[0].executionId: ts=null rust=\"10001\"",
+            "checkpoint 2 account.fills[1].executionId: ts=null rust=\"10002\"",
+            "checkpoint 3 account.fills[0].executionId: ts=null rust=\"10001\"",
+            "checkpoint 3 account.fills[1].executionId: ts=null rust=\"10002\"",
+            "checkpoint 4 account.fills[0].executionId: ts=null rust=\"10001\"",
+            "checkpoint 4 account.fills[1].executionId: ts=null rust=\"10002\"",
+            "checkpoint 5 account.fills[0].executionId: ts=null rust=\"10001\"",
+            "checkpoint 5 account.fills[1].executionId: ts=null rust=\"10002\"",
+            "checkpoint 6 account.fills[0].executionId: ts=null rust=\"10001\"",
+            "checkpoint 6 account.fills[1].executionId: ts=null rust=\"10002\"",
+            "checkpoint 7 account.fills[0].executionId: ts=null rust=\"10001\"",
+            "checkpoint 7 account.fills[1].executionId: ts=null rust=\"10002\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The binance TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/binance-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        }
+      ]
+    },
+    {
+      "venue": "binancespot",
+      "tape": "sdk-rs/harness/tapes/binancespot-private.jsonl",
+      "tapeSha256": "17f14a131f0240857e7a0866432587f8929a9aea084d1f619c65a88bb4309c67",
+      "diagnostics": [
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"101\"",
+            "checkpoint 3 account.fills[0].executionId: ts=null rust=\"101\"",
+            "checkpoint 4 account.fills[0].executionId: ts=null rust=\"101\"",
+            "checkpoint 5 account.fills[0].executionId: ts=null rust=\"101\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The binancespot TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/binancespot-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        }
+      ]
+    },
+    {
+      "venue": "binanceinverse",
+      "tape": "sdk-rs/harness/tapes/binanceinverse-private.jsonl",
+      "tapeSha256": "2e29220370a438c5424ffcacff131bfbd7dc6dfafc1aede4bf2f476edf608d91",
+      "diagnostics": [
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"101\"",
+            "checkpoint 2 account.fills[0].executionId: ts=null rust=\"101\"",
+            "checkpoint 3 account.fills[0].executionId: ts=null rust=\"101\"",
+            "checkpoint 4 account.fills[0].executionId: ts=null rust=\"101\"",
+            "checkpoint 5 account.fills[0].executionId: ts=null rust=\"101\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The binanceinverse TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/binanceinverse-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        }
+      ]
+    },
+    {
+      "venue": "binancepm",
+      "tape": "sdk-rs/harness/tapes/binancepm-private.jsonl",
+      "tapeSha256": "73e3b11bcd8fdc6c4354d089f80d0974a4d4e720df1daa442e75456959ab1ca9",
+      "diagnostics": [
+        {
+          "failures": [
+            "account fills[0].executionId: ts=null rust=\"101\"",
+            "checkpoint 2 account.fills[0].executionId: ts=null rust=\"101\"",
+            "checkpoint 3 account.fills[0].executionId: ts=null rust=\"101\"",
+            "checkpoint 4 account.fills[0].executionId: ts=null rust=\"101\"",
+            "checkpoint 5 account.fills[0].executionId: ts=null rust=\"101\""
+          ],
+          "category": "ts-unsupported",
+          "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The binancepm TypeScript reference emits the order id as the fill id and carries no execution identity.",
+          "evidence": "sdk-rs/harness/tapes/binancepm-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        }
+      ]
+    },
+    {
+      "venue": "woo",
+      "tape": "sdk-rs/harness/tapes/woo-private.jsonl",
+      "tapeSha256": "8c7925df9c084d4f5f3859a774917491b8729f828ab8cb169a2efb927d06d6b2",
+      "diagnostics": [
+        {
+          "failures": [
+            "command results[7].ok[0]: ts=\"501\" rust=\"500\""
+          ],
+          "category": "rust-better",
+          "rationale": "TEAL-249: Rust edits a trailing stop in place with PUT /v3/algo/order and keeps its id; TS cancels it and places a replacement under a new id, so a refused replacement left the position without its stop.",
+          "evidence": "sdk-rs/harness/private-tape-woo.mjs amendOrder 500, tagged impl rust (PUT callbackValue 800) and ts (cancel and place 501); sdk-rs/venues/woo/tests/trailing_amend.rs; live edit on the team key, 2026-12-03."
         }
       ]
     }

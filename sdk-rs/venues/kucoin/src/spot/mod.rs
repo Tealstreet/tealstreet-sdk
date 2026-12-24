@@ -556,6 +556,8 @@ impl KucoinSpot {
         cx.store.set_settings(settings);
         cx.store.set_hedged(false);
         cx.store.set_positions(vec![]);
+        // A private spot account holds no positions: its empty table is complete.
+        cx.store.reconcile_positions(self.credentials.is_some());
     }
     fn balance(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.balance_loading || self.credentials.is_none() {
@@ -1069,10 +1071,20 @@ fn candle(text: &str) -> Result<Candle, String> {
 }
 
 impl Venue for KucoinSpot {
+    fn display_name(&self) -> Option<&str> {
+        Some("KuCoin")
+    }
     fn http_plans() -> bool {
         false
     }
     type Pending = Pending;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
+        match pending {
+            Pending::Write(job) => Some(job.command),
+            _ => None,
+        }
+    }
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
         use safe_cex_engine::startup::Sections as S;
         match pending {

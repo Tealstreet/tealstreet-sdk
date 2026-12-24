@@ -1,10 +1,11 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 import type { TwapOptions } from './TwapOptions';
 import type { TwapState } from './TwapState';
 
 import { describe, expect, it } from 'vitest';
 
 import { OrderSide } from '../../types';
-import { twapRestoreRefusal } from './twapRestoreRefusal';
+import { restingSlicesNote, twapRestoreRefusal } from './twapRestoreRefusal';
 import { TwapStatus } from './TwapStatus';
 
 const now = 1_800_000_000_000;
@@ -47,10 +48,31 @@ describe('twapRestoreRefusal with a slice in flight', () => {
   it('says a slice may have been in flight when its schedule lapsed', () => {
     const lapsed = state({ nextOrderAt: now - 3_600_000, inFlight: { size: 0.2 } });
     expect(twapRestoreRefusal(options, lapsed, now)).toBe(
-      'its schedule lapsed, so no tab was running it; a slice may have been in flight, check open orders and fills',
+      'its saved schedule expired with a slice still pending; check your open orders and fills before restarting it',
     );
     expect(twapRestoreRefusal(options, state({ nextOrderAt: now - 3_600_000 }), now)).toBe(
-      'its schedule lapsed, so no tab was running it',
+      'its saved schedule has expired',
+    );
+  });
+});
+
+describe('twapRestoreRefusal with resting limit slices', () => {
+  const limitSlices = [{ orderIds: ['o1'], price: 100, size: 0.2 }];
+
+  it('restores a row in its last interval, which still has limit slices to cancel', () => {
+    expect(
+      twapRestoreRefusal(options, state({ ordersSizes: [], ordersExecuted: 5, limitSlices }), now),
+    ).toBeUndefined();
+    expect(twapRestoreRefusal(options, state({ ordersSizes: [], ordersExecuted: 5 }), now)).toBe('no slices remain');
+  });
+
+  it('names each resting slice for a refusal message', () => {
+    expect(restingSlicesNote(state({ side: OrderSide.Sell, limitSlices }))).toBe(
+      '. Its limit orders are still open: sell 0.2 at 100 (order o1)',
+    );
+    expect(restingSlicesNote(state())).toBe('');
+    expect(restingSlicesNote(state({ limitSlices: [{ orderIds: ['o2'], price: 0, size: 0.1 }] }))).toBe(
+      '. Its limit orders are still open: buy 0.1 (order o2)',
     );
   });
 });

@@ -10,6 +10,7 @@ import { createFakeVenue } from './fakeVenue';
 import { createFaultAdapter } from './faultAdapter';
 
 const MARKET: Market = {
+  reduceOnlyMarket: false,
   // Binance's real shape: the id is NOT what orders are placed with.
   id: 'BTC/USDT:USDT',
   symbol: 'BTCUSDT',
@@ -84,12 +85,13 @@ describe('bad link: finding a Binance order whose response was lost', () => {
     });
   });
 
-  it('reports an ID Binance never saw as definitively not found, without a user-facing error', async () => {
+  // -2013 is never proof: Binance documents no bound on when an accepted order shows here (TEAL-43).
+  it('reports an ID Binance does not show as a non-definitive miss, without a user-facing error', async () => {
     const { exchange, errors } = setup({});
 
     await expect(exchange.findOrderByClientOrderId('BTCUSDT', 'x-s3vFFRQpnone')).resolves.toEqual({
       found: false,
-      definitive: true,
+      definitive: false,
     });
     expect(errors).toEqual([]);
   });

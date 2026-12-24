@@ -2020,3 +2020,25 @@ fn review266_later_rest_millis_cannot_contradict_a_retained_causal_floor() {
         Some(1700000002000000002u64)
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_shared_http_authentication_uses_write_reserve() {
+    let mut r = hosted_rig();
+    r.select_intx();
+    let preparation =
+        r.e.drain_actions()
+            .find_map(|action| match action {
+                Action::ManagedHttp(action) => match *action {
+                    safe_cex_engine::request_context::HttpAction::Prepare {
+                        preparation,
+                        request,
+                        ..
+                    } if request.url.ends_with("/public/auth") => Some(preparation),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("HTTP authentication preparation");
+    assert!(r.e.http_request_write_owned(preparation));
+}

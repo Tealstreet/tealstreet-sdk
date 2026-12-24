@@ -1,7 +1,9 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #![allow(dead_code)]
 use safe_cex_engine::{Action, Engine, Event, HttpRequest, Response, SocketId, TimerId};
 use safe_cex_venue_lighter::Lighter;
-pub const ENGINE_UNKNOWN_TEXT: &str = "The outcome is unknown. Check Open Orders";
+pub const ENGINE_UNKNOWN_TEXT: &str =
+    "We couldn’t confirm this change. Check your open orders before trying again.";
 pub const NOW: f64 = 1_700_000_000_000.0;
 pub const META: &str = r#"{"code":200,"order_book_details":[{"market_id":1,"symbol":"ETH","status":"active","market_type":"perp","supported_size_decimals":3,"supported_price_decimals":2,"min_base_amount":"0.001","min_quote_amount":"1","min_initial_margin_fraction":500,"maintenance_margin_fraction":250},{"market_id":2,"symbol":"BTC","status":"active","market_type":"perp","supported_size_decimals":4,"supported_price_decimals":1,"min_base_amount":"0.0001","min_quote_amount":"1","min_initial_margin_fraction":500,"maintenance_margin_fraction":250}]}"#;
 pub const ACCOUNT: &str = r#"{"code":200,"accounts":[{"index":718895,"collateral":"1000","total_asset_value":"1000","available_balance":"900","positions":[{"market_id":1,"position":"2","sign":1,"avg_entry_price":"100","unrealized_pnl":"0","realized_pnl":"3","initial_margin_fraction":1000,"margin_mode":0,"liquidation_price":"50"}]}]}"#;
@@ -351,6 +353,7 @@ pub struct Options {
     pub application_id: Option<String>,
     pub api_key_index: Option<String>,
     pub integrator_account_index: Option<u64>,
+    pub skip_builder_fee: bool,
     pub stop_slippage_pct: f64,
     pub ws_routed: bool,
 }
@@ -367,6 +370,7 @@ impl From<Options> for safe_cex_venue_lighter::Options {
             application_id: options.application_id,
             api_key_index: options.api_key_index,
             integrator_account_index: options.integrator_account_index,
+            skip_builder_fee: options.skip_builder_fee,
             stop_slippage_pct: options.stop_slippage_pct,
             ws_routed: options.ws_routed,
         }
@@ -388,6 +392,7 @@ impl Default for Options {
             application_id: None,
             api_key_index: None,
             integrator_account_index: None,
+            skip_builder_fee: false,
             stop_slippage_pct: 1.0,
             ws_routed: false,
         }

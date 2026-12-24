@@ -1063,6 +1063,11 @@ impl Lifecycle {
         matches!(self.state, State::Permitted(_, expected) if expected == permit)
     }
 
+    /// Signing began and its signature is not yet in (`begin_signing` until `signed`).
+    pub fn is_signing(&self) -> bool {
+        matches!(self.state, State::Signing(_))
+    }
+
     pub fn begin_signing(&mut self) -> Result<Preparation, Error> {
         let State::Prepared(route) = self.state else {
             return Err(Error::State);
@@ -1195,6 +1200,14 @@ impl Lifecycle {
             State::Released(release) | State::Settled(Some(release)) => Some(release),
             _ => None,
         }
+    }
+
+    /// The host proved the released request never reached its transport: forget the release,
+    /// leaving the attempt as if its claim had been refused. The pacing gap stays spent.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn withdraw_release(&mut self) {
+        debug_assert!(self.accepts_response());
+        self.state = State::Settled(None);
     }
 
     /// Returns false for duplicate completion/cancellation. Retained release
@@ -1446,11 +1459,21 @@ const REPORT_BYTES: usize = 64 * 1024;
 /// suppresses reports (silent native codes); it never suppresses the write fact.
 #[derive(Default, PartialEq)]
 pub struct RejectionReports {
+    omit_serial_detail: bool,
     messages: Vec<String>,
     retained_bytes: usize,
 }
 
 impl RejectionReports {
+    /// Suppress a tolerated refusal's diagnostics while retaining its write fact.
+    #[cfg(feature = "serial-plans")]
+    pub fn tolerated_serial_refusal() -> Self {
+        Self {
+            omit_serial_detail: true,
+            ..Self::default()
+        }
+    }
+
     pub fn new(messages: Vec<String>) -> Result<Self, Error> {
         if messages.capacity() > REPORT_MESSAGES {
             return Err(Error::Capacity);
@@ -1471,6 +1494,7 @@ impl RejectionReports {
             return Err(Error::Capacity);
         }
         Ok(Self {
+            omit_serial_detail: false,
             messages,
             retained_bytes,
         })
@@ -1490,6 +1514,13 @@ pub struct PendingPlacement {
     pub(super) attempt: RequestId,
 }
 
+/// One live, executed cancellation awaiting an authoritative read's proof.
+/// The receipt is engine-bound and cannot be constructed by a host.
+pub struct PendingCancel {
+    pub(super) context: Context,
+    pub(super) attempt: RequestId,
+}
+
 struct WriteAttempt {
     id: RequestId,
     // A classified RefusedResend verdict: the only evidence one resend may use.
@@ -1501,6 +1532,8 @@ struct WriteAttempt {
     record_sequence: u64,
     reports: RejectionReports,
     id_overflow: bool,
+    /// The complete HTTP reply status the engine delivered for this attempt.
+    status: Option<u16>,
 }
 
 struct WriteLeg {
@@ -1512,7 +1545,7 @@ struct WriteLeg {
 
 /// A Plan the engine sealed Unknown on an unproven reply after an earlier
 /// refusal: that refusal's words would misreport what stands.
-pub const UNKNOWN_AFTER_REFUSAL: &str = "The outcome of this order change is unknown: a later request was not confirmed. Check Open Orders";
+pub const UNKNOWN_AFTER_REFUSAL: &str = "This order change wasn’t confirmed because a later request didn’t complete. Check your open orders before trying again.";
 
 /// Bounded evidence retained for the whole command, including prior retries.
 /// Registration order is logical planning order, never callback arrival order.
@@ -1552,10 +1585,12 @@ pub struct CommandWrites {
 #[cfg(feature = "serial-plans")]
 #[derive(Default)]
 struct StreamedWrites {
+    reconciling_leg: Option<u64>,
     refusals_complete: bool,
     ids: Vec<String>,
     settled: usize,
     refused: usize,
+    tolerated_refusal: bool,
     sent_refusal: bool,
     effects: bool,
     retained: Vec<(RequestId, VenueError, RejectionReports)>,
@@ -1566,6 +1601,7 @@ struct StreamedWrites {
 pub(crate) struct PreparedWriteSeal {
     failure: Option<VenueError>,
     evidence: evidence::EvidenceBudget,
+    venue_unknown: bool,
 }
 #[cfg(feature = "http-plans")]
 impl PreparedWriteSeal {
@@ -1575,6 +1611,11 @@ impl PreparedWriteSeal {
 
     pub(crate) fn failure(&self) -> Option<&VenueError> {
         self.failure.as_ref()
+    }
+
+    /// The venue itself failed this seal Unknown, so it owns the report.
+    pub(crate) fn venue_unknown(&self) -> bool {
+        self.venue_unknown
     }
 
     #[cfg(feature = "plan-element-reports")]
@@ -1634,6 +1675,29 @@ impl CommandWrites {
             stream: None,
         })
     }
+    pub(crate) fn validate_independent_origin(&self, id: RequestId) -> Result<(), Error> {
+        let attempt = self.validate_recorded_attempt(id)?;
+        if !matches!(attempt.result, Some(WriteResult::Accepted { .. })) {
+            return Err(Error::State);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reserve_independent(&mut self, extra: usize) -> Result<(), Error> {
+        let capacity = self
+            .attempts
+            .len()
+            .checked_add(extra)
+            .filter(|size| *size <= 256)
+            .ok_or(Error::Capacity)?;
+        self.attempts
+            .try_reserve(extra)
+            .map_err(|_| Error::Capacity)?;
+        self.legs.try_reserve(extra).map_err(|_| Error::Capacity)?;
+        self.capacity = self.capacity.max(capacity);
+        Ok(())
+    }
+
     pub fn register(&mut self, id: RequestId, leg: u64) -> Result<(), Error> {
         if self.sealed {
             return Err(Error::State);
@@ -1666,6 +1730,7 @@ impl CommandWrites {
             id_overflow: false,
             resend_granted: false,
             pending_identity: false,
+            status: None,
         });
         Ok(())
     }
@@ -1691,6 +1756,7 @@ impl CommandWrites {
             id_overflow: false,
             resend_granted: false,
             pending_identity: false,
+            status: None,
         });
         Ok(())
     }
@@ -1932,6 +1998,25 @@ impl CommandWrites {
         Ok(&mut attempt.released)
     }
 
+    /// Undo one release whose request provably never left the host. Refused once the
+    /// journal is sealed or holds any result for it: those facts are already in use.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn withdraw_release(&mut self, id: RequestId) -> Result<(), Error> {
+        if self.sealed {
+            return Err(Error::State);
+        }
+        let attempt = self
+            .attempts
+            .iter_mut()
+            .find(|attempt| attempt.id == id)
+            .ok_or(Error::Invalid)?;
+        if !attempt.released || attempt.result.is_some() || attempt.status.is_some() {
+            return Err(Error::State);
+        }
+        attempt.released = false;
+        Ok(())
+    }
+
     pub(super) fn pending_placement(&mut self, id: RequestId) -> Result<(), Error> {
         self.result(id, WriteResult::Accepted { order_ids: vec![] })?;
         self.attempts
@@ -1956,6 +2041,16 @@ impl CommandWrites {
         {
             return Err(Error::Invalid);
         }
+        self.resolve_pending(id, ids)
+    }
+    /// A pending cancellation whose effect an authoritative read proved.
+    pub(super) fn confirm_cancel(&mut self, id: RequestId) -> Result<(), Error> {
+        if self.sealed {
+            return Err(Error::Invalid);
+        }
+        self.resolve_pending(id, Vec::new())
+    }
+    fn resolve_pending(&mut self, id: RequestId, ids: Vec<String>) -> Result<(), Error> {
         let index = self
             .attempts
             .iter()
@@ -1973,6 +2068,13 @@ impl CommandWrites {
         self.evidence = budget;
         self.attempts[index].result = Some(result);
         self.attempts[index].pending_identity = false;
+        #[cfg(feature = "serial-plans")]
+        if let Some(stream) = self.stream.as_mut()
+            && let Some(leg) = stream.reconciling_leg.take()
+        {
+            debug_assert_eq!(leg, self.attempts[index].leg);
+            self.compact_serial(leg);
+        }
         Ok(())
     }
     /// A pending placement the venue's authoritative order state proves never
@@ -2039,6 +2141,40 @@ impl CommandWrites {
             RejectionReports::default()
         };
         self.result_with_reports(id, result, reports)
+    }
+
+    /// Retain an attempt's complete reply status for telemetry only; a reply
+    /// exists only for a released attempt.
+    pub(crate) fn note_status(&mut self, id: RequestId, status: u16) {
+        if let Some(attempt) = self.attempts.iter_mut().find(|attempt| attempt.id == id) {
+            attempt.status = Some(status);
+        }
+    }
+
+    /// The answered released write whose same-leg resend was never released:
+    /// the venue saw a terminal before that resend, and only this journal
+    /// makes the outcome Unknown. Telemetry only; grants nothing.
+    pub(crate) fn unreleased_resend_source(&self) -> Option<(RequestId, u16)> {
+        self.attempts
+            .iter()
+            .enumerate()
+            .find_map(|(index, attempt)| {
+                let status = attempt.status?;
+                self.attempts[index + 1..]
+                    .iter()
+                    .any(|later| later.leg == attempt.leg && !later.released)
+                    .then_some((attempt.id, status))
+            })
+    }
+
+    /// The latest released write, naming a journal-only Unknown that no
+    /// unreleased resend explains. Telemetry only; grants nothing.
+    pub(crate) fn latest_released_source(&self) -> Option<(RequestId, Option<u16>)> {
+        self.attempts
+            .iter()
+            .rev()
+            .find(|attempt| attempt.released)
+            .map(|attempt| (attempt.id, attempt.status))
     }
 
     /// Record an unproven released response using the same retained-evidence
@@ -2189,7 +2325,6 @@ impl CommandWrites {
         Ok(())
     }
 
-    #[cfg(feature = "http-plans")]
     fn failed_attempt(&self, id: RequestId) -> Result<&WriteAttempt, Error> {
         if self.sealed {
             return Err(Error::State);
@@ -2208,7 +2343,6 @@ impl CommandWrites {
         Ok(attempt)
     }
 
-    #[cfg(feature = "http-plans")]
     pub(crate) fn failed_attempt_error(&self, id: RequestId) -> Result<VenueError, Error> {
         let attempt = self.failed_attempt(id)?;
         let Some(WriteResult::Failed(error)) = &attempt.result else {
@@ -2340,6 +2474,8 @@ impl CommandWrites {
             return Err(Error::State);
         }
         let elements = fallback.elements.take();
+        let fallback_cause = fallback.cause_code;
+        let fallback_target = fallback.amend_target;
         // Identity-only fallbacks declare no logical counts. They must neither
         // invent an empty partial result nor erase selected native counts.
         let plan_counts = elements
@@ -2489,6 +2625,42 @@ impl CommandWrites {
             // existing partial contract; do not invent execution uncertainty.
             None
         };
+        // An earlier refusal can own the message while a later released attempt owns the cause.
+        if error.outcome == Some(Outcome::Unknown) {
+            error.cause_code = self
+                .attempts
+                .iter()
+                .rev()
+                .find_map(|attempt| {
+                    if !attempt.released {
+                        return None;
+                    }
+                    match &attempt.result {
+                        Some(
+                            WriteResult::Failed(failure) | WriteResult::PartialUnknown(failure),
+                        ) if failure.outcome == Some(Outcome::Unknown) => failure.cause_code,
+                        _ => None,
+                    }
+                })
+                .or(error.cause_code);
+        }
+        // Diagnostics only: the venue's amend facts outlive the selected attempt's error.
+        if error.amend_target.is_none() {
+            error.amend_target = fallback_target;
+        }
+        // Expected-refusal presentation is safe only when nothing else happened.
+        if error.cause_code.is_none()
+            && fallback_cause.is_some_and(crate::ErrorCause::expected_refusal)
+        {
+            error.cause_code = fallback_cause;
+        }
+        if error
+            .cause_code
+            .is_some_and(crate::ErrorCause::expected_refusal)
+            && error.outcome != Some(Outcome::Rejected)
+        {
+            error.cause_code = None;
+        }
         // Earlier refusal text/evidence must not erase a later cooldown. Any
         // unresolved rate limit still constrains reconciliation; keep the
         // longest terminal pause, including the default for a missing header.
@@ -2612,6 +2784,7 @@ impl CommandWrites {
         }
         #[cfg(not(feature = "http-plans"))]
         let _ = note;
+        error.clear_unsafe_protective_refusal();
         Ok((error, projected_budget))
     }
 
@@ -2625,8 +2798,12 @@ impl CommandWrites {
             return Ok(PreparedWriteSeal {
                 failure: None,
                 evidence: self.evidence,
+                venue_unknown: false,
             });
         }
+        let venue_unknown = error
+            .as_ref()
+            .is_some_and(|error| error.outcome == Some(Outcome::Unknown));
         let (error, evidence) = self.failure_projection(
             error.unwrap_or_else(|| {
                 VenueError::new("Command writes are not all confirmed accepted")
@@ -2636,6 +2813,7 @@ impl CommandWrites {
         Ok(PreparedWriteSeal {
             failure: Some(error),
             evidence,
+            venue_unknown,
         })
     }
 
@@ -2739,7 +2917,7 @@ impl CommandWrites {
         if self.sealed || self.serial_uncertain() {
             return Err(Error::State);
         }
-        let mut refused = stream.refused > 0;
+        let mut refused = stream.refused > 0 || stream.tolerated_refusal;
         let mut sent = stream.settled > 0;
         for attempt in self
             .attempts
@@ -2772,6 +2950,36 @@ impl CommandWrites {
             ..StreamedWrites::default()
         }));
         self
+    }
+
+    /// One decoded acceptance may hold a pending identity while its serial
+    /// plan performs a read. No unresolved write may authorize a mutation.
+    pub(crate) fn can_read_pending_identity(&self, leg: u64) -> bool {
+        let Some(latest) = self.latest(leg) else {
+            return false;
+        };
+        !self.sealed
+            && !self.inherited_uncertain
+            && self
+                .attempts
+                .iter()
+                .any(|attempt| attempt.id == latest && attempt.pending_identity)
+            && self.attempts.iter().all(|attempt| {
+                !attempt.id_overflow
+                    && (attempt.id == latest || !attempt.pending_identity)
+                    && (!attempt.released
+                        || !matches!(
+                            attempt.result,
+                            None | Some(WriteResult::Failed(_) | WriteResult::PartialUnknown(_))
+                        ))
+            })
+    }
+
+    pub(crate) fn retain_serial_identity_for_read(&mut self, leg: u64) {
+        self.stream
+            .as_mut()
+            .expect("serial journal")
+            .reconciling_leg = Some(leg);
     }
 
     /// Continuation custody: nothing uncertain, and (for a write) the leg's
@@ -2838,11 +3046,17 @@ impl CommandWrites {
                                 stream.ids.extend(partial.order_ids);
                             }
                             stream.sent_refusal |= error.outcome != Some(Outcome::NotSent);
-                            stream.refused += 1;
+                            if reports.omit_serial_detail {
+                                stream.tolerated_refusal = true;
+                            } else {
+                                stream.refused += 1;
+                            }
                             let bytes = error.message.len()
                                 + error.venue_code.as_ref().map_or(0, String::len)
                                 + error.venue_message.as_deref().map_or(0, str::len);
-                            if stream.retained_bytes + bytes <= evidence::RETAINED_TEXT_BYTES {
+                            if !reports.omit_serial_detail
+                                && stream.retained_bytes + bytes <= evidence::RETAINED_TEXT_BYTES
+                            {
                                 stream.retained_bytes += bytes;
                                 stream.retained.push((
                                     attempt.id,

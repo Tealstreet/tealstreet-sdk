@@ -14,8 +14,8 @@ use crate::sign::Body;
 use crate::wire::*;
 use crate::{BybitLinear, Category, Pending};
 use safe_cex_engine::model::{
-    Order, OrderIdentityKind, OrderIdentityReceipt, OrderSide, OrderStatus, OrderType,
-    PlaceOrderOpts, PositionSide, StopTriggerType, TimeInForce,
+    AttachedStopScope, Order, OrderIdentityKind, OrderIdentityReceipt, OrderSide, OrderStatus,
+    OrderType, PlaceOrderOpts, PositionSide, StopTriggerType, TimeInForce,
 };
 use safe_cex_engine::text::JoinWith;
 use safe_cex_engine::{Command, CommandId, Cx, Outcome, SocketId, VenueError, num};
@@ -28,13 +28,14 @@ const PLACE_BATCH_DELAY_MS: f64 = 1_200.0;
 const CANCEL_BATCH_DELAY_MS: f64 = 1_000.0;
 const CANCEL_BATCH_LIMIT: usize = 10;
 const AGREEMENT_CODES: [i64; 2] = [110_123, 110_125];
+/// "current position is zero, cannot fix reduce-only order qty".
+const REDUCE_ONLY_REFUSED_CODE: i64 = 110_017;
 const STOP_LOSS_SUFFIX: &str = "__stop_loss";
 const TAKE_PROFIT_SUFFIX: &str = "__take_profit";
 
 struct LocalWrite {
     path: &'static str,
     body: String,
-    before: Vec<Order>,
     socket: Option<SocketId>,
     snapshot: u32,
 }
@@ -71,9 +72,14 @@ enum Call {
         refusal: String,
     },
     Amend,
+    NativePartialStop {
+        guard: Box<PartialStopGuard>,
+    },
     /// Clears an attached TP/SL, a field of its parent, by amending the field to 0.
     ClearAttachedLeg {
-        leg: String,
+        symbol: String,
+        parent: String,
+        stop_loss: bool,
     },
     Cancel {
         ids: Vec<String>,
@@ -119,7 +125,7 @@ impl PartialStopGuard {
     ) -> Result<(), VenueError> {
         let reference = self.original.trigger_type.ok_or_else(|| {
             safe_cex_engine::protective_amend::refused(Some(
-                "The original trigger source is unknown; your protection is unchanged".into(),
+                "The original trigger source isn’t available; your protection is unchanged".into(),
             ))
         })?;
         let mut original = self.clone();
@@ -134,45 +140,47 @@ impl PartialStopGuard {
         store: &safe_cex_engine::Store,
         canceled: bool,
     ) -> Result<(), VenueError> {
-        let unchanged = match store.order(&self.original.id) {
+        self.validate_order_row(store.order(&self.original.id), store, canceled)
+    }
+
+    /// `current` is the old stop's latest known row, which may be one the proof retired.
+    fn validate_order_row(
+        &self,
+        current: Option<&Order>,
+        store: &safe_cex_engine::Store,
+        canceled: bool,
+    ) -> Result<(), VenueError> {
+        let unchanged = match current {
+            Some(current) if canceled => !shows_change_after_cancel(current, &self.original),
             Some(current) => {
                 let mut current = current.clone();
                 current.last_update = self.original.last_update;
-                if canceled && current.status == OrderStatus::Canceled {
-                    current.status = self.original.status;
-                    // AGT-34 (M54): Bybit's terminal row for our own cancel carries
-                    // `leavesQty` "0". A fill still differs in `filled`, which compares.
-                    current.remaining = self.original.remaining;
-                    // Inverse rows mirror leavesQty into these two as well (map_order).
-                    if let (Some(extra), Some(original)) =
-                        (current.extra.as_mut(), self.original.extra.as_ref())
-                    {
-                        extra.remaining_native = original.remaining_native;
-                        extra.remaining_notional = original.remaining_notional;
-                    }
-                }
                 current == self.original
             }
             None => canceled,
         };
+        if !unchanged || self.original.filled != 0.0 || !self.position_open(store) {
+            return Err(safe_cex_engine::protective_amend::refused(Some(format!(
+                "The original {} protection or position changed, so the edit wasn't sent. Refresh and check your open orders before editing it.",
+                self.symbol
+            ))));
+        }
+        Ok(())
+    }
+
+    /// Whether the store still holds the position this stop protects.
+    fn position_open(&self, store: &safe_cex_engine::Store) -> bool {
         let protected_side = if self.side == OrderSide::Sell {
             PositionSide::Long
         } else {
             PositionSide::Short
         };
-        let protected = store.positions().iter().any(|position| {
+        store.positions().iter().any(|position| {
             position.symbol == self.symbol
                 && position.side == protected_side
                 && position.contracts.is_finite()
                 && position.contracts > 0.0
-        });
-        if !unchanged || self.original.filled != 0.0 || !protected {
-            return Err(safe_cex_engine::protective_amend::refused(Some(format!(
-                "The original {} protection changed, filled, or no longer protects an open position; check Open Orders before editing it",
-                self.symbol
-            ))));
-        }
-        Ok(())
+        })
     }
 
     fn validate(&self, store: &safe_cex_engine::Store, now: f64) -> Result<(), VenueError> {
@@ -198,6 +206,32 @@ impl PartialStopGuard {
                 self.symbol
             ))));
         };
+        self.refuse_if_fires(current, label)
+    }
+
+    /// Once the old stop's cancel has landed, a reference gone stale during the proof must
+    /// not leave the position with no stop (TEALSTREET-NEXT-EGG). Bybit judges the trigger
+    /// itself, so only the last known price, when it would fire this stop at once, refuses.
+    fn validate_after_cancel(&self, store: &safe_cex_engine::Store) -> Result<(), VenueError> {
+        let label = match self.reference {
+            StopTriggerType::MarkPrice => "mark",
+            StopTriggerType::LastPrice => "last",
+            StopTriggerType::IndexPrice => "index",
+        };
+        let last_known = store
+            .ticker(&self.symbol)
+            .map(|ticker| match self.reference {
+                StopTriggerType::MarkPrice => ticker.mark,
+                StopTriggerType::LastPrice => ticker.last,
+                StopTriggerType::IndexPrice => ticker.index,
+            });
+        match last_known.filter(|price| price.is_finite() && *price > 0.0) {
+            Some(current) => self.refuse_if_fires(current, label),
+            None => Ok(()),
+        }
+    }
+
+    fn refuse_if_fires(&self, current: f64, label: &str) -> Result<(), VenueError> {
         let fires = match (self.side, self.kind) {
             (OrderSide::Sell, OrderType::StopLoss) | (OrderSide::Buy, OrderType::TakeProfit) => {
                 self.price >= current
@@ -218,6 +252,30 @@ impl PartialStopGuard {
         }
         Ok(())
     }
+}
+
+/// Once our cancel has landed, only positive evidence that the old stop changed vetoes
+/// its replacement and put-back. Our own cancel's frame may carry bookkeeping fields
+/// differently or zeroed (M54, TEALSTREET-NEXT-ETD); a fill or another price or size may not.
+fn shows_change_after_cancel(current: &Order, original: &Order) -> bool {
+    let differs = |now: f64, then: f64| now.is_finite() && now > 0.0 && now != then;
+    let limit = |order: &Order| {
+        order
+            .extra
+            .as_ref()
+            .and_then(|extra| extra.conditional_order_price)
+    };
+    current.status == OrderStatus::Closed
+        || current.filled != original.filled
+        || current.symbol != original.symbol
+        || current.side != original.side
+        || current.kind != original.kind
+        || differs(current.amount, original.amount)
+        || differs(current.price, original.price)
+        || current
+            .trigger_type
+            .is_some_and(|reference| Some(reference) != original.trigger_type)
+        || limit(current).is_some_and(|price| Some(price) != limit(original))
 }
 
 struct Planned {
@@ -348,8 +406,13 @@ fn take_profit_reference(trigger: Option<StopTriggerType>) -> &'static str {
     }
 }
 
-/// Bybit's message, with the Trading Terms refusal made actionable.
+/// Bybit's message, with the Trading Terms refusal made actionable. A reduce-only
+/// refusal reads as the engine's one text on every venue; Bybit's words stay the
+/// venue message.
 fn describe((code, message): (i64, String)) -> String {
+    if code == REDUCE_ONLY_REFUSED_CODE {
+        return safe_cex_engine::error::REDUCE_ONLY_REFUSED.into();
+    }
     if !AGREEMENT_CODES.contains(&code) {
         return message;
     }
@@ -459,34 +522,49 @@ impl BybitLinear {
 
     /// The native job for one trade command once its preconditions hold;
     /// `None` for commands Bybit trading does not plan.
-    fn plan_job(&self, cx: &Cx<'_, Pending>, command: &Command) -> Option<Result<Job, String>> {
+    fn plan_job(&self, cx: &Cx<'_, Pending>, command: &Command) -> Option<Result<Job, VenueError>> {
         Some(match command {
-            Command::PlaceOrders { orders, .. } => self.plan_place(cx, orders),
+            Command::PlaceOrders { orders, .. } => self.plan_place(cx, orders).map_err(not_sent),
+            // A row a snapshot dropped may still rest: its kept copy names its symbol
+            // (AGT-394, TEAL-289).
             Command::CancelOrders { ids, .. } => ids
                 .iter()
                 .map(|id| {
-                    cx.store.order(id).cloned().ok_or_else(|| {
-                        format!("Order {id} not found; cancellation requires its symbol")
-                    })
+                    cx.store
+                        .order(id)
+                        .or_else(|| cx.store.lost_order(id))
+                        .cloned()
+                        .ok_or_else(|| unreconciled_cancel(cx.store, id))
                 })
                 .collect::<Result<Vec<Order>, String>>()
-                .map(|orders| self.plan_cancel(&orders)),
-            // An order the store has lost is still cancelled by its id and symbol.
-            Command::CancelOrdersWithSymbols { orders, .. } => {
-                let orders: Vec<Order> = orders
-                    .iter()
-                    .map(|order| {
-                        cx.store
-                            .order(&order.id)
-                            .cloned()
-                            .unwrap_or_else(|| order.limit_stand_in())
-                    })
-                    .collect();
-                Ok(self.plan_cancel(&orders))
-            }
+                .map(|orders| self.plan_cancel(&orders))
+                .map_err(not_sent),
+            // An algo's own lost order is still cancelled by its id and symbol. Any other
+            // caller's rowless id needs its row or kept copy: 110001 on the wrong symbol
+            // would read as cancelled while the order rests on its real one (TEAL-25).
+            Command::CancelOrdersWithSymbols {
+                orders, own_orders, ..
+            } => orders
+                .iter()
+                .map(|named| {
+                    match cx
+                        .store
+                        .order(&named.id)
+                        .or_else(|| cx.store.lost_order(&named.id))
+                    {
+                        Some(order) => Ok(order.clone()),
+                        None if *own_orders => Ok(named.limit_stand_in()),
+                        None => Err(unreconciled_cancel(cx.store, &named.id)),
+                    }
+                })
+                .collect::<Result<Vec<Order>, String>>()
+                .map(|orders| self.plan_cancel(&orders))
+                .map_err(not_sent),
             Command::AmendOrder {
                 id, price, amount, ..
-            } => self.plan_amend(cx, id, *price, *amount),
+            } => self
+                .plan_amend(cx, id, *price, *amount)
+                .map_err(|error| error.outcome(Outcome::NotSent)),
             Command::CancelSymbolOrders { symbol, .. } => {
                 if self.variant.is_hyro() {
                     let orders: Vec<Order> = cx
@@ -550,7 +628,9 @@ impl BybitLinear {
             }
             Command::SetLeverage {
                 symbol, leverage, ..
-            } => plan_leverage(cx, self.paths.category, symbol.clone(), *leverage),
+            } => {
+                plan_leverage(cx, self.paths.category, symbol.clone(), *leverage).map_err(not_sent)
+            }
             Command::SetMarginType { isolated, .. } => {
                 let mode = if *isolated {
                     "ISOLATED_MARGIN"
@@ -692,9 +772,11 @@ impl BybitLinear {
                 continue;
             }
             if !self.variant.is_spot() && stop && self.full_position_opposite(cx, opts)? {
+                self.refuse_dropped_legs(opts)?;
                 let body = self.position_stop(cx, opts)?;
                 job.steps.push_back(trading_stop_step(body));
             } else if opts.kind == OrderType::TrailingStopLoss {
+                self.refuse_dropped_legs(opts)?;
                 let body = self.trailing_stop(cx, opts)?;
                 job.steps.push_back(trading_stop_step(body));
             } else if opts.max_slippage_pct.is_some()
@@ -812,19 +894,37 @@ impl BybitLinear {
             return Err("Order quantity must be finite and nonnegative".into());
         }
         if opts.kind == OrderType::TrailingStopLoss {
+            self.refuse_dropped_legs(opts)?;
             return self.trailing_stop(cx, opts).map(Some);
         }
         if matches!(opts.kind, OrderType::StopLoss | OrderType::TakeProfit)
             && self.full_position_opposite(cx, opts)?
         {
+            self.refuse_dropped_legs(opts)?;
             return self.position_stop(cx, opts).map(Some);
         }
         Ok(None)
     }
 
+    /// AGT-115: trading-stop carries only the order's own price, so a trailing stop or a
+    /// stop closing a covering position would drop attached legs. Planning fails the whole
+    /// command before any write; a stop sent through order create keeps its legs.
+    fn refuse_dropped_legs(&self, opts: &PlaceOrderOpts) -> Result<(), String> {
+        if !opts.stop_entry_with_attached_legs() {
+            return Ok(());
+        }
+        let venue = if self.variant.is_hyro() {
+            "HyroTrader"
+        } else {
+            "Bybit"
+        };
+        Err(safe_cex_engine::model::stop_entry_legs_refusal(venue))
+    }
+
     /// Split entries with each product's legacy allocation and protection rules.
     /// Derivatives validate the complete lot plan before dispatch; Spot preserves
-    /// its venue-first validation and protects the first main lot and remainder.
+    /// its venue-first validation. Bybit derivatives protect every lot (Partial legs);
+    /// Spot and HyroTrader protect the first main lot and remainder.
     pub(crate) fn format_lots(
         &self,
         cx: &Cx<'_, Pending>,
@@ -987,8 +1087,15 @@ impl BybitLinear {
                 );
             }
         }
+        // TEAL-478: without tpslMode Bybit applies an attached stop Full, to the whole position,
+        // replacing the stop an earlier entry set. Partial scopes it to this lot's own qty, so
+        // every lot carries its own legs. Hyro ignores tpslMode (live 2026-12-09) and keeps Full.
+        // TEAL-644: a caller asking for a position-scoped stop gets that Full replacement.
+        let partial_legs = !self.variant.is_spot()
+            && !self.variant.is_hyro()
+            && opts.attached_stop_scope != Some(AttachedStopScope::Position);
         let lot = |qty: f64, first: bool, category: bool| {
-            let brackets = first;
+            let brackets = first || partial_legs;
             let mut body = Body::new();
             if category {
                 body = body.str("category", self.category_for(&opts.symbol).as_str());
@@ -1048,6 +1155,13 @@ impl BybitLinear {
             } else {
                 body.bool("closeOnTrigger", stop)
                     .int("positionIdx", position_idx)
+            };
+            let body = if partial_legs && (sl.is_some() || tp.is_some()) {
+                body.str("tpslMode", "Partial")
+                    .opt_str("slOrderType", sl.map(|_| "Market"))
+                    .opt_str("tpOrderType", tp.map(|_| "Market"))
+            } else {
+                body
             };
             body.opt_str("orderLinkId", opts.client_order_id.as_deref())
         };
@@ -1319,10 +1433,13 @@ impl BybitLinear {
         order: &Order,
         price: Option<f64>,
         amount: Option<f64>,
-    ) -> Result<Job, String> {
+    ) -> Result<Job, VenueError> {
         if order.status != OrderStatus::Open {
-            return Err("Only an open Partial position stop can be amended".into());
+            return Err(safe_cex_engine::protective_amend::refused(Some(
+                "Only an open Partial position stop can be amended".into(),
+            )));
         }
+        let native_price_only = price.is_some() && amount.is_none();
         if price.is_some_and(|value| !value.is_finite() || value <= 0.0)
             || amount.is_some_and(|value| !value.is_finite() || value < 0.0)
         {
@@ -1365,7 +1482,8 @@ impl BybitLinear {
                     number(requested),
                     order.symbol,
                     number(market.precision.amount)
-                ));
+                )
+                .into());
             }
             if !amount.is_finite() || amount < 0.0 {
                 return Err(
@@ -1387,7 +1505,7 @@ impl BybitLinear {
                         "stop"
                     },
                     order.symbol
-                ));
+                ).into());
             }
             let (body, reference) =
                 self.trading_stop_body(cx, order, kind, price, trigger, amount, None);
@@ -1409,8 +1527,7 @@ impl BybitLinear {
             guard
                 .validate_order(cx.store, false)
                 .and_then(|()| guard.validate_original(cx.store, cx.now))
-                .and_then(|()| guard.validate(cx.store, cx.now))
-                .map_err(|error| error.message)?;
+                .and_then(|()| guard.validate(cx.store, cx.now))?;
             // The stop as it stands, to put back exactly if its replacement is refused.
             let (restore, _) = self.trading_stop_body(
                 cx,
@@ -1455,6 +1572,39 @@ impl BybitLinear {
                     },
                 }],
             });
+            // TEAL-312 proved linear Market stops retain protection on native refusal.
+            // A trigger-only Limit edit could leave its execution price beyond the trigger.
+            if native_price_only
+                && !self.variant.is_hyro()
+                && self.category_for(&order.symbol) == Category::Linear
+                && limit.is_none()
+                && kind == order.kind
+            {
+                let native_price = num::adjust(price, market.precision.price);
+                if !native_price.is_finite() || native_price <= 0.0 {
+                    return Err("Amended stop price must be positive after tick rounding".into());
+                }
+                let mut native_guard = guard.clone();
+                native_guard.price = native_price;
+                native_guard.validate(cx.store, cx.now)?;
+                let native = Body::new()
+                    .str("category", self.category_for(&order.symbol).as_str())
+                    .str("symbol", &order.symbol)
+                    .str("orderId", &order.id)
+                    .str("triggerPrice", &number(native_price))
+                    .finish();
+                job.steps.push_front(Step {
+                    delay_ms: 0.0,
+                    requests: vec![Planned {
+                        receipts: Vec::new(),
+                        path: "/v5/order/amend",
+                        body: native,
+                        call: Call::NativePartialStop {
+                            guard: Box::new(native_guard),
+                        },
+                    }],
+                });
+            }
             return Ok(job);
         }
         // Inverse trading-stop has no size field; an amount-only body would carry nothing (10001).
@@ -1462,20 +1612,20 @@ impl BybitLinear {
             return Err("Bybit inverse stop and take-profit sizes cannot be edited".into());
         }
         // Partial trading-stop only adds protection; it cannot edit the existing leg.
-        Err(format!(
+        Err(safe_cex_engine::protective_amend::refused(Some(format!(
             "A fresh mark price is required before replacing this protection; your {} order is unchanged",
             order.symbol
-        ))
+        ))))
     }
 
-    /// Partial position stops cancel/recreate; ordinary orders amend in place.
+    /// Native trigger edits precede the guarded Partial stop replacement fallback.
     fn plan_amend(
         &self,
         cx: &Cx<'_, Pending>,
         id: &str,
         price: Option<f64>,
         amount: Option<f64>,
-    ) -> Result<Job, String> {
+    ) -> Result<Job, VenueError> {
         let order = cx
             .store
             .order(id)
@@ -1560,6 +1710,7 @@ impl BybitLinear {
                 max_slippage_pct: None,
                 bybit_bbo: None,
                 bybit_slippage_tolerance_ticks: None,
+                attached_stop_scope: None,
             };
             return Ok(trading_stop_job(self.trailing_stop(cx, &opts)?));
         }
@@ -1598,7 +1749,7 @@ impl BybitLinear {
         }
         let conditional = stop || order.kind == OrderType::Conditional;
         if order.kind != OrderType::Limit && !conditional {
-            return Err(format!("A {:?} order cannot be amended", order.kind));
+            return Err(format!("A {:?} order cannot be amended", order.kind).into());
         }
         let price_field = if conditional { "triggerPrice" } else { "price" };
         amend(
@@ -1648,11 +1799,8 @@ impl BybitLinear {
             if real.iter().any(|order| order.id == parent) {
                 continue;
             }
-            let field = if leg.id.ends_with(STOP_LOSS_SUFFIX) {
-                "stopLoss"
-            } else {
-                "takeProfit"
-            };
+            let stop_loss = leg.id.ends_with(STOP_LOSS_SUFFIX);
+            let field = if stop_loss { "stopLoss" } else { "takeProfit" };
             job.steps.push_back(Step {
                 delay_ms: 0.0,
                 requests: vec![Planned {
@@ -1665,7 +1813,9 @@ impl BybitLinear {
                         .str(field, "0")
                         .finish(),
                     call: Call::ClearAttachedLeg {
-                        leg: leg.id.clone(),
+                        symbol: leg.symbol.clone(),
+                        parent: parent.to_owned(),
+                        stop_loss,
                     },
                 }],
             });
@@ -1771,6 +1921,41 @@ fn plan_leverage(
     ))
 }
 
+/// Why a cancel of `id` with no row or kept copy is refused unsent.
+fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
+    if store.loaded().orders {
+        format!(
+            "Order {id} isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
+        )
+    } else {
+        format!(
+            "Open orders are still loading, so order {id} wasn’t cancelled. Try again in a moment."
+        )
+    }
+}
+
+/// Bybit answered these orders absent: their kept copies end, with each one's attached
+/// legs' copies, proven by the derived id and its parent. A listed row stays for the read.
+fn forget_lost_trees(cx: &mut Cx<'_, Pending>, ids: &[&str]) {
+    for id in ids {
+        let legs = [
+            format!("{id}{STOP_LOSS_SUFFIX}"),
+            format!("{id}{TAKE_PROFIT_SUFFIX}"),
+        ];
+        let kept_legs: Vec<&str> = legs
+            .iter()
+            .map(String::as_str)
+            .filter(|leg| {
+                cx.store
+                    .lost_order(leg)
+                    .is_some_and(|o| o.parent_id.as_deref() == Some(*id))
+            })
+            .collect();
+        cx.store.forget_lost_orders(&[id]);
+        cx.store.forget_lost_orders(&kept_legs);
+    }
+}
+
 /// Mark accepted cancels; an order that already finished keeps its status.
 fn mark_canceled(cx: &mut Cx<'_, Pending>, ids: &[String], retire: bool) {
     if retire {
@@ -1790,6 +1975,8 @@ fn mark_canceled(cx: &mut Cx<'_, Pending>, ids: &[String], retire: bool) {
             format!("{id}{STOP_LOSS_SUFFIX}"),
             format!("{id}{TAKE_PROFIT_SUFFIX}"),
         ] {
+            // A dropped row's kept copy has no row to end: the venue's answer ends it.
+            cx.store.forget_lost_orders(&[id.as_str()]);
             if cx
                 .store
                 .order(&id)
@@ -1994,47 +2181,6 @@ impl BybitLinear {
                     }
                 }
             }
-            "/v5/order/amend" => {
-                let Ok(input) = serde_json::from_str::<LocalOrder>(&local.body) else {
-                    return;
-                };
-                let Some(id) = input.order_id.as_deref() else {
-                    return;
-                };
-                let Some(before) = local.before.iter().find(|o| o.id == id) else {
-                    return;
-                };
-                // A private event wins over a late acknowledgement.
-                if cx.store.order(id) != Some(before) {
-                    return;
-                }
-                let price = input
-                    .price
-                    .or(input.trigger_price)
-                    .and_then(|p| p.parse().ok());
-                let amount = input.qty.and_then(|a| a.parse().ok());
-                cx.store.update_order(id, |o| {
-                    if let Some(price) = price {
-                        o.price = price;
-                    }
-                    if let Some(amount) = amount {
-                        o.amount = amount;
-                        o.remaining = (amount - o.filled).max(0.0);
-                    }
-                    o.last_update = cx.now;
-                });
-                for (suffix, level) in [
-                    (STOP_LOSS_SUFFIX, input.stop_loss),
-                    (TAKE_PROFIT_SUFFIX, input.take_profit),
-                ] {
-                    if let Some(level) = level.and_then(|p| p.parse().ok()) {
-                        cx.store.update_order(&format!("{id}{suffix}"), |o| {
-                            o.price = level;
-                            o.last_update = cx.now;
-                        });
-                    }
-                }
-            }
             _ => {}
         }
     }
@@ -2091,7 +2237,8 @@ impl BybitLinear {
         };
         if let Ok(body) = serde_json::to_string(&wire)
             && let Ok(row) = serde_json::from_str::<OrderRow>(&body)
-            && let Some(mapped) = crate::account::map_order(&row, cx.store, cx.now)
+            && let Some(mapped) =
+                crate::account::map_order(&row, cx.store, cx.now, self.variant.is_hyro())
         {
             for order in mapped.orders {
                 cx.store.upsert_order(order);

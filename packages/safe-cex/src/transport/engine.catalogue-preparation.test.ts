@@ -135,7 +135,7 @@ afterEach(() => {
 });
 
 it.each(['storage', 'owner'] as const)(
-  'reports coordinated %s failure as local, before HOW preparation, without leaking the cause',
+  'a %s failure after coordination worked still prepares the catalogue request, without a local refusal',
   async (failure) => {
     const { sharedBinanceCatalogue } = await import('./binanceCatalogue');
     const seed = await sharedBinanceCatalogue.prepare(packet(), new AbortController().signal, Date.now() + 20_000, {
@@ -153,25 +153,13 @@ it.each(['storage', 'owner'] as const)(
         throw new Error('private-owner-canary');
       });
     const { engine, reports, native, prepares } = await setup();
-    // The real engine selected a tunnel, but a catalogue refusal must precede its readiness work.
-    const observed = Promise.allSettled([engine.prepareHttp!(packet())]);
-    await flush();
-    const [result] = await observed;
-    expect(reports.mock.calls).toEqual([
-      [
-        '[binance] Local catalogue coordination failed; the public catalogue request was not sent',
-        'catalogue_coordination',
-      ],
-    ]);
-    expect(result).toMatchObject({
-      status: 'rejected',
-      reason: { code: 'HTTP_PREPARATION_NETWORK', preparationSource: 'catalogue_coordination' },
-    });
-    expect(prepares()).toBe(0);
-    expect(socket.frames).toEqual([]);
+    const request = { ...packet(), request: 1 };
+    const prepared = await engine.prepareHttp!(request);
+    expect(reports).not.toHaveBeenCalled();
+    expect(prepares()).toBe(1);
+    expect(await prepared.bind(request).dispatch()).toMatchObject({ status: 200 });
+    expect(socket.frames).toEqual([expect.objectContaining({ type: 'rpc.http' })]);
     expect(native.request).not.toHaveBeenCalled();
-    await expect(engine.prepareHttp!(packet())).rejects.toMatchObject({ code: 'HTTP_PREPARATION_NETWORK' });
-    expect(reports).toHaveBeenCalledTimes(1);
   },
 );
 
@@ -227,6 +215,22 @@ it('still reports a genuine tunnel readiness deadline as a relay failure and sen
   expect(native.request).not.toHaveBeenCalled();
 });
 
+// Review of #3922: a preparation that failed with a frozen expiry reports through the same rule.
+it('raises no relay outage for a preparation that expired while the page was frozen', async () => {
+  const { TradeTunnelTimeoutError } = await import('@tealstreet/http-over-websocket/src/axiosHttpOverWebsocketAdapter');
+  const url = 'https://fapi.binance.com/fapi/v1/ticker/price';
+  const frozen = new TradeTunnelTimeoutError('HTTP tunnel was not ready within 30 s', {
+    config: {}, method: 'GET', url, frozenMs: 28_395_935,
+    route: { selectedRegion: 'JA', tunnelHost: 'tokyo' },
+  });
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const { engine, reports, prepares } = await setup(frozen);
+  await expect(engine.prepareHttp!(packet(url))).rejects.toBeDefined();
+  expect(prepares()).toBe(1);
+  expect(reports).not.toHaveBeenCalled();
+  expect(String(warn.mock.lastCall?.[0])).toContain('frozen for 28396 s');
+});
+
 it('does not trust a foreign error claiming catalogue provenance', async () => {
   const foreign = Object.assign(new Error('foreign failure'), { preparationSource: 'catalogue_coordination' });
   const { engine, reports, prepares } = await setup(foreign);
@@ -275,6 +279,36 @@ it('attributes an unchanged deadline spent waiting on a peer catalogue lease to 
       'catalogue_coordination',
     ],
   ]);
+  expect(socket.frames).toEqual([]);
+  expect(native.request).not.toHaveBeenCalled();
+  peer?.cancel();
+  await flush();
+});
+
+// TEALSTREET-NEXT-E5G: a sleeping laptop expired the wait; the catalogue was never asked.
+it('raises no coordination failure for a peer lease wait that expired while the page was frozen', async () => {
+  const { sharedBinanceCatalogue } = await import('./binanceCatalogue');
+  const route = { network: 'mainnet' as const, route: `how:jp:${new URL(tunnelEgressUrl('jp')).href}` };
+  const peer = await sharedBinanceCatalogue.prepare(packet(), new AbortController().signal, Date.now() + 5_000, route);
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const { engine, reports, prepares, native } = await setup();
+  const pending = Promise.allSettled([engine.prepareHttp!(packet(CATALOGUE_URL, 500))]);
+  await flush();
+  await vi.advanceTimersByTimeAsync(100);
+  // The page sleeps: the wall clock moves on while no timer runs.
+  vi.setSystemTime(Date.now() + 200_000);
+  for (let step = 0; step < 5; step++) {
+    await flush();
+    await vi.advanceTimersByTimeAsync(100);
+  }
+  await flush();
+  const [result] = await pending;
+  expect(result).toMatchObject({ status: 'rejected', reason: { code: 'HTTP_PREPARATION_TIMED_OUT' } });
+  expect(prepares()).toBe(0);
+  expect(reports).not.toHaveBeenCalled();
+  expect(String(warn.mock.lastCall?.[0])).toMatch(
+    /^\[binance\] A catalogue read expired while the page was frozen for \d+ s; not a coordination failure$/,
+  );
   expect(socket.frames).toEqual([]);
   expect(native.request).not.toHaveBeenCalled();
   peer?.cancel();

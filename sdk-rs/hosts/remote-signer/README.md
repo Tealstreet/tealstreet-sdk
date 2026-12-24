@@ -66,3 +66,10 @@ validated routed metadata before exposing the provider. Published handles, prior
 provider use and foreign families refuse this construction-only pin; later key
 rotation cannot change it. Older unpinned providers remain distinguishable from
 ones whose original registration was captured.
+
+Derive device tests drive `hosted_wallet::sign` and the native link together.
+An independent Alloy ABI/EIP-712 oracle checks both order networks, and an
+EIP-191 vector checks login. Closed statement schemas, account/network binding,
+freshness, nonce/expiry bounds and malformed replies are exercised without live
+orders. Login apply also checks the statement commitment before publishing HTTP
+headers or a WebSocket frame. Derive's COSIGNED live-proof exclusion remains.

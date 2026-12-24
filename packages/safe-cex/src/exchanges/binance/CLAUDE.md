@@ -383,9 +383,14 @@ is performed on the WebSocket API as described below.
 | `/papi/v1/um/positionSide/dual`      | GET/POST    | Hedge mode                               |
 | `/papi/v1/um/leverage`               | POST        | Set leverage                             |
 | `/papi/v1/um/positionRisk`           | GET         | Position risk                            |
+| `/papi/v1/um/symbolConfig`          | GET         | Per-symbol leverage (flat symbols too)   |
 | `/papi/v1/um/userTrades`             | GET         | User trades                              |
 | `/papi/v1/listenKey`                 | POST/PUT    | Listen key                               |
 | `/fapi/v1/*`                         | GET         | Public market data (shared with futures) |
+
+**PM leverage settings come from `symbolConfig`, not `positionRisk`.** `positionRisk`
+omits flat symbols, so reading settings from its rows left every flat symbol with no
+leverage and the order form refused it as "Leverage not loaded" (AGT-175).
 
 ## WebSocket Implementation
 
@@ -729,7 +734,11 @@ re-thrown so the caller cannot mistake a partial cancel for full success.
 
 ### Order Updates
 
-All variants use cancel-and-recreate pattern (no native edit endpoint used). The `updateOrder()` method:
+The Rust engine modifies a USD-M or COIN-M LIMIT order in place with `PUT /fapi/v1/order` /
+`PUT /dapi/v1/order`, so a refused move leaves the order resting; see
+`sdk-rs/venues/binance/README.md` "Limit amends" (TEAL-30). PM, Spot and Options limits and
+every stop keep the cancel-and-recreate pattern the reference `updateOrder()` uses. Rust
+refuses a PM or Spot limit amend past PERCENT_PRICE before step 3; the reference has no such check:
 
 1. Builds a new order payload from the existing order with updated price/amount.
 2. Preserves `tpTriggerType` and `slTriggerType` if present (futures and PM).
@@ -1218,10 +1227,10 @@ Contract: `packages/safe-cex/CLAUDE.md` → "Client order ID contract" (honor ve
 
 - **USD-M** sends `newClientOrderId`, rule `^[.A-Z:/a-z0-9_-]{1,36}$`; **PM** the same charset capped at 32. **Spot's documented legal range is narrower**, `^[A-Za-z0-9_-]{1,36}$` — `.`, `:` and `/` that USD-M accepts are rejected by Spot, so it has its own rule.
 - A caller ID replaces the generated `x-s3vFFRQp…` ID outright; no broker prefix is composed. PM and Spot return `newClientOrderId` as the order ID, so the placement result is the caller's ID there.
-- `updateOrder` is cancel+replace on all three; the replacement gets a generated ID (Spot refuses a reused ID until the old order fills).
+- A USD-M or COIN-M limit `updateOrder` modifies the same order, which keeps its client ID. PM and Spot, and every futures stop, cancel and replace; the replacement gets a generated ID (Spot refuses a reused ID until the old order fills).
 
 
-## Rust definitive client-ID lookup
+## Rust client-ID lookup
 
 When secondary GET credentials are configured, TS and Rust bypass cached
 client-ID matches: that cache may contain another account's orders. Primary
@@ -1232,8 +1241,12 @@ and cancellation; the native numeric ID remains in `info.orderId`.
 
 USD-M and PM engine lookups query the primary placement account through the
 correct fapi/papi order endpoint, even when ordinary GET reads use secondary
-credentials. Only the venue's explicit order-not-found code on an accepted
-HTTP status establishes a definitive miss. Unknown markets are non-definitive;
+credentials. `-2013` "Order does not exist" is a non-definitive miss: Binance
+documents no bound on when an accepted order (503 "execution status UNKNOWN")
+becomes visible to this read (TEAL-43). A found `REJECTED` row, or an
+`EXPIRED`/`EXPIRED_IN_MATCH` row with nothing filled, is a non-definitive miss too:
+a client ID is unique only among open orders, so the row may be another send's.
+Unknown markets are non-definitive;
 malformed, mismatched, authentication and transport failures are errors.
 `EXPIRED_IN_MATCH` is canceled, like `EXPIRED`, in both TS history/lookup and
 Rust; an STP expiration does not mean the order filled.
@@ -1263,11 +1276,11 @@ Metadata keeps it out of every app: `enabled`, `enabledInDev`, `enableInPreview`
 
 - **Markets** come from `/eapi/v1/exchangeInfo`. `option.underlying` and `Market.base` are the base asset from `optionContracts` (`BTC`), and account greeks are renamed from `BTCUSDT` the same way. Rows not `TRADING` are dropped.
 - **Prices and quantities are per contract**, and a contract is `info.unit` of the underlying: 1 for most, 100 for XRP, 1000 for DOGE (2026-10-20). `contractSize` stays 1 so price × amount is the premium. `Position.contracts` is the venue quantity.
-- **Quotes** join `/eapi/v1/mark` (mark price, IVs, greeks) with `/eapi/v1/ticker` (bid, ask, last, and `exercisePrice` as the underlying price). Binance sends `-1` for an IV it cannot quote; the mapper reads it as 0, which `OptionQuote` defines as unavailable.
+- **Chain rows** are `{ market, ticker }`: `/eapi/v1/mark` (mark price, IVs, greeks, and `lowPriceLimit`/`highPriceLimit` as `Ticker.option.minPrice`/`maxPrice`) joined with `/eapi/v1/ticker` (bid, ask, last, and `exercisePrice` as the index and underlying price). Binance sends `-1` for an IV it cannot quote, and IV 0 is no quote either: both read as `null`. The ticker carries no touch sizes and Binance publishes no forward or rho, so those are `null`.
 - **`/eapi/v1/ticker` `priceChangePercent` is a fraction** (705 on an open of 3815 reads `0.185`), so `Ticker.percentage` multiplies it by 100.
-- **Greeks** on quotes are per 1 unit of the underlying, in USDT, vega per vol point, theta per calendar day. Measured 2026-10-20 against Black-Scholes, including a DOGE contract of 1000 DOGE whose vega and gamma are per DOGE.
+- **Greeks** on chain rows are `convention: 'bsQuote'`: per 1 unit of the underlying, in USDT, vega per vol point, theta per calendar day. Measured 2026-10-20 against Black-Scholes, including a DOGE contract of 1000 DOGE whose vega and gamma are per DOGE, and again 2026-12-09 over 658 BTC rows (delta and vega to a median 0.00%, gamma and theta 1.4%).
 - **Position greeks are derived.** `/eapi/v1/position` has none, so `fetchPositions` also reads `/eapi/v1/mark` and multiplies by the signed quantity and `unit`. The `units` string says so.
-- **Account greeks** are `/eapi/v1/marginAccount` `greek` as Binance reports them. Their scale has not been measured; the `units` string says that too.
+- **Account greeks** are `/eapi/v1/marginAccount` `greek` as Binance reports them. Their scale has not been measured, so their convention is `unmeasured` and the `units` string says so too.
 - **Balance** is `marginAccount.asset`: `equity` as total, `available` as free, `initialMargin` as used.
 - **Orders**: limit only, priced by `price`. Binance's new-order endpoint has no implied-volatility parameter, so `impliedVolatility` is refused before any request, as are market orders, triggers, TP/SL and an amount above `maxQty`. Post-only sends `postOnly: true`. `placeOrders` checks the whole batch, then posts each order to `/eapi/v1/order` in turn.
 - **Cancels** use `DELETE /eapi/v1/order` by `orderId` (`-2011` counts as cancelled) and `DELETE /eapi/v1/allOpenOrders` for a symbol. `updateOrder` is cancel then place, since Binance has no option amend.

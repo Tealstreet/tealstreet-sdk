@@ -1,5 +1,8 @@
 # Shared types
 
+Credential-bearing account/options records and import results have closed Debug
+forms. Their Serde contracts and live field values remain unchanged.
+
 The two gateway non-UTF-8 audit verdicts are in `per-row-rulings.md`. Production
 gateway ingress reads raw frames by channel; the stricter standalone
 GatewayMessage decoder must not become a precondition for that ingress.
@@ -369,3 +372,6 @@ reader rejects absent keys while allowing explicit null. Regenerate with the
 scoped `history` Cargo example and `history-generate.cjs`; run `history_fixtures`
 and `tests/history-contract.cjs`. Native projection has its own missing-value
 matrix and actual JSON fixture consumed through the SDK host and worker paths.
+
+Symbol conversion and resolution live in `../symbols` (`safe-cex-symbols`), below
+the engine. Tests here reach them as a dev-dependency only.

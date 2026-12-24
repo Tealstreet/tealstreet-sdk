@@ -22,9 +22,8 @@ enum CommandIn {
         query: crate::model::OptionChainQuery,
     },
     #[cfg(feature = "command-options")]
-    FetchOptionExpiries {
+    FetchOptionChains {
         command: u32,
-        underlying: String,
     },
     #[cfg(feature = "command-options")]
     FetchAccountGreeks {
@@ -57,6 +56,10 @@ enum CommandIn {
     CancelOrders {
         command: u32,
         ids: Vec<String>,
+    },
+    CancelVisibleOrder {
+        command: u32,
+        order: Box<crate::model::Order>,
     },
     #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
     CancelOrdersWithSymbols {
@@ -137,6 +140,7 @@ enum CommandIn {
     RefreshOrders {
         command: u32,
         symbols: Option<Vec<String>>,
+        read_token: Option<String>,
     },
     #[cfg(feature = "command-bitget")]
     RegisterCancelChecks {
@@ -222,7 +226,7 @@ enum Op {
     #[cfg(feature = "command-options")]
     FetchOptionChain,
     #[cfg(feature = "command-options")]
-    FetchOptionExpiries,
+    FetchOptionChains,
     #[cfg(feature = "command-options")]
     FetchAccountGreeks,
     SetTickerSymbols,
@@ -233,6 +237,7 @@ enum Op {
     RepairSubscription,
     PlaceOrders,
     CancelOrders,
+    CancelVisibleOrder,
     #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
     CancelOrdersWithSymbols,
     AmendOrder,
@@ -289,10 +294,9 @@ struct FetchOptionChainIn {
 
 #[cfg(feature = "command-options")]
 #[derive(Deserialize)]
-#[serde(expecting = "struct variant CommandIn::FetchOptionExpiries with 2 elements")]
-struct FetchOptionExpiriesIn {
+#[serde(expecting = "struct variant CommandIn::FetchOptionChains with 1 element")]
+struct FetchOptionChainsIn {
     command: u32,
-    underlying: String,
 }
 
 #[cfg(feature = "command-options")]
@@ -352,6 +356,13 @@ struct PlaceOrdersIn {
 struct CancelOrdersIn {
     command: u32,
     ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::CancelVisibleOrder with 2 elements")]
+struct CancelVisibleOrderIn {
+    command: u32,
+    order: Box<crate::model::Order>,
 }
 
 #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
@@ -497,6 +508,16 @@ struct RefreshOrdersIn {
     command: u32,
     #[serde(default)]
     symbols: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::RefreshOrders with 2 elements")]
+struct RefreshOrdersNamedIn {
+    command: u32,
+    #[serde(default)]
+    symbols: Option<Vec<String>>,
+    #[serde(default, rename = "readToken")]
+    read_token: Option<String>,
 }
 
 #[cfg(feature = "command-bitget")]
@@ -660,15 +681,9 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             CommandIn::FetchOptionChain { command, query }
         }
         #[cfg(feature = "command-options")]
-        Op::FetchOptionExpiries => {
-            let FetchOptionExpiriesIn {
-                command,
-                underlying,
-            } = payload(json)?;
-            CommandIn::FetchOptionExpiries {
-                command,
-                underlying,
-            }
+        Op::FetchOptionChains => {
+            let FetchOptionChainsIn { command } = payload(json)?;
+            CommandIn::FetchOptionChains { command }
         }
         #[cfg(feature = "command-options")]
         Op::FetchAccountGreeks => {
@@ -706,6 +721,10 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
         Op::CancelOrders => {
             let CancelOrdersIn { command, ids } = payload(json)?;
             CommandIn::CancelOrders { command, ids }
+        }
+        Op::CancelVisibleOrder => {
+            let CancelVisibleOrderIn { command, order } = payload(json)?;
+            CommandIn::CancelVisibleOrder { command, order }
         }
         #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
         Op::CancelOrdersWithSymbols => {
@@ -833,9 +852,25 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             let RefreshSettingsIn { command, symbol } = payload(json)?;
             CommandIn::RefreshSettings { command, symbol }
         }
-        Op::RefreshOrders => {
+        Op::RefreshOrders if json.trim_start().starts_with('[') => {
             let RefreshOrdersIn { command, symbols } = payload(json)?;
-            CommandIn::RefreshOrders { command, symbols }
+            CommandIn::RefreshOrders {
+                command,
+                symbols,
+                read_token: None,
+            }
+        }
+        Op::RefreshOrders => {
+            let RefreshOrdersNamedIn {
+                command,
+                symbols,
+                read_token,
+            } = payload(json)?;
+            CommandIn::RefreshOrders {
+                command,
+                symbols,
+                read_token,
+            }
         }
         #[cfg(feature = "command-bitget")]
         Op::RegisterCancelChecks => {
@@ -994,13 +1029,7 @@ impl From<CommandIn> for Command {
                 Self::FetchOptionChain { command, query }
             }
             #[cfg(feature = "command-options")]
-            CommandIn::FetchOptionExpiries {
-                command,
-                underlying,
-            } => Self::FetchOptionExpiries {
-                command,
-                underlying,
-            },
+            CommandIn::FetchOptionChains { command } => Self::FetchOptionChains { command },
             #[cfg(feature = "command-options")]
             CommandIn::FetchAccountGreeks { command } => Self::FetchAccountGreeks { command },
             CommandIn::FindOrderByClientOrderId {
@@ -1028,7 +1057,11 @@ impl From<CommandIn> for Command {
             CommandIn::CancelOrders { command, ids } => Self::CancelOrders { command, ids },
             #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
             CommandIn::CancelOrdersWithSymbols { command, orders } => {
-                Self::CancelOrdersWithSymbols { command, orders }
+                Self::CancelOrdersWithSymbols {
+                    command,
+                    orders,
+                    own_orders: false,
+                }
             }
             CommandIn::AmendOrder {
                 command,
@@ -1113,9 +1146,16 @@ impl From<CommandIn> for Command {
                 command,
                 action: crate::VenueAction::RefreshSettings { symbol },
             },
-            CommandIn::RefreshOrders { command, symbols } => Self::Venue {
+            CommandIn::RefreshOrders {
                 command,
-                action: crate::VenueAction::RefreshOrders { symbols },
+                symbols,
+                read_token,
+            } => Self::Venue {
+                command,
+                action: match read_token {
+                    Some(token) => crate::VenueAction::RefreshOrdersWithToken { symbols, token },
+                    None => crate::VenueAction::RefreshOrders { symbols },
+                },
             },
             #[cfg(feature = "command-bitget")]
             CommandIn::RegisterCancelChecks { command, orders } => Self::Venue {
@@ -1219,6 +1259,9 @@ impl From<CommandIn> for Command {
                 command,
                 query: Query::PublicTrades { symbol, limit },
             },
+            CommandIn::CancelVisibleOrder { command, order } => {
+                Self::CancelVisibleOrder { command, order }
+            }
             CommandIn::CancelSymbolOrders { command, symbol } => {
                 Self::CancelSymbolOrders { command, symbol }
             }
@@ -1644,6 +1687,25 @@ mod tests {
             }
         );
     }
+    /// No wire client can claim an algo's own orders (TEAL-23): a venue would then
+    /// cancel a rowless id by a symbol nothing proves.
+    #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
+    #[test]
+    fn a_wire_cancel_never_claims_own_orders() {
+        for extra in ["", r#","own_orders":true"#, r#","ownOrders":true"#] {
+            let json = format!(
+                r#"{{"op":"cancelOrdersWithSymbols","command":80,"orders":[{{"id":"7","symbol":"BTC-USDT"}}]{extra}}}"#
+            );
+            match decode_command(&json) {
+                Ok(Command::CancelOrdersWithSymbols { own_orders, .. }) => {
+                    assert!(!own_orders, "{json}")
+                }
+                Ok(other) => panic!("{json} decoded as {other:?}"),
+                Err(_) => assert!(!extra.is_empty(), "{json}"),
+            }
+        }
+    }
+
     #[test]
     fn symbol_context_commands_follow_the_compiled_parser_features() {
         for op in ["getAccount", "fetchAccount"] {
@@ -1663,10 +1725,17 @@ mod tests {
             ))
         );
         if let Ok(cancel) = cancel {
-            let Command::CancelOrdersWithSymbols { command, orders } = cancel else {
+            let Command::CancelOrdersWithSymbols {
+                command,
+                orders,
+                own_orders,
+            } = cancel
+            else {
                 panic!("symbol-scoped cancellation changed its command mapping");
             };
             assert_eq!(command, 78);
+            // Only an algo's own lost-row cancel proves its symbols (TEAL-23).
+            assert!(!own_orders);
             assert_eq!(
                 orders,
                 vec![crate::model::CancelOrderRef {
@@ -1834,11 +1903,36 @@ mod tests {
     }
 
     #[test]
+    fn attached_stop_scope_survives_the_command_boundary() {
+        use crate::model::AttachedStopScope;
+        let command = decode_command(r#"{"op":"placeOrders","command":42,"orders":[{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":100,"stopLoss":90},{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":100,"stopLoss":90,"attachedStopScope":"position"},{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":100,"stopLoss":90,"attachedStopScope":"order"}]}"#).unwrap();
+        let Command::PlaceOrders { orders, .. } = command else {
+            panic!("place orders")
+        };
+        let scopes: Vec<_> = orders.iter().map(|o| o.attached_stop_scope).collect();
+        assert_eq!(
+            scopes,
+            [
+                None,
+                Some(AttachedStopScope::Position),
+                Some(AttachedStopScope::Order)
+            ]
+        );
+        // Like every optional engine enum, null reads as absent; the DELEGATED schema refuses it.
+        for scope in [r#""full""#, r#""Position""#, "1"] {
+            let json = format!(
+                r#"{{"op":"placeOrders","command":43,"orders":[{{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"attachedStopScope":{scope}}}]}}"#
+            );
+            assert!(decode_command(&json).is_err(), "{scope}");
+        }
+    }
+
+    #[test]
     #[cfg(not(feature = "command-options"))]
     fn option_json_queries_are_absent_from_unrelated_venue_parsers() {
         for json in [
             r#"{"op":"fetchOptionChain","command":1,"query":{"underlying":"BTC"}}"#,
-            r#"{"op":"fetchOptionExpiries","command":2,"underlying":"BTC"}"#,
+            r#"{"op":"fetchOptionChains","command":2}"#,
             r#"{"op":"fetchAccountGreeks","command":3}"#,
         ] {
             assert!(
@@ -1851,17 +1945,18 @@ mod tests {
     #[test]
     #[cfg(feature = "command-options")]
     fn option_json_queries_preserve_ids_and_all_native_filters_when_enabled() {
-        assert_eq!(decode_command(r#"{"op":"fetchOptionChain","command":1,"query":{"underlying":"BTC","expiry":1800000000000,"right":"put","strikeMin":90000,"strikeMax":110000}}"#).unwrap(),
+        assert_eq!(decode_command(r#"{"op":"fetchOptionChain","command":1,"query":{"underlying":"BTC","chain":"BTCUSDT","expiry":1800000000000,"right":"put","strikeMin":90000,"strikeMax":110000}}"#).unwrap(),
             Command::FetchOptionChain { command: 1, query: crate::model::OptionChainQuery {
-                underlying: "BTC".into(), expiry: Some(1_800_000_000_000.0), right: Some(crate::model::OptionRight::Put), strike_min: Some(90_000.0), strike_max: Some(110_000.0)
+                underlying: "BTC".into(), chain: Some("BTCUSDT".into()), expiry: Some(1_800_000_000_000.0), right: Some(crate::model::OptionRight::Put), strike_min: Some(90_000.0), strike_max: Some(110_000.0)
             }});
         assert_eq!(
+            decode_command(r#"{"op":"fetchOptionChains","command":2}"#).unwrap(),
+            Command::FetchOptionChains { command: 2 }
+        );
+        // The retired read is refused at the boundary rather than routed anywhere.
+        assert!(
             decode_command(r#"{"op":"fetchOptionExpiries","command":2,"underlying":"ETH"}"#)
-                .unwrap(),
-            Command::FetchOptionExpiries {
-                command: 2,
-                underlying: "ETH".into()
-            }
+                .is_err()
         );
         assert_eq!(
             decode_command(r#"{"op":"fetchAccountGreeks","command":3}"#).unwrap(),

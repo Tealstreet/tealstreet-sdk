@@ -180,6 +180,7 @@ describe('OKX primary account lookup', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: false,
             id: 'BTC-USDT-SWAP',
             symbol: 'BTCUSDT',
             base: 'BTC',
@@ -201,7 +202,7 @@ describe('OKX primary account lookup', () => {
     try {
       await expect(exchange.findOrderByClientOrderId('BTCUSDT', 'caller')).resolves.toEqual({
         found: false,
-        definitive: true,
+        definitive: false,
       });
       expect(primary).toHaveBeenCalledWith('/api/v5/trade/order', {
         params: { instId: 'BTC-USDT-SWAP', clOrdId: 'caller' },
@@ -236,6 +237,7 @@ describe('primary lookup with a colliding secondary-account cache', () => {
         orders: [cached],
         markets: [
           {
+            reduceOnlyMarket: false,
             id: name === 'okx' ? 'BTC-USDT-SWAP' : 'BTC/USDT:USDT',
             symbol: 'BTCUSDT',
             base: 'BTC',
@@ -264,14 +266,14 @@ describe('primary lookup with a colliding secondary-account cache', () => {
     return { exchange, store, cached, primary, read };
   };
   it.each(['binance', 'okx'] as const)(
-    '%s asks the primary account for absence, found and errors without changing the cache',
+    '%s asks the primary account for a miss, found and errors without changing the cache',
     async (name) => {
       const { exchange, store, cached, primary, read } = setup(name, true);
       try {
         primary.mockRejectedValueOnce({ response: { data: { code: name === 'okx' ? '51603' : -2013 } } });
         await expect(exchange.findOrderByClientOrderId('BTCUSDT', 'caller')).resolves.toEqual({
           found: false,
-          definitive: true,
+          definitive: false,
         });
         const row =
           name === 'okx'
@@ -359,6 +361,7 @@ it('keeps a live untraded OKX X-Perp ticker finite without dropping its market',
     {
       markets: [
         {
+          reduceOnlyMarket: false,
           id: 'TEST002-USD_UM_XPERP-310822',
           symbol: 'TEST002USD_UM_XPERP310822',
           base: 'TEST002',

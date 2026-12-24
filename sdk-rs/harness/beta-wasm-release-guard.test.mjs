@@ -76,6 +76,95 @@ test('a refused or failed tag creation never proceeds', async () => {
   await assert.rejects(createAndVerifyTag({ api: fakeApi({}).api, repo: REPO, tag: TAG, sha: 'main' }), /full commit SHA/);
 });
 
+// de45f62cbc4 (run 47316187277): the POST answered 201, then the immediate read-back 404'd.
+test('a read-back 404 right after creation is retried with backoff until the tag appears', async () => {
+  let reads = 0;
+  const waits = [];
+  const { api, calls } = fakeApi({
+    [`POST /repos/${REPO}/git/refs`]: { status: 201, json: {} },
+    [`GET ${refPath}`]: () => (++reads < 3 ? { status: 404, json: null } : { status: 200, json: { object: { type: 'commit', sha: SHA } } }),
+  });
+  assert.equal(await createAndVerifyTag({ api, repo: REPO, tag: TAG, sha: SHA, sleep: async (ms) => waits.push(ms) }), 'created');
+  assert.equal(reads, 3);
+  assert.deepEqual(waits, [1000, 2000]);
+  assert.equal(calls.filter((call) => call.startsWith('POST ')).length, 1, 'the tag is created once');
+});
+
+test('a persistent read-back 404 fails after five reads; other read-back errors are not retried', async () => {
+  const waits = [];
+  const missing = fakeApi({ [`POST /repos/${REPO}/git/refs`]: { status: 201, json: {} } });
+  await assert.rejects(createAndVerifyTag({ api: missing.api, repo: REPO, tag: TAG, sha: SHA, sleep: async (ms) => waits.push(ms) }), /lookup returned HTTP 404/);
+  assert.equal(missing.calls.filter((call) => call === `GET ${refPath}`).length, 5);
+  assert.deepEqual(waits, [1000, 2000, 4000, 8000]);
+
+  const denied = fakeApi({
+    [`POST /repos/${REPO}/git/refs`]: { status: 201, json: {} },
+    [`GET ${refPath}`]: { status: 403, json: null },
+  });
+  await assert.rejects(createAndVerifyTag({ api: denied.api, repo: REPO, tag: TAG, sha: SHA, sleep: noSleep }), /HTTP 403/);
+  assert.equal(denied.calls.filter((call) => call === `GET ${refPath}`).length, 1);
+});
+
+const releasePath = `/repos/${REPO}/releases/tags/${TAG}`;
+const lightweightAt = (sha) => ({ status: 200, json: { object: { type: 'commit', sha } } });
+const annotatedAt = { status: 200, json: { object: { type: 'tag', sha: 'c'.repeat(40) } } };
+const annotatedObject = { [`GET /repos/${REPO}/git/tags/${'c'.repeat(40)}`]: lightweightAt(SHA) };
+
+test('a lightweight tag at exactly the source with no release is fresh enough to resume', async () => {
+  const { api, calls } = fakeApi({ [`GET ${refPath}`]: lightweightAt(SHA) });
+  await assertFreshTag({ api, repo: REPO, tag: TAG, sha: SHA });
+  assert.deepEqual(calls, [`GET ${refPath}`, `GET ${releasePath}`]);
+});
+
+test('a tag at another commit, an annotated tag, an unnamed source or an existing release still refuses', async () => {
+  for (const [routes, sha] of [
+    [{ [`GET ${refPath}`]: lightweightAt(OTHER) }, SHA],
+    [{ [`GET ${refPath}`]: annotatedAt, ...annotatedObject }, SHA],
+    [{ [`GET ${refPath}`]: lightweightAt(SHA) }, undefined],
+  ]) {
+    const { api } = fakeApi(routes);
+    await assert.rejects(assertFreshTag({ api, repo: REPO, tag: TAG, sha }), /tag .* already exists/);
+  }
+  const released = fakeApi({ [`GET ${refPath}`]: lightweightAt(SHA), [`GET ${releasePath}`]: { status: 200, json: {} } });
+  await assert.rejects(assertFreshTag({ api: released.api, repo: REPO, tag: TAG, sha: SHA }), /release .* already exists/);
+});
+
+test('creating over an existing lightweight tag at the source resumes it without moving it', async () => {
+  const { api, calls } = fakeApi({
+    [`POST /repos/${REPO}/git/refs`]: { status: 422, json: { message: 'Reference already exists' } },
+    [`GET ${refPath}`]: lightweightAt(SHA),
+  });
+  assert.equal(await createAndVerifyTag({ api, repo: REPO, tag: TAG, sha: SHA, sleep: noSleep }), 'resumed');
+  assert.deepEqual(calls, [`POST /repos/${REPO}/git/refs`, `GET ${refPath}`]);
+});
+
+test('an existing tag at another commit, or an annotated one, is never resumed', async () => {
+  for (const routes of [{ [`GET ${refPath}`]: lightweightAt(OTHER) }, { [`GET ${refPath}`]: annotatedAt, ...annotatedObject }]) {
+    const { api, calls } = fakeApi({ [`POST /repos/${REPO}/git/refs`]: { status: 422, json: null }, ...routes });
+    await assert.rejects(createAndVerifyTag({ api, repo: REPO, tag: TAG, sha: SHA, sleep: noSleep }), /HTTP 422 and it is not a lightweight tag/);
+    assert.ok(calls.every((call) => call.startsWith('GET ') || call === `POST /repos/${REPO}/git/refs`), 'no ref is moved or deleted');
+  }
+});
+
+test('a run that created the tag but failed before publishing can be rerun to publish it', async () => {
+  let tag;
+  let visible = false;
+  const { api } = fakeApi({
+    [`POST /repos/${REPO}/git/refs`]: (body) => {
+      if (tag) return { status: 422, json: { message: 'Reference already exists' } };
+      tag = body.sha;
+      return { status: 201, json: {} };
+    },
+    [`GET ${refPath}`]: () => (tag && visible ? lightweightAt(tag) : { status: 404, json: null }),
+  });
+  await assertFreshTag({ api, repo: REPO, tag: TAG, sha: SHA });
+  await assert.rejects(createAndVerifyTag({ api, repo: REPO, tag: TAG, sha: SHA, sleep: noSleep }), /HTTP 404/);
+  visible = true;
+  await assertFreshTag({ api, repo: REPO, tag: TAG, sha: SHA });
+  assert.equal(await createAndVerifyTag({ api, repo: REPO, tag: TAG, sha: SHA, sleep: noSleep }), 'resumed');
+  assert.equal(tag, SHA);
+});
+
 test('a set hold stops the release and names its reason; an empty one does not', () => {
   assert.throws(() => assertNotHeld('BingX interest fix pending'), /held: BingX interest fix pending/);
   for (const hold of [undefined, '', '  ']) assertNotHeld(hold);

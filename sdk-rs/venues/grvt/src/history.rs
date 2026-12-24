@@ -817,7 +817,7 @@ impl Grvt {
             }
             let result = (|| {
                 let lookup: Lookup<'_> = serde_json::from_str(response.body)
-                    .map_err(|_| "Malformed GRVT order lookup")?;
+                    .map_err(|_| "GRVT’s order details couldn’t be read")?;
                 let raw = lookup.result;
                 if raw.get() == "null" {
                     return Ok("{\"found\":false,\"definitive\":false}".into());
@@ -833,7 +833,6 @@ impl Grvt {
                 {
                     return Err("GRVT lookup identity mismatch".into());
                 }
-                // A rejection was never placed; an unfilled cancel may be a post-only reject.
                 #[derive(serde::Deserialize)]
                 struct Native<'a> {
                     #[serde(borrow, rename = "s1", alias = "state")]
@@ -846,10 +845,11 @@ impl Grvt {
                 }
                 let native: Native<'_> =
                     serde_json::from_str(raw.get()).map_err(|_| "Malformed GRVT lookup state")?;
-                if native.state.status == "REJECTED" {
-                    return Ok("{\"found\":false,\"definitive\":true}".into());
-                }
-                if native.state.status == "CANCELLED" && decoded.order.filled == 0.0 {
+                // Neither row is proof against placement: client IDs are unique only among
+                // active orders, so either may be another send's (TEAL-43).
+                if native.state.status == "REJECTED"
+                    || (native.state.status == "CANCELLED" && decoded.order.filled == 0.0)
+                {
                     return Ok("{\"found\":false,\"definitive\":false}".into());
                 }
                 serde_json::to_string(&Found {
@@ -860,7 +860,7 @@ impl Grvt {
             })();
             match result {
                 Ok(data) => cx.done(r.history.command(), data),
-                Err(error) => cx.fail(r.history.command(), error),
+                Err(error) => Self::command_failed(cx, r.history.command(), error),
             };
             return;
         }
@@ -951,12 +951,13 @@ impl Grvt {
         &mut self,
         cx: &mut Cx<'_, Pending>,
         request: Request,
-        error: &str,
+        error: impl Into<VenueError>,
     ) {
+        let error = error.into();
         if request.kind == Kind::Lookup {
-            cx.fail(request.history.command(), error.to_owned());
+            Self::command_failed(cx, request.history.command(), error);
         } else {
-            request.history.reject(cx, VenueError::new(error));
+            request.history.reject(cx, error);
         }
     }
     pub(crate) fn history_failed(

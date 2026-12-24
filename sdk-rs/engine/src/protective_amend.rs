@@ -37,6 +37,7 @@ pub fn refused(reason: Option<String>) -> crate::error::VenueError {
     crate::error::VenueError {
         kind: Some(crate::error::ErrorKind::InvalidInput),
         outcome: Some(crate::error::Outcome::NotSent),
+        cause_code: Some(crate::error::ErrorCause::ProtectiveAmendRefused),
         ..crate::error::VenueError::new(reason.unwrap_or_default())
     }
 }
@@ -122,6 +123,89 @@ pub fn refusal(
 mod tests {
     use super::*;
     use crate::model::{Order, Ticker};
+
+    #[test]
+    fn expected_guard_refusal_never_survives_effects_or_uncertainty() {
+        use crate::error::{ErrorCause, Outcome, Protection};
+        let original = refused(Some("the last price reference is stale".into()));
+        let mut unchanged = original.clone();
+        unchanged.clear_unsafe_protective_refusal();
+        assert_eq!(
+            unchanged.cause_code,
+            Some(ErrorCause::ProtectiveAmendRefused)
+        );
+        for outcome in [None, Some(Outcome::Rejected), Some(Outcome::Unknown)] {
+            let mut error = original.clone();
+            error.outcome = outcome;
+            error.clear_unsafe_protective_refusal();
+            assert_eq!(error.cause_code, None);
+        }
+        for protection in [Protection::Unprotected, Protection::Restored] {
+            let mut error = original.clone();
+            error.protection = Some(protection);
+            error.clear_unsafe_protective_refusal();
+            assert_eq!(error.cause_code, None);
+        }
+        let mut partial = original.clone().partial_ids(&["accepted".into()]);
+        partial.clear_unsafe_protective_refusal();
+        assert_eq!(partial.cause_code, None);
+    }
+
+    #[test]
+    fn only_unsent_effect_free_elements_keep_the_warning_cause() {
+        use crate::write_plan::{
+            AppliedEffect, Element, ElementOutcome, ElementOutcomes, ElementResult,
+        };
+        let refusal = || refused(Some("position changed".into()));
+        for (result, eligible) in [
+            (ElementResult::NotSent { error: None }, true),
+            (
+                ElementResult::NotSent {
+                    error: Some(Box::new(refusal())),
+                },
+                true,
+            ),
+            (
+                ElementResult::NotSent {
+                    error: Some(Box::new(refusal().outcome(crate::Outcome::Rejected))),
+                },
+                false,
+            ),
+            (
+                ElementResult::NotSent {
+                    error: Some(Box::new(refusal().partial_ids(&["accepted".into()]))),
+                },
+                false,
+            ),
+            (ElementResult::Placed { order_ids: vec![] }, false),
+            (
+                ElementResult::Applied {
+                    effect: AppliedEffect::PositionTrigger,
+                    target_order_id: None,
+                    position_key: None,
+                },
+                false,
+            ),
+            (
+                ElementResult::Unknown {
+                    error: Box::new(refusal().outcome(crate::Outcome::Unknown)),
+                },
+                false,
+            ),
+        ] {
+            let mut error = refusal();
+            error.elements = Some(Box::new(ElementOutcomes(vec![ElementOutcome {
+                element: Element {
+                    index: 0,
+                    client_order_id: None,
+                    role: None,
+                },
+                result,
+            }])));
+            error.clear_unsafe_protective_refusal();
+            assert_eq!(error.cause_code.is_some(), eligible, "{error:?}");
+        }
+    }
 
     fn fixture(kind: OrderType, side: OrderSide, trigger: Option<StopTriggerType>) -> Store {
         let mut store = Store::default();

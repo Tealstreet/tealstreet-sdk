@@ -7,8 +7,9 @@ Private proxy IP addresses database organized by region.
 - **Routing and user-facing whitelist copy stay all-Vultr except Bitunix.**
   Every whitelist in master's `exchangeMetadata` is
   `privateProxyIpsVultrTokyo`; `whitelist.ts` returns that same fleet for most
-  venues. Bitunix additionally shows the live passthrough IPs
-  `72.46.86.143` and `202.182.126.32` until that retirement is proven. The old
+  venues. Bitunix additionally shows athena-tyo's passthrough IP
+  `202.182.126.32`; old athena's `72.46.86.143` was dropped on 2026-12-01, when
+  the bitunix passthrough names moved off that host. The old
   AWS exports are retained only as historical named data while retired
   references are cleaned up; do not add them back to account setup copy.
 - **Display policy** lives in `src/whitelist.ts`, shared by web and docs. It

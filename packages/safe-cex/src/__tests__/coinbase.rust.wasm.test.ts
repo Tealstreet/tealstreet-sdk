@@ -594,7 +594,14 @@ describe('retained Coinbase Rust family oracle', () => {
     )) as RustEngineExchange;
     await exchange.start();
     expect(await exchange.getAccount()).toEqual({ userId: 'selected-spot-portfolio' });
-    expect(store.loaded).toEqual({ markets: true, tickers: true, balance: true, orders: true, positions: true });
+    expect(store.loaded).toEqual({
+      markets: true,
+      tickers: true,
+      balance: true,
+      orders: true,
+      positions: true,
+      positionsComplete: true,
+    });
     expect(store.markets.map((market) => market.symbol)).toEqual(['BTC-USD']);
     expect(store.balance.currencies?.BTC).toMatchObject({ total: 1.5, free: 1 });
     expect(

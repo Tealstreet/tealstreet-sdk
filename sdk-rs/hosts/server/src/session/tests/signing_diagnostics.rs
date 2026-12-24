@@ -34,7 +34,7 @@ async fn sign_once(link: Arc<safe_cex_remote_signer::SignerLink>) -> Result<(), 
         .map(|_| ())
 }
 
-fn signing(
+pub(super) fn signing(
     link: Arc<safe_cex_remote_signer::SignerLink>,
 ) -> tokio::task::JoinHandle<Result<(), SignError>> {
     tokio::spawn(sign_once(link))

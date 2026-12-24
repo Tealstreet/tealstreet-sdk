@@ -79,9 +79,12 @@ fn peer_attribution_does_not_copy_native_ids_or_client_echoes() {
     let statuses = (0..identities.len())
         .map(|_| Status { code: 0, msg: None })
         .collect();
-    let peer_refs: Vec<_> = peers.iter().map(String::as_str).collect();
+    let peers: Vec<_> = peers
+        .into_iter()
+        .map(|id| CreatePeer { id, rows: vec![0] })
+        .collect();
     let (result, bytes) =
-        allocated(|| created_with_peers(identities, statuses, &[Some("new-client")], &peer_refs));
+        allocated(|| created_with_peers(identities, statuses, &[Some("new-client")], &peers));
     assert_eq!(result, Ok(vec![Row::Accepted(new_id)]));
     assert!(
         bytes <= 1024,

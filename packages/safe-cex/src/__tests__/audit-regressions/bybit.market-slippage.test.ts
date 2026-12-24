@@ -18,6 +18,7 @@ const marketOrder = (maxSlippagePct: number) => ({
 
 const createStore = (symbol: string, quote: string, isInverse = false) => {
   const market = {
+    reduceOnlyMarket: true,
     id: symbol,
     symbol,
     base: 'BTC',

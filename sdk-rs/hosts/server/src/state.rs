@@ -29,7 +29,7 @@ pub struct Log;
 impl Log {
     fn line(level: &str, message: &str) {
         let line =
-            json!({"level": level, "service": "exchange-server", "msg": message}).to_string();
+            json!({"level": level, "service": "exchange-server", "msg": safe_cex_engine::diagnostic::scrub(message)}).to_string();
         if level == "info" {
             println!("{line}");
         } else {
@@ -47,11 +47,14 @@ impl Log {
     /// An alertable condition: the journal line, and a Sentry event built only
     /// from `report` (never from `message`, which may name an account).
     pub fn error(message: &str, report: &crate::telemetry::Report<'_>) {
-        let line = json!({"level": "error", "service": "exchange-server", "kind": report.kind, "msg": message})
+        let line = json!({"level": "error", "service": "exchange-server", "kind": report.kind, "msg": safe_cex_engine::diagnostic::scrub(message)})
             .to_string();
         eprintln!("{line}");
         #[cfg(test)]
-        log_capture::record(&line);
+        {
+            log_capture::record(&line);
+            log_capture::record_report(report);
+        }
         crate::telemetry::capture(report);
     }
 }
@@ -63,6 +66,8 @@ pub(crate) mod log_capture {
 
     thread_local! {
         static LINES: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+        /// The Sentry reports `Log::error` captured, as their identifying fields.
+        static REPORTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     }
 
     // Keep the guard on the thread whose sink it captures, including across awaits.
@@ -85,15 +90,50 @@ pub(crate) mod log_capture {
         });
     }
 
+    pub(super) fn record_report(report: &crate::telemetry::Report<'_>) {
+        if LINES.with(|lines| lines.borrow().is_some()) {
+            REPORTS.with(|reports| {
+                reports.borrow_mut().push(format!(
+                    "kind={} summary={} user_id={:?} user_tag={:?} venue={:?} target={:?} \
+                     error_kind={:?} venue_code={:?} startup_unloaded={:?} startup_refused={:?} \
+                     route={:?} endpoint_class={:?} cause={:?} running_jobs={:?} \
+                     paused_jobs={:?} pending_work={:?}",
+                    report.kind,
+                    report.summary,
+                    report.user_id,
+                    report.user_tag,
+                    report.venue,
+                    report.target,
+                    report.error_kind,
+                    report.venue_code,
+                    report.startup_unloaded,
+                    report.startup_refused,
+                    report.route,
+                    report.endpoint_class,
+                    report.cause,
+                    report.running_jobs,
+                    report.paused_jobs,
+                    report.pending_work
+                ))
+            });
+        }
+    }
+
     impl Capture {
         pub(crate) fn finish(self) -> Vec<String> {
             LINES.with(|lines| lines.borrow_mut().take().expect("active log capture"))
+        }
+
+        /// The reports sent so far under this capture.
+        pub(crate) fn reports(&self) -> Vec<String> {
+            REPORTS.with(|reports| reports.borrow().clone())
         }
     }
 
     impl Drop for Capture {
         fn drop(&mut self) {
             LINES.with(|lines| *lines.borrow_mut() = None);
+            REPORTS.with(|reports| reports.borrow_mut().clear());
         }
     }
 }
@@ -139,5 +179,21 @@ mod tests {
             }
         }
         assert_ne!(id, new_boot_id());
+    }
+}
+
+#[cfg(test)]
+mod credential_diagnostic_tests {
+    #[test]
+    fn credential_fields_never_reach_the_log_sink() {
+        let key = concat!("fixture-", "log-key");
+        let capture = super::log_capture::capture();
+        super::Log::warn(&format!("api_key={key} passphrase={key}"));
+        let lines = capture.finish();
+        assert_eq!(lines.len(), 1);
+        assert!(
+            !lines[0].contains(key),
+            "credential reached the journal sink"
+        );
     }
 }

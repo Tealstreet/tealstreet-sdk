@@ -15,5 +15,6 @@ serde_json.workspace = true
 workspace = true
 
 [dev-dependencies]
+alloy-dyn-abi.workspace = true
 safe-cex-engine = { workspace = true, features = ["test-support"] }
 safe-cex-venues = { path = "../../registry", default-features = false, features = ["asterdex"] }

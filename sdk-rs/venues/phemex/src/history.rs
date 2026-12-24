@@ -46,8 +46,6 @@ pub struct Request {
     seen: HashSet<String>,
     count: usize,
     invalid: bool,
-    /// A lookup row that is no evidence of placement: Some(true) refused, Some(false) unclear.
-    unplaced: Option<bool>,
 }
 
 impl Request {
@@ -488,7 +486,6 @@ impl PhemexPerpetuals {
             seen: HashSet::new(),
             count: 0,
             invalid: false,
-            unplaced: None,
         };
         self.history_send(cx, request);
     }
@@ -702,7 +699,8 @@ impl PhemexPerpetuals {
                 let result = serde_json::to_string(&Lookup {
                     found: !rows.is_empty(),
                     order: rows.first(),
-                    definitive: rows.is_empty().then_some(request.unplaced.unwrap_or(true)),
+                    // Neither an empty search nor a refusal row is absence (TEAL-43).
+                    definitive: rows.is_empty().then_some(false),
                 });
                 match result.map_err(|error| error.to_string()) {
                     Ok(data) => {
@@ -807,15 +805,14 @@ fn decode(cx: &Cx<'_, Pending>, request: &mut Request, text: &str) -> Option<()>
             }
             let mut orders = row.orders(milliseconds(row.version()))?;
             let order = orders.remove(0);
-            // A refusal or an unfilled expiry was never placed; an unfilled cancel cannot say.
+            // An unfilled refused, expired or cancelled row is no evidence of placement.
             let status = row.status.to_ascii_lowercase();
-            if order.filled == 0.0 && matches!(status.as_str(), "rejected" | "expired") {
-                request.unplaced = Some(true);
-            } else if order.filled == 0.0
-                && matches!(status.as_str(), "canceled" | "cancelled" | "deactivated")
-            {
-                request.unplaced = Some(false);
-            } else if let Rows::Lookup(rows) = &mut request.rows {
+            let unplaced = order.filled == 0.0
+                && matches!(
+                    status.as_str(),
+                    "rejected" | "expired" | "canceled" | "cancelled" | "deactivated"
+                );
+            if !unplaced && let Rows::Lookup(rows) = &mut request.rows {
                 rows.push(order);
             }
         }
@@ -873,25 +870,34 @@ fn decode(cx: &Cx<'_, Pending>, request: &mut Request, text: &str) -> Option<()>
                 "Canceled" | "Rejected" | "Deactivated" => OrderStatus::Canceled,
                 _ => return None,
             };
+            let conditional = matches!(
+                row.ord_type,
+                "Stop" | "StopLimit" | "MarketIfTouched" | "LimitIfTouched"
+            );
+            // Mainnet rows of this endpoint carry no `stopPxRp`; a present one must be
+            // finite, and positive on a conditional (plain orders may send "0").
             let trigger = match row.stop_px_rp.as_ref() {
-                Some(value) => value.value()?,
+                Some(value) => value
+                    .value()
+                    .filter(|v| v.is_finite() && *v >= 0.0 && !(conditional && *v == 0.0))?,
                 None => 0.0,
             };
+            let amount = row.order_qty_rq.value().filter(|v| *v >= 0.0)?;
+            // A qty-0 conditional closes the whole position (an entry's attached SL/TP).
+            let reduce_only =
+                row.reduce_only || row.close_on_trigger || conditional && amount == 0.0;
             let mut kind = match row.ord_type {
                 "Limit" => OrderType::Limit,
-                "Market" => OrderType::Market,
-                "Stop" | "StopLimit" | "MarketIfTouched" | "LimitIfTouched"
-                    if row.reduce_only || row.close_on_trigger =>
-                {
-                    match (row.stop_direction, side) {
-                        ("Rising", "sell") | ("Falling", "buy") => OrderType::TakeProfit,
-                        ("Falling", "sell") | ("Rising", "buy") => OrderType::StopLoss,
-                        _ => return None,
-                    }
-                }
-                "Stop" | "StopLimit" | "MarketIfTouched" | "LimitIfTouched" => {
-                    OrderType::Conditional
-                }
+                // Venue-initiated closes (liquidation, deleverage) have no order type.
+                "Market" | "UNSPECIFIED" => OrderType::Market,
+                _ if conditional && reduce_only => match (row.stop_direction, side) {
+                    ("Rising", "sell") | ("Falling", "buy") => OrderType::TakeProfit,
+                    ("Falling", "sell") | ("Rising", "buy") => OrderType::StopLoss,
+                    // Refused rows report no direction; any other value still fails closed.
+                    ("UNSPECIFIED", _) => OrderType::Conditional,
+                    _ => return None,
+                },
+                _ if conditional => OrderType::Conditional,
                 _ => return None,
             };
             if row.peg_price_type == "TrailingStopPeg" {
@@ -899,31 +905,12 @@ fn decode(cx: &Cx<'_, Pending>, request: &mut Request, text: &str) -> Option<()>
             } else if !matches!(row.peg_price_type, "" | "UNSPECIFIED") {
                 return None;
             }
-            if matches!(
-                kind,
-                OrderType::Conditional
-                    | OrderType::StopLoss
-                    | OrderType::TakeProfit
-                    | OrderType::TrailingStopLoss
-            ) && trigger <= 0.0
-            {
-                return None;
-            }
             let price = row.price_rp.value().filter(|v| *v >= 0.0)?;
-            let amount = row
-                .order_qty_rq
-                .value()
-                .filter(|v| *v > 0.0 || *v == 0.0 && row.close_on_trigger)?;
             let filled = row
                 .cum_qty_rq
                 .value()
                 .filter(|v| *v >= 0.0 && (amount == 0.0 || *v <= amount))?;
-            if row.order_id.is_empty()
-                || row.action_time_ns == 0
-                || row.transact_time_ns == 0
-                || !trigger.is_finite()
-                || trigger < 0.0
-            {
+            if row.order_id.is_empty() || row.action_time_ns == 0 || row.transact_time_ns == 0 {
                 return None;
             }
             let timestamp = milliseconds(row.action_time_ns);
@@ -945,7 +932,7 @@ fn decode(cx: &Cx<'_, Pending>, request: &mut Request, text: &str) -> Option<()>
                         price: if trigger > 0.0 { trigger } else { price },
                         amount,
                         filled,
-                        reduce_only: row.reduce_only || row.close_on_trigger,
+                        reduce_only,
                         created_time: timestamp,
                         updated_time: milliseconds(row.transact_time_ns),
                     });

@@ -26,6 +26,8 @@
     "typecheck:ts7": "node ../../scripts/tsc-ts7.mjs --project ./tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@noble/curves": "^2.4.0",
+    "@noble/hashes": "^2.3.0",
     "@tealstreet/poseidon-crypto": "*",
     "axios": "^1.17.0"
   },
@@ -40,7 +42,7 @@
     "eslint": "^9.28.0",
     "npm-run-all2": "^9.0.3",
     "prettier": "^3.9.10",
-    "rimraf": "^6.1.3",
+    "rimraf": "^6.1.5",
     "tsup": "^9.0.0",
     "typescript": "^6.0.3",
     "vite": "^8.1.3",

@@ -38,12 +38,18 @@ pub(crate) struct ProbePermit {
     pending: PendingInits,
     registry_name: String,
     reservation: Option<proof_queue::Reservation>,
+    fairness: Option<crate::admission_fairness::Permit>,
+    _flowstack_slot: Option<flowstack_cap::Reservation>,
     strategy: ProofStrategy,
     instance_id: Option<String>,
+    replace_retained_account: Option<String>,
     pub(super) local_deadline: Option<tokio::time::Instant>,
     verified_socket: Option<u64>,
     pub(super) public_join: Option<PublicJoinProof>,
     pub(super) registered_public: Option<Arc<PublicKey>>,
+    /// An explicit Delegated choice: the release bar it saw on arrival (`None`: no bar).
+    /// It lifts only that bar; a release during the proof is the newer choice and wins.
+    pub(super) claim: Option<Option<tokio::time::Instant>>,
 }
 impl ProbePermit {
     pub(super) fn check(&self, user: &str, init: &InitPayload) -> Result<(), ProbeRefusal> {
@@ -51,6 +57,7 @@ impl ProbePermit {
             || identity::registry_name(user, init).as_ref() != Ok(&self.registry_name)
             || self.fingerprint != admission_fingerprint(init)
             || self.instance_id != init.instance_id
+            || self.replace_retained_account != init.replace_retained_account
         {
             return Err(ProbeRefusal::INVALID);
         }
@@ -212,7 +219,17 @@ impl Registry {
         }
         let registry_name =
             identity::registry_name(user, init).map_err(|_| ProbeRefusal::INVALID)?;
+        // Held through the proof, so Flowstack's proofs are capped with its accounts.
+        let key = (user.to_owned(), registry_name.clone());
+        let flowstack_slot = self
+            .flowstack_cap
+            .reserve(&self.accounts, &key)
+            .map_err(ProbeRefusal::resident)?;
         let strategy = self.proof_strategy(user, init)?;
+        let fairness = self
+            .fairness
+            .reserve(user)
+            .map_err(|_| ProbeRefusal::CAPACITY)?;
         let (reservation, local_deadline) = match &strategy {
             ProofStrategy::PrivateStartup => (self.proof_queues.reserve(user, init)?, None),
             ProofStrategy::RegisteredSchnorr => (
@@ -232,6 +249,9 @@ impl Registry {
         } else {
             None
         };
+        let claim = (init.signing_mode.as_deref() == Some("delegated")
+            && init.claim_delegated == Some(true))
+        .then(|| self.delegated_bar(&(user.to_owned(), registry_name.clone())));
         let current = Arc::new(AtomicBool::new(true));
         let mut pending = self.pending_inits.lock().unwrap();
         pending
@@ -254,12 +274,16 @@ impl Registry {
             pending: self.pending_inits.clone(),
             registry_name,
             reservation: Some(reservation),
+            fairness: Some(fairness),
+            _flowstack_slot: flowstack_slot,
             strategy,
             instance_id: init.instance_id.clone(),
+            replace_retained_account: init.replace_retained_account.clone(),
             local_deadline,
             verified_socket: None,
             public_join,
             registered_public: None,
+            claim,
         };
         permit.check(user, init)?;
         Ok(permit)
@@ -369,6 +393,11 @@ impl Registry {
             let transport = NetworkTransport::with_routing(plan.clone(), token_provider.provider())
                 .with_venue(&init.exchange_name)
                 .with_report_user(safe_cex_native::report::ReportUser::new(&permit.user))
+                .with_request_budget(self.venue_budget.admission(
+                    &permit.user,
+                    &init.exchange_name,
+                    true,
+                ))
                 .with_io_guard(allowed.clone());
             #[cfg(test)]
             let transport = crate::delegated_e2e_io::Io::new(transport, self.e2e_venue.clone());
@@ -384,7 +413,7 @@ impl Registry {
                 allowed.clone(),
             )
             .await
-            .map_err(|_| ProbeRefusal::TRANSIENT)?;
+            .map_err(crate::admission::RegistrationError::probe_refusal)?;
             if registered.as_bytes() != public.as_bytes() {
                 return Err(ProbeRefusal::INVALID);
             }
@@ -440,6 +469,7 @@ impl Registry {
             .local_deadline
             .unwrap_or_else(|| tokio::time::Instant::now() + proof_timeout());
         let work = async {
+            let fairness = permit.fairness.take().ok_or(ProbeRefusal::INVALID)?;
             let active = permit
                 .reservation
                 .take()
@@ -447,11 +477,11 @@ impl Registry {
                 .start()
                 .await?;
             permit.check(user, init)?;
+            fairness.admit(&self.pacer).await;
+            permit.check(user, init)?;
             let projection = match &permit.strategy {
                 ProofStrategy::Local(projection) => Some(projection.clone()),
                 ProofStrategy::RegisteredSchnorr => {
-                    self.pacer.admit().await;
-                    permit.check(user, init)?;
                     let projection =
                         lighter::resolve(self, user, init, token.clone(), link.clone(), &permit)
                             .await?;
@@ -465,9 +495,6 @@ impl Registry {
                 ProofStrategy::PrivateStartup => None,
             };
             if let Some(projection) = projection {
-                if matches!(permit.strategy, ProofStrategy::Local(_)) {
-                    self.pacer.admit().await;
-                }
                 permit.check(user, init)?;
                 return local_proof::verify(
                     user,
@@ -538,9 +565,9 @@ impl Registry {
             let current = permit.current.clone();
             let expiry = permit.token_expires_at;
             let venue = init.exchange_name.clone();
+            let request_budget = self.venue_budget.admission(user, &venue, true);
             #[cfg(test)]
             let e2e_venue = self.e2e_venue.clone();
-            self.pacer.admit().await;
             permit.check(user, init)?;
             let placed = self.threads.place(move |placement| {
                 tokio::task::spawn_local(async move {
@@ -565,6 +592,7 @@ impl Registry {
                     let transport = NetworkTransport::with_routing(plan, token_provider.provider())
                         .with_venue(&venue)
                         .with_report_user(report_user)
+                        .with_request_budget(request_budget)
                         .with_io_guard(allowed.clone());
                     #[cfg(test)]
                     let transport = crate::delegated_e2e_io::Io::new(transport, e2e_venue);
@@ -643,6 +671,15 @@ impl Registry {
         self.obtain_with_pair(user, init, false, holder, token, outbox, pair, Some(proof))
             .await
             .map_err(|error| {
+                let error = match error {
+                    InitError::RequestBudget => {
+                        return crate::admission::RegistrationError::RateLimited.probe_refusal();
+                    }
+                    InitError::Message(message) => message,
+                };
+                if error == crate::admission_fairness::BUSY {
+                    return ProbeRefusal::CAPACITY;
+                }
                 if error == settings::VERIFIED_SETTINGS_DIFFER {
                     let conflict = self
                         .accounts
@@ -658,9 +695,17 @@ impl Registry {
                         .unwrap_or_default();
                     return ProbeRefusal::settings(conflict);
                 }
+                if let Some(reason) = crate::envelope::ResidentRefusal::from_message(&error) {
+                    return ProbeRefusal::resident(reason);
+                }
+                // A bar met after the proof is the same answer as one met on arrival.
+                if error == crate::accounts::DELEGATED_RELEASED {
+                    return ProbeRefusal::RELEASED;
+                }
                 for reason in [
                     crate::envelope::ModeTransitionRefusal::Busy,
                     crate::envelope::ModeTransitionRefusal::Unavailable,
+                    crate::envelope::ModeTransitionRefusal::Changed,
                 ] {
                     if error == reason.reason() {
                         return ProbeRefusal {
@@ -690,7 +735,7 @@ fn proof_timeout() -> Duration {
         ))
 }
 
-#[cfg(all(test, feature = "delegated-order-frames"))]
+#[cfg(test)]
 impl ProbePermit {
     pub(crate) fn verified_fixture(mut self, socket: u64) -> Self {
         self.verified_socket = Some(socket);

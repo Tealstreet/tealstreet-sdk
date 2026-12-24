@@ -8,6 +8,8 @@ import { MarginType, PositionMode, PositionSide } from '../types';
 const sides = { long: PositionSide.Long, short: PositionSide.Short };
 const modes = { hedged: PositionMode.Hedged, oneway: PositionMode.OneWay };
 const margins = { cross: MarginType.Cross, isolated: MarginType.Isolated };
+/** The frame writes an unpublished greek as NaN; it is unknown, never zero. */
+const published = (value: number): number | null => (Number.isNaN(value) ? null : value);
 
 /** Decode the native Position contract without repairing numbers, sizes or identity. */
 export function readPositionFrame(
@@ -24,10 +26,12 @@ export function readPositionFrame(
       for (let i = 0; i < greekTable.count; i++) {
         greeksById.set(greekTable.positionId(i), {
           greeks: {
-            delta: greekTable.delta[i],
-            gamma: greekTable.gamma[i],
-            vega: greekTable.vega[i],
-            theta: greekTable.theta[i],
+            delta: published(greekTable.delta[i]),
+            gamma: published(greekTable.gamma[i]),
+            vega: published(greekTable.vega[i]),
+            theta: published(greekTable.theta[i]),
+            rho: published(greekTable.rho[i]),
+            convention: greekTable.convention(i),
             units: greekTable.units(i),
           },
         });

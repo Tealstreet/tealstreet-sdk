@@ -42,6 +42,7 @@ import {
   TwapCommand,
   EchoCommand,
   LeverageCommand,
+  MarginModeCommand,
   MaxCommand,
   SwarmCommand,
 } from './trading';
@@ -116,6 +117,7 @@ export function ensureCommandsRegistered(): void {
     new BreakevenCommand(),
     new TrailCommand(),
     new LeverageCommand(),
+    new MarginModeCommand(),
     new MaxCommand(),
     new SwarmCommand(),
 
@@ -355,6 +357,9 @@ function convertResult(result: CmdResult): ExecuteResult {
   };
   if (!result.success && result.error) {
     execResult.error = result.error;
+  }
+  if (result.errorDetails) {
+    execResult.errorDetails = result.errorDetails;
   }
 
   if (result.updateSession) {

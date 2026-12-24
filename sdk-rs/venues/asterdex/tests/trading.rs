@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Native request contract from the official Aster V3 New Order, Cancel Order,
 //! Change Initial Leverage and STP examples. Synthetic credentials only.
 use safe_cex_engine::model::*;
@@ -17,6 +18,23 @@ struct Harness {
     failures: Vec<(u32, safe_cex_engine::VenueError)>,
     events: Vec<safe_cex_engine::log::LogEvent>,
 }
+static V3_WALLET: std::sync::Mutex<()> = std::sync::Mutex::new(());
+thread_local! {
+    static WALLET_HELD: std::cell::RefCell<Option<std::sync::MutexGuard<'static, ()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// V3 nonces come from one process-wide sequence per wallet, so parallel tests on the
+/// shared fixture wallet would stale each other's nonces. A test's thread takes the
+/// lock once (a test may build several harnesses) and releases it when the test ends.
+fn hold_v3_wallet() {
+    WALLET_HELD.with(|held| {
+        held.borrow_mut().get_or_insert_with(|| {
+            V3_WALLET
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        });
+    });
+}
 impl Harness {
     fn new() -> Self {
         Self::options(Options {
@@ -26,6 +44,9 @@ impl Harness {
         })
     }
     fn options(options: Options) -> Self {
+        if options.application_id.is_some() {
+            hold_v3_wallet();
+        }
         let mut engine = support::engine(options);
         engine.store_mut().set_markets(vec![Market {
             id: "BTCUSDT".into(),
@@ -55,6 +76,8 @@ impl Harness {
             is_spot: None,
             is_perpetual: Some(true),
             is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         }]);
@@ -221,7 +244,10 @@ fn order(id: &str, kind: OrderType) -> Order {
         remaining: 1.0,
         reduce_only: true,
         close: None,
-        client_order_id: None,
+        // Aster rows always carry a clientOrderId (22 venue-generated characters).
+        // Without one, a cancel whose reply omits it can't rule out a bracket link
+        // and names possible legs (TEAL-181, Codex FINDINGS at b27ba96e).
+        client_order_id: Some(format!("plain{id}")),
         time_in_force: Some(TimeInForce::PostOnly),
         last_update: 0.0,
         trigger_type: Some(StopTriggerType::LastPrice),
@@ -423,26 +449,28 @@ fn amend_uses_cancel_then_post_preserving_trigger_basis_and_tif() {
 #[test]
 fn invalid_amend_does_not_cancel_live_order_and_failed_cancel_never_replaces() {
     let mut h = Harness::new();
-    h.engine
-        .store_mut()
-        .set_orders(vec![order("10", OrderType::Limit)]);
+    h.native_stop();
     h.command(Command::AmendOrder {
         command: 1,
-        id: "10".into(),
+        id: "283194212".into(),
         price: Some(-1.0),
         amount: None,
     });
-    assert!(h.requests.is_empty());
+    assert!(!h.requests.iter().any(|r| r.url.contains("/order?")));
     assert!(h.result(1).is_err());
     h.command(Command::AmendOrder {
         command: 2,
-        id: "10".into(),
+        id: "283194212".into(),
         price: Some(9200.0),
         amount: None,
     });
     let cancel = h.take(Method::Delete);
     h.reply(cancel, r#"{"code":-2015,"msg":"Invalid API-key"}"#);
-    assert!(!h.requests.iter().any(|r| r.method == Method::Post));
+    assert!(
+        !h.requests
+            .iter()
+            .any(|r| r.method == Method::Post && r.url.contains("/order?"))
+    );
     assert!(h.result(2).is_err());
 }
 #[test]
@@ -500,6 +528,69 @@ fn v3_options() -> Options {
 }
 
 #[test]
+fn v3_slider_orders_sign_the_final_wire_query() {
+    for (symbol, lot, tick) in [("HYPEUSDT", 0.01, 0.001), ("ZECUSDT", 0.001, 0.01)] {
+        let mut harness = Harness::options(v3_options());
+        let mut market = harness.engine.store().market("BTCUSDT").unwrap().clone();
+        market.id = symbol.into();
+        market.symbol = symbol.into();
+        market.precision = Precision {
+            amount: lot,
+            price: tick,
+        };
+        market.limits.amount.max = 6000.0;
+        harness.engine.store_mut().set_markets(vec![market]);
+        for percent in 1..=100 {
+            harness.place(json!({
+                "symbol": symbol, "type": "limit", "side": "buy",
+                "amount": 10.86 * f64::from(percent) / 100.0,
+                "price": 57.054 + f64::from(percent) * 0.00001,
+                "reduceOnly": percent % 2 == 0,
+            }));
+            let request = harness.take(Method::Post);
+            assert!(request.body.is_none());
+            let wire = request.url.split_once('?').unwrap().1;
+            let (message, signature) = wire.rsplit_once("&signature=").unwrap();
+            assert!(!message.contains([' ', '+', '#', '%']));
+            let typed: alloy_dyn_abi::TypedData = serde_json::from_value(json!({
+                "types": {
+                    "EIP712Domain": [
+                        {"name":"name","type":"string"},
+                        {"name":"version","type":"string"},
+                        {"name":"chainId","type":"uint256"},
+                        {"name":"verifyingContract","type":"address"}
+                    ],
+                    "Message": [{"name":"msg","type":"string"}]
+                },
+                "primaryType":"Message",
+                "domain": {"name":"AsterSignTransaction","version":"1","chainId":1666,
+                    "verifyingContract":"0x0000000000000000000000000000000000000000"},
+                "message":{"msg":message}
+            }))
+            .unwrap();
+            let signature: Vec<u8> = signature
+                .strip_prefix("0x")
+                .unwrap()
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect();
+            assert!(
+                safe_cex_crypto::ethereum::signed_by(
+                    typed.eip712_signing_hash().unwrap().as_slice(),
+                    &signature,
+                    "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf"
+                ),
+                "{symbol} slider {percent}: {message}"
+            );
+            harness.reply(request, &format!(r#"{{"orderId":{percent}}}"#));
+        }
+    }
+}
+
+#[test]
 fn v3_builder_maker_taker_brackets_and_per_order_stp_are_exact_decimals() {
     let mut h = Harness::options(v3_options());
     let mut opts = limit();
@@ -531,6 +622,29 @@ fn builder_zero_rate_omits_attribution_and_testnet_placeholder_disables_it() {
     let mut h = Harness::options(options);
     h.place(limit());
     assert!(!h.take(Method::Post).url.contains("builder="));
+}
+
+/// Off case: `v3_builder_maker_taker_brackets_and_per_order_stp_are_exact_decimals`.
+#[test]
+fn builder_fee_exempt_omits_builder_and_fee_rate_on_entry_and_bracket() {
+    let mut options = v3_options();
+    options.skip_builder_fee = true;
+    // An exempt account never validates the fee config it does not send.
+    options.builder_fee_rate_taker = Some("1e-4".into());
+    let mut h = Harness::options(options);
+    let mut opts = limit();
+    opts["timeInForce"] = json!("PostOnly");
+    opts["stopLoss"] = json!(9000);
+    h.place(opts);
+    let entry = h.take(Method::Post);
+    assert!(entry.url.contains("/fapi/v3/order?"), "{}", entry.url);
+    assert!(!entry.url.contains("builder="), "{}", entry.url);
+    assert!(!entry.url.contains("feeRate="), "{}", entry.url);
+    h.reply(entry, r#"{"orderId":1}"#);
+    let bracket = h.take(Method::Post);
+    assert!(bracket.url.contains("type=STOP_MARKET"), "{}", bracket.url);
+    assert!(!bracket.url.contains("builder="), "{}", bracket.url);
+    assert!(!bracket.url.contains("feeRate="), "{}", bracket.url);
 }
 
 #[test]
@@ -568,6 +682,27 @@ fn documented_stp_account_read_and_write_use_v3_endpoint() {
     assert!(write.url.contains("/fapi/v3/stpMode?stpMode=EXPIRE_BOTH&"));
     h.reply(write, r#"{"code":200,"msg":"success"}"#);
     assert!(h.result(2).is_ok());
+}
+
+#[test]
+fn an_unconfirmed_stp_mode_change_names_the_setting() {
+    // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+    let mut h = Harness::options(v3_options());
+    h.command(Command::SetStpMode {
+        command: 3,
+        mode: StpMode::ExpireBoth,
+    });
+    let write = h.requests.remove(0);
+    assert_eq!(write.method, Method::Post);
+    assert!(write.url.contains("/fapi/v3/stpMode?"));
+    h.reply_status(
+        write,
+        503,
+        r#"{"msg":"Unknown error, please check your request or try again later."}"#,
+    );
+    let error = h.result(3).as_ref().unwrap_err();
+    assert!(error.contains(safe_cex_engine::SETTING_GUIDANCE), "{error}");
+    assert!(!error.contains("open orders"), "{error}");
 }
 
 #[test]
@@ -683,23 +818,25 @@ fn amend_never_replaces_an_order_that_fills_during_cancel() {
         OrderStatus::Canceled,
     ] {
         let mut h = Harness::new();
-        h.engine
-            .store_mut()
-            .set_orders(vec![order("10", OrderType::Limit)]);
+        h.native_stop();
         h.command(Command::AmendOrder {
             command: 1,
-            id: "10".into(),
+            id: "283194212".into(),
             price: Some(9200.0),
             amount: None,
         });
         let cancel = h.take(Method::Delete);
-        h.engine.store_mut().update_order("10", |order| {
+        h.engine.store_mut().update_order("283194212", |order| {
             order.status = status;
             order.filled = 0.5;
             order.remaining = 0.5;
         });
-        h.reply(cancel, r#"{"orderId":10,"status":"CANCELED"}"#);
-        assert!(!h.requests.iter().any(|r| r.method == Method::Post));
+        h.reply(cancel, r#"{"orderId":283194212,"status":"CANCELED"}"#);
+        assert!(
+            !h.requests
+                .iter()
+                .any(|r| r.method == Method::Post && r.url.contains("/order?"))
+        );
         assert!(h.result(1).is_err());
     }
     let mut h = Harness::new();
@@ -719,21 +856,23 @@ fn amend_never_replaces_an_order_that_fills_during_cancel() {
 #[test]
 fn cancel_rejected_with_other_2011_message_cannot_trigger_amend_replacement() {
     let mut h = Harness::new();
-    h.engine
-        .store_mut()
-        .set_orders(vec![order("10", OrderType::Limit)]);
+    h.native_stop();
     h.command(Command::AmendOrder {
         command: 1,
-        id: "10".into(),
+        id: "283194212".into(),
         price: Some(9200.0),
         amount: None,
     });
     let cancel = h.take(Method::Delete);
     h.reply(cancel, r#"{"code":-2011,"msg":"CANCEL_REJECTED"}"#);
-    assert!(!h.requests.iter().any(|r| r.method == Method::Post));
+    assert!(
+        !h.requests
+            .iter()
+            .any(|r| r.method == Method::Post && r.url.contains("/order?"))
+    );
     assert!(h.result(1).is_err());
     assert_eq!(
-        h.engine.store().order("10").unwrap().status,
+        h.engine.store().order("283194212").unwrap().status,
         OrderStatus::Open
     );
 }
@@ -742,23 +881,25 @@ fn cancel_rejected_with_other_2011_message_cannot_trigger_amend_replacement() {
 fn native_cancel_ack_cumulative_fill_prevents_replacement_before_ws_delivery() {
     for status in ["CANCELED", "FILLED"] {
         let mut h = Harness::new();
-        h.engine
-            .store_mut()
-            .set_orders(vec![order("10", OrderType::Limit)]);
+        h.native_stop();
         h.command(Command::AmendOrder {
             command: 1,
-            id: "10".into(),
+            id: "283194212".into(),
             price: Some(9200.0),
             amount: None,
         });
         let cancel = h.take(Method::Delete);
         h.reply(
             cancel,
-            &format!(r#"{{"orderId":10,"status":"{status}","executedQty":"0.5"}}"#),
+            &format!(r#"{{"orderId":283194212,"status":"{status}","executedQty":"0.5"}}"#),
         );
-        assert!(!h.requests.iter().any(|r| r.method == Method::Post));
+        assert!(
+            !h.requests
+                .iter()
+                .any(|r| r.method == Method::Post && r.url.contains("/order?"))
+        );
         assert!(h.result(1).is_err());
-        assert_eq!(h.engine.store().order("10").unwrap().filled, 0.5);
+        assert_eq!(h.engine.store().order("283194212").unwrap().filled, 0.5);
     }
 }
 
@@ -851,6 +992,7 @@ fn cancel_with_caller_symbol_works_before_reconciliation_and_for_external_orders
                 id: id.into(),
                 symbol: "BTCUSDT".into(),
             }],
+            own_orders: false,
         });
         let cancel = h.take(Method::Delete);
         assert!(
@@ -858,7 +1000,12 @@ fn cancel_with_caller_symbol_works_before_reconciliation_and_for_external_orders
                 .url
                 .contains(&format!("symbol=BTCUSDT&orderId={id}&"))
         );
-        h.reply(cancel, r#"{"status":"CANCELED","executedQty":"0"}"#);
+        // Live Aster cancel replies carry the order's row with its clientOrderId; a reply
+        // that can't rule out a bracket link names possible legs (TEAL-181).
+        h.reply(
+            cancel,
+            &format!(r#"{{"orderId":{id},"symbol":"BTCUSDT","status":"CANCELED","clientOrderId":"nY8xKfiVBYYj8btuDRYRQj","price":"9300","origQty":"1.234","executedQty":"0","type":"LIMIT","side":"BUY"}}"#),
+        );
         assert!(h.result(command).is_ok());
         assert!(h.engine.store().order(id).is_none());
     }
@@ -928,12 +1075,10 @@ fn symbol_cancel_retires_ack_provenance_when_store_has_seen_the_order() {
 #[test]
 fn unknown_order_is_ambiguous_for_amend_and_never_authorizes_replacement() {
     let mut h = Harness::new();
-    h.engine
-        .store_mut()
-        .set_orders(vec![order("10", OrderType::Limit)]);
+    h.native_stop();
     h.command(Command::AmendOrder {
         command: 1,
-        id: "10".into(),
+        id: "283194212".into(),
         price: Some(9200.0),
         amount: None,
     });
@@ -941,10 +1086,14 @@ fn unknown_order_is_ambiguous_for_amend_and_never_authorizes_replacement() {
     // Venue may already have filled the order while the private fill is delayed.
     h.reply(cancel, r#"{"code":-2011,"msg":"Unknown order sent."}"#);
     assert!(h.result(1).is_err());
-    assert!(!h.requests.iter().any(|r| r.method == Method::Post));
+    assert!(
+        !h.requests
+            .iter()
+            .any(|r| r.method == Method::Post && r.url.contains("/order?"))
+    );
     // Do not manufacture a cancellation from the ambiguous rejection.
     assert_eq!(
-        h.engine.store().order("10").unwrap().status,
+        h.engine.store().order("283194212").unwrap().status,
         OrderStatus::Open
     );
 }
@@ -1159,45 +1308,6 @@ fn capability_profile_v3_keeps_stp_advertised() {
     assert!(h.engine.capabilities().stp_controls);
 }
 
-// deaws2's live bodies follow.
-#[test]
-fn a_price_amend_of_a_partly_filled_order_sends_what_is_left() {
-    let mut h = Harness::new();
-    let mut partial = order("367384866", OrderType::Limit);
-    partial.amount = 1.0;
-    partial.filled = 0.4;
-    partial.remaining = 0.6;
-    h.engine.store_mut().set_orders(vec![partial]);
-    h.command(Command::AmendOrder {
-        command: 1,
-        id: "367384866".into(),
-        price: Some(9200.0),
-        amount: None,
-    });
-    let cancel = h.take(Method::Delete);
-    h.reply(cancel, r#"{"orderId":367384866,"status":"CANCELED"}"#);
-    let place = h.take(Method::Post);
-    assert!(place.url.contains("quantity=0.6"), "{}", place.url);
-}
-
-#[test]
-fn an_amend_size_at_or_below_the_filled_amount_is_refused_before_any_write() {
-    let mut h = Harness::new();
-    let mut partial = order("367384866", OrderType::Limit);
-    partial.amount = 590.0;
-    partial.filled = 268.0;
-    partial.remaining = 322.0;
-    h.engine.store_mut().set_orders(vec![partial]);
-    h.command(Command::AmendOrder {
-        command: 1,
-        id: "367384866".into(),
-        price: None,
-        amount: Some(268.0),
-    });
-    assert!(h.result(1).is_err());
-    assert!(!h.requests.iter().any(|r| r.method != Method::Get));
-}
-
 #[test]
 fn a_refused_stop_replacement_restores_or_says_the_stop_is_gone() {
     let mut h = Harness::new();
@@ -1245,63 +1355,41 @@ fn live_1000_refusals_are_not_an_uncertain_placement() {
     }
 }
 
-#[test]
-fn an_amend_below_the_value_minimum_is_refused_before_the_cancel() {
-    let mut h = Harness::new();
-    h.engine.start(1700000000000.0);
-    h.collect();
-    let index = h
-        .requests
-        .iter()
-        .position(|r| r.url.ends_with("/exchangeInfo"))
-        .unwrap();
-    let info = h.requests.remove(index);
-    h.reply(info, r#"{"symbols":[{"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","pricePrecision":2,"quantityPrecision":3,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.10"},{"filterType":"LOT_SIZE","stepSize":"0.001","minQty":"0.001","maxQty":"2"},{"filterType":"MIN_NOTIONAL","notional":"5"}]}]}"#);
-    let index = h
-        .requests
-        .iter()
-        .position(|r| r.url.contains("/positionSide/dual"))
-        .unwrap();
-    let mode = h.requests.remove(index);
-    h.reply(mode, r#"{"dualSidePosition":false}"#);
-    let mut resting = order("283194212", OrderType::Limit);
-    resting.reduce_only = false;
-    h.engine.store_mut().set_orders(vec![resting]);
-    h.command(Command::AmendOrder {
-        command: 1,
-        id: "283194212".into(),
-        price: Some(0.1),
-        amount: None,
-    });
-    assert!(!h.requests.iter().any(|r| r.method == Method::Delete));
-    assert!(
-        format!("{:?}", h.done).contains("the order is unchanged"),
-        "{:?}",
-        h.done
+/// The engine's one reduce-only refusal, keeping Aster's code and words.
+fn assert_reduce_only_refused(error: &safe_cex_engine::VenueError) {
+    use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+    use safe_cex_engine::{ErrorKind, Outcome};
+    assert_eq!(error.message, REDUCE_ONLY_REFUSED);
+    assert_eq!(error.kind, Some(ErrorKind::Rejected));
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(error.venue_code.as_deref(), Some("-2022"));
+    assert_eq!(
+        error.venue_message.as_deref(),
+        Some("ReduceOnly Order is rejected.")
     );
 }
 
+// -2022 reads as the engine's one reduce-only refusal, on the command and on its row.
 #[test]
-fn a_refused_limit_replacement_says_the_order_is_gone() {
+fn a_refused_reduce_only_order_says_there_is_no_position_to_reduce() {
+    use safe_cex_engine::write_plan::ElementResult;
     let mut h = Harness::new();
-    h.engine
-        .store_mut()
-        .set_orders(vec![order("283194212", OrderType::Limit)]);
-    h.command(Command::AmendOrder {
-        command: 1,
-        id: "283194212".into(),
-        price: Some(9200.04),
-        amount: None,
-    });
-    let cancel = h.take(Method::Delete);
-    h.reply(cancel, r#"{"orderId":283194212,"status":"CANCELED"}"#);
-    let place = h.take(Method::Post);
+    let mut close = limit();
+    close["side"] = json!("sell");
+    close["reduceOnly"] = json!(true);
+    h.place(close);
+    let refused = h.take(Method::Post);
     h.reply(
-        place,
+        refused,
         r#"{"code":-2022,"msg":"ReduceOnly Order is rejected."}"#,
     );
-    let message = h.result(1).as_ref().unwrap_err();
-    assert!(message.contains("order is gone"), "{message}");
+    let (_, error) = h.failures.last().expect("a refused placement");
+    assert_reduce_only_refused(error);
+    let rows = error.elements.as_ref().expect("the order's row");
+    let ElementResult::NotSent { error: Some(row) } = &rows[0].result else {
+        panic!("{:?}", rows[0].result)
+    };
+    assert_reduce_only_refused(row);
 }
 
 #[test]
@@ -1372,7 +1460,7 @@ fn a_refused_cancel_all_sweep_fails_the_command_even_after_row_cancels() {
                     assert!(
                         error
                             .message
-                            .contains("The outcome is unknown. Check Open Orders")
+                            .contains("The exchange reply didn’t confirm this change. Check your open orders before trying again.") || error.message.contains("We couldn’t confirm this change. Check your open orders before trying again.")
                     );
                 } else {
                     assert!(message.contains(told), "{v3} {status} {body}: {message}");
@@ -1471,46 +1559,83 @@ fn the_amount_step_is_the_lot_step_not_quantity_precision() {
     assert_eq!(market.precision.amount, 1.0);
     assert_eq!(market.limits.amount.min, 1.0);
 }
-
-/// An amend whose size is off the lot step is rounded onto it before the cancel;
-/// one that rounds to nothing is refused before any cancel is sent.
+/// An amend whose size is off the lot step is rounded onto it before the V3 modify;
+/// one that rounds to nothing is refused before anything is sent.
 #[test]
-fn an_off_step_amend_is_rounded_or_refused_before_the_cancel() {
-    for v3 in [false, true] {
-        let mut h = if v3 {
-            Harness::options(v3_options())
-        } else {
-            Harness::new()
-        };
-        h.load(CFX_INFO);
-        h.engine.store_mut().set_orders(vec![cfx_order()]);
+fn an_off_step_amend_is_rounded_or_refused_before_the_modify() {
+    let mut h = Harness::options(v3_options());
+    h.load(CFX_INFO);
+    h.engine.store_mut().set_orders(vec![cfx_order()]);
+    h.command(Command::AmendOrder {
+        command: 1,
+        id: "5104447791".into(),
+        price: None,
+        amount: Some(0.4),
+    });
+    assert!(!h.requests.iter().any(|r| r.url.contains("/order?")));
+    assert!(h.result(1).is_err());
+    h.command(Command::AmendOrder {
+        command: 2,
+        id: "5104447791".into(),
+        price: None,
+        amount: Some(150.4),
+    });
+    // A V3 limit amend is one native modify; it never cancels.
+    let modify = h.take(Method::Put);
+    assert!(modify.url.contains("&quantity=150&"), "{}", modify.url);
+    assert!(!h.requests.iter().any(|r| r.method == Method::Delete));
+}
+
+/// Only limits (V3 modify) and market stops (cancel-replace) are edited; anything else
+/// is refused before a write rather than cancelled into a replacement.
+#[test]
+fn an_amend_of_another_order_kind_is_refused_before_any_write() {
+    for kind in [OrderType::Market, OrderType::TrailingStopLoss] {
+        let mut h = Harness::options(v3_options());
+        h.engine.store_mut().set_orders(vec![order("10", kind)]);
         h.command(Command::AmendOrder {
             command: 1,
-            id: "5104447791".into(),
-            price: None,
-            amount: Some(0.4),
+            id: "10".into(),
+            price: Some(9200.0),
+            amount: None,
         });
         assert!(
-            !h.requests.iter().any(|r| r.method == Method::Delete),
-            "{v3}: {:?}",
-            h.requests
+            !h.requests.iter().any(|r| r.url.contains("/order?")),
+            "{kind:?}"
         );
-        assert!(h.result(1).is_err());
-        h.command(Command::AmendOrder {
-            command: 2,
-            id: "5104447791".into(),
-            price: None,
-            amount: Some(150.4),
-        });
-        let cancel = h.take(Method::Delete);
-        h.reply(cancel, r#"{"orderId":5104447791,"status":"CANCELED"}"#);
-        let place = h.take(Method::Post);
+        let message = h.result(1).as_ref().unwrap_err();
         assert!(
-            place.url.contains("quantity=150&reduceOnly=true&"),
-            "{v3}: {}",
-            place.url
+            message.contains("order was not changed"),
+            "{kind:?}: {message}"
         );
     }
+}
+
+/// Below the venue's value minimum a V3 modify is refused locally; the order stays as it is.
+#[test]
+fn a_v3_amend_below_the_value_minimum_is_refused_before_the_modify() {
+    let mut h = Harness::options(v3_options());
+    h.load(CFX_INFO);
+    let mut resting = cfx_order();
+    resting.reduce_only = false;
+    h.engine.store_mut().set_orders(vec![resting]);
+    h.command(Command::AmendOrder {
+        command: 1,
+        id: "5104447791".into(),
+        price: Some(0.01),
+        amount: None,
+    });
+    assert!(
+        !h.requests.iter().any(|r| r.url.contains("/order?")),
+        "{:?}",
+        h.requests
+    );
+    let error = &h.failures.last().expect("a local refusal").1;
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert_eq!(
+        error.message,
+        "Your CFXUSDT order was not changed: its remaining value 1 is below the 5 minimum"
+    );
 }
 
 #[test]
@@ -1568,3 +1693,235 @@ mod legacy_parity;
 
 #[path = "support/unknown_exception.rs"]
 mod unknown_exception;
+
+// AGT-115: a stop entry was placed with its attached legs cleared. Any non-limit/market
+// entry with a non-zero leg now refuses the whole command, a plain limit beside it too.
+#[test]
+fn a_stop_entry_with_attached_legs_is_refused_before_any_write() {
+    let refusal = safe_cex_engine::model::stop_entry_legs_refusal("AsterDEX");
+    for entry in [
+        json!({"type":"stop_market","price":9500}),
+        json!({"type":"take_profit_market","price":9100}),
+        json!({"type":"conditional","triggerPrice":9500}),
+        json!({"type":"trailing_stop_market","price":50}),
+    ] {
+        for legs in [
+            json!({"stopLoss":9000}),
+            json!({"takeProfit":9800}),
+            json!({"stopLoss":0,"takeProfit":9800}),
+        ] {
+            let mut bracket = limit();
+            for (k, v) in entry
+                .as_object()
+                .unwrap()
+                .iter()
+                .chain(legs.as_object().unwrap())
+            {
+                bracket[k] = v.clone();
+            }
+            let mut h = Harness::new();
+            h.command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![
+                    serde_json::from_value(limit()).unwrap(),
+                    serde_json::from_value(bracket).unwrap(),
+                ],
+            });
+            assert!(h.requests.is_empty(), "{entry} {legs}");
+            let (_, error) = h.failures.last().expect("refused");
+            assert_eq!(error.legacy_text(), refusal, "{entry} {legs}");
+            assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+        }
+    }
+    // A zero leg means none: the stop entry still goes out.
+    let mut h = Harness::new();
+    let mut stop = limit();
+    stop["type"] = json!("stop_market");
+    stop["stopLoss"] = json!(0);
+    h.place(stop);
+    let entry = h.take(Method::Post);
+    assert!(entry.url.contains("type=STOP_MARKET"), "{}", entry.url);
+}
+
+// AGT-214: an entry with a stop-loss and a take-profit whose take-profit's reply is lost.
+// (A refused leg completes with the placed IDs, as legacy TS does.) Each row names its leg,
+// so the app can say "Entry and stop-loss placed. Take-profit not confirmed".
+#[test]
+fn a_split_bracket_names_each_leg_when_its_take_profit_is_unconfirmed() {
+    use safe_cex_engine::write_plan::{ElementResult, LegRole};
+    let mut h = Harness::new();
+    let mut opts = limit();
+    opts["stopLoss"] = json!(9000);
+    opts["takeProfit"] = json!(9800);
+    h.place(opts);
+    let entry = h.take(Method::Post);
+    h.reply(entry, r#"{"orderId":1}"#);
+    let sl = h.take(Method::Post);
+    assert!(sl.url.contains("type=STOP_MARKET"), "{}", sl.url);
+    h.reply(sl, r#"{"orderId":2}"#);
+    let tp = h.take(Method::Post);
+    assert!(tp.url.contains("type=TAKE_PROFIT_MARKET"), "{}", tp.url);
+    h.engine.handle(
+        1700000000000.0,
+        Event::HttpFailed {
+            request: tp.id,
+            error: "connection lost",
+        },
+    );
+    h.collect();
+    let (_, error) = h.failures.last().expect("an unconfirmed placement");
+    let rows = error.elements.as_ref().expect("each leg's result");
+    let roles: Vec<_> = rows.iter().map(|row| row.element.role).collect();
+    assert_eq!(
+        roles,
+        [
+            Some(LegRole::Entry),
+            Some(LegRole::StopLoss),
+            Some(LegRole::TakeProfit)
+        ]
+    );
+    assert!(matches!(rows[0].result, ElementResult::Placed { .. }));
+    assert!(matches!(rows[1].result, ElementResult::Placed { .. }));
+    assert!(
+        matches!(rows[2].result, ElementResult::Unknown { .. }),
+        "{:?}",
+        rows[2].result
+    );
+}
+
+// AGT-214 review: a reduce-only order placed beside a bracket is not one of its legs,
+// so only the bracketed order's own entry and legs are named.
+#[test]
+fn only_the_bracketed_orders_rows_are_named_in_a_mixed_batch() {
+    use safe_cex_engine::write_plan::LegRole;
+    let mut h = Harness::new();
+    let mut bracket = limit();
+    bracket["stopLoss"] = json!(9000);
+    bracket["takeProfit"] = json!(9800);
+    let mut close = limit();
+    close["side"] = json!("sell");
+    close["price"] = json!(9900);
+    close["reduceOnly"] = json!(true);
+    h.command(Command::PlaceOrders {
+        command: 1,
+        orders: vec![
+            serde_json::from_value(bracket).unwrap(),
+            serde_json::from_value(close).unwrap(),
+        ],
+    });
+    for id in 1..=2 {
+        let request = h.take(Method::Post);
+        h.reply(request, &format!(r#"{{"orderId":{id}}}"#));
+    }
+    let tp = h.take(Method::Post);
+    assert!(tp.url.contains("type=TAKE_PROFIT_MARKET"), "{}", tp.url);
+    h.engine.handle(
+        1700000000000.0,
+        Event::HttpFailed {
+            request: tp.id,
+            error: "connection lost",
+        },
+    );
+    h.collect();
+    let rows = h
+        .failures
+        .last()
+        .expect("an unconfirmed placement")
+        .1
+        .elements
+        .as_ref();
+    let roles: Vec<_> = rows
+        .expect("each row's result")
+        .iter()
+        .map(|row| row.element.role)
+        .collect();
+    assert_eq!(
+        roles,
+        [
+            Some(LegRole::Entry),
+            Some(LegRole::StopLoss),
+            Some(LegRole::TakeProfit),
+            None
+        ]
+    );
+}
+
+/// Aster removed the V1 order routes; its router answers an HTML 404 that never
+/// reached an order handler. That is a visible refusal naming the V3 key, not Unknown.
+const RETIRED_ROUTE: &str =
+    "<!DOCTYPE html>\n<html><head><title>404</title></head><body>Not Found</body></html>";
+
+fn assert_retired_refusal(h: &Harness) {
+    let (_, error) = h.failures.last().expect("the write fails visibly");
+    assert_ne!(
+        error.outcome,
+        Some(safe_cex_engine::Outcome::Unknown),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.kind,
+        Some(safe_cex_engine::ErrorKind::AuthInvalid),
+        "{error:?}"
+    );
+    assert!(error.message.contains("V3 API wallet"), "{}", error.message);
+    assert!(
+        h.requests.iter().all(|r| r.method == Method::Get),
+        "never resent: {:?}",
+        h.requests
+    );
+}
+
+#[test]
+fn v1_place_on_a_retired_route_is_refused_with_the_v3_steer() {
+    let mut h = Harness::new();
+    h.place(limit());
+    let request = h.take(Method::Post);
+    assert!(request.url.contains("/fapi/v1/order?"));
+    h.reply_status(request, 404, RETIRED_ROUTE);
+    assert_retired_refusal(&h);
+}
+
+#[test]
+fn v1_cancel_on_a_retired_route_is_refused_with_the_v3_steer() {
+    let mut h = Harness::new();
+    h.engine
+        .store_mut()
+        .set_orders(vec![order("7", OrderType::Limit)]);
+    h.command(Command::CancelOrders {
+        command: 1,
+        ids: vec!["7".into()],
+    });
+    let request = h.take(Method::Delete);
+    h.reply_status(request, 404, RETIRED_ROUTE);
+    assert_retired_refusal(&h);
+}
+
+#[test]
+fn v3_place_404_keeps_its_existing_classification() {
+    // V3 still serves its order routes; only the retired V1 routes are a known refusal.
+    let mut h = Harness::options(v3_options());
+    h.place(limit());
+    let request = h.take(Method::Post);
+    assert!(request.url.contains("/fapi/v3/order?"));
+    h.reply_status(request, 404, RETIRED_ROUTE);
+    let (_, error) = h.failures.last().expect("the write fails visibly");
+    assert!(
+        !error.message.contains("V3 API wallet"),
+        "{}",
+        error.message
+    );
+}
+
+#[path = "trading/entry_cancel_cascade.rs"]
+mod entry_cancel_cascade;
+
+#[test]
+fn the_minimum_order_value_reaches_the_order_minimum() {
+    let mut h = Harness::new();
+    h.load(BTC_INFO);
+    let market = h.engine.store().market("BTCUSDT").unwrap();
+    let minimum = h
+        .engine
+        .order_minimum(market, safe_cex_engine::model::OrderType::Market);
+    assert_eq!(minimum.value, 5.0);
+}

@@ -7,18 +7,24 @@
 //! [`TwapBook::placement_settled`], and executes the returned [`TwapEffect`]s
 //! against the engine and the hosted protocol.
 
+mod amend;
 pub mod factory;
 mod instance;
 mod math;
+#[cfg(not(target_arch = "wasm32"))]
+mod refusal;
 mod types;
 mod validate;
 
 pub use validate::{MAX_ORDERS_COUNT, MAX_TWAPS_PER_ACCOUNT, RETIRED_IDS_KEPT, SCHEDULE_GRACE_MS};
 
+pub use amend::{TwapAmendment, TwapUpdate};
 pub use instance::TwapInstance;
+#[cfg(not(target_arch = "wasm32"))]
+pub use refusal::RefusalMarket;
 pub use types::{
-    InFlightSlice, OrderSide, PersistedTwap, SliceAction, TwapOptions, TwapOrigin, TwapOwner,
-    TwapState, TwapStatus,
+    InFlightSlice, LimitSlice, OrderSide, PersistedTwap, SliceAction, TwapOptions, TwapOrigin,
+    TwapOwner, TwapState, TwapStatus,
 };
 
 use std::collections::{HashSet, VecDeque};
@@ -65,9 +71,32 @@ pub trait TwapMarketView {
     fn client_order_id(&self, _request: &TwapOrderRequest) -> Option<String> {
         None
     }
-    /// The market's amount step: a slice the venue would round up overfills.
-    fn amount_step(&self, _symbol: &str) -> Option<f64> {
+    /// The venue's `(amount step, minimum)` for a `kind` order, in order units, as
+    /// the engine refuses below them (`AlgoStore::order_minimums`). Slices are
+    /// floored to the step (a slice the venue would round up overfills), and a start
+    /// is refused when a slice is below the larger of the two (AGT-286). One lookup
+    /// for both: a second market read costs every venue's wasm budget.
+    /// The minimum includes the venue's minimum order value at the current price,
+    /// which most venues do not hold a `reduce_only` slice to (TEAL-121).
+    fn amount_rules(
+        &self,
+        _symbol: &str,
+        _kind: OrderKind,
+        _reduce_only: bool,
+        _slices: u32,
+    ) -> Option<(f64, f64)> {
         None
+    }
+    /// What a native start refusal says the amounts are worth; without it, amounts only.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn refusal_market(&self, _symbol: &str, _kind: OrderKind) -> Option<RefusalMarket> {
+        None
+    }
+    /// The symbol is an option market (`AlgoStore::is_option`): a TWAP neither
+    /// starts nor restores on it (TEAL-426).
+    #[cfg(feature = "options")]
+    fn is_option(&self, _symbol: &str) -> bool {
+        false
     }
 }
 
@@ -93,7 +122,8 @@ pub struct TwapOrderRequest {
 pub type SliceFailure = safe_cex_engine::error::VenueError;
 
 fn unknown_outcome(mut error: SliceFailure) -> SliceFailure {
-    error.message = "The outcome is unknown. Check Open Orders".to_owned();
+    error.message =
+        "We couldn’t confirm this change. Check your open orders before trying again.".to_owned();
     error.outcome = Some(safe_cex_engine::error::Outcome::Unknown);
     error
 }
@@ -147,6 +177,30 @@ fn retained_order_ids(error: &SliceFailure) -> Vec<String> {
     ids
 }
 
+/// `buy 0.001 at 49900 (order o1)`, for each slice: enough to find it among open orders.
+pub fn describe_slices(side: OrderSide, slices: &[LimitSlice]) -> String {
+    let side = match side {
+        OrderSide::Buy => "buy",
+        OrderSide::Sell => "sell",
+    };
+    slices
+        .iter()
+        .map(|slice| {
+            let at = if slice.price > 0.0 {
+                format!(" at {}", slice.price)
+            } else {
+                String::new()
+            };
+            format!(
+                "{side} {}{at} (order {})",
+                slice.size,
+                slice.order_ids.join(", ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// The chaser a `useChaserOrders` slice starts, with the id TWAP tracks it by.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChaserRequest {
@@ -179,12 +233,38 @@ pub enum TwapEffect {
     },
     /// Stop the chaser and cancel its open order.
     RemoveChaser { twap_id: String, chaser_id: String },
+    /// The TWAP ended: cancel whatever of its direct limit slices still rests. A
+    /// cancel that cannot be confirmed is told to the user, never sent again.
+    CancelSlices {
+        twap_id: String,
+        symbol: String,
+        side: OrderSide,
+        slices: Vec<LimitSlice>,
+    },
     /// A user-facing error log (`LogSeverity.Error`).
     Log { message: String },
     /// Send `{ op: 'twap:stateUpdate', data }` to the account's clients.
     StateUpdate { data: Value },
     /// Host-side diagnostics the TS worker wrote to `console.error`.
     Diagnostic { message: String },
+    /// A TWAP left `activeTWAPs` by its own end. Hosts send it as `twap:complete`: no
+    /// Completed row is ever listed, so without it a normal end reads as a lost TWAP.
+    Ended {
+        twap_id: String,
+        end: TwapEnd,
+        orders_executed: u32,
+        orders_count: u32,
+    },
+}
+
+/// Why a TWAP ended on its own (`twap:complete`'s `end`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TwapEnd {
+    /// Every slice was handed off.
+    Completed,
+    /// The user's `twap:stop`.
+    Stopped,
 }
 
 /// One account's TWAPs, in insertion order like the TS `Map`.
@@ -278,6 +358,18 @@ impl TwapBook {
     ) -> Vec<TwapEffect> {
         let mut effects = Vec::new();
         match op {
+            "twap:amend" => match TwapAmendment::parse(data) {
+                Ok(amendment) => {
+                    let (result, amended) = self.amend(amendment, env, view);
+                    effects.extend(amended);
+                    if let Err(message) = result {
+                        effects.push(TwapEffect::Log { message });
+                    }
+                }
+                Err(message) => effects.push(TwapEffect::Log {
+                    message: message.into(),
+                }),
+            },
             "twap:start" => match serde_json::from_value::<TwapOptions>(data.clone()) {
                 Ok(options) => {
                     if let Err(message) = self.start_with(options, env, view, &mut effects) {
@@ -291,8 +383,8 @@ impl TwapBook {
             "twap:resume" => self.with_id(data, |instance| instance.resume(env)),
             "twap:cleanup" => self.with_id(data, TwapInstance::cleanup),
             "twap:pause" => self.with_id(data, TwapInstance::pause),
-            "twap:stop" => self.with_id(data, TwapInstance::terminate),
-            "twap:state" => self.restore(data, env, &mut effects),
+            "twap:stop" => self.with_id(data, TwapInstance::stop),
+            "twap:state" => self.restore(data, env, view, &mut effects),
             _ => {}
         }
         self.settle(&mut effects);
@@ -318,13 +410,33 @@ impl TwapBook {
         let mut effects = Vec::new();
         let found = match self.managed_mut(id) {
             Some(instance) => {
-                instance.terminate();
+                instance.stop();
                 true
             }
             None => false,
         };
         self.settle(&mut effects);
         (found, effects)
+    }
+
+    pub fn amend(
+        &mut self,
+        amendment: TwapAmendment,
+        env: &mut dyn TwapEnv,
+        view: &dyn TwapMarketView,
+    ) -> (Result<(), String>, Vec<TwapEffect>) {
+        if let Err(message) = amendment.validate() {
+            return (Err(message.into()), Vec::new());
+        }
+        let result = self
+            .managed_mut(&amendment.id)
+            .ok_or_else(|| {
+                "TWAP job is not amendable: finished, stopping, unknown or missing".to_owned()
+            })
+            .and_then(|instance| instance.amend(&amendment.update, env, view));
+        let mut effects = Vec::new();
+        self.settle(&mut effects);
+        (result, effects)
     }
 
     fn start_with(
@@ -334,9 +446,14 @@ impl TwapBook {
         view: &dyn TwapMarketView,
         effects: &mut Vec<TwapEffect>,
     ) -> Result<String, String> {
+        #[cfg(feature = "options")]
+        if view.is_option(options.symbol()) {
+            return Err(safe_cex_algos::option_refusal("TWAP", options.symbol()));
+        }
         validate::options(&options)
             .and_then(|()| self.owns_account(&options))
             .and_then(|()| self.has_capacity())
+            .and_then(|()| validate::slice_minimum(&options, view))
             .map_err(|reason| format!("TWAP {} rejected: {reason}", options.symbol()))?;
         let id = env.new_id();
         let instance = TwapInstance::new(id.clone(), options, None, env);
@@ -349,6 +466,39 @@ impl TwapBook {
             instance.start(env, view, effects);
         }
         Ok(id)
+    }
+
+    /// Every limit slice order a TWAP here still holds, ended or not.
+    pub fn limit_order_ids(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .flat_map(|entry| entry.instance.current_order_ids())
+            .collect()
+    }
+
+    /// Forget the slice orders `ended` proves terminal, and persist the change.
+    pub fn forget_ended_orders(&mut self, ended: impl Fn(&str) -> bool) -> Vec<TwapEffect> {
+        let mut effects = Vec::new();
+        for entry in &mut self.entries {
+            entry.instance.forget_ended(&ended);
+        }
+        self.settle(&mut effects);
+        effects
+    }
+
+    /// Each managed TWAP's resting limit slices, for a report that cannot cancel them.
+    pub fn resting_slices(&self) -> Vec<(String, OrderSide, Vec<LimitSlice>)> {
+        self.managed_entries()
+            .map(|entry| &entry.instance)
+            .filter(|instance| !instance.state.limit_slices.is_empty())
+            .map(|instance| {
+                (
+                    instance.options.symbol().to_owned(),
+                    instance.options.side,
+                    instance.state.limit_slices.clone(),
+                )
+            })
+            .collect()
     }
 
     /// The managed TWAPs that have not completed.
@@ -436,6 +586,24 @@ impl TwapBook {
             .iter()
             .find(|entry| entry.managed && entry.instance.id == id)
             .map(|entry| &entry.instance)
+    }
+
+    /// Every TWAP in the book: managed ones, and ended ones whose work is outstanding.
+    pub fn entry_ids(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .map(|entry| entry.instance.id.clone())
+            .collect()
+    }
+
+    /// The TWAPs, ended ones included, whose slices can only reduce a position.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reduce_only_ids(&self) -> std::collections::HashSet<String> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.instance.options.reduce_only)
+            .map(|entry| entry.instance.id.clone())
+            .collect()
     }
 
     pub fn ids(&self) -> impl Iterator<Item = &str> {
@@ -589,7 +757,13 @@ impl TwapBook {
         }
     }
 
-    fn restore(&mut self, data: &Value, env: &mut dyn TwapEnv, effects: &mut Vec<TwapEffect>) {
+    fn restore(
+        &mut self,
+        data: &Value,
+        env: &mut dyn TwapEnv,
+        #[cfg_attr(not(feature = "options"), allow(unused_variables))] view: &dyn TwapMarketView,
+        effects: &mut Vec<TwapEffect>,
+    ) {
         let Some(persisted) = data.as_array() else {
             effects.push(TwapEffect::Diagnostic {
                 message: "twap:state expects an array".to_owned(),
@@ -613,8 +787,9 @@ impl TwapBook {
                 if self.owner_id.is_some() && entry.owner_id != self.owner_id {
                     effects.push(TwapEffect::Log {
                         message: format!(
-                            "TWAP {} not restored: persisted TWAP owner or generation does not match",
-                            entry.options.symbol()
+                            "TWAP {} not restored: persisted TWAP owner or generation does not match{}",
+                            entry.options.symbol(),
+                            still_open(&entry)
                         ),
                     });
                     continue;
@@ -647,12 +822,28 @@ impl TwapBook {
                 });
                 continue;
             }
+            #[cfg(feature = "options")]
+            if view.is_option(entry.options.symbol()) {
+                effects.push(TwapEffect::Log {
+                    message: format!(
+                        "TWAP {} not restored: {}{}",
+                        entry.options.symbol(),
+                        safe_cex_algos::option_refusal("TWAP", entry.options.symbol()),
+                        still_open(&entry)
+                    ),
+                });
+                continue;
+            }
             if let Err(reason) = validate::restored(&entry.options, &entry.state, env.now_ms())
                 .and_then(|()| self.owns(&entry))
                 .and_then(|()| self.has_capacity())
             {
                 effects.push(TwapEffect::Log {
-                    message: format!("TWAP {} not restored: {reason}", entry.options.symbol()),
+                    message: format!(
+                        "TWAP {} not restored: {reason}{}",
+                        entry.options.symbol(),
+                        still_open(&entry)
+                    ),
                 });
                 continue;
             }
@@ -686,6 +877,15 @@ impl TwapBook {
             if entry.managed && entry.instance.state.status == TwapStatus::Completed {
                 entry.managed = false;
                 finished.push(entry.instance.id.clone());
+                entry.instance.release_slices(effects);
+                if let Some(end) = entry.instance.end() {
+                    effects.push(TwapEffect::Ended {
+                        twap_id: entry.instance.id.clone(),
+                        end,
+                        orders_executed: entry.instance.state.orders_executed,
+                        orders_count: entry.instance.state.orders_count,
+                    });
+                }
             }
         }
         for id in finished {
@@ -701,6 +901,21 @@ impl TwapBook {
     }
 }
 
+/// How long a limit-slice cancel may go unanswered before it is reported unconfirmed.
+/// Under the hosts' 10 s shutdown deadline, so disposal still names the slices.
+pub const CANCEL_BOUND_MS: u64 = 8_000;
+
+/// A row that is not restored leaves its limit slices to the user: name them.
+fn still_open(entry: &PersistedTwap) -> String {
+    if entry.state.limit_slices.is_empty() {
+        return String::new();
+    }
+    format!(
+        ". Its limit orders are still open: {}",
+        describe_slices(entry.options.side, &entry.state.limit_slices)
+    )
+}
+
 fn active_twap(instance: &TwapInstance) -> Value {
     let mut object = Map::new();
     object.insert("id".to_owned(), Value::String(instance.id.clone()));
@@ -714,7 +929,7 @@ fn active_twap(instance: &TwapInstance) -> Value {
     }
     object.insert(
         "currentOrderIds".to_owned(),
-        Value::from(instance.current_order_ids().to_vec()),
+        Value::from(instance.current_order_ids()),
     );
     let size = match instance.options.side {
         OrderSide::Sell => -instance.options.size,

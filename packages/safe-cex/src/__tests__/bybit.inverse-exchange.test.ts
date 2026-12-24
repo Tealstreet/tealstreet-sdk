@@ -90,7 +90,14 @@ describe('Bybit inverse contracts on the bybit connection', () => {
       vi.spyOn(exchange, 'fetchRawBalance').mockResolvedValue([]);
       if (initial) await exchange.fetchOrdersPositionsAndBalance();
       else await exchange.fetchAndSetPrivateSnapshot();
-      expect(store.loaded).toEqual({ markets: true, tickers: true, balance: true, orders: true, positions: true });
+      expect(store.loaded).toEqual({
+        markets: true,
+        tickers: true,
+        balance: true,
+        orders: true,
+        positions: true,
+        positionsComplete: true,
+      });
     },
   );
 
@@ -206,10 +213,10 @@ describe('Bybit inverse contracts on the bybit connection', () => {
     expect(await exchange.fetchPositions()).toEqual([held]);
   });
 
-  it('maps an inverse position to coin contracts at the mark, with USD notional and coin PnL', () => {
+  it('maps an inverse position to coin contracts at the mark, with USD notional and PnL, and coin native PnL', () => {
     const { exchange } = create(true);
     const position = exchange.mapPosition(inversePosition);
-    expect(position).toMatchObject({ symbol: 'BTCUSD', contracts: 0.01, notional: 1000, unrealizedPnl: 0.0025 });
+    expect(position).toMatchObject({ symbol: 'BTCUSD', contracts: 0.01, notional: 1000, unrealizedPnl: 250 });
     expect(position.extra).toMatchObject({ contractsNative: 1000, unrealizedPnlNative: 0.0025 });
   });
 
@@ -280,6 +287,7 @@ describe('Bybit inverse contracts on the bybit connection', () => {
         {
           markets: [
             {
+              reduceOnlyMarket: true,
               symbol: 'BTCUSD',
               id: 'BTCUSD',
               base: 'BTC',

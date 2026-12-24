@@ -8,6 +8,7 @@ import { ApexOmniExchange } from '../reference/apexomni/apexomni.exchange';
 import { ENDPOINTS } from '../reference/apexomni/apexomni.types';
 
 const market = (id: string, symbol = id) => ({
+  reduceOnlyMarket: true,
   id,
   symbol,
   base: symbol.split('-')[0],

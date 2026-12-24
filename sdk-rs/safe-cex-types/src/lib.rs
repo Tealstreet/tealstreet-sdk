@@ -26,9 +26,10 @@ pub use history::{
 
 pub mod order;
 pub use order::{
-    Order, OrderExtra, OrderRejectReason, OrderSide, OrderStatus, OrderStopTriggerType,
-    OrderTimeInForce, OrderType, PlaceOrderOpts, UpdateOrderOpts, UpdateOrderOptsUpdate,
-    UpdateOrderOptsUpdateVariant0, UpdateOrderOptsUpdateVariant1,
+    AttachedStopScope, Order, OrderExtra, OrderRejectReason, OrderSide, OrderStatus,
+    OrderStopScope, OrderStopTriggerType, OrderTimeInForce, OrderType, PlaceOrderOpts,
+    UpdateOrderOpts, UpdateOrderOptsUpdate, UpdateOrderOptsUpdateVariant0,
+    UpdateOrderOptsUpdateVariant1,
 };
 
 pub mod market_data;
@@ -126,17 +127,56 @@ pub struct OptionTerms {
     /// The asset the premium is quoted in, which is the unit of `price` on an option order.
     pub premium_asset: String,
     pub settle_asset: String,
+    /// Venue-scoped ID of the option chain: every expiry and strike sharing underlying,
+    /// index and settlement. Unrelated to an EIP-712 chain ID.
+    pub chain: String,
+    /// The price index the option settles against.
+    pub index: String,
+    /// Published after settlement, null before.
+    #[serde(deserialize_with = "required_nullable_number")]
+    #[ts(type = "number | null")]
+    pub settlement_price: Option<f64>,
 }
 
-/// Greeks as the venue publishes them; `units` records what was measured.
+/// The scale a venue's greeks are in. Greeks are never summed across conventions,
+/// and a mapper claims one only from a measurement or the venue's own documents.
+/// @ts-union
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+pub enum GreekConvention {
+    /// Black-Scholes: delta in underlying units, gamma per one quote-currency move,
+    /// vega in quote currency per vol point, theta in quote currency per calendar day.
+    #[serde(rename = "bsQuote")]
+    BsQuote,
+    /// Price-adjusted, in the premium coin.
+    #[serde(rename = "paPremium")]
+    PaPremium,
+    /// Scale not established.
+    #[serde(rename = "unmeasured")]
+    Unmeasured,
+}
+
+/// Greeks as the venue publishes them; null is unpublished, never zero.
+/// `units` records in words what was measured.
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(optional_fields)]
 pub struct OptionGreeks {
-    pub delta: f64,
-    pub gamma: f64,
-    pub vega: f64,
-    pub theta: f64,
+    #[serde(deserialize_with = "required_nullable_number")]
+    #[ts(type = "number | null")]
+    pub delta: Option<f64>,
+    #[serde(deserialize_with = "required_nullable_number")]
+    #[ts(type = "number | null")]
+    pub gamma: Option<f64>,
+    #[serde(deserialize_with = "required_nullable_number")]
+    #[ts(type = "number | null")]
+    pub vega: Option<f64>,
+    #[serde(deserialize_with = "required_nullable_number")]
+    #[ts(type = "number | null")]
+    pub theta: Option<f64>,
+    #[serde(deserialize_with = "required_nullable_number")]
+    #[ts(type = "number | null")]
+    pub rho: Option<f64>,
+    pub convention: GreekConvention,
     pub units: String,
 }
 
@@ -312,40 +352,20 @@ pub mod balance;
 pub use balance::{Balance, CoinBalance, CurrencyBalance};
 
 pub mod ticker;
-pub use ticker::Ticker;
-
-/// One option's prices and implied volatilities. IVs are fractions; 0 means unavailable.
-#[derive(Debug, Clone, PartialEq, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(optional_fields)]
-pub struct OptionQuote {
-    pub symbol: String,
-    pub bid: f64,
-    pub ask: f64,
-    pub mark: f64,
-    pub mark_iv: f64,
-    pub bid_iv: f64,
-    pub ask_iv: f64,
-    pub underlying_price: f64,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub forward_price: Option<f64>,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub greeks: Option<OptionGreeks>,
-}
+pub use ticker::{Ticker, TickerOption};
 
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(optional_fields)]
 pub struct OptionChainQuery {
     pub underlying: String,
+    /// Required when the underlying has more than one chain.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub chain: Option<String>,
     #[serde(
         default,
         deserialize_with = "deserialize_present",
@@ -377,7 +397,22 @@ pub struct OptionChainQuery {
 #[ts(optional_fields)]
 pub struct OptionChainRow {
     pub market: Market,
-    pub quote: OptionQuote,
+    /// Carries `option`.
+    pub ticker: Ticker,
+}
+
+/// One option chain on a venue and its listed expiries, from the catalogue.
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(optional_fields)]
+pub struct OptionChainSummary {
+    pub chain: String,
+    pub underlying: String,
+    pub index: String,
+    pub premium_asset: String,
+    pub settle_asset: String,
+    /// Ascending, ms since epoch.
+    pub expiries: Vec<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
@@ -385,10 +420,22 @@ pub struct OptionChainRow {
 #[ts(optional_fields)]
 pub struct AccountGreeks {
     pub underlying: String,
-    pub delta: f64,
-    pub gamma: f64,
-    pub vega: f64,
-    pub theta: f64,
+    #[serde(deserialize_with = "required_nullable_number")]
+    #[ts(type = "number | null")]
+    pub delta: Option<f64>,
+    #[serde(deserialize_with = "required_nullable_number")]
+    #[ts(type = "number | null")]
+    pub gamma: Option<f64>,
+    #[serde(deserialize_with = "required_nullable_number")]
+    #[ts(type = "number | null")]
+    pub vega: Option<f64>,
+    #[serde(deserialize_with = "required_nullable_number")]
+    #[ts(type = "number | null")]
+    pub theta: Option<f64>,
+    #[serde(deserialize_with = "required_nullable_number")]
+    #[ts(type = "number | null")]
+    pub rho: Option<f64>,
+    pub convention: GreekConvention,
     pub units: String,
 }
 
@@ -698,12 +745,16 @@ pub enum ExchangeName {
     Bybitspot,
     #[serde(rename = "hyrotrader")]
     Hyrotrader,
+    #[serde(rename = "paper")]
+    Paper,
     #[serde(rename = "coinbase")]
     Coinbase,
     #[serde(rename = "coinbasespot")]
     Coinbasespot,
     #[serde(rename = "cryptocom")]
     Cryptocom,
+    #[serde(rename = "derive")]
+    Derive,
     #[serde(rename = "grvt")]
     Grvt,
     #[serde(rename = "hyperliquid")]
@@ -861,7 +912,7 @@ pub enum AnyTimeframe {
     Variant2(ExtendedTimeframe),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[derive(Clone, PartialEq, Serialize, TS)]
 #[ts(optional_fields)]
 pub struct PublicExchangeOptions {
     #[serde(rename = "passphrase")]
@@ -1204,6 +1255,12 @@ pub struct PublicExchangeOptions {
     pub polymarket: Option<ExchangeOptionsPolymarket>,
 }
 
+impl std::fmt::Debug for PublicExchangeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PublicExchangeOptions { .. }")
+    }
+}
+
 // These distinct uninhabited markers cannot encode or invent an in-process capability.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RemoteSignerCapability {}
@@ -1298,7 +1355,6 @@ pub use store_model::{
 
 pub mod extra_model;
 pub mod model_utils;
-pub mod symbol_converter;
 pub use extra_model::{
     PublicDataSource, PublicDataStore, READ_ONLY_ORDER_STATUSES, TIMEFRAME_TO_SECONDS, Writable,
     WritableStoreData,
@@ -1324,11 +1380,12 @@ mod strict_codecs {
     #[cfg(test)]
     use super::{
         AccountGreeks, BothPositionSide, Candle, ClosedPnlEntry, Execution, ExecutionsOptions,
-        ExtendedTimeframe, HistoricalOrder, HistoricalTrade, HistoricalTradeOptions,
-        IncomeHistoryOptions, IncomeRecord, MarginType, MessageHandlerStatsType, OHLCVOptions,
-        OHLCVSOptions, OptionChainQuery, OptionChainRow, OptionGreeks, OptionQuote, OrderBook,
-        OrderHistoryOptions, OrderRiskProfile, PositionMode, PublicExchangeOptions, PublicTrade,
-        RequestOutcome, RequestOutcomeCounts, SecondsTimeframe, Ticker, ValidateAccountResult,
+        ExtendedTimeframe, GreekConvention, HistoricalOrder, HistoricalTrade,
+        HistoricalTradeOptions, IncomeHistoryOptions, IncomeRecord, MarginType,
+        MessageHandlerStatsType, OHLCVOptions, OHLCVSOptions, OptionChainQuery, OptionChainRow,
+        OptionChainSummary, OptionGreeks, OrderBook, OrderHistoryOptions, OrderRiskProfile,
+        PositionMode, PublicExchangeOptions, PublicTrade, RequestOutcome, RequestOutcomeCounts,
+        SecondsTimeframe, TickerOption, ValidateAccountResult,
     };
     use super::{
         AccountValidationError, AnyTimeframe, Balance, ExchangeOptionsAuth,
@@ -1336,7 +1393,7 @@ mod strict_codecs {
         ExchangeOptionsHyperliquidBuilder, ExchangeOptionsTuning, Market, MarketLimits,
         MarketLimitsAmount, MarketLimitsLeverage, MarketLimitsPrice, MarketPrecision, ModelField,
         OptionRight, OptionTerms, OptionTermsSettlement, OptionTermsStyle, OrderStatus,
-        PayloadSignerCapability, PositionSide, RemoteSignerCapability, Timeframe,
+        PayloadSignerCapability, PositionSide, RemoteSignerCapability, Ticker, Timeframe,
         TransportCapability, True, deserialize_present,
     };
     use super::{
@@ -1588,6 +1645,26 @@ mod strict_codecs {
     }
 
     #[derive(serde::Deserialize)]
+    #[serde(remote = "super::GreekConvention")]
+    enum WireGreekConvention {
+        #[serde(rename = "bsQuote")]
+        BsQuote,
+        #[serde(rename = "paPremium")]
+        PaPremium,
+        #[serde(rename = "unmeasured")]
+        Unmeasured,
+    }
+
+    impl<'de> serde::Deserialize<'de> for super::GreekConvention {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let value = String::deserialize(deserializer)?;
+            WireGreekConvention::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(
+                value,
+            ))
+        }
+    }
+
+    #[derive(serde::Deserialize)]
     #[serde(remote = "super::OptionTermsStyle")]
     enum WireOptionTermsStyle {
         #[serde(rename = "european")]
@@ -1631,6 +1708,17 @@ mod strict_codecs {
         settlement: OptionTermsSettlement,
         premium_asset: String,
         settle_asset: String,
+        chain: String,
+        index: String,
+        #[serde(deserialize_with = "required_nullable_number")]
+        settlement_price: Option<f64>,
+    }
+
+    // Present on every option, null until settlement: absence is a malformed record.
+    fn required_nullable_number<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<f64>, D::Error> {
+        serde::Deserialize::deserialize(deserializer)
     }
 
     impl<'de> serde::Deserialize<'de> for super::OptionTerms {
@@ -1643,10 +1731,17 @@ mod strict_codecs {
     #[serde(remote = "super::OptionGreeks")]
     #[serde(rename_all = "camelCase")]
     struct WireOptionGreeks {
-        delta: f64,
-        gamma: f64,
-        vega: f64,
-        theta: f64,
+        #[serde(deserialize_with = "required_nullable_number")]
+        delta: Option<f64>,
+        #[serde(deserialize_with = "required_nullable_number")]
+        gamma: Option<f64>,
+        #[serde(deserialize_with = "required_nullable_number")]
+        vega: Option<f64>,
+        #[serde(deserialize_with = "required_nullable_number")]
+        theta: Option<f64>,
+        #[serde(deserialize_with = "required_nullable_number")]
+        rho: Option<f64>,
+        convention: super::GreekConvention,
         units: String,
     }
 
@@ -1723,6 +1818,14 @@ mod strict_codecs {
         is_read_only: Option<bool>,
         #[serde(
             default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        isolated_only: Option<bool>,
+        #[serde(default)]
+        reduce_only_market: bool,
+        #[serde(
+            default,
             deserialize_with = "crate::retained_json::deserialize_present_retained_info",
             skip_serializing_if = "Option::is_none"
         )]
@@ -1763,42 +1866,16 @@ mod strict_codecs {
     }
 
     #[derive(serde::Deserialize)]
-    #[serde(remote = "super::OptionQuote")]
-    #[serde(rename_all = "camelCase")]
-    struct WireOptionQuote {
-        symbol: String,
-        bid: f64,
-        ask: f64,
-        mark: f64,
-        mark_iv: f64,
-        bid_iv: f64,
-        ask_iv: f64,
-        underlying_price: f64,
-        #[serde(
-            default,
-            deserialize_with = "deserialize_present",
-            skip_serializing_if = "Option::is_none"
-        )]
-        forward_price: Option<f64>,
-        #[serde(
-            default,
-            deserialize_with = "deserialize_present",
-            skip_serializing_if = "Option::is_none"
-        )]
-        greeks: Option<super::OptionGreeks>,
-    }
-
-    impl<'de> serde::Deserialize<'de> for super::OptionQuote {
-        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            WireOptionQuote::deserialize(crate::strict_decode::object(deserializer))
-        }
-    }
-
-    #[derive(serde::Deserialize)]
     #[serde(remote = "super::OptionChainQuery")]
     #[serde(rename_all = "camelCase")]
     struct WireOptionChainQuery {
         underlying: String,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        chain: Option<String>,
         #[serde(
             default,
             deserialize_with = "deserialize_present",
@@ -1836,7 +1913,7 @@ mod strict_codecs {
     #[serde(rename_all = "camelCase")]
     struct WireOptionChainRow {
         market: Market,
-        quote: super::OptionQuote,
+        ticker: Ticker,
     }
 
     impl<'de> serde::Deserialize<'de> for super::OptionChainRow {
@@ -1846,14 +1923,39 @@ mod strict_codecs {
     }
 
     #[derive(serde::Deserialize)]
+    #[serde(remote = "super::OptionChainSummary")]
+    #[serde(rename_all = "camelCase")]
+    struct WireOptionChainSummary {
+        chain: String,
+        underlying: String,
+        index: String,
+        premium_asset: String,
+        settle_asset: String,
+        expiries: Vec<f64>,
+    }
+
+    impl<'de> serde::Deserialize<'de> for super::OptionChainSummary {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            WireOptionChainSummary::deserialize(crate::strict_decode::object(deserializer))
+        }
+    }
+
+    #[derive(serde::Deserialize)]
     #[serde(remote = "super::AccountGreeks")]
     #[serde(rename_all = "camelCase")]
     struct WireAccountGreeks {
         underlying: String,
-        delta: f64,
-        gamma: f64,
-        vega: f64,
-        theta: f64,
+        #[serde(deserialize_with = "required_nullable_number")]
+        delta: Option<f64>,
+        #[serde(deserialize_with = "required_nullable_number")]
+        gamma: Option<f64>,
+        #[serde(deserialize_with = "required_nullable_number")]
+        vega: Option<f64>,
+        #[serde(deserialize_with = "required_nullable_number")]
+        theta: Option<f64>,
+        #[serde(deserialize_with = "required_nullable_number")]
+        rho: Option<f64>,
+        convention: super::GreekConvention,
         units: String,
     }
 
@@ -2205,12 +2307,16 @@ mod strict_codecs {
         Bybitspot,
         #[serde(rename = "hyrotrader")]
         Hyrotrader,
+        #[serde(rename = "paper")]
+        Paper,
         #[serde(rename = "coinbase")]
         Coinbase,
         #[serde(rename = "coinbasespot")]
         Coinbasespot,
         #[serde(rename = "cryptocom")]
         Cryptocom,
+        #[serde(rename = "derive")]
+        Derive,
         #[serde(rename = "grvt")]
         Grvt,
         #[serde(rename = "hyperliquid")]
@@ -2831,6 +2937,32 @@ mod strict_codecs {
                     .collect(),
             );
 
+            crate::strict_decode::tests::string_union::<GreekConvention>(
+                "GreekConvention",
+                WireGreekConvention::deserialize(serde::de::value::StringDeserializer::<
+                    crate::strict_decode::tests::Inventory,
+                >::new(
+                    "__unknown_inventory__".into()
+                ))
+                .err()
+                .unwrap()
+                .0,
+                [
+                    GreekConvention::BsQuote,
+                    GreekConvention::PaPremium,
+                    GreekConvention::Unmeasured,
+                ]
+                .into_iter()
+                .map(|convention| {
+                    serde_json::to_value(convention)
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect(),
+            );
+
             crate::strict_decode::tests::string_union::<PositionSide>(
                 "PositionSide",
                 WirePositionSide::deserialize(serde::de::value::StringDeserializer::<
@@ -2910,9 +3042,10 @@ mod strict_codecs {
             crate::strict_decode::tests::record::<PublicTrade>("PublicTrade");
             crate::strict_decode::tests::record::<OptionTerms>("OptionTerms");
             crate::strict_decode::tests::record::<OptionGreeks>("OptionGreeks");
-            crate::strict_decode::tests::record::<OptionQuote>("OptionQuote");
+            crate::strict_decode::tests::record::<TickerOption>("TickerOption");
             crate::strict_decode::tests::record::<OptionChainQuery>("OptionChainQuery");
             crate::strict_decode::tests::record::<OptionChainRow>("OptionChainRow");
+            crate::strict_decode::tests::record::<OptionChainSummary>("OptionChainSummary");
             crate::strict_decode::tests::record::<AccountGreeks>("AccountGreeks");
             crate::strict_decode::tests::record::<Candle>("Candle");
             crate::strict_decode::tests::record::<Execution>("Execution");
@@ -3133,6 +3266,11 @@ mod strict_codecs {
                         .as_str()
                         .unwrap()
                         .to_owned(),
+                    serde_json::to_value(ExchangeName::Paper)
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
                     serde_json::to_value(ExchangeName::Coinbase)
                         .unwrap()
                         .as_str()
@@ -3144,6 +3282,11 @@ mod strict_codecs {
                         .unwrap()
                         .to_owned(),
                     serde_json::to_value(ExchangeName::Cryptocom)
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                    serde_json::to_value(ExchangeName::Derive)
                         .unwrap()
                         .as_str()
                         .unwrap()

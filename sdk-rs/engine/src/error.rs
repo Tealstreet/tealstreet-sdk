@@ -8,6 +8,30 @@ pub mod bingx_write_shape;
 use serde::Serialize;
 use std::fmt;
 
+/// Closed host-to-engine failure label; only exact relay refusal evidence produces it.
+pub const UNSUPPORTED_VENUE_ROUTE_FAILURE: &str =
+    "HTTP transport request failed (cause: unsupported-venue-route)";
+
+/// The reason text for a reduce-only order the venue refused. It names no cause: a code
+/// such as Binance -2022 does not say whether any position exists.
+pub const REDUCE_ONLY_REFUSED: &str = "the reduce-only order would not reduce a position";
+
+/// The reason text ending every post-only order the venue refused, or cancelled after accepting
+/// it, because it would have taken liquidity. Consumers test `message.ends_with` it (TEAL-209).
+pub const POST_ONLY_REFUSED: &str = "the post-only order would have taken liquidity";
+
+/// What an order with no confirmed outcome tells the user, bracket-cancel notes included. NX
+/// keeps this exact text on screen (`UNKNOWN_ORDER_OUTCOME_MESSAGE`), as it does "may still be open".
+pub const UNCONFIRMED_ORDER: &str =
+    "We couldn’t confirm this order. Check Open Orders and Positions before trying again.";
+
+/// `message` with its closing full stop dropped and [`POST_ONLY_REFUSED`] appended, for a site
+/// whose kind and outcome are not a plain refusal (a venue that cancelled the resting order).
+pub fn post_only_refused_text(message: &str) -> String {
+    let message = message.trim_end().trim_end_matches('.');
+    format!("{message}: {POST_ONLY_REFUSED}")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[cfg_attr(any(test, feature = "test-support"), derive(serde::Deserialize))]
 #[serde(rename_all = "camelCase")]
@@ -87,10 +111,36 @@ pub struct BuilderAuthorization {
     pub authorized_raw: Option<u32>,
 }
 
-/// Closed history failure classifications; no raw venue text enters this field.
+/// Closed failure classifications; no raw venue text enters this field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCause {
+    UnsupportedVenueRoute,
+    /// Native proof that a closing order has no position to reduce.
+    ReduceOnlyNoPosition,
+    /// Native proof of a post-only refusal or auto-cancel because it would match.
+    PostOnlyWouldTake,
+    /// The venue says the target order was already filled or cancelled, and this
+    /// write changed nothing: an expected refusal, never set on an Unknown outcome.
+    OrderGone,
+    /// The venue refused the signed transaction's sequence number (nonce) even after a
+    /// fresh resync, so it was not accepted: an expected refusal, never on an Unknown.
+    /// A tag on an ordinary refusal, not `classify::Verdict::NonceRefused` (NotSent, no resend).
+    StaleNonce,
+    /// Refused before entry: an earlier order on the symbol waits for a fresh orders read,
+    /// after which the same order may be sent. Nothing went out.
+    OrderFenced,
+    /// The Phemex trading table is full. The refused write was never dispatched.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    PhemexTradingCapacity,
+    ProtectiveAmendRefused,
+    #[serde(rename = "WRITE_HTTP_4XX")]
+    WriteHttp4xx,
+    #[serde(rename = "WRITE_HTTP_5XX")]
+    WriteHttp5xx,
+    WriteTimeout,
+    WriteDecodeUnproven,
+    WriteInterrupted,
     HistoryRateLimited,
     HistoryAuthInvalid,
     HistoryAuthPermission,
@@ -103,6 +153,36 @@ pub enum ErrorCause {
     HistoryWindowMismatch,
     HistoryNetwork,
     HistoryTimeout,
+}
+
+impl ErrorCause {
+    pub fn unproven_write_http(status: u16) -> Option<Self> {
+        match status {
+            400..=499 => Some(Self::WriteHttp4xx),
+            500..=599 => Some(Self::WriteHttp5xx),
+            _ => None,
+        }
+    }
+
+    pub fn interrupted_write(kind: ErrorKind) -> Self {
+        match kind {
+            ErrorKind::Timeout => Self::WriteTimeout,
+            ErrorKind::Internal => Self::WriteDecodeUnproven,
+            _ => Self::WriteInterrupted,
+        }
+    }
+
+    pub fn order_refusal_str(self) -> Option<&'static str> {
+        match self {
+            Self::ReduceOnlyNoPosition => Some("REDUCE_ONLY_NO_POSITION"),
+            Self::PostOnlyWouldTake => Some("POST_ONLY_WOULD_TAKE"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn expected_refusal(self) -> bool {
+        matches!(self, Self::OrderGone | Self::StaleNonce) || self.order_refusal_str().is_some()
+    }
 }
 
 /// Closed native row schemas; never includes a symbol, identity or response text.
@@ -554,13 +634,16 @@ impl AsRef<str> for VenueMessage {
 #[cfg(feature = "bingx-write-diagnostics")]
 impl fmt::Display for VenueMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(not(target_arch = "wasm32"))]
+        return fmt::Display::fmt(&crate::diagnostic::scrub(&self.0.text), f);
+        #[cfg(target_arch = "wasm32")]
         fmt::Display::fmt(&self.0.text, f)
     }
 }
 #[cfg(feature = "bingx-write-diagnostics")]
 impl fmt::Debug for VenueMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.0.text, f)
+        f.write_str("VenueMessage { .. }")
     }
 }
 #[cfg(feature = "bingx-write-diagnostics")]
@@ -587,12 +670,16 @@ impl From<Box<str>> for VenueMessage {
 #[cfg(not(feature = "bingx-write-diagnostics"))]
 pub type VenueMessage = Box<str>;
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VenueError {
     #[cfg(feature = "bingx-write-diagnostics")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bingx_write_shape: Option<bingx_write_shape::BingxWriteShape>,
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        serde(serialize_with = "crate::diagnostic::serialize_text")
+    )]
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<ErrorKind>,
@@ -607,6 +694,10 @@ pub struct VenueError {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub history_decode: Option<HistoryDecode>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        serde(serialize_with = "crate::diagnostic::serialize_optional_text")
+    )]
     pub venue_message: Option<VenueMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<f64>,
@@ -620,10 +711,113 @@ pub struct VenueError {
     /// A stop or take-profit edit whose replacement was refused after its cancel landed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protection: Option<Protection>,
+    /// The closed shape of the order a failed amend targeted, for diagnostics only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amend_target: Option<AmendTarget>,
     /// A command's fallback whose words describe its outcome better than its first
     /// failed leg, without claiming `protection` (a put-back of unknown outcome).
     #[serde(skip)]
     pub presents: bool,
+}
+
+impl std::fmt::Debug for VenueError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VenueError { .. }")
+    }
+}
+
+/// Closed facts about an amended order: no symbol, price or size.
+// Packed into one byte so the option fits VenueError's spare padding byte.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct AmendTarget(std::num::NonZeroU8);
+
+impl AmendTarget {
+    pub fn new(
+        order_type: crate::model::OrderType,
+        reduce_only: bool,
+        market: MarketClass,
+    ) -> Self {
+        use crate::model::OrderType as T;
+        let order_type = match order_type {
+            T::Market => 0,
+            T::Limit => 1,
+            T::Conditional => 2,
+            T::StopLoss => 3,
+            T::TakeProfit => 4,
+            T::TrailingStopLoss => 5,
+        };
+        let market = match market {
+            MarketClass::Perp => 0,
+            MarketClass::BuilderPerp => 1,
+            MarketClass::Spot => 2,
+        };
+        // Bit 0 marks presence; bits 1..=3, 4 and 5..=6 hold the closed facts.
+        Self(
+            std::num::NonZeroU8::MIN
+                | ((market << 5) | (u8::from(reduce_only) << 4) | (order_type << 1)),
+        )
+    }
+
+    pub fn order_type(self) -> crate::model::OrderType {
+        use crate::model::OrderType as T;
+        match self.0.get() >> 1 & 0x07 {
+            0 => T::Market,
+            1 => T::Limit,
+            2 => T::Conditional,
+            3 => T::StopLoss,
+            4 => T::TakeProfit,
+            _ => T::TrailingStopLoss,
+        }
+    }
+
+    pub fn reduce_only(self) -> bool {
+        self.0.get() & 0x10 != 0
+    }
+
+    pub fn market(self) -> MarketClass {
+        match self.0.get() >> 5 & 0x03 {
+            0 => MarketClass::Perp,
+            1 => MarketClass::BuilderPerp,
+            _ => MarketClass::Spot,
+        }
+    }
+}
+
+impl std::fmt::Debug for AmendTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AmendTarget")
+            .field("order_type", &self.order_type())
+            .field("reduce_only", &self.reduce_only())
+            .field("market", &self.market())
+            .finish()
+    }
+}
+
+impl Serialize for AmendTarget {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Fields {
+            order_type: crate::model::OrderType,
+            reduce_only: bool,
+            market: MarketClass,
+        }
+        Fields {
+            order_type: self.order_type(),
+            reduce_only: self.reduce_only(),
+            market: self.market(),
+        }
+        .serialize(serializer)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MarketClass {
+    Perp,
+    /// A perp listed by a builder-deployed DEX (Hyperliquid HIP-3).
+    BuilderPerp,
+    Spot,
 }
 
 /// What a refused protective replacement left the position with.
@@ -638,6 +832,46 @@ pub enum Protection {
 }
 
 impl VenueError {
+    pub(crate) fn unsent_without_effects(&self) -> bool {
+        self.outcome == Some(Outcome::NotSent)
+            && self.protection.is_none()
+            && self.partial.as_ref().is_none_or(|partial| {
+                partial.order_ids.is_empty()
+                    && partial.total.is_none()
+                    && partial.failed_index.is_none()
+            })
+            && self.elements.as_ref().is_none_or(|elements| {
+                elements.0.iter().all(|element| match &element.result {
+                    crate::write_plan::ElementResult::NotSent { error } => error
+                        .as_ref()
+                        .is_none_or(|error| error.unsent_without_effects()),
+                    _ => false,
+                })
+            })
+    }
+
+    pub(crate) fn clear_unsafe_protective_refusal(&mut self) {
+        if self.cause_code == Some(ErrorCause::ProtectiveAmendRefused)
+            && !self.unsent_without_effects()
+        {
+            self.cause_code = None;
+        }
+    }
+
+    pub fn unsupported_venue_route() -> Self {
+        Self::new("this venue route is unsupported by the Tealstreet relay. Change account routing or reconnect after the route is supported.")
+            .kind(ErrorKind::Unsupported)
+            .cause_code(ErrorCause::UnsupportedVenueRoute)
+    }
+
+    pub(crate) fn http_failure(message: &str, kind: ErrorKind) -> Self {
+        if message == UNSUPPORTED_VENUE_ROUTE_FAILURE {
+            Self::unsupported_venue_route()
+        } else {
+            Self::new(message).kind(kind)
+        }
+    }
+
     pub fn new(message: impl Into<String>) -> Self {
         Self::from_message(message.into())
     }
@@ -676,6 +910,11 @@ impl VenueError {
         self
     }
 
+    pub fn amend_target(mut self, target: AmendTarget) -> Self {
+        self.amend_target = Some(target);
+        self
+    }
+
     #[cfg(feature = "history-row-diagnostics")]
     pub fn history_decode(mut self, schema: HistorySchema, reason: HistoryDecodeReason) -> Self {
         self.kind = Some(ErrorKind::Internal);
@@ -687,6 +926,46 @@ impl VenueError {
     pub fn venue_message(mut self, message: impl Into<String>) -> Self {
         self.venue_message = Some(VenueMessage::from(message.into()));
         self
+    }
+
+    /// A reduce-only order the venue refused, at send or by cancelling it after
+    /// acceptance. Every venue uses this one text so both read the same;
+    /// the venue's own words stay in `venue_message`.
+    pub fn reduce_only_refused(venue_text: impl Into<String>) -> Self {
+        Self::new(REDUCE_ONLY_REFUSED)
+            .kind(ErrorKind::Rejected)
+            .outcome(Outcome::Rejected)
+            .venue_message(venue_text)
+    }
+
+    /// The same refusal arriving as a cancel whose own status names it (Lighter
+    /// `canceled-reduce-only`); a cancel that names no cause must not use this.
+    pub fn reduce_only_cancelled(
+        venue: &str,
+        side: crate::model::OrderSide,
+        symbol: &str,
+        venue_text: impl Into<String>,
+    ) -> Self {
+        let side = match side {
+            crate::model::OrderSide::Buy => "buy",
+            crate::model::OrderSide::Sell => "sell",
+        };
+        let mut error = Self::reduce_only_refused(venue_text);
+        error.message =
+            format!("{venue} cancelled the {side} {symbol} order: {REDUCE_ONLY_REFUSED}");
+        error
+    }
+
+    /// A post-only order the venue refused at send, or cancelled after acceptance, because it
+    /// would have taken liquidity. `message` is the text this refusal always read, kept as the
+    /// prefix (less a closing full stop) so existing readers still match it;
+    /// [`POST_ONLY_REFUSED`] ends it.
+    pub fn post_only_refused(message: impl Into<String>, venue_text: impl Into<String>) -> Self {
+        Self::new(post_only_refused_text(&message.into()))
+            .kind(ErrorKind::Rejected)
+            .outcome(Outcome::Rejected)
+            .cause_code(ErrorCause::PostOnlyWouldTake)
+            .venue_message(venue_text)
     }
 
     /// A non-finite delay is dropped rather than serialized as `null`.
@@ -779,14 +1058,14 @@ impl fmt::Display for crate::request_context::Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use crate::request_context::Error;
         f.write_str(match self {
-            Error::Invalid => "Invalid request context",
-            Error::Capacity => "Engine request capacity reached",
+            Error::Invalid => "This request couldn’t be prepared",
+            Error::Capacity => "The account’s request queue is full. Try again shortly.",
             Error::Duplicate => "Request is already in flight",
-            Error::State => "Request is not in a sendable state",
-            Error::TimedOut => "Request context timed out",
-            Error::Stale => "Request context is stale",
-            Error::Revoked => "Request context was revoked",
-            Error::RetryForbidden => "Request may not be retried",
+            Error::State => "This request isn’t ready to send",
+            Error::TimedOut => "This request timed out",
+            Error::Stale => "This request is out of date",
+            Error::Revoked => "This request was interrupted",
+            Error::RetryForbidden => "This request can’t be sent again",
         })
     }
 }
@@ -903,20 +1182,220 @@ impl VenueError {
 
 impl fmt::Display for VenueError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(not(target_arch = "wasm32"))]
+        return f.write_str(&crate::diagnostic::scrub(&self.message));
+        #[cfg(target_arch = "wasm32")]
         f.write_str(&self.message)
     }
 }
 
 impl std::error::Error for VenueError {}
 
+/// The action sentences this SDK (and its callers' retained copy) ends user text
+/// with. Only these are actions: any other venue text is detail and is kept.
+const GUIDANCE_ACTIONS: &[&str] = &[
+    "Check your open orders before trying again",
+    "Check your open orders before adding protection",
+    "Check your open orders and position before adding protection",
+    "Check your open orders before adding another stop",
+    "Check your open orders before cancelling all orders",
+    "Check your open orders before placing or editing orders",
+    "Check your open orders before placing a replacement",
+    "Check your open orders before making another change",
+    "Check your open orders before editing it",
+    "Check your open orders before editing again",
+    "Check your open orders before restarting it",
+    "Check your open orders before restarting them",
+    "Check your open orders before restarting automated orders",
+    "Check your open orders before starting it again",
+    "Check your open orders before using a new order ID",
+    "Check your open orders for a second stop",
+    "Check your open orders for a duplicate",
+    "Check your open orders and positions before trying again",
+    "Check your open orders and positions for fills",
+    "Check your open orders and positions",
+    "Check your open orders",
+    "Check your orders and positions before trying again",
+    "Check your orders",
+    "Check Open Orders and Positions before trying again",
+    "Check Open Orders before retrying",
+    "Check Open Orders",
+    "Check it before stopping it again",
+    "Check your leverage before trying again",
+    "Check your position mode before trying again",
+    "Check the setting before trying again",
+];
+
+fn is_guidance(sentence: &str) -> bool {
+    let sentence = sentence.trim().trim_end_matches('.');
+    GUIDANCE_ACTIONS.iter().any(|action| {
+        sentence.len() == action.len()
+            && sentence.get(1..) == action.get(1..)
+            && sentence[..1].eq_ignore_ascii_case(&action[..1])
+    })
+}
+
+/// Splits one of our trailing action sentences off user text. Anything else,
+/// including venue text that starts with "Check", is returned whole.
+pub fn split_action(text: &str) -> (&str, Option<&str>) {
+    let text = text.trim();
+    if is_guidance(text) {
+        return ("", Some(text));
+    }
+    let mut from = text.len();
+    while let Some(at) = text[..from].rfind(". ") {
+        if is_guidance(&text[at + 2..]) {
+            return (&text[..at], Some(&text[at + 2..]));
+        }
+        from = at;
+    }
+    (text, None)
+}
+
+/// One action for a composed text: protection advice wins, then the earliest.
+fn pick_action<'a>(actions: impl IntoIterator<Item = Option<&'a str>>) -> Option<&'a str> {
+    let actions: Vec<&str> = actions.into_iter().flatten().collect();
+    actions
+        .iter()
+        .find(|action| action.contains("protection"))
+        .or(actions.first())
+        .copied()
+}
+
+fn finish(body: &str, action: Option<&str>) -> String {
+    let body = body.trim().trim_end_matches(['.', ';', ':', ' ']);
+    let Some(action) = action else {
+        return body.to_owned();
+    };
+    let mut action = action.trim().trim_end_matches('.').to_owned();
+    if let Some(first) = action.get(..1) {
+        action.replace_range(..1, &first.to_uppercase());
+    }
+    if body.is_empty() {
+        format!("{action}.")
+    } else {
+        format!("{body}. {action}.")
+    }
+}
+
+/// Adds native `detail` after what happened. A composed text keeps one action
+/// sentence, last; joining after an action would read "…again.: detail".
+pub fn with_detail(text: &str, detail: &str) -> String {
+    let (what, text_action) = split_action(text);
+    let (detail, detail_action) = split_action(detail);
+    if text_action.is_none() && detail_action.is_none() {
+        // No action to keep last: the detail stays verbatim.
+        return if detail.trim().is_empty() {
+            text.to_owned()
+        } else {
+            format!("{}: {}", text.trim_end_matches('.'), detail.trim())
+        };
+    }
+    let detail = detail.trim().trim_end_matches('.');
+    let what = what.trim_end_matches('.');
+    let body = if detail.is_empty() {
+        what.to_owned()
+    } else {
+        format!("{what}: {detail}")
+    };
+    finish(&body, pick_action([text_action, detail_action]))
+}
+
+/// A declined replacement whose put-back of the original is unconfirmed: the
+/// decline is fact, only the restore is uncertain, and one action comes last.
+pub fn restore_unconfirmed_text(declined: &str, unknown: &str, detail: &str) -> String {
+    let (declined, declined_action) = split_action(declined);
+    let (_, unknown_action) = split_action(unknown);
+    let (detail, detail_action) = split_action(detail);
+    let detail = detail.trim().trim_end_matches('.');
+    let declined = declined.trim_end_matches('.');
+    let body = if detail.is_empty() {
+        format!("{declined}; restoring the original wasn’t confirmed")
+    } else {
+        format!("{declined}; restoring the original wasn’t confirmed: {detail}")
+    };
+    finish(
+        &body,
+        pick_action([unknown_action, declined_action, detail_action]),
+    )
+}
+
+/// Whether `message` says what `text` says, ends with exactly one action (a
+/// protection action may outrank `text`'s) and has no ".;" or ".:" join.
+pub fn carries_guidance(message: &str, text: &str) -> bool {
+    let (body, action) = split_action(text);
+    let body = body.trim_end_matches('.');
+    let lower = message.to_lowercase();
+    let actions = lower.matches("check your open orders").count()
+        + lower.matches("check open orders").count()
+        + lower
+            .matches("check the setting before trying again")
+            .count();
+    message.contains(body)
+        && !message.contains(".;")
+        && !message.contains(".:")
+        && (action.is_none() || (split_action(message).1.is_some() && actions == 1))
+}
+
+/// Appends a venue's terminal note to the presented message. A part the message
+/// already carries is not repeated, and the result keeps one action, last.
+pub fn join_note(message: &str, note: &str) -> String {
+    let (body, message_action) = split_action(message);
+    let body = body.trim_end_matches('.');
+    let present: Vec<&str> = body
+        .split("; ")
+        .map(|part| part.trim_end_matches('.'))
+        .collect();
+    let mut actions = vec![message_action];
+    let mut added: Vec<&str> = Vec::new();
+    for part in note.split("; ") {
+        let (part, action) = split_action(part);
+        actions.push(action);
+        let part = part.trim().trim_end_matches('.');
+        if part.is_empty()
+            || present.contains(&part)
+            || body.ends_with(part)
+            || added.contains(&part)
+        {
+            continue;
+        }
+        added.push(part);
+    }
+    let body = if added.is_empty() {
+        body.to_owned()
+    } else if body.is_empty() {
+        added.join("; ")
+    } else {
+        format!("{body}; {}", added.join("; "))
+    };
+    match pick_action(actions) {
+        Some(action) => finish(&body, Some(action)),
+        None if added.is_empty() => message.to_owned(),
+        None => body,
+    }
+}
+
 /// What a non-stop order's edit cost: its cancel landed and nothing replaced it.
 pub fn order_gone_text(symbol: &str, unknown: bool) -> String {
+    order_ended_text(symbol, CANCELLED, unknown)
+}
+
+/// The same when the cancel found the order already terminal: the venue cannot
+/// say whether it filled or was cancelled, so neither is claimed.
+pub fn order_closed_text(symbol: &str, unknown: bool) -> String {
+    order_ended_text(symbol, ALREADY_CLOSED, unknown)
+}
+
+const CANCELLED: &str = "was cancelled";
+const ALREADY_CLOSED: &str = "was already closed (filled or cancelled)";
+
+fn order_ended_text(symbol: &str, ended: &str, unknown: bool) -> String {
     if unknown {
         format!(
-            "Your {symbol} order may be gone: it was canceled and its replacement's outcome is unknown. Check Open Orders"
+            "Your {symbol} order {ended}, but its replacement wasn’t confirmed. Check your open orders before trying again."
         )
     } else {
-        format!("Your {symbol} order is gone: it was canceled and its replacement refused")
+        format!("Your {symbol} order {ended} and its replacement was declined")
     }
 }
 
@@ -926,6 +1405,26 @@ pub fn stop_gone_text(
     symbol: &str,
     side: crate::model::OrderSide,
     kind: crate::model::OrderType,
+    unknown: bool,
+) -> String {
+    stop_ended_text(symbol, side, kind, CANCELLED, unknown)
+}
+
+/// The same when the cancel found the stop already terminal (see `order_closed_text`).
+pub fn stop_closed_text(
+    symbol: &str,
+    side: crate::model::OrderSide,
+    kind: crate::model::OrderType,
+    unknown: bool,
+) -> String {
+    stop_ended_text(symbol, side, kind, ALREADY_CLOSED, unknown)
+}
+
+fn stop_ended_text(
+    symbol: &str,
+    side: crate::model::OrderSide,
+    kind: crate::model::OrderType,
+    ended: &str,
     unknown: bool,
 ) -> String {
     use crate::model::{OrderSide, OrderType};
@@ -940,18 +1439,137 @@ pub fn stop_gone_text(
     };
     if unknown {
         format!(
-            "Your {symbol} {position} position may have no {order}: the old {order} was canceled and its replacement's outcome is unknown. Check Open Orders"
+            "Your {symbol} {position} position’s {order} {ended}, but its replacement wasn’t confirmed. Check your open orders before adding protection."
         )
     } else {
         format!(
-            "Your {symbol} {position} position has no {order}: the old {order} was canceled and its replacement refused"
+            "Your {symbol} {position} position has no {order}: the previous {order} {ended} and its replacement was declined"
         )
     }
 }
 
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn amend_target_round_trips_every_order_type_reduce_only_and_market() {
+        use crate::model::OrderType as T;
+        for (order_type, order_type_json) in [
+            (T::Market, "market"),
+            (T::Limit, "limit"),
+            (T::Conditional, "conditional"),
+            (T::StopLoss, "stop_market"),
+            (T::TakeProfit, "take_profit_market"),
+            (T::TrailingStopLoss, "trailing_stop_market"),
+        ] {
+            for reduce_only in [false, true] {
+                for (market, market_json) in [
+                    (MarketClass::Perp, "perp"),
+                    (MarketClass::BuilderPerp, "builderPerp"),
+                    (MarketClass::Spot, "spot"),
+                ] {
+                    let target = AmendTarget::new(order_type, reduce_only, market);
+                    assert_eq!(
+                        (target.order_type(), target.reduce_only(), target.market()),
+                        (order_type, reduce_only, market)
+                    );
+                    assert_eq!(
+                        serde_json::to_string(&target).unwrap(),
+                        format!(
+                            r#"{{"orderType":"{order_type_json}","reduceOnly":{reduce_only},"market":"{market_json}"}}"#
+                        )
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn amend_target_serializes_named_facts_and_keeps_one_byte_option() {
+        let error = VenueError::new("x").amend_target(AmendTarget::new(
+            crate::model::OrderType::StopLoss,
+            true,
+            MarketClass::BuilderPerp,
+        ));
+        assert_eq!(
+            serde_json::to_value(&error).unwrap()["amendTarget"],
+            serde_json::json!({"orderType": "stop_market", "reduceOnly": true, "market": "builderPerp"})
+        );
+        assert_eq!(std::mem::size_of::<Option<AmendTarget>>(), 1);
+    }
+
+    /// A settings write's detail goes before its one action, as for orders (ECJ).
+    #[test]
+    fn settings_actions_stay_last() {
+        for (what, action) in [
+            ("leverage", "Check your leverage before trying again."),
+            (
+                "position mode",
+                "Check your position mode before trying again.",
+            ),
+        ] {
+            let text = format!("We couldn’t confirm this {what} change. {action}");
+            assert_eq!(
+                join_note(&text, &format!("{text}; 2 orders were placed")),
+                format!("We couldn’t confirm this {what} change; 2 orders were placed. {action}")
+            );
+        }
+    }
+
+    #[test]
+    fn reduce_only_refused_is_a_definitive_rejection_keeping_the_venue_words() {
+        let error = VenueError::reduce_only_refused("ReduceOnly Order is rejected.");
+        assert_eq!(error.message, REDUCE_ONLY_REFUSED);
+        assert_eq!(error.kind, Some(ErrorKind::Rejected));
+        assert_eq!(error.outcome, Some(Outcome::Rejected));
+        assert_eq!(
+            error.venue_message.as_deref(),
+            Some("ReduceOnly Order is rejected.")
+        );
+    }
+
+    #[test]
+    fn a_reduce_only_cancel_reads_as_the_same_refusal_naming_the_order() {
+        let error = VenueError::reduce_only_cancelled(
+            "Lighter",
+            crate::model::OrderSide::Sell,
+            "BTCUSDT",
+            "canceled-reduce-only",
+        );
+        assert_eq!(
+            error.message,
+            format!("Lighter cancelled the sell BTCUSDT order: {REDUCE_ONLY_REFUSED}")
+        );
+        assert_eq!(
+            (error.kind, error.outcome),
+            (Some(ErrorKind::Rejected), Some(Outcome::Rejected))
+        );
+    }
+
+    #[test]
+    fn a_post_only_refusal_keeps_its_old_text_and_ends_with_the_reason() {
+        let error = VenueError::post_only_refused(
+            "Paradex order rejected: POST_ONLY_WOULD_CROSS",
+            "POST_ONLY_WOULD_CROSS",
+        );
+        assert_eq!(
+            error.message,
+            format!("Paradex order rejected: POST_ONLY_WOULD_CROSS: {POST_ONLY_REFUSED}")
+        );
+        assert!(error.message.ends_with(POST_ONLY_REFUSED));
+        assert_eq!(
+            (error.kind, error.outcome),
+            (Some(ErrorKind::Rejected), Some(Outcome::Rejected))
+        );
+        assert_eq!(
+            error.venue_message.as_deref(),
+            Some("POST_ONLY_WOULD_CROSS")
+        );
+        let sentence = VenueError::post_only_refused("Not placed.", "canceled-post-only");
+        assert_eq!(sentence.message, format!("Not placed: {POST_ONLY_REFUSED}"));
+    }
 
     /// Venue refusals naming the key's IP whitelist, as the venues word them.
     const NAMED: [&str; 9] = [
@@ -1118,7 +1736,7 @@ mod tests {
     fn request_context_refusals_are_typed_not_sent_failures() {
         use crate::request_context::Error;
         let error = Error::TimedOut.venue_error();
-        assert_eq!(error.message, "Request context timed out");
+        assert_eq!(error.message, "This request timed out");
         assert_eq!(error.kind, Some(ErrorKind::Timeout));
         assert_eq!(error.outcome, Some(Outcome::NotSent));
         for (reason, kind) in [
@@ -1189,9 +1807,29 @@ mod tests {
     fn a_vanished_order_names_its_symbol() {
         assert_eq!(
             super::order_gone_text("BTCUSDT", false),
-            "Your BTCUSDT order is gone: it was canceled and its replacement refused"
+            "Your BTCUSDT order was cancelled and its replacement was declined"
         );
-        assert!(super::order_gone_text("ETHUSDT", true).contains("Your ETHUSDT order may be gone"));
+        assert!(
+            super::order_gone_text("ETHUSDT", true)
+                .contains("Your ETHUSDT order was cancelled, but its replacement wasn’t confirmed")
+        );
+    }
+
+    #[test]
+    fn an_already_closed_order_or_stop_claims_neither_fill_nor_cancel() {
+        use crate::model::{OrderSide, OrderType};
+        assert_eq!(
+            super::order_closed_text("BTCUSDT", false),
+            "Your BTCUSDT order was already closed (filled or cancelled) and its replacement was declined"
+        );
+        assert_eq!(
+            super::stop_closed_text("BTCUSDT", OrderSide::Sell, OrderType::StopLoss, false),
+            "Your BTCUSDT long position has no stop: the previous stop was already closed (filled or cancelled) and its replacement was declined"
+        );
+        assert!(
+            super::stop_closed_text("ETHUSDT", OrderSide::Buy, OrderType::TakeProfit, true)
+                .starts_with("Your ETHUSDT short position’s take profit was already closed (filled or cancelled), but its replacement wasn’t confirmed")
+        );
     }
 
     #[test]
@@ -1199,11 +1837,11 @@ mod tests {
         use crate::model::{OrderSide, OrderType};
         assert_eq!(
             super::stop_gone_text("BTCUSDT", OrderSide::Sell, OrderType::StopLoss, false),
-            "Your BTCUSDT long position has no stop: the old stop was canceled and its replacement refused"
+            "Your BTCUSDT long position has no stop: the previous stop was cancelled and its replacement was declined"
         );
         assert!(
             super::stop_gone_text("ETHUSDT", OrderSide::Buy, OrderType::TakeProfit, true)
-                .starts_with("Your ETHUSDT short position may have no take profit")
+                .starts_with("Your ETHUSDT short position’s take profit was cancelled, but its replacement wasn’t confirmed")
         );
     }
 }
@@ -1222,7 +1860,7 @@ mod venue_message_tests {
             serde_json::to_string(&message).unwrap(),
             r#""fixture venue message""#
         );
-        assert_eq!(format!("{message:?}"), r#""fixture venue message""#);
+        assert_eq!(format!("{message:?}"), "VenueMessage { .. }");
         assert_eq!(message.clone().into_string(), "fixture venue message");
         assert_eq!(
             std::mem::size_of::<Option<VenueMessage>>(),
@@ -1230,5 +1868,201 @@ mod venue_message_tests {
         );
         #[cfg(target_pointer_width = "64")]
         assert!(std::mem::size_of::<(Box<()>, VenueError)>() < 128);
+    }
+}
+
+#[cfg(test)]
+mod gone_detail_tests {
+    use super::*;
+
+    #[test]
+    fn setting_guidance_requires_exactly_one_action() {
+        let setting = "We couldn’t confirm this change. Check the setting before trying again.";
+        assert!(carries_guidance(setting, setting));
+        assert!(carries_guidance(&with_detail(setting, "HTTP 502"), setting));
+        for action in [
+            "Check the setting before trying again.",
+            "Check your open orders before trying again.",
+            "Check Open Orders before retrying.",
+        ] {
+            assert!(!carries_guidance(&format!("{setting} {action}"), setting));
+        }
+        let order = "We couldn’t confirm this change. Check your open orders before trying again.";
+        assert!(carries_guidance(order, order));
+        assert!(!carries_guidance(&format!("{order} {order}"), order));
+    }
+
+    fn actions(text: &str) -> usize {
+        let lower = text.to_lowercase();
+        lower.matches("check your open orders").count() + lower.matches("check open orders").count()
+    }
+
+    /// Every composer, over the gone texts all venues share and the engine's own
+    /// guided and unguided messages: no ".;" or ".:", and at most one action.
+    #[test]
+    fn composed_user_text_keeps_one_action_and_clean_joins() {
+        use crate::model::{OrderSide, OrderType};
+        let mut texts = vec![
+            String::new(),
+            "No reply arrived".into(),
+            "lost write response.".into(),
+            "We couldn’t confirm this change. Check your open orders before trying again.".into(),
+            "The exchange reply didn’t confirm this change. Check your open orders before trying again.".into(),
+            "Too many new orders. check Open Orders before retrying".into(),
+        ];
+        for unknown in [true, false] {
+            texts.push(order_gone_text("BTCUSDT", unknown));
+            texts.push(order_closed_text("BTCUSDT", unknown));
+            for kind in [OrderType::StopLoss, OrderType::TakeProfit] {
+                texts.push(stop_gone_text("BTCUSDT", OrderSide::Sell, kind, unknown));
+                texts.push(stop_closed_text("BTCUSDT", OrderSide::Sell, kind, unknown));
+            }
+        }
+        for a in &texts {
+            for b in &texts {
+                let composed = [
+                    with_detail(a, b),
+                    join_note(a, b),
+                    restore_unconfirmed_text(&order_gone_text("BTCUSDT", false), a, b),
+                ];
+                for text in composed {
+                    assert!(
+                        !text.contains(".;") && !text.contains(".:"),
+                        "{a:?} + {b:?}: {text}"
+                    );
+                    assert!(actions(&text) <= 1, "{a:?} + {b:?}: {text}");
+                    if actions(a) + actions(b) > 0 && !text.contains("restoring") {
+                        assert_eq!(actions(&text), 1, "{a:?} + {b:?}: {text}");
+                    }
+                }
+            }
+        }
+        // Venue text that merely starts with "Check" is detail, never dropped.
+        for detail in [
+            "check sum mismatch",
+            "Check failed: insufficient margin",
+            "Leverage too high. Check your leverage settings",
+        ] {
+            for text in [
+                with_detail(&order_gone_text("BTCUSDT", true), detail),
+                join_note(&order_gone_text("BTCUSDT", true), detail),
+                join_note(detail, &order_gone_text("BTCUSDT", true)),
+                restore_unconfirmed_text(
+                    &order_gone_text("BTCUSDT", false),
+                    &order_gone_text("BTCUSDT", true),
+                    detail,
+                ),
+            ] {
+                assert!(
+                    text.contains(detail.trim_end_matches('.')),
+                    "{detail}: {text}"
+                );
+                assert_eq!(actions(&text), 1, "{detail}: {text}");
+            }
+        }
+        // Deterministic fuzz: venue-like detail built from non-guidance fragments
+        // (some start with "Check") survives every composer verbatim.
+        let fragments = [
+            "Check failed",
+            "check sum mismatch",
+            "Check your leverage settings",
+            "check the margin mode",
+            "Margin is insufficient",
+            "HTTP 502",
+            "order 12",
+            "Checking position",
+            "check",
+            "Check",
+            "Leverage too high",
+        ];
+        let separators = [". ", ": ", "; ", " ", ", "];
+        let mut seed: u64 = 0x5eed;
+        let mut next = |n: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..20_000 {
+            let mut detail = fragments[next(fragments.len())].to_owned();
+            for _ in 0..next(3) {
+                detail.push_str(separators[next(separators.len())]);
+                detail.push_str(fragments[next(fragments.len())]);
+            }
+            if next(2) == 0 {
+                detail.push('.');
+            }
+            let kept = detail.trim_end_matches('.');
+            let base = [
+                order_gone_text("BTCUSDT", true),
+                stop_gone_text("BTCUSDT", OrderSide::Buy, OrderType::TakeProfit, true),
+            ][next(2)]
+            .clone();
+            let composed = [
+                (with_detail(&base, &detail), false),
+                (join_note(&base, &detail), true),
+                (
+                    restore_unconfirmed_text(&order_gone_text("BTCUSDT", false), &base, &detail),
+                    false,
+                ),
+            ];
+            for (text, parts) in composed {
+                // The note join folds a repeated identical part; every distinct part stays.
+                if parts {
+                    for part in kept.split("; ") {
+                        assert!(
+                            text.contains(part.trim_end_matches('.')),
+                            "{detail:?}: {text}"
+                        );
+                    }
+                } else {
+                    assert!(text.contains(kept), "{detail:?}: {text}");
+                }
+                assert_eq!(actions(&text), 1, "{detail:?}: {text}");
+                assert!(
+                    !text.contains(".;") && !text.contains(".:"),
+                    "{detail:?}: {text}"
+                );
+            }
+        }
+        let stop = stop_gone_text("BTCUSDT", OrderSide::Sell, OrderType::StopLoss, true);
+        let guided = "We couldn’t confirm this change. Check your open orders before trying again.";
+        assert!(with_detail(&stop, guided).ends_with("before adding protection."));
+        assert!(join_note(guided, &stop).ends_with("before adding protection."));
+    }
+
+    #[test]
+    fn detail_sits_before_the_action_and_never_after_its_full_stop() {
+        let unknown = order_gone_text("BTCUSDT", true);
+        assert_eq!(
+            with_detail(&unknown, "HTTP 502."),
+            "Your BTCUSDT order was cancelled, but its replacement wasn’t confirmed: HTTP 502. Check your open orders before trying again."
+        );
+        let declined = order_gone_text("BTCUSDT", false);
+        assert_eq!(
+            with_detail(&declined, "insufficient margin"),
+            "Your BTCUSDT order was cancelled and its replacement was declined: insufficient margin"
+        );
+        assert_eq!(
+            restore_unconfirmed_text(
+                &with_detail(&declined, "insufficient margin"),
+                &unknown,
+                "timeout"
+            ),
+            "Your BTCUSDT order was cancelled and its replacement was declined: insufficient margin; restoring the original wasn’t confirmed: timeout. Check your open orders before trying again."
+        );
+        for text in [&unknown, &declined] {
+            assert!(!with_detail(text, "x").contains(".:"));
+        }
+        let guided = "We couldn’t confirm this change. Check your open orders before trying again.";
+        assert_eq!(
+            with_detail(&unknown, guided)
+                .matches("Check your open orders")
+                .count(),
+            1
+        );
+        let restored = restore_unconfirmed_text(&declined, &unknown, guided);
+        assert_eq!(restored.matches("Check your open orders").count(), 1);
+        assert!(restored.ends_with(guided), "{restored}");
     }
 }

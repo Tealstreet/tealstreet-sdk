@@ -1,4 +1,3 @@
-import { bingxWriteShapeFromError } from '@tealstreet/safe-cex-wasm/host';
 import type { CommandProgress } from '@tealstreet/safe-cex-wasm/host';
 import type { SerializedCommandError } from '../commandOutcome';
 import type { Exchange } from '../exchanges/base';
@@ -7,6 +6,7 @@ import type { StoreWorkerCommandProgress, StoreWorkerPayload } from './StoreWork
 import type { TwapOwner, TwapWorkerContext } from './twap/TwapOwner';
 
 import { onTunnelLaneFallback, tunnelLanePort } from '@tealstreet/http-over-websocket/src/tunnelEndpoints';
+import { bingxWriteShapeFromError } from '@tealstreet/safe-cex-wasm/host';
 import { classifiedError, exchangeErrorTags, historyErrorDiagnostics, isErrorReported } from '../commandOutcome';
 import { WORKER_WRITE_METHODS, workerCallClientOrderIds } from '../exchanges/base';
 import { exchangeRegistry } from '../exchanges/registry';
@@ -100,7 +100,14 @@ const START_RETRY_DELAYS_MS = [10_000, 20_000, 40_000, 60_000];
 /** A request held for an exchange that does not exist yet, matching the engine's write refusal. */
 const BUFFERED_REQUEST_WAIT_MS = 30_000;
 
-const USER_STARTED_ALGORITHMS = new Set<StoreWorkerPayload['op']>(['chaser:start', 'twap:start', 'twap:resume']);
+// User-requested algorithm changes refuse visibly when they cannot be dispatched.
+const USER_ALGORITHM_REQUESTS = new Set<StoreWorkerPayload['op']>([
+  'chaser:start',
+  'chaser:amend',
+  'twap:start',
+  'twap:resume',
+  'twap:amend',
+]);
 
 export class ExchangeWorker {
   private readonly _exchangeName: ExchangeName;
@@ -129,6 +136,8 @@ export class ExchangeWorker {
   private _recoveryAttempted = false;
   private _recoveryTimer: ReturnType<typeof setTimeout> | null = null;
   private _startTimedOut = false;
+  private _routeHeld = false;
+  private _routeResumePending = false;
   private _startAnswer: string | undefined;
   private _startRetries = 0;
   /** Runs once, when a retried start finally brings the account up. */
@@ -138,6 +147,13 @@ export class ExchangeWorker {
   private readonly _pendingRequests = new Map<string, { payload: StoreWorkerPayload; generation: number }>();
   private _pendingFailureTimer: ReturnType<typeof setTimeout> | null = null;
   private _activeTickerSymbols: string[] = [];
+  /**
+   * Every open chain view's option window from `ui:state` (TEAL-429). Each message names
+   * one view, so replaying only the latest `ui:state` would drop the others: every new
+   * exchange (engine recovery, start-timeout retry) registers them all again, at
+   * construction and once recovery ends.
+   */
+  private readonly _optionInterest = new Map<string, string[]>();
   private _latestUiState: StoreWorkerPayload | null = null;
 
   private readonly _handlerClasses = [
@@ -354,6 +370,7 @@ export class ExchangeWorker {
     const startupToken = this._startupToken;
     const generation = ++this._generation;
     this._startTimedOut = false;
+    this._routeHeld = false;
     let startupTimeout: ReturnType<typeof setTimeout> | undefined;
     const cancelledPromise = new Promise<'cancelled'>((resolve) => {
       this._cancelStartup = () => {
@@ -391,6 +408,7 @@ export class ExchangeWorker {
         );
       }
       if (this._recoveryAttempted) this._exchange.setActiveTickerSymbols(this._activeTickerSymbols);
+      this._replayOptionInterest();
       this._mainDecodesFrames = this.forwardFrames(generation, true);
       // A recovered exchange keeps forwarding where main asked for this account's frames.
 
@@ -441,18 +459,7 @@ export class ExchangeWorker {
       }
       if (this._exchange?.isDisposed) return false;
 
-      // The engine's Rust algos run this account's chasers, TWAPs and CLI;
-      // start them before the buffered ops that drive them.
-      if (this._exchange instanceof RustEngineExchange) this._exchange.startAlgos(this._accountName);
-      this._flushBufferedMessages();
-      if (startupToken !== this._startupToken || this._exchange?.isDisposed) {
-        return false;
-      }
-
-      this.sendSnapshot();
-      if (this._exchange?.isDisposed) return false;
-      this._started = true;
-      return true;
+      return this._finishStartup(startupToken);
     } catch (e) {
       // Command fencing can retire the adapter before startup resolves or rejects.
       if (!this._twapOwnerCurrent()) {
@@ -472,6 +479,10 @@ export class ExchangeWorker {
         diagnosticConsole.warn(`Error starting exchange (disposed, suppressing): ${this._exchangeName}`, e);
         return false;
       }
+      this._routeHeld =
+        this._exchange instanceof RustEngineExchange &&
+        !this._exchange.isDisposed &&
+        classifiedError(e)?.causeCode === 'UNSUPPORTED_VENUE_ROUTE';
       const detail = e instanceof Error && e.message ? `: ${e.message}` : '';
       // "Error starting exchange" is the LOG MESSAGE, not `error.message`, so
       // nothing downstream can classify a startup failure from the error alone.
@@ -493,6 +504,49 @@ export class ExchangeWorker {
       if (startupToken === this._startupToken) {
         this._cancelStartup = null;
       }
+    }
+  }
+
+  private _finishStartup(startupToken: number): boolean {
+    if (startupToken !== this._startupToken || this._stopped || this._exchange?.isDisposed) return false;
+    if (this._exchange instanceof RustEngineExchange) this._exchange.startAlgos(this._accountName);
+    this._flushBufferedMessages();
+    if (startupToken !== this._startupToken || this._exchange?.isDisposed) return false;
+    this.sendSnapshot();
+    if (this._exchange?.isDisposed) return false;
+    this._started = true;
+    return true;
+  }
+
+  get isRouteHeld() {
+    return this._routeHeld;
+  }
+
+  private async _resumeHeldRoute() {
+    if (this._routeResumePending || !this._routeHeld || !this._exchange) return;
+    this._routeResumePending = true;
+    const token = this._startupToken;
+    try {
+      await this._exchange.start();
+      if (token !== this._startupToken || this._stopped) return;
+      if (!this._twapOwnerCurrent()) {
+        this.dispose();
+        return;
+      }
+      if (!this._finishStartup(token)) return;
+      this._routeHeld = false;
+      this._ctx.postMessage({ op: 'ws-reconnected' });
+      const succeeded = this.onStartRetrySucceeded;
+      this.onStartRetrySucceeded = undefined;
+      succeeded?.();
+    } catch (error) {
+      if (token !== this._startupToken || this._stopped) return;
+      this.logError(`Error starting exchange: ${this._exchangeName}`, error, {
+        sentryTags: { worker_error_phase: 'startup' },
+      });
+      if (classifiedError(error)?.causeCode !== 'UNSUPPORTED_VENUE_ROUTE') this.dispose();
+    } finally {
+      this._routeResumePending = false;
     }
   }
 
@@ -550,14 +604,16 @@ export class ExchangeWorker {
     this._disposed = true;
     this._stopped = true;
     this._started = false;
+    this._routeHeld = false;
     this._recovering = false;
     this._generation++;
     if (this._recoveryTimer !== null) clearTimeout(this._recoveryTimer);
     this._recoveryTimer = null;
     this._publicDemand.clear();
     this._latestUiState = null;
+    this._optionInterest.clear();
     this._deferInterruptedRequests({
-      message: 'Exchange disposed; interrupted operation outcomes are unknown and were not replayed.',
+      message: 'The account closed before these actions were confirmed. Check your open orders before trying again.',
       name: 'EngineDisposedError',
       code: 'ENGINE_DISPOSED',
     });
@@ -599,7 +655,10 @@ export class ExchangeWorker {
     }
     const isDemand = this._recordPublicDemand(payload);
     const isUiState = payload.op === 'ui:state';
-    if (isUiState) this._latestUiState = { ...payload, data: { ...payload.data } };
+    if (isUiState) {
+      this._latestUiState = { ...payload, data: { ...payload.data } };
+      this._recordOptionInterest(payload.data);
+    }
     if (this._recovering || (this._exchange instanceof RustEngineExchange && this._exchange.isEngineDead)) {
       // Subscription state is safe to retain; trading/query requests are never replayed.
       if (!isDemand && !isUiState) this._rejectUndispatched(payload);
@@ -647,6 +706,9 @@ export class ExchangeWorker {
       default:
         for (let i = 0; i < this._handlers.length; i++) {
           this._handlers[i].handle(payload);
+        }
+        if (this._routeHeld && payload.op === 'callMethod' && payload.data?.method === 'reconnect') {
+          void this._resumeHeldRoute();
         }
     }
   };
@@ -758,7 +820,7 @@ export class ExchangeWorker {
 
   private _rejectUnavailablePayload(
     payload: StoreWorkerPayload,
-    message = 'Rust engine unavailable; operation was not replayed. Reinitialize the account if recovery failed.',
+    message = 'Trading hasn’t started for this account. Reload the account to reconnect.',
     errorDetails?: SerializedCommandError,
   ) {
     if (payload.op === 'callMethod') {
@@ -793,7 +855,7 @@ export class ExchangeWorker {
           },
         ],
       });
-    } else if (USER_STARTED_ALGORITHMS.has(payload.op)) {
+    } else if (USER_ALGORITHM_REQUESTS.has(payload.op)) {
       this.logError(message, new Error(message), { payloadOp: payload.op }, false);
     }
     // Store sync, UI state and stop/cleanup ops have nothing left to act on; an
@@ -832,8 +894,7 @@ export class ExchangeWorker {
     this._recovering = true;
     this._activeTickerSymbols = [...(this._exchange?.getActiveTickerSymbols() ?? [])];
     this._deferInterruptedRequests({
-      message:
-        'Rust engine stopped; operation outcome is unknown. Reconcile the account before retrying; no operation was replayed.',
+      message: 'Trading was interrupted before this action was confirmed. Check your open orders before trying again.',
       name: 'EngineDeadError',
       code: 'ENGINE_DEAD',
       kind: 'internal',
@@ -846,17 +907,21 @@ export class ExchangeWorker {
     this._exchange?.dispose();
     this._dropMessageBuffer();
     this._invalidateReadiness();
-    this.log('warn', 'Rust engine stopped; interrupted writes may have an unknown outcome and will not be replayed.', {
-      reason: error.message,
-    });
+    this.log(
+      'warn',
+      'Trading was interrupted before pending changes were confirmed. Check your open orders before trying again.',
+      {
+        reason: error.message,
+      },
+    );
     if (cannotRecover) {
       this._stopped = true;
       this._recovering = false;
       const message = !ownerCurrent
         ? 'TWAP owner changed; reinitialize the account worker.'
         : this._options.publicFeed?.mode === 'shared'
-          ? 'Rust shared public feed requires a fresh provider attachment and account init after engine failure.'
-          : 'Rust engine recovery exhausted; reinitialize the account to retry.';
+          ? 'Market data needs to reconnect. Reload the account.'
+          : 'Trading couldn’t reconnect. Reload the account.';
       this._ctx.postMessage({ op: 'warning', data: [message] });
       return;
     }
@@ -867,9 +932,27 @@ export class ExchangeWorker {
       void this._recoverEngine(token).catch((failure: unknown) => {
         if (token !== this._startupToken || this._stopped) return;
         this.dispose();
-        this.logError('Rust engine recovery failed; reinitialize the account.', failure);
+        this.logError('Trading couldn’t reconnect. Reload the account.', failure);
       });
     }, 500);
+  }
+
+  /** Makes the exchange's chain views exactly the map: closes the ones it no longer has, too. */
+  private _replayOptionInterest() {
+    const exchange = this._exchange;
+    // Both are instance fields, so an engine faked from the prototype alone lacks them.
+    if (!(exchange instanceof RustEngineExchange) || typeof exchange.getOptionInterest !== 'function') return;
+    for (const [viewId] of exchange.getOptionInterest())
+      if (!this._optionInterest.has(viewId)) exchange.setOptionInterest(viewId, []);
+    for (const [viewId, symbols] of this._optionInterest) exchange.setOptionInterest(viewId, symbols);
+  }
+
+  private _recordOptionInterest(data: { optionInterest?: { viewId?: unknown; symbols?: unknown } } | undefined) {
+    const interest = data?.optionInterest;
+    if (typeof interest?.viewId !== 'string' || !Array.isArray(interest.symbols)) return;
+    const symbols = interest.symbols.filter((symbol): symbol is string => typeof symbol === 'string');
+    if (symbols.length) this._optionInterest.set(interest.viewId, symbols);
+    else this._optionInterest.delete(interest.viewId);
   }
 
   /**
@@ -891,7 +974,8 @@ export class ExchangeWorker {
     this._startRetries++;
     this._recovering = true;
     this._deferInterruptedRequests({
-      message: 'Exchange start timed out; interrupted operation outcomes are unknown and were not replayed.',
+      message:
+        'Account startup timed out, and pending actions weren’t confirmed. Check your open orders before trying again.',
       name: 'EngineDisposedError',
       code: 'ENGINE_DISPOSED',
     });
@@ -937,13 +1021,19 @@ export class ExchangeWorker {
       this._ctx.postMessage({ op: 'warning', data: ['TWAP owner changed; reinitialize the account worker.'] });
       return;
     }
+    if (!started && this.isRouteHeld) {
+      this._recovering = false;
+      return;
+    }
     if (!started && this.retryTimedOutStart()) return;
     if (!started || this._exchange?.isDisposed) {
       this.dispose();
-      this._ctx.postMessage({ op: 'warning', data: ['Rust engine recovery failed; reinitialize the account.'] });
+      this._ctx.postMessage({ op: 'warning', data: ['Trading couldn’t reconnect. Reload the account.'] });
       return;
     }
     this._recovering = false;
+    // Views opened while the replacement started were recorded but never dispatched.
+    this._replayOptionInterest();
     if (this._latestUiState) this.handlePayload(this._latestUiState);
     for (const demand of this._publicDemand.values()) this.handlePayload(demand);
     if (this._stopped || this._exchange?.isDisposed) return;
@@ -1022,6 +1112,7 @@ export class ExchangeWorker {
       'exec-result',
       // `chaser:complete` lets the browser attach TP/SL to a finished chase.
       'chaser:complete',
+      'chaser:amended',
       'grafana-info',
       'grafana-error',
       'grafana-pws',
@@ -1029,6 +1120,8 @@ export class ExchangeWorker {
       'grafana-http-request',
       'grafana-http-response',
       'ws-diagnostic',
+      // Not `error`: a closed record the main thread reports without a toast (F87).
+      'host-diagnostic',
     ];
     logEvents.forEach((event) => {
       this._exchange!.on(event, (...args: any[]) => {

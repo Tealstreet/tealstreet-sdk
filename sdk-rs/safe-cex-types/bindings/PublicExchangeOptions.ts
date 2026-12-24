@@ -62,6 +62,8 @@ export type PublicExchangeOptions = {
             readonly brokerName: string;
             readonly verify?: boolean;
         };
+        okxBrokerId?: string;
+        blofinBrokerId?: string;
     };
     readonly remoteSigner?: RemoteSigner;
     readonly transport?: TransportProvider;

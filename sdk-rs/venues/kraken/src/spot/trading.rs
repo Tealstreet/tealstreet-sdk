@@ -20,6 +20,9 @@ pub enum Step {
         id: String,
         native_kind: String,
         params: Vec<(&'static str, String)>,
+        /// The row's (price, amount) when sent, and the price and total the amend sets.
+        observed: (f64, f64),
+        target: (Option<f64>, Option<f64>),
     },
     Cancel {
         id: String,
@@ -33,6 +36,12 @@ pub struct Trading {
     active: Option<Job>,
     waiting: bool,
 }
+impl Trading {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn command(&self) -> Option<CommandId> {
+        self.active.as_ref().map(|job| job.command)
+    }
+}
 struct Job {
     command: CommandId,
     steps: VecDeque<Step>,
@@ -40,6 +49,8 @@ struct Job {
     cancel: bool,
     /// A write took effect, so a later failure cannot mean nothing happened.
     effective: bool,
+    telemetry_request: Option<safe_cex_engine::RequestId>,
+    telemetry_status: Option<u16>,
 }
 #[derive(Deserialize)]
 struct Placed {
@@ -211,11 +222,13 @@ impl KrakenSpot {
             .market(&order.symbol)
             .ok_or("Kraken Spot unknown amend market")?;
         let mut params = vec![("txid", id.into())];
+        let mut target = (None, None);
         if let Some(a) = amount {
             let a = num::adjust(a, m.precision.amount);
             if !a.is_finite() || a <= 0. {
                 return Err("Kraken Spot amend quantity must be positive".into());
             }
+            target.1 = Some(a);
             params.push(("order_qty", num::format(a)));
         }
         if let Some(p) = price {
@@ -223,6 +236,7 @@ impl KrakenSpot {
             if !p.is_finite() || p <= 0. {
                 return Err("Kraken Spot amend price must be positive".into());
             }
+            target.0 = Some(p);
             params.push((
                 if raw == "limit" {
                     "limit_price"
@@ -242,6 +256,8 @@ impl KrakenSpot {
             id: id.into(),
             native_kind: raw.clone(),
             params,
+            observed: (order.price, order.amount),
+            target,
         })
     }
     fn enqueue(
@@ -257,6 +273,8 @@ impl KrakenSpot {
             ids: vec![],
             cancel,
             effective: false,
+            telemetry_request: None,
+            telemetry_status: None,
         });
         self.trade_next(cx)
     }
@@ -270,7 +288,7 @@ impl KrakenSpot {
         let Some(job) = self.trading.active.as_mut() else {
             return;
         };
-        let Some(step) = job.steps.pop_front() else {
+        let Some(mut step) = job.steps.pop_front() else {
             let job = self.trading.active.take().unwrap();
             cx.done(
                 job.command,
@@ -298,6 +316,12 @@ impl KrakenSpot {
             self.trade_failed(cx, not_sent("Kraken Spot order closed before amend"));
             return;
         }
+        // A frame landing while the amend waited is older than the amend sent now.
+        if let Step::Amend { id, observed, .. } = &mut step
+            && let Some(row) = cx.store.order(id)
+        {
+            *observed = (row.price, row.amount);
+        }
         let (path, params) = match &step {
             Step::Place { params, .. } => ("/0/private/AddOrder", params.clone()),
             Step::Amend { params, .. } => ("/0/private/AmendOrder", params.clone()),
@@ -312,6 +336,15 @@ impl KrakenSpot {
     }
     pub(super) fn trade_response(&mut self, cx: &mut Cx<'_, Pending>, step: Step, text: &str) {
         self.trading.waiting = false;
+        let proven = match &step {
+            Step::Amend {
+                id,
+                observed,
+                target,
+                ..
+            } => Some((id.clone(), *observed, *target)),
+            _ => None,
+        };
         let r = (|| {
             let Some(job) = self.trading.active.as_mut() else {
                 return Err(unproven("Kraken Spot unexpected trade reply"));
@@ -354,10 +387,24 @@ impl KrakenSpot {
         })();
         match r {
             Ok(()) => {
+                if let Some((id, observed, target)) = proven {
+                    self.apply_proven_amend(cx, &id, observed, target);
+                }
                 self.account.revision += 1;
                 self.trade_next(cx)
             }
             Err(e) => self.trade_failed(cx, e),
+        }
+    }
+    pub(super) fn note_trade_request(&mut self, request: safe_cex_engine::RequestId) {
+        if let Some(job) = self.trading.active.as_mut() {
+            job.telemetry_request = Some(request);
+            job.telemetry_status = None;
+        }
+    }
+    pub(super) fn note_trade_status(&mut self, status: u16) {
+        if let Some(job) = self.trading.active.as_mut() {
+            job.telemetry_status = Some(status);
         }
     }
     pub(super) fn trade_refused(&self, cx: &mut Cx<'_, Pending>) {
@@ -373,6 +420,16 @@ impl KrakenSpot {
                 error.outcome = Some(Outcome::Unknown);
             }
             let unknown = error.outcome == Some(Outcome::Unknown);
+            // Spot writes are unmanaged, so every Unknown reports here.
+            if unknown && let Some(request) = job.telemetry_request {
+                let event = crate::unknown_outcome::native(
+                    job.command,
+                    request,
+                    job.telemetry_status,
+                    &job.ids,
+                );
+                cx.event(event.level, event.code, event.message, event.fields);
+            }
             fail_job(cx, &job, error);
             if unknown {
                 // Queued mutations were admitted before this uncertainty.
@@ -384,7 +441,7 @@ impl KrakenSpot {
                     fail_job(
                         cx,
                         queued,
-                        not_sent("Kraken Spot queued write was not sent: earlier write outcome is uncertain. Check Open Orders before retrying"),
+                        not_sent("This Kraken Spot change wasn’t sent because an earlier change hasn’t been confirmed. Check your open orders before trying again."),
                     );
                     false
                 });
@@ -429,12 +486,30 @@ impl KrakenSpot {
                     )
                 }
             }
-            Command::CancelOrdersWithSymbols { command, orders } => {
+            // Cancelling by txid still requires a row unless an algo names its own
+            // lost order (TEAL-25). Validate the whole batch before enqueueing it.
+            Command::CancelOrdersWithSymbols {
+                command,
+                orders,
+                own_orders,
+            } => {
                 if orders.iter().any(|o| o.id.is_empty()) {
                     crate::public_context::local(
                         cx,
                         Operation::Mutation,
                         Err(not_sent("Kraken Spot empty cancel identity")),
+                    )
+                } else if let Some(named) = orders
+                    .iter()
+                    .find(|o| !*own_orders && cx.store.order(&o.id).is_none())
+                {
+                    crate::public_context::local(
+                        cx,
+                        Operation::Mutation,
+                        Err(not_sent(format!(
+                            "Order {} not found; cancellation requires its row",
+                            named.id
+                        ))),
                     )
                 } else {
                     self.enqueue(

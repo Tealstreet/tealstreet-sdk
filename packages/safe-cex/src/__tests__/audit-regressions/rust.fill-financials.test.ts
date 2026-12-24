@@ -12,6 +12,7 @@ import { consumerFrame } from '../cutover/consumerFrame';
 import { nativeFixture } from '../cutover/nativeFixture';
 
 const market: Market = {
+  reduceOnlyMarket: false,
   id: 'BTCUSDT',
   symbol: 'BTCUSDT',
   base: 'BTC',

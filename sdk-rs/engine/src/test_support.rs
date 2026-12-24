@@ -693,12 +693,26 @@ pub mod error_corpus {
             assert_eq!(fixture.expect.path, Pinned::Write);
         }
 
-        fn corpus(name: &str) -> std::path::PathBuf {
+        /// Removes its directory on drop, so a `should_panic` case cleans up too.
+        struct Corpus(std::path::PathBuf);
+        impl std::ops::Deref for Corpus {
+            type Target = Path;
+            fn deref(&self) -> &Path {
+                &self.0
+            }
+        }
+        impl Drop for Corpus {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn corpus(name: &str) -> Corpus {
             let dir =
                 std::env::temp_dir().join(format!("error-corpus-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            dir
+            Corpus(dir)
         }
 
         #[test]
@@ -710,7 +724,7 @@ pub mod error_corpus {
             std::fs::write(dir.join("README.md"), "notes").unwrap();
             let names: Vec<_> = load(&dir).into_iter().map(|(name, _)| name).collect();
             assert_eq!(names, ["a-first", "b-second"]);
-            std::fs::remove_dir_all(&dir).unwrap();
+            std::fs::remove_dir_all(&*dir).unwrap();
         }
 
         #[test]
@@ -854,5 +868,110 @@ pub mod error_corpus {
             );
             assert!(parse(&query).unwrap_err().contains("signature"));
         }
+    }
+}
+
+/// Signs through `inner` until `refuse` is set, then refuses every signature:
+/// a first write releases, and a later resend is refused before release.
+pub struct RefusingSigner {
+    pub inner: std::sync::Arc<dyn crate::signing::Signer>,
+    pub refuse: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl RefusingSigner {
+    fn refusing(&self) -> bool {
+        self.refuse.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl crate::signing::Signer for RefusingSigner {
+    // A refusal is always ready; otherwise the inner signer's dispatch mode holds.
+    fn immediate(&self) -> bool {
+        self.inner.immediate()
+    }
+    fn sign(&self, request: crate::signing::SignRequest) -> crate::signing::SignFuture {
+        if self.refusing() {
+            Box::pin(std::future::ready(Err(crate::signing::SignError::Refused)))
+        } else {
+            self.inner.sign(request)
+        }
+    }
+    fn sign_ready(
+        &self,
+        request: &crate::signing::SignRequest,
+    ) -> Option<Result<crate::signing::SignResult, crate::signing::SignError>> {
+        if self.refusing() {
+            Some(Err(crate::signing::SignError::Refused))
+        } else {
+            self.inner.sign_ready(request)
+        }
+    }
+    fn can_sign(
+        &self,
+        key: &crate::signing::KeyRef,
+        algorithm: crate::signing::Algorithm,
+    ) -> crate::signing::Capability {
+        self.inner.can_sign(key, algorithm)
+    }
+}
+
+/// Every `order.outcome_unknown` event among `actions`, whoever authored it.
+pub fn outcome_unknown_events(actions: &[Action]) -> Vec<&crate::LogEvent> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Notice(crate::Notice::Event(event))
+                if event.code == "order.outcome_unknown" =>
+            {
+                Some(event)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A host send authority as a host keeps one (TEAL-872): revocation refuses while a guard the
+/// engine took is held, so it lands wholly before or after each commitment.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Default)]
+pub struct Revocable(std::sync::Arc<std::sync::Mutex<(bool, usize)>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+struct RevocableGuard(Revocable);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for RevocableGuard {
+    fn drop(&mut self) {
+        (self.0).0.lock().unwrap().1 -= 1;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Revocable {
+    pub fn authority(&self) -> crate::CommandAuthority {
+        let revocable = self.clone();
+        std::sync::Arc::new(move || {
+            let mut state = revocable.0.lock().unwrap();
+            if state.0 {
+                return None;
+            }
+            state.1 += 1;
+            Some(Box::new(RevocableGuard(revocable.clone())) as crate::AuthorityGuard)
+        })
+    }
+
+    /// Revokes unless a guard is held; whether it did.
+    pub fn revoke(&self) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if state.1 > 0 {
+            return false;
+        }
+        state.0 = true;
+        true
+    }
+
+    /// Guards the engine holds now.
+    pub fn held(&self) -> usize {
+        self.0.lock().unwrap().1
     }
 }

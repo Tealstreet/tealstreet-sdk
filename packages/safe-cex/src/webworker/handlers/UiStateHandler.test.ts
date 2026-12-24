@@ -108,6 +108,21 @@ describe('UiStateHandler', () => {
         expect(mockSetActiveTickerSymbols).toHaveBeenCalledWith(['BTCUSDT', 'ETHUSDT']);
       });
 
+      it("forwards one chain view's option rows, and closes it with an empty list", () => {
+        const setOptionInterest = vi.fn();
+        (mockExchange as { setOptionInterest?: unknown }).setOptionInterest = setOptionInterest;
+        const rows = ['BTC-25DEC26-100000-C-USDT', 7, 'BTC-25DEC26-90000-P-USDT'];
+        handler.handle({ op: 'ui:state', data: { optionInterest: { viewId: 'chain-1', symbols: rows } } });
+        handler.handle({ op: 'ui:state', data: { optionInterest: { viewId: 'chain-1', symbols: [] } } });
+        handler.handle({ op: 'ui:state', data: { optionInterest: { symbols: rows } } });
+
+        expect(setOptionInterest.mock.calls).toEqual([
+          ['chain-1', ['BTC-25DEC26-100000-C-USDT', 'BTC-25DEC26-90000-P-USDT']],
+          ['chain-1', []],
+        ]);
+        expect(mockSetActiveTickerSymbols, 'option rows never enter the UI ticker set').not.toHaveBeenCalled();
+      });
+
       it('should merge activeSymbols with existing tracked symbols', () => {
         mockGetActiveTickerSymbols.mockReturnValue(['BTCUSDT', 'SOLUSDT']);
         const payload: StoreWorkerPayload = {

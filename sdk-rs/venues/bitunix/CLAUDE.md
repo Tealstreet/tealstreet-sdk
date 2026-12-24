@@ -1,0 +1,13 @@
+# Bitunix agent notes
+
+Bitunix keeps one position TP/SL order per position, both legs under one id, and
+a placement without a leg replaces it. The REST pending list has no `type`, so
+`full_position_ids` remembers ids learned from `POSITION_TPSL` pushes, position
+placements and the list's own shape (below); a push that adds a leg lists both legs under derived ids (AGT-71).
+
+A position TP/SL the engine knows is listed at amount 0 and reduce-only, whatever size the REST list gives; web
+knows a whole stop by that (TEAL-939). The REST list also proves one by shape: only a position TP/SL
+sizes a leg it does not hold (a positive `tpQty` with a null `tpPrice`, or the SL alike; live 2026-12-21,
+TEAL-960). Bitunix nulls that size on every sized TP/SL, even one sent with it or left by clearing a leg.
+A row with both legs priced is either kind (an edit can give a sized TP/SL a second leg), so it keeps the
+size it is given until a typed push, CREATE or UPDATE, names it.

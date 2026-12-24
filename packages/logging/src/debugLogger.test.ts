@@ -1,15 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, MockInstance, vi } from 'vitest';
 
-import { stableHash } from '@tealstreet/utils/src/stableHash';
 // Import after mocks
 import { createDebugLogger, DebugLevel, LogLevel } from './debugLogger';
 import { grafanaLog } from './log';
 
 // Mock dependencies before importing the module
-vi.mock('@tealstreet/utils/src/stableHash', () => ({
-  stableHash: vi.fn((args: any[]) => JSON.stringify(args)),
-}));
-
 vi.mock('./LogSeverity', () => ({
   LogSeverity: {
     Info: 'info',
@@ -24,7 +19,6 @@ vi.mock('./log', () => ({
 }));
 
 const mockGrafanaLog = vi.mocked(grafanaLog);
-const mockStableHash = vi.mocked(stableHash);
 
 describe('debugLogger.ts', () => {
   let mockConsoleLog: MockInstance;
@@ -247,6 +241,66 @@ describe('debugLogger.ts', () => {
     });
 
     describe('throttling', () => {
+      describe.each([DebugLevel.Warning, DebugLevel.Error])('%s fingerprint distinctions', (level) => {
+        it.each([
+          { name: 'undefined and null', first: undefined, second: null },
+          { name: 'NaN and Infinity', first: NaN, second: Infinity },
+          { name: 'bigint and string', first: 1n, second: '1n' },
+        ])('emits both $name values and throttles only their repeats', ({ first, second }) => {
+          const debug = createDebugLogger({ prefix: 'Test', enableConsoleLog: true });
+          const sink = level === DebugLevel.Warning ? mockConsoleWarn : mockConsoleError;
+
+          debug(level, 'value', first);
+          debug(level, 'value', second);
+          debug(level, 'value', first);
+          debug(level, 'value', second);
+
+          expect(sink).toHaveBeenCalledTimes(2);
+          expect(sink).toHaveBeenNthCalledWith(1, '[Test]', 'value', first);
+          expect(sink).toHaveBeenNthCalledWith(2, '[Test]', 'value', second);
+          expect(mockGrafanaLog).toHaveBeenCalledTimes(2);
+        });
+      });
+
+      it.each([
+        { name: 'nested undefined and null', values: () => [[undefined], [null]] },
+        { name: 'sparse and explicit array entries', values: () => [new Array(1), [undefined]] },
+        { name: 'negative and positive zero', values: () => [-0, 0] },
+        { name: 'a Date and its JSON string', values: () => [new Date(0), new Date(0).toISOString()] },
+        { name: 'a Map and an empty record', values: () => [new Map([['value', 1]]), {}] },
+        { name: 'separate records with constructor overrides', values: () => [{ constructor: 1 }, { constructor: 1 }] },
+        { name: 'separate records without prototypes', values: () => [Object.create(null), Object.create(null)] },
+        { name: 'a function and undefined', values: () => [() => 1, undefined] },
+        { name: 'symbols with different descriptions', values: () => [Symbol('first'), Symbol('second')] },
+        {
+          name: 'a circular reference and the old marker string',
+          values: () => {
+            const circular: { self?: unknown } = {};
+            circular.self = circular;
+            return [circular, { self: '[Circular]' }];
+          },
+        },
+        {
+          name: 'separate circular graphs',
+          values: () => {
+            const first: { self?: unknown } = {};
+            const second: { self?: unknown } = {};
+            first.self = first;
+            second.self = second;
+            return [first, second];
+          },
+        },
+      ])('does not collapse $name', ({ values }) => {
+        const debug = createDebugLogger({ prefix: 'Test', enableConsoleLog: true });
+        const [first, second] = values();
+
+        debug(DebugLevel.Warning, 'value', first);
+        debug(DebugLevel.Warning, 'value', second);
+
+        expect(mockConsoleWarn).toHaveBeenCalledTimes(2);
+        expect(mockGrafanaLog).toHaveBeenCalledTimes(2);
+      });
+
       it('should throttle duplicate messages by default', () => {
         const debug = createDebugLogger({
           prefix: 'Test',
@@ -338,7 +392,6 @@ describe('debugLogger.ts', () => {
 
         // Generate more than 100 unique messages
         for (let i = 0; i < 105; i++) {
-          mockStableHash.mockReturnValueOnce(String(i));
           debug(DebugLevel.Info, `Message ${i}`);
         }
 
@@ -349,10 +402,66 @@ describe('debugLogger.ts', () => {
         vi.advanceTimersByTime(2000);
 
         // Next message should trigger cleanup
-        mockStableHash.mockReturnValueOnce('cleanup-trigger');
         debug(DebugLevel.Info, 'Cleanup trigger');
 
         expect(mockConsoleLog).toHaveBeenCalledTimes(106);
+      });
+    });
+
+    describe('lazy argument sanitization', () => {
+      it('sanitizes once before console and external formatting', () => {
+        const sanitizeArgs = vi.fn(() => [{ apiKey: '[REDACTED]' }]);
+        const debug = createDebugLogger({ prefix: 'Test', enableConsoleLog: true, sanitizeArgs });
+        debug(DebugLevel.Info, { apiKey: 'raw-secret' });
+        debug(DebugLevel.Info, { apiKey: 'raw-secret' });
+        expect(sanitizeArgs).toHaveBeenCalledTimes(1);
+        expect(mockConsoleLog).toHaveBeenCalledWith('[Test]', { apiKey: '[REDACTED]' });
+        expect(JSON.stringify(mockGrafanaLog.mock.calls)).not.toContain('raw-secret');
+      });
+
+      it('emits nothing if sanitization refuses by throwing', () => {
+        const debug = createDebugLogger({ prefix: 'Test', sanitizeArgs: () => { throw new Error('refused'); } });
+        expect(() => debug(DebugLevel.Error, 'raw-secret')).toThrow('refused');
+        expect(mockConsoleError).not.toHaveBeenCalled();
+        expect(mockGrafanaLog).not.toHaveBeenCalled();
+      });
+
+      it('fingerprints current contents rather than caching mutable inputs', () => {
+        const debug = createDebugLogger({ prefix: 'Test', enableConsoleLog: true });
+        const value = { count: 1 };
+        debug(DebugLevel.Info, value);
+        value.count = 2;
+        debug(DebugLevel.Info, value);
+        expect(mockConsoleLog).toHaveBeenCalledTimes(2);
+      });
+
+      it('throttles circular inputs without retaining their serialization', () => {
+        const sanitizeArgs = vi.fn(() => ['safe']);
+        const debug = createDebugLogger({ prefix: 'Test', sanitizeArgs });
+        const value: { self?: unknown } = {};
+        value.self = value;
+        debug(DebugLevel.Info, value);
+        debug(DebugLevel.Info, value);
+        expect(sanitizeArgs).toHaveBeenCalledTimes(1);
+      });
+
+      it('still sanitizes every emitted message when accessors prevent fingerprinting', () => {
+        const getter = vi.fn(() => { throw new Error('must not inspect before sanitization'); });
+        const value = Object.defineProperty({}, 'apiKey', { get: getter, enumerable: true });
+        const sanitizeArgs = vi.fn(() => ['[REDACTED]']);
+        const debug = createDebugLogger({ prefix: 'Test', sanitizeArgs });
+
+        debug(DebugLevel.Error, value);
+        debug(DebugLevel.Error, value);
+
+        expect(getter).not.toHaveBeenCalled();
+        expect(sanitizeArgs).toHaveBeenCalledTimes(2);
+        expect(mockConsoleError.mock.calls).toEqual([
+          ['[Test]', '[REDACTED]'],
+          ['[Test]', '[REDACTED]'],
+        ]);
+        expect(mockGrafanaLog).toHaveBeenCalledTimes(2);
+        expect(mockGrafanaLog.mock.calls.every(([message]) => message === '[REDACTED]')).toBe(true);
       });
     });
 
@@ -399,7 +508,6 @@ describe('debugLogger.ts', () => {
 
       it('should handle circular references in objects when throttling is disabled', () => {
         process.env.NODE_ENV = 'production';
-        // Disable throttling because stableHash (used for throttle key) may not handle circular refs
         const debug = createDebugLogger({ prefix: 'Test', throttleDuplicates: false });
 
         const circularObj: any = { name: 'test' };
@@ -448,7 +556,6 @@ describe('debugLogger.ts', () => {
 
       it('should handle objects that fail JSON.stringify when throttling is disabled', () => {
         process.env.NODE_ENV = 'production';
-        // Disable throttling because stableHash (used for throttle key) may fail with problematic objects
         const debug = createDebugLogger({ prefix: 'Test', throttleDuplicates: false });
 
         // Create an object with a getter that throws

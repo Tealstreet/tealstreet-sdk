@@ -1,23 +1,42 @@
+# Candle query time bounds
+
+Kline `startTime` and `endTime` are serialized as integer milliseconds, including
+trailing windows computed from a fractional synchronized clock (ESW). Finite
+fractional bounds are truncated only after time validation; calendar-month
+subtraction and each profile's trailing-limit policy remain unchanged.
+
 # Binance portfolio-margin best quotes
 
-PM uses USD-M public market data. Its store ticker's bid and ask come from
-`<symbol>@bookTicker` on the public socket, for every discovered market. These
-subscriptions work without private credentials or an order-book subscription,
-replay after reconnects, and expand when discovery adds markets.
+PM uses USD-M public market data. Its store ticker's bid and ask come from the
+all-market `!bookTicker` stream on the public socket, as on USD-M. Every symbol
+with an open order book also streams `<symbol>@bookTicker`. These subscriptions
+work without private credentials, replay after reconnects, and follow the book's
+subscribe and unsubscribe.
 
 Binance documents the all-market `!bookTicker` stream at a five-second cadence
-and individual symbol book tickers as real time. Using the all-market stream
-can leave ticker quotes behind the independently streamed depth book during a
-price move. See [Binance's public stream documentation](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/public).
+and individual symbol book tickers as real time. An open book's ticker therefore
+stays level with its independently streamed depth book during a price move. Both
+streams deliver that symbol, so a quote older than the last applied update id
+(`u`) is ignored. That id is kept per symbol across book unsubscribe and
+resubscribe and resets when the public socket reopens, in case the new
+connection restarts the sequence. A REST seed carries the same id as `lastUpdateId`: a seed older than
+the applied stream quote keeps that quote, and a newer one moves the id with it. See [Binance's public stream documentation](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/public).
+
+PM streamed every market's own book ticker until AGT-175. That came to about 950
+subscriptions and over 10,000 frames a second for each account. Each quiet market
+was then a separate topic, and its silence passed the client's staleness
+thresholds. A measured three-minute window had 90 such topics, so a perfectly
+connected account showed delayed or disconnected. Message statistics now record
+`!bookTicker`, plus one topic for each open book.
 
 REST `ticker/bookTicker` still seeds startup prices. Daily ticker and mark-price
 frames update their own fields without overwriting PM bid/ask. The fixtures in
 `tests/pm_ticker_bidask.rs` model a 0.1% move between all-market samples and
-assert that the ticker and depth book agree on the venue's best prices.
+assert that an open book's ticker and depth book agree on the venue's best prices.
 
-The PM replay adapter in `sdk-rs/harness/binance-protocol.mjs` derives the same
-real-time subscriptions from the TypeScript reference's own market catalogue.
-Every per-symbol topic remains visible to strict replay comparison.
+The PM replay adapter in `sdk-rs/harness/binance-protocol.mjs` pairs each depth
+subscription the TypeScript reference sends with that symbol's `@bookTicker`.
+The replay gate already excludes `!bookTicker` from strict comparison.
 
 # Legacy TypeScript placement policy
 
@@ -26,13 +45,16 @@ does not validate every lot against native minimum quantities or notionals.
 A venue refusal can therefore follow an accepted order. USD-M/PM attached algo
 orders retain their whole intent quantity, and derivatives can continue later batches
 after a definite per-row refusal. These are known legacy partial-placement paths.
+One former path is closed: a USD-M/PM `conditional` or trailing entry with an attached
+stop-loss/take-profit used to be placed without its legs, and now refuses before any
+write with the engine's shared `stop_entry_legs_refusal` copy (AGT-115).
 
 | Audit path | Legacy reference evidence | Verdict |
 | --- | --- | --- |
 | Maximum-quantity splitting | `binancespot.exchange.ts:535`, `binance.exchange.ts:1830`, `binanceinverse.exchange.ts:915`, `binancepm.exchange.ts:902` | TS-partial |
 | Batch chunks | `binance.exchange.ts:1970`, `binanceinverse.exchange.ts:928`, `binancespot.exchange.ts:576`, `binancepm.exchange.ts:1005` | TS-partial |
 | Separate TP/SL children | `binance.exchange.ts:1851`, `binanceinverse.exchange.ts:887`, `binancespot.exchange.ts:550`, `binancepm.exchange.ts:916` | TS-partial |
-| Cancel-replace | `binance.exchange.ts:1597`, `binanceinverse.exchange.ts:794`, `binancespot.exchange.ts:445`, `binancepm.exchange.ts:817` | TS-partial |
+| Cancel-replace | `binance.exchange.ts:1597`, `binanceinverse.exchange.ts:794`, `binancespot.exchange.ts:445`, `binancepm.exchange.ts:817` | TS-partial; USD-M/COIN-M limits now modify, PM/Spot limits check PERCENT_PRICE first (see Limit amends) |
 
 Reference files live under `packages/safe-cex/src/__tests__/reference/binance/`.
 The PM Algo Service migration at `274a20d5e` changes its conditional route while
@@ -86,8 +108,9 @@ attribution is kept separately from the engine's aggregate physical classificati
 The journal adds no filter validation, reallocation, retries or dispatch decisions.
 It also reaches engine-owned unproven HTTP seals through the existing read-only
 capture hook. Venue-authored Unknown failures and warnings include exactly
-`The outcome is unknown. Check Open Orders`; engine-owned seals retain their
-existing canonical wording. Existing cancellation and amendment paths continue
+`We couldn’t confirm this change. Check your open orders before trying again.`; engine-owned seals retain their
+existing canonical wording. A setting command (leverage, margin type, position or STP mode) ends with
+`Check the setting before trying again.` instead, rewritten by the engine where the command finishes. Existing cancellation and amendment paths continue
 to use their physical lifecycle journal.
 
 | Pinned audit path | Recording-transport tests | Reference evidence |
@@ -103,6 +126,333 @@ also pins an accepted batch followed by a mixed refused/accepted batch, then HTT
 503. The caller retains the complete 16-row journal and native accepted IDs,
 including five Unknown dispatched rows and the final unissued row. The engine's
 canonical unknown-after-refusal message remains unchanged.
+
+## Entry-cancel TP/SL cascade (TEAL-19)
+
+USD-M, COIN-M and PM place attached TP/SL as standalone algo orders, so
+cancelling only the entry used to leave its legs live. Since TEAL-19 (option c),
+cancelling an entry with zero fill also cancels its legs. A partly filled entry
+keeps them. The link and budget helpers live in `safe_cex_engine::bracket_link`.
+OKX keeps its own link code, which also links split lots (TEAL-185).
+
+**The link.** A single-lot bracket shares one client ID stem: the broker prefix,
+random characters, then `LK` and a two-digit write count. The count sits at a
+fixed offset, the last five characters of the ID, so any client recognises the
+link. IDs are 36 characters on USD-M and COIN-M and 32 on PM. The count
+(base 62, 1–3,843) is how many writes can follow the entry's batch up to its
+last leg. A placement with more is refused before any write. The
+256-request command cap already keeps every placement under that limit.
+- The entry's `newClientOrderId` adds `B`, `S` or `T`: the legs it was placed with.
+- Each leg's `clientAlgoId` adds `s` or `t`.
+- A caller client ID of the full length with `LK` at that offset is refused.
+  Plain generated IDs are at most 31 characters, so they never carry it.
+
+**The cascade.** For each entry with a link and no fill in the store, the
+same `CancelOrders`/`CancelOrdersWithSymbols` command:
+
+1. cancels the entry as before;
+2. reads it back (`GET order`, by `orderId`, or by `origClientOrderId` on PM).
+   An unlinked client ID ends the cascade there;
+3. if Binance reports `CANCELED` with `executedQty` exactly 0, reads each leg the entry
+   names by its `clientAlgoId` (`GET algoOrder`);
+4. cancels a leg only if it is `NEW`, carries the exact linked ID and symbol, is
+   on the entry's opposite side, and is reduce-only or on the entry's hedge
+   position side. A leg this command already cancels is skipped. A matching leg
+   that is `CANCELED`, `EXPIRED`, `REJECTED` or `FINISHED` has nothing left to
+   cancel. Its held row ends as a confirmed cancel would end it, only when bound to
+   that leg's Binance ID: `FINISHED` as closed, the others as cancelled. A leg
+   Binance no longer finds carries no ID, so its held row is left to the orders
+   snapshot. `TRIGGERING`, `TRIGGERED` or any other status may have a live child
+   order, so it is named, never counted as resolved. A cascaded PM
+   leg's cancel is proven like any PM algo cancel (see PM algo cancel read-back).
+
+USD-M places conditional orders with `POST /fapi/v1/algoOrder`; single and
+cascaded leg cancels use `DELETE /fapi/v1/algoOrder` with `algoId` (reads can use
+`clientAlgoId`). Regular entry cancels use `/fapi/v1/order` with `orderId`. Symbol cancel-all sends
+both `DELETE /fapi/v1/allOpenOrders` and `DELETE /fapi/v1/algoOpenOrders`.
+These routes follow [Binance's USD-M trade API](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade).
+An algo cancel's `-2011` or `-2013` on its owning endpoint settles that leg:
+it ended between the read and cancel. A native refusal or ambiguous 2xx reply to
+a cascade leg cancel keeps its original failure in the command journal and names
+that leg as possibly open, but the independent remaining legs are still checked
+and cancelled. Unknown cancels are never resent. Transport failures and HTTP 503
+also continue bounded sibling cleanup through the engine-owned independent plan
+(TEAL-362; `sdk-rs/README.md`). The original Unknown journal row remains. At the
+deadline, unresolved or unchecked legs still ask the user to check open orders
+and cancel them if still there. PM retains its separate targeted read-back requirement.
+If the one allowed signature resend is refused before submission, its in-flight
+leg is named as possibly open alongside queued legs. A successful resend leaves
+no warning about that leg.
+
+**A possible fill always wins** (TEAL-178). Every source that can report an
+order's fill calls one intake (`report_execution`) before its own acceptance
+checks run: order updates and `TRADE_LITE` trades, open-orders rows, cancel,
+batch-cancel and modify answers, read-backs, client-ID lookups, and order and
+fill history rows. So a row those checks reject, such as an open-orders census
+refused because the cancel already ended the entry, still counts.
+- Each report reads as a fill, as zero, or as doubt. A figure that is missing,
+  unreadable or negative is doubt. So are contradicting figures: a last fill
+  above the cumulative fill, a fill above the order's size, a `FILLED` or
+  `PARTIALLY_FILLED` status with no fill, or a trade that fills nothing.
+- A report that fails its full decode is read again for its order and fill
+  figures alone, so a readable fill in it still counts. One that names no order
+  (or a private message that is not JSON, or an open-orders page that can't be
+  read) is doubt for every running cascade.
+- History pages decode row by row, so a row that can't be read never hides the
+  rows after it; the page still fails. Such a row is read for its order and fill
+  figures alone. One naming no order is doubt for its symbol (the page's, when
+  even that can't be read): for each running cascade there, and, kept past the
+  command, for each held order there that may be a linked entry. A page that
+  is not an array at all is doubt for every running cascade too.
+- The intake keeps every fill or doubt reported for an order that may be a
+  linked entry, by symbol and Binance ID, across commands. A report's own
+  client ID decides: linked is kept, plain is not. Fill-history rows carry no
+  client ID, so such a fill is kept only when the order's held row (open or
+  lost copy) carries a linked client ID or none, or a running cascade's entry
+  has its Binance ID. NX's historical fill ingestion therefore never fills the
+  record with other orders. Doubt with no client ID is kept unless a held row
+  shows the order plain.
+- The record holds up to 4,096 orders. When it is full, it first lets go of
+  orders no held row or running cascade names any more, since no cascade can
+  act on them. If it is still full, it lets the lowest Binance ID of its fullest
+  symbol go, and that order alone (by its Binance and client IDs) is doubt from
+  then on, never proof of no fill. Nothing else is. That doubt ends when a
+  report names the order again, or once nothing holds it: the doubt set is
+  pruned to held orders once past 4,096 and twice its size after each prune, so
+  it is bounded by the orders the store holds. There is no per-symbol floor.
+- Residual: a report for an order the store does not yet hold, and no cascade
+  names, is kept only until the record next fills.
+- While a command runs, each cascading entry also has its own fill record. It is
+  dropped when the command ends.
+- A report counts as the entry's fill only when its symbol and Binance ID are the
+  entry's. Another Binance order that reused the entry's client ID (PM) is not
+  the entry. When the entry's Binance ID is not yet known, a report matching only
+  its client ID is doubt.
+
+The check also reads the entry's store row or lost copy, and Binance's per-order
+fill evidence. The cascade keeps each entry's Binance ID itself, from planning
+or its read-back.
+
+The entry also counts as possibly filled when the private stream is down as the
+command plans, or drops while it runs. This includes a close, an idle timeout and
+`listenKeyExpired`. A frame-fed engine owns no stream; its frames reach the store
+directly. A REST-only engine (a payload signer) has no private stream either, so
+its cascade rests on Binance's read-back, as before TEAL-178.
+
+The check runs at the read-back, at each leg read, before each leg cancel is sent,
+and once more as the command ends. A possible fill keeps every leg not yet
+cancelled. Each leg already cancelled is named as possibly leaving the position
+unprotected, to be placed again. That command then fails with outcome None, even
+when every cancel was acknowledged. A fill Binance reports only after the command
+has ended cannot change its result.
+
+An unprotected note opens with "We couldn’t confirm this order. Check Open Orders
+and Positions before trying again." This is NX's `UNKNOWN_ORDER_OUTCOME_MESSAGE`,
+which keeps the notice on screen. The phrase is true here: Binance read the
+entry back as cancelled unfilled, yet it may have filled. A doubt note that kept
+every leg opens with it too, for the same reason. Only a reported fill that kept
+the legs is informational. Unprotected notes come first in the detail.
+
+A rowless own order's stand-in (see Lost-row cancels) is read back too on
+USD-M and COIN-M, since only Binance's row shows its link; on PM its client ID
+shows it. Until its row is read it is named as an order, not an entry. Legs come
+from Binance, not the store, so a cancel sent before the private stream delivers
+them still finds them. Each of these ends the command by naming what `may still be
+open`:
+- a refused, lost or engine-sealed leg cancel, other than an algo cancel whose
+  owning endpoint reports it already gone;
+- in a command that covers a linked entry, the user's own algo cancel that fails,
+  by its kind and ID (as that entry's leg when its client ID shows it);
+- an entry read-back that fails, belongs to another order, or is not `CANCELED`;
+- a named leg Binance has no record of (`-2013`/`-2011`) on an entry younger than
+  `(count + 1) × 40 s + 5 s`, since its placement may still be in flight. Each
+  write is at most two 20 s attempts. Binance refuses a request stamped more than
+  1 s ahead of its clock, which bounds the reader's clock error; the rest is
+  margin. On an older entry the leg was never placed;
+- a leg row that fails the checks above, or a matching leg in any status other
+  than `NEW` or the four ended ones;
+- an entry the read-back shows ended with a fill. Its legs stay for the filled
+  part, and the command says so. The fill reaches the stored row with the cancel
+  reply's own rules, so a `-2011` cancel that marked it cancelled unfilled is
+  corrected;
+- an entry the read-back shows still open with a fill (`PARTIALLY_FILLED` after a
+  `-2011` cancel). Its fill is kept in the store and with Binance's fill evidence,
+  open orders are read again, and the entry is named as possibly still open with
+  its legs kept.
+
+Every terminal path also names unsent cascade calls, including one a failure
+stops just before sending, such as a PM leg still settling at the command bound. When the detail would
+overflow the roughly 4 KB terminal text budget, each warning present keeps its
+own sentence and lists its entries compactly, ending in "and N more": first the
+entries that filled after the cascade cancelled a leg ("may be unprotected.
+Place them again"), then, when any order may still be open, every linked entry
+the cancel covered. The text opens with whichever of those it carries.
+
+Entries placed before this change and split entries (above the maximum
+quantity) have no link. Their legs stay open after the entry is cancelled, as
+before. Symbol cancel-all is unchanged. On USD-M and PM it already cancels every
+algo order of the symbol. COIN-M cancels the algo rows its store holds.
+
+**Residual.** A plain USD-M or PM order with a full-length caller ID crafted as
+`…LK<count>S|T|B`, placed before this change, reads as linked. If software
+outside this SDK also placed a matching reduce-only algo on the opposite side
+with the exact linked `clientAlgoId`, that algo would be cancelled. This SDK
+never gives algos caller IDs, and COIN-M accepts no caller IDs. This is the
+same residual OKX accepted.
+
+**Live check** (team PM key, 2026-12-01, DOGEUSDT, this build's engine through
+the Tealstreet proxy):
+- control: cancelling only the entry left both legs `NEW`;
+- a full bracket placed by one engine and cancelled from a fresh one: both legs
+  were cancelled;
+- an SL-only bracket: its leg was cancelled;
+- each was confirmed by separate open-order reads.
+USD-M and COIN-M were not live-checked: the team has no key for those accounts
+yet.
+
+## Limit amends
+
+A USD-M or COIN-M LIMIT amend is one native modify, `PUT /fapi/v1/order` or
+`PUT /dapi/v1/order` (symbol, orderId, side, the order's whole quantity and
+price). This deliberately departs from the TypeScript reference's cancel-replace
+(TEAL-30). Binance documents that a modify failing PRICE_FILTER, PERCENT_FILTER or
+LOT_SIZE "will be rejected and the order will stay as it is". A cancel-replace
+there loses the order whenever the venue refuses the replacement, as AsterDEX
+did in Sentry TEALSTREET-NEXT-ENF.
+
+- A refusal reports `Your <symbol> order was not changed: <venue text>`
+  (Rejected), and nothing else is sent. The modify-count limit (-5026 USD-M,
+  -4198 COIN-M; "less than 10000" per order) says so plainly, and so does an
+  order Binance no longer has (-2011/-2013). Neither falls back to cancel-replace.
+  -2011, -2013 and -4000 (INVALID_ORDER_STATUS) also refresh open orders, since
+  the row may have filled or been cancelled. USD-M -5043 (a modification already
+  pending) says another change is still pending and asks the user to check first.
+  A reduce-only refusal (-2022) carries the engine's one reduce-only reason.
+  Every other modify code in Binance's futures error tables is a refusal that
+  keeps the order: -5024/-4199 (symbol not trading), -5025/-4196 (LIMIT only),
+  -5028/-4188 (outside the matching engine's recvWindow), -5029 (modified
+  notional), -5047 (reduceOnly inconsistent with the order), and the filter codes.
+  -1000, -1006 and -1007 stay Unknown. Codes come from the documentation; no live
+  capture was taken.
+- SAME_ORDER (-5027 USD-M, -4197 COIN-M) completes the amend: the order already
+  has that price and size.
+- A 200 whose row names this order is applied to it. NEW, PARTIALLY_FILLED and
+  FILLED moved it; CANCELED, EXPIRED, EXPIRED_IN_MATCH and REJECTED report that
+  it ended instead of moving and mark the row. Anything else, a row for another
+  order or symbol, a 408/5xx, a 429 or no answer stays Unknown and is never resent.
+- Binance cancels the order instead of modifying it in two cases. A size at or
+  below the filled amount is refused locally before any request. For a post-only
+  (GTX) order, Binance cancels it if the new price would execute immediately, and
+  answers 200 `CANCELED` (Sentry TEALSTREET-NEXT-DZG). The
+  `!bookTicker` stream is sampled every 5s, so the modify first reads the symbol's
+  live `ticker/bookTicker`, unsigned. A buy at or above the ask, or a sell at or
+  below the bid, is refused NotSent (`Your <symbol> order was not changed: as
+  post-only, …`), and so is a quote that cannot be read. The order keeps resting.
+  If the book moves between that read and the modify, a 200 `CANCELED` or -5022
+  says `Your <symbol> post-only order was cancelled: its new price would have
+  filled immediately`, kind `rejected`, with `venueCode` `-5022` only when Binance
+  sent that code (TEAL-502). The outcome stays the engine's: the modify is journaled
+  as accepted with the cancel as its effect, so it is neither `rejected` nor
+  `unknown`. The modify is never resent.
+- A reduce-only USD-M limit sends `reduceOnly=true`, so Binance skips the notional
+  minimum as it does at placement. COIN-M documents no such parameter, and hedge
+  mode refuses it (Binance marks hedge-mode closes reduce-only), so neither sends
+  it. No local notional or lot check is added: Binance validates the modify and
+  keeps the order.
+- An `AMENDMENT` push moves the row's price and size, including on a partly filled
+  order, so a lost modify answer still leaves the row right.
+
+### Lost native modify answers (TEALSTREET-NEXT-EZ4)
+
+An Unknown USD-M/COIN-M native limit modify still fails the original command as
+Unknown and is never resent. Previously, the private stream and fenced
+open-orders refresh repaired the order row without resolving the user's amend
+outcome. The venue now also makes one signed, read-only `GET /fapi/v1/order` or
+`GET /dapi/v1/order`, by the original symbol and native order ID. It has its own
+20-second bound and no retry, including in a frame-fed page writer. It uses the
+page's read credentials and original command ID; source-host events cannot settle
+that command. The venue's existing request-weight/418/429 background-read pause
+skips the query and leaves Unknown, with no deferred retry. Existing account
+reconciliation is unchanged.
+
+A valid native row with the requested price and whole quantity, in NEW,
+PARTIALLY_FILLED or FILLED state, confirms the requested state and updates the
+row. A later local mutation or any intervening Store order revision invalidates
+that read's evidence, so it cannot overwrite a newer stream update or settle an
+older intent. Unreadable, foreign, missing, terminally cancelled or mismatching
+rows, read failures and timeouts leave Unknown. A mismatching immediate query
+cannot prove that the original request will never apply. A newer source frame
+also invalidates an in-flight page query. PM and stop cancel-replace are outside
+this path. No other `FRAME_FED_VENUES` currently has this amend-reconciliation
+event or an equivalent frame-fed skip of its confirming one-order read.
+
+The result travels on the existing `engine-event` channel as
+`order.amend_reconciled` at info level, with numeric original `command`, `orderId`,
+`symbol`, `phase: "reconciliation"` and `outcome: "applied" | "unknown"`. The
+original command terminal, journal and audit remain Unknown. Hosts forward the
+follow-up after the original command observer retires. Consumers must match its
+command to the original intent and preserve their account/wake/visibility fences;
+the SDK's generic info log alone does not settle an amend toast.
+
+For TEALSTREET-NEXT-EZJ, a proven readback also lifts the original command's
+exclusive symbol admission fence, so a fresh user command can proceed. The
+original Unknown is never rewritten or resent. A fence shared with another
+uncertain write, an unattributed/account fence or a newer fence still requires
+the existing complete order reconciliation; a single-order proof cannot clear it.
+
+The tunnel checks readiness before claim: a known disconnected socket sends
+nothing and follows preparation failure/repreparation. Once dispatched, a lost
+tunnel connection cannot prove whether Binance received the write and remains
+Network/Unknown. No exception text grants a resend after handoff.
+
+PM keeps cancel-replace for limits, although Binance publishes `PUT /papi/v1/um/order`.
+Spot and Options have no modify. Every stop, take-profit and trailing stop is an algo
+order, which the modify endpoint does not accept.
+
+### Price band before a cancel-replace
+
+A PM or Spot LIMIT amend checks the replacement's price against the symbol's
+PERCENT_PRICE band before the cancel. A replacement that would break it is refused
+NotSent with `Your <symbol> order was not changed: Binance accepts a <side> limit at
+most|least <limit> right now (<source> <reference> × <multiplier>), so its replacement
+at <price> would be refused after the cancel`. `<source>` is the mark price, the
+reference price, the N-minute average price or the last price, and `<limit>` is the
+furthest tick inside the band, computed exactly in decimal. Nothing is cancelled (Spot
+sends only its unsigned reference read), and the order keeps resting. The legacy
+TypeScript reference has no such check; it cancels and lets the replacement fail.
+
+- **PM (USD-M filter):** `PERCENT_PRICE`. A buy may be at most mark × `multiplierUp`, a
+  sell at least mark × `multiplierDown`. The other side is open, as Binance documents.
+  The reference is the store's mark price, which is also Binance's reference.
+- **Spot:** `PERCENT_PRICE_BY_SIDE` (every symbol carries it): a buy must fall within
+  `bidMultiplierDown`..`bidMultiplierUp`, a sell within `askMultiplierDown`..`askMultiplierUp`.
+  A plain `PERCENT_PRICE` bounds both sides, and is used only when BY_SIDE is absent.
+  Binance measures against its own reference price, or, when that is null, the average
+  over the filter's `avgPriceMins` (the last price when it is 0). The store holds none of
+  these, so the amend first sends an unsigned `GET /api/v3/referencePrice`, and the
+  cancel waits for the answer. A null reference or a 400 `-2043` (no reference ever set)
+  then reads `/api/v3/avgPrice`, whose `mins` must equal `avgPriceMins`, or
+  `/api/v3/ticker/price` for a window of 0. Spot refuses signed parameters on these
+  endpoints (`-1101`). An unreadable answer, a foreign symbol, a non-positive price, a
+  mismatched window or an unknown `avgPriceMins` refuses the amend NotSent: a blind
+  cancel is what this check exists to prevent. The reference can still move between
+  the read and the replacement. The replacement carries the price the band approved
+  and the reference that approved it. If a tick-size refresh in between re-rounds it
+  past an edge, it takes the furthest tick inside the band instead (PM likewise). When
+  the new tick leaves no price inside the band, the readback refuses before the cancel;
+  after the cancel, the amend fails as cancelled-not-replaced rather than send one.
+- Bands are parsed with the exchangeInfo rows and applied only when that catalogue
+  publishes, so a failed refresh leaves the previous band with the previous market.
+- **No check:** an amend proceeds unchanged when the symbol has no band, or when a PM
+  mark price is unknown (Spot refuses instead, as above). The check also never applies
+  to Options (its exchangeInfo publishes no PERCENT_PRICE), to stops, take-profits or
+  trailing stops (a stop's trigger sits outside the band by design), or to USD-M/COIN-M
+  (the native modify keeps the order when it is refused).
+- PM uses the store's mark as it stands. After a market-socket outage a stale mark can
+  refuse an amend Binance would accept (the order keeps resting), or pass one it refuses
+  (as before this check).
+- The size-only amend is checked too: its replacement carries the resting price, which
+  a moved reference can have left outside the band.
 
 ## Bounded fill and order history
 
@@ -120,3 +470,49 @@ are preserved, and additional reads occur only when a physical page saturates.
 All pages retain that request's original read root and deadline. The fold
 reconstructs intervals after native draining and refuses an incomplete source.
 Other venues retain their existing fill-read windows.
+
+## Lost-row cancels
+
+`CancelOrdersWithSymbols` plans from the store's row or kept lost copy
+(`Store::lost_order`). For an id with neither (AGT-394), it plans a limit stand-in
+on the named symbol, but only for a command carrying `own_orders`: the chaser or a
+TWAP naming an order it placed, so the symbol is proven. Any other caller's rowless
+id is refused NotSent (TEAL-23): -2011 on a wrong symbol would read as cancelled
+while the order rests on its real one. The wire never sets `own_orders`.
+
+The stand-in cancels on the order endpoint by our client id on Spot and PM, or by
+Binance's numeric order id (a positive integer) on USD-M, COIN-M and Options. An
+unknown market, or an id in the wrong form, is refused NotSent. `placement_acks`
+holds only `CancelOrders` and `AmendOrder`, so a stand-in for an acknowledged
+placement whose row has not arrived goes at once, planned as the row would plan it.
+
+A validated cancel ack proves the stand-in cancelled. A -2011 answer means no such
+order is open, filled or cancelled. It is answered as it is for a listed row, and no
+store row is invented. On USD-M and COIN-M the stand-in carries the numeric id, so
+-2011 records the same native evidence as for a listed row (`note_unknown_cancels`:
+the id counts as gone until later snapshots keep listing it); Spot and PM record
+none. The chaser then reads the venue's fills.
+
+## PM algo cancel read-back
+
+PM answers `DELETE /papi/v1/um/algo/order` with `{"complete":true}` and applies the
+cancel about 1.1 s later (seen live, TEAL-187), so the cancel is proven only by a
+targeted `um/algo/algoOrder` read showing `CANCELED` with no triggered child. A
+read that still shows our order `NEW`, or answers `-2013` (seen live in the same
+window, before `CANCELED`), is read again every 500 ms, up to eight more times
+(about 4 s), before the cancel ends Unknown ("could not be confirmed"). `-2013`
+alone is never success. Only the read repeats: the cancel is never resent. Any
+other read error, a foreign or triggered proof, or a target the store shows
+filled or rebound ends Unknown at once. Each read still needs 20 s left in the
+command's bound. Every such Unknown emits one `order.outcome_unknown` event naming
+the acknowledged DELETE's request and status; a proven cancel emits none.
+
+## Options causal open-orders read (TEAL-1006)
+
+Options `refreshes_orders` is true, like the other variants. Binance's own connector describes
+[GET /eapi/v1/openOrders](https://github.com/binance/binance-connector-python/blob/master/clients/derivatives_trading_options/src/binance_sdk_derivatives_trading_options/rest_api/api/trade_api.py)
+as "all open orders" (weight 40 without a symbol) with no limit parameter; options have no
+trigger orders. An order on a contract the client does not carry is skipped, does not block the
+cover and is never claimed as absent; a carried row that does not map, or a row naming no
+contract, fails the whole read. Options have no order stream
+here, so a placement answered while a read is out fences that read.

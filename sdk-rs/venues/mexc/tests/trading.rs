@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 mod support;
 use safe_cex_engine::model::{BybitBbo, OrderStatus, PlaceOrderOpts};
 use safe_cex_engine::{Action, Command, Event, Notice, Response};
@@ -829,11 +830,53 @@ fn a_size_below_one_contract_is_refused_not_rounded_up() {
             "{amount}"
         );
         assert!(
-            actions.iter().any(|a| format!("{a:?}")
-                .contains("MEXC order size is below the 1 contract minimum (0.0001 BTC)")),
+            actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+                if error.message.contains(&format!(
+                    "Order size {amount} contracts is below MEXC's minimum of 1 contract (0.0001 BTC)."
+                )))),
             "{actions:?}"
         );
     }
+}
+
+/// MEXC orders count contracts while the market's step and minimum are base-scaled:
+/// with 10 BTC contracts and minVol 2, two contracts pass and one is refused.
+#[test]
+fn the_minimum_is_counted_in_contracts_not_base() {
+    let markets = support::MARKETS
+        .replace("\"contractSize\":0.0001", "\"contractSize\":10")
+        .replace("\"minVol\":1", "\"minVol\":2");
+    let place = |amount: f64| {
+        let (mut e, _, reads, _) = private_started_with_markets(&markets);
+        for r in reads {
+            response(&mut e, &r, r#"{"success":true,"code":0,"data":[]}"#);
+        }
+        e.drain_actions().for_each(drop);
+        let mut opts = order();
+        opts.amount = amount;
+        e.handle(
+            200.0,
+            Event::Command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![opts],
+            }),
+        );
+        e
+    };
+    let r = requests(&mut place(2.0)).remove(0);
+    assert!(
+        r.body.as_ref().unwrap().contains("\"vol\":2.0"),
+        "{:?}",
+        r.body
+    );
+    let mut e = place(1.0);
+    let failure = failures(&mut e).remove(0);
+    assert_eq!(
+        failure.message,
+        "Order size 1 contract is below MEXC's minimum of 2 contracts (20 BTC)."
+    );
+    assert_eq!(failure.kind, Some(safe_cex_engine::ErrorKind::InvalidInput));
+    assert_eq!(failure.outcome, Some(safe_cex_engine::Outcome::NotSent));
 }
 
 /// Whole contracts pass through, and half a contract or more rounds to the nearest one.
@@ -882,7 +925,10 @@ fn a_reduce_only_order_below_one_contract_is_refused() {
     assert!(
         actions
             .iter()
-            .any(|a| format!("{a:?}").contains("below the 1 contract minimum")),
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+                if error.message.contains(
+                "Order size 0.02 contracts is below MEXC's smallest order step of 1 contract (0.0001 BTC)."
+            ))),
         "{actions:?}"
     );
 }
@@ -1248,6 +1294,7 @@ fn plan_stop_amend_keeps_latest_native_source_after_ws() {
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
         implied_volatility: None,
+        attached_stop_scope: None,
     };
     e.handle(
         200.0,
@@ -2053,7 +2100,10 @@ fn an_amend_below_the_contract_minimum_is_refused_before_the_cancel() {
         "{actions:?}"
     );
     assert!(
-        format!("{actions:?}").contains("the order is unchanged"),
+        actions.iter().any(
+            |a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+            if error.message.contains("the order is unchanged"))
+        ),
         "{actions:?}"
     );
 }
@@ -2086,10 +2136,11 @@ fn a_replacement_refused_after_the_cancel_says_the_order_is_gone() {
     );
     let refused = failures(&mut e);
     assert!(
-        refused
-            .iter()
-            .any(|f| f.message.contains("Your BTC_USDT order is gone")
-                || f.message.contains("Your BTCUSDT order is gone")),
+        refused.iter().any(|f| f
+            .message
+            .contains("Your BTC_USDT order was cancelled and its replacement was declined")
+            || f.message
+                .contains("Your BTCUSDT order was cancelled and its replacement was declined")),
         "{refused:?}"
     );
 }
@@ -2143,9 +2194,10 @@ fn a_market_close_without_an_amount_closes_the_whole_position() {
     let actions = prepared(&mut e, 400.0);
     assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
     assert!(
-        actions
-            .iter()
-            .any(|a| format!("{a:?}").contains("MEXC order requires a positive native amount")),
+        actions.iter().any(
+            |a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+                if error.message.contains("MEXC order requires a positive native amount"))
+        ),
         "{actions:?}"
     );
     // Nothing to close on the short side: refused before any send.
@@ -2154,9 +2206,10 @@ fn a_market_close_without_an_amount_closes_the_whole_position() {
     let actions = prepared(&mut e, 400.0);
     assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
     assert!(
-        actions
-            .iter()
-            .any(|a| format!("{a:?}").contains("MEXC close requires an open position")),
+        actions.iter().any(
+            |a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+                if error.message.contains("MEXC close requires an open position"))
+        ),
         "{actions:?}"
     );
 }
@@ -2194,9 +2247,12 @@ fn a_reduce_only_order_with_nothing_to_reduce_is_refused_before_sending() {
         } else {
             assert!(http.is_empty(), "{http:?}");
             assert!(
-                actions.iter().any(|a| format!("{a:?}").contains(
-                    "MEXC reduce-only buy needs an open short position on BTCUSDT to reduce"
-                )),
+                actions.iter().any(
+                    |a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+                        if error.message.contains(
+                        "MEXC reduce-only buy needs an open short position on BTCUSDT to reduce"
+                    ))
+                ),
                 "{actions:?}"
             );
         }
@@ -2307,10 +2363,23 @@ fn protective_price_edit_uses_native_modify_without_cancel() {
     assert_eq!(body["triggerPrice"], "54000");
     assert_eq!(body["trend"], 2);
     reply(&mut e, &edit, 400., r#"{"success":true,"code":0}"#);
-    assert!(!drained(&mut e).iter().any(|a| matches!(
+    let actions = drained(&mut e);
+    assert!(!actions.iter().any(|a| matches!(
         a,
         Action::Http(_) | Action::Notice(Notice::CommandFailed { .. })
     )));
+    // TEAL-215: a DELEGATED receipt settles applied only on the edited order's id.
+    let results: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::CommandDone {
+                command: 91,
+                result,
+            }) => Some(result.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, [r#"["guarded"]"#], "{actions:?}");
 }
 #[test]
 fn protective_quantity_edit_never_cancels_with_stale_reference() {
@@ -2650,7 +2719,7 @@ fn protective_terminal_read_never_treats_absence_or_triggered_as_cancel_proof() 
         inspect_reply(&mut e, &terminal, 330., &row);
         let actions = drained(&mut e);
         assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
-        assert!(actions.iter().any(|a|matches!(a,Action::Notice(Notice::CommandFailed{error,..}) if error.protection.is_none() && error.outcome.is_none() && error.partial.as_ref().is_some_and(|partial|partial.order_ids==["guarded"]) && error.message.contains("status is unknown"))),"{actions:?}");
+        assert!(actions.iter().any(|a|matches!(a,Action::Notice(Notice::CommandFailed{error,..}) if error.protection.is_none() && error.outcome.is_none() && error.partial.as_ref().is_some_and(|partial|partial.order_ids==["guarded"]) && error.message.contains("confirm"))),"{actions:?}");
     }
 }
 
@@ -2864,7 +2933,7 @@ fn protective_terminal_inspection_is_bounded_without_resending_cancel() {
                 .unwrap();
             e.handle(at, Event::TimerFired { timer });
         } else {
-            assert!(actions.iter().any(|a|matches!(a,Action::Notice(Notice::CommandFailed{error,..}) if error.protection.is_none() && error.outcome.is_none() && error.partial.as_ref().is_some_and(|partial|partial.order_ids==["guarded"]) && error.message.contains("status is unknown"))));
+            assert!(actions.iter().any(|a|matches!(a,Action::Notice(Notice::CommandFailed{error,..}) if error.protection.is_none() && error.outcome.is_none() && error.partial.as_ref().is_some_and(|partial|partial.order_ids==["guarded"]) && error.message.contains("confirm"))));
         }
     }
 }
@@ -3092,8 +3161,11 @@ fn protective_rate_limit_on_replacement_or_put_back_is_unknown_without_protectio
                 .unwrap();
             assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
             assert!(error.protection.is_none());
-            assert!(error.message.contains("is unknown"), "{error:?}");
-            assert!(error.message.contains("Open Orders") && error.message.contains("position"));
+            assert!(error.message.contains("confirm"), "{error:?}");
+            assert!(
+                error.message.to_ascii_lowercase().contains("open orders")
+                    && error.message.contains("position")
+            );
             assert!(!error.message.contains("both refused"));
         }
     }
@@ -3138,9 +3210,10 @@ fn protective_native_rate_limit_is_unknown_without_not_changed_or_cancel() {
             .unwrap();
         assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
         assert!(error.protection.is_none());
-        assert!(error.message.contains("is unknown"), "{error:?}");
+        assert!(error.message.contains("confirm"), "{error:?}");
         assert!(
-            error.message.contains("Open Orders") && error.message.contains("position"),
+            error.message.to_ascii_lowercase().contains("open orders")
+                && error.message.contains("position"),
             "{error:?}"
         );
         assert!(!error.message.contains("not changed"));
@@ -3317,13 +3390,12 @@ fn protective_ambiguous_envelope_codes_never_restore_or_report_not_sent() {
                     "mode={mode}, status={status}, code={code}"
                 );
                 assert!(errors[0].protection.is_none());
+                assert!(errors[0].message.contains("confirm"), "{:?}", errors[0]);
                 assert!(
-                    errors[0].message.contains("status is unknown"),
-                    "{:?}",
                     errors[0]
-                );
-                assert!(
-                    errors[0].message.contains("Open Orders")
+                        .message
+                        .to_ascii_lowercase()
+                        .contains("open orders")
                         && errors[0].message.contains("position")
                 );
                 assert!(!errors[0].message.contains("restored"));
@@ -4181,12 +4253,13 @@ fn protective_engine_sealed_unknown_reports_uncertainty_on_every_write_leg() {
                 })
                 .collect();
             assert_eq!(errors.len(), 1, "{leg}/{status}: {actions:?}");
+            assert_unknown_hook(&actions, request.id, Some(status), 1);
             let error = errors[0];
             assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
             assert!(error.protection.is_none(), "{leg}/{status}: {error:?}");
             assert_eq!(
                 error.message,
-                "The outcome of your BTCUSDT protection update is unknown. Check Open Orders and your position before replacing protection.",
+                "Your BTCUSDT protection update wasn’t confirmed. Check your open orders and position before adding protection.",
                 "{leg}/{status}"
             );
             assert!(!actions.iter().any(|a| match a {
@@ -4208,6 +4281,7 @@ fn protective_engine_sealed_unknown_reports_uncertainty_on_every_write_leg() {
                 },
             );
             let late = drained(&mut e);
+            assert_unknown_hook(&late, request.id, Some(status), 0);
             assert!(
                 !late.iter().any(|a| matches!(
                     a,
@@ -4220,6 +4294,151 @@ fn protective_engine_sealed_unknown_reports_uncertainty_on_every_write_leg() {
                 )),
                 "{leg}/{status}: duplicate failure is inert: {late:?}"
             );
+        }
+    }
+}
+
+fn assert_unknown_hook(
+    actions: &[Action],
+    request: safe_cex_engine::RequestId,
+    status: Option<u16>,
+    count: usize,
+) {
+    let events: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::Event(e)) if e.code == "order.outcome_unknown" => Some(e),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events.len(), count, "{actions:?}");
+    for event in events {
+        let field = |key| {
+            event
+                .fields
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value)
+        };
+        assert_eq!(field("request"), Some(&request.0.to_string().into()));
+        assert_eq!(field("outcome"), Some(&"unknown".into()));
+        assert_eq!(
+            field("status"),
+            status.map(safe_cex_engine::Value::from).as_ref()
+        );
+        assert_eq!(event.fields.len(), 5 + usize::from(status.is_some()));
+        let request = field("request").unwrap().as_str().unwrap();
+        assert!((1..=20).contains(&request.len()) && request.bytes().all(|b| b.is_ascii_digit()));
+        for (key, value) in &event.fields {
+            let text = format!("{key} {value:?}");
+            for forbidden in [
+                "http",
+                "/api/",
+                "?",
+                "=",
+                "signature",
+                "payload",
+                "never-log",
+                "apiKey",
+            ] {
+                assert!(!text.contains(forbidden), "{text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn unknown_hook_native_and_transport_are_exactly_once_in_both_lanes() {
+    for managed in [false, true] {
+        for mode in ["native", "refusal", "transport", "streamed"] {
+            let (mut e, request) = if managed {
+                let (mut e, _, _) = guarded_fixture();
+                let inspect = protective_amend(&mut e, None, 300.);
+                inspect_reply(&mut e, &inspect, 310., &protective_plan_row(1));
+                let request = requests(&mut e).remove(0);
+                (e, request)
+            } else {
+                let mut e = ready();
+                e.handle(
+                    300.,
+                    Event::Command(Command::PlaceOrders {
+                        command: 91,
+                        orders: vec![order()],
+                    }),
+                );
+                let request = requests(&mut e).remove(0);
+                (e, request)
+            };
+            let body = if mode == "refusal" {
+                r#"{"success":false,"code":2006,"message":"never-log"}"#
+            } else {
+                r#"{"success":false,"code":500,"message":"https://never-log.test/api/?signature=payload"}"#
+            };
+            if mode == "transport" {
+                e.handle(
+                    340.,
+                    Event::HttpFailed {
+                        request: request.id,
+                        error: body,
+                    },
+                );
+            } else if mode == "streamed" {
+                e.handle(
+                    338.,
+                    Event::HttpStart {
+                        request: request.id,
+                        status: 503,
+                        headers: "",
+                    },
+                );
+                e.handle(
+                    339.,
+                    Event::HttpChunk {
+                        request: request.id,
+                        data: body.as_bytes(),
+                    },
+                );
+                e.handle(
+                    340.,
+                    Event::HttpEnd {
+                        request: request.id,
+                    },
+                );
+            } else {
+                reply(&mut e, &request, 340., body);
+            }
+            let actions = drained(&mut e);
+            let unknown = mode != "refusal";
+            let status = match mode {
+                "transport" => None,
+                "streamed" => Some(503),
+                _ => Some(200),
+            };
+            assert_unknown_hook(&actions, request.id, status, usize::from(unknown));
+            assert_eq!(
+                actions
+                    .iter()
+                    .filter(|a| matches!(a,
+                        Action::Notice(Notice::CommandFailed { command: 91, error })
+                        if (error.outcome == Some(safe_cex_engine::Outcome::Unknown)) == unknown
+                    ))
+                    .count(),
+                1,
+                "managed={managed}/{mode}: {actions:?}"
+            );
+            assert!(
+                !actions.iter().any(|a| match a {
+                    Action::Http(request) => request.method != safe_cex_engine::Method::Get,
+                    Action::ManagedHttp(action) => matches!(&**action,
+                    safe_cex_engine::request_context::HttpAction::Prepare { request, .. }
+                    | safe_cex_engine::request_context::HttpAction::Bind { request, .. }
+                    if request.method != safe_cex_engine::Method::Get),
+                    _ => false,
+                }),
+                "{actions:?}"
+            );
+            reply(&mut e, &request, 341., body);
+            assert_unknown_hook(&drained(&mut e), request.id, status, 0);
         }
     }
 }
@@ -4306,5 +4525,194 @@ fn protective_replacement_rechecks_after_the_signed_bind() {
             errors[0].protection,
             Some(safe_cex_engine::error::Protection::Unprotected)
         );
+    }
+}
+
+// AGT-115: a stop or take-profit body carries only its own trigger, so attached legs
+// were dropped. Any non-limit/market entry with a non-zero leg, sized or whole-position,
+// now refuses the whole command before any write, a plain limit beside it too.
+#[test]
+fn a_stop_entry_with_attached_legs_is_refused_before_any_write() {
+    use safe_cex_engine::model::OrderType;
+    let refusal = safe_cex_engine::model::stop_entry_legs_refusal("MEXC");
+    for kind in [
+        OrderType::StopLoss,
+        OrderType::TakeProfit,
+        OrderType::Conditional,
+        OrderType::TrailingStopLoss,
+    ] {
+        for amount in [60.0, 0.0] {
+            for (stop_loss, take_profit) in [
+                (Some(50000.0), None),
+                (None, Some(70000.0)),
+                (Some(0.0), Some(70000.0)),
+            ] {
+                let mut e = ready();
+                let mut stop = order();
+                stop.kind = kind;
+                stop.amount = amount;
+                stop.trigger_price = Some(61000.0);
+                stop.stop_loss = stop_loss;
+                stop.take_profit = take_profit;
+                e.handle(
+                    200.0,
+                    Event::Command(Command::PlaceOrders {
+                        command: 1,
+                        orders: vec![order(), stop],
+                    }),
+                );
+                let actions = drained(&mut e);
+                assert!(
+                    !actions.iter().any(|a| matches!(a, Action::Http(_))),
+                    "{kind:?} {amount}"
+                );
+                assert!(e.store().orders().is_empty());
+                assert!(
+                    actions.iter().any(|a| matches!(a,
+                        Action::Notice(Notice::CommandFailed { error, .. })
+                        if error.legacy_text() == refusal
+                            && error.outcome == Some(safe_cex_engine::Outcome::NotSent))),
+                    "{kind:?} {amount}: {actions:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_trade_refusal_keeps_typed_rate_limit() {
+    let mut e = ready();
+    e.handle(
+        101.,
+        Event::Command(Command::PlaceOrders {
+            command: 91,
+            orders: vec![order()],
+        }),
+    );
+    let request = requests(&mut e)
+        .into_iter()
+        .find(|r| r.method == safe_cex_engine::Method::Post)
+        .expect("write");
+    assert_eq!(
+        e.legacy_http_budget_class(request.id, &request.url),
+        safe_cex_engine::request_budget::RequestClass::OrderWrite
+    );
+    assert_eq!(e.http_write_commands(request.id), [91]);
+    e.legacy_http_budget_refused(102., request.id, "Allowance reached. Try again shortly.");
+    let errors = failures(&mut e);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(
+        errors[0].kind,
+        Some(safe_cex_engine::ErrorKind::RateLimited)
+    );
+    assert_eq!(errors[0].outcome, Some(safe_cex_engine::Outcome::NotSent));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn budget_refused_post_cancel_read_does_not_claim_protection_is_gone() {
+    let (mut e, _, _) = guarded_fixture();
+    let read = protective_amend(&mut e, Some(70.), 300.);
+    inspect_reply(&mut e, &read, 310., &protective_plan_row(1));
+    let cancel = requests(&mut e).remove(0);
+    reply(&mut e, &cancel, 320., r#"{"success":true,"code":0}"#);
+    e.prepare_dispatch(330.);
+    let preparation = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::ManagedHttp(a) => match *a {
+                safe_cex_engine::request_context::HttpAction::Prepare {
+                    preparation,
+                    request,
+                    ..
+                } if request.url.contains("planorder/list/orders") => Some(preparation),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    e.http_preparation_failed(
+        330.,
+        preparation,
+        safe_cex_engine::request_context::Error::Invalid,
+        safe_cex_engine::VenueError::new("Allowance reached. Try again shortly.")
+            .kind(safe_cex_engine::ErrorKind::RateLimited)
+            .outcome(safe_cex_engine::Outcome::NotSent),
+    );
+    let actions = drained(&mut e);
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { error, .. }) => Some(error),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
+    assert_ne!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert!(error.protection.is_none());
+    assert!(!error.message.contains("no longer open"));
+}
+
+// A non-200 write answer keeps MEXC's numeric code and the request family, never its free
+// text, so an HTTP 400 names its cause (TEALSTREET-NEXT-E4W).
+#[test]
+fn http_write_refusal_keeps_the_venue_code_and_request_class() {
+    use safe_cex_engine::{ErrorKind, Outcome};
+    for (status, body, text, code) in [
+        (
+            400,
+            r#"{"success":false,"code":2005,"message":"PRIVATE-CANARY"}"#,
+            "MEXC HTTP 400 requestClass=trade venueCode=2005",
+            Some("2005"),
+        ),
+        (400, "<html>PRIVATE-CANARY</html>", "MEXC HTTP 400", None),
+        (400, r#"{"code":0.5}"#, "MEXC HTTP 400", None),
+        (
+            429,
+            r#"{"success":false,"code":510,"message":"PRIVATE-CANARY"}"#,
+            "MEXC HTTP 429 requestClass=trade venueCode=510",
+            Some("510"),
+        ),
+        (
+            503,
+            r#"{"success":false,"code":2005,"message":"PRIVATE-CANARY"}"#,
+            "MEXC HTTP 503 requestClass=trade venueCode=2005",
+            Some("2005"),
+        ),
+    ] {
+        let mut e = ready();
+        e.handle(
+            200.0,
+            Event::Command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![order()],
+            }),
+        );
+        let r = requests(&mut e).remove(0);
+        e.handle(
+            300.0,
+            Event::HttpResponse {
+                request: r.id,
+                response: Response {
+                    status,
+                    headers: "",
+                    body,
+                },
+            },
+        );
+        let [error] = failures(&mut e)
+            .try_into()
+            .unwrap_or_else(|f| panic!("{f:?}"));
+        assert_eq!(error.message, text, "{body}");
+        assert_eq!(error.venue_code.as_deref(), code, "{body}");
+        assert_eq!(error.venue_message, None, "{body}");
+        // The HTTP status alone still decides kind and outcome.
+        let by_status = match status {
+            429 => (Some(ErrorKind::RateLimited), Some(Outcome::Rejected)),
+            503 => (None, Some(Outcome::Unknown)),
+            _ => (Some(ErrorKind::Rejected), Some(Outcome::Rejected)),
+        };
+        assert_eq!((error.kind, error.outcome), by_status, "{status} {body}");
     }
 }

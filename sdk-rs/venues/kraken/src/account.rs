@@ -572,27 +572,36 @@ impl Kraken {
             let selected = self.select_http(ids, method, path)?;
             let selection = *selected.selection();
             let context = self.signing_context(cx, &pending, method, selected.credential())?;
+            let trading = matches!(&pending, Pending::Trade(_));
             if let Pending::Trade(request) = &mut pending {
                 request.context = Some(context.clone());
             }
             let recipe = selected
                 .futures_http(method, path, &form, self.options.testnet, 5000.)
                 .map_err(|_| "Invalid Kraken signing request")?;
-            cx.request_selected_managed(
-                context.clone(),
-                &selection,
-                None,
-                method,
-                recipe.url().into(),
-                recipe.body().map(str::to_owned),
-                Box::new(recipe),
-                Pending::Signing(Box::new(pending), context),
-            )
-            .map_err(|(_, reason)| reason.to_string())?;
+            let request = cx
+                .request_selected_managed(
+                    context.clone(),
+                    &selection,
+                    None,
+                    method,
+                    recipe.url().into(),
+                    recipe.body().map(str::to_owned),
+                    Box::new(recipe),
+                    Pending::Signing(Box::new(pending), context),
+                )
+                .map_err(|(_, reason)| reason.to_string())?;
+            if trading {
+                self.note_trading_request(request, true);
+            }
             return Ok(());
         }
         let SignedParts { url, headers, body } = self.signed_parts(cx, method, path, form)?;
-        cx.request(method, url, headers, body, pending);
+        let trading = matches!(&pending, Pending::Trade(_));
+        let request = cx.request(method, url, headers, body, pending);
+        if trading {
+            self.note_trading_request(request, false);
+        }
         Ok(())
     }
     pub(crate) fn signed_streamed(
@@ -1261,7 +1270,7 @@ impl Kraken {
                                 }
                             }
                             cx.fill(Fill {
-                                id: None,
+                                id: Some(e.fill_id.to_string()),
                                 order_id: e.order_id.to_string(),
                                 symbol: e.instrument.to_string(),
                                 side: if e.buy {
@@ -1336,13 +1345,14 @@ impl Kraken {
                 }
             }
             "open_positions" | "open_positions_snapshot" => {
+                cx.store.invalidate_positions();
+                self.account.positions_revision += 1;
                 if let Some(raw) = msg.positions {
                     let mut request = Request::new(Scope::Positions, 0, 0, 0);
                     let result = json::each::<&RawValue>(raw.get(), |item| {
                         self.account_position_item(cx, &mut request, item.get(), true)
                     });
                     if result.is_ok() && request.valid {
-                        self.account.positions_revision += 1;
                         self.account
                             .payloads
                             .insert("open_positions".into(), cx.now);
@@ -1350,6 +1360,7 @@ impl Kraken {
                         let mapped = recovered(&builder, |p| (&p.id, &p.symbol));
                         self.account
                             .rearm_skips("position:", builder.rejected() == 0, mapped);
+                        let complete = builder.rejected() == 0 && request.unlisted.is_empty();
                         let mut positions =
                             builder.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                         if !self.account.snapshot_positions_seen
@@ -1365,6 +1376,7 @@ impl Kraken {
                         }
                         self.account.snapshot_positions_seen = true;
                         self.account_commit_positions(cx, positions);
+                        cx.store.reconcile_positions(complete);
                     } else {
                         cx.notice(
                             Level::Warn,
@@ -1599,7 +1611,7 @@ impl Kraken {
         cx.store.set_orders(mapped);
     }
     fn account_commit_positions(&mut self, cx: &mut Cx<'_, Pending>, mut positions: Vec<Position>) {
-        positions.retain(|p| p.contracts > 0.0);
+        positions.retain(|p| p.contracts != 0.0 || p.notional != 0.0);
         for p in &positions {
             self.account_settings_store(
                 cx,
@@ -1730,6 +1742,7 @@ impl Kraken {
         item: &str,
         live: bool,
     ) {
+        cx.store.invalidate_positions();
         match serde_json::from_str::<PositionWire<'_>>(item) {
             Ok(row) => {
                 if row.symbol.is_empty() {
@@ -1859,6 +1872,8 @@ impl Kraken {
                         }
                     }
                     self.account_commit_positions(cx, positions);
+                    cx.store
+                        .reconcile_positions(!rejected && request.unlisted.is_empty());
                     if rejected {
                         let error = VenueError::new("Kraken positions: a row could not be mapped");
                         self.account.fresh_positions.failed(cx, 0, read, &error);
@@ -1982,7 +1997,10 @@ fn read_error(response: Response<'_>) -> VenueError {
         (_, "authenticationError" | "unauthorized" | "nonceBelowThreshold" | "nonceDuplicate") => {
             ErrorKind::AuthInvalid
         }
-        (_, "marketUnavailable" | "Server Error" | "Unavailable") => ErrorKind::VenueUnavailable,
+        // Cancel-only mode pauses new orders venue-wide; the next poll recovers (TEALSTREET-NEXT-F9W).
+        (_, "marketUnavailable" | "Server Error" | "Unavailable" | "cancelOnly") => {
+            ErrorKind::VenueUnavailable
+        }
         (400..=499, _) => ErrorKind::Rejected,
         (_, "") => ErrorKind::Internal,
         _ => ErrorKind::Rejected,
@@ -1993,11 +2011,12 @@ fn read_error(response: Response<'_>) -> VenueError {
     } else {
         format!(", Kraken code {native}")
     };
-    let error = VenueError::new(format!(
-        "Kraken account reconciliation failed (HTTP {}{detail})",
-        response.status
-    ))
-    .kind(kind);
+    let summary = if native == "cancelOnly" && kind == ErrorKind::VenueUnavailable {
+        "Kraken is in cancel-only mode; new orders are paused"
+    } else {
+        "Kraken account reconciliation failed"
+    };
+    let error = VenueError::new(format!("{summary} (HTTP {}{detail})", response.status)).kind(kind);
     if native.is_empty() {
         error
     } else {

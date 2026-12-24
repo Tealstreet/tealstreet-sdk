@@ -17,14 +17,12 @@ fn client_id_asterdex() {
     assert_eq!(actual, Value::Null, "asterdex: native none contract");
 }
 
+// AGT-50: the hosted intent UUID is not a native caller ID for backpack;
+// omit it and retain the router ledger/UUID as the dedupe authority.
 #[test]
 fn client_id_backpack() {
     let actual = serde_json::to_value(client_order_id("backpack", INTENT)).unwrap();
-    assert_eq!(
-        actual,
-        json!(INTENT),
-        "backpack: native numeric-follow-up contract"
-    );
+    assert_eq!(actual, Value::Null, "backpack: native none contract");
 }
 
 #[test]
@@ -85,6 +83,14 @@ fn client_id_bitgetusdc() {
     assert_eq!(actual, json!(HEX), "bitgetusdc: native hex contract");
 }
 
+// Bitrue's native adapter refuses caller IDs over 31 characters, so the 36-character
+// UUID (or its 32 hex digits) would refuse every hosted submit before the venue.
+#[test]
+fn client_id_bitrue() {
+    let actual = serde_json::to_value(client_order_id("bitrue", INTENT)).unwrap();
+    assert_eq!(actual, Value::Null, "bitrue: native none contract");
+}
+
 #[test]
 fn client_id_bitunix() {
     let actual = serde_json::to_value(client_order_id("bitunix", INTENT)).unwrap();
@@ -139,14 +145,12 @@ fn client_id_cryptocom() {
     assert_eq!(actual, json!(INTENT), "cryptocom: native uuid contract");
 }
 
+// AGT-50: the hosted intent UUID is not a native caller ID for grvt;
+// omit it and retain the router ledger/UUID as the dedupe authority.
 #[test]
 fn client_id_grvt() {
     let actual = serde_json::to_value(client_order_id("grvt", INTENT)).unwrap();
-    assert_eq!(
-        actual,
-        json!(INTENT),
-        "grvt: native numeric-follow-up contract"
-    );
+    assert_eq!(actual, Value::Null, "grvt: native none contract");
 }
 
 #[test]
@@ -169,10 +173,12 @@ fn client_id_hyperliquidspot() {
     );
 }
 
+// AGT-50: the hosted intent UUID is not a native caller ID for hyrotrader;
+// omit it and retain the router ledger/UUID as the dedupe authority.
 #[test]
 fn client_id_hyrotrader() {
     let actual = serde_json::to_value(client_order_id("hyrotrader", INTENT)).unwrap();
-    assert_eq!(actual, json!(INTENT), "hyrotrader: native uuid contract");
+    assert_eq!(actual, Value::Null, "hyrotrader: native none contract");
 }
 
 #[test]
@@ -239,6 +245,13 @@ fn client_id_okxeudemo() {
     assert_eq!(actual, json!(HEX), "okxeudemo: native hex contract");
 }
 
+// Derive's `label` holds 64 bytes and round-trips on order rows, so the UUID fits.
+#[test]
+fn client_id_derive() {
+    let actual = serde_json::to_value(client_order_id("derive", INTENT)).unwrap();
+    assert_eq!(actual, json!(INTENT), "derive: native uuid contract");
+}
+
 #[test]
 fn client_id_paradex() {
     let actual = serde_json::to_value(client_order_id("paradex", INTENT)).unwrap();
@@ -274,6 +287,7 @@ fn client_id_audit_covers_every_hosted_delegated_venue() {
         "bitget",
         "bitgetinverse",
         "bitgetusdc",
+        "bitrue",
         "bitunix",
         "blofin",
         "bybit",
@@ -283,6 +297,7 @@ fn client_id_audit_covers_every_hosted_delegated_venue() {
         "coinbase",
         "coinbasespot",
         "cryptocom",
+        "derive",
         "grvt",
         "hyperliquid",
         "hyperliquidspot",
@@ -310,9 +325,7 @@ fn client_id_audit_covers_every_hosted_delegated_venue() {
             .collect::<std::collections::BTreeSet<_>>(),
         audited
     );
-    // 058ce5b07 initially counted Bitrue; its missing native origin keeps it
-    // with the unhosted declarations, outside the active derivation census.
-    for venue in ["bingxspot", "txflow", "bitrue"] {
+    for venue in ["bingxspot", "txflow"] {
         assert!(!crate::delegated::enabled(venue));
     }
 }

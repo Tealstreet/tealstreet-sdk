@@ -1414,3 +1414,72 @@ fn subscription_receipt_maps_user_data_to_user_events_only() {
     assert_eq!(sibling.1, 1);
     assert!(sibling.2.is_nan());
 }
+
+#[test]
+fn malformed_state_envelopes_revoke_proof_and_fence_older_censuses() {
+    for text in [
+        r#"{"channel":"clearinghouseState","data":{"assetPositions":"bad"}}"#,
+        r#"{"channel":"clearinghouseState"}"#,
+        &format!(
+            r#"{{"channel":"clearinghouseState","data":{}}}"#,
+            STATE.replace("\"szi\":\"2\"", "\"szi\":\"bad\"")
+        ),
+    ] {
+        let (mut e, socket) = ready("disabled");
+        assert!(e.store().positions_complete());
+        let (socket, _) = reconnect(&mut e, socket, 2000.0);
+        let reads = prepared_now(&mut e)
+            .into_iter()
+            .filter_map(|a| match a {
+                Action::Http(r) if kind(&r) == "clearinghouseState" => Some(r),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(!reads.is_empty());
+        message(&mut e, socket, 3000.0, text);
+        assert!(!e.store().positions_complete(), "{text}");
+        for read in reads {
+            reply(&mut e, &read, 200, STATE);
+        }
+        assert!(!e.store().positions_complete(), "{text}");
+    }
+}
+
+/// TEAL-933: a list asked for before the stream came back proves nothing about the gap and takes
+/// the place of the new ask, and no regular poll would list orders later.
+#[test]
+fn a_list_in_flight_at_a_reopen_is_followed_by_another() {
+    let (mut e, s) = ready("disabled");
+    let requests = |e: &mut safe_cex_engine::Engine<safe_cex_venue_hyperliquid::Hyperliquid>| -> Vec<safe_cex_engine::HttpRequest> {
+        prepared_now(e)
+            .into_iter()
+            .filter_map(|action| match action {
+                Action::Http(request) => Some(request),
+                _ => None,
+            })
+            .collect()
+    };
+    let answer = |e: &mut safe_cex_engine::Engine<safe_cex_venue_hyperliquid::Hyperliquid>,
+                  requests: Vec<safe_cex_engine::HttpRequest>| {
+        for request in requests {
+            let body = match kind(&request) == "frontendOpenOrders" {
+                true => "[]",
+                false => STATE,
+            };
+            reply(e, &request, 200, body);
+        }
+    };
+    let (s, _) = reconnect(&mut e, s, 2000.0);
+    let early = requests(&mut e);
+    assert!(early.iter().any(|r| kind(r) == "frontendOpenOrders"));
+    reconnect(&mut e, s, 4000.0);
+    let late = requests(&mut e);
+    assert!(!late.iter().any(|r| kind(r) == "frontendOpenOrders"));
+    answer(&mut e, early);
+    answer(&mut e, late);
+    assert!(e.store().loaded().orders_stale);
+    let next = requests(&mut e);
+    assert!(next.iter().any(|r| kind(r) == "frontendOpenOrders"));
+    answer(&mut e, next);
+    assert!(!e.store().loaded().orders_stale);
+}

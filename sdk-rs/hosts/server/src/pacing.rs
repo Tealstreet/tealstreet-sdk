@@ -1,7 +1,7 @@
 //! Account starts are paced per process (one egress IP), so a mass reconnect
 //! queues inits instead of stampeding venue logins.
-use std::sync::Mutex;
 use std::time::Duration;
+use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 pub struct Pacer {
@@ -19,16 +19,24 @@ impl Pacer {
         }
     }
 
-    /// Reserves the next start slot and returns when it arrives.
+    pub(crate) fn idle(&self) -> bool {
+        self.next
+            .try_lock()
+            .is_ok_and(|next| next.is_none_or(|at| at <= Instant::now()))
+    }
+
+    /// Only an actual start advances the clock; dropping a waiter returns its place.
     pub async fn admit(&self) {
-        let slot = {
-            let mut next = self.next.lock().unwrap();
-            let now = Instant::now();
-            let slot = next.map_or(now, |next| next.max(now));
-            *next = Some(slot + self.spacing + self.random_jitter());
-            slot
-        };
-        tokio::time::sleep_until(slot).await;
+        let mut next = self.next.lock().await;
+        if let Some(slot) = *next {
+            tokio::time::sleep_until(slot).await;
+        }
+        *next = Some(Instant::now() + self.spacing + self.random_jitter());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn defer_for_test(&self, delay: Duration) {
+        *self.next.try_lock().unwrap() = Some(Instant::now() + delay);
     }
 
     fn random_jitter(&self) -> Duration {
@@ -42,6 +50,26 @@ impl Pacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn canceled_waits_return_their_future_slots() {
+        use std::future::Future;
+        use std::task::Poll;
+        let pacer = Pacer::new(10, Duration::ZERO);
+        pacer.admit().await;
+        for _ in 0..40 {
+            let wait = pacer.admit();
+            tokio::pin!(wait);
+            assert!(
+                std::future::poll_fn(|cx| Poll::Ready(wait.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+        }
+        let start = Instant::now();
+        pacer.admit().await;
+        assert!(start.elapsed() <= Duration::from_millis(101));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn starts_are_spaced_and_the_first_is_immediate() {

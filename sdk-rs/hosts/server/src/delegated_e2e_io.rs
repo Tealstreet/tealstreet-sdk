@@ -29,6 +29,8 @@ pub(crate) struct MockVenue {
     coinbase: Option<crate::delegated::probe::coinbase_tests::CoinbaseIo>,
     hyperliquid: bool,
     placement_fixture: bool,
+    /// Simulated venue round trip before each REST answer.
+    latency: Option<std::time::Duration>,
 }
 #[derive(Clone)]
 struct Registration {
@@ -47,6 +49,14 @@ impl MockVenue {
             coinbase: None,
             hyperliquid: false,
             placement_fixture: false,
+            latency: None,
+        }
+    }
+
+    pub(crate) fn with_latency(self, latency: std::time::Duration) -> Self {
+        Self {
+            latency: Some(latency),
+            ..self
         }
     }
 
@@ -207,6 +217,17 @@ impl Transport for MockVenue {
     }
 
     fn request(&self, request: HttpRequest, events: Events) {
+        if let Some(delay) = self.latency {
+            let venue = Self {
+                latency: None,
+                ..self.clone()
+            };
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                venue.request(request, events);
+            });
+            return;
+        }
         if let Some(io) = &self.coinbase {
             io.request(request, events);
             return;
@@ -477,6 +498,17 @@ impl Transport for Io {
     ) -> HttpPrepareFuture {
         self.inner().prepare_http_classified(r, i, c)
     }
+    fn prepare_http_account(
+        &self,
+        r: HttpRequest,
+        i: safe_cex_engine::request_context::RoutingIntent,
+        c: safe_cex_engine::request_budget::RequestClass,
+        startup: bool,
+        write_owned: bool,
+    ) -> HttpPrepareFuture {
+        self.inner()
+            .prepare_http_account(r, i, c, startup, write_owned)
+    }
     fn connect(&self, s: SocketId, u: String, e: Events) -> mpsc::UnboundedSender<String> {
         self.inner().connect(s, u, e)
     }
@@ -525,5 +557,17 @@ impl Transport for Io {
     }
     fn request(&self, r: HttpRequest, e: Events) {
         self.inner().request(r, e)
+    }
+    fn request_account(
+        &self,
+        r: HttpRequest,
+        deadline: Option<f64>,
+        class: safe_cex_engine::request_budget::RequestClass,
+        startup: bool,
+        fence: Option<safe_cex_native::CommandFence>,
+        e: Events,
+    ) {
+        self.inner()
+            .request_account(r, deadline, class, startup, fence, e)
     }
 }

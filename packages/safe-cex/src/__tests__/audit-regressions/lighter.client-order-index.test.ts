@@ -53,6 +53,7 @@ const setup = (maxSize = 100) => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: '1',
             symbol: order.symbol,
             base: 'BTC',

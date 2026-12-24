@@ -7,6 +7,7 @@ fn journal(count: usize) -> WritePlan {
             .map(|index| Element {
                 index,
                 client_order_id: Some(format!("client-{index}")),
+                role: None,
             })
             .collect(),
     )
@@ -357,4 +358,118 @@ fn latest_unproven_journal_follows_callback_completion_not_registration() {
         assert_eq!(error.outcome, Some(Outcome::Unknown));
         assert_eq!(error.partial.unwrap().order_ids, ["accepted"]);
     }
+}
+
+/// TEALSTREET-NEXT-ENQ: an already-gone target is reported only when nothing else happened.
+#[test]
+fn order_gone_survives_only_a_rejected_projection() {
+    for cause in [
+        crate::ErrorCause::OrderGone,
+        crate::ErrorCause::ReduceOnlyNoPosition,
+        crate::ErrorCause::PostOnlyWouldTake,
+    ] {
+        let gone = Some(cause);
+        let marked = || refusal("-2011").cause_code(cause);
+        let rejected = |writes: &mut CommandWrites, id: u64, error: VenueError| {
+            released(writes, id);
+            writes
+                .result(RequestId(id), WriteResult::Rejected(error))
+                .unwrap();
+        };
+
+        let mut only = CommandWrites::new(2).unwrap();
+        rejected(&mut only, 1, marked());
+        let error = only.project_failure(VenueError::new("fallback")).unwrap();
+        assert_eq!(
+            (error.outcome, error.cause_code),
+            (Some(Outcome::Rejected), gone)
+        );
+
+        // A venue-authored terminal error supplies it when the journal fact has none.
+        let mut supplied = CommandWrites::new(2).unwrap();
+        rejected(&mut supplied, 1, refusal("51503"));
+        let error = supplied
+            .project_failure(VenueError::new("fallback").cause_code(cause))
+            .unwrap();
+        assert_eq!(
+            (error.outcome, error.cause_code),
+            (Some(Outcome::Rejected), gone)
+        );
+
+        // A later uncertain write makes the whole command Unknown.
+        let mut uncertain = CommandWrites::new(2).unwrap();
+        rejected(&mut uncertain, 1, marked());
+        released(&mut uncertain, 2);
+        uncertain
+            .result(
+                RequestId(2),
+                WriteResult::Failed(VenueError::new("disconnected").outcome(Outcome::Unknown)),
+            )
+            .unwrap();
+        let error = uncertain
+            .project_failure(VenueError::new("fallback").cause_code(cause))
+            .unwrap();
+        assert_eq!(
+            (error.outcome, error.cause_code),
+            (Some(Outcome::Unknown), None)
+        );
+
+        // An earlier accepted write changed something.
+        let mut effective = CommandWrites::new(2).unwrap();
+        accepted(&mut effective, 1, &["placed"]);
+        rejected(&mut effective, 2, marked());
+        let error = effective
+            .project_failure(VenueError::new("fallback"))
+            .unwrap();
+        assert_ne!(error.outcome, Some(Outcome::Rejected));
+        assert_eq!(error.cause_code, None);
+    }
+}
+
+#[test]
+fn protective_guard_cause_survives_only_a_wholly_unsent_projection() {
+    let refusal = || crate::protective_amend::refused(Some("position changed".into()));
+    let mut unsent = CommandWrites::new(2).unwrap();
+    let error = unsent.fail(refusal()).unwrap();
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert_eq!(
+        error.cause_code,
+        Some(crate::ErrorCause::ProtectiveAmendRefused)
+    );
+
+    for result in [
+        WriteResult::Accepted {
+            order_ids: vec!["accepted".into()],
+        },
+        WriteResult::Rejected(VenueError::new("native refusal").outcome(Outcome::Rejected)),
+        WriteResult::Failed(VenueError::new("disconnected").outcome(Outcome::Unknown)),
+    ] {
+        let mut writes = CommandWrites::new(2).unwrap();
+        released(&mut writes, 1);
+        writes.result(RequestId(1), result).unwrap();
+        let error = writes.fail(refusal()).unwrap();
+        assert_eq!(error.cause_code, None);
+    }
+}
+
+#[cfg(feature = "serial-plans")]
+#[test]
+fn repeated_serial_identity_reads_compact_each_resolved_write() {
+    let mut writes = CommandWrites::new(2).unwrap().streamed_with(false);
+    for id in 1..=3 {
+        released(&mut writes, id);
+        let request = RequestId(id);
+        writes.pending_placement(request).unwrap();
+        assert!(writes.can_read_pending_identity(id));
+        assert!(writes.validate_serial_continuation(Some(id)).is_err());
+        writes.retain_serial_identity_for_read(id);
+        writes
+            .resolve_placement(request, vec![format!("native-{id}")])
+            .unwrap();
+        assert!(writes.attempts.is_empty());
+    }
+    assert_eq!(
+        writes.streamed().unwrap().ids,
+        ["native-1", "native-2", "native-3"]
+    );
 }
