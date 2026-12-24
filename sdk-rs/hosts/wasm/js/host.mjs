@@ -903,6 +903,14 @@ export class EngineHost {
     return this.invoke(this.engine.exportRestartState, scope) ?? undefined;
   }
 
+  /** `{ step, minimum, contracts }` for each of `slices` orders of `symbol` now, in order units, as a
+   * TWAP start is gated on it; `contracts` when those units are contracts rather than coin; `undefined` for an unknown market, a disposed engine or an older build. */
+  sliceMinimum(symbol, { market = true, reduceOnly = false, slices = 1 } = {}) {
+    if (this.disposed || typeof this.engine.sliceMinimum !== 'function') return undefined;
+    const rules = this.invoke(this.engine.sliceMinimum, symbol, market, reduceOnly, slices);
+    return rules ? { step: rules[0], minimum: rules[1], contracts: rules[2] === 1 } : undefined;
+  }
+
   /** Restore what an earlier engine for the same `scope` exported. `false`, applying
    * nothing, for another account's record, an unreadable one, or an older build. */
   restoreRestartState(scope, record) {

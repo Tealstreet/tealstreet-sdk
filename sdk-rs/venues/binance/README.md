@@ -506,3 +506,13 @@ other read error, a foreign or triggered proof, or a target the store shows
 filled or rebound ends Unknown at once. Each read still needs 20 s left in the
 command's bound. Every such Unknown emits one `order.outcome_unknown` event naming
 the acknowledged DELETE's request and status; a proven cancel emits none.
+
+## Options causal open-orders read (TEAL-1006)
+
+Options `refreshes_orders` is true, like the other variants. Binance's own connector describes
+[GET /eapi/v1/openOrders](https://github.com/binance/binance-connector-python/blob/master/clients/derivatives_trading_options/src/binance_sdk_derivatives_trading_options/rest_api/api/trade_api.py)
+as "all open orders" (weight 40 without a symbol) with no limit parameter; options have no
+trigger orders. An order on a contract the client does not carry is skipped, does not block the
+cover and is never claimed as absent; a carried row that does not map, or a row naming no
+contract, fails the whole read. Options have no order stream
+here, so a placement answered while a read is out fences that read.

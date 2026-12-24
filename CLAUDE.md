@@ -87,6 +87,24 @@ callers' existing Market literals stay valid; absent reads false. Read it per ma
 `reduceOnlyMarket(market)`, not from a host venue table. Venue/API evidence and
 conservative defaults are documented in `docs/reduce-only-market.md`.
 
+A native host may give a command a send authority (`Engine::set_command_authority`, TEAL-872),
+bound to the command entry it creates and kept by any execution it joins. Each call returns a
+guard that makes the host's revocation refuse (`Busy`), never wait: the engine holds one from
+signing activation to the signature's completion and across each claim, and refuses the send
+`notSent` when none is given. A revocation guarantees nothing is claimed and no signing starts
+after it returns; signing already running ends first only while its guards are held, so a host
+signing apart from the engine keeps the attempt's `SigningLease` (`take_signing_authority`)
+with that work until it completes or is dropped. A request claimed before it may still reach
+the wire, since the transport runs after the claim. `return_to_browser` answers `Busy` while a
+lease is held. A pruned or stale entry keeps its command's authority for that command's next
+entry; a fresh command with its id is refused at receipt and at entry until the binding is
+cleared, which a direct engine consumer does itself once the command is over.
+Only a venue declaring `Venue::fences_command_writes` (every command write managed) takes one;
+any other refuses it, so the host answers `notSent`. A declaring venue cannot mint command
+repair entitlements or admit native independent writes. Set it only after auditing the venue for
+owner-less `Cx::request` or legacy-signed writes, command repair entitlements and native
+independent writes.
+
 `builderFeeExempt` is the one engine switch that drops every venue's builder/integrator fee
 and its approval reads (TEAL-571); contract in `sdk-rs/README.md` "Builder-fee exemption".
 
