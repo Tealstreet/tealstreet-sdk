@@ -5,7 +5,6 @@ use safe_cex_engine::Level;
 use safe_cex_engine::classify::{
     BatchItem, CodeTable, Intent, Key, Native, NativeCode, Row, Verdict, WriteFact,
 };
-use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
     MarginType, Market, Order, OrderExtra, OrderIdentityKind, OrderIdentityReceipt, OrderSide,
     OrderStatus, OrderType, PlaceOrderOpts, PositionMode, PositionSide, StopTriggerType,
@@ -923,7 +922,6 @@ impl BitgetFutures {
             if let Err(error) = self.plan_job(cx, job) {
                 return Step::Fail(error.outcome(Outcome::NotSent));
             }
-            self.warn_stop_downgrade(cx, job);
             job.planned = true;
         }
         match job.calls.pop_front() {
@@ -2119,70 +2117,6 @@ impl BitgetFutures {
         Ok(())
     }
 
-    fn warn_stop_downgrade(&self, cx: &mut Cx<'_, Pending>, job: &Job) {
-        let orders = match &job.intent {
-            Command::PlaceOrders { orders, .. } => orders.clone(),
-            Command::AmendOrder { amount, .. } => job
-                .original
-                .as_ref()
-                .map(|order| {
-                    let mut opts = place_opts(order);
-                    opts.amount = amount.unwrap_or(order.amount);
-                    vec![opts]
-                })
-                .unwrap_or_default(),
-            _ => vec![],
-        };
-        for order in orders {
-            if order.amount <= 0.0
-                || !matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
-            {
-                continue;
-            }
-            let no_sized_plan = self
-                .plan_size(cx, &order)
-                .is_ok_and(|(_, size)| size <= 0.0);
-            let uta_fallback_size = cx
-                .store
-                .positions()
-                .iter()
-                .find(|position| {
-                    position.symbol == order.symbol
-                        && (!cx.store.hedged() || position.side == protected_position(order.side))
-                        && position.contracts > 0.0
-                })
-                .map_or(0.0, |position| {
-                    cx.store.market(&order.symbol).map_or(0.0, |market| {
-                        num::adjust(position.contracts, market.precision.amount)
-                    })
-                });
-            let downgraded = no_sized_plan
-                && (!self.account.uta || uta_fallback_size <= 0.0)
-                && job.calls.iter().any(|call| {
-                    call.payload.symbol.as_deref() == Some(order.symbol.as_str())
-                        && (matches!(
-                            call.payload.plan_type.as_deref(),
-                            Some("pos_loss" | "pos_profit")
-                        ) || call.payload.tpsl_mode == Some("full"))
-                });
-            if downgraded {
-                let positions = cx
-                    .store
-                    .positions()
-                    .iter()
-                    .filter(|position| position.symbol == order.symbol)
-                    .map(|position| format!("{:?}:{}", position.side, position.contracts))
-                    .collect::<Vec<_>>()
-                    .join_with(", ");
-                cx.notice(Level::Warn, code::COMMAND_UNSUPPORTED, format!(
-                    "Sized {} stop became a full-position stop: no open {:?} position to size requested {} against, positions seen [{}]",
-                    order.symbol, protected_position(order.side), order.amount,
-                    if positions.is_empty() { "none" } else { &positions },
-                ));
-            }
-        }
-    }
-
     /// Bitget's refusal of a close beyond the position's unlocked size, worded
     /// as the action it needs. `client` names the refused order; without it only
     /// a batch whose closes share one side names that side.
@@ -2495,8 +2429,12 @@ impl BitgetFutures {
             0.0
         };
         let requested = num::adjust(o.amount, m.precision.amount);
-        let size = if o.amount == 0.0 || capacity < m.precision.amount {
+        // No position seen yet keeps the typed size: an entry sent just before can fill first, and a
+        // whole-position stop would then close all of it. Bitget refuses either while flat (31008).
+        let size = if o.amount == 0.0 {
             0.0
+        } else if capacity < m.precision.amount {
+            requested
         } else {
             requested.min(capacity)
         };

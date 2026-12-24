@@ -223,6 +223,12 @@ closes whatever is open when it triggers and holds no size. The close
 reservation (`reduceOrdersLockPositionSize`) therefore never counts it against a
 manual partial close (AGT-70); sized `loss_plan`/`profit_plan` rows keep their size.
 
+A stop or take profit with a size is sent with that size even when the SDK sees no position
+yet, or one under a lot. An entry sent just before it can fill first, and a whole-position stop
+would then close all of it. While the side is flat Bitget refuses both kinds with `31008`.
+Checked live on a unified account on 2026-12-24: right after an entry of 16, a whole-position
+stop covered all 16 and one of size 4 stayed at 4. No Classic account was available to check.
+
 Inverse sizing and UTA bills/trailing remain outside the verified scope.
 Phase verification and review results live in `docs/plans/RUST_BITGET.md`.
 
