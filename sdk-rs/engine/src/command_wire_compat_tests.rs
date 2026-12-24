@@ -43,6 +43,8 @@ mod legacy {
         #[cfg(feature = "command-ticker-interest")]
         SetTickerInterest {
             symbols: Option<Vec<String>>,
+            #[serde(default)]
+            all: bool,
         },
         SubscribeOrderBook {
             symbol: String,
@@ -293,11 +295,15 @@ mod legacy {
                 },
                 CommandIn::SetTickerSymbols { symbols } => Self::SetTickerSymbols { symbols },
                 #[cfg(feature = "command-ticker-interest")]
-                CommandIn::SetTickerInterest { symbols } => Self::SetTickerInterest {
-                    interest: symbols.map_or(
-                        crate::ticker_interest::TickerInterest::All,
-                        crate::ticker_interest::TickerInterest::Symbols,
-                    ),
+                CommandIn::SetTickerInterest { symbols, all } => Self::SetTickerInterest {
+                    interest: match symbols {
+                        Some(symbols) if !all => {
+                            crate::ticker_interest::TickerInterest::Symbols(symbols)
+                        }
+                        symbols => {
+                            crate::ticker_interest::TickerInterest::All(symbols.unwrap_or_default())
+                        }
+                    },
                 },
                 CommandIn::SubscribeOrderBook { symbol } => Self::SubscribeOrderBook { symbol },
                 CommandIn::UnsubscribeOrderBook { symbol } => Self::UnsubscribeOrderBook { symbol },
@@ -735,6 +741,11 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
         vec![
             ("op", r#""setTickerInterest""#),
             ("symbols", r#"["BTCUSDT"]"#),
+        ],
+        vec![
+            ("op", r#""setTickerInterest""#),
+            ("symbols", r#"["BTCUSDT"]"#),
+            ("all", "true"),
         ],
     ]);
     #[cfg(feature = "command-options")]

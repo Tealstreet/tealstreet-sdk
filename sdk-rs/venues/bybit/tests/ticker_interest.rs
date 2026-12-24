@@ -250,13 +250,13 @@ fn a_named_interest_subscribes_growth_now_and_releases_the_rest_later() {
 fn a_list_opened_and_closed_quickly_moves_no_subscription() {
     let v = Variant::Linear;
     let mut h = ready(v, Some(symbols(&["ETHUSDT".into()])));
-    name(&mut h, TickerInterest::All);
+    name(&mut h, TickerInterest::default());
     assert_eq!(streaming(&h, v), bases(&["ETH", "SOL"]));
     let sent = moves(&h, v).len();
     for _ in 0..5 {
         name(&mut h, symbols(&["ETHUSDT".into()]));
         run(&mut h, v, 3_000.0);
-        name(&mut h, TickerInterest::All);
+        name(&mut h, TickerInterest::default());
     }
     assert_eq!(moves(&h, v).len(), sent);
     name(&mut h, symbols(&["ETHUSDT".into()]));
@@ -272,7 +272,7 @@ fn an_opened_list_is_priced_by_one_read_and_then_streams_every_row() {
         let (btc, eth) = (sym(variant, "ETH"), sym(variant, "SOL"));
         let mut h = ready(variant, Some(symbols(std::slice::from_ref(&btc))));
         snapshot(&mut h, variant, &btc, "70000");
-        name(&mut h, TickerInterest::All);
+        name(&mut h, TickerInterest::default());
         refresh(&mut h, variant, "3100");
         assert_eq!(
             last(&h, &eth),
@@ -298,7 +298,7 @@ fn an_opened_list_is_priced_by_one_read_and_then_streams_every_row() {
 fn a_seed_never_overwrites_a_row_the_stream_delivered_first() {
     let v = Variant::Linear;
     let mut h = ready(v, Some(symbols(&[])));
-    name(&mut h, TickerInterest::All);
+    name(&mut h, TickerInterest::default());
     snapshot(&mut h, v, "SOLUSDT", "3200");
     refresh(&mut h, v, "3100");
     assert_eq!(last(&h, "SOLUSDT"), 3200.0);
@@ -544,7 +544,7 @@ fn a_spot_stop_typed_against_an_unstreamed_price_is_retyped_on_its_first_tick() 
     h.flush_subscriptions();
     assert_eq!(streaming(&h, v), bases(&["SOL"]));
     // Opening every market meanwhile does not cancel the correction.
-    name(&mut h, TickerInterest::All);
+    name(&mut h, TickerInterest::default());
     snapshot(&mut h, v, "SOLUSDT", "3100");
     let order = h.engine.store().order("stop").unwrap();
     assert_eq!(
@@ -686,7 +686,7 @@ fn opening_every_market_still_reads_a_price_its_stream_has_not_delivered() {
     let v = Variant::Linear;
     let mut h = ready(v, Some(symbols(&[])));
     run(&mut h, v, 10_000.0);
-    name(&mut h, TickerInterest::All);
+    name(&mut h, TickerInterest::default());
     h.command(conditional("SOLUSDT", 3050.0));
     h.respond(&format!("{POSITION_READ}SOLUSDT"), 200, ONE_WAY);
     price(&mut h, "SOLUSDT", "3100");

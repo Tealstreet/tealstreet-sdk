@@ -575,8 +575,11 @@ export interface Exchange {
   setActiveTickerSymbols: (symbols: string[]) => void;
   /** Rust engines only: one chain view's on-screen option rows; an empty list closes the view (TEAL-429). */
   setOptionInterest?: (viewId: string, symbols: readonly string[]) => void;
-  /** Rust engines only: the symbols the host reads, or 'all' while it lists every market (TEAL-943). */
-  setTickerInterest?: (interest: readonly string[] | 'all') => void;
+  /**
+   * Rust engines only: the symbols the host reads, or 'all' while it lists every market, with the
+   * ones that need a live price meanwhile (TEAL-943).
+   */
+  setTickerInterest?: (interest: readonly string[] | 'all', visible?: readonly string[]) => void;
   listenOHLCV: (
     o: OHLCVOptions,
     c: (c: Candle) => void,
@@ -1995,7 +1998,8 @@ export class BaseExchange implements Exchange {
   }
 
   private requestWorkerFrameRecovery() {
-    if (this.isDisposed || (this.workerFrameRejectedSections.size === 0 && !this.store.needsOrdersProofSnapshot)) return;
+    if (this.isDisposed || (this.workerFrameRejectedSections.size === 0 && !this.store.needsOrdersProofSnapshot))
+      return;
     if (this.workerFrameRecoveryPending) {
       this.workerFrameRecoveryQueued = true;
       return;
