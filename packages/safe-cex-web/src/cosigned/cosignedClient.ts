@@ -102,6 +102,8 @@ interface Entry extends SignResponderAccount {
   attached: boolean;
   initSentAt: number;
   publishing: boolean;
+  /** Why this page could not answer the latest init's join, in words for the user. */
+  joinRefusal?: string;
   resolve(): void;
   refuse(error: Error): void;
   dispose(): void;
@@ -173,6 +175,9 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
         entry.exchange,
         () => accounts.get(entry.accountName) === entry,
         (response) => responder.acceptJoinProof(portId, token, instanceId, response),
+        (message) => {
+          entry.joinRefusal = message;
+        },
       );
     },
   });
@@ -186,6 +191,7 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
   });
 
   function sendInit(entry: Entry): void {
+    entry.joinRefusal = undefined;
     if (send({ t: 'init', d: entry.initPayload })) entry.initSentAt = performance.now();
   }
 
@@ -241,9 +247,11 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
       const [event] = Array.isArray(data) ? data : [data];
       if (event) exchange.emitter.emit('engine-event', event, 'source');
     } else if (LIST_EVENTS.has(op)) {
-      const args: unknown[] = Array.isArray(data) ? data : [data];
+      const args: unknown[] = Array.isArray(data) ? [...data] : [data];
+      const initRefused = op === 'error' && isRecord(args[1]) && args[1].initRefused === true ? args[1] : undefined;
+      if (initRefused?.kind === 'unverified' && entry.joinRefusal) args[0] = entry.joinRefusal;
       exchange.emitter.emit(op as string, ...args);
-      if (op === 'error' && isRecord(args[1]) && args[1].initRefused === true) entry.refuse(new Error(String(args[0])));
+      if (initRefused) entry.refuse(new Error(String(args[0])));
     }
   }
 

@@ -14,7 +14,7 @@ hosted-signing = ["dispatch-signing"]
 # Device-side wallet signing for keyless servers, without the HMAC capture codec.
 hosted-wallet = ["dispatch-signing"]
 # Closed device-only admission challenges; no server readiness activation.
-hosted-join-proof = ["dispatch-signing", "safe-cex-crypto/admission", "dep:serde_json"]
+hosted-join-proof = ["dispatch-signing", "safe-cex-crypto/admission", "safe-cex-engine/join-refusal-causes", "dep:serde_json"]
 default = [
     "bitunix",
     "derive",

@@ -133,6 +133,12 @@ pub enum ErrorCause {
     /// The Phemex trading table is full. The refused write was never dispatched.
     #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
     PhemexTradingCapacity,
+    /// A hosted join's request time and this device's clock are too far apart.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "join-refusal-causes"))]
+    DeviceClock,
+    /// This device holds no readable key for the account a hosted join names.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "join-refusal-causes"))]
+    SigningKeyUnreadable,
     ProtectiveAmendRefused,
     #[serde(rename = "WRITE_HTTP_4XX")]
     WriteHttp4xx,

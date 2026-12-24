@@ -316,7 +316,18 @@ export type WasmEngineModule = {
 const frameFedSupported = (wasm: WasmEngineModule, venue: string): boolean =>
   wasm.WasmEngine.frameFedSupported?.(venue) === true;
 
-/** Preserve native constructor classification at the same boundary as command failures. */
+/** Preserve the classification of an error the engine threw, as command failures keep theirs. */
+const engineError = (error: unknown): unknown => {
+  const encoded = (error as { venueError?: unknown } | null)?.venueError;
+  if (typeof encoded !== 'string') return error;
+  try {
+    const detail = JSON.parse(encoded) as VenueErrorDetail;
+    if (detail && typeof detail.message === 'string') return new ExchangeError(detail.message, detail);
+  } catch {
+    /* Older or custom loaders retain their original error. */
+  }
+  return error;
+};
 type SignerSetup = LocalSignerSetup | DelegatedSignerSetup;
 const constructEngine = (
   Constructor: WasmEngineModule['WasmEngine'],
@@ -327,17 +338,7 @@ const constructEngine = (
   try {
     return setup ? setup.construct(Constructor, venue, options) : new Constructor(venue, options);
   } catch (error) {
-    const encoded = (error as { venueError?: unknown } | null)?.venueError;
-    let detail: VenueErrorDetail | undefined;
-    if (typeof encoded === 'string') {
-      try {
-        detail = JSON.parse(encoded) as VenueErrorDetail;
-      } catch {
-        /* Older or custom loaders retain their original error. */
-      }
-    }
-    if (detail && typeof detail.message === 'string') throw new ExchangeError(detail.message, detail);
-    throw error;
+    throw engineError(error);
   }
 };
 
@@ -781,7 +782,9 @@ export class RustEngineExchange extends BaseExchange {
       },
       hostedJoinProof: async (input) => {
         assertCurrent();
-        const result = await host.hostedJoinProof(input);
+        const result = await host.hostedJoinProof(input).catch((error: unknown) => {
+          throw engineError(error);
+        });
         assertCurrent();
         return result;
       },

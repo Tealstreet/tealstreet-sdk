@@ -6,6 +6,8 @@ publish.workspace = true
 
 [features]
 phemex-trading-capacity = []
+# Only families that answer hosted joins on the device name why one was refused.
+join-refusal-causes = []
 # Only Bybit carries closed later-page read-failure metadata.
 history-page-diagnostics = []
 # Only BingX attaches closed cancel/amend invalid-input request shape.
