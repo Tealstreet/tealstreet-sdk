@@ -272,7 +272,8 @@ means filenames like `buy.ts` are perfectly legal: invoke them as
 `script:` composes with the rest of the chain syntax: `retry N
 script:foo`, `@x = script:foo`, `set ec; script:foo`, webhook fires
 (`hook create alert "script:foo 0.001 BTC"`), and chain operators
-(`;` and `&`).
+(`;` and `&`). [`retry`](../reference/workflow.md#retry) repeats only a script
+marked idempotent, and only when nothing was sent.
 
 After editing a script, run `script reload` in the REPL to re-scan
 the directory. The CLI does **not** auto-reload on file save.

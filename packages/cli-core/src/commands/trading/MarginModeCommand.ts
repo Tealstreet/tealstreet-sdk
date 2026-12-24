@@ -91,7 +91,7 @@ export class MarginModeCommand extends TradingBaseCommand {
     try {
       await exchange.changeMarginType(mode === MarginType.Isolated, symbol);
     } catch (e) {
-      return this.error(`Failed to switch ${symbol} to ${mode} margin: ${(e as Error).message}`);
+      return this.failure(e, `Failed to switch ${symbol} to ${mode} margin: ${(e as Error).message}`);
     }
     const venue = metadata?.prettyName ?? exchange.name;
     const scope = ACCOUNT_WIDE_MARGIN_VENUES.has(exchange.name) ? ` (${venue} applies it account-wide)` : '';

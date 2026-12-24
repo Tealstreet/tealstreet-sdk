@@ -1,8 +1,11 @@
 //! Concurrent one-shot market slices; account credits are checked before release.
+#[cfg(not(target_arch = "wasm32"))]
+use crate::message_of;
+use crate::outcome::Settled;
 use crate::placement::{Placement, n, prepare_order};
-use crate::{Host, call_outcome, message_of, resolve, rows};
+use crate::{Host, resolve, rows};
 use safe_cex_engine::error::UNCONFIRMED_ORDER;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 pub(crate) fn prepare(
     symbol: &str,
     args: &[String],
@@ -107,144 +110,6 @@ pub(crate) fn prepare(
     Ok((orders, target, side.into()))
 }
 
-/// Every slice's answer as one result, in the engine's own batch error format.
-pub(crate) struct Settled {
-    pub ids: Vec<Value>,
-    pub placed: usize,
-    pub refused: usize,
-    pub unconfirmed: usize,
-    /// Order IDs a failed slice still named.
-    named: Vec<Value>,
-    pub error: Option<Value>,
-}
-
-pub(crate) fn settle(results: Vec<Result<Value, Value>>) -> Settled {
-    let total = results.len();
-    let mut settled = Settled {
-        ids: Vec::new(),
-        placed: 0,
-        refused: 0,
-        unconfirmed: 0,
-        named: Vec::new(),
-        error: None,
-    };
-    // Reads as the least certain failure, never as whichever slice came first.
-    let mut worst: Option<(usize, usize, Value)> = None;
-    let mut elements = Vec::with_capacity(total);
-    let mut without_id = 0;
-    for (index, result) in results.into_iter().enumerate() {
-        let (status, key, value) = match result {
-            Ok(value) => {
-                settled.placed += 1;
-                let ids = value.as_array().map_or(&[][..], Vec::as_slice);
-                without_id += usize::from(ids.is_empty());
-                add_ids(&mut settled.ids, ids, false);
-                ("placed", "orderIds", value)
-            }
-            Err(error) => {
-                let outcome = call_outcome(&error);
-                let rank = OUTCOMES.iter().position(|o| *o == outcome).unwrap_or(0);
-                let status = if rank == UNKNOWN {
-                    settled.unconfirmed += 1;
-                    "unknown"
-                } else {
-                    settled.refused += 1;
-                    "notSent"
-                };
-                if let Some(ids) = error["partialOrderIds"].as_array() {
-                    add_ids(&mut settled.named, ids, true);
-                }
-                let element = element_error(&error);
-                if worst.as_ref().is_none_or(|(worst, ..)| rank > *worst) {
-                    worst = Some((rank, index, error));
-                }
-                (status, "error", element)
-            }
-        };
-        let mut row = Map::new();
-        put(&mut row, "index", index.into());
-        put(&mut row, "status", status.into());
-        put(&mut row, key, value);
-        elements.push(Value::Object(row));
-    }
-    let Some((rank, index, error)) = worst else {
-        return settled;
-    };
-    // An accepted slice was sent, so the swarm as a whole never reads `notSent`.
-    let rank = rank.max(usize::from(settled.placed > 0));
-    let mut known = settled.ids.clone();
-    add_ids(&mut known, &settled.named, true);
-    let mut fields = fields_of(error);
-    put(&mut fields, "outcome", OUTCOMES[rank].into());
-    put(&mut fields, "totalOrderCount", total.into());
-    put(&mut fields, "failedOrderIndex", index.into());
-    put(
-        &mut fields,
-        "partialOrderCount",
-        (known.len() + without_id).into(),
-    );
-    put(&mut fields, "partialOrderIds", Value::Array(known));
-    if without_id == 0 {
-        put(&mut fields, "elements", Value::Array(elements));
-    } else {
-        // A `placed` row must name its order, so this journal could not be complete.
-        fields.remove("elements");
-    }
-    settled.error = Some(Value::Object(fields));
-    settled
-}
-
-/// Least to most uncertain.
-const OUTCOMES: [&str; 3] = ["notSent", "rejected", "unknown"];
-const UNKNOWN: usize = 2;
-
-// Kept out of line: inlined map writes made this several kilobytes in every venue's wasm.
-#[inline(never)]
-fn put(fields: &mut Map<String, Value>, key: &str, value: Value) {
-    fields.insert(key.into(), value);
-}
-
-#[inline(never)]
-fn add_ids(to: &mut Vec<Value>, ids: &[Value], once: bool) {
-    for id in ids {
-        if !once || !to.contains(id) {
-            to.push(id.clone());
-        }
-    }
-}
-
-#[inline(never)]
-fn fields_of(error: Value) -> Map<String, Value> {
-    match error {
-        Value::Object(fields) => fields,
-        other => {
-            let mut fields = Map::new();
-            put(&mut fields, "message", message_of(&other).into());
-            fields
-        }
-    }
-}
-
-/// Undoes `native::serialize_error`'s renames: an element holds the engine's own error.
-#[inline(never)]
-fn element_error(error: &Value) -> Value {
-    let mut partial = Map::new();
-    let mut fields = Map::new();
-    for (key, value) in fields_of(error.clone()) {
-        match key.as_str() {
-            "name" => {}
-            "partialOrderIds" => put(&mut partial, "orderIds", value),
-            "totalOrderCount" => put(&mut partial, "total", value),
-            "failedOrderIndex" => put(&mut partial, "failedIndex", value),
-            _ => put(&mut fields, &key, value),
-        }
-    }
-    if partial.contains_key("orderIds") {
-        put(&mut fields, "partial", Value::Object(partial));
-    }
-    Value::Object(fields)
-}
-
 #[inline(never)]
 fn order_ids(ids: &[Value]) -> String {
     let ids: Vec<_> = ids.iter().filter_map(Value::as_str).collect();
@@ -255,14 +120,6 @@ fn order_ids(ids: &[Value]) -> String {
 }
 
 impl Settled {
-    /// Nothing about any slice can have reached the exchange.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn nothing_sent(&self) -> bool {
-        self.error
-            .as_ref()
-            .is_some_and(|error| error["outcome"] == "notSent")
-    }
-
     pub fn summary(&self, symbol: &str, side: &str) -> String {
         let Self {
             placed,

@@ -287,12 +287,29 @@ Source: `preprocess/ifElse.ts`, `preprocess.ts:204-213` (end),
 retry N <body>
 ```
 
-Re-runs `<body>` up to N times after a failure. First attempt is "try 0",
-so `retry 3` means up to 4 total attempts.
+Repeats `<body>` up to N times, but **only when nothing was sent**. It does not
+repeat after every failure. First attempt is "try 0", so `retry 3` means up to
+4 total attempts.
 
-If an exchange reports an unknown write outcome or a batch reports accepted
-orders before a failure, the CLI stops retrying that command. Reconcile the
-account before placing a replacement; a timeout does not prove an order failed.
+| How the attempt ended                                        | Repeated? |
+| ------------------------------------------------------------ | --------- |
+| Nothing was sent, for example no price was available yet     | Yes       |
+| The exchange rejected the order                              | No        |
+| Some orders were accepted and others failed                  | No        |
+| No confirmed result, for example a timeout or a lost answer  | No        |
+
+Why it stops:
+
+- **A rejection is the exchange's final answer.** You decide what to do next:
+  change the order, or leave it.
+- **An unconfirmed order may already be live.** Sending it again could place it
+  twice. Check Open Orders and Positions before placing a replacement: a timeout
+  does not prove an order failed.
+- **Accepted orders stay in place.** Repeating the whole command would place
+  them again.
+
+[`script:<name>`](./commands.md) follows the same rule, and only scripts marked
+idempotent can be retried at all.
 
 | Bound       | Behavior                                                       |
 | ----------- | -------------------------------------------------------------- |
@@ -301,12 +318,12 @@ account before placing a replacement; a timeout does not prove an order failed.
 | N > 10      | Falls through as a normal step — the dispatcher will reject it |
 
 ```text
-retry 3 chase buy $100 to 1%
-retry 5 close
+retry 3 chase buy $100 to 1%    # tries again only if nothing was sent
+retry 5 close                   # stops if the exchange rejects the close
 ```
 
 Source: `preprocess/preprocess.ts:31-32, 146-157`. Runner side at
-`apps/cli/src/repl.ts:1618+`.
+`apps/cli/src/command-outcome.ts`.
 
 ---
 

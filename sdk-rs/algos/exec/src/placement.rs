@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 
 #[derive(Clone)]
 pub(crate) struct Placement {
-    symbol: String,
+    pub(crate) symbol: String,
     side: &'static str,
     size: String,
     price: Option<String>,

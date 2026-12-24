@@ -38,6 +38,7 @@ import type {
 import { dispatchAcknowledgedOrders } from './dispatchAcknowledgedOrders';
 import { ownerChangedBeforeSend, ScriptOwnerChangedError } from './ScriptOwnerChangedError';
 
+import { serializeCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
 import { OrderStatus } from '@tealstreet/safe-cex/src/types';
 
 import { clampReduceOnlyOrder, prepareOrder } from '../order/prepareOrder';
@@ -647,6 +648,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       const exchange = requireExchange(account);
       const summary = `closePosition ${opts.symbol}${opts.side ? ` ${opts.side}` : ''}`;
       const orderIds: string[] = [];
+      let sentLegs = 0;
       try {
         if (opts.amount !== undefined && opts.percent !== undefined) {
           throw new ScriptValidationError('Set only one of close amount and percent');
@@ -659,7 +661,6 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         );
         if (candidates.length === 0) return { orderIds: Object.freeze([]) };
         const market = requireMarket(opts.symbol, account);
-        let sentLegs = 0;
         const pending = new Set(candidates);
         let batchOpen = true;
         let firstFailure: { error: unknown } | undefined;
@@ -738,7 +739,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       } catch (error) {
         // Partial ids matter here: some legs may already be live.
         observe('closePosition', account, summary, false, { orderIds, error: messageOf(error) });
-        throw error;
+        throw sentLegs > 0 ? partlyClosed(error, sentLegs, orderIds) : error;
       }
     },
     setLeverage: async (symbol, leverage, account, side) => {
@@ -810,6 +811,21 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
 
     signer: undefined,
   };
+};
+
+/** A later leg's classified failure, which alone would deny the closes already sent. A host's own error stays as it is. */
+const partlyClosed = (error: unknown, sentLegs: number, orderIds: readonly string[]): unknown => {
+  const { outcome, ...details } = serializeCommandError(error);
+  if (outcome === undefined) return error;
+  const known = [...orderIds, ...(details.partialOrderIds ?? [])];
+  const sent = known.length > 0 ? `Orders already sent: ${known.join(', ')}` : 'An earlier close was already sent';
+  return Object.assign(new Error(details.message, { cause: error }), {
+    ...details,
+    message: `${details.message} (${sent})`,
+    outcome: outcome === 'notSent' ? 'rejected' : outcome,
+    partialOrderIds: known,
+    partialOrderCount: Math.max(sentLegs, known.length),
+  });
 };
 
 const messageOf = (error: unknown): string =>

@@ -1,4 +1,5 @@
 //! Hosted CLI routing. The account runtime owns scheduling, I/O and disposal.
+use outcome::{Legs, REJECTED, Verb, at_least, combined_outcome, refusal, settle, step_rank};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 
@@ -14,6 +15,7 @@ mod display;
 pub use algo_commands::{AlgoReply, AlgoRequest};
 pub mod native;
 mod order_tools;
+mod outcome;
 mod placement;
 mod protection;
 mod swarm;
@@ -73,6 +75,26 @@ struct Chain {
     req_id: Option<Value>,
     steps: VecDeque<String>,
     last: Option<Value>,
+    /// Whether the current step makes requests that can change something.
+    sends: bool,
+    /// What the last step, and all steps before it, may have done (`outcome::step_rank`).
+    last_rank: usize,
+    earlier: usize,
+}
+impl Chain {
+    fn finish_step(&mut self, result: Value) {
+        self.earlier = self.earlier.max(self.last_rank);
+        self.last_rank = if self.sends { step_rank(&result) } else { 0 };
+        self.last = Some(result);
+    }
+    /// The last step's result, whose outcome never denies what an earlier step did.
+    fn into_reply(self) -> Value {
+        let mut result = self.last.unwrap_or_else(|| json!({"handled":false}));
+        if let Some(error) = result.get_mut("errorDetails") {
+            at_least(error, self.earlier);
+        }
+        result
+    }
 }
 struct Pending {
     #[cfg(not(target_arch = "wasm32"))]
@@ -81,12 +103,13 @@ struct Pending {
     req_id: Option<Value>,
     success: String,
     actions: VecDeque<Action>,
-    attempt_all: bool,
+    /// Set when the command makes several requests, so its result speaks for each.
+    legs: Option<Legs>,
+    leg_summary: Option<String>,
     order_ids: Option<Vec<String>>,
     parallel: bool,
     succeeded: usize,
     failed: usize,
-    failure_summary: Option<String>,
     group: Option<(u64, usize)>,
     current_place: bool,
     native_summary: bool,
@@ -95,12 +118,7 @@ struct Pending {
 }
 impl Pending {
     fn success_message(&self) -> String {
-        let summary = if self.failed > 0 {
-            self.failure_summary.as_ref().unwrap_or(&self.success)
-        } else {
-            &self.success
-        };
-        summary
+        self.success
             .replace(
                 "{ids}",
                 &self
@@ -110,7 +128,6 @@ impl Pending {
                     .unwrap_or_default(),
             )
             .replace("{ok}", &self.succeeded.to_string())
-            .replace("{failed}", &self.failed.to_string())
     }
 }
 
@@ -157,36 +174,6 @@ impl UnconfirmedCancel {
         }
     }
 }
-/// What one error proves about its call: `notSent` and `rejected` only when no part of it
-/// took effect or is unsettled.
-fn call_outcome(error: &Value) -> &'static str {
-    let effects = error["partialOrderIds"]
-        .as_array()
-        .is_some_and(|ids| !ids.is_empty())
-        || error["partialOrderCount"].as_u64().is_some_and(|n| n > 0)
-        || error["protection"].is_string()
-        || error["elements"]
-            .as_array()
-            .is_some_and(|rows| rows.iter().any(|row| row["status"] != "notSent"));
-    match error["outcome"].as_str() {
-        Some("notSent") if !effects => "notSent",
-        Some("rejected") if !effects => "rejected",
-        _ => "unknown",
-    }
-}
-/// Definite only when neither call can still take effect, so a caller may retry.
-fn combined_outcome(errors: &[&Value]) -> &'static str {
-    if errors.iter().all(|e| e["outcome"] == "notSent") {
-        "notSent"
-    } else if errors
-        .iter()
-        .all(|e| e["outcome"] == "notSent" || e["outcome"] == "rejected")
-    {
-        "rejected"
-    } else {
-        "unknown"
-    }
-}
 fn message_of(error: &Value) -> &str {
     error["message"].as_str().unwrap_or("Command failed")
 }
@@ -209,8 +196,7 @@ enum Evaluation {
     Sequence {
         actions: VecDeque<Action>,
         success: String,
-        attempt_all: bool,
-        failure_summary: Option<String>,
+        legs: Option<Legs>,
     },
     Call {
         method: &'static str,
@@ -323,11 +309,7 @@ impl Exec {
         let Some(command) = object.get("command").and_then(Value::as_str) else {
             let message = "Command failed: Invalid command payload.";
             log(host, &req_id, message);
-            reply(
-                host,
-                &req_id,
-                json!({"handled":true,"success":false,"error":message}),
-            );
+            reply(host, &req_id, refusal(message));
             #[cfg(not(target_arch = "wasm32"))]
             self.activities.dispatched(id, true, host);
             return;
@@ -371,6 +353,9 @@ impl Exec {
                 req_id,
                 steps,
                 last: None,
+                sends: false,
+                last_rank: 0,
+                earlier: 0,
             },
         );
         self.drive(id, host);
@@ -414,6 +399,9 @@ impl Exec {
             self.complete_swarm(group, index, result, host);
             return;
         }
+        if let Some(legs) = pending.legs.as_mut() {
+            legs.record(result.clone());
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if host.deadline_expired() {
             self.complete_expired(pending, result, host);
@@ -435,7 +423,8 @@ impl Exec {
             });
             result = Ok(Value::Null);
         }
-        if result.is_ok() || pending.attempt_all {
+        let attempt_all = pending.legs.as_ref().is_some_and(|legs| legs.attempt_all);
+        if result.is_ok() || attempt_all {
             if let Err(error) = &result {
                 log(
                     host,
@@ -457,19 +446,32 @@ impl Exec {
                         self.issue(pending, method, args, host);
                         return;
                     }
-                    Err(message) if pending.attempt_all => {
-                        pending.failed += 1;
-                        log(host, &pending.req_id, &format!("Error: {message}"))
-                    }
                     Err(message) => {
-                        result = Err(json!({"message":message,"outcome":"notSent"}));
+                        let error = json!({"message":message,"outcome":"notSent"});
+                        if let Some(legs) = pending.legs.as_mut() {
+                            legs.record(Err(error.clone()));
+                        }
+                        if attempt_all {
+                            pending.failed += 1;
+                            log(host, &pending.req_id, &format!("Error: {message}"));
+                            continue;
+                        }
+                        result = Err(error);
                         break;
                     }
                 }
             }
-            if pending.attempt_all {
-                result = Ok(Value::Null);
-            }
+        }
+        if let Some(legs) = pending.legs.take() {
+            let (settled, message) = legs.settle(true);
+            result = settled.error.map_or(Ok(Value::Null), Err);
+            pending.leg_summary = result.is_err().then_some(message);
+        }
+        // Without `legs`, an earlier part still went through (break-even's cancel).
+        if pending.succeeded > 0
+            && let Err(error) = &mut result
+        {
+            at_least(error, REJECTED);
         }
         // An unknown replacement may be resting, so its absence is not claimed.
         if let (Err(error), Some(context)) = (&result, pending.failure_context.as_mut())
@@ -516,20 +518,30 @@ impl Exec {
                     .get("message")
                     .and_then(Value::as_str)
                     .unwrap_or("Command failed");
-                let message = pending
-                    .failure_context
-                    .as_ref()
-                    .map(|context| format!("{context}: {original}"))
-                    .unwrap_or_else(|| original.into());
+                let message = pending.leg_summary.take().unwrap_or_else(|| {
+                    pending
+                        .failure_context
+                        .as_ref()
+                        .map(|context| format!("{context}: {original}"))
+                        .unwrap_or_else(|| original.into())
+                });
                 log(
                     host,
                     &pending.req_id,
                     &format!("Error: Command failed: {message}"),
                 );
-                if pending.failure_context.is_some() {
+                // A macro button reads no reply, so an order that may be live is also an `error` event.
+                let unconfirmed = error["outcome"] == "unknown"
+                    || pending.current_place && error["outcome"].is_null();
+                if unconfirmed || pending.failure_context.is_some() {
                     host.emit("error", json!(message));
                 }
-                json!({"handled":true,"success":false,"error":message,"errorReported":true,"errorDetails":error})
+                let mut result = json!({"handled":true,"success":false,"error":message,"errorReported":true,"errorDetails":error});
+                // An accepted order stays usable when a later one failed.
+                if let Some(ids) = pending.order_ids.filter(|ids| !ids.is_empty()) {
+                    result["data"] = json!({"orderIds":ids});
+                }
+                result
             }
         };
         #[cfg(not(target_arch = "wasm32"))]
@@ -544,7 +556,7 @@ impl Exec {
                 if chain.wait_barrier && result["success"] == false {
                     stop_wait_chain(chain, &mut result, host);
                 }
-                chain.last = Some(result);
+                chain.finish_step(result);
             }
             self.drive(id, host);
         }
@@ -580,7 +592,7 @@ impl Exec {
             return;
         }
         let group = self.swarms.remove(&id).unwrap();
-        let settled = swarm::settle(group.results.into_iter().flatten().collect());
+        let settled = settle(group.results.into_iter().flatten().collect(), &[]);
         #[cfg(not(target_arch = "wasm32"))]
         if host.deadline_expired() {
             let nothing_sent =
@@ -627,7 +639,7 @@ impl Exec {
         self.activities.complete(group.activity, failed, host);
         if let Some(chain) = group.chain {
             if let Some(chain) = self.chains.get_mut(&chain) {
-                chain.last = Some(result);
+                chain.finish_step(result);
             }
             self.drive(chain, host);
         }
@@ -659,11 +671,8 @@ impl Exec {
             let Some(text) = chain.steps.pop_front() else {
                 #[cfg(not(target_arch = "wasm32"))]
                 self.activities.dispatched(id, false, host);
-                reply(
-                    host,
-                    &chain.req_id,
-                    chain.last.unwrap_or_else(|| json!({"handled":false})),
-                );
+                let req_id = chain.req_id.take();
+                reply(host, &req_id, chain.into_reply());
                 return;
             };
             let (parallel, text) = match text.strip_prefix('@') {
@@ -683,6 +692,21 @@ impl Exec {
                 .activities
                 .begin(id, text, &chain.symbol, &host.snapshot(), host);
             let action = evaluate(&chain.symbol, text, &host.snapshot(), &chain.req_id, host);
+            let sends = !matches!(
+                action,
+                Evaluation::Text { .. }
+                    | Evaluation::Done(_)
+                    | Evaluation::Call {
+                        method: "execWait" | "fetchOHLCV",
+                        ..
+                    }
+            );
+            if !parallel {
+                chain.sends = sends;
+            } else if sends {
+                // Nobody waits for this step, so the reply cannot say how it ended.
+                chain.earlier = outcome::UNKNOWN;
+            }
             match action {
                 Evaluation::Text { message, result } => {
                     #[cfg(not(target_arch = "wasm32"))]
@@ -690,7 +714,7 @@ impl Exec {
                         .complete((id, step), result["success"] == false, host);
                     log(host, &chain.req_id, &message);
                     if !parallel {
-                        chain.last = Some(result);
+                        chain.finish_step(result);
                     }
                     self.chains.insert(id, chain);
                 }
@@ -713,11 +737,15 @@ impl Exec {
                                 result["error"].as_str().unwrap_or("Command failed"),
                             );
                         }
-                        chain.last = Some(result);
+                        chain.finish_step(result);
                     }
                     self.chains.insert(id, chain);
                 }
                 Evaluation::Place(mut placements) => {
+                    let legs = (placements.len() > 1).then(|| {
+                        let names = placements.iter().map(|p| p.symbol.clone()).collect();
+                        Legs::new(Verb::Place, names, false)
+                    });
                     let first = placements
                         .pop_front()
                         .expect("placement parser returns at least one");
@@ -733,12 +761,12 @@ impl Exec {
                             "Orders placed".into()
                         },
                         actions: placements.into_iter().map(Action::Buy).collect(),
-                        attempt_all: false,
+                        legs,
+                        leg_summary: None,
                         order_ids: Some(Vec::new()),
                         parallel,
                         succeeded: 0,
                         failed: 0,
-                        failure_summary: None,
                         group: None,
                         current_place: false,
                         native_summary: false,
@@ -770,9 +798,9 @@ impl Exec {
                     let count = orders.len();
                     if count + self.pending.len().max(host.parallel_in_flight()) > MAX_PARALLEL {
                         if !parallel {
-                            chain.last = Some(
-                                json!({"handled":true,"success":false,"error":"EXEC command exceeds native resource limits"}),
-                            );
+                            chain.finish_step(refusal(
+                                "EXEC command exceeds native resource limits",
+                            ));
                         }
                         log(
                             host,
@@ -807,12 +835,12 @@ impl Exec {
                             req_id: req_id.clone(),
                             success: String::new(),
                             actions: VecDeque::new(),
-                            attempt_all: false,
+                            legs: None,
+                            leg_summary: None,
                             order_ids: None,
                             parallel: true,
                             succeeded: 0,
                             failed: 0,
-                            failure_summary: None,
                             group: Some((group, index)),
                             current_place: false,
                             native_summary: false,
@@ -833,12 +861,12 @@ impl Exec {
                         req_id: chain.req_id.clone(),
                         success,
                         actions: VecDeque::new(),
-                        attempt_all: false,
+                        legs: None,
+                        leg_summary: None,
                         order_ids: Some(Vec::new()),
                         parallel,
                         succeeded: 0,
                         failed: 0,
-                        failure_summary: None,
                         group: None,
                         current_place: false,
                         native_summary: false,
@@ -854,15 +882,15 @@ impl Exec {
                 Evaluation::Sequence {
                     mut actions,
                     success,
-                    attempt_all,
-                    failure_summary,
+                    legs,
                 } => {
                     let Some(first) = actions.pop_front() else {
                         #[cfg(not(target_arch = "wasm32"))]
                         self.activities.complete((id, step), false, host);
                         log(host, &chain.req_id, &success.replace("{ok}", "0"));
                         if !parallel {
-                            chain.last = Some(json!({"handled":true,"success":true}));
+                            chain.sends = false;
+                            chain.finish_step(json!({"handled":true,"success":true}));
                         }
                         self.chains.insert(id, chain);
                         continue;
@@ -874,12 +902,12 @@ impl Exec {
                         req_id: chain.req_id.clone(),
                         success,
                         actions,
-                        attempt_all,
+                        legs,
+                        leg_summary: None,
                         order_ids: None,
                         parallel,
                         succeeded: 0,
                         failed: 0,
-                        failure_summary,
                         group: None,
                         current_place: false,
                         native_summary: false,
@@ -920,12 +948,12 @@ impl Exec {
                             req_id: chain.req_id.clone(),
                             success,
                             actions: VecDeque::new(),
-                            attempt_all: false,
+                            legs: None,
+                            leg_summary: None,
                             order_ids: None,
                             parallel,
                             succeeded: 0,
                             failed: 0,
-                            failure_summary: None,
                             group: None,
                             current_place: false,
                             native_summary: matches!(method, "nuke" | "fetchOHLCV"),
@@ -982,14 +1010,10 @@ fn done() -> Evaluation {
 fn resource_refusal(host: &mut impl Host, req_id: &Option<Value>) {
     let message = "EXEC command exceeds native resource limits";
     log(host, req_id, message);
-    reply(
-        host,
-        req_id,
-        json!({"handled":true,"success":false,"error":message}),
-    );
+    reply(host, req_id, refusal(message));
 }
 fn failed(message: String) -> Evaluation {
-    Evaluation::Done(json!({"handled":true,"success":false,"error":message}))
+    Evaluation::Done(refusal(&message))
 }
 fn rows<'a>(store: &'a Value, key: &str) -> &'a [Value] {
     store

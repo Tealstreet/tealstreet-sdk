@@ -83,7 +83,7 @@ export class LeverageCommand extends TradingBaseCommand {
       this.printSuccess(ctx, `${targetSymbol} leverage set to ${leverage}x`);
       return this.success();
     } catch (e) {
-      return this.error(`Failed to set leverage: ${(e as Error).message}`);
+      return this.failure(e, `Failed to set leverage: ${(e as Error).message}`);
     }
   }
 

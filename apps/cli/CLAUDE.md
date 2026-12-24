@@ -672,10 +672,11 @@ name}` footer segment auto-runs the named script ~1×/sec
   `set ec`, blocking waits, and capture writeback all see failures.
   Do not collapse returned failures back into plain `{ handled: true }`.
   `command-outcome.ts` restores allowlisted `errorDetails` (including client IDs,
-  unknown outcomes and partial accepted IDs) before the REPL throws. Its retry
-  loop stops on unknown outcomes or accepted partial members; it must never
-  reissue the whole write in those cases. Fully rejected operations retain the
-  explicit retry count and the already-reported flag.
+  unknown outcomes and partial accepted IDs) before the REPL throws. `retry` repeats a
+  command only when it is proven `notSent` with no effects. A rejection, an unknown
+  outcome or a missing one is never repeated. `retry N script:<name>` follows the same
+  rule over every write the run made, even ones the script caught (`script-runner.ts`
+  `trackWrites`), on top of the idempotent gate.
 - **`FilePreprocessStore` (`src/preprocess-store.ts`).** Subclasses
   `MemoryPreprocessStore` from `cli-core` to persist vars/aliases to
   `~/.tealstreet/vars.json` + `~/.tealstreet/aliases.json` after every

@@ -1,5 +1,6 @@
 import type { Command, CommandCategory, CommandContext, CommandResult } from './Command';
 import { CommandType, CommandAvailability } from './Command';
+import { serializeCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
 
 /**
  * Abstract base class for commands - provides common functionality
@@ -54,11 +55,14 @@ export abstract class BaseCommand implements Command {
     return { success: true, message, data };
   }
 
-  /**
-   * Helper: Create an error result
-   */
+  /** Helper: a refusal BEFORE anything was sent, which `retry` may repeat; otherwise use `failure` */
   protected error(error: string): CommandResult {
-    return { success: false, error };
+    return { success: false, error, errorDetails: { message: error, outcome: 'notSent' } };
+  }
+
+  /** Helper: a failure after sending began, with what is known about it */
+  protected failure(error: unknown, message = (error as Error).message): CommandResult {
+    return { success: false, error: message, errorDetails: { ...serializeCommandError(error), message } };
   }
 
   protected parseOrderNumber(token: string | undefined): number {

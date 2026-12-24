@@ -308,11 +308,11 @@ describe('BreakevenCommand', () => {
         vi.setSystemTime(Date.now() + 60_000);
         throw fenced();
       });
-      expect((await run(ex)).error).toMatchObject({ outcome: 'notSent' });
+      expect((await run(ex)).error).toMatchObject({ outcome: 'rejected', causeCode: 'ORDER_FENCED' });
       expect(place).toHaveBeenCalledTimes(2);
     });
 
-    it('stops when the account closes, keeping the proof that nothing was sent', async () => {
+    it('stops when the account closes, keeping the reason the new stop was not sent', async () => {
       const ex = makeExchange([pos()], twoStops());
       const place = ex.placeOrder as ReturnType<typeof vi.fn>;
       place.mockImplementation(async () => {
@@ -320,7 +320,8 @@ describe('BreakevenCommand', () => {
         throw fenced();
       });
       expect((await run(ex)).error).toMatchObject({
-        outcome: 'notSent',
+        outcome: 'rejected',
+        causeCode: 'ORDER_FENCED',
         message: expect.stringMatching(/no stop is in place/),
       });
       expect(place).toHaveBeenCalledTimes(1);
@@ -330,7 +331,7 @@ describe('BreakevenCommand', () => {
       const ex = makeExchange([pos()], twoStops());
       const place = ex.placeOrder as ReturnType<typeof vi.fn>;
       place.mockRejectedValue(Object.assign(new Error('other'), { outcome }));
-      expect((await run(ex)).error).toMatchObject({ outcome });
+      expect((await run(ex)).error).toMatchObject({ outcome: outcome === 'unknown' ? 'unknown' : 'rejected' });
       expect(place).toHaveBeenCalledTimes(1);
     });
   });
@@ -359,6 +360,12 @@ describe('BreakevenCommand', () => {
       message: expect.stringMatching(/position unprotected.*place failed/),
       outcome: 'rejected',
     });
+  });
+
+  it('never reads as not sent once the old stop was cancelled', async () => {
+    const ex = makeExchange([pos()], twoStops());
+    (ex.placeOrder as ReturnType<typeof vi.fn>).mockRejectedValue(Object.assign(new Error('not sent'), { outcome: 'notSent' }));
+    await expect(cmd.execute(ctx(['be'], ex))).rejects.toMatchObject({ outcome: 'rejected' });
   });
 
   it('does not claim the stop is missing when the placement outcome is unknown', async () => {

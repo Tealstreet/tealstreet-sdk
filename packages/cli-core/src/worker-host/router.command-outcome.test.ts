@@ -83,10 +83,27 @@ describe('normal CLI worker command failure attribution', () => {
     expect(result.errorDetails).not.toHaveProperty('clientOrderIds');
   });
 
-  it('raises no error event for a lost order outside a swarm', async () => {
+  it('raises one error event for a lost order of any command', async () => {
     const { exchange, emit } = fixture(Object.assign(new Error('lost'), { outcome: 'unknown' }));
     await routeCommands(exchange, 'BTCUSDT', 'buy 100$');
-    expect(emit.mock.calls.some(([event]) => event === 'error')).toBe(false);
+    expect(emit.mock.calls.filter(([event]) => event === 'error')).toEqual([['error', 'lost']]);
+  });
+
+  it.each([
+    ['nope; buy', undefined, 'notSent'],
+    ['buy; buy', undefined, 'notSent'],
+    ['buy 100$; buy', { outcome: 'notSent' }, 'notSent'],
+    ['buy 100$; buy', { outcome: 'rejected' }, 'rejected'],
+    ['buy 100$; buy', { outcome: 'unknown' }, 'unknown'],
+    ['buy 100$; buy', {}, 'unknown'],
+    ['buy 100$; buy', 'accepted', 'rejected'],
+    ['@buy 100$; buy', 'accepted', 'unknown'],
+  ])('answers "%s" after %o as %s', async (command, first, outcome) => {
+    const { exchange, emit, placeOrder } = fixture(Object.assign(new Error('no'), first));
+    if (first === 'accepted') placeOrder.mockResolvedValue(['a']);
+    await routeCommands(exchange, 'BTCUSDT', command, 'chain');
+    const result = emit.mock.calls.find(([event]) => event === 'exec-result')?.[1];
+    expect(result).toMatchObject({ success: false, errorDetails: { outcome } });
   });
 
   it.each([

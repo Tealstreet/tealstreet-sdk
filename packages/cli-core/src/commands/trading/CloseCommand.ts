@@ -1,7 +1,8 @@
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { nativeCloseSize, prepareCliOrder } from '../../order/prepareCliOrder';
-import { OrderSide, OrderType, PlaceOrderOpts, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { runOrderLegs, type OrderLeg } from '../../order/orderOutcome';
+import { OrderSide, OrderType, PlaceOrderOpts, PositionSide, type Position } from '@tealstreet/safe-cex/src/types';
 import { assertCloseLikeOrderAmount } from '@tealstreet/script-api-core/src/order/orderPricing';
 import { closeSelectorOf, isSizeToken } from '../../order/orderTokens';
 
@@ -110,18 +111,14 @@ export class CloseCommand extends TradingBaseCommand {
 
     const positions = exchange.store?.positions ?? [];
 
+    const targets: Position[] = [];
     for (const symbol of possibleSymbols) {
       const symbolPositions = positions.filter(
         (position) =>
           position.symbol === symbol &&
           position.contracts !== 0 &&
-          (!onlyShorts && !onlyLongs
-            ? true
-            : onlyShorts
-              ? position.side === PositionSide.Short
-              : onlyLongs
-                ? position.side === PositionSide.Long
-                : false),
+          (!onlyShorts || position.side === PositionSide.Short) &&
+          (!onlyLongs || position.side === PositionSide.Long),
       );
 
       if (sizeArg && symbolPositions.length > 1) {
@@ -129,33 +126,15 @@ export class CloseCommand extends TradingBaseCommand {
           `Multiple positions on ${symbol} — use 'close long <size>' or 'close short <size>' to disambiguate`,
         );
       }
+      targets.push(...symbolPositions);
+    }
 
-      for (const position of symbolPositions) {
-        let amount: number;
-        if (sizeArg) {
-          try {
-            amount = this.parseSizeAndConvertIfUsd(exchange, symbol, sizeArg, true, position.side, 'position');
-          } catch (e) {
-            return this.error((e as Error).message);
-          }
-          // Cap at the position size — `close 200%` should not flip the
-          // position. Both sides must be NATIVE for the comparison to mean
-          // anything; `position.contracts` is base.
-          amount = this.capCloseAmount(exchange, symbol, amount, nativeCloseSize(exchange, position));
-        } else {
-          amount = nativeCloseSize(exchange, position);
-        }
-
-        const order: PlaceOrderOpts = {
-          symbol,
-          side: position.side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy,
-          type: OrderType.Market,
-          amount,
-          reduceOnly: true,
-        };
-
-        await exchange.placeOrder(prepareCliOrder(exchange, order));
-      }
+    const { failure, error } = await runOrderLegs('close', this.closeLegs(exchange, targets, sizeArg), {
+      attemptAll: false,
+    });
+    if (error) {
+      if (targets.length === 1) throw failure;
+      return this.failure(error);
     }
 
     this.printSuccess(ctx, sizeArg ? 'Partial close placed' : 'Positions closed');
@@ -185,18 +164,46 @@ export class CloseCommand extends TradingBaseCommand {
     return Math.min(Math.abs(requested), full);
   }
 
+  /** SIZING runs inside each leg, not before it: `nativeCloseSize` refuses a missing market. */
+  private closeLegs(
+    exchange: NonNullable<CommandContext['exchange']>,
+    positions: readonly Position[],
+    sizeArg: string | null,
+  ): OrderLeg[] {
+    return positions.map((position) => ({
+      name: `${position.symbol} ${position.side}`,
+      run: async (sending) => {
+        const full = nativeCloseSize(exchange, position);
+        const order: PlaceOrderOpts = {
+          symbol: position.symbol,
+          side: position.side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy,
+          type: OrderType.Market,
+          // Cap at the position size — `close 200%` should not flip the position. Both sides
+          // must be NATIVE for the comparison to mean anything; `position.contracts` is base.
+          amount: sizeArg
+            ? this.capCloseAmount(
+                exchange,
+                position.symbol,
+                this.parseSizeAndConvertIfUsd(exchange, position.symbol, sizeArg, true, position.side, 'position'),
+                full,
+              )
+            : full,
+          reduceOnly: true,
+        };
+        // prepare before reading `placeOrder`: enforced risk mode wraps it on its first reservation
+        const prepared = prepareCliOrder(exchange, order);
+        sending();
+        return exchange.placeOrder!(prepared);
+      },
+    }));
+  }
+
   private async executeGlobalClose(
     ctx: CommandContext,
     exchange: NonNullable<CommandContext['exchange']>,
     args: string[],
     head: 'longs' | 'shorts' | 'allpos' | 'all' | string,
   ): Promise<CommandResult> {
-    const placeOrder = exchange.placeOrder;
-    // execute() already gated on placeOrder being defined, but the
-    // type narrowing doesn't carry across the helper boundary.
-    if (!placeOrder) {
-      return this.error('Exchange does not support placing orders');
-    }
     const sizeArg = this.findSizeToken(args);
     const allOpen = (exchange.store?.positions ?? []).filter((p) => p.contracts !== 0);
 
@@ -238,40 +245,13 @@ export class CloseCommand extends TradingBaseCommand {
       this.printWarning(ctx, `Skipping whitelisted: ${[...new Set(skipped)].sort().join(', ')}`);
     }
 
-    let placed = 0;
-    for (const position of targets) {
-      // Per-position: a global close walks every open position, and one symbol
-      // whose market has not loaded must not abort the rest of the sweep.
-      //
-      // SIZING is inside the try, not just the placement. `nativeCloseSize`
-      // refuses a missing market, and it used to sit outside this block — so
-      // one unloaded symbol would have thrown past the catch and killed the
-      // sweep, which is the regression this comment was written about.
-      try {
-        const full = nativeCloseSize(exchange, position);
-        const amount = sizeArg
-          ? this.capCloseAmount(
-              exchange,
-              position.symbol,
-              this.parseSizeAndConvertIfUsd(exchange, position.symbol, sizeArg, true, position.side, 'position'),
-              full,
-            )
-          : full;
-
-        const order: PlaceOrderOpts = {
-          symbol: position.symbol,
-          side: position.side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy,
-          type: OrderType.Market,
-          amount,
-          reduceOnly: true,
-        };
-
-        await placeOrder(prepareCliOrder(exchange, order));
-        placed++;
-      } catch (e) {
-        this.printError(ctx, `${position.symbol}: ${(e as Error).message}`);
-      }
-    }
+    // Per-position: a global close walks every open position, and one symbol
+    // whose market has not loaded must not abort the rest of the sweep.
+    const { placed, error } = await runOrderLegs('close', this.closeLegs(exchange, targets, sizeArg), {
+      attemptAll: true,
+      onFailure: (name, e) => this.printWarning(ctx, `${name}: ${e.message}`),
+    });
+    if (error) return this.failure(error);
 
     const label = head === 'longs' ? 'long' : head === 'shorts' ? 'short' : 'open';
     this.printSuccess(

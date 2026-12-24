@@ -296,7 +296,7 @@ export async function executeCommand(
   const refusal = refusedOrderToken(command.name, trimmed);
   if (refusal) {
     adapter.printError(refusal);
-    return { handled: true, success: false, error: refusal, errorReported: true };
+    return refused(refusal);
   }
 
   // Adjust args: keep command name at index 0, followed by remaining args
@@ -324,7 +324,7 @@ export async function executeCommand(
   if (command.requiresConnection && !exchange) {
     const error = 'Not connected to any exchange. Use "account <name>" to connect.';
     adapter.printError(error);
-    return { handled: true, success: false, error, errorReported: true };
+    return refused(error);
   }
 
   // Execute the command
@@ -346,6 +346,15 @@ export async function executeCommand(
     };
   }
 }
+
+/** A printed refusal before the command ran. */
+const refused = (message: string): ExecuteResult => ({
+  handled: true,
+  success: false,
+  error: message,
+  errorReported: true,
+  errorDetails: { message, outcome: 'notSent' },
+});
 
 /**
  * Convert command result to execute result

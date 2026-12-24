@@ -1,4 +1,5 @@
-use super::{Action, Exec, Host, Pending, call_outcome, log, message_of, reply};
+use super::outcome::{Legs, call_outcome};
+use super::{Action, Exec, Host, Pending, log, message_of, reply};
 use serde_json::{Value, json};
 
 pub(super) struct ExpiredOutcome {
@@ -25,6 +26,11 @@ impl Exec {
         result: Result<Value, Value>,
         host: &mut impl Host,
     ) {
+        if let Some(legs) = pending.legs.take() {
+            pending.succeeded += usize::from(result.is_ok());
+            self.complete_expired_legs(pending, legs, host);
+            return;
+        }
         let previous_successes = pending.succeeded;
         // A nuke sends many calls, and its error can drop an earlier unanswered one.
         let nothing_sent = result
@@ -130,6 +136,31 @@ impl Exec {
                 order_ids,
                 error,
                 completed: confirmed && pending.failed == 0 && pending.actions.is_empty(),
+                nothing_sent,
+            },
+            host,
+        );
+    }
+
+    fn complete_expired_legs(&mut self, pending: Pending, legs: Legs, host: &mut impl Host) {
+        // `finish_expired` lists the order IDs itself.
+        let (settled, message) = legs.settle(false);
+        let completed = settled.error.is_none();
+        let nothing_sent =
+            settled.nothing_sent() && self.only_step_begun(pending.activity, pending.chain);
+        self.finish_expired(
+            pending.activity,
+            pending.chain,
+            &pending.req_id,
+            ExpiredOutcome {
+                message: if completed {
+                    format!("The last request completed. {}", pending.success_message())
+                } else {
+                    message
+                },
+                order_ids: settled.ids,
+                error: settled.error,
+                completed,
                 nothing_sent,
             },
             host,

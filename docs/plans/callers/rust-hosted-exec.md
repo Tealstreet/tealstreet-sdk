@@ -100,8 +100,14 @@ not only the diagnostic exec-log. Duplicate completion cannot repeat the notice.
 Order tools add cancel top/bottom/first/last, limit price ranges and side stops;
 selector keywords cannot be captured by a listed market with the same base.
 Bump issues price-only amendments, catches each independent order failure and
-continues without replay, matching TS; its summary counts successful/failed
-orders. Counts and price amounts are strict whole tokens, unlike TS parseInt /
+continues without replay, matching TS. Bump, `close` and multi-symbol `buy`/`sell`
+answer for every request under swarm's `errorDetails` rule (TEAL-1108): any failure
+fails the command, and its error names what was accepted, refused and unconfirmed.
+A command left `unknown` is also an `error` event, as for swarm below.
+`buy`/`sell` stop at the first failure and return accepted IDs in `data.orderIds`.
+A command refused before any request carries `errorDetails.outcome: "notSent"`.
+Break-even whose old stop was cancelled, and a `;` chain with an earlier step that
+went out, never read `notSent`; an `@` step makes the chain's failure `unknown`. Counts and price amounts are strict whole tokens, unlike TS parseInt /
 parseFloat prefixes. Scale prepares every rung before one batch release,
 preserves structured partial IDs/count/index, and never resends a failed batch
 or tail. Native bound: 2–128 scale rungs (8x approved); 0/1/noninteger/oversized
