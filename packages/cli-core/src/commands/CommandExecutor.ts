@@ -357,6 +357,9 @@ function convertResult(result: CmdResult): ExecuteResult {
   if (!result.success && result.error) {
     execResult.error = result.error;
   }
+  if (result.errorDetails) {
+    execResult.errorDetails = result.errorDetails;
+  }
 
   if (result.updateSession) {
     // Only include fields that are actually defined to avoid overwriting

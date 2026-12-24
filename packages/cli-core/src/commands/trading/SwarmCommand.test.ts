@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { SwarmCommand } from './SwarmCommand';
+import { executeCommand } from '../CommandExecutor';
+import { serializeCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
 import type { CommandContext } from '../Command';
 import { MemoryPreprocessStore } from '../../preprocess/memoryStore';
 import {
@@ -306,16 +308,18 @@ describe('SwarmCommand — failure modes', () => {
     let n = 0;
     (ex.placeOrder as ReturnType<typeof vi.fn>).mockImplementation(async () => {
       n++;
-      if (n === 1) throw new Error('boom');
+      if (n === 1) throw Object.assign(new Error('boom'), { outcome: 'rejected' });
       return ['ok'];
     });
     const r = await cmd.execute(ctx(['swarm', 'buy', '$1000', 'into', '5'], ex));
-    expect(r.success).toBe(true); // partial is still success() per implementation
+    expect(r.success).toBe(true); // a definite refusal leaves nothing to check
   });
 
   it('reports failure when ALL orders fail', async () => {
     const ex = makeExchange();
-    (ex.placeOrder as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('boom'));
+    (ex.placeOrder as ReturnType<typeof vi.fn>).mockRejectedValue(
+      Object.assign(new Error('boom'), { outcome: 'rejected' }),
+    );
     const r = await cmd.execute(ctx(['swarm', 'buy', '$1000', 'into', '5'], ex));
     expect(r.success).toBe(false);
     expect(r.error).toMatch(/all orders failed/i);
@@ -411,9 +415,9 @@ describe('SwarmCommand — suffix-USD size regression', () => {
       const placeOrder = ex.placeOrder as ReturnType<typeof vi.fn>;
       placeOrder
         .mockResolvedValueOnce(['s1'])
-        .mockRejectedValueOnce(new Error('slice 2 failed'))
+        .mockRejectedValueOnce(Object.assign(new Error('slice 2 failed'), { outcome: 'rejected' }))
         .mockResolvedValueOnce(['s3'])
-        .mockRejectedValueOnce(new Error('slice 4 failed'))
+        .mockRejectedValueOnce(Object.assign(new Error('slice 4 failed'), { outcome: 'rejected' }))
         .mockResolvedValueOnce(['s5']);
       const r = await cmd.execute(ctx(['swarm', 'buy', '1000$', 'into', '5'], ex));
       // Partial warning fires but the command still reports success
@@ -539,5 +543,101 @@ describe('SwarmCommand under enforced risk mode (TEAL-471)', () => {
       setCliEnforcedRiskHost(undefined);
       resetCliEnforcedRiskLedgers();
     }
+  });
+});
+
+describe('SwarmCommand reports every order (TEAL-1082)', () => {
+  const UNCONFIRMED = 'We couldn’t confirm this order. Check Open Orders and Positions before trying again.';
+  const failed = (message: string, outcome?: string, extra = {}) =>
+    Object.assign(new Error(message), { outcome }, extra);
+  const swarm = async (...answers: (string[] | Error)[]) => {
+    const ex = makeExchange();
+    const placeOrder = ex.placeOrder as ReturnType<typeof vi.fn>;
+    for (const answer of answers) {
+      if (answer instanceof Error) placeOrder.mockRejectedValueOnce(answer);
+      else placeOrder.mockResolvedValueOnce(answer);
+    }
+    const context = ctx(['swarm', 'buy', '$1000', 'into', String(answers.length)], ex);
+    return { result: await new SwarmCommand().execute(context), context };
+  };
+
+  it.each([
+    ['first refused, later lost', [failed('refused', 'notSent'), failed('lost', 'unknown')]],
+    ['first lost, later refused', [failed('lost', 'unknown'), failed('refused', 'notSent')]],
+    ['first refused, later unclassified', [failed('refused', 'notSent'), failed('lost')]],
+  ])('%s is unknown', async (_name, answers) => {
+    const { result } = await swarm(...answers);
+    expect(result.success).toBe(false);
+    expect(result.error).toBe(`Swarm: 1 failed, 1 BTCUSDT buy order(s) not confirmed. ${UNCONFIRMED}`);
+    expect(result.errorDetails).toMatchObject({ message: 'lost', outcome: 'unknown', totalOrderCount: 2 });
+    expect(result.errorDetails?.elements?.map((row) => row.status).sort()).toEqual(['notSent', 'unknown']);
+  });
+
+  it('is not sent only when every order was not sent', async () => {
+    const { result } = await swarm(failed('a', 'notSent'), failed('b', 'notSent'));
+    expect(result.error).toBe('Swarm: all orders failed to place');
+    expect(result.errorDetails).toMatchObject({ outcome: 'notSent', partialOrderIds: [], partialOrderCount: 0 });
+    const mixed = await swarm(failed('a', 'notSent'), failed('b', 'rejected'));
+    expect(mixed.result.errorDetails?.outcome).toBe('rejected');
+  });
+
+  it('is unknown when a refused order names an accepted one, and names it', async () => {
+    const { result } = await swarm(
+      failed('a', 'notSent'),
+      failed('stopped part way', 'notSent', { partialOrderIds: ['kept'] }),
+    );
+    expect(result.error).toContain('not confirmed (order IDs kept)');
+    expect(result.errorDetails).toMatchObject({ outcome: 'unknown', partialOrderIds: ['kept'] });
+  });
+
+  it('is unknown when a refused order only counts an accepted one', async () => {
+    const { result } = await swarm(
+      failed('a', 'notSent'),
+      failed('stopped part way', 'notSent', { partialOrderCount: 1 }),
+    );
+    expect(result.errorDetails?.outcome).toBe('unknown');
+  });
+
+  it('keeps an accepted order beside refused ones', async () => {
+    const { result, context } = await swarm(failed('a', 'notSent'), ['placed'], failed('b', 'notSent'));
+    expect(result).toMatchObject({ success: true, data: { orderIds: ['placed'] } });
+    expect(result.errorDetails).toMatchObject({ outcome: 'rejected', partialOrderIds: ['placed'] });
+    expect(context.adapter.printWarning).toHaveBeenCalledWith('Swarm partial: 1 placed, 2 failed');
+  });
+
+  it('fails when an order beside an accepted one is lost, and names the accepted one', async () => {
+    const { result } = await swarm(['placed'], failed('lost', 'unknown'));
+    expect(result).toMatchObject({ success: false, data: { orderIds: ['placed'] } });
+    expect(result.errorDetails).toMatchObject({ outcome: 'unknown', partialOrderIds: ['placed'] });
+    expect(result.error).toBe(
+      `Swarm partial: 1 placed (order IDs placed), 1 BTCUSDT buy order(s) not confirmed. ${UNCONFIRMED}`,
+    );
+  });
+
+  it('counts an accepted order that returned no ID', async () => {
+    const { result } = await swarm([], failed('a', 'notSent'));
+    expect(result.errorDetails).toMatchObject({ outcome: 'rejected', partialOrderIds: [], partialOrderCount: 1 });
+    expect(result.errorDetails?.elements).toBeUndefined();
+  });
+
+  it('reads orders its own policy refused as not sent', async () => {
+    const ex = makeExchange();
+    (ex as { name: string }).name = 'bybit';
+    ex.store!.markets![0] = { ...ex.store!.markets![0], info: { symbolType: 'stock' } } as never;
+    const r = await new SwarmCommand().execute(ctx(['swarm', 'buy', '$1000', 'into', '2'], ex));
+    expect(ex.placeOrder).not.toHaveBeenCalled();
+    expect(r.errorDetails?.outcome).toBe('notSent');
+  });
+
+  it('hands the details to the host through the executor', async () => {
+    const ex = makeExchange();
+    (ex.placeOrder as ReturnType<typeof vi.fn>)
+      .mockRejectedValueOnce(failed('refused', 'notSent'))
+      .mockRejectedValueOnce(failed('lost', 'unknown'));
+    const { adapter } = ctx([], ex);
+    const result = await executeCommand('swarm buy $1000 into 2', 'BTCUSDT', 'main', ex, adapter);
+    expect(result).toMatchObject({ success: false, errorDetails: { outcome: 'unknown' } });
+    // The host's own reader discards a malformed journal whole.
+    expect(serializeCommandError(result.errorDetails).elements).toHaveLength(2);
   });
 });

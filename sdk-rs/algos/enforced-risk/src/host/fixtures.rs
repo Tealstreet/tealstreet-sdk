@@ -7,8 +7,8 @@ use std::rc::Rc;
 use serde_json::{Value, json};
 
 use super::maintainer::{
-    Action, AmountLimits, Event, MaintainerState, PassContext, PassStep, Pricing, SendResult,
-    SidePass, StoreView,
+    Action, AmountLimits, Connection, Event, MaintainerState, PassContext, PassStep, Pricing,
+    SendResult, SidePass, StoreView,
 };
 use super::state::{AutoStopState, HostPosition};
 use crate::currency::RiskCurrencyContext;
@@ -188,6 +188,7 @@ pub fn book(orders: &[Rc<Order>], max_loss: MaxLoss) -> Book {
         reservation_of: None,
         frozen_max_loss: None,
         auto_stop_max_adverse_move_bps: None,
+        auto_stop_loss: false,
     }
 }
 
@@ -460,6 +461,16 @@ impl World {
             Event::RecheckAfter { k, delay_ms } if k == K => Some(*delay_ms),
             _ => None,
         })
+    }
+
+    /// Tells the maintainer of the private connection; true when it owes a round.
+    pub fn reconnect(&mut self, connected: bool, orders_stale: bool) -> bool {
+        let connection = Connection {
+            connected,
+            closes: 0,
+        };
+        self.maintainer
+            .note_connection(ACCOUNT, connection, true, orders_stale, self.now)
     }
 
     pub fn advance(&mut self, ms: f64) {
