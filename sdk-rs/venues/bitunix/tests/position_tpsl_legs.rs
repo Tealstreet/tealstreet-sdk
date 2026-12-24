@@ -187,7 +187,7 @@ fn a_live_update_lists_a_position_stop_whole_whatever_size_it_carries() {
     );
     assert_eq!(
         listed(&e, sl),
-        (0.01, 0.01, false, 101000.0),
+        (0.01, 0.01, true, 101000.0),
         "a sized stop keeps its size"
     );
     event(&mut e, socket, &update("protect", whole, 102000));
@@ -272,7 +272,7 @@ fn an_update_between_the_startup_reads_lists_the_position_stop_whole() {
     assert_eq!(started(Some(update)), [(0.0, 0.0, true); 2]);
     // An update that names it sized reaches rows already read too (TEAL-972).
     let sized = update.replace("POSITION_TPSL", "TPSL");
-    assert_eq!(started(Some(&sized)), [(0.01, 0.01, false); 2]);
+    assert_eq!(started(Some(&sized)), [(0.01, 0.01, true); 2]);
 }
 
 /// The pending list as Bitunix answered it live on 2026-12-21 (TEAL-960), scaled to the fixture
@@ -376,11 +376,11 @@ fn listed(e: &TestEngine, id: &str) -> (f64, f64, bool, f64) {
 fn a_position_stop_is_listed_whole_after_a_reload() {
     let (mut e, _) = reloaded(LIVE_PENDING);
     assert_eq!(listed(&e, "whole"), (0.0, 0.0, true, 100000.0));
-    assert_eq!(listed(&e, "part"), (0.004, 0.004, false, 101000.0));
-    assert_eq!(listed(&e, "sized"), (0.01, 0.01, false, 90000.0));
+    assert_eq!(listed(&e, "part"), (0.004, 0.004, true, 101000.0));
+    assert_eq!(listed(&e, "sized"), (0.01, 0.01, true, 90000.0));
     assert_eq!(
         listed(&e, "edited__position-1__sl"),
-        (0.004, 0.004, false, 102000.0)
+        (0.004, 0.004, true, 102000.0)
     );
     // The engine treats it as the position's own: a whole TP keeps the trader's stop on it.
     let write = place(
@@ -395,6 +395,30 @@ fn a_position_stop_is_listed_whole_after_a_reload() {
         (&"89000".into(), &"100000".into()),
         "{p}"
     );
+}
+
+/// The pending list never says reduce-only. Unmarked, a long's own stop counts as a short entry and
+/// the trader is told to cancel it (TEAL-1145).
+#[test]
+fn every_tpsl_on_a_position_is_listed_as_closing_it() {
+    for (tpsl, positions, pairs, rows, closes) in [
+        (LIVE_PENDING, POSITIONS, PAIRS, 5, OrderSide::Buy),
+        (LIVE_EDITED, LIVE_POSITION, XRP_PAIRS, 2, OrderSide::Sell),
+        (
+            &two_unproven(),
+            LIVE_POSITION,
+            XRP_PAIRS,
+            4,
+            OrderSide::Sell,
+        ),
+    ] {
+        let ((e, _), _) = reloaded_with(tpsl, positions, pairs, LIVE_FILLS);
+        let orders = e.store().orders();
+        assert_eq!(orders.len(), rows);
+        for o in orders {
+            assert!(o.side == closes && o.reduce_only, "{} {:?}", o.id, o.kind);
+        }
+    }
 }
 
 /// Only a positive size proves a leg the order does not hold (TEAL-960).
@@ -531,7 +555,7 @@ fn reloaded_timed(answers: [&str; 3]) -> (TestEngine, usize, Timers, SocketId) {
     let (socket, reads, timers) = answer_reads(&mut e, 0.0, tpsl, positions, XRP_PAIRS, fills);
     (e, reads, timers, socket.unwrap())
 }
-const SIZED: [(f64, f64, bool, f64); 2] = [(0.2, 0.2, false, 0.5733), (0.2, 0.2, false, 1.0319)];
+const SIZED: [(f64, f64, bool, f64); 2] = [(0.2, 0.2, true, 0.5733), (0.2, 0.2, true, 1.0319)];
 const WHOLE: [(f64, f64, bool, f64); 2] = [(0.0, 0.0, true, 0.5733), (0.0, 0.0, true, 1.0319)];
 
 /// The list gives a position TP/SL a size its position had; one it never had is a sized TP/SL.
@@ -624,7 +648,7 @@ fn of_two_unproven_tpsls_on_a_position_one_is_whole_and_each_edit_names_its_orde
     for (id, size, price) in [("edited", "0.4", 0.5733), ("whole", "0.5", 0.6264)] {
         let ((mut e, socket), _) =
             reloaded_with(&two_unproven(), LIVE_POSITION, XRP_PAIRS, LIVE_FILLS);
-        let part = [(0.4, 0.4, false, 0.5733), (0.4, 0.4, false, 1.0319)];
+        let part = [(0.4, 0.4, true, 0.5733), (0.4, 0.4, true, 1.0319)];
         assert_eq!(legs(&e, "edited"), part);
         assert_eq!(legs(&e, "whole").map(|leg| leg.0), [0.0, 0.0]);
         // A typeless push proves nothing and keeps the size listed.
@@ -730,14 +754,10 @@ fn a_typed_sized_push_takes_an_untyped_order_off_the_position() {
         socket,
         r#"{"ch":"tpsl","data":{"event":"UPDATE","symbol":"XRPUSDT","orderId":"edited","positionId":"position-1","leverage":"20","side":"Sell","positionMode":"HEDGE","status":"NEW","type":"TPSL","tpQty":"0.2","slQty":"0.2","tpStopType":"Mark","tpPrice":"1.0319","tpOrderType":"Market","tpOrderPrice":"0","slStopType":"Mark","slPrice":"0.5733","slOrderType":"Market","slOrderPrice":"0"}}"#,
     );
-    assert_eq!(legs(&e, "edited")[0], (0.2, 0.2, false, 0.5733));
+    assert_eq!(legs(&e, "edited")[0], (0.2, 0.2, true, 0.5733));
     let actions = prepared_now(&mut e);
     drive(&mut e, actions, LIVE_EDITED);
-    assert_eq!(
-        legs(&e, "edited")[0],
-        (0.2, 0.2, false, 0.5733),
-        "re-listed"
-    );
+    assert_eq!(legs(&e, "edited")[0], (0.2, 0.2, true, 0.5733), "re-listed");
 }
 
 #[test]

@@ -16,6 +16,12 @@ updates the baseline before the command completes. Missing, ambiguous
 or unreadable evidence leaves the command Unknown. The read never resends the
 write.
 
+## Every TP/SL closes (TEAL-1145)
+
+The TP/SL list is asked for by position and never says reduce-only, so every row on it, whole or
+sized, is listed reduce-only. Sized rows used to be listed without it. The max-loss rule then read a
+long's own stop as a resting short entry with no readable stop, and told the trader to cancel it.
+
 ## Two-leg TP/SL after a reload (TEAL-972)
 
 The pending TP/SL list gives no type, and no other documented read does. A position TP/SL with
