@@ -87,7 +87,7 @@ In wasm it stays `a slice is below the market minimum; use fewer slices or a lar
 `packages/safe-cex/src/__tests__/fixtures/twap-slice-refusals.json` runs through both
 sentence builders, so change them together.
 Amounts are scaled by `contract_size` only where `OrderMinimum::contracts` says slices
-count contracts (`sliceMinimum` returns the same flag): Bitrue, WEEX and Coinbase's INTX
+count contracts (`sliceMinimum` returns the same flag): WEEX and Coinbase's INTX
 and DRB perps publish a multiplier although their amounts are already in coin.
 The step and minimum are the venue's own for the slice kind
 (`AlgoStore::order_minimums`), in order units. OKX and BloFin keep

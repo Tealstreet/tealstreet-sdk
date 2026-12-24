@@ -78,14 +78,31 @@ exercise private startup and REST-only startup, and reject malformed or failed
 callbacks without network or local fallback. These tests use synthetic fixture
 credentials and no live exchange calls.
 
+## Order units
+
+Bitrue's `volume` counts whole contracts, each holding `multiplier` coins (0.00001 to 1,000 on
+the public list). The market therefore publishes `precision.amount` 1, limits exactly as listed
+and `contract_size` = `multiplier`, and order amounts are contracts (`QuantityUnits::NativePlacement`).
+The shared step rule does the rounding for new orders, edits, stops and closes alike.
+
+- A market order that opens a position is sent as money, so its contracts go through `contract_size`.
+- Rows, positions and fills hold coins; a row's `remaining_native` and `filled_in_placement_units`
+  hold contracts. The stream's `q` is already in coins, while `z` and `l` count contracts.
+- Evidence: the futures docs' position of 30 E-BTC-USDT at 26,017.69 has `positionBalance` 78.05,
+  which is 30 x 0.0001 BTC, and on the public list `maxMarketMoney` is `maxMarketVolume` x
+  `multiplier` x price.
+- Not proven: the docs do not name the unit of REST `origQty` and `executedQty`. They are read as
+  contracts, like the order's own `volume`. No test key exists, so nothing here was measured live;
+  check one order on a market whose contract is not one coin before turning Bitrue on (TEAL-1192).
+
 ## Legacy TS allocation parity
 
 The splitter emits equal rounded lots plus a separately rounded modulo tail,
 matching `packages/safe-cex/src/__tests__/reference/bitrue/bitrue.exchange.ts:1180-1196`.
 At amount 26, maximum 5 and step 1 this sends `[4, 4, 4, 4, 4, 4, 1]`, sum 25.
 KNOWN-ISSUE: legacy TS under-allocates (sum 25 of requested 26); kept for exact TS parity per Sam's decision
-Rounding can also over-allocate: `0.025 / 0.01 / 0.001` sends
-`[0.007, 0.007, 0.007, 0.005]`, sum `0.026`. No conservation correction is applied.
+Rounding can also over-allocate: amount 25, maximum 10 and step 1 sends
+`[7, 7, 7, 5]`, sum 26. No conservation correction is applied.
 Generated below-minimum tails reach the venue rather than causing a local
 split refusal, and there is no local thousand-lot gate. Existing limit/market
 cap selection, quote conversion, command dispatch and guarded protective

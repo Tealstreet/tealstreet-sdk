@@ -14,7 +14,6 @@ const FILL_EVENT_UNITS: Partial<Record<ExchangeName, 'native' | 'base'>> = {
   bybitspot: 'native',
   hyrotrader: 'native',
   paper: 'native',
-  bitrue: 'native',
   binance: 'native',
   binancepm: 'native',
   binancespot: 'native',
@@ -31,6 +30,7 @@ const FILL_EVENT_UNITS: Partial<Record<ExchangeName, 'native' | 'base'>> = {
   kucoin: 'base',
   blofin: 'base',
   mexc: 'base',
+  bitrue: 'base',
 };
 
 export const fillEventUnits = (exchangeName: string): 'native' | 'base' | undefined =>

@@ -329,7 +329,7 @@ impl Bitrue {
             row.qty.0,
             row.amount.0,
             row.price.0,
-            market.contract_size.unwrap_or(market.precision.amount),
+            market.contract_size.unwrap_or(1.0),
         );
         if !valid_id(&row.trade_id)
             || row.price.0 <= 0.0

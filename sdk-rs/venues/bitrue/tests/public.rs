@@ -62,12 +62,12 @@ fn message(e: &mut Engine<Bitrue>, socket: SocketId, text: &str) {
     e.handle(3.0, Event::WsMessage { socket, text });
 }
 #[test]
-fn markets_have_native_multiplier_and_conservative_leverage() {
+fn markets_step_and_limit_by_whole_contracts() {
     let (e, _) = boot();
     let m = e.store().market("E-BTC-USDT").unwrap();
     assert_eq!(
         (m.precision.amount, m.limits.amount.min, m.limits.amount.max),
-        (0.001, 0.001, 1.0)
+        (1.0, 1.0, 1000.0)
     );
     assert_eq!(m.contract_size, Some(0.001));
     assert_eq!(m.limits.leverage.max, 100.0);

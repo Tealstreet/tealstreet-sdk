@@ -7,10 +7,10 @@ use support::trading::*;
 #[test]
 fn normal_amount_stays_base_and_caller_id_is_verbatim() {
     let mut h = Harness::new();
-    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000.04,"clientOrderId":"space / punctuation allowed"}]"#);
+    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":3,"price":2000.04,"clientOrderId":"space / punctuation allowed"}]"#);
     let request = h.take(Method::Post, "/fapi/v2/order");
     let row = body(&request);
-    assert_eq!(row["volume"], "0.003");
+    assert_eq!(row["volume"], "3");
     assert_eq!(row["price"], 2000.0);
     assert_eq!(row["clientOrderId"], "space / punctuation allowed");
     assert_eq!(row["leverage"], 20.0);
@@ -25,22 +25,24 @@ fn normal_amount_stays_base_and_caller_id_is_verbatim() {
 #[test]
 fn market_open_is_quote_with_step_buffer_and_minimum_but_reduce_is_base() {
     let mut h = Harness::new();
-    h.place(r#"[{"symbol":"E-BTC-USDT","type":"market","side":"buy","amount":0.001}]"#);
+    h.place(r#"[{"symbol":"E-BTC-USDT","type":"market","side":"buy","amount":1}]"#);
     let request = h.take(Method::Post, "/fapi/v2/order");
     let row = body(&request);
     assert_eq!(row["amount"], 5.0);
     assert!(row.get("volume").is_none());
     h.reply(request, r#"{"code":"0","data":{"orderId":1}}"#);
-    h.place(r#"[{"symbol":"E-BTC-USDT","type":"market","side":"sell","amount":0.001,"reduceOnly":true}]"#);
+    h.place(
+        r#"[{"symbol":"E-BTC-USDT","type":"market","side":"sell","amount":1,"reduceOnly":true}]"#,
+    );
     let row = body(&h.take(Method::Post, "/fapi/v2/order"));
-    assert_eq!(row["volume"], "0.001");
+    assert_eq!(row["volume"], "1");
     assert_eq!(row["open"], "CLOSE");
     assert!(row.get("amount").is_none());
 }
 #[test]
 fn attached_protection_is_atomic_with_independent_child_ids() {
     let mut h = Harness::new();
-    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000,"stopLoss":1800,"takeProfit":2200,"slTriggerType":"mark_price","tpTriggerType":"last_price"}]"#);
+    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":3,"price":2000,"stopLoss":1800,"takeProfit":2200,"slTriggerType":"mark_price","tpTriggerType":"last_price"}]"#);
     assert_eq!(h.writes(), 1);
     let row = body(&h.take(Method::Post, "/fapi/v2/order"));
     assert!(row.get("conditionOrder").is_none());
@@ -55,15 +57,15 @@ fn attached_protection_is_atomic_with_independent_child_ids() {
 #[test]
 fn invalid_final_batch_member_prevents_every_write() {
     for tail in [
-        r#"{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000,"clientOrderId":"bad\nID"}"#,
-        r#"{"symbol":"E-BTC-USDT","type":"conditional","side":"buy","amount":0.003,"triggerPrice":2000}"#,
-        r#"{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000,"timeInForce":"ImmediateOrCancel"}"#,
-        r#"{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.02,"price":2000,"clientOrderId":"cannotSplit"}"#,
+        r#"{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":3,"price":2000,"clientOrderId":"bad\nID"}"#,
+        r#"{"symbol":"E-BTC-USDT","type":"conditional","side":"buy","amount":3,"triggerPrice":2000}"#,
+        r#"{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":3,"price":2000,"timeInForce":"ImmediateOrCancel"}"#,
+        r#"{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":20,"price":2000,"clientOrderId":"cannotSplit"}"#,
         // TEAL-547 permits caller IDs on attached protection; unsupported trailing shapes still refuse.
-        r#"{"symbol":"E-BTC-USDT","type":"trailing_stop_market","side":"sell","amount":0.003,"price":1800,"clientOrderId":"cannotTrail"}"#,
+        r#"{"symbol":"E-BTC-USDT","type":"trailing_stop_market","side":"sell","amount":3,"price":1800,"clientOrderId":"cannotTrail"}"#,
     ] {
         let mut h = Harness::new();
-        h.place(&format!(r#"[{{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000}},{tail}]"#));
+        h.place(&format!(r#"[{{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":3,"price":2000}},{tail}]"#));
         assert!(h.failed(), "accepted {tail}");
         assert_eq!(h.writes(), 0);
     }
@@ -73,7 +75,7 @@ fn assert_bybit_control_rejected_before_batch_io(control: &str) {
     let mut h = Harness::new();
     let requests_before = h.requests.len();
     h.place(&format!(
-        r#"[{{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000}},{{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000,{control}}}]"#
+        r#"[{{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":3,"price":2000}},{{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":3,"price":2000,{control}}}]"#
     ));
     assert_eq!(
         h.requests.len(),
@@ -103,16 +105,16 @@ fn bybit_ticks_on_final_batch_member_prevents_every_http_request() {
 #[test]
 fn splits_match_legacy_ts_rounding_and_keep_distinct_native_identities() {
     // TS: packages/safe-cex/src/__tests__/reference/bitrue/bitrue.exchange.ts:1180-1196.
-    // KNOWN-ISSUE: legacy TS over-allocates (sum 0.026 of requested 0.025); kept for parity per Sam.
+    // KNOWN-ISSUE: legacy TS over-allocates (sum 26 of requested 25); kept for parity per Sam.
     let mut h = Harness::new();
-    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.025,"price":2000}]"#);
+    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":25,"price":2000}]"#);
     let mut quantities = vec![];
     let mut ids = std::collections::HashSet::new();
-    for (id, expected) in (1..=4).zip([0.007, 0.007, 0.007, 0.005]) {
+    for (id, expected) in (1..=4).zip([7.0, 7.0, 7.0, 5.0]) {
         let request = h.take(Method::Post, "/fapi/v2/order");
         let row = body(&request);
         let amount = row["volume"].as_str().unwrap().parse::<f64>().unwrap();
-        assert!(amount <= 0.01);
+        assert!(amount <= 10.0);
         assert_eq!(amount, expected);
         quantities.push(amount);
         assert!(ids.insert(row["clientOrderId"].as_str().unwrap().to_owned()));
@@ -121,13 +123,15 @@ fn splits_match_legacy_ts_rounding_and_keep_distinct_native_identities() {
             &format!(r#"{{"code":"0","data":{{"orderId":{id}}}}}"#),
         );
     }
-    assert!((quantities.iter().sum::<f64>() - 0.026).abs() < 1e-12);
+    assert!((quantities.iter().sum::<f64>() - 26.0).abs() < 1e-12);
     assert_eq!(h.result(), Some(r#"["1","2","3","4"]"#));
 }
 #[test]
 fn protective_orders_require_a_position_and_opposite_side() {
     let mut h = Harness::new();
-    h.place(r#"[{"symbol":"E-BTC-USDT","type":"stop_market","side":"sell","amount":0.001,"price":1800}]"#);
+    h.place(
+        r#"[{"symbol":"E-BTC-USDT","type":"stop_market","side":"sell","amount":1,"price":1800}]"#,
+    );
     assert!(h.failed());
     assert_eq!(h.writes(), 0);
     h.notices.clear();
@@ -147,7 +151,9 @@ fn protective_orders_require_a_position_and_opposite_side() {
         margin_size: None,
         last_update: None,
     }]);
-    h.place(r#"[{"symbol":"E-BTC-USDT","type":"stop_market","side":"sell","amount":0.001,"price":1800}]"#);
+    h.place(
+        r#"[{"symbol":"E-BTC-USDT","type":"stop_market","side":"sell","amount":1,"price":1800}]"#,
+    );
     let request = h.take(Method::Post, "/fapi/v2/order");
     let row = body(&request);
     assert_eq!(row["conditionOrder"], true);
@@ -164,7 +170,7 @@ fn protective_orders_require_a_position_and_opposite_side() {
 #[test]
 fn lost_placement_response_never_retries_a_write() {
     let mut h = Harness::new();
-    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000}]"#);
+    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":3,"price":2000}]"#);
     let request = h.take(Method::Post, "/fapi/v2/order");
     h.handle(
         110.0,
@@ -184,7 +190,7 @@ fn amend_reads_then_cancels_then_verifies_before_replacing_remaining_with_new_id
     h.amend();
     assert_eq!(h.writes(), 0);
     let request = h.take(Method::Get, "/fapi/v2/order?");
-    h.reply(request, &detail("PARTIALLY_FILLED", 0.004, r#", "childOrders":[{"orderId":"child","origQty":0.01,"executedQty":0,"status":"INIT","type":"MARKET","triggerType":1,"triggerPrice":1800,"triggerPriceType":2}]"#));
+    h.reply(request, &detail("PARTIALLY_FILLED", 4.0, r#", "childOrders":[{"orderId":"child","origQty":10,"executedQty":0,"status":"INIT","type":"MARKET","triggerType":1,"triggerPrice":1800,"triggerPriceType":2}]"#));
     let cancel = h.take(Method::Post, "/fapi/v2/cancel");
     assert_eq!(body(&cancel)["conditionOrder"], false);
     h.reply(
@@ -193,11 +199,11 @@ fn amend_reads_then_cancels_then_verifies_before_replacing_remaining_with_new_id
     );
     assert_eq!(h.writes(), 0);
     let request = h.take(Method::Get, "/fapi/v2/order?");
-    h.reply(request, &detail("CANCELLED", 0.004, ""));
+    h.reply(request, &detail("CANCELLED", 4.0, ""));
     let request = h.take(Method::Post, "/fapi/v2/order");
     let row = body(&request);
     assert_eq!(placement_receipts(&h, &request).len(), 2);
-    assert_eq!(row["volume"], "0.006");
+    assert_eq!(row["volume"], "6");
     assert_eq!(row["price"], 1990.0);
     assert_ne!(row["clientOrderId"], "callerOld");
     assert_eq!(row["triggerOrderCreateParams"][0]["triggerPrice"], 1800.0);
@@ -206,15 +212,15 @@ fn amend_reads_then_cancels_then_verifies_before_replacing_remaining_with_new_id
 #[test]
 fn amend_final_fill_or_missing_protection_provenance_never_places() {
     for final_reply in [
-        detail("CANCELLED", 0.005, ""),
-        detail("FILLED", 0.01, ""),
-        detail("INIT", 0.004, ""),
+        detail("CANCELLED", 5.0, ""),
+        detail("FILLED", 10.0, ""),
+        detail("INIT", 4.0, ""),
     ] {
         let mut h = Harness::new();
         h.order(0.004);
         h.amend();
         let request = h.take(Method::Get, "/fapi/v2/order?");
-        h.reply(request, &detail("PARTIALLY_FILLED", 0.004, ""));
+        h.reply(request, &detail("PARTIALLY_FILLED", 4.0, ""));
         let cancel = h.take(Method::Post, "/fapi/v2/cancel");
         h.reply(
             cancel,
@@ -234,7 +240,7 @@ fn amend_final_fill_or_missing_protection_provenance_never_places() {
     h.order(0.004);
     h.amend();
     let request = h.take(Method::Get, "/fapi/v2/order?");
-    h.reply(request,&detail("PARTIALLY_FILLED",0.004,r#", "childOrders":[{"orderId":"child","status":"INIT","type":"MARKET","triggerType":1,"triggerPrice":1800}]"#));
+    h.reply(request,&detail("PARTIALLY_FILLED",4.0,r#", "childOrders":[{"orderId":"child","status":"INIT","type":"MARKET","triggerType":1,"triggerPrice":1800}]"#));
     assert!(h.failed());
     assert_eq!(h.writes(), 0);
 }
@@ -244,7 +250,7 @@ fn unrelated_cancel_identity_cannot_start_replacement() {
     h.order(0.004);
     h.amend();
     let request = h.take(Method::Get, "/fapi/v2/order?");
-    h.reply(request, &detail("INIT", 0.004, ""));
+    h.reply(request, &detail("INIT", 4.0, ""));
     let cancel = h.take(Method::Post, "/fapi/v2/cancel");
     h.reply(cancel, r#"{"code":"0","data":{"orderId":999}}"#);
     assert!(h.failed());
@@ -297,7 +303,7 @@ fn settings_commit_only_after_success_and_unsupported_modes_never_write() {
 #[test]
 fn cancel_symbol_includes_ack_before_rest_or_private_new() {
     let mut h = Harness::new();
-    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000,"clientOrderId":"pending"}]"#);
+    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":3,"price":2000,"clientOrderId":"pending"}]"#);
     let create = h.take(Method::Post, "/fapi/v2/order");
     h.reply(
         create,
@@ -325,7 +331,7 @@ fn cancel_symbol_includes_ack_before_rest_or_private_new() {
 
 fn protective_census(client: &str) -> String {
     format!(
-        r#"{{"code":"0","data":[{{"orderId":456,"clientOrderId":"{client}","contractName":"E-BTC-USDT","type":"MARKET","side":"SELL","status":"INIT","action":"CLOSE","origQty":0.001,"executedQty":0,"triggerPrice":1800,"triggerType":1,"triggerPriceType":2,"conditionOrder":true}}]}}"#
+        r#"{{"code":"0","data":[{{"orderId":456,"clientOrderId":"{client}","contractName":"E-BTC-USDT","type":"MARKET","side":"SELL","status":"INIT","action":"CLOSE","origQty":1,"executedQty":0,"triggerPrice":1800,"triggerType":1,"triggerPriceType":2,"conditionOrder":true}}]}}"#
     )
 }
 fn post_write_census(h: &mut Harness) -> HttpRequest {
@@ -367,7 +373,9 @@ fn protective_ack() -> (Harness, String) {
         margin_size: None,
         last_update: None,
     }]);
-    h.place(r#"[{"symbol":"E-BTC-USDT","type":"stop_market","side":"sell","amount":0.001,"price":1800}]"#);
+    h.place(
+        r#"[{"symbol":"E-BTC-USDT","type":"stop_market","side":"sell","amount":1,"price":1800}]"#,
+    );
     let create = h.take(Method::Post, "/fapi/v2/order");
     let client = body(&create)["clientOrderId"].as_str().unwrap().to_owned();
     // Bitrue returns incorrect protective create IDs (Bitrue CLAUDE.md).
@@ -499,7 +507,7 @@ fn conditional_census_transport_retries_do_not_complete_or_send_guessed_cancel()
 fn attached_protection_census_owns_the_native_open_set_even_when_one_leg_is_gone() {
     for missing_take_profit in [false, true] {
         let mut h = Harness::new();
-        h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000,"stopLoss":1800,"takeProfit":2200}]"#);
+        h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":3,"price":2000,"stopLoss":1800,"takeProfit":2200}]"#);
         let create = h.take(Method::Post, "/fapi/v2/order");
         let payload = body(&create);
         h.reply(create, r#"{"code":"0","data":{"orderId":100}}"#);
@@ -508,13 +516,13 @@ fn attached_protection_census_owns_the_native_open_set_even_when_one_leg_is_gone
         let children = payload["triggerOrderCreateParams"].as_array().unwrap().iter().filter(|child| !missing_take_profit || child["triggerType"] != 2).enumerate().map(|(index, child)| serde_json::json!({
             "orderId": 456 + index, "clientOrderId": child["clientOrderId"],
             "type": "MARKET", "side": "SELL", "status": "INIT", "action": "CLOSE",
-            "origQty": 0.003, "executedQty": 0, "triggerPrice": child["triggerPrice"],
+            "origQty": 3, "executedQty": 0, "triggerPrice": child["triggerPrice"],
             "triggerType": child["triggerType"], "triggerPriceType": 2, "conditionOrder": true,
         })).collect::<Vec<_>>();
         let response = serde_json::json!({"code":"0","data":[{
             "orderId":100,"clientOrderId":payload["clientOrderId"],"contractName":"E-BTC-USDT",
             "type":"LIMIT","side":"BUY","status":"INIT","action":"OPEN","price":2000,
-            "origQty":0.003,"executedQty":0,"childOrders":children,
+            "origQty":3,"executedQty":0,"childOrders":children,
         }]})
         .to_string();
         h.reply(census, &response);
@@ -574,7 +582,7 @@ fn protective_amend_failed_census_keeps_native_cancel_all_uncertain_until_a_fres
     });
     let detail = |status| {
         format!(
-            r#"{{"code":"0","data":[{{"orderId":456,"contractName":"E-BTC-USDT","status":"{status}","origQty":0.001,"executedQty":0,"side":"SELL","type":"MARKET","action":"CLOSE","conditionOrder":true,"triggerType":1,"triggerPriceType":2}}]}}"#
+            r#"{{"code":"0","data":[{{"orderId":456,"contractName":"E-BTC-USDT","status":"{status}","origQty":1,"executedQty":0,"side":"SELL","type":"MARKET","action":"CLOSE","conditionOrder":true,"triggerType":1,"triggerPriceType":2}}]}}"#
         )
     };
     let inspect = h.take(Method::Get, "/fapi/v2/order?");
@@ -626,7 +634,7 @@ fn protective_amend_create() -> (Harness, HttpRequest) {
     });
     let detail = |status| {
         format!(
-            r#"{{"code":"0","data":[{{"orderId":456,"contractName":"E-BTC-USDT","status":"{status}","origQty":0.001,"executedQty":0,"side":"SELL","type":"MARKET","action":"CLOSE","conditionOrder":true,"triggerType":1,"triggerPriceType":2}}]}}"#
+            r#"{{"code":"0","data":[{{"orderId":456,"contractName":"E-BTC-USDT","status":"{status}","origQty":1,"executedQty":0,"side":"SELL","type":"MARKET","action":"CLOSE","conditionOrder":true,"triggerType":1,"triggerPriceType":2}}]}}"#
         )
     };
     let inspect = h.take(Method::Get, "/fapi/v2/order?");
@@ -800,7 +808,7 @@ fn protective_amend_rejection_preserves_an_earlier_lost_replacement_fence() {
     });
     let detail = |status| {
         format!(
-            r#"{{"code":"0","data":[{{"orderId":555,"contractName":"E-BTC-USDT","status":"{status}","origQty":0.001,"executedQty":0,"side":"SELL","type":"MARKET","action":"CLOSE","conditionOrder":true,"triggerType":1,"triggerPriceType":2}}]}}"#
+            r#"{{"code":"0","data":[{{"orderId":555,"contractName":"E-BTC-USDT","status":"{status}","origQty":1,"executedQty":0,"side":"SELL","type":"MARKET","action":"CLOSE","conditionOrder":true,"triggerType":1,"triggerPriceType":2}}]}}"#
         )
     };
     let inspect = h.take(Method::Get, "/fapi/v2/order?");
@@ -839,10 +847,10 @@ fn protective_amend_rejection_preserves_an_earlier_lost_replacement_fence() {
 fn missing_leverage_and_invalid_caller_null_fail_before_writes() {
     let mut h = Harness::new();
     h.e.store_mut().set_settings([]);
-    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000}]"#);
+    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":3,"price":2000}]"#);
     assert!(h.failed());
     assert_eq!(h.writes(), 0);
-    assert!(serde_json::from_str::<PlaceOrderOpts>(r#"{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000,"clientOrderId":null}"#).is_err());
+    assert!(serde_json::from_str::<PlaceOrderOpts>(r#"{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":3,"price":2000,"clientOrderId":null}"#).is_err());
 }
 
 fn placement_receipts(h: &Harness, request: &HttpRequest) -> Vec<OrderIdentityReceipt> {
@@ -881,10 +889,10 @@ fn placement_receipts(h: &Harness, request: &HttpRequest) -> Vec<OrderIdentityRe
 
 #[test]
 fn receipts_cover_final_split_parents_and_embedded_children_before_each_write() {
-    // TS :1180-1196 yields four parents for 0.025/0.01/0.001, including its tail.
-    // KNOWN-ISSUE: legacy TS over-allocates (sum 0.026 of requested 0.025); kept for parity per Sam.
+    // TS :1180-1196 yields four parents for 25/10/1, including its tail.
+    // KNOWN-ISSUE: legacy TS over-allocates (sum 26 of requested 25); kept for parity per Sam.
     let mut h = Harness::new();
-    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.025,"price":2000,"stopLoss":1800,"takeProfit":2200}]"#);
+    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":25,"price":2000,"stopLoss":1800,"takeProfit":2200}]"#);
     let mut ids = std::collections::HashSet::new();
     for index in 0..4 {
         let request = h.take(Method::Post, "/fapi/v2/order");
@@ -904,7 +912,7 @@ fn receipts_cover_final_split_parents_and_embedded_children_before_each_write() 
 #[test]
 fn receipts_preserve_a_caller_id_without_minting_another_namespace() {
     let mut h = Harness::new();
-    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.005,"price":2000,"clientOrderId":"caller-exact"}]"#);
+    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":5,"price":2000,"clientOrderId":"caller-exact"}]"#);
     let request = h.take(Method::Post, "/fapi/v2/order");
     assert_eq!(placement_receipts(&h, &request)[0].identity, "caller-exact");
 }
@@ -1028,7 +1036,7 @@ fn fresh_account_trades_only_after_explicit_leverage_ack_and_defaults_to_cross()
     h.reply(account, empty);
     let account = h.take(Method::Get, "/fapi/v2/account");
     h.reply(account, empty);
-    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000}]"#);
+    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":3,"price":2000}]"#);
     let order = h.take(Method::Post, "/fapi/v2/order");
     assert_eq!(body(&order)["leverage"], 7.0);
     assert_eq!(body(&order)["positionType"], 1);
@@ -1225,7 +1233,7 @@ fn mixed_unknown_cancel_attempts_exact_ack_route_and_failed_ack_target_remains_r
     for cached_first in [false, true] {
         for rejected in [false, true] {
             let mut h = Harness::new();
-            h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000,"clientOrderId":"pending"}]"#);
+            h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":3,"price":2000,"clientOrderId":"pending"}]"#);
             let create = h.take(Method::Post, "/fapi/v2/order");
             h.reply(
                 create,
@@ -1321,7 +1329,7 @@ fn app_protective_payload_with_matching_trigger_price_places_like_price_only() {
     };
     let app = |kind: &str, price: f64, trigger: &str| {
         format!(
-            r#"[{{"symbol":"E-BTC-USDT","side":"sell","type":"{kind}","notional":2,"timeInForce":"GoodTillCancel","reduceOnly":true,"price":{price}{trigger},"amount":0.001}}]"#
+            r#"[{{"symbol":"E-BTC-USDT","side":"sell","type":"{kind}","notional":2,"timeInForce":"GoodTillCancel","reduceOnly":true,"price":{price}{trigger},"amount":1}}]"#
         )
     };
     for (kind, price) in [("stop_market", 1800.0), ("take_profit_market", 2200.0)] {
@@ -1428,9 +1436,7 @@ fn write_failures_are_classified_without_changing_their_text() {
         ),
     ] {
         let mut h = Harness::new();
-        h.place(
-            r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000}]"#,
-        );
+        h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":3,"price":2000}]"#);
         let request = h.take(Method::Post, "/fapi/v2/order");
         h.handle(
             110.0,
@@ -1458,7 +1464,7 @@ fn write_failures_are_classified_without_changing_their_text() {
     }
     // Transport loss on a write is Unknown.
     let mut h = Harness::new();
-    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000}]"#);
+    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":3,"price":2000}]"#);
     let request = h.take(Method::Post, "/fapi/v2/order");
     h.handle(
         110.0,
@@ -1509,7 +1515,7 @@ fn order_read(h: &mut Harness) -> HttpRequest {
 #[test]
 fn caller_namespace_survives_attached_children_and_protective_placement() {
     let mut h = Harness::new();
-    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000,"clientOrderId":"namespace-123456789012345","stopLoss":1800,"takeProfit":2200}]"#);
+    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":3,"price":2000,"clientOrderId":"namespace-123456789012345","stopLoss":1800,"takeProfit":2200}]"#);
     let request = h.take(Method::Post, "/fapi/v2/order");
     let row = body(&request);
     assert_eq!(row["clientOrderId"], "namespace-123456789012345");
@@ -1545,7 +1551,7 @@ fn caller_namespace_survives_attached_children_and_protective_placement() {
         last_update: None,
     }]);
 
-    h.place(r#"[{"symbol":"E-BTC-USDT","type":"stop_market","side":"sell","amount":0.001,"price":1800,"triggerPrice":1800,"reduceOnly":true,"clientOrderId":"protective-123456789012345"}]"#);
+    h.place(r#"[{"symbol":"E-BTC-USDT","type":"stop_market","side":"sell","amount":1,"price":1800,"triggerPrice":1800,"reduceOnly":true,"clientOrderId":"protective-123456789012345"}]"#);
     let row = body(&h.take(Method::Post, "/fapi/v2/order"));
     assert_eq!(row["clientOrderId"], "protective-123456789012345");
     assert_eq!(row["conditionOrder"], true);
