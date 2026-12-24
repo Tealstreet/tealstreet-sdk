@@ -400,6 +400,7 @@ enum Timer {
     Retry(String),
     /// A pass waiting on a pause or an orders read goes on.
     Resume(String),
+    PastLoss(String),
 }
 
 /// The oracle's `ownTag`: Hyperliquid's tag is hex, and marks a stop that may be a resting entry's.
@@ -588,7 +589,7 @@ impl Replay {
             self.now = due;
             match timer {
                 Timer::Debounce => self.round(),
-                Timer::Recheck(_) | Timer::Retry(_) => self.schedule(),
+                Timer::Recheck(_) | Timer::Retry(_) | Timer::PastLoss(_) => self.schedule(),
                 Timer::Resume(k) => {
                     let (mut pass, result) = self.waiting.remove(&k).expect("a waiting pass");
                     let step = self.step(&mut pass, Step::Resolve(result));
@@ -747,6 +748,12 @@ impl Replay {
                 Event::CancelRetry { k } => self
                     .timers
                     .retain(|(_, _, timer)| *timer != Timer::Retry(k.clone())),
+                Event::CheckPastLossAfter { k, delay_ms } => {
+                    self.add_timer(self.now + delay_ms, Timer::PastLoss(k));
+                }
+                Event::CancelPastLossCheck { k } => self
+                    .timers
+                    .retain(|(_, _, timer)| *timer != Timer::PastLoss(k.clone())),
                 Event::CancelRecheck { k } => self
                     .timers
                     .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone())),

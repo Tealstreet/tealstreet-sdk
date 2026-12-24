@@ -141,6 +141,9 @@ that cannot prove a read answers `Failed` and keeps both. With `arriving_by_id` 
 current order list shows the side as covered without it, at the auto price or nearer; the web cancels on the acknowledgement.
 Untested on a live account.
 
+A move the venue accepted and that never shows is told as well (TEAL-1080): 15 s after the side's stop is first seen past the auto
+price with nothing left to send (`Event::CheckPastLossAfter`), it warns `auto_stop_past` and retries like a failed move.
+
 A resting entry's stop never holds up the position's own (TEAL-1076). `AutoStopState::is_resting_entry_stop` is the one test
 for such a row, not `parent_id`: KuCoin lists it as `<entry>__stop_loss` with the entry's client id, Hyperliquid as a sized stop
 with our tag that names no entry, so every own sized stop there counts while an own entry rests. The entry counts while it is
