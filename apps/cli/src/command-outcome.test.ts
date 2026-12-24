@@ -35,7 +35,8 @@ it('keeps accepted partial order IDs through the actual CLI and refuses to repea
   }, 3).catch((error: unknown) => error);
   expect(placeOrder).toHaveBeenCalledTimes(1);
   expect(failure).toMatchObject({
-    message: 'Second order rejected', partialOrderIds: ['accepted-native-id'],
+    // The words now name the placed order too (TEAL-1173); the fields a script reads are unchanged.
+    message: 'Second order rejected. Placed: ID accepted-native-id.', partialOrderIds: ['accepted-native-id'],
     partialOrderCount: 1, totalOrderCount: 2, failedOrderIndex: 1, alreadyReported: true,
   });
   expect(failure).not.toHaveProperty('outcome');
