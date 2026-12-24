@@ -417,6 +417,7 @@ fn mixed_cancel_unknown_first_preserves_caller_index_and_journal_order() {
 fn partial_cancel_is_effective_before_its_rejection_is_reported() {
     for ordinary in ["one", "one__tp"] {
         let (mut e, socket) = startup();
+        list_entry_unfilled(&mut e);
         event(&mut e, socket, TPSL_SIZED);
         e.handle(
             1.0,
@@ -629,6 +630,7 @@ fn malformed_cancel_peer_preserves_confirmed_cancellation_and_blocks_replacement
         r#"{"successList":[{"orderId":"one"}],"failureList":[{"orderId":"other","errorCode":"bad"}]}"#,
     ] {
         let (mut e, _) = startup();
+        list_entry_unfilled(&mut e);
         e.handle(
             1.0,
             Event::Command(Command::CancelOrders {

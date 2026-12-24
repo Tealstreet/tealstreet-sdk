@@ -130,6 +130,9 @@ pub struct Pair<'a> {
     /// MARKET orders answer to this maximum, not `maxLimitOrderVolume`.
     #[serde(default)]
     pub max_market_order_volume: Option<Num>,
+    /// The smallest order, larger than the size step on most markets.
+    #[serde(default)]
+    pub min_trade_volume: Option<Num>,
     #[serde(borrow, default)]
     pub is_api_supported: Option<Supported<'a>>,
 }

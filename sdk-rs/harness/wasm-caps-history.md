@@ -5902,3 +5902,30 @@ Other families and the combined cap are unchanged.
 | bitget | 3214381 | 3214336 | 3225600 | 11219 | `77b022a3c74e59ddf3aa159bc1ec01b709f86f8edd4b829708a8ba20c55fb274` |
 | bitunix | 2362332 | 2360320 | 2372608 | 10276 | `1fa836f9388eca632d07e86daa3473d5bfeb5b3eba5f7be5a3bad4c8939219bb` |
 | coinbase | 2634971 | 2634752 | 2646016 | 11045 | `e78a32e571cc9612b6ca0574b85eb1df67c4e1ab665423779abdc505459e9f8e` |
+
+## 2026-12-24 — TEAL-1166 Bitunix part-filled entries (#4636)
+
+Measured by CI on head `29111941a9a` merged with master `824de056763`, in Rust SDK run 51661486765, job 159692363265
+(`Rust / wasm family (bitunix)`), 2,420 B over the cap; the web, Node and replay outputs are identical. Master alone
+measures 2,357,157 B, so #4636 adds 5,583 B. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other families
+are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitunix | 2362740 | 2360320 | 2373632 | 10892 | `86db7200e70d0ce4104d694504604880b21e853e04509e0fcba39f2e56e8b4d2` |
+
+## 2026-12-24 — #4636 merged with master
+
+Master's #4659 raised the Bitunix cap to 2,372,608 B on its own measurement. This merge keeps #4636's higher cap,
+2,373,632 B. Master measures 2,362,332 B and #4636 adds about 5,583 B, so the two together should come to about
+2,367,915 B, under the cap. CI on this merge measures the real number. Other families take master's caps.
+
+## 2026-12-24 — combined cap for #4636 after its master merge
+
+With master `b33f0ae1e6` merged in at `263dcdd842`, the combined module is 3,523 B over its cap. Rust SDK run job
+159732582623 (`Rust / combined consumers`) measures 20,082,115 B; job 159732582700 measures the same bytes. Rule 17 adds
+the 10,240 B reserve and rounds up to a KiB. The per-family caps are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | 20082115 | 20078592 | 20092928 | 10813 | `867b639ef13aad7eb389e7a36c9ff946f922dcda334cf334edbde7d4c1fc88dc` |
