@@ -17,7 +17,7 @@ mod order_tools;
 mod placement;
 mod protection;
 #[doc(hidden)]
-pub use protection::is_leg_of;
+pub use protection::{close_orders, is_leg_of};
 mod swarm;
 mod waits;
 
@@ -180,18 +180,13 @@ enum Evaluation {
 enum Action {
     Buy(placement::Placement),
     Order(Value),
-    Amend {
-        order: Value,
-        price: f64,
-    },
-    Close {
-        position: Value,
-        size: Option<String>,
-    },
+    Amend { order: Value, price: f64 },
     Call(&'static str, Value),
 }
 /// `be`'s one host call: the new stop goes in before the old one goes (`protection::move_stop`).
 pub(crate) const MOVE_STOP: &str = "moveStop";
+/// `close`'s one host call: it sends every leg and proves the full ones gone (`native::close`).
+pub(crate) const CLOSE_POSITIONS: &str = "closePositions";
 /// Only a venue with a ticker interest has prices nothing streams; no other wasm links the reads.
 pub(crate) const READS: bool = cfg!(feature = "ticker-interest");
 /// Reads the named symbols' prices into the store. It always succeeds: a price that could not
@@ -209,14 +204,6 @@ impl Action {
             Self::Amend { order, price } => Ok((
                 "updateOrder",
                 json!([{"update":{"price":protection::amend_price(&order,price,store)?},"order":order}]),
-            )),
-            Self::Close { position, size } => Ok((
-                "placeOrder",
-                json!([protection::prepare_close(
-                    &position,
-                    size.as_deref(),
-                    store
-                )?]),
             )),
         }
     }
@@ -843,8 +830,11 @@ impl Exec {
                             failure_summary: None,
                             group: None,
                             current_place: false,
-                            native_summary: matches!(method, "nuke" | "fetchOHLCV" | MOVE_STOP),
-                            notify_failure: method == MOVE_STOP,
+                            native_summary: matches!(
+                                method,
+                                "nuke" | "fetchOHLCV" | MOVE_STOP | CLOSE_POSITIONS
+                            ),
+                            notify_failure: matches!(method, MOVE_STOP | CLOSE_POSITIONS),
                         },
                     );
                     self.chains.insert(id, chain);

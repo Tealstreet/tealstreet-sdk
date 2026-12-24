@@ -1,0 +1,582 @@
+//! `close` says closed only when a current position list shows it gone (TEAL-1180).
+#![cfg(not(target_arch = "wasm32"))]
+use safe_cex_algos::{AccountPort, AlgoCx, AlgoStore, Change, CommandFuture, Scope};
+use safe_cex_engine::engine::{Command, CommandId};
+use safe_cex_engine::error::{Outcome, VenueError};
+use safe_cex_engine::model::{
+    Limits, Loaded, Market, MinMax, Order, OrderSide, OrderStatus, OrderType, Position,
+    PositionMode, PositionSide, Precision, Ticker,
+};
+use safe_cex_exec::native::{ActionFenceError, ExecFactory};
+use serde_json::{Value, json};
+use std::cell::{Cell, Ref, RefCell};
+use std::rc::Rc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio::task::LocalSet;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Read {
+    /// The venue has no such read.
+    None,
+    Answers,
+    Fails,
+    Hangs,
+    Skips,
+    OtherShape,
+}
+struct Venue {
+    store: RefCell<AlgoStore>,
+    /// What the exchange itself holds, whatever the store says.
+    truth: RefCell<Vec<(String, f64)>>,
+    fill: f64,
+    read: Read,
+    /// The store loses its rows and its proof when a close is sent.
+    resync: bool,
+    refuse: Vec<(&'static str, Outcome)>,
+    null_reply: bool,
+    /// What the reads answer in turn, before `read` decides; the last one stays.
+    answers: RefCell<Vec<Value>>,
+    sent: RefCell<Vec<(String, f64)>>,
+    reads: Cell<u32>,
+    events: RefCell<Vec<(String, Value)>>,
+    next: Cell<u32>,
+    expired: Cell<bool>,
+}
+fn market(symbol: &str) -> Market {
+    Market {
+        id: symbol.into(),
+        symbol: symbol.into(),
+        pretty_symbol: None,
+        base: symbol.trim_end_matches("USDT").into(),
+        quote: "USDT".into(),
+        active: true,
+        precision: Precision {
+            amount: 1.,
+            price: 0.0001,
+        },
+        limits: Limits {
+            amount: MinMax { min: 1., max: 1e9 },
+            leverage: MinMax { min: 1., max: 20. },
+            price: None,
+        },
+        contract_size: None,
+        is_expiring: None,
+        is_inverse: None,
+        is_spot: None,
+        is_perpetual: None,
+        is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
+        taker_fee: None,
+        maker_fee: None,
+    }
+}
+fn long(symbol: &str) -> Position {
+    Position {
+        id: symbol.into(),
+        symbol: symbol.into(),
+        side: PositionSide::Long,
+        contracts: 100.,
+        entry_price: 0.12,
+        notional: 12.,
+        leverage: 1.,
+        margin_type: None,
+        position_mode: Some(PositionMode::Hedged),
+        unrealized_pnl: 0.,
+        realized_pnl: None,
+        liquidation_price: 0.,
+        margin_size: None,
+        last_update: None,
+    }
+}
+fn resting(amount: f64) -> Order {
+    Order {
+        id: "limit".into(),
+        parent_id: None,
+        status: OrderStatus::Open,
+        symbol: "XLMUSDT".into(),
+        kind: OrderType::Limit,
+        side: OrderSide::Sell,
+        price: 0.1,
+        amount,
+        filled: 0.,
+        remaining: amount,
+        reduce_only: true,
+        close: None,
+        client_order_id: None,
+        time_in_force: None,
+        last_update: 0.,
+        trigger_type: None,
+        take_profit: None,
+        stop_loss: None,
+        extra: None,
+    }
+}
+impl Venue {
+    fn new(symbols: &[&str]) -> Self {
+        let mut store = AlgoStore {
+            venue: "bitget".into(),
+            unified_account: true,
+            ..Default::default()
+        };
+        for symbol in ["XLMUSDT", "ADAUSDT"] {
+            store.markets.insert(symbol.into(), market(symbol));
+            let ticker = Ticker {
+                symbol: symbol.into(),
+                last: 0.12,
+                mark: 0.12,
+                ..Default::default()
+            };
+            store.tickers.insert(symbol.into(), ticker);
+        }
+        store.positions = symbols.iter().map(|s| long(s)).collect();
+        store.loaded = Some(Loaded {
+            positions: true,
+            positions_complete: true,
+            ..Default::default()
+        });
+        Self {
+            store: RefCell::new(store),
+            truth: RefCell::new(symbols.iter().map(|s| (s.to_string(), 100.)).collect()),
+            fill: 1.,
+            read: Read::None,
+            resync: false,
+            refuse: Vec::new(),
+            null_reply: false,
+            answers: Default::default(),
+            sent: Default::default(),
+            reads: Default::default(),
+            events: Default::default(),
+            next: Default::default(),
+            expired: Default::default(),
+        }
+    }
+    fn answer(&self) -> String {
+        let mut answers = self.answers.borrow_mut();
+        if !answers.is_empty() {
+            let next = match answers.len() {
+                1 => answers[0].clone(),
+                _ => answers.remove(0),
+            };
+            return next.to_string();
+        }
+        let truth = self.truth.borrow();
+        let open: Vec<_> = truth
+            .iter()
+            .filter(|(_, size)| *size > 0.)
+            .map(|(symbol, size)| json!({"symbol":symbol,"side":"long","contracts":size}))
+            .collect();
+        match self.read {
+            Read::Skips => json!({"skipped":["XLMUSDT"],"open":[]}).to_string(),
+            Read::OtherShape => "[]".into(),
+            _ => json!({"skipped":[],"open":open}).to_string(),
+        }
+    }
+}
+/// The port keeps its venue shared, so an accepted order can fill 50 ms later.
+struct Port(Rc<Venue>);
+impl AccountPort for Port {
+    fn store(&self) -> Ref<'_, AlgoStore> {
+        self.0.store.borrow()
+    }
+    fn subscribe(&self) -> mpsc::UnboundedReceiver<Change> {
+        mpsc::unbounded_channel().1
+    }
+    fn next_command_id(&self) -> CommandId {
+        self.0.next.set(self.0.next.get() + 1);
+        self.0.next.get()
+    }
+    fn command(&self, command: Command) -> CommandFuture {
+        let venue = self.0.clone();
+        let Command::PlaceOrders { orders, .. } = command else {
+            venue.reads.set(venue.reads.get() + 1);
+            return Box::pin(async move {
+                match venue.read {
+                    Read::Fails => Err(VenueError::new("down")),
+                    Read::Hangs => std::future::pending().await,
+                    _ => Ok(venue.answer()),
+                }
+            });
+        };
+        let order = &orders[0];
+        assert_eq!(order.reduce_only, Some(true));
+        let (symbol, amount) = (order.symbol.clone(), order.amount);
+        venue.sent.borrow_mut().push((symbol.clone(), amount));
+        if let Some((_, outcome)) = venue.refuse.iter().find(|(s, _)| *s == symbol) {
+            let error = VenueError::new("refused").outcome(*outcome);
+            return Box::pin(async move { Err(error) });
+        }
+        if venue.resync {
+            let mut store = venue.store.borrow_mut();
+            store.positions.clear();
+            store.loaded = Some(Loaded::default());
+        }
+        let reply = if venue.null_reply {
+            "null".to_owned()
+        } else {
+            json!([format!("{symbol}-id")]).to_string()
+        };
+        tokio::task::spawn_local(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut truth = venue.truth.borrow_mut();
+            let held = truth.iter_mut().find(|(s, _)| *s == symbol).unwrap();
+            held.1 -= amount * venue.fill;
+            if !venue.resync {
+                let mut store = venue.store.borrow_mut();
+                store.positions.iter_mut().for_each(|p| {
+                    if p.symbol == symbol {
+                        p.contracts = held.1;
+                    }
+                });
+                store.positions.retain(|p| p.contracts > 0.);
+            }
+        });
+        Box::pin(async move { Ok(reply) })
+    }
+    fn emit(&self, op: &str, data: String) {
+        let data = serde_json::from_str(&data).unwrap();
+        self.0.events.borrow_mut().push((op.into(), data));
+    }
+    fn capabilities(&self) -> safe_cex_engine::Capabilities {
+        safe_cex_engine::Capabilities {
+            fresh_positions: self.0.read != Read::None,
+            ..safe_cex_engine::Capabilities::BASE
+        }
+    }
+}
+fn start(venue: &Rc<Venue>, command: &str) -> AlgoCx {
+    let port = Rc::new(Port(venue.clone()));
+    let cx = AlgoCx::new(port.clone(), Scope::new());
+    let fence = venue.clone();
+    let fence = Rc::new(move || match fence.expired.get() {
+        true => Err(ActionFenceError::Deadline),
+        false => Ok(()),
+    });
+    let request = json!({"symbol":"XLMUSDT","command":command,"reqId":"r"});
+    ExecFactory::default()
+        .handle_guarded(&request.to_string(), &cx, port, fence)
+        .unwrap();
+    cx
+}
+fn result(venue: &Venue) -> Option<Value> {
+    let events = venue.events.borrow();
+    let result = events.iter().find(|(op, _)| op == "exec-result");
+    result.map(|(_, data)| data.clone())
+}
+async fn run(venue: Venue, command: &str) -> (Rc<Venue>, Value) {
+    let venue = Rc::new(venue);
+    LocalSet::new()
+        .run_until(async {
+            let _cx = start(&venue, command);
+            for _ in 0..400 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if let Some(result) = result(&venue) {
+                    return (venue.clone(), result);
+                }
+            }
+            panic!("{command} never answered");
+        })
+        .await
+}
+fn said(venue: &Venue) -> String {
+    let events = venue.events.borrow();
+    let logs = events.iter().filter(|(op, _)| op == "exec-log");
+    logs.filter_map(|(_, data)| data["message"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+fn failed_with(result: &Value, text: &str, outcome: &str) {
+    assert_eq!(result["success"], false, "{result}");
+    let error = result["error"].as_str().unwrap();
+    assert!(error.contains(text), "{error}");
+    assert_eq!(result["errorDetails"]["outcome"], outcome, "{result}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_close_succeeds_only_once_the_position_is_gone_and_says_which_kind_it_was() {
+    for (command, text) in [
+        ("close", "Positions closed"),
+        ("close 100%", "Positions closed"),
+        ("close 200%", "Positions closed"),
+        ("close 70%", "Partial close placed"),
+        ("close all", "Closed 1 open position(s)"),
+        ("close longs 100%", "Closed 1 long position(s)"),
+        (
+            "close all 70%",
+            "Partial close placed on 1 open position(s)",
+        ),
+    ] {
+        let (venue, result) = run(Venue::new(&["XLMUSDT"]), command).await;
+        assert_eq!(result["success"], true, "{command}: {result}");
+        assert_eq!(said(&venue), text, "{command}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unfinished_close_fails_names_what_is_open_and_is_never_resent() {
+    for (fill, text) in [
+        (
+            0.6,
+            "Your XLMUSDT long is only partly closed: 40 of 100 is still open.",
+        ),
+        (0., "we haven’t seen it fill. 100 may still be open."),
+        (0.997, "is only partly closed: 0.2"),
+        (
+            -0.5,
+            "still open, and larger than before: 150, up from 100.",
+        ),
+    ] {
+        for command in ["close", "close all", "close 100%"] {
+            let mut venue = Venue::new(&["XLMUSDT"]);
+            venue.fill = fill;
+            let (venue, result) = run(venue, command).await;
+            failed_with(&result, text, "unknown");
+            assert_eq!(
+                result["errorDetails"]["partialOrderIds"],
+                json!(["XLMUSDT-id"])
+            );
+            assert_eq!(venue.sent.borrow().len(), 1);
+            assert!(!said(&venue).contains("Positions closed"));
+            let events = venue.events.borrow();
+            assert!(events.iter().any(|(op, _)| op == "error"), "{command}");
+        }
+    }
+}
+
+const UNCONFIRMED: &str =
+    "The close for XLMUSDT long was placed, but isn’t confirmed yet. It may still be open.";
+
+#[tokio::test(start_paused = true)]
+async fn an_emptied_store_or_a_read_that_proves_nothing_is_not_a_close() {
+    for (resync, read) in [
+        (true, Read::None),
+        (false, Read::Fails),
+        (false, Read::Hangs),
+        (false, Read::Skips),
+        (false, Read::OtherShape),
+    ] {
+        let mut venue = Venue::new(&["XLMUSDT"]);
+        (venue.resync, venue.read) = (resync, read);
+        let (venue, result) = run(venue, "close").await;
+        failed_with(&result, UNCONFIRMED, "unknown");
+        assert_eq!(venue.sent.borrow().len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_side_seen_flat_is_asked_again_with_the_others() {
+    let row = |symbol: &str| json!({"symbol":symbol,"side":"long","contracts":100.});
+    for last in [
+        json!({"skipped":[],"open":[row("XLMUSDT")]}),
+        json!({"skipped":["XLMUSDT"],"open":[]}),
+    ] {
+        let mut venue = Venue::new(&["XLMUSDT", "ADAUSDT"]);
+        venue.read = Read::Answers;
+        let first = json!({"skipped":[],"open":[row("ADAUSDT")]});
+        venue.answers = RefCell::new(vec![first, last]);
+        let (venue, result) = run(venue, "close XLMUSDT,ADAUSDT").await;
+        failed_with(&result, "XLMUSDT long", "unknown");
+        assert!(!said(&venue).contains("Positions closed"));
+        assert_eq!(venue.sent.borrow().len(), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fresh_read_speaks_over_an_emptied_store() {
+    let mut venue = Venue::new(&["XLMUSDT"]);
+    (venue.resync, venue.read) = (true, Read::Answers);
+    let (venue, result) = run(venue, "close").await;
+    assert_eq!(result["success"], true, "{result}");
+    assert_eq!(venue.reads.get(), 2, "one before the fill, one after");
+    let mut venue = Venue::new(&["XLMUSDT"]);
+    (venue.resync, venue.read, venue.fill) = (true, Read::Answers, 0.6);
+    let (_, result) = run(venue, "close").await;
+    failed_with(&result, "40 of 100 is still open", "unknown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cut_is_always_shown() {
+    let cut =
+        "Reduced from 100 to 50: 50 of your XLMUSDT position is reserved by 1 open close order";
+    let venue = |unified| {
+        let venue = Venue::new(&["XLMUSDT"]);
+        venue.store.borrow_mut().unified_account = unified;
+        venue.store.borrow_mut().orders = vec![resting(50.)];
+        venue
+    };
+    let (sent, result) = run(venue(false), "close").await;
+    assert_eq!(sent.sent.borrow()[0].1, 50.);
+    failed_with(&result, cut, "unknown");
+    failed_with(&result, "50 of 100 is still open", "unknown");
+    let (sent, result) = run(venue(false), "close 70%").await;
+    assert_eq!(result["success"], true);
+    assert_eq!(
+        said(&sent),
+        format!(
+            "{}\nPartial close placed",
+            cut.replace("from 100 to 50", "from 70 to 20")
+        )
+    );
+    let (sent, result) = run(venue(true), "close").await;
+    assert_eq!(sent.sent.borrow()[0].1, 100.);
+    assert_eq!(
+        (result["success"].clone(), said(&sent)),
+        (json!(true), "Positions closed".into())
+    );
+}
+
+/// Float noise between the position and its rounded size must not turn a full close into a cut one.
+#[tokio::test(start_paused = true)]
+async fn half_a_step_short_is_still_a_full_close() {
+    let venue = Venue::new(&["XLMUSDT"]);
+    venue.store.borrow_mut().positions[0].contracts = 100.3;
+    venue.store.borrow_mut().orders = vec![resting(50.)];
+    let (venue, _) = run(venue, "close").await;
+    assert_eq!(venue.sent.borrow()[0].1, 100.);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_leg_fails_the_command_without_hiding_the_accepted_ones() {
+    for (command, refused, outcome) in [
+        ("close all", Outcome::Rejected, "rejected"),
+        ("close all", Outcome::Unknown, "unknown"),
+        ("close XLMUSDT,ADAUSDT", Outcome::NotSent, "rejected"),
+    ] {
+        let mut venue = Venue::new(&["XLMUSDT", "ADAUSDT"]);
+        venue.refuse = vec![("ADAUSDT", refused)];
+        let (venue, result) = run(venue, command).await;
+        failed_with(&result, "ADAUSDT: refused", outcome);
+        assert_eq!(
+            result["errorDetails"]["partialOrderIds"],
+            json!(["XLMUSDT-id"])
+        );
+        assert_eq!(venue.sent.borrow().len(), 2);
+    }
+    // A sweep goes on past a refusal; named symbols stop at it.
+    for (command, legs) in [("close all", 2), ("close XLMUSDT,ADAUSDT", 1)] {
+        let mut venue = Venue::new(&["XLMUSDT", "ADAUSDT"]);
+        venue.refuse = vec![("XLMUSDT", Outcome::Rejected)];
+        let (venue, result) = run(venue, command).await;
+        assert_eq!(result["success"], false);
+        assert_eq!(result["errorDetails"]["outcome"], "rejected");
+        assert_eq!(venue.sent.borrow().len(), legs, "{command}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_symbol_without_a_market_does_not_stop_a_sweep() {
+    let venue = Venue::new(&["MISSING", "XLMUSDT"]);
+    let (venue, result) = run(venue, "close all").await;
+    assert_eq!(*venue.sent.borrow(), [("XLMUSDT".to_owned(), 100.)]);
+    failed_with(&result, "MISSING: Market not found", "rejected");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_reply_is_unknown() {
+    let mut venue = Venue::new(&["XLMUSDT"]);
+    venue.null_reply = true;
+    let (_, result) = run(venue, "close").await;
+    failed_with(&result, "didn’t confirm this order", "unknown");
+}
+
+/// A list that is loaded but not proven complete.
+fn incomplete(symbols: &[&str], read: Read) -> Venue {
+    let mut venue = Venue::new(symbols);
+    venue.read = read;
+    venue.store.borrow_mut().loaded = Some(Loaded {
+        positions: true,
+        positions_complete: false,
+        ..Default::default()
+    });
+    venue
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_close_that_matches_nothing_says_so_only_on_proof() {
+    for (command, none) in [
+        ("close", "No open position on XLMUSDT"),
+        ("close 50%", "No open position on XLMUSDT"),
+        ("close short", "No open short position on XLMUSDT"),
+        ("close all", "No open positions"),
+        ("close longs", "No open long positions"),
+    ] {
+        for venue in [Venue::new(&[]), incomplete(&[], Read::Answers)] {
+            let (venue, result) = run(venue, command).await;
+            assert_eq!(result["success"], true, "{command}: {result}");
+            assert_eq!(said(&venue), none);
+            assert!(venue.sent.borrow().is_empty());
+        }
+        for read in [Read::None, Read::Fails, Read::Hangs, Read::Skips] {
+            let (venue, result) = run(incomplete(&[], read), command).await;
+            let text = "so one may still be open. Nothing was closed. Check your positions.";
+            failed_with(&result, text, "notSent");
+            assert!(venue.sent.borrow().is_empty());
+        }
+    }
+    // The read shows a position the store has not listed.
+    let venue = incomplete(&[], Read::Answers);
+    venue.truth.borrow_mut().push(("XLMUSDT".into(), 100.));
+    let (_, result) = run(venue, "close").await;
+    failed_with(&result, "Nothing was closed", "notSent");
+    let (venue, result) = run(Venue::new(&["XLMUSDT"]), "close XLMUSDT,ADAUSDT").await;
+    assert_eq!(result["success"], true, "{result}");
+    assert_eq!(
+        said(&venue),
+        "Positions closed\nNo open position on ADAUSDT"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_incomplete_list_closes_what_it_shows_then_says_others_may_be_open() {
+    let ada = |read| {
+        let venue = incomplete(&["XLMUSDT"], read);
+        venue.truth.borrow_mut().push(("ADAUSDT".into(), 100.));
+        venue
+    };
+    for (command, read, text) in [
+        ("close", Read::None, "Another position on XLMUSDT may"),
+        ("close all", Read::None, "Other positions may still be open"),
+        ("close longs", Read::None, "Other long positions may"),
+        ("close all 50%", Read::None, "Other positions may"),
+        ("close all", Read::Answers, "Other positions may"),
+        (
+            "close 50% XLMUSDT,ADAUSDT",
+            Read::None,
+            "No position is listed on ADAUSDT, but",
+        ),
+    ] {
+        let (venue, result) = run(ada(read), command).await;
+        failed_with(&result, text, "unknown");
+        let ids = &result["errorDetails"]["partialOrderIds"];
+        assert_eq!(ids, &json!(["XLMUSDT-id"]), "{command}");
+        assert_eq!(venue.sent.borrow().len(), 1);
+    }
+    for (venue, command) in [
+        (incomplete(&["XLMUSDT"], Read::Answers), "close all"),
+        (ada(Read::Answers), "close"),
+        (ada(Read::None), "close 50%"),
+    ] {
+        let (_, result) = run(venue, command).await;
+        assert_eq!(result["success"], true, "{command}: {result}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_action_stops_waiting_and_claims_nothing() {
+    let mut venue = Venue::new(&["XLMUSDT"]);
+    venue.fill = 0.;
+    let venue = Rc::new(venue);
+    LocalSet::new()
+        .run_until(async {
+            let _cx = start(&venue, "close; buy $100");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(result(&venue).is_none(), "still waiting for proof");
+            venue.expired.set(true);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let result = result(&venue).unwrap();
+            failed_with(&result, "100 may still be open", "unknown");
+            assert_eq!(venue.sent.borrow().len(), 1, "nothing after the close");
+        })
+        .await;
+}

@@ -327,6 +327,9 @@ registers one, so the web worker and `exchange-mcp` never gate here (web refuses
 placement. Position percentages use the same wrapper, so neither full nor
 percentage closes can turn unknown evidence into a guessed quantity.
 
+Pass a percent size its position side through `TradingBaseCommand.sizingSide`: a hedge
+account can hold both legs of a symbol, and without a side the first one listed wins.
+
 Position percentages for close-like commands use shared `roundPercentageCloseSize`:
 under 100% floors to the native step and refuses a zero result with size/step;
 100% preserves the full native size. Explicit notional/native amounts keep their
@@ -633,11 +636,31 @@ That sentence should have been impossible to commit.
 `be +3%` locks a little in on a long and WIDENS a short's stop; the short
 equivalent is `be -3%`.
 
-**It warns when break-even lands beyond the mark.** The order then becomes a
-take-profit and the stop this command just cancelled has no replacement, so
-reporting only "Stop moved" would claim protection the position does not have.
+**It never cancels first (TEAL-1171).** Break-even right after an entry sits at the
+mark, so exchanges refuse it often, and a cancelled stop was then gone.
+`order/moveStop.ts` edits a stop that covers the position with `updateOrder`, since
+OKX, Bitunix and the Binance family hold one whole-position stop. The engine edits in
+place, or cancels and places again; when it can't put the old stop back it reports
+`unprotected`, and `be` then never says the stop is unchanged. BingX never puts it
+back and Derive edits only limit orders, so there, and where no market stop covers the position, the new stop goes first.
+An edit sends only the price, so the stop keeps its trigger type and its reduce-only flag.
 
-**It cancels stop losses only.** `cancel stops; stop $entry` is not the same
+**A stored row is not proof that the exchange lists an order.** Bybit and MEXC add an
+accepted order themselves (`publish_local_create` in `venues/bybit/src/trading.rs`). Old
+stops go only after `requestOrdersRead` + `hasOrdersReadCover`: a read sent after the
+order replaces the rows. Engines without `refreshes_orders` can't prove that, so the old
+stops stay. The new order is found by its returned id, else as a new row of the same
+shape. "Position closed" needs a fresh `readPositions` where the venue has one, else
+`loaded.positionsComplete`; `loaded.positions` only means a table arrived. Derive never
+sets that flag, so there a position that closes meanwhile ends `unknown`. OKX lists
+a market stop with `conditionalOrderPrice: -1`; only a positive one is a limit.
+
+**Beyond the mark it adds a take profit and keeps every stop.** A take profit protects
+nothing, so it never replaces a stop.
+
+**Hosted accounts differ.** `sdk-rs/algos/exec/src/protection.rs` still cancels first.
+
+**It replaces stop losses only.** `cancel stops; stop $entry` is not the same
 thing — `cancel stops` means "not a limit, not a market", which takes out every
 rung of a TP ladder.
 
@@ -763,9 +786,23 @@ so it cannot guarantee the user sees a re-run rejection. The worker router skips
 its own extra `exec-log` because the executor line already reached the stream.
 
 This outer-executor contract covers errors that propagate from awaited order
-calls. Commands which aggregate or log errors internally (global close and
-fire-and-forget nuke) keep their existing result semantics; the outer
-executor cannot recover metadata those command implementations have discarded.
+calls. Fire-and-forget nuke logs errors internally and keeps its existing result
+semantics; the outer executor cannot recover metadata it has discarded.
+A full `close` succeeds only when the position is proven gone (`order/confirmClosed.ts`,
+TEAL-1174): acceptance is not a close, and neither is a row missing from the store, which a
+resync also empties. The proof is nuke's: `readPositions` where the venue has it, else the
+store with `loaded.positionsComplete`, synchronized before each look, where a row held when the
+close was sent has since left. It waits 5 s, up to 10 s for a
+read still out (Bitget holds one for up to 5 s after a fill), then fails naming what is still
+open or could not be confirmed, always `unknown`: an accepted close never reads as having had
+no effect. Derive never sets `positionsComplete`, so its full closes end unconfirmed.
+When nothing is open, `close` says "No open position on X" and exits 0, never "Positions closed", but only on
+proof (`noneOpen`: `positionsComplete`, else a fresh read). On a list never proven complete it closes what is
+listed, then ends `unknown`, since others may still be open. `loaded.positions` proves nothing.
+A close of several positions also fails when any leg was refused, `notSent` only when nothing
+was accepted or in doubt. The typed `close` that runs in Rust (web terminal, hosted) is its twin
+(`sdk-rs/algos/exec/src/native/close.rs`, TEAL-1180): change the proof or the words in both.
+Every `prepareCliOrder` caller passes `cutNotice`, so a reduced order is always printed.
 Swarm returns `errorDetails` for all its orders (`order/swarmOutcome.ts`, TEAL-1082),
 the twin of `swarm::settle` in `sdk-rs/algos/exec/src/swarm.rs`: `notSent` only when
 every order is proven not sent, `unknown` when any may be live. An unknown swarm fails even when

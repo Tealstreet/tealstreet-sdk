@@ -1,5 +1,5 @@
 // Rule 5 (Sam, 2026-11-20): display pins move; outcome and no-resend assertions stay.
-use safe_cex_exec::{Exec, Host};
+use safe_cex_exec::{Exec, Host, close_orders};
 use serde_json::{Value, json};
 #[derive(Default)]
 struct Port {
@@ -244,6 +244,41 @@ fn reduce_only_clamp_subtracts_resting_orders_and_preserves_other_venues() {
     p.store["venue"] = json!("binance");
     e.handle(&request("sell $1000 at 49500 reduce"), &mut p);
     assert_eq!(p.calls[1].2[0]["amount"], 0.02);
+}
+#[test]
+fn a_full_market_close_is_not_cut_by_resting_orders_where_measured() {
+    let mut p = port();
+    p.store["orders"] = json!([{"symbol":"BTCUSDT","side":"sell","type":"limit","status":"open","amount":0.004,"price":49000,"reduceOnly":true}]);
+    let (unified, classic, absent) = (json!(true), json!(false), Value::Null);
+    for (venue, account, mode, command, amount) in [
+        ("bitget", &unified, "hedged", "close", 0.01),
+        ("bitgetusdc", &unified, "hedged", "close", 0.01),
+        ("bitget", &unified, "hedged", "close 80%", 0.004),
+        ("bitget", &unified, "oneway", "close", 0.006),
+        ("bitget", &classic, "hedged", "close", 0.006),
+        ("bitget", &absent, "hedged", "close", 0.006),
+        ("bitunix", &classic, "hedged", "close", 0.01),
+        ("bitunix", &classic, "hedged", "close 80%", 0.004),
+        ("bitunix", &classic, "oneway", "close", 0.006),
+        ("weex", &unified, "hedged", "close", 0.006),
+    ] {
+        p.store["venue"] = json!(venue);
+        p.store["unifiedAccount"] = account.clone();
+        p.store["positions"] =
+            json!([{"symbol":"BTCUSDT","side":"long","contracts":0.01,"positionMode":mode}]);
+        p.calls.clear();
+        Exec::default().handle(&request(command), &mut p);
+        let order = close_orders(&p.calls[0].2, &p.store).remove(0).unwrap();
+        assert_eq!(order["amount"], amount, "{venue} {mode} {command}");
+    }
+    // Half a step of float noise in the position is still a full close.
+    p.store["venue"] = json!("bitunix");
+    p.store["positions"] =
+        json!([{"symbol":"BTCUSDT","side":"long","contracts":0.0103,"positionMode":"hedged"}]);
+    p.calls.clear();
+    Exec::default().handle(&request("close"), &mut p);
+    let order = close_orders(&p.calls[0].2, &p.store).remove(0).unwrap();
+    assert_eq!(order["amount"], 0.01);
 }
 #[test]
 fn classified_noncrypto_refuses_and_innovation_remains_crypto() {

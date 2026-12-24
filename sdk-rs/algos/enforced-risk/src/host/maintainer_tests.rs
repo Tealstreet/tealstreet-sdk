@@ -769,6 +769,40 @@ fn keeps_a_whole_stop_that_does_not_read_as_full() {
     assert!(world.placed().is_empty());
 }
 
+// TEAL-1175: Phemex lists a whole stop with size 0, and an untriggered sized stop with its full size
+#[test]
+fn phemex_keeps_its_one_whole_stop() {
+    let mut world = World::new();
+    world.exchange = "phemex".into();
+    world.set_orders(vec![stop("whole", 58_000.0)]);
+    for size in [1.0, 2.0, 0.5] {
+        world.positions = vec![long(size)];
+        world.pass();
+        world.advance(11_000.0);
+    }
+    assert!(world.sent.is_empty(), "{:?}", world.sent);
+
+    world.pricing.price.set(58_500.0);
+    world.pass();
+    assert_eq!(world.amends(), vec![("whole".into(), Some(58_500.0), None)]);
+    assert_eq!(world.sent.len(), 1);
+}
+
+#[test]
+fn phemex_leaves_the_traders_sized_stop_beside_its_whole_one() {
+    let mut world = World::new();
+    world.exchange = "phemex".into();
+    world.set_orders(vec![
+        stop("whole", 58_000.0),
+        untagged(sized("trader", 1.0, 57_000.0)),
+    ]);
+    for _ in 0..3 {
+        world.pass();
+        world.advance(11_000.0);
+    }
+    assert!(world.sent.is_empty(), "{:?}", world.sent);
+}
+
 // TS: "grows the one stop to the position first, and cancels the fill stops once a frame shows it covering"
 #[test]
 fn sized_venue_grows_the_one_stop_then_cancels_fill_stops() {

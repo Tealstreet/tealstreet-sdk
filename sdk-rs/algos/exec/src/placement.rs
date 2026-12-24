@@ -327,39 +327,51 @@ impl Placement {
         }
     }
 }
-fn clamp(order: &mut Value, store: &Value, market: &Value, ticker: &Value) {
+/// Cuts a reduce-only order to what resting orders leave, and says so when they were the cause.
+fn clamp(order: &mut Value, store: &Value, market: &Value, ticker: &Value) -> Option<String> {
     if order["reduceOnly"] != true
         || !crate::capabilities::clamp(store["venue"].as_str().unwrap_or(""))
     {
-        return;
+        return None;
     }
     let price = positive(
         n(order, "price"),
         positive(n(ticker, "mark"), n(ticker, "last")),
     );
     if price == 0. {
-        return;
+        return None;
     }
     let side = if order["side"] == "buy" {
         "short"
     } else {
         "long"
     };
-    let Some(position) = rows(store, "positions")
+    let position = rows(store, "positions")
         .iter()
-        .find(|p| p["symbol"] == order["symbol"] && p["side"] == side && n(p, "contracts") > 0.)
-    else {
-        return;
-    };
+        .find(|p| p["symbol"] == order["symbol"] && p["side"] == side && n(p, "contracts") > 0.)?;
     let contract = positive(n(market, "contractSize"), 1.);
     let conversion = if market["isInverse"] != true && contract < 1. {
         contract
     } else {
         1.
     };
-    let mut reduced = (n(order, "amount") * conversion).min(n(position, "contracts"));
+    let requested = n(order, "amount") * conversion;
+    let total = n(position, "contracts");
+    let lot = positive(n(&market["precision"], "amount"), 1e-8);
+    let mut reduced = requested.min(total);
+    // Half a step absorbs float noise between the position and its rounded native size.
+    // Venues that fill a full market close whatever rests (`fullCloseIgnoresResting`, TEAL-1174).
+    let ignores_resting = order["type"] == "market"
+        && requested > total - lot / 2.
+        && position["positionMode"] == "hedged"
+        && crate::capabilities::full_close_ignores_resting(
+            store["venue"].as_str().unwrap_or(""),
+            store["unifiedAccount"] == true,
+        );
+    let (mut reserved, mut ahead) = (0., 0);
     for o in rows(store, "orders").iter().filter(|o| {
-        o["symbol"] == order["symbol"]
+        !ignores_resting
+            && o["symbol"] == order["symbol"]
             && o["side"] == order["side"]
             && o["type"] == "limit"
             && matches!(o["status"].as_str(), Some("open" | "creating"))
@@ -370,12 +382,24 @@ fn clamp(order: &mut Value, store: &Value, market: &Value, ticker: &Value) {
                 n(o, "price") <= price
             }
     }) {
-        reduced -= n(o, "amount");
+        reserved += n(o, "amount");
+        ahead += 1;
     }
-    if reduced > 0. {
-        order["amount"] =
-            json!(nearest(reduced, positive(n(&market["precision"], "amount"), 1e-8)) / conversion);
+    reduced -= reserved;
+    if reduced <= 0. {
+        return None;
     }
+    let rounded = nearest(reduced, lot);
+    order["amount"] = json!(rounded / conversion);
+    (ahead > 0 && total - reserved < requested && rounded < requested).then(|| {
+        format!(
+            "Reduced from {} to {rounded}: {} of your {} position is reserved by {ahead} open close order{}",
+            nearest(requested.min(total), lot),
+            nearest(reserved.min(total), lot),
+            order["symbol"].as_str().unwrap_or_default(),
+            if ahead == 1 { "" } else { "s" }
+        )
+    })
 }
 pub(crate) fn tradfi_preflight(store: &Value, market: &Value) -> Result<(), String> {
     if !matches!(
@@ -412,7 +436,14 @@ pub(crate) fn tradfi_preflight(store: &Value, market: &Value) -> Result<(), Stri
     ))
 }
 
-pub(crate) fn prepare_order(mut order: Value, store: &Value) -> Result<Value, String> {
+pub(crate) fn prepare_order(order: Value, store: &Value) -> Result<Value, String> {
+    prepare_order_and_cut(order, store).map(|(order, _)| order)
+}
+/// The order, and what to tell the trader when resting orders made it smaller.
+pub(crate) fn prepare_order_and_cut(
+    mut order: Value,
+    store: &Value,
+) -> Result<(Value, Option<String>), String> {
     let symbol = order["symbol"].as_str().unwrap_or("").to_string();
     let market = rows(store, "markets")
         .iter()
@@ -482,6 +513,6 @@ pub(crate) fn prepare_order(mut order: Value, store: &Value) -> Result<Value, St
             order[field] = json!(rounded);
         }
     }
-    clamp(&mut order, store, market, ticker);
-    Ok(order)
+    let cut = clamp(&mut order, store, market, ticker);
+    Ok((order, cut))
 }

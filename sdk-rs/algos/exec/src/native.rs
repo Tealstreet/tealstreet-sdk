@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use crate::{AlgoReply, AlgoRequest, Exec, Host};
 use safe_cex_algo_twap::{TwapOptions, factory::TwapFactory};
 use safe_cex_chaser::{ChaserBook, ChaserOptions};
+mod close;
 mod nuke;
 mod tasks;
 pub use nuke::{FreshRead, OpenRow, parse_fresh_read};
@@ -325,7 +326,7 @@ impl Host for Adapter {
             .collect();
         #[cfg_attr(not(feature = "ticker-interest"), allow(unused_mut))]
         let mut snapshot = json!({"venue":store.venue,"accountName":self.account_name,"markets":markets,"instrumentClassificationsReady":store.instrument_classifications.is_some(),
-            "tickers":store.tickers.values().collect::<Vec<_>>(),"orders":live_orders,"positions":store.positions,"balance":store.balance,"coins":store.coins,"loaded":store.loaded,"socketHealth":{"privateInitialized":store.private_socket.initialized,"privateHealthy":store.private_socket.healthy}});
+            "tickers":store.tickers.values().collect::<Vec<_>>(),"orders":live_orders,"positions":store.positions,"unifiedAccount":store.unified_account,"balance":store.balance,"coins":store.coins,"loaded":store.loaded,"socketHealth":{"privateInitialized":store.private_socket.initialized,"privateHealthy":store.private_socket.healthy}});
         #[cfg(feature = "ticker-interest")]
         {
             snapshot["staleTickers"] = json!(store.stale_tickers);
@@ -376,26 +377,31 @@ impl Host for Adapter {
             None
         };
         let move_stop = (method == crate::MOVE_STOP).then(|| args.clone());
+        let close = (method == crate::CLOSE_POSITIONS).then(|| args.clone());
         let read = (crate::READS && method == crate::READ_PRICES).then(|| {
             let symbols = args.as_array().into_iter().flatten();
             symbols
                 .filter_map(|symbol| symbol.as_str().map(str::to_owned))
                 .collect::<Vec<_>>()
         });
-        let command =
-            if wait.is_none() && nuke_mode.is_none() && read.is_none() && move_stop.is_none() {
-                Some(
-                    translate(
-                        method,
-                        &args,
-                        self.cx.port.next_command_id(),
-                        &self.cx.port.capabilities(),
-                    )
-                    .map_err(|error| json!({"message":error,"outcome":"notSent"}))?,
+        let command = if wait.is_none()
+            && nuke_mode.is_none()
+            && read.is_none()
+            && move_stop.is_none()
+            && close.is_none()
+        {
+            Some(
+                translate(
+                    method,
+                    &args,
+                    self.cx.port.next_command_id(),
+                    &self.cx.port.capabilities(),
                 )
-            } else {
-                None
-            };
+                .map_err(|error| json!({"message":error,"outcome":"notSent"}))?,
+            )
+        } else {
+            None
+        };
         let Some(exec) = self.exec.upgrade() else {
             return Err(json!({"message":"EXEC scope is disposed","outcome":"notSent"}));
         };
@@ -446,6 +452,8 @@ impl Host for Adapter {
                 Ok(Value::Null)
             } else if let Some(wait) = wait {
                 crate::waits::run(wait, &adapter.cx, || adapter.snapshot()).await
+            } else if let Some(args) = close {
+                adapter.run_close(&args).await
             } else if let Some(args) = move_stop {
                 let may_send = || {
                     #[cfg(not(target_arch = "wasm32"))]
