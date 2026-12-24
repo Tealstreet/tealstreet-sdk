@@ -55,7 +55,9 @@ fn registry() -> Arc<Registry> {
         },
         ..Default::default()
     });
-    crate::accounts::testing::set_join_admission(Arc::get_mut(&mut registry).unwrap(), true);
+    let fixture = Arc::get_mut(&mut registry).unwrap();
+    crate::accounts::testing::set_join_admission(fixture, true);
+    crate::accounts::testing::ready_paradex_proof(fixture);
     registry
 }
 
@@ -100,11 +102,23 @@ fn response(request: &Request, byte: u8) -> String {
     json!({"t":"sign-res", "d":serde_json::to_value(reply).unwrap()}).to_string()
 }
 
+async fn finish(
+    session: &mut Session,
+    done: &mut tokio::sync::mpsc::UnboundedReceiver<JoinCompletion>,
+    reply: &str,
+) {
+    session.handle(reply).await.unwrap();
+    let completed = tokio::time::timeout(Duration::from_secs(5), done.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    session.verification_completed(completed).await.unwrap();
+}
+
 #[tokio::test]
-async fn paradex_catalog_uses_captured_account_public_key_and_network() {
+async fn paradex_proof_uses_captured_account_public_key_and_network() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            assert!(crate::delegated::probe::cosigned_ready(&init()));
             for testnet in [false, true] {
                 let registry = registry();
                 let mut init = init();
@@ -147,34 +161,24 @@ async fn paradex_catalog_uses_captured_account_public_key_and_network() {
 }
 
 #[tokio::test]
-async fn paradex_decimal_public_fields_complete_the_same_stark_device_proof() {
+async fn paradex_other_hex_spelling_attaches_the_same_resident() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let registry = registry();
+            let resident = crate::accounts::testing::trading_account(&registry, "alice", &init());
             let mut payload = init();
-            payload.paradex_address = Some("291".into());
-            payload.key = "0X0123".into();
-            payload.subkey_address = Some(
-                "874739451078007766457464989774322083649278607533249481151382481072868806602"
-                    .into(),
-            );
-            let resident = crate::accounts::testing::trading_account(&registry, "alice", &payload);
+            payload.paradex_address = Some("0X0123".into());
+            payload.key = format!("0x{:0>64}", "123");
             let (mut session, mut sent) = user_session(registry.clone(), "alice");
             let mut done = session.take_verified();
             session.init(payload).await.unwrap();
             let request = challenge(&mut sent).await;
             assert!(session.joined.is_empty());
-            session.handle(&response(&request, 1)).await.unwrap();
-            let completed = tokio::time::timeout(Duration::from_secs(5), done.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            session.verification_completed(completed).await.unwrap();
+            finish(&mut session, &mut done, &response(&request, 7)).await;
             assert!(Arc::ptr_eq(
                 &session.joined["paradex-local"].account,
                 &resident
             ));
-            assert!(registry.holds(&resident, session.socket));
             session.close();
         })
         .await;
@@ -361,6 +365,13 @@ async fn paradex_malformed_or_mismatched_public_facts_never_fall_back_to_private
                 let frame: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
                 assert_eq!(frame["t"], "msg");
                 assert_eq!(frame["d"]["data"][1]["initRefused"], true);
+                let kind = if change == "wrong-account" {
+                    "unverified"
+                } else {
+                    "signing-mode"
+                };
+                assert_eq!(frame["d"]["data"][1]["kind"], kind, "{change}");
+                assert_eq!(frame["d"]["data"][1]["transient"], false, "{change}");
                 assert!(session.pending_verifications.is_empty());
                 assert!(session.joined.is_empty());
                 assert_eq!(registry.account_count(), 0);
@@ -434,81 +445,147 @@ async fn paradex_sealed_handover_replay_into_a_new_attempt_preserves_resident() 
         .await;
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
-async fn paradex_delegated_candidate_matches_captured_public_key_without_device_signing() {
+async fn paradex_stays_unavailable_until_its_catalog_record_is_ready() {
+    let mut registry = crate::accounts::tests::registry();
+    crate::accounts::testing::set_join_admission(Arc::get_mut(&mut registry).unwrap(), true);
+    assert!(!crate::delegated::probe::cosigned_ready(&init()));
+    let (mut session, mut sent) = user_session(registry.clone(), "alice");
+    session.init(init()).await.unwrap();
+    let frame: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+    assert_eq!(frame["d"]["data"][1]["kind"], "proof-unavailable");
+    assert!(session.pending_verifications.is_empty() && session.joined.is_empty());
+    session.close();
+}
+
+#[tokio::test]
+async fn paradex_other_network_or_account_never_reaches_the_resident() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            for correct in [true, false] {
+            for change in ["network", "account"] {
                 let registry = registry();
-                let mut payload = init();
-                payload.signing_mode = Some("delegated".into());
-                payload.key = payload.subkey_address.clone().unwrap();
-                let credentials = |byte| {
-                    json!({
-                        "key":payload.key, "secret":"",
-                        "signingKey":format!("0x{}", safe_cex_crypto::hex(&scalar(byte)))
-                    })
-                    .to_string()
-                };
-                let original: crate::delegated::Credentials =
-                    serde_json::from_str(&credentials(7)).unwrap();
-                let retained = crate::delegated::prepare_delegated(&payload, original.pair())
-                    .unwrap()
-                    .resident;
-                let retained_provider = retained.provider();
-                let retained_reference = retained
-                    .identities()
-                    .primary
-                    .as_ref()
-                    .unwrap()
-                    .signing_ref()
-                    .unwrap()
-                    .clone();
                 let resident =
-                    crate::accounts::testing::trading_account(&registry, "alice", &payload);
-                resident.signing.set_test_resident(retained);
+                    crate::accounts::testing::trading_account(&registry, "alice", &init());
+                let mut first = init();
+                let mut other = init();
+                if change == "network" {
+                    other.testnet = Some(true);
+                } else {
+                    other.key = "0x456".into();
+                    other.paradex_address = Some("0x456".into());
+                }
+                other.account_name = "paradex-other".into();
+                first.account_name = "paradex-first".into();
                 let (mut session, mut sent) = user_session(registry.clone(), "alice");
                 let mut done = session.take_verified();
-                let offer = session
-                    .handovers
-                    .issue(&payload.account_name, "paradex", now_ms())
-                    .unwrap();
-                payload.sealed = Some(crate::delegated::tests::seal(
-                    &offer,
-                    "paradex",
-                    &payload.key,
-                    credentials(if correct { 7 } else { 8 }).as_bytes(),
-                ));
-                session.init(payload).await.unwrap();
-                assert!(session.joined.is_empty());
-                let completed = tokio::time::timeout(Duration::from_secs(5), done.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(completed.probe.as_ref().unwrap().permit.is_ok(), correct);
-                session.verification_completed(completed).await.unwrap();
-                assert_eq!(registry.holds(&resident, session.socket), correct);
-                let public = safe_cex_crypto::admission::PublicKey::new(
-                    Family::Stark,
-                    &safe_cex_crypto::starknet::public_key_bytes(&scalar(7)),
-                )
-                .unwrap();
-                assert!(
-                    public
-                        .matches_provider(&retained_provider, &retained_reference)
-                        .unwrap(),
-                    "candidate cleanup must not erase the retained provider"
-                );
-                while let Ok(text) = sent.try_recv() {
-                    let frame: Value = serde_json::from_str(&text).unwrap();
-                    assert_ne!(frame["t"], "sign-req");
-                    if !correct {
-                        assert_ne!(frame["d"]["op"], "frame");
+                session.init(first).await.unwrap();
+                let signed = response(&challenge(&mut sent).await, 7);
+                session.cancel_verification("paradex-first");
+                session.init(other).await.unwrap();
+                let request = challenge(&mut sent).await;
+                // The same subkey's signature for the resident's scope proves nothing here.
+                let mut replay: Value = serde_json::from_str(&signed).unwrap();
+                replay["d"]["id"] = request.id().into();
+                loop {
+                    session.handle(&replay.to_string()).await.unwrap();
+                    let completed = tokio::time::timeout(Duration::from_secs(5), done.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let current = completed.account_name == "paradex-other";
+                    session.verification_completed(completed).await.unwrap();
+                    if current {
+                        break;
                     }
                 }
+                assert!(session.joined.is_empty(), "{change}");
+                assert!(!registry.holds(&resident, session.socket), "{change}");
+                assert_eq!(registry.account_count(), 1, "{change}");
                 session.close();
             }
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn paradex_expired_challenge_and_late_attachment_are_refused() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for verified_in_time in [false, true] {
+                let registry = registry();
+                let resident =
+                    crate::accounts::testing::trading_account(&registry, "alice", &init());
+                let (mut session, mut sent) = user_session(registry.clone(), "alice");
+                let mut done = session.take_verified();
+                session.init(init()).await.unwrap();
+                let request = challenge(&mut sent).await;
+                if !verified_in_time {
+                    tokio::time::advance(Duration::from_millis(15_001)).await;
+                }
+                session.handle(&response(&request, 7)).await.unwrap();
+                let completed = done.recv().await.unwrap();
+                if verified_in_time {
+                    tokio::time::advance(Duration::from_secs(36)).await;
+                }
+                session.verification_completed(completed).await.unwrap();
+                assert!(session.joined.is_empty());
+                assert!(!registry.holds(&resident, session.socket));
+                session.close();
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn paradex_resume_window_reuses_the_resident_then_builds_a_fresh_account() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = registry();
+            assert_eq!(registry.resume_grace, Duration::from_secs(60));
+            let resident = crate::accounts::testing::trading_account(&registry, "alice", &init());
+            let (mut first, mut sent) = user_session(registry.clone(), "alice");
+            let mut done = first.take_verified();
+            first.init(init()).await.unwrap();
+            let request = challenge(&mut sent).await;
+            finish(&mut first, &mut done, &response(&request, 7)).await;
+            let (resume_id, proof) = (first.resume_id.clone(), first.resume_proof.clone());
+            first.close();
+
+            let (mut resumed, _sent) = user_session(registry.clone(), "alice");
+            resumed.identity.resume_from = Some(resume_id);
+            resumed.open().await;
+            resumed.present_resume_proof(&proof).await;
+            let mut spelled = init();
+            spelled.paradex_address = Some("0x0123".into());
+            for payload in [init(), spelled] {
+                resumed.init(payload).await.unwrap();
+                assert!(resumed.pending_verifications.is_empty(), "snapshot only");
+                assert!(Arc::ptr_eq(
+                    &resumed.joined["paradex-local"].account,
+                    &resident
+                ));
+            }
+
+            tokio::time::pause();
+            resumed.close();
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_secs(59)).await;
+            assert_eq!(registry.account_count(), 1, "kept during the resume window");
+            tokio::time::advance(Duration::from_secs(2)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(registry.account_count(), 0);
+            tokio::time::resume();
+
+            let (mut fresh, mut sent) = user_session(registry.clone(), "alice");
+            let mut done = fresh.take_verified();
+            fresh.init(init()).await.unwrap();
+            let request = challenge(&mut sent).await;
+            finish(&mut fresh, &mut done, &response(&request, 7)).await;
+            let account = &fresh.joined["paradex-local"].account;
+            assert!(!Arc::ptr_eq(account, &resident));
+            assert!(registry.holds(account, fresh.socket));
+            fresh.identity.resumable = false;
+            fresh.close();
         })
         .await;
 }

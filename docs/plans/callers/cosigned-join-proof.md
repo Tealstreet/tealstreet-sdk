@@ -31,7 +31,6 @@ The exact proof-ready venue names are:
 | `mexc` | Native signed position-mode/account reads and private-stream HMAC; wrong-key, replay and socket/Session controls; mainnet only |
 | `lighter`, `lighter-robinhood` | Local Schnorr challenge against routed venue registration for the captured account/API-key slot; wrong-key, replay, foreign-socket, retirement and registration-rotation controls |
 | `coinbase`, `coinbasespot` | Native CDP JWT ES256/Ed25519 and complete DRB/Advanced Trade private startup; server claims, signature-only replies, wrong-key/replay/socket/owner controls; mainnet only |
-| `paradex` | One-use Stark admission challenge bound to the captured account address, subkey public key, authenticated owner and network; wrong-key, replay and foreign-socket controls |
 | `backpack` | Local Ed25519 challenge against the captured canonical base64 API public key; wrong-key, replay, foreign-socket and actual-WASM Session controls |
 
 Backpack public keys must decode canonically to exactly 32 bytes; missing,
@@ -80,15 +79,13 @@ COSIGNED and DELEGATED construction recheck registration under the captured
 authority; a DELEGATED provider must also match before publication.
 Account sharing, venue policy/metadata, beta gates and signing modes are unchanged.
 
-Paradex captures its public account/subkey pair before queueing. COSIGNED's public
-init key matches the account address; key-only DELEGATED's public init key matches
-the subkey, with the scalar kept inside the sealed handover. Decimal and hex
-spellings normalize to the existing canonical projection, whose validators reject
-invalid field values and public points. Malformed facts never fall back to a
-private-startup proof. The same local verifier checks a temporary protected
-DELEGATED provider without a device request or retained-provider replacement.
-Normal venue startup still handles subkey authorization and venue refusals;
-local possession proof alone does not assert venue authorization.
+Paradex's COSIGNED proof is prepared but stays unavailable while its catalog
+record is excluded. It captures the public account/subkey pair before queueing;
+the public init key must be the account address. Hex spellings (prefix case,
+leading zeros, digit case) name one canonical account and attach the same
+resident. Malformed or mismatched facts get a typed refusal and never select a
+private-startup proof. Normal venue startup still handles subkey authorization
+and venue refusals. DELEGATED joins are unchanged.
 
 Only these exact names are admitted; the catalog never matches a family prefix.
 AsterDEX additionally checks the init shape: address-prefixed keys or nonempty

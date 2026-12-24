@@ -1588,6 +1588,8 @@ pub struct Registry {
     #[cfg(test)]
     e2e_venue: Option<crate::delegated_e2e_io::MockVenue>,
     #[cfg(test)]
+    paradex_proof_fixture: bool,
+    #[cfg(test)]
     local_proof_bindings:
         HashMap<(String, String), Arc<safe_cex_crypto::admission::identity::Projection>>,
 }
@@ -2167,6 +2169,8 @@ impl Registry {
             construction_test_plans: HashMap::new(),
             #[cfg(test)]
             e2e_venue: None,
+            #[cfg(test)]
+            paradex_proof_fixture: false,
             #[cfg(test)]
             local_proof_bindings: HashMap::new(),
         }
@@ -5187,6 +5191,11 @@ pub mod testing {
     }
 
     use super::*;
+
+    #[cfg(test)]
+    pub(crate) fn ready_paradex_proof(registry: &mut Registry) {
+        registry.paradex_proof_fixture = true;
+    }
 
     #[cfg(test)]
     pub(crate) fn local_proof_binding(
