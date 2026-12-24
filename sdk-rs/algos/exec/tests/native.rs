@@ -1949,3 +1949,228 @@ async fn expired_action_fence_ends_activity_without_continuing_commands() {
         })
         .await;
 }
+
+/// Runs `command`, answering its venue calls in `replies` order (index into the calls still
+/// waiting). The time limit passes just before the last one is answered.
+async fn outcome_at_the_time_limit(
+    command: &str,
+    replies: Vec<(usize, Result<String, VenueError>)>,
+) -> Value {
+    use safe_cex_exec::native::ActionFenceError;
+    let port = Rc::new(Port::default());
+    wait_market(&port);
+    port.store.borrow_mut().positions = vec![native_position("BTCUSDT")];
+    port.store.borrow_mut().orders = vec![native_order("BTCUSDT"), {
+        let mut second = native_order("BTCUSDT");
+        second.id = "second-order".into();
+        second
+    }];
+    let cx = AlgoCx::new(port.clone(), Scope::new());
+    let expired = Rc::new(Cell::new(false));
+    let fence = {
+        let expired = expired.clone();
+        Rc::new(move || {
+            if expired.get() {
+                Err(ActionFenceError::Deadline)
+            } else {
+                Ok(())
+            }
+        })
+    };
+    ExecFactory::default()
+        .handle_guarded(
+            &json!({"symbol":"BTCUSDT","command":command,"reqId":"r"}).to_string(),
+            &cx,
+            port.clone(),
+            fence,
+        )
+        .unwrap();
+    settle_exec().await;
+    let last = replies.len() - 1;
+    for (index, (waiting, reply)) in replies.into_iter().enumerate() {
+        assert!(
+            port.replies.borrow().len() > waiting,
+            "{command}: no call is waiting for reply {index}"
+        );
+        expired.set(index == last);
+        port.replies
+            .borrow_mut()
+            .remove(waiting)
+            .send(reply)
+            .unwrap();
+        settle_exec().await;
+        // A nuke pauses between close attempts.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        settle_exec().await;
+    }
+    let events = port.events.borrow();
+    let results: Vec<_> = events
+        .iter()
+        .filter(|(op, _)| op == "exec-result")
+        .collect();
+    assert_eq!(results.len(), 1, "{command}: {events:?}");
+    let result = &results[0].1;
+    assert_eq!(result["success"], false, "{command}: {result}");
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("Command reached its time limit."),
+        "{command}: {result}"
+    );
+    cx.scope.dispose();
+    result["errorDetails"]["outcome"].clone()
+}
+
+fn ended(outcome: Outcome) -> Result<String, VenueError> {
+    Err(VenueError::new("synthetic failure").outcome(outcome))
+}
+
+/// TEAL-1015: the only request a command made never left, so the command did nothing.
+#[tokio::test(start_paused = true)]
+async fn a_command_whose_only_request_was_not_sent_is_not_sent_at_its_time_limit() {
+    LocalSet::new()
+        .run_until(async {
+            for command in ["cancel", "cancel; lev 3", "cancel; @lev 3", "bump 10"] {
+                assert_eq!(
+                    outcome_at_the_time_limit(command, vec![(0, ended(Outcome::NotSent))]).await,
+                    "notSent",
+                    "{command}"
+                );
+            }
+        })
+        .await;
+}
+
+/// TEAL-1082: a swarm is one step of several requests, so each of them must be proven unsent.
+#[tokio::test(start_paused = true)]
+async fn a_swarm_whose_every_order_was_not_sent_is_not_sent_at_its_time_limit() {
+    LocalSet::new()
+        .run_until(async {
+            let not_sent = || ended(Outcome::NotSent);
+            assert_eq!(
+                outcome_at_the_time_limit(
+                    "swarm buy $1000 into 2",
+                    vec![(0, not_sent()), (0, not_sent())]
+                )
+                .await,
+                "notSent"
+            );
+            assert_eq!(
+                outcome_at_the_time_limit(
+                    "lev 3; swarm buy $1000 into 2",
+                    vec![(0, Ok("[]".into())), (0, not_sent()), (0, not_sent())]
+                )
+                .await,
+                "unknown"
+            );
+        })
+        .await;
+}
+
+/// A last `notSent` reply cannot speak for anything the command did before it or beside it.
+#[tokio::test(start_paused = true)]
+async fn a_command_that_may_have_sent_anything_stays_unknown_at_its_time_limit() {
+    let ok = || Ok::<_, VenueError>("[]".to_string());
+    let not_sent = || ended(Outcome::NotSent);
+    let lost = || ended(Outcome::Unknown);
+    let kept = || {
+        Err(VenueError::new("stopped part way")
+            .outcome(Outcome::NotSent)
+            .partial_ids(&["accepted".into()]))
+    };
+    LocalSet::new()
+        .run_until(async {
+            let cases = vec![
+                ("only reply lost", "cancel", vec![(0, lost())]),
+                (
+                    "only reply rejected",
+                    "cancel",
+                    vec![(0, ended(Outcome::Rejected))],
+                ),
+                (
+                    "order kept by the refused call",
+                    "cancel",
+                    vec![(0, kept())],
+                ),
+                (
+                    "earlier step confirmed",
+                    "lev 3; cancel",
+                    vec![(0, ok()), (0, not_sent())],
+                ),
+                (
+                    "earlier step lost",
+                    "lev 3; cancel",
+                    vec![(0, lost()), (0, not_sent())],
+                ),
+                (
+                    "@ step still in flight",
+                    "@lev 3; cancel",
+                    vec![(1, not_sent())],
+                ),
+                (
+                    "@ step confirmed",
+                    "@lev 3; cancel",
+                    vec![(0, ok()), (0, not_sent())],
+                ),
+                (
+                    "@ step lost",
+                    "@lev 3; cancel",
+                    vec![(0, lost()), (0, not_sent())],
+                ),
+                (
+                    "earlier request confirmed",
+                    "bump 10",
+                    vec![(0, ok()), (0, not_sent())],
+                ),
+                (
+                    "earlier request lost",
+                    "bump 10",
+                    vec![(0, lost()), (0, not_sent())],
+                ),
+                (
+                    "another swarm order lost",
+                    "swarm buy $1000 into 2",
+                    vec![(0, not_sent()), (0, lost())],
+                ),
+                (
+                    "first swarm order lost",
+                    "swarm buy $1000 into 2",
+                    vec![(0, lost()), (0, not_sent())],
+                ),
+                (
+                    "a swarm order accepted",
+                    "swarm buy $1000 into 2",
+                    vec![(0, Ok(r#"["accepted"]"#.into())), (0, not_sent())],
+                ),
+                (
+                    "@ swarm still in flight",
+                    "@swarm buy $1000 into 2; cancel",
+                    vec![(2, not_sent())],
+                ),
+            ];
+            for (name, command, replies) in cases {
+                assert_eq!(
+                    outcome_at_the_time_limit(command, replies).await,
+                    "unknown",
+                    "{name}"
+                );
+            }
+        })
+        .await;
+}
+
+/// Each nuke retry replaces the failure before it, so its last one can hide a lost close.
+#[tokio::test(start_paused = true)]
+async fn a_nuke_whose_first_close_was_lost_stays_unknown_at_its_time_limit() {
+    LocalSet::new()
+        .run_until(async {
+            let mut replies = vec![(0, ended(Outcome::Unknown))];
+            replies.extend((0..3).map(|_| (0, ended(Outcome::NotSent))));
+            assert_eq!(
+                outcome_at_the_time_limit("nuke pos", replies).await,
+                "unknown"
+            );
+        })
+        .await;
+}

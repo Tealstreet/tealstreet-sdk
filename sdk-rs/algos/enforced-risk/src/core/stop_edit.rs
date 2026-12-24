@@ -101,7 +101,7 @@ fn risk_refusal(reason: StopEditRefusal, entries: Option<&[UnknownBracketEntry]>
         StopEditRefusal::BeyondLastStop => Refusal::BeyondLastStop,
         _ => unreachable!("stop-specific refusals have their own message"),
     };
-    refusal_message(risk, entries)
+    refusal_message(risk, entries, false)
 }
 
 fn refuse_edit(
@@ -1863,6 +1863,107 @@ fn with_fallback(
     decision
 }
 
+/// TS: namingStranded. A smaller stop refused over the loss names the entries it newly strands, where
+/// cancelling them lets it through (TEAL-1089). Only the words change.
+fn naming_stranded(
+    book: &Book,
+    side: PositionSide,
+    edit: &StopEdit,
+    decision: StopEditDecision,
+) -> StopEditDecision {
+    let AccountPolicy::Enforced(policy) = &book.policy else {
+        return decision;
+    };
+    let over_loss = matches!(&decision, StopEditDecision::Refuse(refuse)
+        if matches!(refuse.reason, StopEditRefusal::ExceedsMaxLoss | StopEditRefusal::OverRisked));
+    if !over_loss || size_change(edit) != SizeChange::Smaller {
+        return decision;
+    }
+    let Some(position) = side_position(book, side) else {
+        return decision;
+    };
+    let stranded_at = |old: bool, price: f64| -> Vec<Rc<BeyondCause>> {
+        let walk = |excluded: &[EntrySource]| {
+            model_trade(
+                book,
+                side,
+                policy,
+                &position,
+                &ModelOptions {
+                    stop_override: Some(stop_override(edit, old, price)),
+                    exclude_entries: (!excluded.is_empty()).then(|| excluded.to_vec()),
+                    ..ModelOptions::default()
+                },
+            )
+        };
+        // the whole-position view may over-read an entry as beyond: one only it finds is not named
+        let beyond = |model: &TradeModel| -> Vec<Rc<BeyondCause>> {
+            let mut causes = model.beyond_causes.clone().unwrap_or_default();
+            causes.retain(|cause| {
+                model.beyond_by_view.iter().flatten().any(|(view, found)| {
+                    !view.ends_with("wholePosition") && found_beyond(Some(found), cause)
+                })
+            });
+            causes
+        };
+        let all = walk(&[]);
+        let mut causes = beyond(&all);
+        causes.extend(
+            walk_alone(&all, &walk, None)
+                .filter(|alone| found_beyond(Some(&beyond(&alone.model)), &alone.cause))
+                .map(|alone| alone.cause),
+        );
+        causes
+    };
+    let mut after = stranded_at(false, edit.to_price);
+    after.retain(|cause| may_rest(book, cause));
+    if after.is_empty() {
+        return decision;
+    }
+    let before = stranded_at(true, edit.from_price);
+    let mut stranded = Vec::<Rc<BeyondCause>>::new();
+    for cause in after {
+        if !found_beyond(Some(&before), &cause) && !found_beyond(Some(&stranded), &cause) {
+            stranded.push(cause);
+        }
+    }
+    let clears = |cancelled: &[EntrySource]| {
+        let causes: Vec<_> = stranded
+            .iter()
+            .filter(|cause| cancelled.contains(&cause.source))
+            .cloned()
+            .collect();
+        let without = without_entries(book, &causes);
+        matches!(
+            with_fallback(&without, side, edit, AmendMode::Refuse),
+            StopEditDecision::Allow(_)
+        )
+    };
+    if stranded.is_empty() || !clears(&sources(&stranded)) {
+        return decision;
+    }
+    let entries: Vec<_> = minimal_cancel(&stranded, &[], &clears)
+        .iter()
+        .map(|cause| (*cause.named).clone())
+        .collect();
+    refusal(
+        StopEditRefusal::BeyondLastStop,
+        None,
+        MessageInfo::StopEntriesStranded(StopEntriesStrandedParams {
+            action: StopAction::MakeSmaller,
+            entries: Some(entries.clone()),
+            covering: None,
+            cancel: true,
+            past_market: false,
+        }),
+        format!(
+            "Stop not made smaller. {}",
+            stranded_entries_text(Some(&entries), None, true)
+        ),
+        Some(entries),
+    )
+}
+
 fn same_size_closer(side: PositionSide, edit: &StopEdit) -> bool {
     size_change(edit) == SizeChange::Same
         && if side == PositionSide::Long {
@@ -1879,7 +1980,7 @@ pub fn decide_stop_edit(
     edit: &StopEdit,
     mode: AmendMode,
 ) -> StopEditDecision {
-    let mut decision = with_fallback(book, side, edit, mode);
+    let mut decision = naming_stranded(book, side, edit, with_fallback(book, side, edit, mode));
     let AccountPolicy::Enforced(policy) = &book.policy else {
         return decision;
     };
@@ -1941,16 +2042,21 @@ pub fn decide_stop_edit(
             refuse.message_info = Some(MessageInfo::StopEditUnbounded(StopEditUnboundedParams {
                 refusal: refuse.message_info.take().map(Box::new),
                 entries: warning.entries.clone(),
+                auto_stop: book.auto_stop_loss.then_some(Literal),
             }));
             refuse.warning = Some(warning);
         }
-        StopEditDecision::Allow(allow) => merge_warning(&mut allow.warning, warning),
-        StopEditDecision::Snap(snap) => merge_warning(&mut snap.warning, warning),
+        StopEditDecision::Allow(allow) => {
+            merge_warning(&mut allow.warning, warning, book.auto_stop_loss)
+        }
+        StopEditDecision::Snap(snap) => {
+            merge_warning(&mut snap.warning, warning, book.auto_stop_loss)
+        }
     }
     decision
 }
 
-fn merge_warning(current: &mut Option<Warning>, warning: Warning) {
+fn merge_warning(current: &mut Option<Warning>, warning: Warning, auto_stop_loss: bool) {
     let Some(prior) = current.take() else {
         *current = Some(warning);
         return;
@@ -1977,6 +2083,7 @@ fn merge_warning(current: &mut Option<Warning>, warning: Warning) {
             entries: warning.entries,
             preceding: prior.message_info.map(Box::new),
             cancellable: None,
+            auto_stop: auto_stop_loss.then_some(Literal),
         })),
         entries,
     });
