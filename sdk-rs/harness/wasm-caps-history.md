@@ -5818,3 +5818,14 @@ Other families are unchanged.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | bybit | 3033815 | 3033088 | 3044352 | 10537 | `b0a32747cd99289f211b404690c4df859ac5c5c18a77aed70694a34ab5475a5e` |
+
+## 2026-12-24 — Bitget ticker interest (#4620)
+
+Bitget streams only the tickers a host names and reads the other rows in bulk (TEAL-943), 39,823 B over
+its cap. Measured by CI at `3d8dad2f13f`: Rust SDK run 51634897930, job 159604055953
+(`Rust / wasm family (bitget)`); the replay outputs are identical. Rule 17 adds the 10,240 B reserve and
+rounds up to a KiB. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3226511 | 3186688 | 3236864 | 10353 | `71d2a6e525792a7d9763d45c1c2ca586b83bdcbfaa6922003701b234af8c1f1f` |
