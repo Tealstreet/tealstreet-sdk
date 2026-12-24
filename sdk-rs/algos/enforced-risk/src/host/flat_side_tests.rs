@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use super::fixtures::*;
 use super::maintainer::{
-    Action, AmountLimits, Connection, CorePricing, MaintainerState, ORDERS_WAIT_MS, PassContext,
-    PassStep, SendResult, SidePass, StoreView, opening_on_its_way, plan_side,
+    Action, AmountLimits, Connection, CorePricing, MaintainerState, ORDERS_WAIT_MS, OrdersRead,
+    PassContext, PassStep, SendResult, SidePass, StoreView, opening_on_its_way, plan_side,
 };
 use super::state::{AutoStopState, AutoStopTradeState, HostPosition};
 use crate::attached_legs::fold_attached_legs;
@@ -121,6 +121,7 @@ impl Scene {
             orders_loaded: self.orders_loaded,
             orders_stale: self.orders_stale,
             account_orders_read_at: None,
+            orders_read: &|_| OrdersRead::Pending,
             market: Some(&market),
             amount_limits: AmountLimits::default(),
             live_book: Some(&book),

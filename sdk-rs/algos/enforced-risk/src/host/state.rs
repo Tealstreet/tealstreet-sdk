@@ -274,6 +274,25 @@ pub fn is_loss_stop_for(order: &Order, symbol: &str, side: PositionSide) -> bool
     order.symbol == symbol && is_protective_stop(order) && stop_guards_side(order) == side
 }
 
+/// Whether a live `order` limits the side's loss, whoever placed it: a loss stop, or a closing
+/// trigger order proven to sit on the loss side of `last`. A take profit never does.
+pub fn limits_loss(order: &Order, symbol: &str, side: PositionSide, last: Option<f64>) -> bool {
+    if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
+        return false;
+    }
+    is_loss_stop_for(order, symbol, side)
+        || order.symbol == symbol
+            && order.order_type == OrderType::Conditional
+            && stop_guards_side(order) == side
+            && (order.reduce_only || order.close == Some(true))
+            && stop_trigger_of(order)
+                .zip(last)
+                .is_some_and(|(at, last)| match side {
+                    PositionSide::Long => at < last,
+                    PositionSide::Short => at > last,
+                })
+}
+
 /// TS: stopTriggerOf.
 pub fn stop_trigger_of(order: &Order) -> Option<f64> {
     is_positive_finite(order.price).then_some(order.price)

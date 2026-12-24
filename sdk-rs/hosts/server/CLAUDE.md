@@ -977,6 +977,8 @@ ownership record's `holds` map, which clients are to save from `auto-stop-owned`
 A failed stop placement sends `risk.autoStop.failed` once per side through the host-notify
 lane's v1 events queue (TEAL-984; DESIGN "Resident Auto SL" -> Risk events); build risk events only
 through `host_notify::account_event`, never a second envelope.
+A first stop waits about 3 s for a causal orders read that shows the side empty, then goes without
+one (a break in the watch stretches that, never for good; TEAL-1002, TEAL-1006): never make that wait unbounded, a position must not sit with no stop.
 Its decisions are the crate's; change policy in the crate (TS
 parity), never here. It is inert until TEAL-656 delivers a risk policy. **Do not ship TEAL-656**
 before the auto stop caller-id tag on every venue (it is sent only where the adapter keeps it on

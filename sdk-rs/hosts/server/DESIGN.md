@@ -1948,6 +1948,36 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   rejoin), so no id stays marked for another algo's later command; other algos' answers are
   unchanged. The engine's uncertain-placement fence cannot stand in, since it admits enforced
   reduce-only orders.
+- **A first stop waits on an orders read (TEAL-1002, TEAL-1006).** A store shows a cancel at once
+  but can show the stop that replaced it only after the next orders read (Hyperliquid answers a
+  whole stop with no order id), so another device's place-before-cancel read as a side with no stop
+  and the resident placed a second one. Before it places on an empty side, the maintainer
+  (`MaintainerState::reading_before_first_stop`) asks the engine for a read of the symbol's orders
+  (`RefreshOrdersWithToken`, the page's `requestOrdersRead`) and waits for that read's causal cover
+  (`AlgoStore::orders_read_covers`, projected with the rows). A cover usually lands within one read.
+  **The wait is bounded, as NX #11900's is:** with no cover after 3 s the stop is placed all the same,
+  since a second reduce-only stop is recoverable and a position with none is not. Every other hold
+  still comes first (`Unresolved`, the frame and refusal waits, put-back, ownership, the trader's
+  Full slot). An engine that cannot prove a read (`Venue::refreshes_orders` false; the list is
+  `UNSUPPORTED` in `registry/tests/orders_read_support.rs`) refuses it `Unsupported`: that first stop goes at the next look (0.6 s), and later ones on the symbol at
+  once, as does every one when the OS gives no randomness to name a read. There, and wherever a
+  stop goes without a cover, the two-device race stays open; each is journaled with its reason.
+  **What withdraws a cover:** any later order row change on the symbol, and on a venue that reads
+  the whole account (Hyperliquid) a change on ANY symbol. An account whose rows keep changing
+  (laddered fills, a chaser or TWAP) may therefore never show one and waits out the 3 s.
+  **Cost:** a wait asks twice at most (0 and 1 s), both under one token, so an empty side holds one of
+  the engine's 64 token slots (120 s each); a break in the watch adds one more. A refused stop reads
+  again only after its backoff. A read speaks for one watched emptiness: a stop seen on the side, the
+  side flat, or a client that maintained since starts it over. Passes more than 2 s apart read again
+  once, and a second such break past 3 s places. Two devices that both send a side's very first stop
+  at once are not ordered by any read.
+- **Two notices to clients**, as `warning`s, since they stand their own maintainer down:
+  - *No stop shows.* While the maintainer's warning on an open side stands and no order limits its
+    loss (`limits_loss`: a loss stop, or a closing trigger proven on the loss side of the last
+    price; never a take profit), clients hear why, once, and again only after the side was protected,
+    flat or its warning cleared.
+  - *A second stop may still be open.* A first stop placed because the 3 s wait ran out says so once
+    it is placed. An engine that can never prove a read stays journal-only.
 - **Ownership (TEAL-871).** The resident's crate state is `AutoStopState::resident()`. An id it
   remembers (an answered placement or amend, a shown hold) is scoped to the symbol and side it was
   placed on, so another symbol's or side's order sharing that id (venue ids need not be unique
@@ -2101,9 +2131,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   again if it sees the side flat; a trade already open on it by then reads as the marked one and is left alone
   until a page judges it or it closes. A loaded balance of no positive, finite amount does not wait: as in NX, it is
   a max loss of 0.
-- **Not yet.** `risk.*` events (warnings go to the journal), sizing automated openings, running
-  chases/TWAPs in the book, and the store extras the CLI reads (`currency_balances`,
-  `balance_info`, `contracts_native`): a percent max loss on a coin-margined or unified account can
+- **Not yet.** `risk.*` events (warnings go to the journal, but for the two notices above), sizing
+  automated openings, running chases/TWAPs in the book, and the store extras the CLI reads
+  (`currency_balances`, `balance_info`, `contracts_native`): a percent max loss on a coin-margined or unified account can
   read the wrong balance slice. Each step re-reads the store and rebuilds the book on the engine
   thread, and every DELEGATED account runs a task that wakes every 5 s, before any policy
   arrives too. Measured idle (1000 residents, debug build): about 0.08 ms CPU per resident per

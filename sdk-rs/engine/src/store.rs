@@ -949,6 +949,23 @@ impl Store {
         self.read_covers.account()
     }
 
+    /// The causal covers the rows hold now, as `ORDERS_READ_TOKEN` carries them to a page: each
+    /// token of a `RefreshOrdersWithToken` a later read answered, until a row change withdraws it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn orders_read_covers(&self) -> Vec<crate::model::OrdersReadCover> {
+        self.read_covers
+            .causal_covers(self.clock)
+            .map(|(token, account, symbols)| {
+                let mut symbols: Vec<String> = symbols.map(str::to_owned).collect();
+                symbols.sort_unstable();
+                crate::model::OrdersReadCover {
+                    token: token.to_owned(),
+                    symbols: (!account).then_some(symbols),
+                }
+            })
+            .collect()
+    }
+
     /// Every required order read has answered: orders are loaded, rows as they are. Startup may
     /// end on a failed read, so this never says that a stream gap has been read over.
     pub fn set_orders_loaded(&mut self) {
@@ -2932,7 +2949,18 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             assert!(drained_sections(&mut store).contains(&section::ORDERS_READ_TOKEN));
+            // a native host's algos read the same cover beside the same rows (TEAL-1002)
+            let covers = store.orders_read_covers();
+            assert_eq!(
+                covers.iter().map(|c| c.token.as_str()).collect::<Vec<_>>(),
+                ["01234567-89ab-4def-8123-456789abcdef-000000000002"]
+            );
+            assert!(covers[0].covers("BTC") && covers[0].covers("ETH"));
             store.remove_orders(&["stop"]);
+            assert!(
+                store.orders_read_covers().is_empty(),
+                "any symbol's row change withdraws an account read's cover, ETH's too"
+            );
             let delta = drained_sections(&mut store);
             assert!(store.orders().is_empty());
             assert!(delta.contains(&section::ORDERS));
@@ -2968,6 +2996,9 @@ mod tests {
                 &[],
             );
             assert!(!store.set_orders_read_token(2, ETH.into(), None));
+            let covers = store.orders_read_covers();
+            assert_eq!(covers.len(), 1, "ETH's read has not landed");
+            assert!(covers[0].covers("BTC") && !covers[0].covers("ETH"));
             let later_btc = OrderReadMark {
                 epoch: 2,
                 ..release(&store, 2.)

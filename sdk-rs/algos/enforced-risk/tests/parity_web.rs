@@ -12,8 +12,8 @@ mod parity {
 use parity::book;
 use parity::wire::{Wire, diff};
 use safe_cex_enforced_risk::host::maintainer::{
-    Action, AmountLimits, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult,
-    SidePass, StoreView, opening_on_its_way,
+    Action, AmountLimits, CorePricing, Event, MaintainerState, OrdersRead, PassContext, PassStep,
+    SendResult, SidePass, StoreView, opening_on_its_way,
 };
 use safe_cex_enforced_risk::host::messages::{self, RuntimeMessage};
 use safe_cex_enforced_risk::host::opening::{
@@ -646,6 +646,7 @@ impl Replay {
                 orders_loaded: true,
                 orders_stale: false,
                 account_orders_read_at: self.orders_read_at,
+                orders_read: &|_| OrdersRead::Pending,
                 market: Some(&self.market),
                 amount_limits: self.amount_limits,
                 live_book: Some(&book),
@@ -687,7 +688,11 @@ impl Replay {
                 Event::CancelRecheck { k } => self
                     .timers
                     .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone())),
-                Event::ClearWarning { .. } | Event::NearLiquidation { .. } | Event::Record(_) => {}
+                Event::ClearWarning { .. }
+                | Event::Record(_)
+                | Event::NearLiquidation { .. }
+                | Event::ReadOrders { .. }
+                | Event::FirstStopUnproven { .. } => {}
             }
         }
     }
