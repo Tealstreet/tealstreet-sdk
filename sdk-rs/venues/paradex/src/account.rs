@@ -152,12 +152,24 @@ impl AmendTarget {
     fn same_identity(&self, row: &NativeOrder) -> bool {
         self.market == row.market && self.side == row.side && self.kind == row.kind
     }
+    pub(crate) fn is_trigger(&self) -> bool {
+        self.trigger != "0"
+    }
     fn matches(&self, row: &NativeOrder) -> bool {
         self.same_identity(row)
             && crate::sign::quantum(&row.size).is_ok_and(|n| n == self.size)
-            && Self::quantity(&row.price).is_ok_and(|n| n == self.price)
+            // The venue derives a market trigger's price from its trigger.
+            && (self.kind.ends_with("_MARKET")
+                || Self::quantity(&row.price).is_ok_and(|n| n == self.price))
             && Self::quantity(&row.trigger_price).is_ok_and(|n| n == self.trigger)
     }
+}
+/// What a re-read of an edited trigger shows.
+pub(crate) enum TriggerRead {
+    Applied,
+    /// The row as it stood before the edit, at the same venue version.
+    Unchanged,
+    Ended,
 }
 struct AmendFence {
     target: AmendTarget,
@@ -375,6 +387,23 @@ impl Account {
             // A complete Modify response is venue evidence; an id-only ACK is not.
             self.apply_order(cx, row);
         }
+    }
+    pub(crate) fn trigger_read(&self, row: &NativeOrder) -> Option<TriggerRead> {
+        let fence = self.amend_fences.get(&row.id)?;
+        let version = OrderVersion::new(row).ok()?;
+        if !fence.target.same_identity(row) || self.stale_order(&row.id, version) {
+            return None;
+        }
+        if row.status != "UNTRIGGERED" {
+            return Some(TriggerRead::Ended);
+        }
+        if fence.target.matches(row) {
+            return Some(TriggerRead::Applied);
+        }
+        self.order_versions
+            .get(&row.id)
+            .is_some_and(|known| known.updated == version.updated)
+            .then_some(TriggerRead::Unchanged)
     }
     pub(crate) fn finish_amend(&mut self, id: &str, now: f64, rejected: bool) {
         let Some(mut fence) = self.amend_fences.remove(id) else {
@@ -2200,7 +2229,7 @@ impl Account {
             }
         }
     }
-    fn apply_order(&mut self, cx: &mut Cx<'_, Pending>, row: NativeOrder) -> bool {
+    pub(crate) fn apply_order(&mut self, cx: &mut Cx<'_, Pending>, row: NativeOrder) -> bool {
         if cx.store.market(&row.market).is_none() {
             return false;
         }

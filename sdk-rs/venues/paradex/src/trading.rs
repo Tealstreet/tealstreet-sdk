@@ -1,6 +1,6 @@
 use crate::{
     Pending,
-    account::{Account, AmendTarget, NativeOrder},
+    account::{Account, AmendTarget, NativeOrder, TriggerRead},
     hosted::{Item, ModifyStatement, OrderStatement},
     sign::Credentials,
     sign::dispatch::{Orders, Preimage, SignedBody},
@@ -135,6 +135,8 @@ enum Kind {
     CancelProof {
         report: Option<RequestReport>,
     },
+    /// The re-read of a trigger edited in place (`TriggerProof`).
+    TriggerProof,
     Empty {
         report: Option<RequestReport>,
     },
@@ -161,7 +163,7 @@ impl Kind {
             | Self::CancelProof { report }
             | Self::Empty { report }
             | Self::Leverage { report, .. } => report.as_ref(),
-            Self::Quotes(_) => None,
+            Self::Quotes(_) | Self::TriggerProof => None,
         }
     }
     fn report_slot(&mut self) -> Option<&mut Option<RequestReport>> {
@@ -173,7 +175,7 @@ impl Kind {
             | Self::CancelProof { report }
             | Self::Empty { report }
             | Self::Leverage { report, .. } => Some(report),
-            Self::Quotes(_) => None,
+            Self::Quotes(_) | Self::TriggerProof => None,
         }
     }
     fn placement_labels(&self) -> Vec<String> {
@@ -337,7 +339,19 @@ pub struct Trading {
     /// new id, symbol). A later cancel of the original or its market removes them.
     restored: VecDeque<(String, String, String)>,
     cancel_proofs: HashMap<u64, CancelProof>,
+    trigger_proofs: HashMap<u64, TriggerProof>,
 }
+/// Paradex acknowledges a trigger edit it then drops (a crossed trigger, a size
+/// above the position), so only a re-read of the order settles one.
+struct TriggerProof {
+    /// The acknowledged edit, completed once the re-read settles it.
+    request: Request,
+    expires: TimerId,
+    retry: Option<TimerId>,
+    polls: u8,
+}
+const TRIGGER_PROOF_MS: f64 = 5_000.;
+const TRIGGER_PROOF_POLLS: u8 = 3;
 const CANCEL_PROOF_MS: f64 = 5_000.;
 const CANCEL_PROOF_POLLS: u8 = 3;
 const CANCEL_PROOF_WINDOW_MARGIN_MS: u64 = 60_000;
@@ -1322,12 +1336,110 @@ impl Trading {
         let timer = cx.set_timer(1_000.);
         self.cancel_proofs.get_mut(&job).unwrap().retry = Some(timer);
     }
+    fn poll_trigger(&mut self, cx: &mut Cx<'_, Pending>, account: &mut Account, job: u64) {
+        let Some(proof) = self.trigger_proofs.get_mut(&job) else {
+            return;
+        };
+        let Some(id) = proof.request.amend_id() else {
+            return;
+        };
+        let path = format!("/orders/{}", encode(id));
+        proof.polls += 1;
+        account.request(
+            cx,
+            Method::Get,
+            path,
+            None,
+            None,
+            Pending::Trade(Request {
+                progress: None,
+                hash: None,
+                job,
+                kind: Kind::TriggerProof,
+            }),
+        );
+    }
+    /// `row` is what the re-read showed, `None` when it could not be read.
+    fn trigger_read(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        account: &mut Account,
+        job: u64,
+        row: Option<NativeOrder>,
+    ) {
+        let Some(proof) = self.trigger_proofs.get_mut(&job) else {
+            return;
+        };
+        let Some(id) = proof.request.amend_id() else {
+            return;
+        };
+        let evidence = row.filter(|row| row.id == id).and_then(|row| {
+            let read = account.trigger_read(&row)?;
+            Some((read, row))
+        });
+        match evidence {
+            Some((TriggerRead::Applied, row)) => {
+                let id = row.id.clone();
+                self.settle_trigger(cx, account, job, Ok(vec![id]), Some(row));
+            }
+            Some((TriggerRead::Ended, row)) => {
+                let error = unproven("Paradex shows the order already triggered or closed");
+                self.settle_trigger(cx, account, job, Err(error), Some(row));
+            }
+            // An older replica can answer first, so one unchanged read proves nothing.
+            evidence if proof.polls >= TRIGGER_PROOF_POLLS => {
+                let (error, row) = match evidence {
+                    Some((TriggerRead::Unchanged, row)) => (unchanged_trigger(&row), Some(row)),
+                    _ => (unconfirmed_trigger(), None),
+                };
+                self.settle_trigger(cx, account, job, Err(error), row);
+            }
+            _ => proof.retry = Some(cx.set_timer(1_000.)),
+        }
+    }
+    fn settle_trigger(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        account: &mut Account,
+        job: u64,
+        result: Result<Vec<String>, VenueError>,
+        row: Option<NativeOrder>,
+    ) {
+        let Some(proof) = self.trigger_proofs.remove(&job) else {
+            return;
+        };
+        cx.clear_timer(proof.expires);
+        if let Some(timer) = proof.retry {
+            cx.clear_timer(timer);
+        }
+        let rejected = result
+            .as_ref()
+            .is_err_and(|error| error.outcome == Some(Outcome::Rejected));
+        self.complete(cx, account, proof.request, result, rejected);
+        // Last: a refused target must stop fencing before the old row is evidence again.
+        if let Some(row) = row {
+            account.apply_order(cx, row);
+        }
+    }
     pub(crate) fn on_timer(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         account: &mut Account,
         timer: TimerId,
     ) -> bool {
+        if let Some((&job, proof)) = self
+            .trigger_proofs
+            .iter_mut()
+            .find(|(_, proof)| proof.expires == timer || proof.retry == Some(timer))
+        {
+            if proof.expires == timer {
+                self.settle_trigger(cx, account, job, Err(unconfirmed_trigger()), None);
+            } else {
+                proof.retry = None;
+                self.poll_trigger(cx, account, job);
+            }
+            return true;
+        }
         let Some((&job, proof)) = self
             .cancel_proofs
             .iter()
@@ -1352,6 +1464,13 @@ impl Trading {
     ) {
         if let Some(report) = request.kind.report_slot().and_then(Option::as_mut) {
             report.status = Some(response.status);
+        }
+        if matches!(request.kind, Kind::TriggerProof) {
+            let row = crate::success(response)
+                .ok()
+                .and_then(|()| serde_json::from_str::<NativeOrder>(response.body).ok());
+            self.trigger_read(cx, account, request.job, row);
+            return;
         }
         if matches!(request.kind, Kind::CancelProof { .. }) {
             if let Some(proof) = self.cancel_proofs.get_mut(&request.job) {
@@ -1466,7 +1585,24 @@ impl Trading {
                 Ok(()) => unproven(error),
             })
         };
-        if result.is_ok() && matches!(request.kind, Kind::Amend { .. }) {
+        if result.is_ok()
+            && let Kind::Amend { target, .. } = &request.kind
+        {
+            if target.is_trigger() {
+                let job = request.job;
+                let expires = cx.set_timer(TRIGGER_PROOF_MS);
+                self.trigger_proofs.insert(
+                    job,
+                    TriggerProof {
+                        request,
+                        expires,
+                        retry: None,
+                        polls: 0,
+                    },
+                );
+                self.poll_trigger(cx, account, job);
+                return;
+            }
             account.amend_ack(cx, response.body);
         }
         let rejected = ((400..500).contains(&response.status)
@@ -1483,6 +1619,10 @@ impl Trading {
     ) {
         if matches!(request.kind, Kind::CancelProof { .. }) {
             self.fail_cancel_proof(cx, account, request.job, "target cancellation read failed");
+            return;
+        }
+        if matches!(request.kind, Kind::TriggerProof) {
+            self.trigger_read(cx, account, request.job, None);
             return;
         }
         let error = VenueError::new(error).kind(ErrorKind::Network);
@@ -1506,6 +1646,10 @@ impl Trading {
             self.fail_cancel_proof(cx, account, request.job, "target cancellation read failed");
             return;
         }
+        if matches!(request.kind, Kind::TriggerProof) {
+            self.trigger_read(cx, account, request.job, None);
+            return;
+        }
         self.complete(
             cx,
             account,
@@ -1523,6 +1667,10 @@ impl Trading {
     ) {
         if matches!(request.kind, Kind::CancelProof { .. }) {
             self.fail_cancel_proof(cx, account, request.job, "target cancellation read failed");
+            return;
+        }
+        if matches!(request.kind, Kind::TriggerProof) {
+            self.trigger_read(cx, account, request.job, None);
             return;
         }
         self.complete(cx, account, request, Err(not_sent(error)), true);
@@ -1913,7 +2061,7 @@ impl Trading {
         {
             return Err("Paradex amendment size or price invalid".into());
         }
-        if trigger {
+        if trigger && !editable_trigger(&raw.kind) {
             return replace_trigger(cx, account, raw, order, id, size, price, trigger_price);
         }
         if id.is_empty() {
@@ -1963,10 +2111,27 @@ impl Trading {
         ))
     }
 }
-/// Live Paradex answers ORDER_IS_NOT_OPEN to a native modify of an untriggered
-/// stop (#2770, 2026-11-02, despite its docs), so the stop is cancelled and placed
-/// anew: the cancel is re-checked at its final send and a refused replacement
-/// puts the original back once. Do not switch this to `PUT /orders/{id}`.
+/// Live Paradex edits these untriggered orders in place. It answers
+/// ORDER_IS_NOT_OPEN for STOP_MARKET and STOP_LIMIT, despite its docs (2026-12-24).
+fn editable_trigger(kind: &str) -> bool {
+    matches!(kind, "STOP_LOSS_MARKET" | "TAKE_PROFIT_MARKET")
+}
+fn unconfirmed_trigger() -> VenueError {
+    unproven("Paradex accepted the change, but the order could not be read back")
+}
+fn unchanged_trigger(row: &NativeOrder) -> VenueError {
+    let mut error = VenueError::new(format!(
+        "Paradex didn’t apply your {} stop or take profit change, so the old one at {} is still open. Check that the new price is not past the market and the size is not above your position",
+        row.market, row.trigger_price
+    ))
+    .kind(ErrorKind::Rejected)
+    .outcome(Outcome::Rejected);
+    error.presents = true;
+    error
+}
+/// A trigger Paradex does not edit in place (`editable_trigger`) is cancelled and
+/// placed anew: the cancel is re-checked at its final send and a refused
+/// replacement puts the original back once.
 #[allow(clippy::too_many_arguments)]
 fn replace_trigger(
     cx: &Cx<'_, Pending>,
