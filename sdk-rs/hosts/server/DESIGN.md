@@ -2143,8 +2143,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   keeps the marks it saw flat and drops them again from each delivery that still carries them, until one does
   not or Auto SL is off. That memory goes with a box roll or an account rebuild. The new resident then forgets a mark
   again if it sees the side flat; a trade already open on it by then reads as the marked one and is left alone
-  until a page judges it or it closes. A loaded balance of no positive, finite amount does not wait: as in NX, it is
-  a max loss of 0.
+  until a page judges it or it closes. A loaded balance of 0 or below is a reading: as in NX, a max loss of 0.
+  **NaN or infinity is none (TEAL-1058):** it waits as an unread one does and is reported once per spell as
+  `resident_auto_stop.balance_not_finite`, an error line and a Sentry event with the venue only.
 - **A closed trade's max loss (TEAL-1071).** The resident follows each open trade's frozen max loss from the delivery that
   brings it, then on every positions read and every change of rows, of what is loaded or of the private connection, writer
   or not, and while a write of its own is out. Only proof that the trade closed ends it, never time (`closed_trade.rs`;
@@ -2156,7 +2157,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   it is. `Store::positions_undated` counts the lists proven over a stream, which have no date. A page may still hold the
   ended record in its settings, so the resident drops it from each delivery that carries it unchanged. The resident of an
   account rebuilt on this box takes that over beside the holds (`HeldSides::keep_trades`), with which trades are in
-  doubt. Neither outlives the process.
+  doubt. Neither outlives the process. A loaded balance that is no finite number still proves the list was read, as in
+  NX, so a trade that closes meanwhile is over.
 - **Not yet.** `risk.*` events (warnings go to the journal), sizing automated openings, running
   chases/TWAPs in the book, and the store extras the CLI reads (`currency_balances`,
   `balance_info`, `contracts_native`): a percent max loss on a coin-margined or unified account can
