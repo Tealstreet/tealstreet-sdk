@@ -942,6 +942,10 @@ impl Venue for Okx {
         Some(unknown_telemetry::project)
     }
 
+    fn places_stop_limits(&self) -> bool {
+        true
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("OKX")
     }

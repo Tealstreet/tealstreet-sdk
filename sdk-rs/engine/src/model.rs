@@ -836,6 +836,50 @@ impl PlaceOrderOpts {
             && self.trigger_price == self.price
     }
 
+    /// The level a standalone stop-loss or take-profit fires at: `triggerPrice`, else `price`.
+    pub fn stop_trigger(&self) -> Option<f64> {
+        self.trigger_price
+            .filter(|trigger| *trigger != 0.0)
+            .or(self.price)
+    }
+
+    /// TEAL-1178: the limit price of a stop-loss or take-profit that fires at one price and
+    /// rests at another. `None` for a market stop, whose two prices agree.
+    pub fn stop_limit_price(&self) -> Option<f64> {
+        let trigger = self.trigger_price.filter(|trigger| *trigger != 0.0)?;
+        self.price.filter(|price| {
+            matches!(self.kind, OrderType::StopLoss | OrderType::TakeProfit)
+                && *price != 0.0
+                && *price != trigger
+        })
+    }
+
+    /// Why a limit stop can't go out as typed. Judged before any venue sees it, because an
+    /// adapter that knows one stop price would place a market stop at the wrong level.
+    pub(crate) fn stop_limit_refusal(
+        &self,
+        venue: Option<&str>,
+        supported: bool,
+    ) -> Option<String> {
+        self.stop_limit_price()?;
+        let venue = venue.unwrap_or("this exchange");
+        if !supported {
+            return Some(format!(
+                "Stops with a limit price aren't supported on {venue}. Use one price for a market stop."
+            ));
+        }
+        if self.amount == 0.0 {
+            return Some(format!(
+                "A stop with a limit price needs a size on {venue}. Only a market stop can cover the whole position."
+            ));
+        }
+        matches!(
+            self.time_in_force,
+            Some(TimeInForce::PostOnly | TimeInForce::ImmediateOrCancel | TimeInForce::FillOrKill)
+        )
+        .then(|| format!("A stop with a limit price must be good till cancelled on {venue}."))
+    }
+
     /// AGT-115: a stop-type, trigger or trailing entry carrying a non-zero attached
     /// stop-loss or take-profit. An adapter that would place it without those legs
     /// refuses it before any write with [`stop_entry_legs_refusal`].
@@ -1025,6 +1069,42 @@ mod tests {
         assert!(serde_json::from_str::<PlaceOrderOpts>(
             r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"clientOrderId":null}"#,
         ).is_err());
+    }
+
+    #[test]
+    fn a_stop_with_two_prices_is_a_stop_limit_and_refused_where_unsupported() {
+        let parse = |kind: &str, fields: &str| {
+            serde_json::from_str::<PlaceOrderOpts>(&format!(
+                r#"{{"symbol":"BTCUSDT","type":"{kind}","side":"sell"{fields}}}"#
+            ))
+            .unwrap()
+        };
+        let two = r#","amount":1,"price":95,"triggerPrice":96"#;
+        for kind in ["stop_market", "take_profit_market"] {
+            let order = parse(kind, two);
+            assert_eq!(order.stop_limit_price(), Some(95.));
+            assert_eq!(order.stop_trigger(), Some(96.));
+            assert_eq!(order.stop_limit_refusal(Some("OKX"), true), None);
+            let refusal = order.stop_limit_refusal(Some("Bybit"), false).unwrap();
+            assert!(refusal.contains("supported on Bybit"), "{refusal}");
+        }
+        for (kind, fields) in [
+            ("stop_market", r#","amount":1,"price":95,"triggerPrice":95"#),
+            ("stop_market", r#","amount":0,"price":95"#),
+            ("stop_market", r#","amount":1,"triggerPrice":95"#),
+            ("stop_market", r#","amount":1,"price":95,"triggerPrice":0"#),
+            ("trailing_stop_market", two),
+            ("conditional", two),
+            ("limit", two),
+        ] {
+            let order = parse(kind, fields);
+            assert_eq!(order.stop_limit_price(), None, "{kind} {fields}");
+            assert_eq!(order.stop_limit_refusal(None, false), None);
+        }
+        assert_eq!(
+            parse("stop_market", r#","amount":1,"price":95,"triggerPrice":0"#).stop_trigger(),
+            Some(95.)
+        );
     }
 
     #[test]

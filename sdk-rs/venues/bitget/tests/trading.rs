@@ -1521,8 +1521,76 @@ fn app_protective_payload_with_matching_trigger_price_places_like_price_only() {
             assert_eq!(sent[0][field], price.to_string(), "{kind} {uta_mode}");
             assert_eq!(sent[0], sent[1], "{kind} {uta_mode}");
         }
+    }
+}
+
+/// TEAL-1178: Classic runs a plan at `executePrice`, UTA a strategy at its leg's limit price.
+#[test]
+fn a_limit_stop_sends_its_trigger_and_its_limit_price() {
+    let order = |kind: &str, side: &str, trigger: f64, limit: f64| json!({"symbol":"BTCUSDT","side":side,"type":kind,"timeInForce":"GoodTillCancel","reduceOnly":true,"price":limit,"triggerPrice":trigger,"amount":0.5});
+    for uta_mode in [false, true] {
+        for hedged in [false, true] {
+            for (kind, side, trigger, limit) in [
+                ("stop_market", "sell", 80.0, 79.0),
+                ("stop_market", "buy", 120.0, 121.0),
+                ("take_profit_market", "sell", 120.0, 119.0),
+                ("take_profit_market", "buy", 80.0, 81.0),
+            ] {
+                let mut h = if uta_mode { uta() } else { Harness::classic() };
+                h.engine.store_mut().set_hedged(hedged);
+                let mut held = h.engine.store().positions()[0].clone();
+                (held.side, held.contracts) = (
+                    if side == "sell" {
+                        PositionSide::Long
+                    } else {
+                        PositionSide::Short
+                    },
+                    1.0,
+                );
+                h.engine.store_mut().set_positions(vec![held]);
+                place(&mut h, vec![order(kind, side, trigger, limit)]);
+                let closes = if side == "sell" { "long" } else { "short" };
+                let stop = kind == "stop_market";
+                if uta_mode {
+                    let (_, p) = body(&mut h, "/place-strategy-order");
+                    let (at, run, px) = if stop {
+                        ("stopLoss", "slOrderType", "slLimitPrice")
+                    } else {
+                        ("takeProfit", "tpOrderType", "tpLimitPrice")
+                    };
+                    assert_eq!(p[at], trigger.to_string());
+                    assert_eq!(p[run], "limit");
+                    assert_eq!(p[px], limit.to_string());
+                    assert_eq!(p["tpslMode"], "partial");
+                    assert_eq!(p["posSide"], closes);
+                    assert_eq!(p["qty"], "0.5");
+                } else {
+                    let (_, p) = body(&mut h, "/place-tpsl-order");
+                    assert_eq!(p["triggerPrice"], trigger.to_string());
+                    assert_eq!(p["executePrice"], limit.to_string());
+                    assert_eq!(
+                        p["planType"],
+                        if stop { "loss_plan" } else { "profit_plan" }
+                    );
+                    let one_way = if side == "sell" { "buy" } else { "sell" };
+                    assert_eq!(p["holdSide"], if hedged { closes } else { one_way });
+                    assert_eq!(p["size"], "0.5");
+                }
+            }
+        }
+        // Without a seen position the plan would cover the whole position, at market only.
         let mut h = if uta_mode { uta() } else { Harness::classic() };
-        place(&mut h, vec![app("stop_market", 80.0, 79.0)]);
+        h.engine.store_mut().set_positions(vec![]);
+        place(&mut h, vec![order("stop_market", "sell", 80.0, 79.0)]);
+        let (path, none) = if uta_mode {
+            (
+                "/current-position",
+                r#"{"code":"00000","data":{"list":[]}}"#,
+            )
+        } else {
+            ("-position", r#"{"code":"00000","data":[]}"#)
+        };
+        h.respond(path, 200, none);
         assert!(h.done[0].1.is_err());
         assert!(h.requests.iter().all(|r| r.method == Method::Get));
     }

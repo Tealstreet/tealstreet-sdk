@@ -61,6 +61,9 @@ A reduce-only or `close` order carrying a non-zero stop-loss or take-profit is r
 (`PlaceOrderOpts::reduce_only_with_attached_legs`, AGT-120). The TS reference mirrors it in
 every `placeOrder`/`placeOrders` with `reduceOnlyWithAttachedLegs`.
 
+A stop-loss or take-profit whose `price` differs from its `triggerPrice` is a stop-limit; the engine
+refuses it `NotSent` unless the venue declares `Venue::places_stop_limits` (TEAL-1178, `sdk-rs/README.md`).
+
 The capability `enforcesReduceOnly` (`Capabilities::enforces_reduce_only`, flag bit 31, TEAL-486) says
 the venue itself refuses or clips a reduce-only order that would open or grow a position. It is
 `true` only where the SDK sends reduce-only as a real flag on every shape AND the venue's own docs say

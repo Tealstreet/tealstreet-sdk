@@ -523,7 +523,7 @@ fn assert_dispatched_ambiguity_for<'a>(
                         "protective-create" => "stop_market",
                         _ => "conditional",
                     };
-                    let orders = serde_json::from_value(serde_json::json!([{"symbol":"BTCUSDT","type":kind,"side":"sell","amount":1,"price":55000,"triggerPrice":61000,"reduceOnly":operation != "algo-create"}])).unwrap();
+                    let orders = serde_json::from_value(serde_json::json!([{"symbol":"BTCUSDT","type":kind,"side":"sell","amount":1,"price":if kind == "stop_market" { 61000 } else { 55000 },"triggerPrice":61000,"reduceOnly":operation != "algo-create"}])).unwrap();
                     (
                         Command::PlaceOrders { command: 7, orders },
                         match operation {

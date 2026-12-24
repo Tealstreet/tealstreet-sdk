@@ -911,6 +911,78 @@ fn stop_brackets_and_hedged_reduce_side() {
     assert_eq!(p(r, "triggerType").as_deref(), Some("ByMarkPrice"));
 }
 
+/// TEAL-1178: Phemex documents StopLimit and LimitIfTouched, firing at `stopPxRp` and
+/// resting at `priceRp`; both prices go out, on the leg the stop closes.
+#[test]
+fn a_limit_stop_sends_its_trigger_and_its_limit_price() {
+    for (mode, hedged) in [("OneWay", false), ("Hedged", true)] {
+        for (kind, side, native, trigger, limit) in [
+            (
+                OrderType::StopLoss,
+                OrderSide::Sell,
+                "StopLimit",
+                68000.,
+                67900.,
+            ),
+            (
+                OrderType::StopLoss,
+                OrderSide::Buy,
+                "StopLimit",
+                71000.,
+                71100.,
+            ),
+            (
+                OrderType::TakeProfit,
+                OrderSide::Sell,
+                "LimitIfTouched",
+                71000.,
+                70900.,
+            ),
+            (
+                OrderType::TakeProfit,
+                OrderSide::Buy,
+                "LimitIfTouched",
+                68000.,
+                68100.,
+            ),
+        ] {
+            let mut e = engine_mode(mode);
+            let mut o = opts("");
+            (o.kind, o.side, o.reduce_only) = (kind, side, Some(true));
+            (o.trigger_price, o.price) = (Some(trigger), Some(limit));
+            let a = command(
+                &mut e,
+                Command::PlaceOrders {
+                    command: 1,
+                    orders: vec![o],
+                },
+            );
+            let r = &writes(&a)[0];
+            assert_eq!(p(r, "ordType").as_deref(), Some(native));
+            assert_eq!(p(r, "stopPxRp"), Some(trigger.to_string()));
+            assert_eq!(p(r, "priceRp"), Some(limit.to_string()));
+            assert_eq!(p(r, "timeInForce").as_deref(), Some("GoodTillCancel"));
+            assert_eq!(p(r, "closeOnTrigger").as_deref(), Some("true"));
+            assert_eq!(p(r, "orderQtyRq").as_deref(), Some("0.01"));
+            let leg = match (hedged, side) {
+                (false, _) => "Merged",
+                (true, OrderSide::Sell) => "Long",
+                (true, OrderSide::Buy) => "Short",
+            };
+            assert_eq!(p(r, "posSide").as_deref(), Some(leg));
+            // Live, 2026-12-24: the reply names the native limit-trigger type.
+            let mut reply = ack(r, "stop-limit");
+            reply["data"]["stopPxRp"] = json!(trigger.to_string());
+            let a = respond(&mut e, r, reply);
+            assert!(done(&a).is_ok(), "{native}: {a:?}");
+            let row = e.store().order("stop-limit").unwrap();
+            assert_eq!((row.kind, row.price), (kind, trigger));
+            let resting = row.extra.as_ref().unwrap().conditional_order_price;
+            assert_eq!(resting, Some(limit));
+        }
+    }
+}
+
 #[test]
 fn index_price_is_encoded_for_standalone_and_attached_protection() {
     for kind in [OrderType::StopLoss, OrderType::TakeProfit] {
@@ -3257,10 +3329,6 @@ fn app_protective_payload_with_matching_trigger_price_places_like_price_only() {
         );
         assert_eq!(sent[0], sent[1], "{kind}");
     }
-    let mut e = engine();
-    let a = command(&mut e, app("stop_market", 68000., Some(67900.)));
-    assert!(writes(&a).is_empty());
-    assert!(done(&a).is_err());
 }
 
 fn at(e: &mut Engine<PhemexPerpetuals>, now: f64, event: Event<'_>) -> Vec<Action> {

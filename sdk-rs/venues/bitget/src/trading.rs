@@ -760,7 +760,9 @@ impl BitgetFutures {
                     .market(&o.symbol)
                     .ok_or_else(|| format!("Market {} not found", o.symbol))?;
                 if o.kind == OrderType::Conditional
-                    || (o.trigger_price.is_some() && !o.redundant_protective_trigger())
+                    || (o.trigger_price.is_some()
+                        && !o.redundant_protective_trigger()
+                        && o.stop_limit_price().is_none())
                 {
                     return Err("Bitget conditional orders are unsupported".into());
                 }
@@ -768,10 +770,12 @@ impl BitgetFutures {
                     return Err("invalid Bitget order amount".into());
                 }
                 if o.kind != OrderType::Market
-                    && !o.price.is_some_and(|v| {
-                        v.is_finite()
-                            && num::adjust(v, market.precision.price).is_finite()
-                            && num::adjust(v, market.precision.price) > 0.0
+                    && ![o.price, o.stop_trigger()].into_iter().all(|v| {
+                        v.is_some_and(|v| {
+                            v.is_finite()
+                                && num::adjust(v, market.precision.price).is_finite()
+                                && num::adjust(v, market.precision.price) > 0.0
+                        })
                     })
                 {
                     return Err("Bitget order requires a positive price".into());
@@ -792,6 +796,7 @@ impl BitgetFutures {
                             .all(|b| b.is_ascii_alphanumeric() || b".:/_-".contains(&b))
                         || !ids.insert(id)
                         || o.kind == OrderType::TrailingStopLoss
+                        || o.stop_limit_price().is_some()
                         || o.take_profit.is_some()
                         || o.stop_loss.is_some()
                         || (!standalone_stop
@@ -2518,7 +2523,8 @@ impl BitgetFutures {
         let mut p = self.classic(cx, &o.symbol)?;
         p.client_oid = Some(o.client_order_id.clone().map_or_else(|| mint(cx), Ok)?);
         p.reduce_only = (!cx.store.hedged()).then_some("YES");
-        p.trigger_price = o.price.map(|v| number(v, m.precision.price));
+        p.trigger_price = o.stop_trigger().map(|v| number(v, m.precision.price));
+        p.execute_price = o.stop_limit_price().map(|v| number(v, m.precision.price));
         p.trigger_type = Some(trigger(if o.kind == OrderType::TakeProfit {
             o.tp_trigger_type.or(o.trigger_type)
         } else {
@@ -2544,6 +2550,9 @@ impl BitgetFutures {
             p.callback_ratio = Some(num::format(ratio));
         } else {
             let (plan, size) = self.plan_size(cx, o)?;
+            if size == 0.0 && o.stop_limit_price().is_some() {
+                return Err(stop_limit_size_unknown());
+            }
             p.plan_type = Some(plan);
             p.size = (size > 0.0).then(|| num::format(size));
             p.hold_side = Some(if cx.store.hedged() {
@@ -2661,6 +2670,9 @@ impl BitgetFutures {
         }
         let m = cx.store.market(&o.symbol).ok_or("unknown market")?;
         let (_, mut size) = self.plan_size(cx, o)?;
+        if size == 0.0 && o.stop_limit_price().is_some() {
+            return Err(stop_limit_size_unknown());
+        }
         if size == 0.0 {
             size = cx
                 .store
@@ -2690,14 +2702,19 @@ impl BitgetFutures {
             .then(|| margin_text(MarginType::Isolated)),
             ..Payload::default()
         };
+        let trigger = o.stop_trigger().map(|v| number(v, m.precision.price));
+        let limit = o.stop_limit_price().map(|v| number(v, m.precision.price));
+        let execution = Some(if limit.is_some() { "limit" } else { "market" });
         if o.kind == OrderType::TakeProfit {
-            p.take_profit = o.price.map(|v| number(v, m.precision.price));
+            p.take_profit = trigger;
             p.tp_trigger_by = Some(uta_trigger(o.tp_trigger_type.or(o.trigger_type)));
-            p.tp_order_type = Some("market");
+            p.tp_order_type = execution;
+            p.tp_limit_price = limit;
         } else {
-            p.stop_loss = o.price.map(|v| number(v, m.precision.price));
+            p.stop_loss = trigger;
             p.sl_trigger_by = Some(uta_trigger(o.sl_trigger_type.or(o.trigger_type)));
-            p.sl_order_type = Some("market");
+            p.sl_order_type = execution;
+            p.sl_limit_price = limit;
         }
         Ok(diagnostic_payload(o, p))
     }
@@ -5362,6 +5379,12 @@ fn native_code<'a>(reply: Option<&'a Reply<'a>>, status: u16) -> Option<Native<'
         code: NativeCode::Int(code as i64),
         message: &reply.msg,
     })
+}
+
+/// Without a seen position Bitget's plan becomes a whole-position one, which only runs at market.
+fn stop_limit_size_unknown() -> String {
+    "Bitget’s position for this stop hasn’t loaded, so its size can’t be checked. Try again shortly."
+        .into()
 }
 
 fn strategy_leg(payload: &mut Payload, order: &Order) -> Result<(), String> {
