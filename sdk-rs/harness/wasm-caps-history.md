@@ -5835,3 +5835,14 @@ reserve and rounds up to a KiB. Every other family keeps its cap.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | bitget | 3170317 | 3170304 | 3181568 | 11251 | `494c0b23423c6e5c04706675bdeb2b1488b7f17782520d653e60993829eddb63` |
+
+## 2026-12-24 — TEAL-935 okx and paradex after the #4583/#4585 master merge (#4482)
+
+Head `790daa8359`, measured by its own CI family artifacts (run 51505165940, merge ref `235767eca7`). Both
+modules are this PR's engine and resident growth on top of master's limits; rule 17 adds the 10,240 B
+reserve and rounds up to a KiB. Every other family fits master's limits; combined is unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| okx | 2430918 | 2423808 | 2441216 | 10298 | `8584a72ee3e58ea65edc032a87b28e1caaf26f80fd14798ad0598c424578231a` |
+| paradex | 2607390 | 2607104 | 2618368 | 10978 | `097912a8d5c9dd3231f7a50789203d3ffc8fab0298fc25ec5d914d4c0ac3cef4` |
