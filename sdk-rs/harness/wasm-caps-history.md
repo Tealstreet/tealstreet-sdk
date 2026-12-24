@@ -5818,3 +5818,27 @@ the 10,240 B reserve and rounds up to a KiB. Other families are unchanged.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | paradex | 2641155 | 2607104 | 2652160 | 11005 | `b4b20844188a1142648159db440e3161dcb50667e0c334186ed8096ec498ab63` |
+
+## 2026-12-24 — Bybit ticker interest with algo store reads (#4507)
+
+Bybit streams only the tickers a host names and reads a price again before an algo uses an old one
+(TEAL-943). Merged with the incremental algo store reads (TEAL-1021, #4513) it is 727 B over its cap.
+Measured by CI at `3764c6c6f4`: Rust SDK run 51589927113, job 159453630058 (`Rust / wasm family (bybit)`);
+the web, Node and replay outputs are identical. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
+Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bybit | 3033815 | 3033088 | 3044352 | 10537 | `b0a32747cd99289f211b404690c4df859ac5c5c18a77aed70694a34ab5475a5e` |
+
+## 2026-12-24 — Hyperliquid edits of partly filled orders (#4655)
+
+A limit edit now reads what is left of the order before sizing it, and cuts the new order for a fill that
+lands during the edit (TEAL-1185). That puts the family 6,046 B over its cap. Measured by CI at
+`719907d7528` merged into `b2f2826cf05`: Rust SDK run 51620671163, job 159556597085
+(`Rust / wasm family (hyperliquid)`); the web, Node and replay outputs are identical. Rule 17 adds the
+10,240 B reserve and rounds up to a KiB. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| hyperliquid | 2691998 | 2685952 | 2702336 | 10338 | `f70254eab5de11de5df9b9c65f823af0291ec72b814bbcdceb008fd85728e52a` |
