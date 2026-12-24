@@ -5,7 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { loadNodeEngine } from '../exchanges/rust/loadNodeEngine';
 import { RustEngineExchange, setRustEngineTransport, setWasmEngineLoader } from '../exchanges/rust/rust.exchange';
 import { FrameStore } from '../store/frameStore';
-import { LogSeverity } from '../types';
+import { LogSeverity, OrderSide, OrderType } from '../types';
 import { convertFromNativeSizeToQuote, convertFromQuoteSizeToNative } from '../utils/sizing';
 import { prepareRecordedHttp } from './support/managedHttp';
 
@@ -24,6 +24,7 @@ afterEach(() => {
 // No synthetic SDK frames, store writes or live requests supply the answer.
 const setup = async (publicDataOnly = false) => {
   const requests: string[] = [];
+  const placed: Array<Record<string, unknown>> = [];
   const state = { scopedReads: 0, malformed: false };
   const config = (leverage: number) =>
     JSON.stringify([
@@ -44,7 +45,7 @@ const setup = async (publicDataOnly = false) => {
       setTimeout(handlers.onOpen, 0);
       return { send: () => {}, close: () => {} };
     },
-    request: async ({ url }) => {
+    request: async ({ url, body: sent }) => {
       requests.push(url);
       const parsed = new URL(url);
       const name = parsed.pathname.split('/').pop();
@@ -60,7 +61,7 @@ const setup = async (publicDataOnly = false) => {
                 marginAsset: 'USDT',
                 pricePrecision: 1,
                 quantityPrecision: 6,
-                contractVal: 0.000001,
+                contractVal: 0.0001,
                 minOrderSize: 0.0001,
                 maxOrderSize: 10000,
                 maxLeverage: 408,
@@ -90,6 +91,10 @@ const setup = async (publicDataOnly = false) => {
         case 'openAlgoOrders':
           body = '[]';
           break;
+        case 'batchOrders':
+          placed.push(...JSON.parse(sent!).batchOrders);
+          body = '{"code":-2019,"msg":"Margin is insufficient."}';
+          break;
         default:
           throw new Error(`Unexpected WEEX metadata fixture request: ${url}`);
       }
@@ -112,7 +117,7 @@ const setup = async (publicDataOnly = false) => {
   );
   running.push(exchange);
   await exchange.start();
-  return { exchange, requests, state };
+  return { exchange, requests, placed, state };
 };
 
 it('refreshes cached WEEX rails for a flat symbol on every metadata hook and explicit read', async () => {
@@ -136,6 +141,17 @@ it('sizes a dollar order in coin whatever contractVal the catalogue names (TEAL-
   expect(market.contractSize).toBe(1);
   expect(convertFromQuoteSizeToNative(900, market, 90_000)).toBe(0.01);
   expect(convertFromNativeSizeToQuote(0.01, market, 90_000)).toBe(900);
+});
+
+it('puts a $1,000 order on the wire as 0.0111 BTC (TEAL-1126)', async () => {
+  const { exchange, placed } = await setup();
+  const market = exchange.store.markets.find(({ symbol }) => symbol === 'BTCUSDT')!;
+  const price = 90_000;
+  const amount = convertFromQuoteSizeToNative(1000, market, price);
+  await expect(
+    exchange.placeOrder({ symbol: 'BTCUSDT', type: OrderType.Limit, side: OrderSide.Buy, amount, price }),
+  ).rejects.toThrow();
+  expect(placed).toEqual([expect.objectContaining({ symbol: 'BTCUSDT', quantity: '0.0111', price: '90000' })]);
 });
 
 it('warns on malformed WEEX metadata without replacing the last good rails', async () => {
