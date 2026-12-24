@@ -5873,3 +5873,14 @@ This raise includes, from master `e0567c26253` at 3,178,415 B:
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | bitget | 3203357 | 3200000 | 3214336 | 10979 | `83f1f85455fbbb67b896a01903d353f1a32d4e8330e475d23607412f7e43029c` |
+
+## 2026-12-24 — TEAL-1166 Bitunix part-filled entries (#4636)
+
+Measured by CI on head `29111941a9a` merged with master `824de056763`, in Rust SDK run 51661486765, job 159692363265
+(`Rust / wasm family (bitunix)`), 2,420 B over the cap; the web, Node and replay outputs are identical. Master alone
+measures 2,357,157 B, so #4636 adds 5,583 B. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other families
+are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitunix | 2362740 | 2360320 | 2373632 | 10892 | `86db7200e70d0ce4104d694504604880b21e853e04509e0fcba39f2e56e8b4d2` |
