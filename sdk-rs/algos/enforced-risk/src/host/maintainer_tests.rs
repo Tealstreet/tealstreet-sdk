@@ -928,6 +928,7 @@ fn bitrue_says_both_stops_rest_then_retries_only_the_cancel() {
     );
     assert!(!world.warnings()[0].text.contains("current stop is kept"));
     world.set_orders(vec![sized("a", 1.0, 57_000.0), sized("new", 1.0, 58_000.0)]);
+    world.advance(MOVE_RETRY_MS);
     world.pass();
     assert_eq!(world.placed().len(), 1);
     assert_eq!(world.cancelled(), vec!["a".to_owned(), "a".to_owned()]);
@@ -2384,7 +2385,7 @@ fn a_refused_cancel_of_a_late_replacement_backs_off_and_says_what_rests() {
         late_beside_old(exchange, &mut world);
         world.venue = Box::new(|_, _| fail("cancel refused"));
         let mut sent_at = Vec::new();
-        for _ in 0..700 {
+        for _ in 0..190 {
             let before = world.sent.len();
             world.pass();
             if world.sent.len() > before {
@@ -2393,13 +2394,91 @@ fn a_refused_cancel_of_a_late_replacement_backs_off_and_says_what_rests() {
             world.advance(1_000.0);
         }
         let gaps: Vec<f64> = sent_at.windows(2).map(|at| at[1] - at[0]).collect();
-        let doubling = [10.0, 20.0, 40.0, 80.0, 160.0, 180.0, 180.0].map(|s| s * 1_000.0);
+        let doubling = [2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0].map(|s| s * 1_000.0);
         assert_eq!(gaps, doubling, "{exchange} {resident}");
         assert_eq!(world.warnings(), [unneeded(56_000.0)]);
         world.clear();
         world.set_orders(vec![on(exchange, "old", 57_000.0)]);
         world.pass();
         assert!(cleared(&world), "{exchange} {resident}");
+    }
+}
+
+/// Every replacement rests, and every cancel fails with `failure`.
+fn uncancellable(world: &mut World, failure: fn() -> SendResult) {
+    let mut listing = listing_venue();
+    world.venue = Box::new(move |action, orders| match action {
+        Action::Cancel { .. } => failure(),
+        Action::ReadOrders { .. } => fail("no read"),
+        other => listing(other, orders),
+    });
+}
+
+fn unanswered() -> SendResult {
+    SendResult::Failed {
+        message: "timed out".into(),
+        may_have_taken_effect: true,
+        fields: Default::default(),
+    }
+}
+
+// TS: "is asked again after 2 s, doubling to a minute …" and "… at once when the position or its stops change"
+#[test]
+fn a_refused_cancel_of_the_old_stop_backs_off_and_ends_its_wait_on_a_change() {
+    for (exchange, resident, mut world) in replacing_worlds() {
+        uncancellable(&mut world, || fail("cancel refused"));
+        let mut sent_at = Vec::new();
+        for _ in 0..190 {
+            let before = world.cancelled().len();
+            world.pass();
+            if world.cancelled().len() > before {
+                sent_at.push(world.now);
+            }
+            world.advance(1_000.0);
+        }
+        let gaps: Vec<f64> = sent_at.windows(2).map(|at| at[1] - at[0]).collect();
+        let doubling = [2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0].map(|s| s * 1_000.0);
+        assert_eq!(gaps, doubling, "{exchange} {resident}");
+        assert_eq!(world.placed().len(), 1, "{exchange} {resident}");
+        assert_eq!(world.warnings().len(), 1, "{exchange} {resident}");
+        assert!(world.warnings()[0].text.contains("Both stops rest"));
+        world.clear();
+        world.positions = vec![long(0.5)];
+        world.pass();
+        assert_eq!(world.cancelled(), ["old"], "{exchange} {resident}");
+        world.pass();
+        assert_eq!(world.cancelled(), ["old"], "{exchange} {resident}");
+    }
+}
+
+// TS: "is sent no second cancel … before a list asked for later shows it", open and flat
+#[test]
+fn a_cancel_that_may_have_landed_waits_for_a_later_order_list() {
+    for failure in [unanswered, || {
+        fail("Order was never placed, already canceled, or filled.")
+    }] {
+        for closed in [false, true] {
+            for (exchange, resident, mut world) in replacing_worlds() {
+                let case = format!("{exchange} {resident} {closed}");
+                uncancellable(&mut world, failure);
+                world.pass();
+                let sent_at = world.now;
+                world.orders_read_at = Some(sent_at);
+                if closed {
+                    world.positions.clear();
+                    world.set_orders(vec![on(exchange, "old", 57_000.0)]);
+                }
+                settle_for(&mut world, 40);
+                assert_eq!(world.cancelled(), ["old"], "{case}");
+                let refused = matches!(failure(), SendResult::Failed { may_have_taken_effect, .. } if may_have_taken_effect);
+                assert_eq!(world.warnings().is_empty(), !refused, "{case}");
+                world.orders_read_at = Some(world.now);
+                world.advance(MOVE_RETRY_MAX_MS);
+                world.pass();
+                world.pass();
+                assert_eq!(world.cancelled(), ["old", "old"], "{case}");
+            }
+        }
     }
 }
 
