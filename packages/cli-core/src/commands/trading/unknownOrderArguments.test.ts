@@ -254,6 +254,19 @@ describe('unknown order arguments', () => {
     },
   );
 
+  // TEAL-566's limit form: the market right after the size, as the market and best paths take it.
+  it.each([
+    ['buy $500 SOLUSDT at 75800', {}],
+    ['buy $500 SOLUSDT at 75800 po', { timeInForce: 'PostOnly' }],
+    ['buy $500 SOLUSDT at 75800 po stop 75700', { timeInForce: 'PostOnly', stopLoss: 75700 }],
+  ])('places %s on the named market', async (command, extra) => {
+    const { run, placedOrders } = fixture();
+    expect((await run(command)).success).toBe(true);
+    expect(placedOrders()).toEqual([
+      expect.objectContaining({ symbol: 'SOLUSDT', type: OrderType.Limit, price: 75800, ...extra }),
+    ]);
+  });
+
   it('explains tp= without placing an unprotected entry', async () => {
     const { run, write } = fixture();
     const result = await run('buy $500 at 75800 tp=76100');
@@ -270,7 +283,7 @@ describe('unknown order arguments', () => {
     'stop 75700 123',
     'at 75800 123',
     'best at 75800',
-    'SOLUSDT at 75800',
+    'SOLUSDT at 75800 BTCUSDT',
     'at 75800 stop 75700 stop 75600',
     'tp 76100 tp 76200',
   ])('refuses malformed or unconsumed entry arguments: %s', async (tail) => {

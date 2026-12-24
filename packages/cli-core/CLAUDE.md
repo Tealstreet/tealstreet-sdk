@@ -386,11 +386,20 @@ router Worker's DO runs it at admission (REALTIME_EVENTS_v1 §13.5, TEAL-656), s
 - **Its runtime imports are import-free modules only** (`order/orderTokens.ts`,
   `commands/parseArgs.ts`, `preprocess/tokenize.ts`), held by
   `orderCommandPurity.test.ts`. Do not import safe-cex, script-api-core or the
-  registry there; the Worker bundle is about 11 KB.
+  registry there. `orderCommandAllowlist.workerBudget.test.ts` bundles it as the Worker does
+  (esbuild, neutral platform), holds it under 16 KB (about 9 KB today), runs every TEAL-566
+  example (`teal566Examples.ts`) through the bundle under the Worker's CPU limit, and fails on
+  any UI phrase in it. A refusal is `{ reason, segment, token? }`: hosts word it.
 - **The token grammar has one home, `orderTokens.ts`.** `parseSizeAndConvertIfUsd`,
   `processPrice`, the non-symbol filter, `CloseCommand`'s size detector and selectors,
   `BaseBuySellCommand`'s modifiers and the preprocessor's price anchors all read it.
   Change a size, price, modifier or close selector there, and both sides follow.
+- **`parseOrderSize` is the one size parser**: it types `$N`, `N$`, `N%`, `N%bal` and `N%pos`,
+  refuses a bare number as `plainSize`, converts nothing and returns no text; the CLI words its
+  errors in `parseSizeAndConvertIfUsd`. **`buySellSymbolSlots` is the one rule for where a
+  size-first buy/sell names its market** (any slot after the size but a modifier or its price,
+  so `buy $100 X at 5` and `buy $100 at 5 X` are the same order); all three CLI paths and the
+  classifier read it.
 - **Argument placement mirrors `BaseBuySellCommand` and `CloseCommand`**, with the
   symbol taken as written (the resident resolves it). `orderCommandAllowlist.cliParity.test.ts`
   drives generated commands through `preprocessCommand` + `executeCommand` and
