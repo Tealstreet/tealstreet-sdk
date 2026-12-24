@@ -5933,3 +5933,14 @@ identical. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. #4620 is no
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | bitget | 3230329 | 3227648 | 3240960 | 10631 | `94b0481c22050112cb0cf3fd6151f3f524d15985080c6c1c38fb1146830d3798` |
+
+## 2026-12-24 — Combined cap with whole-position stops and newer master (#4652)
+
+With the master commits that landed after the last measurement, the combined build is 257 B over the cap this PR
+set. Measured by CI at `c2ebd4cc23`: Rust SDK run 51675338264, jobs 159738659256 (`Rust / combined consumers`) and
+159738659261 (`Rust / replay combined consumers`); all outputs are identical. Rule 17 adds the 10,240 B reserve and
+rounds up to a KiB. #4620 is not included.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | 20098305 | 20098048 | 20109312 | 11007 | `78be08d27867d576dad87121dd63c7ef4a2ea07bd92437bcd028f917ed82b8aa` |
