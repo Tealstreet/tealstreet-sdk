@@ -528,3 +528,10 @@ Missing, null, blank, malformed and non-finite monetary strings remain absent;
 a reported zero remains zero. Non-financial order fields, query scope, paging
 and write behavior are unchanged. Adding these fields does not promote the
 orders axis from unmeasured: an independent financial check is still required.
+
+## Hedge leg on order rows (TEAL-487)
+
+OKX documents `reduceOnly` for net mode only, and ignores it in long/short mode. Every ordinary
+and algo row therefore carries its own `posSide` as `Order.positionSide`: `long` or `short` only,
+so `net` and rows without one leave it unset. Contract and
+frame bits: `sdk-rs/venues/binance/README.md` "Hedge leg on order rows".

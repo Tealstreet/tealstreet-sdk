@@ -16,5 +16,6 @@ workspace = true
 
 [dev-dependencies]
 alloy-dyn-abi.workspace = true
+safe-cex-enforced-risk = { path = "../../algos/enforced-risk" }
 safe-cex-engine = { workspace = true, features = ["test-support"] }
 safe-cex-venues = { path = "../../registry", default-features = false, features = ["asterdex"] }

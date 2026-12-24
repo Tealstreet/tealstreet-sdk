@@ -3,6 +3,8 @@
 //! https://github.com/asterdex/api-docs/blob/master/V3(Recommended)/EN/aster-finance-futures-api-v3.md
 use safe_cex_engine::model::{OrderStatus, PositionSide};
 use safe_cex_engine::{Action, Engine, Event, HttpRequest, Notice, Response, SocketId, TimerId};
+#[path = "../../../algos/enforced-risk/tests/support/hedge_closer.rs"]
+mod hedge_closer;
 mod support;
 use safe_cex_venue_asterdex::AsterDex;
 use serde_json::{Value, json};
@@ -3004,5 +3006,65 @@ fn an_uncarried_market_leaves_the_carried_ones_covered_and_an_unnamed_one_does_n
         h.reply("/openOrders", &format!("[{COVER_LIMIT},{other}]"));
         assert_eq!(covered(&mut h), proves, "{symbol}");
         assert!(h.engine.store().order("200").is_some());
+    }
+}
+
+/// Native side, `positionSide`, and the leg the row must name (TEAL-487).
+const LEG_CASES: [(&str, Option<&str>, Option<PositionSide>); 5] = [
+    ("SELL", Some("LONG"), Some(PositionSide::Long)),
+    ("BUY", Some("SHORT"), Some(PositionSide::Short)),
+    ("SELL", Some("BOTH"), None),
+    ("SELL", Some("SIDEWAYS"), None),
+    ("SELL", None, None),
+];
+fn named_leg(h: &H, id: &str) -> Option<PositionSide> {
+    let order = h.engine.store().order(id).unwrap_or_else(|| panic!("{id}"));
+    order.extra.as_ref().and_then(|extra| extra.position_side)
+}
+
+#[test]
+fn a_hedge_closer_names_its_leg_and_does_not_block_the_other_legs_stop() {
+    let price = |side: &str| if side == "SELL" { "60500" } else { "59500" };
+    let mut listed = Vec::new();
+    for (i, (side, leg, _)) in LEG_CASES.into_iter().enumerate() {
+        for (id, kind, limit, trigger) in [
+            (700 + i, "LIMIT", price(side), "0"),
+            (720 + i, "STOP_MARKET", "0", "58000"),
+        ] {
+            let mut row = json!({"orderId":id,"symbol":"BTCUSDT","type":kind,"side":side,"price":limit,"stopPrice":trigger,"origQty":"0.05","executedQty":"0","reduceOnly":false,"closePosition":false,"workingType":"MARK_PRICE","timeInForce":"GTC","status":"NEW"});
+            if let Some(leg) = leg {
+                row["positionSide"] = leg.into();
+            }
+            listed.push(row);
+        }
+    }
+    let mut h = H::pending_mode_with_orders(&Value::from(listed).to_string());
+    h.reply("/positionSide/dual", r#"{"dualSidePosition":true}"#);
+    for (i, (side, leg, _)) in LEG_CASES.into_iter().enumerate() {
+        for (id, kind, limit, trigger) in [
+            (740 + i, "LIMIT", price(side), "0"),
+            (760 + i, "STOP_MARKET", "0", "58000"),
+        ] {
+            let mut row = json!({"i":id,"s":"BTCUSDT","S":side,"o":kind,"ot":kind,"x":"NEW","X":"NEW","p":limit,"sp":trigger,"q":"0.05","z":"0","l":"0","L":"0","ap":"0","t":0,"R":false,"cp":false,"f":"GTC","c":"closer","wt":"MARK_PRICE"});
+            if let Some(leg) = leg {
+                row["ps"] = leg.into();
+            }
+            h.ws(json!({"e":"ORDER_TRADE_UPDATE","E":1700000000500_u64,"T":1700000000500_u64,"o":row}));
+        }
+    }
+    for (i, (_, _, expected)) in LEG_CASES.into_iter().enumerate() {
+        for base in [700, 720, 740, 760] {
+            assert_eq!(
+                named_leg(&h, &(base + i).to_string()),
+                expected,
+                "{base}+{i}"
+            );
+        }
+    }
+    for id in ["700", "740"] {
+        hedge_closer::assert_leg_unblocks_the_other_stop(h.engine.store(), id, PositionSide::Long);
+    }
+    for id in ["701", "741"] {
+        hedge_closer::assert_leg_unblocks_the_other_stop(h.engine.store(), id, PositionSide::Short);
     }
 }
