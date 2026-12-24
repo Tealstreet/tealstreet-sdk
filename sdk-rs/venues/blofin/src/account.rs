@@ -89,6 +89,20 @@ pub struct Source {
     /// is never read-back proof, as master stored none there (TEAL-755).
     pub carried: [bool; 2],
 }
+impl Source {
+    /// Drops the leg of `kind` from a row that no longer has it.
+    pub(crate) fn clear_leg(&mut self, kind: OrderType) {
+        if kind == OrderType::TakeProfit {
+            (self.tp, self.tp_order_price) = (0.0, 0.0);
+            self.tp_type.clear();
+            self.carried[0] = false;
+        } else {
+            (self.sl, self.sl_order_price) = (0.0, 0.0);
+            self.sl_type.clear();
+            self.carried[1] = false;
+        }
+    }
+}
 // BloFin reports cumulative quantities/value, not individual execution IDs.
 // Keep early observations until the first complete REST census proves a prefix.
 struct Execution {
@@ -2315,6 +2329,19 @@ impl Blofin {
                         }
                         let mut source = Self::source(&row);
                         self.keep_omitted_sources(&mut orders, &mut source);
+                        // A frame sent before a leg's proven removal still shows it: the
+                        // ended row stays ended, and the kept leg does not name it (TEAL-868).
+                        for order in &orders {
+                            if !row.tpsl_id.is_empty()
+                                && order.status == OrderStatus::Open
+                                && cx.store.order(&order.id).is_some_and(|ended| {
+                                    ended.status == OrderStatus::Canceled
+                                        && near(order.price, ended.price)
+                                })
+                            {
+                                source.clear_leg(order.kind);
+                            }
+                        }
                         // A row sent before a proven edit keeps no price, size or source;
                         // only its fill progress, which never runs backwards, is taken.
                         if orders.iter().any(|order| {
