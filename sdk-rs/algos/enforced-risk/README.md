@@ -132,6 +132,9 @@ An add that needs a resting entry's attached stop moved is refused where no pass
 order would be out before its stop could follow. `venues::attached_stop_held_by` is script-api-core's `attachedStopHeldBy`, which
 carries each venue's reason; the `venues` and `web.attachedStopVenues` parity families fail if a copy differs.
 
+A move the venue accepted and that never shows is told as well (TEAL-1080): 15 s after the side's stop is first seen past the auto
+price with nothing left to send (`Event::CheckPastLossAfter`), it warns `auto_stop_past` and retries like a failed move.
+
 A resting entry's stop never holds up the position's own (TEAL-1076). `AutoStopState::is_resting_entry_stop` is the one test
 for such a row, not `parent_id`: KuCoin lists it as `<entry>__stop_loss` with the entry's client id, Hyperliquid as a sized stop
 with our tag that names no entry, so every own sized stop there counts while an own entry rests. The entry counts while it is

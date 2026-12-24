@@ -394,6 +394,7 @@ enum Timer {
     Debounce,
     Recheck(String),
     Retry(String),
+    PastLoss(String),
     /// The exchange's answer to a positions read.
     Answer(SideAsk, SidePosition),
     /// The oracle read the frozen record now.
@@ -698,7 +699,7 @@ impl Replay {
             self.now = due;
             match timer {
                 Timer::Debounce => self.round(),
-                Timer::Recheck(_) | Timer::Retry(_) => self.schedule(),
+                Timer::Recheck(_) | Timer::Retry(_) | Timer::PastLoss(_) => self.schedule(),
                 Timer::Answer(ask, answer) => {
                     if self.state.note_side_answer(ACCOUNT, &ask, answer) {
                         self.schedule();
@@ -827,6 +828,12 @@ impl Replay {
                 Event::CancelRetry { k } => self
                     .timers
                     .retain(|(_, _, timer)| *timer != Timer::Retry(k.clone())),
+                Event::CheckPastLossAfter { k, delay_ms } => {
+                    self.add_timer(self.now + delay_ms, Timer::PastLoss(k));
+                }
+                Event::CancelPastLossCheck { k } => self
+                    .timers
+                    .retain(|(_, _, timer)| *timer != Timer::PastLoss(k.clone())),
                 Event::CancelRecheck { k } => self
                     .timers
                     .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone())),
