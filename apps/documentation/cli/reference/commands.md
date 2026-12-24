@@ -65,6 +65,12 @@ position they close, so the command is refused before anything is sent ("A
 stop-loss or take-profit can't be attached to a reduce-only order. Place it as
 its own order."). Place the stop separately with the `stop` command.
 
+On Paradex, a limit order that may rest cannot carry `stop` or `tp`: the exchange
+has no way to tie them to an order that has not filled, so the entry would fill
+without its stop. The whole command is refused before anything is sent, `best`
+and `po` orders included. Place the stop once the entry fills, or use a market
+order, which can still carry both.
+
 **`at` is required for a limit order.** `buy 100$ 50000` is not a limit — there
 is nothing for the price to attach to, so it would be a market order with a
 stray number. Any leftover bare number is rejected with "did you mean

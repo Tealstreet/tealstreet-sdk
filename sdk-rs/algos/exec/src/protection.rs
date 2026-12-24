@@ -664,19 +664,28 @@ impl Target {
         }
     }
     /// What protects the position after a refused or unanswered move, read from the order list.
-    fn refused(&self, cx: &AlgoCx, edited: bool, error: Value) -> Value {
+    fn refused(&self, cx: &AlgoCx, edited: Option<&str>, error: Value) -> Value {
         let price = self.price;
-        let left = self.stops(cx);
+        let mut left = self.stops(cx);
+        let lost = error["protection"] == "unprotected";
+        if lost {
+            // The order list can trail the engine, which knows the edited stop is gone.
+            left.retain(|o| Some(o.id.as_str()) != edited);
+        }
         let restored = error["protection"] == "restored";
-        let definite =
-            restored || matches!(error["outcome"].as_str(), Some("notSent" | "rejected"));
-        let summary = if error["protection"] == "unprotected" && left.is_empty() {
+        let definite = restored || definitely_refused(&error);
+        let summary = if lost && left.is_empty() {
             "position unprotected; no stop is in place".into()
+        } else if lost {
+            let now = listed_now(&left);
+            format!(
+                "your old stop was lost, and the one at {price} is not in place. {now}. Check your open orders"
+            )
         } else if !definite {
             let now = listed_now(&left);
             format!("moving the stop to {price} was not confirmed. {now}. Check your open orders")
         } else if left.is_empty() {
-            let now = if edited {
+            let now = if edited.is_some() {
                 NO_STOP_LISTED
             } else {
                 "The position has no stop loss"
@@ -699,6 +708,9 @@ impl Target {
         error["message"] = json!(format!("{symbol}: {summary}: {why}"));
         error
     }
+}
+fn definitely_refused(error: &Value) -> bool {
+    matches!(error["outcome"].as_str(), Some("notSent" | "rejected"))
 }
 const NO_STOP_LISTED: &str = "No stop is listed, so the position may be unprotected";
 fn listed_now(stops: &[Row]) -> String {
@@ -771,11 +783,16 @@ pub(crate) async fn move_stop(
         let command = command.map_err(|message| json!({"message":message,"outcome":"notSent"}))?;
         if let Err(error) = send(cx, command).await {
             if stop {
-                return Err(target.refused(cx, edited.is_some(), error));
+                return Err(target.refused(cx, edited.map(|o| o.id.as_str()), error));
             }
             let kept = kept_stops(&target.stops(cx));
+            let ended = if definitely_refused(&error) {
+                "refused"
+            } else {
+                "not confirmed"
+            };
             let summary = format!(
-                "break-even is beyond the market, and the take profit at {price} was not confirmed. {kept}"
+                "break-even is beyond the market, and the take profit at {price} was {ended}. {kept}"
             );
             return Err(target.explained(error, &summary));
         }

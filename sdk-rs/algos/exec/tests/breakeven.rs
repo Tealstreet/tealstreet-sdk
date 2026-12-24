@@ -33,6 +33,8 @@ struct Venue {
     events: RefCell<Vec<(String, Value)>>,
     next: Cell<u32>,
     had_stop: bool,
+    /// The side that closes the position `be` protects.
+    closes: OrderSide,
     /// The exchange holds one whole-position stop: a second placement is a test failure.
     one_whole_stop: bool,
 }
@@ -138,6 +140,7 @@ impl Venue {
             events: RefCell::default(),
             next: Cell::new(0),
             had_stop: false,
+            closes: OrderSide::Sell,
             one_whole_stop: name != "bingx",
         };
         venue.had_stop = venue.has_stop();
@@ -149,6 +152,13 @@ impl Venue {
         venue.store.borrow_mut().positions[0].entry_price = 52_000.;
         venue
     }
+    fn short(name: &str, entry_price: f64, orders: Vec<Order>) -> Self {
+        let mut venue = Self::new(name, orders);
+        venue.store.borrow_mut().positions = vec![position(PositionSide::Short, entry_price)];
+        venue.closes = OrderSide::Buy;
+        venue.had_stop = venue.has_stop();
+        venue
+    }
     fn answers(self, answers: impl IntoIterator<Item = Answer>) -> Self {
         self.script.borrow_mut().extend(answers);
         self
@@ -157,11 +167,9 @@ impl Venue {
         self.answers([Answer::Fail(error)])
     }
     fn has_stop(&self) -> bool {
-        self.store
-            .borrow()
-            .orders
-            .iter()
-            .any(|o| o.kind == OrderType::StopLoss && o.side == OrderSide::Sell)
+        self.store.borrow().orders.iter().any(|o| {
+            o.symbol == "BTCUSDT" && o.kind == OrderType::StopLoss && o.side == self.closes
+        })
     }
     fn check(&self) {
         assert!(
@@ -452,6 +460,40 @@ async fn the_engine_failing_to_put_the_stop_back_is_said_plainly() {
     .await;
 }
 
+/// The engine says the edited stop is gone while the order list still shows stops.
+#[tokio::test(start_paused = true)]
+async fn a_lost_stop_is_never_called_unchanged_whatever_is_still_listed() {
+    local(async {
+        for outcome in [Outcome::Rejected, Outcome::Unknown] {
+            let lost = || protection(outcome, Protection::Unprotected);
+            // A smaller stop is left; the edited one is only listed because the list trails.
+            let old = vec![stop("sl", 47_000., 0.), stop("small", 48_000., 0.01)];
+            let run = Run::start(Venue::new("okx", old).fails(lost()), "be");
+            let (message, _) = run.error().await;
+            assert!(
+                message.contains(
+                    "your old stop was lost, and the one at 50000 is not in place. \
+                     Stops listed now: 48000 (small). Check your open orders"
+                ),
+                "{message}"
+            );
+            assert!(!message.contains("unchanged"), "{message}");
+            assert!(!message.contains("(sl)"), "{message}");
+            assert_eq!(run.venue.sent(), ["edit sl 50000"]);
+
+            let old = vec![stop("sl", 47_000., 0.)];
+            let run = Run::start(Venue::new("okx", old).fails(lost()), "be");
+            let (message, _) = run.error().await;
+            assert!(
+                message.contains("position unprotected; no stop is in place"),
+                "{message}"
+            );
+            assert!(!message.contains("(sl)"), "{message}");
+        }
+    })
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_old_stops_go_only_once_the_new_one_is_listed() {
     local(async {
@@ -585,13 +627,14 @@ async fn beyond_the_market_a_take_profit_is_placed_and_every_stop_stays() {
         let run = Run::start(Venue::underwater(vec![]), "be");
         assert!(run.ok().await.contains("The position has no stop loss"));
 
-        for (outcome, ended) in [
-            (Outcome::Rejected, "rejected"),
-            (Outcome::Unknown, "unknown"),
+        for (outcome, ended, says) in [
+            (Outcome::Rejected, "rejected", "at 52000 was refused"),
+            (Outcome::Unknown, "unknown", "at 52000 was not confirmed"),
         ] {
             let venue = Venue::underwater(vec![stop("sl", 47_000., 0.)]);
             let run = Run::start(venue.fails(refusal(outcome)), "be");
             let (message, outcome) = run.error().await;
+            assert!(message.contains(says), "{message}");
             assert!(message.contains("Your stop stays at 47000"), "{message}");
             assert_eq!(outcome, ended);
             assert_eq!(run.venue.rows(), [row("sl", 47_000.)]);
@@ -647,15 +690,16 @@ async fn only_the_protected_side_and_market_are_touched() {
         );
 
         // Short from 52000: its stop is a buy, and the long side's sell stop stays.
-        let venue = Venue::new(
+        let venue = Venue::short(
             "okx",
+            52_000.,
             vec![
                 stop("long", 47_000., 0.),
                 order("short", OrderSide::Buy, 53_000., 0.),
                 other,
             ],
         );
-        venue.store.borrow_mut().positions = vec![position(PositionSide::Short, 52_000.)];
+        assert!(venue.had_stop);
         let run = Run::start(venue, "be");
         run.ok().await;
         assert_eq!(run.venue.sent(), ["edit short 52000"]);

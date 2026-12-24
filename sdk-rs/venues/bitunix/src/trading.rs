@@ -60,6 +60,9 @@ fn unknown_inventory_row(
 struct Payload {
     #[serde(skip)]
     closing_side: Option<OrderSide>,
+    /// Its other leg comes from an order not proven to be the position's own.
+    #[serde(skip)]
+    copies_unproven: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     symbol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -383,6 +386,25 @@ fn text<T: Serialize>(v: &T) -> String {
 }
 fn empty_list() -> &'static serde_json::value::RawValue {
     serde_json::from_str("[]").expect("literal empty array")
+}
+/// A history page's `total` and rows, through the shared list and order-row decoders; one
+/// unreadable row proves nothing.
+pub(crate) fn history_rows(data: &str) -> Option<(f64, Vec<crate::wire::OrderRow<'_>>)> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct History<'a> {
+        #[serde(default)]
+        total: crate::wire::Num,
+        #[serde(borrow, alias = "tradeList")]
+        order_list: &'a serde_json::value::RawValue,
+    }
+    let history = serde_json::from_str::<History<'_>>(data).ok()?;
+    let rows = ack_rows(history.order_list).ok()?;
+    let rows: Option<Vec<_>> = rows
+        .iter()
+        .map(|raw| serde_json::from_str(raw.get()).ok())
+        .collect();
+    Some((history.total.0, rows?))
 }
 fn ack_rows(
     raw: &serde_json::value::RawValue,
@@ -973,18 +995,20 @@ impl BitunixFutures {
                 }
             }
             if full {
+                let proven = self.account.native.values().any(|n| {
+                    n.full_position && n.untyped_size.is_none() && n.position_id == position_id
+                });
                 for row in cx.store.orders().iter().filter(|r| {
                     r.symbol == o.symbol && r.status == OrderStatus::Open && r.kind != o.kind
                 }) {
-                    if self
-                        .account
-                        .native
-                        .get(&row.id)
-                        // Only the position's own full leg pairs; a partial stop keeps its size.
-                        .is_some_and(|n| {
-                            !n.attached && n.full_position && n.position_id == position_id
-                        })
-                    {
+                    // Only the position's own full leg pairs; a partial stop keeps its size.
+                    if let Some(n) = self.account.native.get(&row.id).filter(|n| {
+                        !n.attached
+                            && n.full_position
+                            && n.position_id == position_id
+                            && (n.untyped_size.is_none() || !proven)
+                    }) {
+                        p.copies_unproven |= n.untyped_size.is_some();
                         if row.kind == OrderType::StopLoss {
                             p.sl_price = Some(num::format(row.price));
                             p.sl_stop_type = Some(stop(row.trigger_type));
@@ -1088,6 +1112,20 @@ impl BitunixFutures {
                     } else {
                         plan.push((path, p));
                     }
+                }
+            }
+            // A sized order's leg must not become whole; with both legs requested, none is copied.
+            for (_, p) in plan.iter().filter(|(_, p)| p.copies_unproven) {
+                let asked = |kind| {
+                    orders.iter().any(|o| {
+                        o.kind == kind
+                            && o.amount == 0.0
+                            && Some(o.side) == p.closing_side
+                            && Some(&o.symbol) == p.symbol.as_ref()
+                    })
+                };
+                if !asked(OrderType::StopLoss) || !asked(OrderType::TakeProfit) {
+                    return Err(unproven_whole(p.symbol.as_deref().unwrap_or_default()));
                 }
             }
             let mut job = Job::default();
@@ -1412,6 +1450,14 @@ impl BitunixFutures {
         cx: &Cx<'_, Pending>,
         kept: &Order,
     ) -> Result<(&'static str, Payload), String> {
+        if self
+            .account
+            .native
+            .get(&kept.id)
+            .is_some_and(|n| n.untyped_size.is_some())
+        {
+            return Err(unproven_whole(&kept.symbol));
+        }
         let o = PlaceOrderOpts {
             symbol: kept.symbol.clone(),
             kind: kept.kind,
@@ -1525,7 +1571,9 @@ impl BitunixFutures {
         } else {
             None
         };
-        let full = n.full_position || o.amount == 0.0;
+        // The position endpoint names no order, so an unproven one is edited by its own ID and
+        // size: exact for both kinds, and a whole one stays whole (live 2026-12-23).
+        let full = n.untyped_size.is_none() && (n.full_position || o.amount == 0.0);
         // A LIMIT-executed TP/SL rests its limit at the old trigger: moving the trigger alone
         // would leave a stop that fires and then rests unfilled.
         if let Some(leg) = leg
@@ -1543,7 +1591,7 @@ impl BitunixFutures {
                 if leg == "tp" { "take profit" } else { "stop" }
             ));
         }
-        if (attached || full) && amount.is_some() {
+        if (attached || full || n.untyped_size.is_some()) && amount.is_some() {
             return Err(
                 "Bitunix full-position or attached TP/SL quantity cannot be amended".into(),
             );
@@ -1617,7 +1665,8 @@ impl BitunixFutures {
                                 amount.unwrap_or(row.amount)
                             } else {
                                 row.amount
-                            },
+                            }
+                            .max(meta.untyped_size.unwrap_or(0.0)),
                             m.precision.amount,
                         ),
                         "TP/SL quantity",
@@ -3155,23 +3204,10 @@ impl BitunixFutures {
         else {
             return;
         };
-        // Rows reuse the shared list and order-row decoders; one unreadable row proves nothing.
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct History<'a> {
-            #[serde(borrow)]
-            order_list: &'a serde_json::value::RawValue,
-        }
-        let rows: Option<Vec<_>> = error::response_data(&response, false)
+        let rows = error::response_data(&response, false)
             .ok()
-            .and_then(|data| serde_json::from_str::<History<'_>>(data).ok())
-            .and_then(|history| ack_rows(history.order_list).ok())
-            .and_then(|rows| {
-                rows.iter()
-                    .map(|raw| serde_json::from_str::<crate::wire::OrderRow<'_>>(raw.get()).ok())
-                    .collect()
-            });
-        let canceled = rows.is_some_and(|rows| {
+            .and_then(history_rows);
+        let canceled = rows.is_some_and(|(_, rows)| {
             let mut rows = rows.iter().filter(|row| row.order_id == order_id.as_str());
             rows.next()
                 .is_some_and(|row| row.symbol == symbol.as_str() && row.order_status == "CANCELED")
@@ -4217,6 +4253,13 @@ fn kept_legs(store: &safe_cex_engine::Store, entry: &str) -> Vec<String> {
         .into_iter()
         .filter(|id| kept_leg_entry(store, id) == Some(entry))
         .collect()
+}
+/// Why a write that would place an unproven TP/SL's leg again is refused unsent. An edit's own
+/// push names the order's type, so moving a leg settles it.
+fn unproven_whole(symbol: &str) -> String {
+    format!(
+        "Bitunix doesn’t say whether your {symbol} TP/SL covers the whole position, so nothing was changed. Move its stop or take profit and try again, or cancel both."
+    )
 }
 /// Why a cancel of `id` with no row or routable kept copy is refused unsent.
 fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
