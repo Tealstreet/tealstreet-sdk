@@ -5960,3 +5960,25 @@ Master's #4659 raised Bitget, Bitunix, BloFin, Coinbase, KuCoin Spot and WOO on 
 takes the higher of master's cap and #4651's cap for each family: #4651's for BloFin, master's for the other five.
 Families only one side changed keep that side's cap. CI on this merge measures the combined sizes; a family that
 comes out over its cap is raised under rule 17.
+
+## 2026-12-24 — ten families and the combined module for hosted break-even (#4651)
+
+Merged with master `b33f0ae1e6`, ten families and the combined module are over their caps. Master alone was
+already over on the combined module, at 20082958 B, since #4659; #4651 adds 7315 B to it. Measured by CI at
+`f2cbf20a2b` in the jobs linked below. The two master merges after it change no wasm input. "Cap before" is
+master's cap. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. The other 18 families fit and are
+unchanged. CI kept no combined module, so that row has no hash.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| apexomni | [2425271](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859350) | 2419712 | 2436096 | 10825 | `a3c3be42f1f787ba886490b42d7263dc70920e5d29d4c09894225de5158d6128` |
+| bitrue | [2226316](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859310) | 2221056 | 2237440 | 11124 | `22b32350b574fb5576e0c81ea907c946c52e53449f9b305d165a0e79a3401bca` |
+| bybit | [3048803](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859345) | 3044352 | 3059712 | 10909 | `c817399612664de7fba2cb23b37cdf3e54022ece241fcec1e31b3b7c2ade0878` |
+| cryptocom | [2126853](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859655) | 2121728 | 2138112 | 11259 | `a69b5a571eb37287c860076a0f6777fbfafa338c61a23e8a40f66ac33c06b760` |
+| derive | [2265216](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859530) | 2259968 | 2276352 | 11136 | `f0cb006f8c4d802937bc7c08dbe1d03735d1f5d7dd66b730ff04ff504e0ca66f` |
+| hyperliquid | [2708190](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859483) | 2702336 | 2718720 | 10530 | `5560ed07f95f1fd8d9fe6061bb50925d95aeb3b2b89b9c449b551410045b29c6` |
+| mexc | [2263537](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859823) | 2257920 | 2274304 | 10767 | `945401fe0854924899c5525cd5e7629cb8f51534f4123098c15099d03e8fd8e7` |
+| orderly | [2060994](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859552) | 2056192 | 2071552 | 10558 | `fa07716d2b4c449c6e2ad237378593e4fc2c433ca1ba1556ca6dfe3d3c402d74` |
+| polymarket | [1930888](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859563) | 1926144 | 1941504 | 10616 | `3f068abb335a4a2bcc99000784961e6824af9cf488eb3f6d19dfad289c237478` |
+| txflow | [2450103](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859536) | 2447360 | 2460672 | 10569 | `c298d32316fcb5e661051b39cac67a710f2687ec522122247c8d57489d52f831` |
+| combined | [20090273](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859116) | 20078592 | 20101120 | 10847 | n/a |
