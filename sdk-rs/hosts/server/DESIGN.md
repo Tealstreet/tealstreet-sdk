@@ -2082,7 +2082,12 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     its take-profit, so the trader's stop price is lost and the new one can be looser. A quantity
     `TP_SL` stays beside it, and unproven provenance blocks the placement. If that re-post is
     refused, the adapter re-posts the cancelled pair at its own prices once, warns
-    `orders.replaced`, and still fails the command. If the put-back (or the surviving stop a
+    `orders.replaced` naming the legs it put back, and still fails the command as `rejected`
+    with no partial ids: the side is as it was, so Auto SL takes its refusal backoff rather
+    than the unconfirmed hold (`an_orderly_rebuild_refused_and_put_back_backs_off_across_rounds`).
+    Its answer names the pair's root algo id, not the stop leg's; a `Standalone` leg under that
+    root is the resident's (`Unresolved::names`;
+    `orderly_knows_its_stop_leg_under_the_root_id_its_answer_named`). If the put-back (or the surviving stop a
     take-profit cancel re-posts) fails too, it raises `child_leg.failed` at error level, and the
     notice and the command's error name every leg lost, the trader's take-profit included. An Unknown outcome is never resent or put back: it
     warns to check open orders instead.
