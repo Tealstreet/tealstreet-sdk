@@ -15,6 +15,7 @@ import {
   acknowledgeSend,
   applyVenueRead,
   NO_RESERVATIONS,
+  openFillJournal,
   recordFill,
   releaseNotSent,
   reserveSend,
@@ -83,7 +84,15 @@ export const trackCliExchange = (account: string, exchange: ExchangeLike): void 
 /** Admission: reserve every row in the same synchronous step as the decision. */
 export const reserveCliSends = (account: string, exchange: ExchangeLike, rows: readonly NewReservation[]): void => {
   let next = cliLedgerOf(account);
-  for (const row of rows) next = reserveSend(next, row);
+  const at = now();
+  for (const row of rows) {
+    next = reserveSend(next, row);
+    // a position frame can beat the fill event: the journal starts from the position before the send (TEAL-1150)
+    const market = marketOf(exchange, row.symbol);
+    const loaded = market && exchange.store?.loaded?.positions === true;
+    const position = loaded ? legPositions(exchange.store?.positions ?? [], row.symbol, market).legs[row.leg] : null;
+    next = openFillJournal(next, { account, symbol: row.symbol, leg: row.leg, position, at });
+  }
   writeCliLedger(account, next);
   exchanges.set(account, exchange as ReadableExchange);
   for (const row of rows) flights.set(row.sendId, { account, symbol: row.symbol, answered: false });

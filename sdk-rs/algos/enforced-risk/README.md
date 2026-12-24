@@ -40,6 +40,13 @@ regressions cover admissions and the stranding refusals that must remain.
 The maintenance pass keeps a standing stop up to 5 bps closer to the market
 than the target. Clamped targets and pre-entry tightening use tick equality.
 
+## Known gap: an order counted twice (TEAL-1150)
+
+`tests/order_counted_twice.rs` pins two over-counts, each putting the stop too near. `read_store_book` reserves
+resting rows on a new ledger every pass, so a part-filled entry's filled lots count beside the position until it is
+done. `reservations.rs` lacks the TypeScript ledger's late claim of fills by order id; `parity/reservationFamilies.ts`
+drops the fields it has not ported.
+
 ## Parity: the TypeScript is the oracle
 
 Until the TypeScript is deleted, every output must match it exactly: floats bit

@@ -1166,9 +1166,20 @@ were bounded by the independent venue walk before refreshing the digests.
     position (round 12, review A, CodeRabbit), so while one is held any move
     its way may be that close's alone: nothing that could explain it is
     absorbed until rule 1, 4 or 5 releases the close, and a release or Clear
-    of it blinds a leg that cannot resync. More than 14 unabsorbed fills on a
-    leg absorb nothing until a venue read. Hosts call it on every frame while
+    of it blinds a leg that cannot resync. Past 14 unabsorbed fills on
+    a leg subsets are not enumerated: a fill is absorbed only where every fill its way explains
+    the move and all the others with every unheard fill fall short of it. Hosts call it on every frame while
     the trade holds a send or a journal.
+  - **Arrivals come in any order (TEAL-1150).** A fill keeps its venue `orderId`. Heard before the
+    answer names its order, it counts beside the send, and `acknowledgeSend` (or `reserveAmend`, from the
+    row's id) claims it once that exact id is bound, on the same leg and side; never by size, price or
+    time. A venue read keeps such fills as `landedFills` while an answer is pending. Hosts call
+    `openFillJournal` beside each `reserveSend`, with the store position then (null while positions are not
+    loaded), so a frame that beats the fill is not taken for the position before it, and call `absorbFills`
+    after every fill and answer too, since no later frame need come. Unproven, both count: that puts a stop
+    too near, where the opposite would put it past the max loss. `enforcedRiskReservations.test.ts` plays
+    every arrival order. Accepted edge: an unreserved order's frame that beats its fill (against the premise
+    below) and matches a send's heard fill hides that send until its own frame arrives.
   - Rule 4, `applyVenueRead`: an open-orders read issued no earlier than the send's
     `readAfter` (set by `acknowledgeSend` at the ack or timeout, at least one
     venue round trip later) that proves its order gone, applied once the

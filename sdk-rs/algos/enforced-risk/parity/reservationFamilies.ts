@@ -99,10 +99,23 @@ const replay = (ops: readonly Op[], from: EnforcedRiskReservations = NO_RESERVAT
   for (const op of ops) {
     const next = step(state, op);
     if ('state' in next) state = next.state;
-    out.push('state' in next ? next.state : { $error: next.error.message, code: next.error.code });
+    out.push('state' in next ? asRustHolds(next.state) : { $error: next.error.message, code: next.error.code });
   }
   return { state, out };
 };
+
+/**
+ * TEAL-1150 is not ported yet: the TS ledger keeps each fill's order id so a later answer can claim it, and Rust has
+ * neither field. The draws never answer with an id a fill was heard under, so only these fields differ; drop this with
+ * the port, and draw such answers.
+ */
+const asRustHolds = (state: EnforcedRiskReservations) => ({
+  ...state,
+  journals: state.journals.map(({ landedFills: _landed, ...journal }) => ({
+    ...journal,
+    fills: journal.fills.map(({ orderId: _id, ...fill }) => fill),
+  })),
+});
 
 /** What one sequence is about: a trade, a mode, its ids, and the venue's truth the host reads positions from. */
 interface Universe {
@@ -517,7 +530,7 @@ export const RESERVATION_FAMILIES: Record<string, Family> = {
     }) => {
       if (!book || !resting) return replay(ops).out;
       const from = reserveRestingEntries(NO_RESERVATIONS, buildBook(book), 'acct', book.ctx.market.symbol, resting);
-      return [from, ...replay(ops, from).out];
+      return [asRustHolds(from), ...replay(ops, from).out];
     },
   },
   withReservations: {
@@ -568,7 +581,7 @@ export const RESERVATION_FAMILIES: Record<string, Family> = {
       account: string;
       symbol: string;
       options: { at: number; hedged: boolean };
-    }) => reserveRestingEntries(state, buildBook(book), account, symbol, options),
+    }) => asRustHolds(reserveRestingEntries(state, buildBook(book), account, symbol, options)),
   },
   restingSendId: {
     cases: 200,

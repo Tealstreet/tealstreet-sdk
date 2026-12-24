@@ -14,7 +14,8 @@ import { isWorkingOpeningOrder } from './enforcedRisk';
  * 2. its own live row only deduplicates (`withReservations`): row and reservation count once, never
  *    both, one row deduplicates at most one reservation, and a row that fills, shrinks or leaves
  *    releases nothing;
- * 3. its own fills, matched by order id, once the store position has absorbed all of them (`absorbFills`);
+ * 3. its own fills, matched by order id, once the store position has absorbed all of them (`absorbFills`). A fill
+ *    heard before the answer names its order is matched when the answer does (`acknowledgeSend`, TEAL-1150);
  * 4. a fresh venue read issued no earlier than `readAfter` showing its order absent or final, with the
  *    positions read issued after it already in the store (`applyVenueRead`);
  * 5. the trader's Clear (`clearReservation`).
@@ -160,6 +161,8 @@ export interface ReservationFill {
   readonly sendId?: string;
   /** A cleared send's fill: still counted as a filled lot on this side until the position holds it. */
   readonly clearedSide?: OrderSide;
+  /** The venue's id of its order: an answer that names it later proves whose fill it is (TEAL-1150). */
+  readonly orderId?: string;
   /** Signed move it makes in its leg's position. */
   readonly signedNative: number;
   readonly price: number;
@@ -183,6 +186,11 @@ export interface ReservationFillJournal {
    */
   readonly baselineAt: number;
   readonly fills: readonly ReservationFill[];
+  /**
+   * Unowned fills a venue read proved the position holds while a send or amend was unanswered. They count
+   * nowhere; they are kept only so an answer that names their order credits them to it.
+   */
+  readonly landedFills?: readonly ReservationFill[];
 }
 
 export interface EnforcedRiskReservations {
@@ -476,6 +484,83 @@ export const reserveSend = (state: EnforcedRiskReservations, send: NewReservatio
   };
 };
 
+export interface ReservationBaseline {
+  readonly account: string;
+  readonly symbol: string;
+  readonly leg: ReservationLeg;
+  /** The store's leg position as the send is reserved; null when it is not known. */
+  readonly position: number | null;
+  readonly at: number;
+}
+
+/**
+ * Starts a send's leg journal from the position it was reserved at, in the same synchronous step as its
+ * `reserveSend`: a frame that beats its fill event then reads as a move the fill explains, not as the position
+ * before it (TEAL-1150). A leg already journaled keeps its older baseline, and an unknown position starts none,
+ * so the first fill does. Until a heard fill of its own proves the move, the move and the send both count.
+ * The proof rests on the ledger's premise that an order no reservation holds is heard filling before its frame:
+ * break it with a move of a matching size, and the send counts as landed until its own frame comes.
+ */
+export const openFillJournal = (
+  state: EnforcedRiskReservations,
+  { account, symbol, leg, position, at }: ReservationBaseline,
+): EnforcedRiskReservations =>
+  !knownPosition(position) || state.journals.some(onLeg({ account, symbol, leg }))
+    ? state
+    : {
+        ...state,
+        journals: [...state.journals, { account, symbol, leg, baseline: position, baselineAt: at, fills: [] }],
+      };
+
+/** An answer still to come may name an order whose fills were already heard. */
+const awaitsAnswer = (r: EnforcedRiskReservation) => r.readAfter === undefined || r.pendingAmends !== undefined;
+
+const withoutStaleLanded = (state: EnforcedRiskReservations): EnforcedRiskReservations =>
+  state.journals.some((j) => j.landedFills && !state.sends.some((r) => onLeg(j)(r) && awaitsAnswer(r)))
+    ? {
+        ...state,
+        journals: state.journals.map((journal) => {
+          if (state.sends.some((r) => onLeg(journal)(r) && awaitsAnswer(r))) return journal;
+          const { landedFills: _landed, ...rest } = journal;
+          return rest;
+        }),
+      }
+    : state;
+
+/**
+ * Binds venue ids to a send and claims the fills heard under them before it held them (TEAL-1150). Only an exact
+ * venue id on its own leg and side proves a fill is its own. Size, price and timing never do: a wrong claim would
+ * count an order less than once and put the stop past the max loss, where an unclaimed fill only puts it nearer.
+ */
+const learnVenueIds = (
+  state: EnforcedRiskReservations,
+  r: EnforcedRiskReservation,
+  ids: readonly string[],
+): EnforcedRiskReservations => {
+  const learned = new Set(ids.filter((id) => !r.venueOrderIds.includes(id)));
+  if (learned.size === 0) return state;
+  const isOwn = (fill: ReservationFill) =>
+    fill.sendId === undefined &&
+    fill.orderId !== undefined &&
+    learned.has(fill.orderId) &&
+    sideOfMove(r.leg, fill.signedNative) === r.side;
+  const claim = (fill: ReservationFill): ReservationFill => {
+    if (!isOwn(fill)) return fill;
+    const { clearedSide: _side, ...rest } = fill;
+    return { ...rest, sendId: r.sendId };
+  };
+  let landed = 0;
+  const journals = state.journals.map((journal) => {
+    if (!onLeg(r)(journal)) return journal;
+    const claimed = { ...journal, fills: journal.fills.map(claim) };
+    if (!journal.landedFills) return claimed;
+    landed += sumAbs(journal.landedFills.filter(isOwn));
+    return { ...claimed, landedFills: journal.landedFills.filter((fill) => !isOwn(fill)) };
+  });
+  const bound = { ...r, venueOrderIds: union(r.venueOrderIds, ids), absorbedNative: r.absorbedNative + landed };
+  return replaceSend({ ...state, journals }, r, bound);
+};
+
 const amendHolder = (state: EnforcedRiskReservations, amendId: string) =>
   state.sends.find((r) => r.pendingAmends?.some((a) => a.amendId === amendId));
 
@@ -495,13 +580,27 @@ export interface ReservationAck {
  * amends in the order sent. Accepted, its terms are the order's; otherwise it may not have applied,
  * so the size stays the largest any of them held and the order may still rest at the older terms
  * (`settledUnaccepted`). Either way the order may have filled unheard under the terms it held before:
- * their worst fill stays in `priorFill`.
+ * their worst fill stays in `priorFill`. Its fills heard before the answer named its order become its own; the
+ * host then runs `absorbFills` on the store's positions, since no later frame need come to release them.
  */
 export const acknowledgeSend = (
   state: EnforcedRiskReservations,
   id: string,
   ack: ReservationAck,
 ): EnforcedRiskReservations => {
+  const answering =
+    amendHolder(state, id) ??
+    state.sends.find((r) => r.sendId === id) ??
+    state.sends.find((r) => r.lateConfirmable?.amendId === id);
+  if (!answering) return state;
+  const learned = learnVenueIds(state, answering, ack.venueOrderIds ?? []);
+  const settled = withoutStaleLanded(settleAnswer(learned, id, ack));
+  const credited =
+    learned.sends.find((r) => r.sendId === answering.sendId)?.absorbedNative !== answering.absorbedNative;
+  return credited ? releaseAbsorbed(settled) : settled;
+};
+
+const settleAnswer = (state: EnforcedRiskReservations, id: string, ack: ReservationAck): EnforcedRiskReservations => {
   const holder = amendHolder(state, id) ?? state.sends.find((r) => r.sendId === id);
   if (!holder) {
     const late = state.sends.find((r) => r.lateConfirmable?.amendId === id);
@@ -749,7 +848,7 @@ export interface ReservationAmend extends Omit<ReservationTerms, 'nativeSize' | 
  * reservation holds throws `notReserved`: run `reserveRestingEntries` on the current book first.
  * Settle it under its `amendId` with `acknowledgeSend` or `releaseNotSent`.
  */
-export const reserveAmend = (state: EnforcedRiskReservations, amend: ReservationAmend): EnforcedRiskReservations => {
+export const reserveAmend = (before: EnforcedRiskReservations, amend: ReservationAmend): EnforcedRiskReservations => {
   const {
     amendId,
     venueOrderId,
@@ -763,13 +862,16 @@ export const reserveAmend = (state: EnforcedRiskReservations, amend: Reservation
     bracketStop,
     ...terms
   } = amend;
-  if (idTaken(state, amendId)) {
+  if (idTaken(before, amendId)) {
     throw new EnforcedRiskReservationError('alreadyReserved', `enforced risk: amend ${amendId} is already reserved`);
   }
   assertOpening(amendId, side, leg);
-  const held = state.sends.find(
-    (r) => onLeg({ account, symbol, leg })(r) && r.side === side && isOrderOf(r, { id: venueOrderId, clientOrderId }),
-  );
+  const isHeld = (r: EnforcedRiskReservation) =>
+    onLeg({ account, symbol, leg })(r) && r.side === side && isOrderOf(r, { id: venueOrderId, clientOrderId });
+  const unbound = before.sends.find(isHeld);
+  // a row can name its order before the answer does: fills heard under that id are its own from here
+  const state = unbound ? learnVenueIds(before, unbound, [venueOrderId]) : before;
+  const held = state.sends.find(isHeld);
   if (held) {
     // since it was reserved, its order has filled at least what the row shows and what was heard
     const heard = held.absorbedNative + sumAbs(ownFills(state, held.sendId));
@@ -907,6 +1009,7 @@ export const recordFill = (
   const readable = Number.isFinite(event.nativeSize) && event.nativeSize > 0;
   const fill: ReservationFill = {
     ...(owner ? { sendId: owner.sendId } : {}),
+    ...(event.orderId === undefined ? {} : { orderId: event.orderId }),
     signedNative: readable ? signedMove(leg, event.side, event.nativeSize) : 0,
     price: event.price,
     heardAt: event.heardAt,
@@ -927,8 +1030,32 @@ export const recordFill = (
   };
 };
 
-/** Beyond this many fills in one journal, subsets are not enumerated: nothing absorbs until a resync. */
+/** Beyond this many fills in one journal, subsets are not enumerated: only a whole side's fills are proven. */
 const MAX_JOURNAL_FILLS = 14;
+
+/**
+ * `certainlyAbsorbed` for a journal too long to enumerate, such as a market order filled in many parts. If every
+ * fill one way explains the move, one is certain when all the others and every unheard fill together fall short.
+ */
+const certainlyAbsorbedInFull = (
+  fills: readonly ReservationFill[],
+  moved: number,
+  unheard: { readonly min: number; readonly max: number },
+  tolerance: number,
+): Set<number> => {
+  const absorbed = new Set<number>();
+  for (const way of [1, -1]) {
+    const total = fills.reduce((sum, fill) => sum + Math.max(0, way * fill.signedNative), 0);
+    const [least, most] = way > 0 ? [unheard.min, unheard.max] : [-unheard.max, -unheard.min];
+    const rest = way * moved - total;
+    if (rest < least - tolerance || rest > most + tolerance) continue;
+    fills.forEach((fill, i) => {
+      const size = way * fill.signedNative;
+      if (size > 0 && total - size + most < way * moved - tolerance) absorbed.add(i);
+    });
+  }
+  return absorbed;
+};
 
 /**
  * Fills certainly in the position: in every explanation of its move since the baseline, an explanation
@@ -942,8 +1069,9 @@ const certainlyAbsorbed = (
   scale: number,
 ): Set<number> => {
   const n = fills.length;
-  if (n === 0 || n > MAX_JOURNAL_FILLS) return new Set();
+  if (n === 0) return new Set();
   const tolerance = noise(scale);
+  if (n > MAX_JOURNAL_FILLS) return certainlyAbsorbedInFull(fills, moved, unheard, tolerance);
   let must = (1 << n) - 1;
   let any = false;
   for (let mask = 0; mask < 1 << n; mask++) {
@@ -1087,11 +1215,19 @@ export const applyVenueRead = (
       if (fill.heardAt > read.issuedAt || fill.sendId === undefined) continue;
       credit.set(fill.sendId, (credit.get(fill.sendId) ?? 0) + Math.abs(fill.signedNative));
     }
+    // the position holds these too, but whose they are waits for an answer still to come
+    const unnamed = state.sends.some((r) => onLeg(journal)(r) && awaitsAnswer(r))
+      ? journal.fills.filter(
+          (fill) => fill.heardAt <= read.issuedAt && fill.sendId === undefined && fill.orderId !== undefined,
+        )
+      : [];
+    const landedFills = [...(journal.landedFills ?? []), ...unnamed];
     return {
       ...journal,
       baseline: at,
       baselineAt: read.issuedAt,
       fills: journal.fills.filter((fill) => fill.heardAt > read.issuedAt),
+      ...(landedFills.length > 0 ? { landedFills } : {}),
     };
   });
   const credited: EnforcedRiskReservations = {
