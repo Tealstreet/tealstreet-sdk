@@ -119,8 +119,10 @@ struct Job {
     waiting: Option<Waiting>,
     scopes: HashSet<String>,
     superseded: bool,
-    /// A write took effect, so a later failure cannot mean nothing happened.
-    effective: bool,
+    /// Writes that took effect, so a later failure cannot mean nothing happened.
+    effective: u32,
+    /// Writes a confirmed put-back cancelled out: the rebuild's cancel and the put-back itself.
+    undone: u32,
 }
 #[derive(Default)]
 pub struct Trading {
@@ -1069,7 +1071,8 @@ impl Orderly {
             waiting: None,
             scopes,
             superseded: false,
-            effective: false,
+            effective: 0,
+            undone: 0,
         })
     }
     pub(crate) fn trade_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
@@ -1187,7 +1190,7 @@ impl Orderly {
         let Some(mut step) = job.steps.pop_front() else {
             let job = self.trading.active.take().unwrap();
             if let Some(mut error) = job.error {
-                if (job.effective || !job.ids.is_empty())
+                if (job.effective > job.undone || !job.ids.is_empty())
                     && matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent))
                 {
                     error.outcome = None;
@@ -1386,12 +1389,17 @@ impl Orderly {
                         }
                     }
                     let job = self.trading.active.as_mut().unwrap();
-                    if matches!(restore, Restore::Protection { .. }) && job.error.is_some() {
-                        // The put-back restores what was there; the command still failed.
+                    if let Restore::Protection { stop, take } = restore
+                        && job.error.is_some()
+                    {
+                        // The put-back restores what was there, so the refusal stays a refusal.
+                        job.undone += 2;
+                        let (legs, _) = legs_named(*stop, *take);
+                        let were = if *stop && *take { "were" } else { "was" };
                         cx.notice(
                             Level::Warn,
                             code::ORDERS_REPLACED,
-                            format!("Orderly refused the new stop on {symbol}, so the previous stop was put back"),
+                            format!("Orderly refused the new order on {symbol}, so the previous {legs} {were} put back"),
                         );
                     } else {
                         job.ids.extend(ids.clone());
@@ -1623,7 +1631,7 @@ impl Orderly {
                 .as_mut()
                 .filter(|j| j.command == request.command)
         {
-            job.effective = true;
+            job.effective += 1;
         }
         if self
             .trading
@@ -1707,7 +1715,7 @@ impl Orderly {
                         cx.notice(
                             Level::Error,
                             code::CHILD_LEG_FAILED,
-                            format!("Orderly cancelled the previous {legs} on {symbol}, and the new stop may still be open. Check open orders"),
+                            format!("Orderly cancelled the previous {legs} on {symbol}, and the new order may still be open. Check open orders"),
                         );
                     }
                     Restore::Protection { stop, take } => {

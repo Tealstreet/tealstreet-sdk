@@ -1,7 +1,7 @@
 // Rule 5 (Sam, 2026-11-20): display pins move; outcome and no-resend assertions stay.
 mod support;
 use safe_cex_engine::model::{BybitBbo, PlaceOrderOpts};
-use safe_cex_engine::{Action, Command, Event, Notice};
+use safe_cex_engine::{Action, Command, Event, Notice, Outcome};
 use support::*;
 fn place(e: &mut Driver, command: u32, json: &str) {
     let orders: Vec<PlaceOrderOpts> = serde_json::from_str(json).unwrap();
@@ -2377,12 +2377,74 @@ fn a_refused_rebuild_puts_the_previous_pair_back() {
     assert!(posts(&out).is_empty());
     assert_eq!(
         events(&out, safe_cex_engine::log::code::ORDERS_REPLACED),
-        vec!["Orderly refused the new stop on BTCUSDC, so the previous stop was put back"]
+        vec![
+            "Orderly refused the new order on BTCUSDC, so the previous stop and take profit were put back"
+        ]
     );
-    let error = done(out, 1).unwrap_err();
-    assert!(error.contains("trigger price refused"), "{error}");
+    // Review B: the side is as it was, so the refusal stays one and Auto SL backs off.
+    let error = failure(&out, 1);
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert!(error.partial.is_none());
+    assert!(error.message.contains("trigger price refused"), "{error:?}");
+    assert_eq!(
+        serde_json::to_value(&error).unwrap(),
+        serde_json::from_str::<serde_json::Value>(REFUSED_REBUILD_PUT_BACK).unwrap(),
+        "the hosted resident's backoff test replays this error"
+    );
     assert_eq!(e.store().order("201").unwrap().price, 49000.0);
 }
+
+/// The engine error a refused rebuild with a confirmed put-back ends with, as the hosted
+/// resident's backoff test replays it.
+const REFUSED_REBUILD_PUT_BACK: &str = include_str!("data/refused_rebuild_put_back.json");
+
+fn failure(out: &[Action], id: u32) -> safe_cex_engine::VenueError {
+    out.iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command, error }) if *command == id => {
+                Some(error.clone())
+            }
+            _ => None,
+        })
+        .expect("command failure")
+}
+
+/// Review A/B: a side holding only a take profit gets only it back, and the notice says so.
+#[test]
+fn a_refused_rebuild_beside_a_lone_take_profit_puts_back_only_the_take_profit() {
+    let (mut e, s) = ready_with(ORDER, TAKE_PROFIT_ONLY, POSITIONS);
+    let post = rebuild_until_post(&mut e, s);
+    let b = body(&post);
+    assert_eq!(b["child_orders"].as_array().unwrap().len(), 2);
+    reply(&mut e, &post, 400, REFUSED);
+    let out = actions(&mut e);
+    let put_back = posts(&out);
+    assert_eq!(put_back.len(), 1);
+    let b = body(put_back[0]);
+    assert_eq!(b["child_orders"].as_array().unwrap().len(), 1);
+    assert_eq!(b["child_orders"][0]["algo_type"], "TAKE_PROFIT");
+    assert_eq!(b["child_orders"][0]["trigger_price"], "55000");
+    let put_back = put_back[0].clone();
+    reply(
+        &mut e,
+        &put_back,
+        200,
+        r#"{"success":true,"data":{"order_id":200}}"#,
+    );
+    ws(
+        &mut e,
+        s,
+        r#"{"topic":"algoexecutionreportv2","ts":3100,"data":{"algoOrderId":202,"rootAlgoOrderId":200,"symbol":"PERP_BTC_USDC","algoType":"TAKE_PROFIT","algoStatus":"NEW","type":"CLOSE_POSITION","side":"SELL","triggerPrice":55000,"quantity":0,"reduceOnly":true,"seq":6}}"#,
+    );
+    let out = actions(&mut e);
+    assert_eq!(
+        events(&out, safe_cex_engine::log::code::ORDERS_REPLACED),
+        vec!["Orderly refused the new order on BTCUSDC, so the previous take profit was put back"]
+    );
+    assert_eq!(failure(&out, 1).outcome, Some(Outcome::Rejected));
+}
+
+const TAKE_PROFIT_ONLY: &str = r#"[{"algo_order_id":100,"root_algo_order_id":100,"symbol":"PERP_BTC_USDC","algo_type":"POSITIONAL_TP_SL","algo_status":"NEW","margin_mode":"CROSS","child_orders":[{"algo_order_id":102,"root_algo_order_id":100,"algo_type":"TAKE_PROFIT","side":"SELL","algo_status":"NEW","trigger_price":55000,"type":"CLOSE_POSITION","reduce_only":true,"quantity":0}]}]"#;
 
 /// TEAL-956: when the put-back is refused too, the cancelled pair is gone. The notice and the
 /// command's error name both legs, the trader's take profit included. Nothing is sent a third time.
@@ -2446,7 +2508,7 @@ fn an_unknown_rebuild_puts_nothing_back() {
     assert_eq!(
         events(&out, safe_cex_engine::log::code::CHILD_LEG_FAILED),
         vec![
-            "Orderly cancelled the previous stop and take profit on BTCUSDC, and the new stop may still be open. Check open orders"
+            "Orderly cancelled the previous stop and take profit on BTCUSDC, and the new order may still be open. Check open orders"
         ]
     );
     assert!(done(out, 1).is_err());
