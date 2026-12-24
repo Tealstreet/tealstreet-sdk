@@ -50,13 +50,17 @@ export const bybitFinancialContext = (
       gross = gross.plus(value);
     }
     let funding = new BigNumber(0);
+    let fundingAttributed = true;
     for (const row of fundingBySymbol.get(interval.symbol) ?? []) {
       if (!Number.isFinite(row.timestamp)) return undefined;
       if (row.timestamp < interval.openedAt || row.timestamp > interval.closedAt) continue;
       const amount = parseBybitDecimal(row.income);
       if (!amount.isFinite() || row.asset !== asset) return undefined;
       // The symbol ledger cannot prove a hedge-leg allocation. Do not invent one.
-      if (interval.positionSide !== 'both') return undefined;
+      if (interval.positionSide !== 'both') {
+        fundingAttributed = false;
+        continue;
+      }
       funding = funding.plus(amount);
     }
     let net = new BigNumber(0);
@@ -71,14 +75,15 @@ export const bybitFinancialContext = (
     }
     // Independent native cash flow excludes fees and funding. Bound rounding
     // reconciliation at 1e-8 per input term; publish the native gross value.
+    // Unattributed leg funding stays inside native net, so that leg cannot reconcile.
     const tolerance = new BigNumber('0.00000001').times(rows.length + lifecycle.closingExecutionIds.length + 1);
-    if (net.plus(fees).minus(funding).minus(gross).abs().gt(tolerance)) return undefined;
+    if (fundingAttributed && net.plus(fees).minus(funding).minus(gross).abs().gt(tolerance)) return undefined;
     const result: BybitLifecycleContext = {
       openedAt: interval.openedAt,
       realizedPnl: gross.toNumber(),
       fees: fees.toNumber(),
       funding: funding.toNumber(),
-      fundingAttributed: true,
+      fundingAttributed,
     };
     if (![result.realizedPnl, result.fees, result.funding].every(Number.isFinite)) return undefined;
     return result;

@@ -179,7 +179,7 @@ export type BybitLifecycleContext = {
   readonly realizedPnl: number;
   readonly fees: number;
   readonly funding: number;
-  readonly fundingAttributed: true;
+  readonly fundingAttributed: boolean;
 };
 
 /** Fold only complete, source-joined lifecycles. Native rows remain available

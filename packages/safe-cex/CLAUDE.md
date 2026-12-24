@@ -1339,8 +1339,11 @@ and explicit closing-order fees before publishing financial context. Gross PnL
 excludes signed funding: `closedPnl + openFee + closeFee - funding` must agree
 with the independent native `tradeCashFlow` sum (bounded rounding tolerance of
 1e-8 per input term). Repeated flow/fee projections count each execution once.
-Missing or conflicting evidence, currency disagreement and funded hedge legs
-without source allocation stay incomplete; an absent field never proves zero.
+Missing or conflicting evidence and currency disagreement stay incomplete; an
+absent field never proves zero. A hedge leg with symbol funding in its lifetime is
+still published: native gross PnL, `funding: 0` and `fundingAttributed: false`,
+because the symbol ledger has no per-leg split. Only that leg skips the net check,
+since its closed PnL contains the funding we cannot attribute.
 The existing grade is not a claim of fresh live reconciliation.
 
 A successful partial Rust history read returns the available rows with a

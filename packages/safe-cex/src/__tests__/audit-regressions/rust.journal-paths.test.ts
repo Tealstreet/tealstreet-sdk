@@ -202,7 +202,6 @@ describe('Rust journal paths follow the TS venue declarations', () => {
     'empty fee',
     'wrong currency',
     'identity mismatch',
-    'funded hedge',
   ])('TEAL-7 Y2 leaves %s incomplete instead of inventing financial context', async (problem) => {
     const fills = [fill('open', 1000, 'buy'), fill('close', 4000, 'sell')];
     const nativeClose: Record<string, unknown> = {
@@ -231,8 +230,8 @@ describe('Rust journal paths follow the TS venue declarations', () => {
     const { exchange } = make('bybit', {
       fetchClosedPositions: [nativeClose],
       fetchOrderHistory: [
-        { id: 'open', positionSide: problem === 'funded hedge' ? 'long' : 'both' },
-        { id: 'close', positionSide: problem === 'funded hedge' ? 'long' : 'both' },
+        { id: 'open', positionSide: 'both' },
+        { id: 'close', positionSide: 'both' },
       ],
       fetchFills: fills,
       fetchIncome: [...income, funding],
@@ -240,6 +239,78 @@ describe('Rust journal paths follow the TS venue declarations', () => {
     const records = await exchange.fetchHistoricalPositions({ account: 'acct', from: 1000, to: 5000 });
     expect(records).toEqual([]);
     expect(historyCompletenessOf(records)?.incomplete).toBe(true);
+  });
+
+  describe('TEAL-7 Y2 hedge legs held through symbol funding', () => {
+    const openLong = fill('open-long', 1000, 'buy');
+    const openShort = fill('open-short', 1500, 'sell', 'open-short', 120);
+    const closeLong = fill('close-long', 4000, 'sell');
+    const closeShort = fill('close-short', 4500, 'buy', 'close-short', 115);
+    const longIncome = positionEvidence([openLong, closeLong], [1, 0], [0, 10]);
+    const shortIncome = positionEvidence([openShort, closeShort], [-1, 0], [0, 5]);
+    const read = async (fundingAt: number, longNet: string, income: Record<string, unknown>[] = longIncome) => {
+      const { exchange } = make('bybit', {
+        fetchClosedPositions: [
+          { ...close('close-long', 4000), closedPnl: longNet, openFee: '0.4', closeFee: '0.6' },
+          {
+            ...close('close-short', 4500, 120),
+            side: 'Buy',
+            avgExitPrice: '115',
+            closedPnl: '3.5',
+            openFee: '0.4',
+            closeFee: '0.6',
+          },
+        ],
+        fetchOrderHistory: [
+          { id: 'open-long', positionSide: PositionSide.Long },
+          { id: 'close-long', positionSide: PositionSide.Long },
+          { id: 'open-short', positionSide: PositionSide.Short },
+          { id: 'close-short', positionSide: PositionSide.Short },
+        ],
+        fetchFills: [openLong, openShort, closeLong, closeShort],
+        fetchIncome: [
+          ...income,
+          ...shortIncome,
+          {
+            symbol: 'BTCUSDT',
+            asset: 'USDT',
+            category: 'funding',
+            incomeType: 'FUNDING_FEE',
+            income: -2.5,
+            timestamp: fundingAt,
+            tranId: 'hedge-funding',
+          },
+        ],
+      });
+      return exchange.fetchHistoricalPositions({ account: 'acct', from: 1000, to: 5000 });
+    };
+
+    it('publishes both legs with funding left out of profit and marked unattributed', async () => {
+      const records = await read(2000, '7');
+      expect(records).toHaveLength(2);
+      expect(records[0]).toMatchObject({ positionSide: 'long', realizedPnl: 10, fees: 1 });
+      expect(records[1]).toMatchObject({ positionSide: 'short', realizedPnl: 5, fees: 1 });
+      for (const record of records) expect(record).toMatchObject({ funding: 0, fundingAttributed: false });
+      expect(historyCompletenessOf(records)).toBeUndefined();
+    });
+
+    it('marks only the leg that was open when funding was charged', async () => {
+      const records = await read(4200, '9');
+      expect(records.map((record) => record.fundingAttributed)).toEqual([true, false]);
+    });
+
+    it('still reconciles a leg that no funding touched', async () => {
+      const records = await read(4200, '7');
+      expect(records.map((record) => record.positionSide)).toEqual(['short']);
+      expect(historyCompletenessOf(records)?.incomplete).toBe(true);
+    });
+
+    it('still withholds a funded leg without native cash flow', async () => {
+      const [opened, closed] = longIncome;
+      const records = await read(2000, '7', [opened, { ...closed, tradeCashFlow: '' }]);
+      expect(records.map((record) => record.positionSide)).toEqual(['short']);
+      expect(historyCompletenessOf(records)?.incomplete).toBe(true);
+    });
   });
 
   it('TEAL-7 Y1 keeps two real reopenings at the same entry price separate', async () => {
