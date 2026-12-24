@@ -7,6 +7,31 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-24 — one-off combined ceiling for six named PRs
+
+Master `dd09eaa6e2` measures 19951785 B in [its run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136198750),
+1879 B under the cap, so several open PRs would each have to raise the same line. This one raise covers
+#4403, #4380, #4501, #4462, #4548 and #4507. Each was measured by its own CI merged with that master:
+
+| PR | combined B | growth B |
+| --- | ---: | ---: |
+| #4403 | [19964093](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51496735390/job/159146108852) | +12308 |
+| #4380 | [19953926](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51497123424/job/159147575212) | +2141 |
+| #4501 | [19963788](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492836437/job/159136147163) | +12003 |
+| #4462 | [19954401](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492930311/job/159136307360) | +2616 |
+| #4548 | [19951785](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51495045323/job/159140838127) | +0 |
+| #4507 | [19992316](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51493906829/job/159151666219) | +40531 |
+| all six | 20021384 (sum) | +69599 |
+
+The sum is a projection; the six were not built together. #4403's size is from its head `0e9e40a537`; the run
+for its newer head `81555e091f` had not finished. The cap leaves 57208 B above the projection. It is a
+decision, not rule 17, which would give 20032512 B. Whoever merges the last of the six
+measures again and trims the cap if more than about 32 KiB of slack remains.
+
+| module | master B | projected B | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 19951785 | 20021384 | 19953664 | 20078592 |
+
 ## 2026-12-24 — Phemex and WEEX ceilings after merges that fit alone but not together
 
 Master `dd09eaa6e2` is 770 B over on Phemex and 754 B over on WEEX in
