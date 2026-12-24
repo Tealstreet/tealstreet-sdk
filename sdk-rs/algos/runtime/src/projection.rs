@@ -445,6 +445,9 @@ mod review_b {
         engine.set_currency_balances(vec![]);
         apply(&mut store, project(&engine, &raw), Vec::new(), false);
         assert_eq!(store.currency_balances, Some(vec![]));
+        engine.reset_account();
+        apply(&mut store, project(&engine, &raw), Vec::new(), false);
+        assert_eq!(store.currency_balances, None, "a reset forgets them");
     }
 
     #[test]

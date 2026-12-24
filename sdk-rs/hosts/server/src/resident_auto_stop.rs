@@ -37,7 +37,8 @@ use safe_cex_enforced_risk::port::{
     ticker_last,
 };
 use safe_cex_enforced_risk::settings::{
-    PlannedStops, resolve_enforced_risk_account, with_enforced_risk_defaults,
+    AccountPolicy, MaxLoss, PlannedStops, resolve_enforced_risk_account,
+    with_enforced_risk_defaults,
 };
 use safe_cex_enforced_risk::types::{Book, Market, Order, OrderSide, PositionSide};
 use safe_cex_engine::engine::{Command, CommandId, Fill};
@@ -457,40 +458,76 @@ impl BalanceRead {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BalanceReads {
     account: BalanceRead,
-    /// Margin currencies no finite number, of the markets with a position or an opening order.
-    /// Looked at only while the account's own balance is a reading: without one every market waits.
+    /// Margin currencies no finite number, of the managed markets with a position or an opening
+    /// order whose max loss is a share of the balance. Looked at only while the account's own
+    /// balance is a reading: without one every market waits.
     not_finite: BTreeSet<String>,
+    /// Of the same markets, the coins the venue lists no row for yet (`lacks_margin_row`).
+    missing: BTreeSet<String>,
 }
 
 impl BalanceReads {
-    fn of(store: &AlgoStore) -> Self {
-        let account = BalanceRead::of(store);
-        let mut not_finite = BTreeSet::new();
-        if account == BalanceRead::Read {
-            let extras = extras_of(store);
-            let held = store.positions.iter().filter(|p| p.contracts != 0.0);
-            let opening = store.orders.iter().filter(|o| !o.reduce_only);
-            let symbols: BTreeSet<&str> = held
-                .map(|p| p.symbol.as_str())
-                .chain(opening.map(|o| o.symbol.as_str()))
-                .collect();
-            for listed in symbols.iter().filter_map(|s| store.markets.get(*s)) {
-                let market = market_of(listed, false);
-                let slice = balance_slice(store.balance.as_ref(), &extras, &market);
-                if slice.is_some_and(|slice| !(slice.total + slice.upnl).is_finite()) {
-                    not_finite.insert(get_margin_currency(Some(&market), "").to_owned());
-                }
+    fn of(store: &AlgoStore, account: &str, policy: Option<&Policy>) -> Self {
+        let mut reads = BalanceReads {
+            account: BalanceRead::of(store),
+            not_finite: BTreeSet::new(),
+            missing: BTreeSet::new(),
+        };
+        let Some(state) = policy.map(|policy| &policy.state) else {
+            return reads;
+        };
+        let by_balance = matches!(
+            resolve_enforced_risk_account(&state.mode, account),
+            AccountPolicy::Enforced(enforced)
+                if matches!(enforced.max_loss, MaxLoss::PercentOfAdjustedBalance { .. })
+        );
+        if reads.account != BalanceRead::Read || !by_balance {
+            return reads;
+        }
+        let extras = extras_of(store);
+        let held = store.positions.iter().filter(|p| p.contracts != 0.0);
+        let opening = store.orders.iter().filter(|o| !o.reduce_only);
+        let symbols: BTreeSet<&str> = held
+            .map(|p| p.symbol.as_str())
+            .chain(opening.map(|o| o.symbol.as_str()))
+            .collect();
+        for symbol in symbols {
+            let Some(listed) = store.markets.get(symbol) else {
+                continue;
+            };
+            let market = market_of(listed, store.option_symbols.contains(symbol));
+            if !state.auto_stop_active(account, Some(&market), &store.venue) {
+                continue;
             }
+            let slice = balance_slice(store.balance.as_ref(), &extras, &market);
+            let currencies = if lacks_margin_row(&extras, &market) {
+                &mut reads.missing
+            } else if slice.is_some_and(|slice| !(slice.total + slice.upnl).is_finite()) {
+                &mut reads.not_finite
+            } else {
+                continue;
+            };
+            currencies.insert(get_margin_currency(Some(&market), "").to_owned());
         }
-        BalanceReads {
-            account,
-            not_finite,
-        }
+        reads
     }
 
     fn all_read(&self) -> bool {
-        self.account == BalanceRead::Read && self.not_finite.is_empty()
+        self.account == BalanceRead::Read && self.not_finite.is_empty() && self.missing.is_empty()
     }
+}
+
+/// The venue lists balances per currency, but none for the coin this market is margined in: not
+/// read yet. The account's total is other currencies' money, so it prices nothing here (TEAL-1091).
+/// A dollar currency's missing row still reads the total, as in NX: both are dollars.
+fn lacks_margin_row(extras: &StoreExtras, market: &Market) -> bool {
+    let currency = get_margin_currency(Some(market), "");
+    !currency.is_empty()
+        && !currency.contains("USD")
+        && extras
+            .currency_balances
+            .as_ref()
+            .is_some_and(|rows| !rows.is_empty() && rows.iter().all(|r| r.currency != currency))
 }
 
 fn extras_of(store: &AlgoStore) -> StoreExtras {
@@ -513,7 +550,14 @@ impl Snapshot {
         symbol: Option<&str>,
         at: f64,
     ) -> Self {
-        let trade = symbol.and_then(|symbol| read_trade(store, &extras_of(store), symbol));
+        let trade = symbol.and_then(|symbol| {
+            let extras = extras_of(store);
+            let mut trade = read_trade(store, &extras, symbol)?;
+            if lacks_margin_row(&extras, &trade.market) {
+                trade.adjusted_balance = f64::NAN; // no reading, so the side waits
+            }
+            Some(trade)
+        });
         let book = trade.as_ref().map(|trade| {
             read_store_book(
                 trade,
@@ -1197,6 +1241,7 @@ impl Resident {
             balances: BalanceReads {
                 account: BalanceRead::Read,
                 not_finite: BTreeSet::new(),
+                missing: BTreeSet::new(),
             },
             writer: Writer::Client,
             acting: Writer::Client,
@@ -1553,7 +1598,10 @@ impl Resident {
             return true;
         }
         // a balance changes no row, so it is looked at only while the last round had no reading
-        if !self.balances.all_read() && BalanceReads::of(&self.port.store()) != self.balances {
+        if !self.balances.all_read()
+            && BalanceReads::of(&self.port.store(), &self.account, self.policy.as_ref())
+                != self.balances
+        {
             return true;
         }
         // most accounts price every held symbol: no store read on their ticker changes
@@ -1809,7 +1857,7 @@ impl Resident {
                 .collect()
         };
         let all = self.snapshot(policy, None, now);
-        self.note_balance();
+        self.note_balance(policy);
         let symbols = self.maintainer.begin_account_round(
             &mut policy.state,
             &self.account,
@@ -1864,10 +1912,13 @@ impl Resident {
     /// Keeps how this round read the balances, saying once when one is no reading. One that is no
     /// finite number is a venue adapter's fault, so it is reported with the venue; the journal
     /// line also names the currencies.
-    fn note_balance(&mut self) {
+    fn note_balance(&mut self, policy: &Policy) {
         let (balances, venue) = {
             let store = self.port.store();
-            (BalanceReads::of(&store), store.venue.clone())
+            (
+                BalanceReads::of(&store, &self.account, Some(policy)),
+                store.venue.clone(),
+            )
         };
         let before = std::mem::replace(&mut self.balances, balances);
         let changed = before.account != self.balances.account;
@@ -1889,6 +1940,13 @@ impl Resident {
                     ..Default::default()
                 },
             );
+        }
+        // an account update still on its way, not an adapter's fault: the journal alone
+        for coin in self.balances.missing.difference(&before.missing) {
+            crate::state::Log::warn(&format!(
+                "{}: resident auto stop: no {coin} balance listed, its coin-margined markets wait",
+                self.account
+            ));
         }
         match self.balances.account {
             BalanceRead::Unread if changed => crate::state::Log::warn(&format!(
