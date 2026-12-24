@@ -1869,7 +1869,10 @@ fn a_size_sent_with_an_attached_edit_is_refused_before_anything_is_sent() {
     );
     let (error, wrote) = failed_without_write(&mut e, 1113);
     assert!(!wrote);
-    assert!(error.contains("its size can’t be changed"), "{error}");
+    assert!(
+        error.contains("attached TP/SL quantity cannot be amended"),
+        "{error}"
+    );
 }
 
 #[test]

@@ -1529,7 +1529,9 @@ impl BitunixFutures {
             ));
         }
         if (attached || full) && amount.is_some() {
-            return Err("This stop loss or take profit takes its size from its order or position, so its size can’t be changed. Nothing was changed; edit its price alone".into());
+            return Err(
+                "Bitunix full-position or attached TP/SL quantity cannot be amended".into(),
+            );
         }
         let mut p = Payload::default();
         let mut fallback = None;
