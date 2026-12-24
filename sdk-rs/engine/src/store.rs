@@ -109,6 +109,11 @@ pub struct Store {
     market_by_id: HashMap<Box<str>, u32>,
     tickers: Vec<Ticker>,
     ticker_revision: u64,
+    /// `ticker_revision` when each row last changed, and when the table was last replaced.
+    ticker_row_revisions: Vec<u64>,
+    ticker_table_revision: u64,
+    /// Advances with every change to the markets or their metadata.
+    catalogue_revision: u64,
     ticker_by_symbol: HashMap<Box<str>, u32>,
     orders: Vec<Order>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -260,7 +265,62 @@ pub struct Pending {
     ticker_deltas: Vec<(u32, u16)>,
 }
 
+/// How far a consumer that keeps its own copy of a [`Store`] has read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadMark {
+    catalogue: u64,
+    tickers: u64,
+    ticker_rows: usize,
+}
+
 impl Store {
+    pub fn read_mark(&self) -> ReadMark {
+        ReadMark {
+            catalogue: self.catalogue_revision,
+            tickers: self.ticker_revision,
+            ticker_rows: self.tickers.len(),
+        }
+    }
+
+    /// Whether the markets or their metadata changed since `mark`.
+    pub fn catalogue_changed_since(&self, mark: ReadMark) -> bool {
+        self.catalogue_revision != mark.catalogue
+    }
+
+    /// The rows changed or added since `mark`, and whether they are the whole
+    /// table: nothing was read before, or it was replaced since.
+    pub fn tickers_since(&self, mark: Option<ReadMark>) -> (bool, Vec<Ticker>) {
+        let (since, read) = match mark {
+            Some(mark) if self.ticker_table_revision <= mark.tickers => {
+                (Some(mark.tickers), mark.ticker_rows)
+            }
+            _ => (None, 0),
+        };
+        let mut rows = Vec::new();
+        if since != Some(self.ticker_revision) || read != self.tickers.len() {
+            for (index, ticker) in self.tickers.iter().enumerate() {
+                if (index >= read || Some(self.ticker_row_revisions[index]) > since)
+                    // Of duplicate symbols only the last row is the symbol's ticker.
+                    && self.ticker_index(&ticker.symbol) == Some(index as u32)
+                {
+                    rows.push(ticker.clone());
+                }
+            }
+        }
+        (since.is_none(), rows)
+    }
+
+    fn catalogue_changed(&mut self) {
+        self.catalogue_revision += 1;
+        self.changes.markets = true;
+    }
+
+    /// A venue rule read by `Venue::order_minimum` changed while the markets did not.
+    /// Readers of `catalogue_changed_since` read again; no MARKETS frame is due.
+    pub fn order_minimums_changed(&mut self) {
+        self.catalogue_revision += 1;
+    }
+
     /// Every market's quantity convention, written into its MARKETS flags.
     pub fn set_quantity_units(&mut self, units: crate::QuantityUnits) {
         self.quantity_units = units as u32;
@@ -338,7 +398,7 @@ impl Store {
                 self.changes.positions = true;
             }
         }
-        self.changes.markets = true;
+        self.catalogue_changed();
         if reindexed {
             self.changes.tickers_replaced |= !self.tickers.is_empty();
             self.changes.orders |= !self.orders.is_empty();
@@ -373,7 +433,7 @@ impl Store {
     ) {
         if self.instrument_classifications.as_ref() != Some(&classifications) {
             self.instrument_classifications = Some(classifications);
-            self.changes.markets = true;
+            self.catalogue_changed();
         }
     }
 
@@ -387,7 +447,7 @@ impl Store {
     pub fn set_underlying_tokens(&mut self, tokens: Vec<crate::model::UnderlyingToken>) {
         if self.underlying_tokens.as_ref() != Some(&tokens) {
             self.underlying_tokens = Some(tokens);
-            self.changes.markets = true;
+            self.catalogue_changed();
         }
     }
 
@@ -417,7 +477,7 @@ impl Store {
     pub fn set_derivative_products(&mut self, products: Vec<DerivativeProduct>) {
         if self.derivative_products.as_ref() != Some(&products) {
             self.derivative_products = Some(products);
-            self.changes.markets = true;
+            self.catalogue_changed();
         }
     }
 
@@ -464,7 +524,7 @@ impl Store {
     pub fn set_prediction_markets(&mut self, markets: Vec<PredictionMarket>) {
         if self.prediction_markets.as_ref() != Some(&markets) {
             self.prediction_markets = Some(markets);
-            self.changes.markets = true;
+            self.catalogue_changed();
             // Existing holdings derive condition identity from their market metadata.
             if !self.positions.is_empty() {
                 self.changes.positions = true;
@@ -548,6 +608,8 @@ impl Store {
         self.ticker_observed_at = observed;
         self.changes.tickers_replaced = true;
         self.ticker_masks = vec![0; self.tickers.len()];
+        self.ticker_table_revision = self.ticker_revision;
+        self.ticker_row_revisions = vec![self.ticker_revision; self.tickers.len()];
         self.dirty_tickers.clear();
         self.set_loaded(|loaded| loaded.tickers = true);
     }
@@ -671,6 +733,7 @@ impl Store {
         let index = self.tickers.len() as u32;
         self.tickers.push(ticker);
         self.ticker_masks.push(0);
+        self.ticker_row_revisions.push(self.ticker_revision);
         self.ticker_seen_at.push([f64::NEG_INFINITY; 3]);
         self.ticker_observed_at.push([f64::NEG_INFINITY; 3]);
         self.ticker_by_symbol.insert(symbol.into(), index);
@@ -775,6 +838,7 @@ impl Store {
             return;
         }
         self.ticker_revision = self.ticker_revision.wrapping_add(1);
+        self.ticker_row_revisions[index as usize] = self.ticker_revision;
         let slot = &mut self.ticker_masks[index as usize];
         if *slot == 0 {
             self.dirty_tickers.push(index);
@@ -1846,7 +1910,7 @@ impl Store {
         for market in &mut self.markets {
             update(market);
         }
-        self.changes.markets = true;
+        self.catalogue_changed();
     }
 
     /// Preserve venue-defined position identity when symbol/mode cannot derive it.
