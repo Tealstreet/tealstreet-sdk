@@ -15,12 +15,15 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use safe_cex_algos::{AccountPort, AlgoStore, Change, amend_command, cancel_command, executor};
 use safe_cex_enforced_risk::auto_stop_trigger;
 use safe_cex_enforced_risk::cli_gate::read_store_book;
 use safe_cex_enforced_risk::host::client_order_id::{
     is_auto_stop_client_order_id, tag_auto_stop_client_order_id,
 };
+use safe_cex_enforced_risk::host::closed_trade::{SideAsk, SidePosition, TradesView};
 use safe_cex_enforced_risk::host::maintainer::{
     Action, AmountLimits, Connection, CorePricing, Event, MaintainerState, PassContext, PassStep,
     SendResult, SidePass, StoreView, side_open,
@@ -33,17 +36,19 @@ use safe_cex_enforced_risk::host::telemetry::{
     AutoStopRecord, FailureFields, RecordBody, WindowEnd,
 };
 use safe_cex_enforced_risk::port::{
-    StoreExtras, balance_slice, get_margin_currency, market_of, order_of, position_of, read_trade,
-    ticker_last,
+    StoreExtras, balance_slice, get_margin_currency, lacks_margin_row, market_of, order_of,
+    position_of, read_trade, ticker_last,
 };
 use safe_cex_enforced_risk::settings::{
     AccountPolicy, MaxLoss, PlannedStops, resolve_enforced_risk_account,
     with_enforced_risk_defaults,
 };
 use safe_cex_enforced_risk::types::{Book, Market, Order, OrderSide, PositionSide};
+use safe_cex_engine::VenueAction;
 use safe_cex_engine::engine::{Command, CommandId, Fill};
 use safe_cex_engine::error::{Outcome, VenueError};
 use safe_cex_engine::model::{self as engine, CancelOrderRef, PlaceOrderOpts};
+use safe_cex_exec::native::{FreshRead, parse_fresh_read};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tealstreet_events::v1::{
@@ -57,6 +62,8 @@ const LIFETIME: &str = "resident";
 /// leaving sends no input.
 const IDLE_CHECK: Duration = Duration::from_secs(5);
 
+/// How long a positions read is awaited (TEAL-1071): past the next ask its answer counts for nothing.
+const READ_ANSWER: Duration = Duration::from_secs(15);
 /// How long a write's answer is awaited, signer held. The algo port settles the account's own
 /// pre-dispatch refusals; a write the account never answers would otherwise keep a return to
 /// COSIGNED busy for good. Past it the write may still rest: its side stays held (`Unresolved`).
@@ -75,6 +82,11 @@ const REPLAN_RECHECK: &str = "\u{1}";
 /// so that neither delays nor drops the other.
 fn retry_key(k: &str) -> String {
     format!("retry\u{0}{k}")
+}
+
+/// The `rechecks` key of the check on a stop still past its max loss on venue key `k` (TEAL-1080).
+fn past_loss_key(k: &str) -> String {
+    format!("past-loss\u{0}{k}")
 }
 
 /// The account's policy as a client delivers it (§14), under the router's revision. Each member is
@@ -421,6 +433,8 @@ struct Snapshot {
     positions_loaded: bool,
     balance_loaded: bool,
     positions_complete: bool,
+    positions_requested_at: Option<f64>,
+    positions_undated: u64,
     orders_loaded: bool,
     orders_stale: bool,
     account_orders_read_at: Option<f64>,
@@ -528,20 +542,6 @@ fn has_margin_row(extras: &StoreExtras, market: &Market) -> bool {
     rows.is_some_and(|rows| rows.iter().any(|row| row.currency == currency))
 }
 
-/// The venue lists balances per currency, but none for the coin this market is margined in: not
-/// read yet. The account's total is other currencies' money, so it prices nothing here (TEAL-1091).
-/// A dollar currency's missing row still reads the total, as in NX: both are dollars.
-fn lacks_margin_row(extras: &StoreExtras, market: &Market) -> bool {
-    let currency = get_margin_currency(Some(market), "");
-    !currency.is_empty()
-        && !currency.contains("USD")
-        && extras
-            .currency_balances
-            .as_ref()
-            .is_some_and(|rows| !rows.is_empty())
-        && !has_margin_row(extras, market)
-}
-
 fn extras_of(store: &AlgoStore) -> StoreExtras {
     StoreExtras {
         currency_balances: store.currency_balances.clone(),
@@ -553,6 +553,81 @@ fn extras_of(store: &AlgoStore) -> StoreExtras {
 fn positive(value: f64) -> Option<f64> {
     (value.is_finite() && value > 0.0).then_some(value)
 }
+
+fn positions_of(store: &AlgoStore) -> Vec<HostPosition> {
+    store
+        .positions
+        .iter()
+        .map(|p| HostPosition {
+            position: position_of(p, None),
+            liquidation_price: positive(p.liquidation_price),
+        })
+        .collect()
+}
+
+/// Each order's remaining native size, by id.
+fn native_of(store: &AlgoStore) -> BTreeMap<String, f64> {
+    store
+        .orders
+        .iter()
+        .filter_map(|o| Some((o.id.clone(), o.extra.as_ref()?.remaining_native?)))
+        .collect()
+}
+
+/// TS followClosed (TEAL-1071): follows the account's open trades on the store as it is now; true when
+/// one's max loss was dropped.
+fn follow_closed_trades(
+    state: &mut AutoStopState,
+    store: &AlgoStore,
+    account: &str,
+    private_live: bool,
+) -> bool {
+    if !state.has_open_frozen_max_loss(account) {
+        return false;
+    }
+    let loaded = store.loaded.unwrap_or_default();
+    let view = TradesView {
+        positions: &positions_of(store),
+        positions_loaded: loaded.positions,
+        positions_complete: loaded.positions_complete,
+        balance_loaded: loaded.balance,
+        live: private_live && !loaded.orders_stale,
+        positions_requested_at: store.positions_requested_at,
+        positions_undated: store.positions_undated,
+        has_market: &|symbol| store.markets.contains_key(symbol),
+    };
+    state.follow_closed_trades(account, None, &view, executor::now_ms())
+}
+
+/// TS readSidePosition: one side of a `readPositions` answer. None where the venue has no such read, it
+/// failed, or the answer is malformed: none of those says anything about the side.
+fn side_position(read: Option<&FreshRead>, ask: &SideAsk) -> Option<SidePosition> {
+    let read = read?;
+    if read.skipped.contains(&ask.symbol) {
+        return Some(SidePosition::Unlisted);
+    }
+    let open = read.open.iter().any(|row| {
+        row.symbol == ask.symbol && row.side == side_name(ask.side) && row.contracts != 0.0
+    });
+    Some(if open {
+        SidePosition::Open
+    } else {
+        SidePosition::Flat
+    })
+}
+
+/// The positions tables and row changes counted, what the store had loaded, and whether the private
+/// connection was up.
+type Followed = (
+    Option<f64>,
+    u64,
+    engine::UpdateIds,
+    Option<engine::Loaded>,
+    bool,
+);
+
+/// A positions read on its way, with the sides it was asked for.
+type SideRead = std::pin::Pin<Box<dyn Future<Output = (Vec<SideAsk>, Option<FreshRead>)>>>;
 
 impl Snapshot {
     fn read(
@@ -584,23 +659,14 @@ impl Snapshot {
         Snapshot {
             venue: store.venue.clone(),
             orders: store.orders.iter().map(|o| Rc::new(order_of(o))).collect(),
-            positions: store
-                .positions
-                .iter()
-                .map(|p| HostPosition {
-                    position: position_of(p, None),
-                    liquidation_price: positive(p.liquidation_price),
-                })
-                .collect(),
-            native: store
-                .orders
-                .iter()
-                .filter_map(|o| Some((o.id.clone(), o.extra.as_ref()?.remaining_native?)))
-                .collect(),
+            positions: positions_of(store),
+            native: native_of(store),
             positions_loaded: loaded.positions,
-            // a total that is no finite number waits by the book it prices, not here (TEAL-1091)
-            balance_loaded: BalanceRead::of(store) != BalanceRead::Unread,
+            // raw, as in `follow_closed_trades`: a total that is no number still proves the list read
+            balance_loaded: loaded.balance,
             positions_complete: loaded.positions_complete,
+            positions_requested_at: store.positions_requested_at,
+            positions_undated: store.positions_undated,
             orders_loaded: loaded.orders,
             orders_stale: loaded.orders_stale,
             account_orders_read_at: store.account_orders_read_at,
@@ -721,6 +787,8 @@ pub(crate) struct Resident {
     gate: Gate,
     /// Who holds the account live.
     held_live: Box<dyn Fn() -> Presence>,
+    /// The account's private connection is up (TS `store.socketHealth`).
+    private_live: Box<dyn Fn() -> bool>,
     /// Sends a frame to every live holder.
     broadcast: Box<dyn Fn(String)>,
     /// Set by the algo host when the account's disposal begins.
@@ -755,6 +823,10 @@ pub(crate) struct Resident {
     maintaining_seen: Option<u64>,
     /// A socket joined since the writer was last sent: send it even if it did not change.
     readvertise: bool,
+    /// Positions reads not answered yet (TEAL-1071).
+    side_reads: FuturesUnordered<SideRead>,
+    /// What the account's trades were last followed on.
+    followed: Option<Followed>,
     /// The venue refusal (`refuses_stop_amends`) was logged for this account.
     venue_refusal_logged: bool,
     /// Read by `run`, and by `send` so a delivery queued during a round ends that round.
@@ -1096,6 +1168,9 @@ fn proven_flat(store: &AlgoStore, symbol: &str, side: PositionSide) -> bool {
         positions_loaded: loaded.positions,
         balance_loaded: loaded.balance,
         positions_complete: loaded.positions_complete,
+        positions_requested_at: store.positions_requested_at,
+        positions_undated: store.positions_undated,
+        private_live: false,
         orders_loaded: loaded.orders,
         orders_stale: loaded.orders_stale,
         account_orders_read_at: store.account_orders_read_at,
@@ -1230,6 +1305,7 @@ impl Resident {
         owner: &str,
         gate: Gate,
         held_live: Box<dyn Fn() -> Presence>,
+        private_live: Box<dyn Fn() -> bool>,
         broadcast: Box<dyn Fn(String)>,
         stopped: Rc<Cell<bool>>,
         mark: Box<dyn Fn(CommandId) -> Mark>,
@@ -1243,6 +1319,7 @@ impl Resident {
             owner: owner.to_owned(),
             gate,
             held_live,
+            private_live,
             broadcast,
             stopped,
             policy: None,
@@ -1264,6 +1341,8 @@ impl Resident {
             // from zero: a maintaining client that came and went before the first read still counts
             maintaining_seen: Some(0),
             readvertise: false,
+            side_reads: FuturesUnordered::new(),
+            followed: None,
             venue_refusal_logged: false,
             inputs: None,
             queued: Vec::new(),
@@ -1329,6 +1408,7 @@ impl Resident {
             None => {
                 let mut policy = Policy::of(delivery);
                 self.take_on_confirmed(&mut policy.state);
+                policy.state.take_on_trades(self.held().trades());
                 self.policy = Some(policy);
             }
         }
@@ -1367,12 +1447,14 @@ impl Resident {
         let mut changes = self.port.subscribe();
         self.inputs = Some(inputs);
         loop {
+            self.ask_exchange();
             let now = executor::now_ms();
             let due = self
                 .rechecks
                 .values()
                 .copied()
                 .chain(self.maintainer.next_unprotected_overdue())
+                .chain(self.closed_trades_due())
                 .fold(f64::INFINITY, f64::min);
             let wait = if due.is_finite() {
                 Duration::from_millis((due - now).clamp(0.0, IDLE_CHECK.as_millis() as f64) as u64)
@@ -1385,6 +1467,9 @@ impl Resident {
             };
             // the maintainer runs as the web's does: on rows, a delivery or a due recheck
             let mut woken = tokio::select! {
+                Some((asked, read)) = self.side_reads.next(), if !self.side_reads.is_empty() => {
+                    self.note_side_answers(&asked, read.as_ref())
+                }
                 change = changes.recv() => {
                     let Some(change) = change else {
                         self.advertise(Writer::Client);
@@ -1425,13 +1510,133 @@ impl Resident {
                     return;
                 }
                 let delivered = self.apply_queued();
-                self.round(woken || delivered).await;
+                let dropped = self.follow_trades(delivered);
+                self.round(woken || delivered || dropped).await;
                 if self.queued.is_empty() && self.whole_order_notes.is_empty() {
                     break;
                 }
                 woken = true;
             }
         }
+    }
+
+    /// TEAL-1071: a position gone between two rounds closed, whoever writes. Follows only on a new positions
+    /// table, a change of rows, of what is loaded or of the connection, or when `forced`; true when a max loss
+    /// was dropped.
+    fn follow_trades(&mut self, forced: bool) -> bool {
+        if !self.trades_moved() && !forced {
+            return false;
+        }
+        let Some(mut policy) = self.policy.take() else {
+            return false;
+        };
+        let dropped = self.follow_trades_in(&mut policy.state);
+        self.policy = Some(policy);
+        dropped
+    }
+
+    fn trades_moved(&mut self) -> bool {
+        let live = (self.private_live)();
+        let store = self.port.store();
+        let read = Some((
+            store.positions_requested_at,
+            store.positions_undated,
+            store.update_ids,
+            store.loaded,
+            live,
+        ));
+        std::mem::replace(&mut self.followed, read) != read
+    }
+
+    fn follow_trades_in(&self, state: &mut AutoStopState) -> bool {
+        let live = (self.private_live)();
+        let dropped = follow_closed_trades(state, &self.port.store(), &self.account, live);
+        self.keep_trades(state);
+        dropped
+    }
+
+    /// Keeps what is known of the open trades beside the holds, for a rebuilt account's resident on this box
+    /// (TEAL-1071): a trade in doubt stays in doubt there, and one known to be over stays over.
+    fn keep_trades(&self, state: &AutoStopState) {
+        self.held()
+            .keep_trades(state.trade_memory(), executor::now_ms());
+    }
+
+    /// The round may have passed the side already, so one that lost its max loss is planned again.
+    fn follow_trades_in_round(&mut self, state: &mut AutoStopState) {
+        if self.follow_trades_in(state) {
+            self.rechecks
+                .insert(REPLAN_RECHECK.to_owned(), executor::now_ms());
+        }
+    }
+
+    /// Only the writer asks, where the venue has such a read; elsewhere the record waits for another proof.
+    fn may_ask_exchange(&self) -> bool {
+        self.writer_now() == Writer::Resident && self.port.capabilities().fresh_positions
+    }
+
+    /// When the exchange is asked next.
+    fn closed_trades_due(&self) -> Option<f64> {
+        let due = self
+            .policy
+            .as_ref()?
+            .state
+            .closed_trades_due(&self.account)?;
+        self.may_ask_exchange().then_some(due)
+    }
+
+    /// Asks the exchange for the positions of the sides that wait for it, all in one read and beside the
+    /// rounds.
+    fn ask_exchange(&mut self) {
+        if !self.may_ask_exchange() {
+            return;
+        }
+        let Some(policy) = &mut self.policy else {
+            return;
+        };
+        let asks = policy
+            .state
+            .take_side_asks(&self.account, executor::now_ms());
+        if asks.is_empty() {
+            return;
+        }
+        let answer = self.port.command(Command::Venue {
+            command: self.port.next_command_id(),
+            action: VenueAction::ReadPositions,
+        });
+        let account = self.account.clone();
+        self.side_reads.push(Box::pin(async move {
+            let read = match tokio::time::timeout(READ_ANSWER, answer).await {
+                Ok(Ok(reply)) => serde_json::from_str(&reply)
+                    .ok()
+                    .and_then(|reply| parse_fresh_read(&reply))
+                    .ok_or_else(|| "its answer could not be read".to_owned()),
+                Ok(Err(error)) => Err(error.message),
+                Err(_) => Err("no answer".to_owned()),
+            };
+            if let Err(cause) = &read {
+                crate::state::Log::warn(&format!(
+                    "{account}: resident auto stop: positions read failed: {cause}"
+                ));
+            }
+            (asks, read.ok())
+        }));
+    }
+
+    fn note_side_answers(&mut self, asked: &[SideAsk], read: Option<&FreshRead>) -> bool {
+        let Some(policy) = &mut self.policy else {
+            return false;
+        };
+        let mut dropped = false;
+        for ask in asked {
+            if let Some(answer) = side_position(read, ask) {
+                dropped |= policy.state.note_side_answer(&self.account, ask, answer);
+            }
+        }
+        if let Some(policy) = &self.policy {
+            self.keep_trades(&policy.state);
+        }
+        dropped
     }
 
     /// Queues a delivery (true) or ends writes on a stop.
@@ -1840,6 +2045,9 @@ impl Resident {
             positions_loaded: loaded.positions,
             balance_loaded: loaded.balance,
             positions_complete: loaded.positions_complete,
+            positions_requested_at: store.positions_requested_at,
+            positions_undated: store.positions_undated,
+            private_live: false,
             orders_loaded: loaded.orders,
             orders_stale: loaded.orders_stale,
             account_orders_read_at: store.account_orders_read_at,
@@ -1920,6 +2128,8 @@ impl Resident {
                 });
             }
         }
+        // a trade this round froze is seen now, not when its next row changes (TEAL-1071)
+        self.follow_trades_in_round(&mut policy.state);
     }
 
     /// Keeps how this round read the balances, saying once when one is no reading. One that is no
@@ -1997,6 +2207,7 @@ impl Resident {
             self.rechecks.insert(REPLAN_RECHECK.to_owned(), now);
         }
         let snapshot = self.snapshot(policy, Some(symbol), now);
+        let private_live = (self.private_live)();
         let remaining = |order: &Order| snapshot.native.get(&order.id).copied();
         let view = StoreView {
             exchange_name: &snapshot.venue,
@@ -2005,6 +2216,9 @@ impl Resident {
             positions_loaded: snapshot.positions_loaded,
             balance_loaded: snapshot.balance_loaded,
             positions_complete: snapshot.positions_complete,
+            positions_requested_at: snapshot.positions_requested_at,
+            positions_undated: snapshot.positions_undated,
+            private_live,
             orders_loaded: snapshot.orders_loaded,
             orders_stale: snapshot.orders_stale,
             account_orders_read_at: snapshot.account_orders_read_at,
@@ -2044,6 +2258,12 @@ impl Resident {
             }
             Event::CancelRetry { k } => {
                 self.rechecks.remove(&retry_key(&k));
+            }
+            Event::CheckPastLossAfter { k, delay_ms } => {
+                self.rechecks.insert(past_loss_key(&k), now + delay_ms);
+            }
+            Event::CancelPastLossCheck { k } => {
+                self.rechecks.remove(&past_loss_key(&k));
             }
             Event::CancelRecheck { k } => {
                 self.rechecks.remove(&k);
@@ -2118,11 +2338,14 @@ impl Resident {
 
     /// Waits up to `WRITE_ANSWER` for a write's answer, taking inputs meanwhile: a joiner is
     /// answered at once (TEAL-838), and a delivery or stop is queued for the round to see.
+    /// It follows the account's trades too: one that closes and gives way to another meanwhile is over.
     async fn await_answer<F: std::future::Future>(
         &mut self,
+        state: &mut AutoStopState,
         answer: F,
     ) -> Result<F::Output, tokio::time::error::Elapsed> {
         let mut inputs = self.inputs.take();
+        let mut changes = self.port.subscribe();
         self.writing_out = true;
         let waited = tokio::time::timeout(WRITE_ANSWER, async {
             tokio::pin!(answer);
@@ -2132,6 +2355,11 @@ impl Resident {
                 };
                 tokio::select! {
                     output = answer.as_mut() => break output,
+                    Some(_) = changes.recv() => {
+                        if self.trades_moved() {
+                            self.follow_trades_in_round(state);
+                        }
+                    }
                     input = open.recv() => match input {
                         Some(input) => {
                             self.take_input(input);
@@ -2413,7 +2641,7 @@ impl Resident {
         let tagged = placement.as_ref().is_some_and(|(.., tag)| tag.is_some());
         let mut unanswered =
             Unanswered((!tagged).then(|| (self.owner.clone(), venue.clone(), summary)));
-        let answer = self.await_answer(queued).await;
+        let answer = self.await_answer(state, queued).await;
         // answered, or timed out and reported below: either way not cut short
         unanswered.0 = None;
         let Ok(answer) = answer else {

@@ -728,6 +728,7 @@ All application messages are JSON text frames of the form `{"t": <type>, "d": <d
 
 | `t`              | `d`                                                               | Behaviour                                                                                                                                                                                                                                                                                                                  |
 | ---------------- | ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `resume`         | `{resumeProof}`                                                   | First frame of a socket that presented `resume=<id>`: only the parking session's in-band proof resumes or takes it over                                                                                                                                                                                                    |
 | `init`           | `InitPayload` (same fields as `server.ts`)                        | Builds a new account or re-snapshots matching settings; changing an existing private account requires `apply-settings`                                                                                                                                                                                                     |
 | `apply-settings` | `{accountName, instanceId}`                                       | An admitted private client explicitly stops its current account before reinitializing with new settings                                                                                                                                                                                                                    |
 | `msg`            | `{op, data?, accountName, instanceId?}`                           | Account op, see below                                                                                                                                                                                                                                                                                                      |
@@ -798,7 +799,8 @@ resumed socket, after `resume` and before any re-added `init`; releasing only th
 session's hold, it never stops an account another device holds, live or parked
 (TEAL-1098). When the resume took nothing back, because its session is still open or
 was already resumed by a socket that dropped, that `dispose` releases the COSIGNED
-label from the session the resume named, or the one it was resumed as, at once. It
+label from the session the resume named, or the one it was resumed as, at once. That
+needs the named session's proof in the `resume` frame, as resuming it does. It
 never reaches another user's session or a DELEGATED label. Late replaced-facade disposal is
 already withheld by the worker. The other-registration DELEGATED holder rules
 remain in force.
@@ -889,7 +891,7 @@ sections (ORDERS, POSITIONS, tickers, books) are unchanged by this option.
 
 | `t`        | `d`                                                   | When                                                                                                                                       |
 | ---------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `session`  | `{resumeId, resumed, resumeProof?, delegatedResume?}` | On open, for `resumable=1` sockets; `resumeProof` authorizes a later DELEGATED claim, `delegatedResume` lists labels this socket may claim |
+| `session`  | `{resumeId, resumed, resumeProof?, delegatedResume?}` | On open for `resumable=1` sockets; when an admitted socket presented `resume=<id>`, after its first frame; `resumeProof` authorizes a later resume, `delegatedResume` lists labels this socket may claim |
 | `msg`      | `{op, accountName, data, ...}`                        | Account output (see Frames and Replies)                                                                                                    |
 | `sign-req` | the signer request (4yjlw0)                           | Remote signing                                                                                                                             |
 | `echo`     | `{id, pad}`                                           | Echo probe every `SIGNER_ECHO_PROBE_MS`, default unchanged                                                                                 |
@@ -1586,7 +1588,7 @@ Sessions and resume (same semantics as today):
   - private accounts are parked under `resumeId` for 60s, bound to `userId`;
   - other accounts are disposed;
   - chases and TWAPs live with the account and keep running through the park (Sam, the COSIGNED blip window); a socket close no longer ends chases. A joining socket gets the algo store rows again.
-- **Resume:** a new socket presenting `resume=<id>` with the same `userId` adopts parked COSIGNED accounts. It receives `session {resumed:true}` when at least one account resumes. DELEGATED accounts are not adopted at open. The socket whose resume consumed the id (and only it) may claim each parked DELEGATED label, within the same grace, with `init {signingMode:"delegated", resume:true, resumeProof}` and no `sealed`. `resumeProof` is the parking socket's in-band session-frame value, never sent in a URL; owner, label, venue, identity digest and handover settings must match the parked account. The claim keeps the resident actor and signer, with no key offer, handover or venue probe (AGT-54). Any mismatch, an expired grace, a foreign or second socket, a router fence or the DELEGATED kill switch answers the transient `resume_unavailable` init refusal, and the client falls back to the ordinary handover. On an account a Cosigned choice barred (a release or an AGT-383 in-place return), the refusal is the permanent `mode_released` instead. Unclaimed parked holders retain their original expiry; a sealed init always takes shared admission.
+- **Resume:** a new socket presenting `resume=<id>` with the same `userId` adopts parked COSIGNED accounts only when its first frame is `resume {resumeProof}` carrying the proof issued to that session (TEAL-376). The URL id alone resumes nothing and takes no live session over; any other first frame is handled normally after a `session {resumed:false}`, so the client joins with a fresh proof. A user the router has fenced, or a user drain is moving, when that frame arrives resumes nothing either, and both are checked again after a takeover's wait; `Registry::take_over` itself refuses without the open session's proof. The 60-second grace is a deadline checked at every claim, not only the expiry timer. It receives `session {resumed:true}` when at least one account resumes. DELEGATED accounts are not adopted at open. The socket whose resume consumed the id (and only it) may claim each parked DELEGATED label, within the same grace, with `init {signingMode:"delegated", resume:true, resumeProof}` and no `sealed`. `resumeProof` is the parking socket's in-band session-frame value, never sent in a URL; owner, label, venue, identity digest and handover settings must match the parked account. The claim keeps the resident actor and signer, with no key offer, handover or venue probe (AGT-54). Any mismatch, an expired grace, a foreign or second socket, a router fence or the DELEGATED kill switch answers the transient `resume_unavailable` init refusal, and the client falls back to the ordinary handover. On an account a Cosigned choice barred (a release or an AGT-383 in-place return), the refusal is the permanent `mode_released` instead. Unclaimed parked holders retain their original expiry; a sealed init always takes shared admission.
   - Its first `init` with an identical fingerprint keeps the account and sends a snapshot.
   - A different private fingerprint is refused until an admitted client uses an
     explicit settings action; parked clients and resident copies keep their settings.
@@ -2119,9 +2121,23 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   NX prices those from the account's total, which is other currencies' money. A venue that lists none, and a
   dollar currency with no row, still read the total, as in NX. Only markets Auto SL manages, under a percentage
   max loss, are waited for or reported.
+- **A closed trade's max loss (TEAL-1071).** The resident follows each open trade's frozen max loss from the delivery that
+  brings it, then on every positions read and every change of rows, of what is loaded or of the private connection, writer
+  or not, and while a write of its own is out. Only proof that the trade closed ends it, never time (`closed_trade.rs`;
+  the rule and its limits are in the crate's README, "A closed trade's max loss"). After a restart or a handover that is
+  the exchange's answer or the first complete positions list asked for since. It asks with the engine's `readPositions`,
+  one read for all sides, after 15 s doubling to 5 min, only while it is the writer and only where the venue has the
+  read (`fresh_positions`; Bybit has it except on spot); a round never waits for the answer. `Store::positions_requested_at`
+  dates a complete list by the oldest request behind it, so a list built from several reads is never taken for newer than
+  it is. `Store::positions_undated` counts the lists proven over a stream, which have no date. A page may still hold the
+  ended record in its settings, so the resident drops it from each delivery that carries it unchanged. The resident of an
+  account rebuilt on this box takes that over beside the holds (`HeldSides::keep_trades`), with which trades are in
+  doubt. Neither outlives the process. A loaded balance that is no finite number still proves the list was read, as in
+  NX, so a trade that closes meanwhile is over.
 - **Not yet.** `risk.*` events (warnings go to the journal), sizing automated openings, running
   chases/TWAPs in the book, and two store extras the CLI reads (`balance_info`, `contracts_native`).
-  Each step re-reads the store and rebuilds the book on the engine thread, and every DELEGATED account runs a task that wakes every 5 s, before any policy
+  Each step re-reads the store and rebuilds the book on the engine thread, and every DELEGATED account
+  runs a task that wakes every 5 s, before any policy
   arrives too. Measured idle (1000 residents, debug build): about 0.08 ms CPU per resident per
   minute.
 
