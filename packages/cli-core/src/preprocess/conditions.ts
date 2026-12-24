@@ -1,6 +1,6 @@
 import { PositionSide, type Ticker } from '@tealstreet/safe-cex/src/types';
 import type { ExchangeLike } from '../types';
-import { resolveMarketSymbol } from '../utils/resolveMarketSymbol';
+import { marketRefusal, resolveMarketSymbol } from '../utils/resolveMarketSymbol';
 import { ID_SUFFIX_RE, peelParenBlock, whitespaceTokenize } from './parserUtils';
 import { evaluateLiveVarSource } from './reactiveVars';
 import { resolveTrackedVar } from './trackedVars';
@@ -10,17 +10,19 @@ import type { PreprocessContext, PreprocessStore } from './types';
  * A condition's typed symbol, read through safe-cex when checked (the exchange is re-resolved at
  * fire time); `undefined` when nothing matches. It never prefers a held market: a chain's order and
  * its condition must name the same market (`buy eth; wait long eth`). Checks poll every 100 ms, so
- * the answer is kept until the exchange, its markets or its tickers change (their 24h volume picks
- * between duplicate listings, for an order too).
+ * the answer is kept until the exchange or its markets change.
  */
 const conditionSymbol = (typed: string | undefined) => {
-  let memo: { exchange: ExchangeLike; markets: unknown; tickers: unknown; symbol: string | undefined } | undefined;
+  let memo: { exchange: ExchangeLike; markets: unknown; symbol: string | undefined } | undefined;
   return (exchange: ExchangeLike): string | undefined => {
     if (!typed) return undefined;
-    const { markets, tickers } = exchange.store ?? {};
-    if (memo && memo.exchange === exchange && memo.markets === markets && memo.tickers === tickers) return memo.symbol;
+    const markets = exchange.store?.markets;
+    if (memo && memo.exchange === exchange && memo.markets === markets) return memo.symbol;
     const symbol = resolveMarketSymbol(exchange, typed);
-    memo = { exchange, markets, tickers, symbol };
+    // Thrown, not false: `if not long X` would otherwise act on a market nobody could read.
+    const refusal = symbol === undefined ? marketRefusal(exchange, typed) : undefined;
+    if (refusal) throw new Error(`condition: ${refusal}`);
+    memo = { exchange, markets, symbol };
     return symbol;
   };
 };

@@ -4,6 +4,7 @@ import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { GREEN, RED, RESET, DIM, CYAN } from './colors';
 import { formatBaseSize, formatOrderBaseSize } from '../../utils/formatBaseSize';
+import { marketRefusal } from '../../utils/resolveMarketSymbol';
 
 /**
  * Chart line for position or order overlay
@@ -484,7 +485,7 @@ export class ChartCommand extends TradingBaseCommand {
 
     // Validate symbol exists
     if (!this.validateSymbol(exchange, targetSymbol)) {
-      return { error: `Unknown symbol: ${targetSymbol}` };
+      return { error: marketRefusal(exchange, targetSymbol) ?? `Unknown symbol: ${targetSymbol}` };
     }
 
     return { symbol: targetSymbol, timeframe, limit };

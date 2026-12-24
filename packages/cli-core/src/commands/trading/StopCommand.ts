@@ -102,7 +102,7 @@ export class StopCommand extends TradingBaseCommand {
 
     if (symbolIndex > 0 && symbolIndex <= pricePosition) this.refuseAmbiguousOrderToken(args[symbolIndex]);
     const targetSymbol = symbolIndex > 0 ? this.validateSymbols(exchange, [args[symbolIndex]])[0] : ctx.symbol;
-    if (targetSymbol === undefined) return this.error(this.unknownOrderArgument(args[symbolIndex]));
+    if (targetSymbol === undefined) return this.error(this.unknownOrderArgument(ctx, args[symbolIndex]));
     if (pricePosition > 0 && args[pricePosition] !== undefined) {
       const ticker = exchange.store?.tickers?.find((ticker) => ticker.symbol === targetSymbol);
       const currentPrice = ticker?.last;

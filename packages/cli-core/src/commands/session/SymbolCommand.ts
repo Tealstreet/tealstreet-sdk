@@ -1,4 +1,4 @@
-import { resolveSymbolIfListed } from '../../utils/resolveMarketSymbol';
+import { marketRefusal, resolveSymbolIfListed } from '../../utils/resolveMarketSymbol';
 import { BaseCommand } from '../BaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 
@@ -34,7 +34,10 @@ export class SymbolCommand extends BaseCommand {
     // user cannot yet validate.
     const resolved = resolveSymbolIfListed(ctx.exchange, rawSymbol);
     if (!resolved) {
-      return this.error(`Unknown symbol "${newSymbol}" on ${ctx.exchange?.name ?? 'this exchange'}.`);
+      return this.error(
+        marketRefusal(ctx.exchange, rawSymbol) ??
+          `Unknown symbol "${newSymbol}" on ${ctx.exchange?.name ?? 'this exchange'}.`,
+      );
     }
 
     ctx.adapter.setDefaultSymbol(resolved);

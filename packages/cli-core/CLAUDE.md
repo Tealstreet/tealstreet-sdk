@@ -366,12 +366,21 @@ double-convert. `BuyCommand.test.ts` now covers both linear ctVal directions.
 Every typed symbol (order commands' `validateSymbols`, `transformSymbol`,
 `symbol` and the bare-symbol prompt shorthand, `position`, `cancel`,
 `whitelist`/`fatfinger`, and the `wait`/`if`/`when` conditions) goes
-through `utils/resolveMarketSymbol.ts`, a thin wrapper over safe-cex
-`resolveMarket` (TEAL-582) with a USDT default for a bare base and ticker
-volume for its tie-break. Do not add a local matcher beside it: the old
-base-prefix one took `SFPUSDT` and `stop` for `SUSDT`, and the old exact-only
-check in `scale` was a second policy. A TradingView ticker
-(`BINANCE:BTCUSDT.P`) resolves here too.
+through `utils/resolveMarketSymbol.ts`, over safe-cex `resolveMarket` (TEAL-582)
+with a USDT default for a bare base. Do not add a local matcher beside it: the
+old base-prefix one took `SFPUSDT` and `stop` for `SUSDT`, and the old exact-only
+check in `scale` was a second policy.
+
+**`resolveMarket` guesses; `readTypedMarket` (`utils/typedMarket.ts`) does not.** The
+resolver treats a prefix and a product as hints, swaps an unlisted quote and breaks
+ties by volume. An order may not: a venue, builder DEX, product or quote the user
+typed must be the market's, and several equal fits are a refusal. Such text resolves
+to `undefined`, so every "unknown symbol" path already sends nothing, and
+`marketRefusal` words the error with the choices. Conditions throw it, because `if not
+long X` would act on a market nobody could read. The rule and the refused fixture
+rows are the command bar's (NX `command-core` `args/typedMarket.ts`, TEAL-581):
+change both together.
+
 `resolveMarketSymbol.parity.test.ts` holds it to the shared resolver fixture and
 to real listings from every venue. Test fixtures need real market `id`s and a
 real venue `name`: since TEAL-676 an unknown name is refused (`unknownExchange`),
@@ -428,8 +437,7 @@ signed/unsigned numeric, or a relative percent (`+1%` / `-1.1%`) is rejected
 upfront. It stays load-bearing with `resolveMarket`, which matches a venue's
 numeric market id exactly (Lighter's `69`): `assertUnambiguousOrderModifiers`,
 the prompt shorthand and `wait fill` apply the same refusal. Conditions memoise
-their resolution per exchange, market list and ticker list (24h volume breaks
-ties between duplicate listings), because `wait` checks every 100 ms and an
+their resolution per exchange and market list, because `wait` checks every 100 ms and an
 unknown symbol costs about 2 ms to refuse.
 
 **A held market decides only `pos`, and only for a bare base.**

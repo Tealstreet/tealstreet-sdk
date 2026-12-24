@@ -212,6 +212,36 @@ describe('unknown order arguments', () => {
     expect(result.taskAction).toBeUndefined();
   });
 
+  // An order never goes to a venue, product or quote the user did not type (TEAL-582).
+  it.each(orders)('refuses a market this account does not list, before any write or task: %s', async (command) => {
+    for (const typed of ['BINANCE:SOLUSDT.P', 'BYBIT:SOLUSDT', 'SOLUSDC', 'SOL/USD:SOL']) {
+      const { run, write, startChase } = fixture();
+      const result = await run(`${command} ${typed}`);
+      expect(result.success, typed).toBe(false);
+      expect(write, typed).not.toHaveBeenCalled();
+      expect(startChase, typed).not.toHaveBeenCalled();
+      expect(result.taskAction, typed).toBeUndefined();
+    }
+  });
+
+  it.each(['buy $500', 'sell $500 at 75800', 'swarm buy $500 into 5', 'stop at 75700'])(
+    'names the choices when it refuses a market: %s',
+    async (command) => {
+      const { run } = fixture();
+      expect((await run(`${command} BINANCE:SOLUSDT.P`)).error).toContain(
+        'BINANCE:SOLUSDT.P names BINANCE, but this is a bybit account. It lists SOLUSDT',
+      );
+    },
+  );
+
+  it('refuses to cancel on a market this account does not list', async () => {
+    const { run, write } = fixture();
+    for (const command of ['cancel BTCUSDC', 'cancel buys BINANCE:BTCUSDT.P']) {
+      expect((await run(command)).error, command).toContain('Nothing was cancelled.');
+    }
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it.each(orders)('explains sl= without sending anything: %s', async (command) => {
     const { run, write, startChase } = fixture();
     const result = await run(`${command} sl=75700`);

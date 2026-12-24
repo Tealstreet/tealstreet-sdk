@@ -195,10 +195,10 @@ buy $100 BTCUSDT         # OK — explicit, resolvable symbol
 ```
 
 Resolution never takes a prefix, so a typo cannot land on a nearby market. It
-does read other spellings of a real market ([Symbols](../reference/commands.md#symbols)):
-on a USDT-only account `XBTUSD` trades `BTCUSDT`, because XBT is BTC and a USD
-stablecoin stands in for an unlisted USD. Where the account lists both
-(`BTCUSD` and `BTCUSDT`), the one you wrote is the one you trade. Omitting the
+does read other spellings of the same market ([Symbols](../reference/commands.md#symbols)):
+`XBT/USDT` trades `BTCUSDT`. A quote, venue or product the account does not
+list is refused with the markets you can type instead, so `XBTUSD` on a
+USDT-only account and `BINANCE:BTCUSDT.P` on a Bybit account send nothing. Omitting the
 symbol entirely still falls back to the focused symbol by design. Source:
 `BaseBuySellCommand.ts`.
 

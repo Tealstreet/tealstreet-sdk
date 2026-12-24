@@ -3,7 +3,7 @@ import { CommandCategory, type CommandContext, type CommandResult } from '../Com
 import { PositionSide } from '@tealstreet/safe-cex/src/types';
 import { formatPriceCompact } from '@tealstreet/utils/src/formatting';
 import { formatBaseSize } from '../../utils/formatBaseSize';
-import { resolveMarketSymbol } from '../../utils/resolveMarketSymbol';
+import { marketRefusal, resolveMarketSymbol } from '../../utils/resolveMarketSymbol';
 import {
   calculatePositionAccountLeverage,
   calculateTotalNotional,
@@ -43,7 +43,10 @@ export class PositionCommand extends BaseCommand {
     if (symbolArg && ctx.exchange) {
       // A bare base prefers a held market, so `pos btc` finds the BTC position whichever BTC market it is on.
       const held = new Set(positions.filter((p) => p.contracts !== 0).map((p) => p.symbol));
-      targetSymbol = resolveMarketSymbol(ctx.exchange, symbolArg, (m) => held.has(m.symbol)) ?? symbolArg.toUpperCase();
+      const named = resolveMarketSymbol(ctx.exchange, symbolArg, (m) => held.has(m.symbol));
+      const refusal = named === undefined ? marketRefusal(ctx.exchange, symbolArg) : undefined;
+      if (refusal) return this.error(refusal);
+      targetSymbol = named ?? symbolArg.toUpperCase();
     }
 
     // Find position for symbol

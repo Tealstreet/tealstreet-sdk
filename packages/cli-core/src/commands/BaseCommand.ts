@@ -1,5 +1,6 @@
 import type { Command, CommandCategory, CommandContext, CommandResult } from './Command';
 import { CommandType, CommandAvailability } from './Command';
+import { marketRefusal } from '../utils/resolveMarketSymbol';
 
 /**
  * Abstract base class for commands - provides common functionality
@@ -78,19 +79,20 @@ export abstract class BaseCommand implements Command {
     return undefined;
   }
 
-  protected unknownOrderArgument(token: string): string {
+  protected unknownOrderArgument(ctx: CommandContext, token: string): string {
     const value = token.slice(token.indexOf('=') + 1);
     const hint = /^sl=/i.test(token)
       ? ` Did you mean \`stop ${value}\`?`
       : /^tp=/i.test(token)
         ? ` For a bracket take-profit on buy/sell, use \`tp ${value}\`; for an existing position, use \`stop at ${value}\` with the trigger past the mark.`
         : '';
-    return `Unknown argument "${token}".${hint} Nothing was sent.`;
+    const refusal = marketRefusal(ctx.exchange, token);
+    return `Unknown argument "${token}".${hint}${refusal ? ` ${refusal}` : ''} Nothing was sent.`;
   }
 
   protected refuseOrderAssignments(ctx: CommandContext): CommandResult | undefined {
     const token = ctx.args._.slice(1).find((token) => /^(sl|tp)=/i.test(token));
-    return token === undefined ? undefined : this.error(this.unknownOrderArgument(token));
+    return token === undefined ? undefined : this.error(this.unknownOrderArgument(ctx, token));
   }
 
   // Call after parsing, before any write or task starts. Every positional token
@@ -100,7 +102,7 @@ export abstract class BaseCommand implements Command {
     const assignment = this.refuseOrderAssignments(ctx);
     if (assignment) return assignment;
     const token = ctx.args._.find((_, index) => !known.has(index));
-    if (token !== undefined) return this.error(this.unknownOrderArgument(token));
+    if (token !== undefined) return this.error(this.unknownOrderArgument(ctx, token));
     return undefined;
   }
 

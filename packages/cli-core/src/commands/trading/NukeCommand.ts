@@ -80,7 +80,7 @@ export class NukeCommand extends TradingBaseCommand {
 
       default:
         this.printError(ctx, 'Malformed command, correct syntax is nuke <positions|pos|orders|ord|all>');
-        return this.error(`Invalid syntax: ${this.unknownOrderArgument(args[1])}`);
+        return this.error(`Invalid syntax: ${this.unknownOrderArgument(ctx, args[1])}`);
     }
   }
 }

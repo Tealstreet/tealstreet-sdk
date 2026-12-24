@@ -1124,13 +1124,19 @@ describe('BuyCommand', () => {
       expect(exchange.placeOrder).not.toHaveBeenCalled();
     });
 
-    // TEAL-582: safe-cex resolveMarket reads XBT as BTC and lets USD stablecoins stand in for an
-    // unlisted USD, so on a USDT-only venue XBTUSD is the BTC perp rather than a typo.
-    it('resolves another venue spelling to the listed market', async () => {
+    it('resolves another spelling of the same base and quote', async () => {
       const exchange = createMockExchange();
-      const r = await command.execute(createMockContext(['buy', '$100', 'XBTUSD'], exchange, 'ETHUSDT'));
+      const r = await command.execute(createMockContext(['buy', '$100', 'XBT/USDT'], exchange, 'ETHUSDT'));
       expect(r.success).toBe(true);
       expect(exchange.placeOrder).toHaveBeenCalledWith(expect.objectContaining({ symbol: 'BTCUSDT' }));
+    });
+
+    it('refuses a quote the account does not list, naming the market it does', async () => {
+      const exchange = createMockExchange();
+      const r = await command.execute(createMockContext(['buy', '$100', 'XBTUSD'], exchange, 'ETHUSDT'));
+      expect(r.success).toBe(false);
+      expect(r.error).toContain('type BTCUSDT for that market');
+      expect(exchange.placeOrder).not.toHaveBeenCalled();
     });
 
     it('still falls back to the focused symbol when no symbol is given', async () => {

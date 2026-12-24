@@ -5,7 +5,7 @@ import type { ExchangeName } from '@tealstreet/safe-cex/src/types';
 import { isResolveRefusal, type MarketFacts, resolveMarket } from '@tealstreet/safe-cex/src/utils/symbolResolver';
 import { describe, expect, it } from 'vitest';
 
-import { resolveMarketSymbol } from './resolveMarketSymbol';
+import { marketRefusal, resolveMarketSymbol } from './resolveMarketSymbol';
 
 // The CLI (and the webhook listener, whose `{{ticker}}` lands in the same commands) reads symbols
 // only through safe-cex `resolveMarket` (TEAL-582). These tables hold it to that: the shared
@@ -25,16 +25,67 @@ const exchangeOf = (name: string, markets: readonly MarketFacts[]) =>
 const sampleMarkets = (exchange: string): MarketFacts[] =>
   samples[exchange].map(({ id, symbol, base, quote }) => ({ id, symbol, base, quote, active: true }));
 
+// Rows the resolver answers with a stand-in: another venue, product or quote than the typed one, or
+// one of several listings that fit. An order would trade it, so the CLI refuses with the choices, as
+// the command bar does (NX `command-core`, TEAL-581, pins the same rows).
+const REFUSED_STAND_INS = [
+  'bybit BINANCE:BTCUSDT.P (BTCUSDT)',
+  'bybit BINANCE:BTCUSDC.P (BTCPERP)',
+  'bybit BTC-PERP (BTCUSDT)',
+  'bybit XBTUSD (BTCUSDT)',
+  'bybit BINANCE:1000PEPEUSDT.P (1000PEPEUSDT)',
+  'bybitspot BINANCE:BTCUSDT.P (BTCUSDT)',
+  'binance BYBIT:BTCPERP (BTCUSDC)',
+  'binance OKX:BTC-USDT-SWAP (BTCUSDT)',
+  'binance KRAKEN:PF_XBTUSD (BTCUSDT)',
+  'binance HYPERLIQUID:kPEPE-PERP (1000PEPEUSDT)',
+  'hyperliquid BTCUSDT (BTC-PERP)',
+  'hyperliquid BINANCE:BTCUSDT.P (BTC-PERP)',
+  'hyperliquid BINANCE:1000PEPEUSDT.P (KPEPE-PERP)',
+  'hyperliquid KAITOUSDT (KAITO-PERP)',
+  'kraken BINANCE:BTCUSDT.P (PF_XBTUSD)',
+  'coinbase BINANCE:BTCUSDT.P (BTC_USDC-PERPETUAL)',
+  'lighter BINANCE:BTCUSDT.P (BTC)',
+  'lighter BINANCE:1000PEPEUSDT.P (1000PEPE)',
+  'derive BINANCE:BTCUSDT.P (BTCUSDC)',
+  'backpack BINANCE:1000PEPEUSDT.P (kPEPE_USDC_PERP)',
+  'cryptocom BTCUSDT (BTCUSD-PERP)',
+  'binance BTC (BTCUSDT)',
+  'krakenspot BINANCE:BTCUSDT (XBT/USDT)',
+  'krakenspot BINANCE:DOGEUSDT (XDG/USD)',
+  'bybit FX:EURUSD (EURUSDUSDT)',
+  'bybit HYPERLIQUID:KPEPEUSDC.P (1000PEPEUSDT)',
+  'binancespot T/USD (TUSDT)',
+  'binancespot T-USD (TUSDT)',
+  'binancespot KRAKEN:TUSD (TUSDT)',
+  'krakenspot KUCOIN:UUSDT (U/USD)',
+  'binance BTC/USD (BTCUSDT)',
+  'bybit OKX:BTCUSD_UM (BTCUSDT)',
+  'lighter EURUSDT (EURUSD)',
+  'lighter BYBIT:EURUSDT.P (EURUSD)',
+  'lighter HYPERLIQUID:SAMSUNGUSDC.P (SAMSUNGUSD)',
+  'bybit BTCUSDT (BTCPERP)',
+  'bybit BYBIT:BTCUSDT.P (BTCPERP)',
+  'lighter M87USDC (M87)',
+];
+
 describe('CLI symbols match the shared safe-cex resolver', () => {
-  it('answers every fixture row exactly as resolveMarket does, with its USDT default', () => {
+  it('answers every fixture row as resolveMarket does, or refuses with that market among the choices', () => {
     expect(fixture.resolve.length).toBeGreaterThan(100);
+    const refused: string[] = [];
     for (const row of fixture.resolve) {
       const markets: MarketFacts[] = fixture.marketSets[row.markets];
       const hit = resolveMarket(row.input, row.exchange, markets, 'USDT');
       const expected = isResolveRefusal(hit) ? undefined : markets[hit.index].symbol;
-      expect(resolveMarketSymbol(exchangeOf(row.exchange, markets), row.input), JSON.stringify(row)).toBe(expected);
       if (row.defaultQuote === 'USDT') expect(expected ?? null, JSON.stringify(row)).toBe(row.symbol);
+      const exchange = exchangeOf(row.exchange, markets);
+      const answer = resolveMarketSymbol(exchange, row.input);
+      if (answer === undefined && expected !== undefined) {
+        expect(marketRefusal(exchange, row.input), JSON.stringify(row)).toContain(expected);
+        refused.push(`${row.exchange} ${row.input} (${expected})`);
+      } else expect(answer, JSON.stringify(row)).toBe(expected);
     }
+    expect(refused.sort()).toEqual([...REFUSED_STAND_INS].sort());
   });
 
   it('reads every sampled market of every venue from its own symbol', () => {

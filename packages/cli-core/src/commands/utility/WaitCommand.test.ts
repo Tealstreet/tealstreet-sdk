@@ -270,30 +270,22 @@ describe('WaitCommand — position / long / short', () => {
     expect((await promise).success).toBe(true);
   });
 
-  it('follows the volume pick between duplicate listings, as an order would', async () => {
+  it('refuses a name that fits several markets instead of watching the busiest', async () => {
     const ex = makeExchange({ positions: [pos({ symbol: 'XYZ|BTC-PERP', contracts: 1 })] });
     ex.name = 'hyperliquid';
-    const store = positionStore(ex);
-    store.markets = [
+    positionStore(ex).markets = [
       { id: 'abc:BTC', symbol: 'ABC|BTC-PERP', base: 'BTC', quote: 'USDC', active: true },
       { id: 'xyz:BTC', symbol: 'XYZ|BTC-PERP', base: 'BTC', quote: 'USDC', active: true },
     ] as never;
-    const volumes = (abc: number, xyz: number) =>
-      [
-        { symbol: 'ABC|BTC-PERP', quoteVolume: abc },
-        { symbol: 'XYZ|BTC-PERP', quoteVolume: xyz },
-      ] as never;
-    store.tickers = volumes(2, 1);
-    let done = false;
-    const promise = cmd.execute(ctx(['wait', 'position', 'btc'], ex)).finally(() => {
-      done = true;
-    });
-    await vi.advanceTimersByTimeAsync(300);
-    expect(done).toBe(false);
-    store.tickers = volumes(1, 2);
-    await vi.advanceTimersByTimeAsync(200);
-    expect(done).toBe(true);
-    expect((await promise).success).toBe(true);
+    await expect(cmd.execute(ctx(['wait', 'position', 'btc'], ex))).rejects.toThrow(
+      'btc on hyperliquid could be ABC|BTC-PERP, XYZ|BTC-PERP: type one of these.',
+    );
+  });
+
+  it('refuses another venue or quote rather than treating it as flat or filled', async () => {
+    for (const args of [['position', 'BYBIT:BTCUSDT.P'], ['long', 'BTCUSDC'], ['fill', 'BTCUSDC']]) {
+      await expect(cmd.execute(ctx(['wait', ...args], makeExchange())), args.join(' ')).rejects.toThrow('BTCUSDT');
+    }
   });
 
   it('zero-contract positions don\'t satisfy', async () => {

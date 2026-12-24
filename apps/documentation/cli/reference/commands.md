@@ -22,25 +22,31 @@ Wherever a command takes a symbol, write it the way you think of it. The CLI
 reads it with the same symbol resolver as the web app and picks that market on
 the account you are trading, in the account's own spelling:
 
-| You type                                   | On Bybit  | On Hyperliquid | On Kraken Futures |
-| ------------------------------------------ | --------- | -------------- | ----------------- |
-| `btc`, `BTCUSDT`, `btcusdt`                | `BTCUSDT` | `BTC-PERP`     | `PF_XBTUSD`       |
-| `BTC-PERP`, `BTC/USDT:USDT`, `XBTUSD`      | `BTCUSDT` | `BTC-PERP`     | `PF_XBTUSD`       |
-| `BINANCE:BTCUSDT.P` (a TradingView ticker) | `BTCUSDT` | `BTC-PERP`     | `PF_XBTUSD`       |
-| `BTCUSDC`                                  | `BTCPERP` | `BTC-PERP`     | `PF_XBTUSD`       |
+| You type                    | On Bybit (USDT and USDC perps) | On Hyperliquid | On Kraken Futures |
+| --------------------------- | ------------------------------ | -------------- | ----------------- |
+| `btc`                       | `BTCUSDT`                      | `BTC-PERP`     | `PF_XBTUSD`       |
+| `BTCUSDT`, `BTC/USDT:USDT`  | `BTCUSDT`                      | refused        | refused           |
+| `BTCUSDC`                   | `BTCPERP`                      | `BTC-PERP`     | refused           |
+| `XBTUSD`, `BTC/USD`         | refused                        | refused        | `PF_XBTUSD`       |
+| `BYBIT:BTCUSDT.P`           | `BTCUSDT`                      | refused        | refused           |
 
-- **The written quote wins when the account lists it.** `BTCUSDC` on Bybit is
-  its USDC perp. A USD stablecoin stands in for another only when the one you
-  wrote is not listed, so `XBTUSD` on a USDT-only account trades `BTCUSDT`.
-- **A bare base takes its USDT market**, or the account's own USD market where
-  it lists no USDT one (Hyperliquid, Kraken Futures).
+- **An order never goes to a market you did not type.** A quote, venue or
+  product you write must be one the account lists. Otherwise nothing is sent,
+  and the error names the markets you can type instead:
+  `BTCUSDT` on Hyperliquid is refused and offers `BTC-PERP`.
+- **An `EXCHANGE:` prefix names a venue.** `BINANCE:BTCUSDT.P` is refused on a
+  Bybit account; TradingView's ticker without the prefix (`BTCUSDT.P`) works
+  wherever that pair is listed. On Hyperliquid a prefix may also name a builder
+  DEX (`xyz:nvda`).
+- **`.P`, `PERP` and `SWAP` name a perp**, and TradingView's `BYBIT:BTCUSDT`,
+  with no `.P`, names the spot pair.
+- **A bare base takes its USDT market**, or the account's only quote where it
+  lists no USDT one (Hyperliquid, Kraken Futures). A name that fits several
+  markets equally is refused with the choices.
 - **`XBT` is BTC**, and Hyperliquid's `k` prefix is 1000: `1000pepe` and
   `kpepe` both select `1000PEPEUSDT` on Bybit and `KPEPE-PERP` on Hyperliquid.
 - **A multiplier is its own instrument.** `pepe` never selects `1000PEPEUSDT`,
   whose price is 1000× PEPE's; type `1000pepe`.
-- **A coin-margined (inverse) account reads a USDT or USDC symbol as its USD
-  contract**: `BTCUSDT` or TradingView's `BINANCE:BTCUSDT.P` trades `BTCUSD`
-  there, whose size is in USD contracts.
 - **A venue's own market id works too**: on Lighter `symbol 69` focuses `VVV`.
   Order commands never read a bare number as a symbol; it is a size.
 - **No prefixes, no guesses.** `eth` never selects `ETHFIUSDT`, and a typo such
@@ -582,7 +588,7 @@ Source: `ChartCommand.ts`.
 ### `symbol` &nbsp; _(aliases `sym`, `switch`)_
 
 Change the focused symbol: `switch BTCUSDT`. A symbol typed alone at the
-prompt (`btc<enter>`, `BINANCE:BTCUSDT.P<enter>`) is shorthand for this; a bare
+prompt (`btc<enter>`, `BTCUSDT.P<enter>`) is shorthand for this; a bare
 number never is.
 
 A bare ticker is resolved for you — `sym btc` focuses `BTCUSDT`; see

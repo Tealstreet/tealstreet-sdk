@@ -271,7 +271,7 @@ export async function executeCommand(
     }
   }
 
-  // Bare-instrument shorthand: typing `BTCUSDT`, `btc` or `BINANCE:BTCUSDT.P`
+  // Bare-instrument shorthand: typing `BTCUSDT`, `btc` or `BTCUSDT.P`
   // (any spelling safe-cex resolves to a market on the active exchange) acts
   // as `switch`. Only kicks in when (a) the input is a single positional
   // token, (b) we're connected, and (c) the token names a market — so a typo

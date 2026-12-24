@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { resolveMarketSymbol, resolveSharedListSymbol } from './resolveMarketSymbol';
+import { marketRefusal, resolveMarketSymbol, resolveSharedListSymbol } from './resolveMarketSymbol';
 
 const market = (symbol: string, base: string, quote: string, id = symbol) =>
   ({ id, symbol, base, quote, active: true }) as never;
@@ -31,9 +31,45 @@ describe('resolveMarketSymbol', () => {
     expect(resolveMarketSymbol(bybit(MARKETS), 'BTCUSDC')).toBe('BTCPERP');
   });
 
-  it('reads a TradingView ticker, as a webhook {{ticker}} sends it', () => {
+  it("reads this venue's TradingView ticker, as a webhook {{ticker}} sends it", () => {
     expect(resolveMarketSymbol(bybit(MARKETS), 'BYBIT:ETHUSDT.P')).toBe('ETHUSDT');
-    expect(resolveMarketSymbol(bybit(MARKETS), 'BINANCE:BTCUSDT.P')).toBe('BTCUSDT');
+    expect(resolveMarketSymbol(bybit(MARKETS), 'BTCUSDT.P')).toBe('BTCUSDT');
+  });
+
+  it.each([
+    // [typed, why it is refused]
+    [
+      'BINANCE:BTCUSDT.P',
+      'BINANCE:BTCUSDT.P names BINANCE, but this is a bybit account. It lists BTCUSDT, BTCPERP: type one of these.',
+    ],
+    [
+      'BYBIT:ETHUSDT',
+      'BYBIT:ETHUSDT names a spot market, which bybit does not list. It lists ETHUSDT: type ETHUSDT for that market.',
+    ],
+    ['ETHUSDC', 'bybit does not list ETHUSDC: type ETHUSDT for that market.'],
+    ['BTC-PERP', 'BTC-PERP on bybit could be BTCUSDT, BTCPERP: type one of these.'],
+  ])('never stands in another venue, product or quote: %s', (typed, refusal) => {
+    expect(resolveMarketSymbol(bybit(MARKETS), typed)).toBeUndefined();
+    expect(marketRefusal(bybit(MARKETS), typed)).toBe(refusal);
+  });
+
+  it('gives no refusal for a market it reads, or text that is no market', () => {
+    for (const typed of ['btc', 'BTCUSDC', 'nosuchthing', '$100']) {
+      expect(marketRefusal(bybit(MARKETS), typed), typed).toBeUndefined();
+    }
+    expect(marketRefusal(bybit([]), 'BINANCE:BTCUSDT.P')).toBeUndefined();
+  });
+
+  it('keeps a builder DEX to its own markets', () => {
+    const hyperliquid = venue('hyperliquid')([
+      market('XYZ|NVDA-PERP', 'NVDA', 'USDC', 'xyz:NVDA'),
+      market('BTC-PERP', 'BTC', 'USDC', 'BTC'),
+      market('XYZ|BTC-PERP', 'BTC', 'USDC', 'xyz:BTC'),
+    ]);
+    expect(resolveMarketSymbol(hyperliquid, 'xyz:nvda')).toBe('XYZ|NVDA-PERP');
+    expect(resolveMarketSymbol(hyperliquid, 'btc')).toBe('BTC-PERP');
+    expect(resolveMarketSymbol(hyperliquid, 'flx:nvda')).toBeUndefined();
+    expect(marketRefusal(hyperliquid, 'flx:nvda')).toContain('FLX lists no nvda');
   });
 
   it('never takes a prefix (TEAL-582: SFPUSDT used to resolve to SUSDT)', () => {
@@ -42,13 +78,14 @@ describe('resolveMarketSymbol', () => {
     expect(resolveMarketSymbol(bybit(MARKETS), 'BTCsurprise')).toBeUndefined();
   });
 
-  it('breaks a tie between duplicate listings by 24h volume', () => {
+  it('refuses duplicate listings instead of taking the busier', () => {
     const duplicates = [market('BTC-USDT', 'BTC', 'USDT', 'a'), market('BTC_USDT', 'BTC', 'USDT', 'b')];
     const tickers = [
       { symbol: 'BTC-USDT', quoteVolume: 1 },
       { symbol: 'BTC_USDT', quoteVolume: 9 },
     ];
-    expect(resolveMarketSymbol(venue('binance')(duplicates, tickers), 'btc')).toBe('BTC_USDT');
+    expect(resolveMarketSymbol(venue('binance')(duplicates, tickers), 'btc')).toBeUndefined();
+    expect(marketRefusal(venue('binance')(duplicates, tickers), 'btc')).toContain('BTC_USDT');
   });
 
   it('lets a preferred (held) market decide only for a bare base', () => {
@@ -62,9 +99,10 @@ describe('resolveMarketSymbol', () => {
   it('never lets a held dated or inverse contract answer a perp tag or a TradingView ticker', () => {
     const inverse = venue('bybitinverse')([market('BTCUSD', 'BTC', 'USD'), market('BTCUSDH26', 'BTC', 'USD')]);
     const quarterly = (m: { symbol: string }) => m.symbol === 'BTCUSDH26';
-    for (const typed of ['BINANCE:BTCUSDT.P', 'BTC-PERP', 'BTCPERP', 'BTC-SWAP', 'BTCUSDT']) {
+    for (const typed of ['BYBIT:BTCUSD.P', 'BTC-PERP', 'BTCPERP', 'BTC-SWAP']) {
       expect(resolveMarketSymbol(inverse, typed, quarterly), typed).toBe('BTCUSD');
     }
+    expect(resolveMarketSymbol(inverse, 'BTCUSDT', quarterly)).toBeUndefined();
     // A dated future answers only to its own symbol (TEAL-676), even when it is the one held.
     expect(resolveMarketSymbol(inverse, 'btc', quarterly)).toBe('BTCUSD');
     expect(resolveMarketSymbol(inverse, 'BTCUSDH26', quarterly)).toBe('BTCUSDH26');
