@@ -1185,7 +1185,9 @@ export class Frame {
       const word = this.view.getUint32(section.offset + 8, true);
       record.optionCapabilities = record.options ? optionCapabilities(word) : null;
     }
-    record.reduceOnlyMarket = section.length >= 16 && (this.view.getUint32(section.offset + 12, true) & 1) !== 0;
+    const extra = section.length >= 16 ? this.view.getUint32(section.offset + 12, true) : 0;
+    record.reduceOnlyMarket = (extra & 1) !== 0;
+    record.refusesRestingEntryLegs = (extra & 2) !== 0;
     return record;
   }
 
