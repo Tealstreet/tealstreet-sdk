@@ -1,5 +1,8 @@
+// The protected signer store is Linux-only, so tests that need it are Linux-only too.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 use super::*;
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn refused_candidates_leave_the_running_account_and_its_provider_untouched() {
     for (code, transient, reason_class) in [
@@ -55,6 +58,7 @@ async fn refused_candidates_leave_the_running_account_and_its_provider_untouched
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_valid_pair_joins_without_comparing_or_replacing_resident_material() {
     let f = fixture().await;
@@ -93,6 +97,7 @@ async fn a_valid_pair_joins_without_comparing_or_replacing_resident_material() {
     resident.close();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_refused_different_key_cannot_replace_a_running_delegated_account() {
     let f = fixture().await;
@@ -138,6 +143,7 @@ async fn a_refused_different_key_cannot_replace_a_running_delegated_account() {
     resident.close();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn two_users_switch_while_native_private_reads_are_deferred() {
     let f = fixture().await;
@@ -166,6 +172,7 @@ async fn two_users_switch_while_native_private_reads_are_deferred() {
     bob.close();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_lease_generation_changed_during_probe_cannot_be_recaptured() {
     let mut f = fixture().await;
@@ -218,6 +225,7 @@ async fn a_lease_generation_changed_during_probe_cannot_be_recaptured() {
     session.close();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn native_probe_deadline_refuses_and_releases_its_engine() {
     let f = fixture().await;
@@ -307,6 +315,7 @@ async fn probe_authority_is_captured_before_the_spawned_task_first_runs() {
     session.close();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn verified_rebuild_retires_previous_output_generation() {
     let f = fixture().await;
@@ -347,6 +356,7 @@ async fn verified_rebuild_retires_previous_output_generation() {
     session.close();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn bybit_admission_retains_classified_refusal_and_original_attempt_context() {
     for (code, kind, transient, reason_class) in [
@@ -529,16 +539,19 @@ async fn assert_refusal_reason_class(code: usize, reason: &str, transient: bool)
     session.close();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn refusal_reason_class_key_rejected_ip_or_permissions() {
     assert_refusal_reason_class(10003, "key_rejected_ip_or_permissions", false).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn refusal_reason_class_key_invalid() {
     assert_refusal_reason_class(10004, "key_invalid", false).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn refusal_reason_class_venue_unavailable() {
     assert_refusal_reason_class(10006, "venue_unavailable", true).await;

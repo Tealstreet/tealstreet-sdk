@@ -309,8 +309,9 @@ pub fn stop_takes_full_slot(exchange_name: &str, amount: f64, close: bool) -> bo
         && (amount == 0.0 || close || ORDERLY_VENUES.contains(&exchange_name))
 }
 
-/// TS: takesWholeStopAlone. Orderly's engine refuses an amount-0 stop sent by itself, so there only
-/// an entry can bring the side its first one.
+/// TS: takesWholeStopAlone. On Orderly no whole stop is sent alone, so only an entry brings the
+/// side its first one. The engine takes one from TEAL-956; this stays until every hosted server
+/// runs it, as an older one marks no stop `standalone` and a trader's reads as an entry's.
 pub fn takes_whole_stop_alone(exchange_name: &str) -> bool {
     !ORDERLY_VENUES.contains(&exchange_name)
 }
