@@ -1,6 +1,6 @@
 //! Orders Bitunix ended by itself (TEAL-1190). Its `order` channel gives no reason, so the only
 //! cases told are its own `SYSTEM_CANCELED` and a post-only order closed as it was created.
-use safe_cex_engine::exchange_cancel::{CancelReason, is_fresh};
+use safe_cex_engine::exchange_cancel::CancelReason;
 use safe_cex_engine::model::{OrderStatus, OrderType, TimeInForce};
 use safe_cex_engine::{Cx, ErrorKind, Outcome, VenueError};
 
@@ -21,11 +21,12 @@ impl BitunixFutures {
         if row.event != "CLOSE"
             || !matches!(status, "CANCELED" | "SYSTEM_CANCELED")
             || self.account.terminal.contains_key(id)
-            || !is_fresh(cx.now, at)
         {
             return;
         }
-        // A reduce-only order ends with its position, so only the others are told.
+        // A reduce-only order ends with its position, so only the others are told. An order still
+        // open here also rules out a replayed row; no time check, because nothing calibrates this
+        // venue's clock.
         let Some(mut order) = cx
             .store
             .order(id)

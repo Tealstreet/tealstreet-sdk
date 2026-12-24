@@ -2,7 +2,7 @@
 //! status; a cancel anyone asked for is plain `canceled`, and a refused placement ends in
 //! `Rejected`, which the send itself reports.
 //! https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#query-order-status-by-oid-or-cloid
-use safe_cex_engine::exchange_cancel::{CancelReason, is_fresh};
+use safe_cex_engine::exchange_cancel::CancelReason;
 use safe_cex_engine::model::OrderType;
 use safe_cex_engine::{Cx, ErrorKind, Outcome, VenueError};
 
@@ -34,10 +34,12 @@ impl Hyperliquid {
         let Some(reason) = reason(status) else {
             return;
         };
-        if self.account.suppressed.contains_key(id) || !is_fresh(cx.now, update.status_timestamp) {
+        if self.account.suppressed.contains_key(id) {
             return;
         }
-        // Live rows can omit the order type, so an order nothing here knows could be a stop.
+        // Live rows can omit the order type, so an order nothing here knows could be a stop. It
+        // also keeps a replayed row silent: the first one already dropped the order. No time
+        // check, because nothing calibrates this venue's clock.
         let known = cx.store.order(id).or_else(|| {
             let sent = self.account.records.get(row.cloid.as_deref()?)?;
             Some(&sent.order)
