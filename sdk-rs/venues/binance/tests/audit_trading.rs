@@ -1262,7 +1262,7 @@ fn a_tiny_or_negative_stop_is_refused_and_never_covers_the_position() {
             ),
             (
                 format!("[{}]", stop(-0.0001)),
-                "Order quantity must be finite and nonnegative",
+                "Order size -0.0001 for BTCUSDT is not a valid size.",
             ),
         ] {
             let h = place(&orders);

@@ -592,7 +592,8 @@ fn a_tiny_stop_in_a_batch_is_refused_whole_and_never_covers_the_position() {
         let failure = h.failures.last().expect("refused");
         assert_eq!(
             failure.message,
-            "Order size 0.0001 BTC is below Bitget's smallest order step of 0.001 BTC."
+            "Order size 0.0001 BTC is below Bitget's smallest order step of 0.001 BTC. \
+             That is the BTCUSDT stop loss, so none of the 2 orders were sent."
         );
         assert_eq!(failure.outcome, Some(safe_cex_engine::Outcome::NotSent));
 

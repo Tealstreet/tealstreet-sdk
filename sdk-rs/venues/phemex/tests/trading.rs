@@ -5469,10 +5469,16 @@ fn a_stop_resized_to_a_tiny_or_negative_size_is_refused_before_its_cancel() {
         );
         (e, actions)
     };
-    for amount in [1e-9, -1e-9, -0.1] {
+    for (amount, reason) in [
+        (1e-9, "smallest order step"),
+        (-1e-9, "is not a valid size."),
+        (-0.1, "Order size -0.1 for BTCUSDT is not a valid size."),
+    ] {
         let (_, actions) = resize(amount);
         assert!(writes(&actions).is_empty(), "{amount}");
-        assert!(done(&actions).is_err(), "{amount}");
+        let error = failure(&actions);
+        assert!(error.message.contains(reason), "{}", error.message);
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
     }
     let (mut e, actions) = resize(0.0);
     let cancel = writes(&actions)[0].clone();
