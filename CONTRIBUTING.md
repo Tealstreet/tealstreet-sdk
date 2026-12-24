@@ -78,7 +78,9 @@ Stable libtest reports no per-test durations, so the cap reads libtest's own
 progress lines: its 60 s "has been running" warning on threaded runs and the
 `test NAME ... ` start line on `--test-threads=1` runs. A test still running at
 120 s is killed with its command, which fails; one that finishes over 120 s fails
-too. Either way the log names the test binary, the test and its duration. Keep
+too. Either way the log names the test binary, the test and its duration. A stopped
+run also prints `INCOMPLETE RUN` with every test that gave no result and those that
+had already failed, so it cannot be read as a whole run. Keep
 libtest's default output: `-q`, `--quiet`, `--format` and `--nocapture` hide the
 progress lines, and the workflow guard in `test-time-cap.test.mjs` rejects them.
 Lower a slow Rust test's default case count behind a `*_RUNS` env var, or mark it

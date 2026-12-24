@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
-import { run, summarize } from './run-all-checks.mjs';
-import { createTestClock, overBudgetMessage, TEST_TIME_CAP_SECONDS } from './test-time-cap.mjs';
+import { listCommands, run, summarize } from './run-all-checks.mjs';
+import { createTestClock, overBudgetMessage, TEST_TIME_CAP_SECONDS, unreportedTests } from './test-time-cap.mjs';
 
 const SINK = { write() {} };
 const HEADER = '     Running unittests src/lib.rs (target/debug/deps/demo-0013b4f8ed64625c)\n';
@@ -88,6 +90,46 @@ test('the runner kills an over-cap test and fails the command with the cap messa
   assert.equal(result.overBudget.length, 1);
   assert.equal(result.overBudget[0].terminated, true);
   assert.match(summarize([result]), /TEST TIME CAP: \(unknown test binary\) probe was still running at \d+\.\d s and was terminated \(cap 1 s\)/);
+});
+
+test('a stopped run names every test without a result, later binaries included, but no ignored one', () => {
+  const other = '     Running tests/later.rs (target/debug/deps/later-1)\n';
+  const listing = `${HEADER}a: test\nb: test\nc: test\nskipped: test\n\n4 tests, 0 benchmarks\n${other}a: test\n`;
+  const output = `${HEADER}running 4 tests\ntest a ... ok\ntest c has been running for over 60 seconds\ntest b ... FAILED\n`;
+  const target = HEADER.trim();
+  assert.deepEqual(unreportedTests({ listing, ignored: `${HEADER}skipped: test\n`, output }),
+    [{ target, names: ['c'] }, { target: other.trim(), names: ['a'] }]);
+});
+
+test('only a plain cargo test command is listed again', () => {
+  assert.deepEqual(listCommands('RUSTFLAGS=-Dwarnings cargo test --locked -p x'),
+    { list: 'RUSTFLAGS=-Dwarnings cargo test --locked -p x -- --list',
+      ignored: 'RUSTFLAGS=-Dwarnings cargo test --locked -p x -- --list --ignored' });
+  assert.deepEqual(listCommands('cargo test -p x -- --include-ignored'), { list: 'cargo test -p x -- --include-ignored --list', ignored: undefined });
+  for (const command of ['python3 modes.py', 'cargo test -p x | tee log', 'cargo build && cargo test']) assert.equal(listCommands(command), undefined);
+});
+
+test('a stopped command reads as incomplete, with what had failed, in the log and the summary', async () => {
+  // a `cargo` on PATH that hangs in its second test and answers --list
+  const bin = mkdtempSync(join(tmpdir(), 'capped-cargo-'));
+  try {
+    writeFileSync(join(bin, 'cargo'), `#!/bin/bash
+printf '     Running tests/x.rs (target/debug/deps/x-1)\\n'
+case "$*" in *--list*) printf 'a: test\\nb: test\\nc: test\\n'; exit;; esac
+printf 'test a ... FAILED\\ntest b ... '; sleep 30
+`, { mode: 0o755 });
+    let log = '';
+    const result = await run(`PATH="${bin}:$PATH" cargo test -p x -- --include-ignored`, createTestClock(1), { write: (text) => { log += text; } });
+    for (const text of [log, summarize([result])]) {
+      assert.match(text, /INCOMPLETE RUN: stopped by the time cap; 2 test\(s\) gave no result:/);
+      assert.match(text, /Running tests\/x\.rs \(target\/debug\/deps\/x-1\): b, c/);
+      assert.match(text, /failed before the stop \(1\): a/);
+    }
+    const other = await run(`printf 'test probe ... '; sleep 30`, createTestClock(1), SINK);
+    assert.match(summarize([other]), /INCOMPLETE RUN: stopped by the time cap; the tests without a result could not be listed/);
+  } finally {
+    rmSync(bin, { recursive: true, force: true });
+  }
 });
 
 test('the runner fails an otherwise passing command whose test finished over the cap', async () => {
