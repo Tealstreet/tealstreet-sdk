@@ -2755,7 +2755,7 @@ impl Okx {
             error.outcome = Some(Outcome::NotSent);
             return self.end(cx, request.command, Some(&request), error, false);
         }
-        let prepared = (|| -> Result<Job, String> {
+        let prepared = (|| -> Result<Job, VenueError> {
             let lookup = self
                 .trading
                 .jobs
@@ -2763,7 +2763,9 @@ impl Okx {
                 .and_then(|job| job.lookup.as_ref())
                 .ok_or("OKX amendment source retired")?;
             if cx.store.order(&lookup.order.id) != Some(&lookup.order) {
-                return Err("OKX order changed while its native parameters were read; the order is unchanged".into());
+                return Err(safe_cex_engine::protective_amend::refused(Some(
+                    "OKX order changed while its native parameters were read; the order is unchanged".into(),
+                )));
             }
             if !(200..300).contains(&response.status) {
                 return Err(
@@ -2776,7 +2778,8 @@ impl Okx {
                 return Err(format!(
                     "OKX {}: {}; the order is unchanged",
                     envelope.code, envelope.msg
-                ));
+                )
+                .into());
             }
             if lookup.stage == LookupStage::Ticker {
                 #[derive(serde::Deserialize)]
@@ -2872,20 +2875,15 @@ impl Okx {
                 )
                 .is_none()
             {
-                return lookup_job(cx, order, price, amount, LookupStage::Ticker);
+                return Ok(lookup_job(cx, order, price, amount, LookupStage::Ticker)?);
             }
-            self.plan_amend_known(cx, &order.id, price, amount, None)
+            Ok(self.plan_amend_known(cx, &order.id, price, amount, None)?)
         })();
         let mut next = match prepared {
             Ok(next) => next,
-            Err(message) => {
-                return self.end(
-                    cx,
-                    request.command,
-                    Some(&request),
-                    not_sent(message),
-                    false,
-                );
+            Err(error) => {
+                let error = error.outcome(Outcome::NotSent);
+                return self.end(cx, request.command, Some(&request), error, false);
             }
         };
         let previous = self

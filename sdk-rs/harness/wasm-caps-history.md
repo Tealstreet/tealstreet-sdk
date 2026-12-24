@@ -7,6 +7,24 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-24 — #4568 raises five family ceilings
+
+The swarm's combined result (TEAL-1082) first added about 7.4 KB to every family. Writing it with
+fewer inlined map operations left 4.7 to 4.8 KB (6.2 KB on WOO), which still passes the cap on the five
+families master had left with the least room. Sizes are from
+[the PR's run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51439765151) at `dad9927f68`
+and [master's](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51437531246) at `a42e6305fc`.
+Each cap is rule 17 on the PR's size: plus the 10240 B reserve, rounded up to a KiB. The other caps
+are unchanged.
+
+| module | master B | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| binance | 2750824 | [2755581](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51439765151/job/158956198114) | 2754560 | 2765824 |
+| kucoin | 2157987 | [2162745](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51439765151/job/158956198264) | 2162688 | 2173952 |
+| lighter | 2598491 | [2603188](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51439765151/job/158956198621) | 2603008 | 2614272 |
+| mexc | 2240154 | [2244915](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51439765151/job/158956198333) | 2244608 | 2255872 |
+| txflow | 2429845 | [2434596](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51439765151/job/158956198594) | 2434048 | 2445312 |
+
 ## 2026-12-23 — thirteen family ceilings with under 4 KiB of room on master `95ec9b300`
 
 Master's own [Rust SDK run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541)
