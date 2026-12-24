@@ -76,7 +76,12 @@ behavior changes, update or delete that snapshot in the same PR.
   original deadline. A tunnel that fails no handshake but is still not ready at
   the 30 s readiness cap (dial stuck on the 8443 lane, or open without clock sync
   or auth) moves that public read the same way, logging one warning instead of a
-  relay failure (TEAL-819). Signed requests wait for the outage, as before.
+  relay failure (TEAL-819). That move takes only the fleet's own
+  `/api/exchange_proxy`, never direct or the public CORS proxy, so a Binance
+  public read (which resolves to one of those everywhere else) is rerouted on
+  the fleet route the account's own reads take (TEAL-982, Sentry F2S/F3A: the
+  market list used to fail at the cap with 60 s of its budget left). Signed
+  requests wait for the outage, as before.
 - `ReconnectingWebSocket` handles connection resilience
 - Token-based authentication with expiry checking
 - Latency tracking for tunnel (client↔proxy) and exchange (proxy↔exchange)
@@ -176,6 +181,8 @@ yarn test           # Vitest
 - A `Bad` authentication state is connection-scoped. Concurrent Axios requests
   share one refresh/token-send attempt per `HOWWebSocket` through the adapter's
   weak single-flight map, so one bad-token episode emits one `rpc.auth` frame.
+  Each waits 500 ms before refreshing and then re-checks that the state is still
+  `Bad`: a renewal that finished during that wait must not be sent again.
   The single-flight is cleared on both success and failure. Each caller still
   waits under its own complete-request deadline; if it joined an attempt owned
   by a shorter-deadline request, it may elect a new attempt rather than inherit
@@ -184,6 +191,14 @@ yarn test           # Vitest
   adapter's typed `TradeTunnelDisposedError` is also owner-scoped: surviving
   adapters sharing the default HOW connection elect another refresh instead
   of inheriting that disposal.
+- **The tunnel may ask for a new token before the current one ends**, by pushing
+  `rpc.auth` with `ExpiredSignature` on a signed-in socket. While `acceptedToken` is
+  unexpired that is a request to renew (`renewal: 'due'`), not a Bad state: the next
+  requests wait while `renewBeforeExpiry` renews once, and requests already sent are
+  untouched. If the fetch fails or takes 5 s, or the new token is refused (a refusal ends
+  the session, so the old token is sent again), the old token keeps serving. Once it
+  ends, the next request takes the Bad path above. `RelayWebSocket` and the native relay
+  ignore such a push once signed in, because a relay cannot renew.
 - TradeTunnel can auto-authenticate backend-whitelisted client IPs by sending an
   unsolicited successful `rpc.auth` frame after connect. The Axios adapter must
   honor an already-`Good` socket before fetching a JWT; otherwise trusted

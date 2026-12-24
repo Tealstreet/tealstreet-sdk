@@ -790,6 +790,11 @@ impl Backpack {
 }
 
 impl Venue for Backpack {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("Backpack")
     }
@@ -823,8 +828,19 @@ impl Venue for Backpack {
             reduce_only_market: true,
             account: safe_cex_engine::AccountLookup::Query,
             order_book_query: true,
+            order_read_covers: true,
             ..safe_cex_engine::Capabilities::BASE
         }
+    }
+    fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
+        // An uncertain write keeps waiting for the next poll, as before; only a refresh ask reads.
+        if cx.orders_refresh_pending() {
+            self.refresh_orders(cx);
+        }
+    }
+    // Every accepted `/api/v1/orders` read commits its cover (`ORDERS_READ`).
+    fn refreshes_orders(&self) -> bool {
+        true
     }
     fn start(&mut self, cx: &mut Cx<'_, Pending>) {
         if let Some(Err(error)) = self.options.read_credentials_status {

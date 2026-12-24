@@ -5,6 +5,12 @@ changing server behavior. Validate scoped Rust changes with
 `cargo test -p safe-cex-exchange-server` and
 `cargo clippy -p safe-cex-exchange-server --all-targets` from `sdk-rs/`.
 
+## Token issuers
+
+The key that verified a token decides its user's namespace (`fs:` for Flowstack), never
+a claim, and `auth::is_flowstack_user` is the only test for it. Contract: `DESIGN.md`
+Authentication.
+
 ## Builder-fee exemption
 
 `builderFeeExempt` comes only from the verified proxy-token claim, per building session,
@@ -597,6 +603,10 @@ returns unknown with an expired message, without inventing a notSent proof.
 Retirement fences new legs and drops stale outcomes; already handed-off work
 remains uncertain. An aborted/abandoned nuke settles unknown on
 its captured output, never another owner's registration.
+One exception to that limit (TEAL-1034): cancels of the stopped algos' own orders that only
+remove risk get 15 more seconds and at most three tries. Every new send in a nuke must use
+`AccountPort::command`; never route one through `cancel_own_orders`. Contract: `DESIGN.md`
+"Cleanup after a nuke's limit".
 
 Pre-dispatch order refusals emit journal-only INFO `order.pre_dispatch_refused`.
 Its closed reason class, catalog-validated venue (or null) and closed operation
@@ -950,9 +960,14 @@ DELEGATED account, behind `TEALSTREET_RESIDENT_AUTO_STOP` (on by default since S
 ship decision; `0` off), a delivered policy and no live holder. Contract and what is still missing:
 `DESIGN.md` "Resident Auto SL". Held placements outlive a box restart or move only through the
 ownership record's `holds` map, which clients are to save from `auto-stop-owned` (TEAL-875; TEAL-918).
+A failed stop placement sends `risk.autoStop.failed` once per side through the host-notify
+lane's v1 events queue (TEAL-984; DESIGN "Resident Auto SL" -> Risk events); build risk events only
+through `host_notify::account_event`, never a second envelope.
 Its decisions are the crate's; change policy in the crate (TS
 parity), never here. It is inert until TEAL-656 delivers a risk policy. **Do not ship TEAL-656**
-before the auto stop caller-id tag, TEAL-838 (client stand-down), TEAL-648 recording of resident
-stops, TEAL-871..875 and TEAL-898 (hold and uncertainty gaps) land; #4425, which delivers it, is
+before the auto stop caller-id tag on every venue (it is sent only where the adapter keeps it on
+a stop; TEAL-871 stays open for the rest), TEAL-648 recording of resident stops and clients saving
+`auto-stop-owned` (TEAL-918) land; the box's fences for TEAL-872..875 and TEAL-898 and the TEAL-838
+stand-down are in place. #4425, which delivers it, is
 gated on them. Until then the resident and a page can both act on one side (DESIGN lists what
 each fences).
