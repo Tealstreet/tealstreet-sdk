@@ -1026,7 +1026,10 @@ impl Okx {
                 if !loaded.orders || loaded.orders_stale {
                     (command, symbol_read_job(cx, symbol))
                 } else {
-                    (command, self.plan_cancel(cx, self.symbol_cancel_ids(cx, &symbol)))
+                    (
+                        command,
+                        self.plan_cancel(cx, self.symbol_cancel_ids(cx, &symbol)),
+                    )
                 }
             }
             Command::AmendOrder {
@@ -1147,8 +1150,8 @@ impl Okx {
             read_credential: (job.lookup.is_some()
                 || job.symbol_read.is_some()
                 || !job.cascade.is_empty())
-                .then(|| self.primary_credential())
-                .flatten(),
+            .then(|| self.primary_credential())
+            .flatten(),
             write_credential: self.primary_credential(),
         }) else {
             return;
@@ -3004,7 +3007,11 @@ impl Okx {
                 {
                     continue;
                 }
-                let native = if read.kind == 0 { &row.ord_id } else { &row.algo_id };
+                let native = if read.kind == 0 {
+                    &row.ord_id
+                } else {
+                    &row.algo_id
+                };
                 if row.inst_id != read.inst_id || native.is_empty() {
                     return Err("an order on OKX couldn’t be read".into());
                 }
@@ -3028,13 +3035,16 @@ impl Okx {
                 return self.end(cx, request.command, Some(&request), error, false);
             }
             Ok(Some(page)) => {
-                let job = self.trading.jobs.get_mut(&request.command).expect("read job");
+                let job = self
+                    .trading
+                    .jobs
+                    .get_mut(&request.command)
+                    .expect("read job");
                 job.steps.clear();
                 job.steps.push_back(page);
                 let plan = job.plan.clone().expect("admitted read Plan");
                 let call = next_call(job);
-                return match cx.continue_serial_plan(&plan, &request.slot, &request.context, call)
-                {
+                return match cx.continue_serial_plan(&plan, &request.slot, &request.context, call) {
                     Ok(slot) => self.issue(cx, request.command, slot),
                     Err(reason) => {
                         let error = not_sent(symbol_unread(&symbol, &reason.venue_error().message));

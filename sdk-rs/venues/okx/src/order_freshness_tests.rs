@@ -590,7 +590,12 @@ fn cancel_symbol_cannot_report_an_empty_stale_list_as_cleared() {
         "a stale list is read, never reported cleared"
     );
     let read = take_http(&mut actions);
-    reply(&mut e, &read, r#"{"code":"50001","msg":"busy","data":[]}"#, 6.5);
+    reply(
+        &mut e,
+        &read,
+        r#"{"code":"50001","msg":"busy","data":[]}"#,
+        6.5,
+    );
     assert!(prepared(&mut e, 6.5).iter().any(|action| matches!(
         action, Action::Notice(Notice::CommandFailed { command: id, .. }) if *id == command
     )));
@@ -1231,6 +1236,18 @@ fn store_open_order(e: &mut Engine<Okx>) {
     e.store_mut().upsert_order(order);
 }
 
+/// One row of a cancel request's body.
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct CancelRow {
+    ord_id: String,
+    algo_id: String,
+}
+
+fn cancel_rows(body: &str) -> Vec<CancelRow> {
+    serde_json::from_str(body).unwrap_or_default()
+}
+
 /// Answers a Cancel All's reads from `listed` and acknowledges every cancel it sends, recording
 /// each request as (path, body).
 fn answer_cancel_all(
@@ -1241,20 +1258,23 @@ fn answer_cancel_all(
 ) -> (Vec<(String, String)>, Vec<Action>) {
     let mut sent = Vec::new();
     let effects = census_with(e, now, actions, |_, http| {
-        let path = http.url.split("/api/v5").nth(1).unwrap_or(&http.url).to_owned();
+        let path = http
+            .url
+            .split("/api/v5")
+            .nth(1)
+            .unwrap_or(&http.url)
+            .to_owned();
         let body = http.body.clone().unwrap_or_default();
         sent.push((path.clone(), body.clone()));
         if let Some(rows) = listed(http) {
             return rows;
         }
-        let requested: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap_or_default();
-        let acks: Vec<String> = requested
+        let acks: Vec<String> = cancel_rows(&body)
             .iter()
             .map(|r| {
                 format!(
                     r#"{{"ordId":"{}","algoId":"{}","sCode":"0","sMsg":""}}"#,
-                    r["ordId"].as_str().unwrap_or(""),
-                    r["algoId"].as_str().unwrap_or("")
+                    r.ord_id, r.algo_id
                 )
             })
             .collect();
@@ -1310,8 +1330,8 @@ fn cancel_all_on_a_stale_list_cancels_what_okx_lists() {
         ],
         "every list is read before any write"
     );
-    let regular: Vec<serde_json::Value> = serde_json::from_str(&sent[5].1).unwrap();
-    let ids: Vec<_> = regular.iter().map(|r| r["ordId"].as_str().unwrap()).collect();
+    let regular = cancel_rows(&sent[5].1);
+    let ids: Vec<_> = regular.iter().map(|r| r.ord_id.as_str()).collect();
     assert_eq!(ids, ["123", "124"]);
     let algos: Vec<_> = sent
         .iter()
@@ -1343,8 +1363,13 @@ fn cancel_all_whose_read_fails_cancels_nothing_and_says_so() {
         );
         let mut actions = prepared(&mut e, 6.);
         let read = take_http(&mut actions);
-        let Action::Http(http) = &read else { unreachable!() };
-        assert!(http.url.contains("/trade/orders-pending?instId=BTC-USDT-SWAP"));
+        let Action::Http(http) = &read else {
+            unreachable!()
+        };
+        assert!(
+            http.url
+                .contains("/trade/orders-pending?instId=BTC-USDT-SWAP")
+        );
         if lost {
             e.handle(
                 7.,
@@ -1378,9 +1403,20 @@ fn cancel_all_whose_read_fails_cancels_nothing_and_says_so() {
             Some(safe_cex_engine::Outcome::NotSent),
             "{lost}"
         );
-        assert!(error.message.contains("none were cancelled"), "{}", error.message);
-        assert!(error.message.ends_with("They may still be open."), "{}", error.message);
-        assert_eq!(e.store().order("123").map(|o| o.status), Some(safe_cex_engine::model::OrderStatus::Open));
+        assert!(
+            error.message.contains("none were cancelled"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.ends_with("They may still be open."),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            e.store().order("123").map(|o| o.status),
+            Some(safe_cex_engine::model::OrderStatus::Open)
+        );
     }
 }
 
@@ -1407,9 +1443,9 @@ fn cancel_all_on_a_current_list_cancels_each_order_once_without_reading() {
         .filter(|(path, _)| path.starts_with("/trade/cancel"))
         .collect();
     assert_eq!(cancels.len(), 1, "{sent:?}");
-    let rows: Vec<serde_json::Value> = serde_json::from_str(&cancels[0].1).unwrap();
+    let rows = cancel_rows(&cancels[0].1);
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["ordId"], "123");
+    assert_eq!(rows[0].ord_id, "123");
     assert!(
         effects
             .iter()
@@ -1427,9 +1463,11 @@ fn reads_before_cancelling(actions: &[Action]) -> bool {
         })
         .filter(|url| url.contains("/trade/"))
         .collect();
-    !actions
-        .iter()
-        .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { .. } | Notice::CommandDone { .. })))
-        && requests.len() == 1
+    !actions.iter().any(|a| {
+        matches!(
+            a,
+            Action::Notice(Notice::CommandFailed { .. } | Notice::CommandDone { .. })
+        )
+    }) && requests.len() == 1
         && requests[0].contains("/trade/orders-pending?instId=BTC-USDT-SWAP")
 }

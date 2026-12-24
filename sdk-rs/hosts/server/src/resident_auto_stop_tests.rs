@@ -6345,6 +6345,9 @@ async fn a_minute_long_order_list_wait_tells_the_pause_and_its_end() {
     let resumed = AccountBody::RiskAutoStopResumed {
         t0: RiskAutoStopResumedT0 { symbol, side },
     };
-    assert!(*world.risk.borrow() == [paused, resumed], "the all-clear follows");
+    assert!(
+        *world.risk.borrow() == [paused, resumed],
+        "the all-clear follows"
+    );
     assert!(world.resident.paused.is_empty());
 }
