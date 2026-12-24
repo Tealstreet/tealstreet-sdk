@@ -2459,6 +2459,28 @@ fn a_refused_cancel_of_the_old_stop_backs_off_and_ends_its_wait_on_a_change() {
     }
 }
 
+// the target can move while the cancel is out: the notice names where the new stop was placed
+#[test]
+fn the_notice_of_a_refused_cancel_names_the_price_the_new_stop_was_placed_at() {
+    for (exchange, resident, mut world) in replacing_worlds() {
+        let (mut listing, target) = (listing_venue(), Rc::clone(&world.pricing.price));
+        world.venue = Box::new(move |action, orders| match action {
+            Action::Cancel { .. } => {
+                target.set(55_000.0);
+                fail("cancel refused")
+            }
+            other => listing(other, orders),
+        });
+        world.pass();
+        let said = &world.warnings()[0];
+        assert_eq!(
+            said.params["price"],
+            Param::Number(58_000.0),
+            "{exchange} {resident}"
+        );
+    }
+}
+
 // TS: "is sent no second cancel … before a list asked for later shows it", open and flat
 #[test]
 fn a_cancel_that_may_have_landed_waits_for_a_later_order_list() {
