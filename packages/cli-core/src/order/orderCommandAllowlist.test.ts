@@ -14,6 +14,7 @@ import { ensureCommandsRegistered } from '../commands/CommandExecutor';
 import { CommandCategory } from '../commands/Command';
 import { refusedOrderToken } from '../commands/parseArgs';
 import { BUY_SELL_MODIFIERS } from './orderTokens';
+import { TEAL_566_FILLED, TEAL_566_PLAIN_SIZE_EXAMPLE } from './teal566Examples';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
@@ -67,46 +68,48 @@ describe('TEAL-566 examples', () => {
     ]);
   });
 
-  // The CLI refuses a symbol between a size and `at` ("Unknown argument",
-  // unknownOrderArguments.test.ts: `buy $500 SOLUSDT at 75800`), so the two
-  // limit examples as TEAL-566 writes them are refused here too. The orders
-  // the CLI does take, with the symbol first or after the price, classify.
-  it.each(['buy $100 BTCUSDT.P at 48210.5 po', 'buy $100 BTCUSDT.P at 48210.5 po stop $last -1%'])(
-    'refuses %s exactly as the CLI does',
-    (text) => {
-      expect(refusal(text)).toMatchObject({ reason: 'unknownArgument', token: 'BTCUSDT.P', segment: 0 });
-    },
-  );
-
-  it.each(['buy BTCUSDT.P $100 at 48210.5 po', 'buy $100 at 48210.5 po BTCUSDT.P'])('classifies %s', (text) => {
-    expect(actions(text)).toEqual([
-      order('buy', 'BTCUSDT.P', {
-        entry: { kind: 'limit', price: { kind: 'absolute', price: 48210.5 } },
-        postOnly: true,
-      }),
-    ]);
-  });
-
-  it.each(['buy BTCUSDT.P $100 at 48210.5 po stop $last -1%', 'buy $100 at 48210.5 po stop $last -1% BTCUSDT.P'])(
-    'classifies %s with a stop relative to the order market',
+  // TEAL-566 writes its limit examples with the symbol between the size and `at`, the
+  // CLI's own form too (`buy $500 SOLUSDT at 75800`, unknownOrderArguments.test.ts).
+  it.each(['buy $100 BTCUSDT.P at 48210.5 po', 'buy BTCUSDT.P $100 at 48210.5 po', 'buy $100 at 48210.5 po BTCUSDT.P'])(
+    'classifies %s',
     (text) => {
       expect(actions(text)).toEqual([
         order('buy', 'BTCUSDT.P', {
           entry: { kind: 'limit', price: { kind: 'absolute', price: 48210.5 } },
           postOnly: true,
-          stopLoss: { kind: 'relative', anchor: 'last', offset: { kind: 'percent', percent: -1 } },
         }),
       ]);
     },
   );
 
-  // The issue description's `buy {{ticker}} 0.01`: the CLI takes no bare sizes.
-  it('refuses a bare size like the CLI', () => {
-    expect(refusal('buy BTCUSDT.P 0.01')).toMatchObject({
-      reason: 'invalidSize',
-      token: '0.01',
-      message: 'Invalid size "0.01". Use $1000, 1000$, or NN% (or NN%bal / NN%pos).',
+  it.each([
+    'buy $100 BTCUSDT.P at 48210.5 po stop $last -1%',
+    'buy BTCUSDT.P $100 at 48210.5 po stop $last -1%',
+    'buy $100 at 48210.5 po stop $last -1% BTCUSDT.P',
+  ])('classifies %s with a stop relative to the order market', (text) => {
+    expect(actions(text)).toEqual([
+      order('buy', 'BTCUSDT.P', {
+        entry: { kind: 'limit', price: { kind: 'absolute', price: 48210.5 } },
+        postOnly: true,
+        stopLoss: { kind: 'relative', anchor: 'last', offset: { kind: 'percent', percent: -1 } },
+      }),
+    ]);
+  });
+
+  it.each(TEAL_566_FILLED)('classifies %s', (text) => {
+    expect(classifyOrderCommand(text).ok).toBe(true);
+  });
+
+  it('refuses a second market beside the limit price', () => {
+    expect(refusal('buy $100 BTCUSDT.P at 48210.5 ETHUSDT')).toMatchObject({
+      reason: 'unknownArgument',
+      token: 'BTCUSDT.P',
     });
+  });
+
+  // The issue description's `buy {{ticker}} 0.01`: the CLI takes no plain size, and says which form it was.
+  it('refuses a plain size with its own reason', () => {
+    expect(refusal(TEAL_566_PLAIN_SIZE_EXAMPLE)).toEqual({ reason: 'plainSize', segment: 0, token: '0.01' });
   });
 
   it('refuses a placeholder TradingView did not fill', () => {
@@ -153,7 +156,7 @@ describe('size forms', () => {
     },
   );
 
-  it.each(['buy -5% BTCUSDT', 'buy 0% BTCUSDT', 'buy $0 BTCUSDT', `buy $${'9'.repeat(400)} BTCUSDT`, 'buy 5 BTCUSDT'])(
+  it.each(['buy -5% BTCUSDT', 'buy 0% BTCUSDT', 'buy $0 BTCUSDT', `buy $${'9'.repeat(400)} BTCUSDT`])(
     'refuses %s',
     (text) => {
       expect(['invalidSize', 'unknownArgument']).toContain(refusal(text).reason);
@@ -293,7 +296,8 @@ describe('refusals are typed', () => {
   ] as [string, OrderCommandRefusalReason][])('%s -> %s', (text, reason) => {
     const refused = refusal(text);
     expect(refused.reason).toBe(reason);
-    expect(typeof refused.message).toBe('string');
+    // Hosts word the refusal from its reason and token: the Worker bundle carries no UI text.
+    expect(Object.keys(refused).every((key) => ['reason', 'segment', 'token'].includes(key))).toBe(true);
   });
 
   // The CLI refuses a modifier in another case after the leading slot, so a typo never names a market.

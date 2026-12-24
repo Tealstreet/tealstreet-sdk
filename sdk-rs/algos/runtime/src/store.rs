@@ -21,6 +21,12 @@ pub struct AlgoStore {
     pub filled_stop_groups:
         Option<std::sync::Arc<std::collections::VecDeque<safe_cex_engine::model::FilledStopGroup>>>,
     pub positions: Vec<Position>,
+    /// The engine's `Store::positions_requested_at`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub positions_requested_at: Option<f64>,
+    /// The engine's `Store::positions_undated`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub positions_undated: u64,
     pub tickers: HashMap<String, Ticker>,
     pub markets: HashMap<String, Market>,
     pub update_ids: UpdateIds,

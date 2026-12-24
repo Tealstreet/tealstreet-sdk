@@ -1,4 +1,54 @@
-# HyroTrader v1 on the Bybit family
+# Bybit family
+
+## Tealstreet Demo (Paper)
+
+`Variant::Paper` is the `paper` venue, displayed as **Tealstreet Demo**
+(TEAL-590). It uses the ordinary Bybit linear engine, with fixed origins:
+
+- REST: `https://paper-tyo.tealstreet.io`; public market reads are proxied by
+  the service to Bybit mainnet.
+- Private WebSocket: `wss://paper-tyo.tealstreet.io/v5/private`, authenticated
+  with the demo key and subscribed to `order`, `execution`, `position`, `wallet`.
+- Public WebSocket: `wss://stream.bybit.com/v5/public/linear`.
+
+`testnet` does not change these origins, and custom endpoints are refused.
+Paper sends no broker header and uses single create/cancel routes. Its catalogue
+contains only trading USDT perpetuals. It has no identity, income or closed-PnL
+reads. Hosted modes and mobile remain outside this LOCAL-only integration
+(TEAL-594). Chase is offered on it (TEAL-593); additional order features belong
+to TEAL-596 and the other algos to TEAL-592.
+
+`tests/paper_variant.rs` drives private authentication, subscriptions, signed
+create/cancel requests, public startup and catalogue refresh through the engine.
+These are offline protocol tests, not a live service or fill simulation proof.
+
+### Import, wasm pin and NX follow-through
+
+The venue landed in [SDK #4300](https://github.com/Tealstreet/tealstreet-sdk/pull/4300).
+The service and initial web consumer landed in
+[NX #11519](https://github.com/Tealstreet/tealstreet-next/pull/11519).
+[NX #11544](https://github.com/Tealstreet/tealstreet-next/pull/11544) admitted
+the Copybara batch with `rust-beta-wasm-0e69970db46`; that SDK source contains
+#4300. These implementation steps do not need repeating.
+
+For a subsequent runtime change:
+
+1. Merge the reviewed SDK PR with successful public CI. If it changes a shared
+   contract, satisfy the NX companion rule in `mirrors/README.md` first.
+2. Let Copybara stage the import on `copybara/sdk-import` and publish the
+   guarded `copybara/sdk-import-ready` ref. Verify the `SdkMirror-RevId`;
+   never copy the SDK slice into NX by hand.
+3. Wait for exact-source `Rust / required coverage` and the published
+   `rust-beta-wasm` release. NX's pin PR admits the guarded import and matching
+   artifact together, including fingerprint/asset verification and any required
+   reviewed ModuleAPI version update. Follow NX's
+   `docs/runbooks/rust-release-v1.md` and this repo's
+   `docs/plans/callers/beta-wasm-auto-release.md`.
+4. After import, make any further web-only consumer changes in a separate NX PR.
+   This test/documentation follow-up changes no runtime contract or NX wiring.
+   Live service checks, lane promotion and box rolls are separate work.
+
+## HyroTrader v1
 
 The `Hyrotrader` variant supports Hyro-issued, per-challenge Bybit-style HMAC
 simulator keys and linear USDT perpetuals. OAuth/session tokens, mobile and a
@@ -498,6 +548,28 @@ became, a Partial stop set through trading-stop and the Full `StopLoss`. A stand
 reduce-only `Stop` survived, as did both resting limit buys, one of them still carrying its
 attached Partial stop: an unfilled entry's stop is an order attribute until it fills.
 
+## Partial position-mode switch
+
+The switch request always names linear USDT. `/v5/position/switch-mode`
+answers retCode 0 with "Partial symbols switched successfully, excluding
+symbols with open orders or positions." when some of those symbols kept their
+old mode. The reply names none, so the engine treats the linear USDT symbols
+it sees with a working order or a non-zero position as kept.
+
+- A frame-fed engine (LOCAL page, COSIGNED, DELEGATED) sets and holds the new
+  mode only on the symbols that moved. A kept symbol keeps the mode it had,
+  and its data source keeps speaking for it, so a later order or stop edit
+  there sends that symbol's own `positionIdx`. In TEALSTREET-NEXT-ETK a stop
+  amend sent `positionIdx` 1 to a one-way symbol and was refused with 10001.
+  An already-set reply (110025) leaves out the same symbols, because it proves
+  nothing about the ones Bybit would skip.
+- A keyed engine re-reads positions, and reads each flat symbol's mode before
+  its next write, as it does after any switch.
+- The command succeeds. Its command error names the kept symbols (the first
+  five, then a count) and why, in place of Bybit's own text
+  (TEALSTREET-NEXT-E5Z). A Warn notice would only reach the app's log, not a
+  toast.
+
 ## No stop-loss on an order (TEAL-963)
 
 Bybit sends an order's `stopLoss` as `""` or `"0"` when it has none. The mapper marks
@@ -509,3 +581,10 @@ The writer never sends the bit beside a stop price or a working `__stop_loss` le
 clearing frame may be an older one, and only a census removes the leg. It covers Bybit linear, inverse, spot, Demo and
 the `paper` venue, which share this mapper. Web's `orderWithStopEvidence` read the same
 fact from `info.stopLoss`, which Rust rows do not carry.
+
+## HyroTrader: no causal open-orders read (TEAL-1006)
+
+`refreshes_orders` stays false for HyroTrader. It publishes no API documentation, so nothing says
+its `/v5/order/realtime` lists every conditional and position stop, or how far a read may lag a
+write. Bybit's own documentation does not speak for Hyro's simulator, which already differs from it
+in the rows above. Its snapshots keep publishing rows as before.

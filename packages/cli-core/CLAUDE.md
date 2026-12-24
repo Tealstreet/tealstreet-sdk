@@ -46,7 +46,8 @@ every brand; `brand.flags` only decides which spelling help shows.
   before it starts (TEAL-121). The CLI runs the TypeScript `TwapInstance`, which has no
   start gate and no five-refusal pause, so this is its only guard. The limits (amount step,
   minimum amount, minimum order value at the last price) come from the engine's
-  `sliceMinimum`, never from raw `market.limits`, whose unit differs per venue; the sentence
+  `sliceMinimum`, never from raw `market.limits`, whose unit differs per venue (its
+  `contracts` flag says when amounts are contracts, which `contractSize` alone does not); the sentence
   is safe-cex's shared `twapSliceMinimumError`.
 - **Options** — `scale`, `swarm`, `chase` and `twap` refuse an option market
   (`src/order/optionMarket.ts`: `market.option` or `info.instrumentKind`
@@ -369,11 +370,20 @@ router Worker's DO runs it at admission (REALTIME_EVENTS_v1 §13.5, TEAL-656), s
 - **Its runtime imports are import-free modules only** (`order/orderTokens.ts`,
   `commands/parseArgs.ts`, `preprocess/tokenize.ts`), held by
   `orderCommandPurity.test.ts`. Do not import safe-cex, script-api-core or the
-  registry there; the Worker bundle is about 11 KB.
+  registry there. `orderCommandAllowlist.workerBudget.test.ts` bundles it as the Worker does
+  (esbuild, neutral platform), holds it under 16 KB (about 9 KB today), runs every TEAL-566
+  example (`teal566Examples.ts`) through the bundle under the Worker's CPU limit, and fails on
+  any UI phrase in it. A refusal is `{ reason, segment, token? }`: hosts word it.
 - **The token grammar has one home, `orderTokens.ts`.** `parseSizeAndConvertIfUsd`,
   `processPrice`, the non-symbol filter, `CloseCommand`'s size detector and selectors,
   `BaseBuySellCommand`'s modifiers and the preprocessor's price anchors all read it.
   Change a size, price, modifier or close selector there, and both sides follow.
+- **`parseOrderSize` is the one size parser**: it types `$N`, `N$`, `N%`, `N%bal` and `N%pos`,
+  refuses a bare number as `plainSize`, converts nothing and returns no text; the CLI words its
+  errors in `parseSizeAndConvertIfUsd`. **`buySellSymbolSlots` is the one rule for where a
+  size-first buy/sell names its market** (any slot after the size but a modifier or its price,
+  so `buy $100 X at 5` and `buy $100 at 5 X` are the same order); all three CLI paths and the
+  classifier read it.
 - **Argument placement mirrors `BaseBuySellCommand` and `CloseCommand`**, with the
   symbol taken as written (the resident resolves it). `orderCommandAllowlist.cliParity.test.ts`
   drives generated commands through `preprocessCommand` + `executeCommand` and
@@ -748,9 +758,14 @@ so it cannot guarantee the user sees a re-run rejection. The worker router skips
 its own extra `exec-log` because the executor line already reached the stream.
 
 This outer-executor contract covers errors that propagate from awaited order
-calls. Commands which aggregate or log errors internally (global close, swarm,
-and fire-and-forget nuke) keep their existing result semantics; the outer
+calls. Commands which aggregate or log errors internally (global close and
+fire-and-forget nuke) keep their existing result semantics; the outer
 executor cannot recover metadata those command implementations have discarded.
+Swarm returns `errorDetails` for all its orders (`order/swarmOutcome.ts`, TEAL-1082),
+the twin of `swarm::settle` in `sdk-rs/algos/exec/src/swarm.rs`: `notSent` only when
+every order is proven not sent, `unknown` when any may be live. An unknown swarm fails even when
+other orders were accepted; it keeps and names their IDs. Change both together. `commandRouter`
+also emits an `unknown` swarm as an `error` event, because a macro button reads no reply.
 
 ## Side words and market aliases
 

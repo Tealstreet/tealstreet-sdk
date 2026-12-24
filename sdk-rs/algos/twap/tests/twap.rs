@@ -81,6 +81,7 @@ struct View {
     /// Hide the rules from the start's admission check, its first `amount_rules` read, so a
     /// sub-step plan reaches the run-time refusals a restore or market change can (AGT-286).
     skip_admission: std::cell::Cell<bool>,
+    market: Option<safe_cex_algo_twap::RefusalMarket>,
     /// The one symbol this view calls an option market.
     #[cfg(feature = "options")]
     option: Option<&'static str>,
@@ -100,6 +101,13 @@ impl TwapMarketView for View {
         let step = self.step.get();
         (step.is_some() || self.min_amount.is_some())
             .then(|| (step.unwrap_or(0.0), self.min_amount.unwrap_or(0.0)))
+    }
+    fn refusal_market(
+        &self,
+        _symbol: &str,
+        _kind: safe_cex_algo_twap::OrderKind,
+    ) -> Option<safe_cex_algo_twap::RefusalMarket> {
+        self.market.clone()
     }
     fn start_chaser(&self, request: &safe_cex_algo_twap::ChaserRequest) -> Result<(), String> {
         if self.refuse_chasers.get() {
@@ -2003,7 +2011,7 @@ fn a_plan_whose_slices_are_below_the_amount_step_never_starts() {
     assert_eq!(
         logs,
         [
-            "TWAP BTCUSDT rejected: a slice is below the market minimum; use fewer slices or a larger size"
+            "TWAP BTCUSDT rejected: each slice would be 0.000001, below the minimum 0.001; use 1 slice or a larger size"
         ]
     );
 }
@@ -2020,7 +2028,7 @@ fn the_minimum_amount_also_gates_a_plan() {
     assert_eq!(
         logs,
         [
-            "TWAP BTCUSDT rejected: a slice is below the market minimum; use fewer slices or a larger size"
+            "TWAP BTCUSDT rejected: each slice would be 0.005, below the minimum 0.01; use at most 5 slices or a larger size"
         ]
     );
 }
@@ -2044,7 +2052,7 @@ fn admission_checks_the_worst_randomness_draw() {
     assert_eq!(
         logs(&effects),
         [
-            "TWAP BTCUSDT rejected: a slice is below the market minimum; use fewer slices or a larger size"
+            "TWAP BTCUSDT rejected: the smallest slice could be 0.8, below the minimum 1; use at most 8 slices or a larger size"
         ]
     );
     let (_, effects) = start(
@@ -2176,7 +2184,7 @@ fn admission_checks_the_slice_as_floored_to_the_step() {
     assert_eq!(
         logs,
         [
-            "TWAP BTCUSDT rejected: a slice is below the market minimum; use fewer slices or a larger size"
+            "TWAP BTCUSDT rejected: each slice would be 0.016, below the minimum 0.02; use at most 8 slices or a larger size"
         ]
     );
     // 0.02 per slice floors to itself and clears the minimum.
@@ -2289,5 +2297,56 @@ fn a_saved_twap_on_an_option_symbol_is_not_restored() {
     assert!(
         book.get("saved").is_some(),
         "a perp TWAP restores as before"
+    );
+}
+
+/// One rule and one sentence with the web and CLI preflight: the same file runs through
+/// safe-cex's `twapSliceMinimumError` in `twapSlicePlan.test.ts` (TEAL-121).
+#[test]
+fn start_refusals_match_the_web_preflight() {
+    let cases: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../../packages/safe-cex/src/__tests__/fixtures/twap-slice-refusals.json"
+    ))
+    .unwrap();
+    assert!(cases.len() >= 20, "{} cases", cases.len());
+    let mut differ = Vec::new();
+    for case in &cases {
+        let plan = &case["plan"];
+        let view = View {
+            step: std::cell::Cell::new(plan["step"].as_f64()),
+            min_amount: plan["minimum"].as_f64(),
+            market: plan["market"]
+                .as_object()
+                .map(|market| safe_cex_algo_twap::RefusalMarket {
+                    contract: market.get("contractSize").and_then(Value::as_f64),
+                    contracts: plan.get("contracts") == Some(&Value::Bool(true)),
+                    inverse: market.get("isInverse") == Some(&Value::Bool(true)),
+                    quote: market["quote"].as_str().unwrap().to_owned(),
+                    price: plan["price"].as_f64().unwrap_or(0.0),
+                }),
+            ..View::default()
+        };
+        let (_, logs, _) = start_logs(
+            &view,
+            json!({
+                "activeMarket": { "symbol": plan["symbol"] },
+                "size": plan["size"],
+                "ordersCount": plan["ordersCount"],
+                "randomnessPercentage": plan["randomnessPercentage"],
+            }),
+        );
+        let refusal = logs.first().map_or(Value::Null, |log| json!(log));
+        if refusal != case["refusal"] {
+            differ.push(format!(
+                "{plan}\n  native {refusal}\n  web    {}",
+                case["refusal"]
+            ));
+        }
+    }
+    assert!(
+        differ.is_empty(),
+        "{} differ:\n{}",
+        differ.len(),
+        differ.join("\n")
     );
 }

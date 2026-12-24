@@ -7,8 +7,8 @@ use std::rc::Rc;
 use serde_json::{Value, json};
 
 use super::maintainer::{
-    Action, AmountLimits, Event, MaintainerState, PassContext, PassStep, Pricing, SendResult,
-    SidePass, StoreView,
+    Action, AmountLimits, Connection, Event, MaintainerState, PassContext, PassStep, Pricing,
+    SendResult, SidePass, StoreView,
 };
 use super::state::{AutoStopState, HostPosition};
 use crate::currency::RiskCurrencyContext;
@@ -22,7 +22,7 @@ use crate::types::{
 };
 
 type PricedAnswer = Box<dyn Fn(&Book) -> AutoStopOrRefused>;
-type VenueAnswer = Box<dyn FnMut(&Action, &mut Vec<Rc<Order>>) -> SendResult>;
+pub(super) type VenueAnswer = Box<dyn FnMut(&Action, &mut Vec<Rc<Order>>) -> SendResult>;
 
 pub const ACCOUNT: &str = "main";
 pub const SYMBOL: &str = "BTCUSDT";
@@ -365,6 +365,9 @@ impl World {
             positions_loaded: true,
             balance_loaded: self.balance_loaded,
             positions_complete: self.positions_complete,
+            positions_requested_at: None,
+            positions_undated: 0,
+            private_live: true,
             orders_loaded: true,
             orders_stale: self.orders_stale,
             account_orders_read_at: self.orders_read_at,
@@ -461,6 +464,16 @@ impl World {
             Event::RecheckAfter { k, delay_ms } if k == K => Some(*delay_ms),
             _ => None,
         })
+    }
+
+    /// Tells the maintainer of the private connection; true when it owes a round.
+    pub fn reconnect(&mut self, connected: bool, orders_stale: bool) -> bool {
+        let connection = Connection {
+            connected,
+            closes: 0,
+        };
+        self.maintainer
+            .note_connection(ACCOUNT, connection, true, orders_stale, self.now)
     }
 
     pub fn advance(&mut self, ms: f64) {

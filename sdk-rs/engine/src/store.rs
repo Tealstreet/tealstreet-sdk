@@ -53,6 +53,42 @@ impl PositionNativeExtras {
     }
 }
 
+/// When the reads behind the positions list were asked for. A venue may build one list from several reads and commit
+/// it as another lands, so a proof is as old as the oldest request that landed since the last one.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct PositionsAsked {
+    /// The request whose response is being handled. A proof outside one, from a stream, has no date.
+    landing: Option<f64>,
+    oldest: f64,
+    proven: Option<f64>,
+    undated: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for PositionsAsked {
+    fn default() -> Self {
+        Self {
+            landing: None,
+            oldest: f64::INFINITY,
+            proven: None,
+            undated: 0,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PositionsAsked {
+    fn proved(&mut self) {
+        let Some(sent) = self.landing else {
+            self.undated += 1;
+            return;
+        };
+        self.proven = Some(self.oldest.min(sent));
+        self.oldest = f64::INFINITY;
+    }
+}
+
 #[derive(Default)]
 pub struct Store {
     markets: Vec<Market>,
@@ -109,6 +145,8 @@ pub struct Store {
     /// absent values; venue-owned rows compute their metadata at output time.
     position_native_extras: Vec<PositionNativeExtras>,
     position_ids: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    positions_asked: PositionsAsked,
     balance: Balance,
     request_stats: [u32; 5],
     public_message_stats: Option<PublicMessageStats>,
@@ -1247,6 +1285,10 @@ impl Store {
         self.loaded.orders_stale = false;
         self.loaded.positions = false;
         self.loaded.positions_complete = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.positions_asked.proven = None;
+        }
         self.changes.orders = true;
         self.changes.positions = true;
         self.changes.balance = true;
@@ -1381,6 +1423,29 @@ impl Store {
         &self.positions
     }
 
+    /// When the last read that proved the positions complete was asked for, on the engine's clock, or earlier:
+    /// what a list says holds only from then. None while no read has proved them since the account was reset.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn positions_requested_at(&self) -> Option<f64> {
+        self.positions_asked.proven
+    }
+
+    /// How many lists proved the positions complete with no request to date them by, as a stream's do.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn positions_undated(&self) -> u64 {
+        self.positions_asked.undated
+    }
+
+    /// The response being handled answers a request sent at `sent`; None once it is handled.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "order-locks"))]
+    pub(crate) fn note_read_landing(&mut self, sent: Option<f64>) {
+        self.positions_asked.landing = sent;
+        self.positions_asked.oldest = self
+            .positions_asked
+            .oldest
+            .min(sent.unwrap_or(f64::INFINITY));
+    }
+
     /// Absence is meaningful only after a clean account-wide reconciliation.
     pub fn positions_complete(&self) -> bool {
         self.loaded.positions && self.loaded.positions_complete
@@ -1407,6 +1472,10 @@ impl Store {
         if self.loaded.positions_complete != complete {
             self.loaded.positions_complete = complete;
             self.changes.status = true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if complete {
+            self.positions_asked.proved();
         }
     }
 
@@ -4592,6 +4661,35 @@ mod tests {
         store.reconcile_positions(true);
         store.reset_account();
         assert!(!store.positions_complete());
+    }
+
+    /// TEAL-1071: a list built from several reads is as old as the first of them that was asked for.
+    #[cfg(all(feature = "order-locks", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_list_built_from_several_reads_is_dated_by_the_oldest() {
+        let mut store = Store::default();
+        let land = |store: &mut Store, sent: f64, proves: bool| {
+            store.note_read_landing(Some(sent));
+            if proves {
+                store.set_positions(Vec::new());
+                store.reconcile_positions(true);
+            }
+            store.note_read_landing(None);
+            store.positions_requested_at()
+        };
+        assert_eq!(land(&mut store, 10., false), None);
+        assert_eq!(land(&mut store, 40., true), Some(10.));
+        assert_eq!(land(&mut store, 50., true), Some(50.));
+        // a list from a stream keeps the date of the last read that proved one, and is counted
+        assert_eq!(store.positions_undated(), 0);
+        store.set_positions(Vec::new());
+        store.reconcile_positions(false);
+        assert_eq!(store.positions_undated(), 0);
+        store.reconcile_positions(true);
+        assert_eq!(store.positions_requested_at(), Some(50.));
+        assert_eq!(store.positions_undated(), 1);
+        store.reset_account();
+        assert_eq!(store.positions_requested_at(), None);
     }
 
     #[test]

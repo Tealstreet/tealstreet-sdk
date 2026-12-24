@@ -22,6 +22,10 @@ pub struct Snapshot {
     pub filled_stop_groups:
         Option<std::sync::Arc<std::collections::VecDeque<safe_cex_engine::model::FilledStopGroup>>>,
     pub positions: Vec<Position>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub positions_requested_at: Option<f64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub positions_undated: u64,
     /// The rows changed or added since the last read; the others stand, unless
     /// `all_tickers` says these are the whole table.
     pub tickers: Vec<Ticker>,
@@ -68,6 +72,10 @@ pub fn project(
         #[cfg(not(target_arch = "wasm32"))]
         filled_stop_groups: store.filled_stop_groups(),
         positions: store.public_positions(),
+        #[cfg(not(target_arch = "wasm32"))]
+        positions_requested_at: store.positions_requested_at(),
+        #[cfg(not(target_arch = "wasm32"))]
+        positions_undated: store.positions_undated(),
         tickers,
         all_tickers,
         catalogue: since
@@ -135,6 +143,8 @@ pub fn apply(
     #[cfg(not(target_arch = "wasm32"))]
     {
         store.filled_stop_groups = snapshot.filled_stop_groups;
+        store.positions_requested_at = snapshot.positions_requested_at;
+        store.positions_undated = snapshot.positions_undated;
     }
     store.account_orders_read_at = snapshot.account_orders_read_at;
     store.positions = snapshot.positions;
@@ -382,6 +392,10 @@ mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             filled_stop_groups: Default::default(),
             positions: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            positions_requested_at: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            positions_undated: 0,
             tickers: Vec::new(),
             all_tickers: true,
             balance: Balance::default(),

@@ -2,7 +2,7 @@
 // holds the webhook URL, so it gets trading verbs and nothing that changes the
 // terminal itself: credentials, other access paths, safety limits, persistent
 // vars/aliases/triggers a later typed command would silently pick up, or the
-// file system. Shared by the standalone CLI and the web app's webhook listener.
+// file system. Kept for the hosted DELEGATED webhook front door (TEAL-566).
 
 import { commandRegistry } from '../commands/CommandRegistry';
 import { ensureCommandsRegistered } from '../commands/CommandExecutor';
