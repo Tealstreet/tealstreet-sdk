@@ -1,6 +1,7 @@
 use crate::wire::{Envelope, Number};
 use crate::{Kucoin, Pending};
 use safe_cex_engine::Level;
+use safe_cex_engine::exchange_cancel::CancelReason;
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
@@ -663,9 +664,9 @@ impl Kucoin {
         } else {
             "sell"
         };
-        cx.notice_error(
-            Level::Error,
-            code::ORDER_REJECTED,
+        cx.exchange_cancelled(
+            order,
+            CancelReason::LargerThanPosition,
             &VenueError::new(format!(
                 "KuCoin cancelled your {} reduce-only market {side} without filling it, so it did \
                  not close anything. KuCoin does this when the order is larger than the open \

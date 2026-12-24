@@ -2050,7 +2050,10 @@ fn order_rejections(actions: &[Action]) -> Vec<String> {
         .iter()
         .filter_map(|action| match action {
             Action::Notice(safe_cex_engine::Notice::Event(event))
-                if event.code == safe_cex_engine::log::code::ORDER_REJECTED =>
+                if event.code == safe_cex_engine::log::code::ORDER_REJECTED
+                    && event
+                        .fields
+                        .contains(&("exchangeCancel", "largerThanPosition".into())) =>
             {
                 Some(event.message.to_string())
             }

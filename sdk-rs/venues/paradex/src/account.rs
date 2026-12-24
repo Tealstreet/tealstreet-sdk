@@ -2237,13 +2237,11 @@ impl Account {
                 format!("Paradex order rejected: {}", row.cancel_reason),
                 row.cancel_reason.as_str(),
             );
-            cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
+            cx.exchange_cancelled_row(Some(&order), &error);
         } else if !row.cancel_reason.is_empty() && row.cancel_reason != "USER_CANCELED" {
-            cx.notice(
-                Level::Error,
-                code::ORDER_REJECTED,
-                format!("Paradex order rejected: {}", row.cancel_reason),
-            );
+            let error = VenueError::new(format!("Paradex order rejected: {}", row.cancel_reason))
+                .venue_message(row.cancel_reason.as_str());
+            cx.exchange_cancelled_row(Some(&order), &error);
         }
         cx.store.upsert_order(order);
         if self.repair_orders.is_none() {

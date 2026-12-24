@@ -2326,17 +2326,17 @@ impl Okx {
                             "The post-only order will take liquidity in taker orders",
                         )
                         .venue_code("31");
-                        cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
+                        let orders = self.orders(cx, &row);
+                        cx.exchange_cancelled_row(orders.first(), &error);
                     }
                     if failed && !self.account.order_final(native_id) {
-                        cx.notice(
-                            Level::Error,
-                            code::ORDER_REJECTED,
-                            format!(
-                                "OKX {} order {native_id} on {} failed (state {}, code {})",
-                                row.ord_type, row.inst_id, row.state, row.fail_code
-                            ),
-                        );
+                        let error = safe_cex_engine::VenueError::new(format!(
+                            "OKX {} order {native_id} on {} failed (state {}, code {})",
+                            row.ord_type, row.inst_id, row.state, row.fail_code
+                        ))
+                        .venue_message(format!("{}, code {}", row.state, row.fail_code));
+                        let orders = self.orders(cx, &row);
+                        cx.exchange_cancelled_row(orders.first(), &error);
                     }
                     if !terminal
                         && !triggered

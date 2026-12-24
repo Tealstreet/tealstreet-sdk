@@ -4,6 +4,7 @@ use safe_cex_engine::ControlFrame;
 use safe_cex_engine::Level;
 use safe_cex_engine::coverage::SnapshotCoverage;
 use safe_cex_engine::de::number;
+use safe_cex_engine::exchange_cancel::CancelReason;
 use safe_cex_engine::fresh_positions::{self, FreshPositions};
 use safe_cex_engine::history::BackgroundCoverage;
 use safe_cex_engine::log::code;
@@ -2870,7 +2871,13 @@ impl Lighter {
                         && cx.now - self.account.connection.connected_at > 5_000.0
                         && let Some(error) = rejection_error(row, &order)
                     {
-                        cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
+                        let refused = order.extra.as_ref().and_then(|extra| extra.reject_reason);
+                        let reason = match refused {
+                            Some(RejectReason::PostOnly) => CancelReason::PostOnly,
+                            Some(RejectReason::ReduceOnly) => CancelReason::ReduceOnly,
+                            _ => CancelReason::Other,
+                        };
+                        cx.exchange_cancelled(&order, reason, &error);
                     }
                     if matches!(order.status, OrderStatus::Canceled | OrderStatus::Closed) {
                         self.protection.originals.remove(&order.id);

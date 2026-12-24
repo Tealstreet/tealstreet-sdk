@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 
 use crate::Cx;
 use crate::engine::CoreCx;
-use crate::error::VenueError;
+use crate::error::{ErrorCause, VenueError};
 use crate::log::{Level, LogEvent, Value, code};
 use crate::model::{Order, OrderIdentityReceipt, OrderSide, OrderType};
 use crate::{Command, CommandId};
@@ -32,11 +32,22 @@ pub enum CancelReason {
     Delisted,
     Liquidated,
     VaultWithdrawal,
+    /// A closing market order the venue dropped whole because the position was smaller.
+    LargerThanPosition,
     /// Any other reason: apps show the venue's own text.
     Other,
 }
 
 impl CancelReason {
+    /// The reason a venue's classified error already proves.
+    pub fn of(error: &VenueError) -> Self {
+        match error.cause_code {
+            Some(ErrorCause::PostOnlyWouldTake) => Self::PostOnly,
+            Some(ErrorCause::ReduceOnlyNoPosition) => Self::ReduceOnly,
+            _ => Self::Other,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::PostOnly => "postOnly",
@@ -48,6 +59,7 @@ impl CancelReason {
             Self::Delisted => "delisted",
             Self::Liquidated => "liquidated",
             Self::VaultWithdrawal => "vaultWithdrawal",
+            Self::LargerThanPosition => "largerThanPosition",
             Self::Other => "other",
         }
     }
@@ -84,6 +96,15 @@ impl<P> Cx<'_, P> {
     #[inline]
     pub fn exchange_cancelled(&mut self, order: &Order, reason: CancelReason, error: &VenueError) {
         self.core().exchange_cancelled(order, reason, error)
+    }
+
+    /// [`Self::exchange_cancelled`] for a row that may not map to an order (an unknown market):
+    /// then only the error is told, as a plain `order.rejected`.
+    pub fn exchange_cancelled_row(&mut self, order: Option<&Order>, error: &VenueError) {
+        match order {
+            Some(order) => self.exchange_cancelled(order, CancelReason::of(error), error),
+            None => self.notice_error(Level::Error, code::ORDER_REJECTED, error),
+        }
     }
 }
 
