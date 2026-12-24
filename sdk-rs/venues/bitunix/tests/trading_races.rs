@@ -72,6 +72,23 @@ fn done(e: &mut TestEngine, command: u32) -> Result<String, String> {
         .expect("command completion")
 }
 
+/// One whole leg alone would copy the other from an order nobody has proven whole; a sized
+/// order's leg would then cover the whole position.
+#[test]
+fn a_whole_leg_does_not_copy_the_other_from_an_unproven_order() {
+    for (kind, price) in [("take_profit_market", 85000.0), ("stop_market", 105000.0)] {
+        let (mut e, _) = startup();
+        e.handle(
+            1.0,
+            Event::Command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![protection(kind, price)],
+            }),
+        );
+        assert!(prepared_writes(&mut e).is_empty());
+    }
+}
+
 #[test]
 fn full_position_batch_coalesces_requested_legs_before_any_write() {
     for reverse in [false, true] {
@@ -244,6 +261,7 @@ fn cancel_ack_preserves_newer_filled_parent() {
 #[test]
 fn cancel_ack_preserves_newer_filled_virtual_tpsl_legs() {
     let (mut e, socket) = startup();
+    event(&mut e, socket, TPSL_SIZED);
     e.handle(
         1.0,
         Event::Command(Command::CancelOrders {
@@ -267,6 +285,7 @@ fn cancel_ack_preserves_newer_filled_virtual_tpsl_legs() {
 #[test]
 fn queued_cancel_does_not_mark_an_already_filled_order_canceling() {
     let (mut e, socket) = startup();
+    event(&mut e, socket, TPSL_SIZED);
     e.handle(
         1.0,
         Event::Command(Command::CancelOrders {

@@ -337,6 +337,7 @@ impl Hyperliquid {
             })?;
             // HL keeps an admitted entry's children but never resizes them: a fill
             // seen after the sizing read withdraws the admission.
+            let cutting = self.trading.active.as_ref().is_some_and(Job::cutting);
             let admitted = self
                 .trading
                 .active
@@ -345,7 +346,9 @@ impl Hyperliquid {
             if admitted
                 && store.order(&source.id).is_none_or(|live| {
                     live.filled > 0.
-                        || (live.remaining - record.order.amount).abs() > record.order.amount * 1e-9
+                        || !cutting
+                            && (live.remaining - record.order.amount).abs()
+                                > record.order.amount * 1e-9
                 })
             {
                 return Err(safe_cex_engine::protective_amend::refused(Some(
@@ -471,9 +474,12 @@ impl Hyperliquid {
             .grouping
             .ok_or("Original placement semantics are unavailable")?;
         // HL documents cloid format, without guaranteeing reuse after cancellation.
-        // Put-back preserves economic parameters but is a new order/identity.
+        // Put-back preserves economic parameters but is a new order/identity. It keeps the
+        // original's namespace: Auto SL knows its own stop by that tag alone (TEAL-1182).
         let mut wire = p.original.clone();
-        wire.c = mint_cloid(cx)?;
+        let original = Some(wire.c.as_str()).filter(|cloid| !cloid.is_empty());
+        wire.c =
+            safe_cex_engine::client_order_id::inherit_prefix(original, mint_cloid(cx)?, 10, false);
         let mut order = p.before.clone();
         order.id.clear();
         order.status = OrderStatus::Creating;
