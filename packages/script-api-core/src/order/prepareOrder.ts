@@ -5,6 +5,7 @@ import { downSizeReduceOrder } from './downSizeReduceOrder';
 import {
   assertCloseLikeOrderAmount,
   assertMinimumPrice,
+  assertSendableOrderSize,
   isStopLikeOrderType,
   roundMarketOrderSize,
   roundOrderPrice,
@@ -76,11 +77,8 @@ export const prepareOrder = <T extends { symbol: string; type: OrderType; amount
         `'${exchangeName ?? 'this venue'}' does not support Full (Infinity) TP/SL orders`,
       );
     }
-  } else if (!Number.isFinite(amount) || amount <= 0) {
-    throw new ScriptValidationError(
-      `order size ${opts.amount} rounds to ${amount} for '${opts.symbol}' — below the venue lot step`,
-    );
   }
+  assertSendableOrderSize(opts.amount, amount, opts);
 
   const roundPriceField = (value: number | undefined, label: string): number | undefined => {
     if (value === undefined) return undefined;
