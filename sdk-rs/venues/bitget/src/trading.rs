@@ -3517,20 +3517,23 @@ impl BitgetFutures {
             return self.end(cx, job, current, crate::protective::refusal());
         }
         if let Effect::ConfirmStopSize { id, updated } = &request.call.effect {
-            // Only a row already at its new price speaks for the edit; anything else
-            // leaves Bitget's acceptance as the answer.
-            let kept = (response.status == 200)
-                .then(|| kept_stop_size(response.body, id, updated))
+            // Only a row already at its new price speaks for the edit; Bitget's
+            // acceptance says nothing about the size.
+            let listed = (response.status == 200)
+                .then(|| listed_stop_size(response.body, id, updated))
                 .flatten();
-            let Some(kept) = kept else {
-                return self.drive(cx, job, At::Data(&request.slot, &request.context));
+            let Some(size) = listed else {
+                return self.stop_size_unconfirmed(cx, job, current, &updated[0].symbol);
             };
             for row in updated {
                 if self.order_revision(&row.id) <= request.stream_revision {
-                    cx.store.update_order(&row.id, |order| order.amount = kept);
+                    cx.store.update_order(&row.id, |order| order.amount = size);
                 }
             }
-            let error = stop_size_kept(&updated[0].symbol, Some(kept));
+            if updated.iter().all(|row| row.amount == size) {
+                return self.drive(cx, job, At::Data(&request.slot, &request.context));
+            }
+            let error = stop_size_kept(&updated[0].symbol, Some(size));
             self.end(cx, job, current, error);
             self.refresh_orders(cx, false);
             return;
@@ -4298,12 +4301,19 @@ impl BitgetFutures {
                 for id in cleared {
                     self.mark_canceled(cx, id);
                 }
-                for row in updated {
+                let confirm_size = request.call.path == paths::UTA_MODIFY_STRATEGY
+                    && resized(sources, updated)
+                    && !same_prices(sources, updated);
+                for (source, row) in sources.iter().zip(updated) {
                     if self.order_revision(&row.id) <= request.stream_revision
                         && !self.order_terminal(&row.id)
                     {
                         let mut row = row.clone();
                         row.last_update = cx.now;
+                        // The new size is stored only once Bitget lists it.
+                        if confirm_size {
+                            row.amount = source.amount;
+                        }
                         if let Some(client) = &request.call.payload.new_client_oid {
                             row.client_order_id = Some(client.clone());
                         }
@@ -4316,10 +4326,7 @@ impl BitgetFutures {
                     .order_id
                     .clone()
                     .expect("amend order id");
-                if request.call.path == paths::UTA_MODIFY_STRATEGY
-                    && resized(sources, updated)
-                    && !same_prices(sources, updated)
-                {
+                if confirm_size {
                     job.calls.push_front(Planned {
                         path: paths::UTA_STRATEGIES,
                         payload: Payload::default(),
@@ -4841,15 +4848,7 @@ impl BitgetFutures {
             }
             // Bitget accepted the edit, but a Plan whose last call failed cannot succeed.
             if let Effect::ConfirmStopSize { updated, .. } = &request.call.effect {
-                let mut error = VenueError::new(format!(
-                    "Bitget accepted your {} stop or take profit change, but its size couldn’t be confirmed. Check your open orders before trying again.",
-                    updated[0].symbol
-                ))
-                .outcome(Outcome::Unknown);
-                error.presents = true;
-                self.end(cx, job, None, error);
-                self.refresh_orders(cx, false);
-                return;
+                return self.stop_size_unconfirmed(cx, job, None, &updated[0].symbol);
             }
             if matches!(request.call.effect, Effect::ExecutionRead(_)) {
                 return self.end(cx, job, None, execution_unavailable());
@@ -4955,6 +4954,28 @@ impl BitgetFutures {
             debug_assert!(inherited.is_ok(), "{inherited:?}");
         }
         let error = VenueError::new(unproven_cancel_text(unproven)).outcome(Outcome::Unknown);
+        self.end(cx, job, current, error);
+        self.refresh_orders(cx, false);
+    }
+
+    /// Bitget accepted an edit of price and size, and nothing proves which size it kept.
+    fn stop_size_unconfirmed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        job: Job,
+        current: Option<(&Slot, &Context)>,
+        symbol: &str,
+    ) {
+        // The edit's fact is Accepted, which alone would project a failure as known.
+        if let Some(plan) = &job.plan {
+            let inherited = cx.inherit_plan_uncertainty(plan);
+            debug_assert!(inherited.is_ok(), "{inherited:?}");
+        }
+        let mut error = VenueError::new(format!(
+            "Bitget accepted your {symbol} stop or take profit change, but its size couldn’t be confirmed. Check your open orders before trying again."
+        ))
+        .outcome(Outcome::Unknown);
+        error.presents = true;
         self.end(cx, job, current, error);
         self.refresh_orders(cx, false);
     }
@@ -5444,9 +5465,9 @@ fn same_prices(sources: &[Order], updated: &[Order]) -> bool {
         .all(|(before, after)| before.price == after.price)
 }
 
-/// The size Bitget kept on the stop `id` although its listed row already has the
-/// edit's prices; `None` when the size was applied or the row proves nothing.
-fn kept_stop_size(body: &str, id: &str, updated: &[Order]) -> Option<f64> {
+/// The size Bitget lists for the stop `id` once its row has every edited price;
+/// `None` when the reply proves nothing about the edit.
+fn listed_stop_size(body: &str, id: &str, updated: &[Order]) -> Option<f64> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Row<'a> {
@@ -5476,8 +5497,7 @@ fn kept_stop_size(body: &str, id: &str, updated: &[Order]) -> Option<f64> {
         };
         listed == Some(order.price)
     });
-    let kept = row.qty.0.filter(|qty| *qty > 0.0)?;
-    (moved && updated.iter().any(|order| order.amount != kept)).then_some(kept)
+    row.qty.0.filter(|qty| moved && *qty > 0.0)
 }
 
 /// `kept`: the size still on the stop when its price did move.

@@ -231,10 +231,15 @@ stored with a size. What follows, all checked live:
 
 - A price move is safe. `modify-strategy-order` keeps a whole-position stop whole, whatever `qty` is sent.
 - A size cannot be set on it. With a new price Bitget answers success and keeps its own size, so an
-  edit of both re-reads the row before it reports success. A size alone answers `25600`.
+  edit of both re-reads the row before it reports success. Only a row at the new price with the
+  requested size confirms it; the new price with another size reports the kept size. Every other
+  answer ends Unknown, sends nothing again and never stores the requested size. A size alone answers `25600`.
 - TP/SL orders of either kind hold no position size on UTA (`available` stays full and a partial
   close is accepted). `reduceOrdersLockPositionSize` was established on Classic; hosts that apply it to a
   UTA account refuse closes Bitget would accept.
+
+Not checked: whether Bitget ever lists a fixed-size stop with a `qty` other than its own, for
+example capped to a smaller position. Such an edit would be reported as a kept size.
 
 Inverse sizing and UTA bills/trailing remain outside the verified scope.
 Phase verification and review results live in `docs/plans/RUST_BITGET.md`.

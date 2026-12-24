@@ -6,7 +6,9 @@ retain each leg's trigger reference, execution type and limit price. A native
 refusal leaves protection unchanged; an ambiguous reply never starts a cancel.
 An accepted UTA edit of both price and size is re-read once: Bitget keeps a
 whole-position stop's own size while reporting success, and its rows do not mark
-such a stop. The edit then reports the kept size instead of success.
+such a stop. Only the new price with the requested size is success. The new price
+with another size reports the kept size. Any other answer (an error, no row, two
+rows, the old price) ends Unknown, is never resent, and leaves the old size stored.
 
 Native modifications recheck their source rows immediately before sending. A
 sibling update while an edit is being prepared refuses the stale edit without a
