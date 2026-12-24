@@ -1045,6 +1045,166 @@ async fn assert_resting_chaser_survives_fee_rebuild(cancel_host: bool, fail_join
     joining.close();
 }
 
+// TEAL-825: the stop notice and the resting child in one fee-policy change.
+#[tokio::test]
+async fn cosigned_builder_fee_rebuild_tells_every_registration_and_keeps_the_resting_order() {
+    let f = fixture_with_resting_orders(true, true).await;
+    let mut device = Device::default();
+    let mut old = Resident::start(&f, &mut device).await;
+    old.session.as_mut().unwrap().msg(AccountMsg {
+        op: "chaser:start".into(),
+        account_name: Some("acct".into()),
+        data: json!({"symbol":"BTCUSDT","size":0.001,"side":"buy","maxAttempts":10,"delay":0,"clientId":"fee-chase"}),
+    }).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.orders.lock().unwrap().is_empty() || old.account.running.counts().0 == 0 {
+            tokio::select! {
+                Some(text) = old._sent.recv() => {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    if frame["t"] == "sign-req" {
+                        device.answer(old.session.as_mut().unwrap(), frame, Answer::Correct).await;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+    })
+    .await
+    .expect("chaser placed its child at the venue");
+    assert_eq!(f.private_writes.load(Ordering::SeqCst), 1);
+
+    let (mut second, mut second_sent) = candidate(&f, "alice");
+    let mut done = second.take_verified();
+    second.init(init(Some("second"))).await.unwrap();
+    let result = complete(
+        &mut second,
+        &mut second_sent,
+        &mut done,
+        &mut device,
+        Answer::Correct,
+        Some("second"),
+    )
+    .await;
+    second.verification_completed(result).await.unwrap();
+    assert!(Arc::ptr_eq(&second.joined["acct"].account, &old.account));
+    let mut holders = old.account.live_holders_besides(0);
+    holders.sort_unstable();
+    let mut expected = vec![old.session.as_ref().unwrap().socket, second.socket];
+    expected.sort_unstable();
+    assert_eq!(
+        holders, expected,
+        "two live registrations hold the resident"
+    );
+    assert_eq!(
+        old.account.running.counts().0,
+        1,
+        "the chase is still running"
+    );
+
+    let (mut joining, mut sent) = candidate(&f, "alice");
+    let _exempt = crate::accounts::BuilderFeeExemptSocket::mark(
+        &f.registry,
+        joining.socket,
+        crate::auth::BuilderFeePolicy::new(true, 1),
+    );
+    let mut done = joining.take_verified();
+    joining.init(init(Some("fee-rebuild"))).await.unwrap();
+    let result = complete(
+        &mut joining,
+        &mut sent,
+        &mut done,
+        &mut device,
+        Answer::Correct,
+        Some("fee-rebuild"),
+    )
+    .await;
+    Box::pin(joining.verification_completed(result))
+        .await
+        .unwrap();
+    let successor = joining.joined["acct"].account.clone();
+    assert!(!Arc::ptr_eq(&successor, &old.account));
+
+    fn stop_notice(text: &str, told: &mut HashSet<String>) -> Value {
+        let frame: Value = serde_json::from_str(text).unwrap();
+        if frame["d"]["data"][1]["algo"]["kind"] == "chase" {
+            assert!(
+                frame["d"]["data"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("builder fee policy changed")
+            );
+            assert_eq!(frame["d"]["accountName"], "acct");
+            told.insert(frame["d"]["instanceId"].as_str().unwrap().to_owned());
+        }
+        frame
+    }
+    let (mut resident_told, mut second_told, mut joining_told) =
+        (HashSet::new(), HashSet::new(), HashSet::new());
+    let mut open = false;
+    let settled = tokio::time::timeout(ADMITTED_ACCOUNT_LOAD_TIMEOUT, async {
+        loop {
+            open = successor
+                .handle
+                .read(|store| {
+                    store.orders().iter().any(|order| {
+                        order.id == "loopback-order"
+                            && order.status == safe_cex_engine::model::OrderStatus::Open
+                    })
+                })
+                .await
+                == Some(true);
+            if open
+                && !resident_told.is_empty()
+                && !second_told.is_empty()
+                && !joining_told.is_empty()
+            {
+                break;
+            }
+            tokio::select! {
+                Some(text) = old._sent.recv() => {
+                    let frame = stop_notice(&text, &mut resident_told);
+                    if frame["t"] == "sign-req" {
+                        device.answer(old.session.as_mut().unwrap(), frame, Answer::Correct).await;
+                    }
+                }
+                Some(text) = second_sent.recv() => {
+                    let frame = stop_notice(&text, &mut second_told);
+                    if frame["t"] == "sign-req" {
+                        device.answer(&mut second, frame, Answer::Correct).await;
+                    }
+                }
+                Some(text) = sent.recv() => {
+                    let frame = stop_notice(&text, &mut joining_told);
+                    if frame["t"] == "sign-req" {
+                        device.answer(&mut joining, frame, Answer::Correct).await;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(
+        settled.is_ok(),
+        "successor sees open child: {open}; told resident: {resident_told:?}, second: {second_told:?}, joining: {joining_told:?}"
+    );
+    assert_eq!(resident_told, HashSet::from(["resident".to_owned()]));
+    assert_eq!(second_told, HashSet::from(["second".to_owned()]));
+    assert_eq!(joining_told, HashSet::from(["fee-rebuild".to_owned()]));
+    assert!(old.account.handle.read(|_| ()).await.is_none());
+    assert_eq!(
+        f.private_writes.load(Ordering::SeqCst),
+        1,
+        "no cancel or replacement reached the venue"
+    );
+    assert!(
+        !f.orders.lock().unwrap().is_empty(),
+        "the venue still rests the chase's child"
+    );
+    second.close();
+    joining.close();
+}
+
 /// Joins `acct` as a fresh COSIGNED session; `resume_from` names the session it resumes.
 async fn join_fee_session(
     f: &Fixture,
