@@ -3659,3 +3659,60 @@ fn a_closed_coinbase_side_loses_its_own_stops_and_keeps_a_resting_entrys() {
     let perp = closed(false, "BTC_USDC-PERPETUAL");
     assert!(perp.sent.is_empty() && perp.warnings().is_empty());
 }
+
+// TEAL-1074: a trader told of one stop could miss the rest
+#[test]
+fn several_leftover_coinbase_stops_are_counted_and_the_last_is_named() {
+    let closed = |seen_open: bool, symbol: &str| {
+        let own = [("a", 1.0, 58_000.0), ("b", 2.0, 58_000.0)];
+        let mut world = coinbase(resident(), 3.0, &own);
+        world.market.symbol = symbol.into();
+        world.venue = Box::new(|_, _| fail("cancel refused"));
+        if seen_open {
+            world.pass();
+        }
+        world.positions = Vec::new();
+        for _ in 0..6 {
+            world.pass();
+            world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
+        }
+        world
+    };
+    let said = |world: &World| -> Vec<(String, String)> {
+        let key = |key: &str| key.replace("trade.enforced-risk-runtime-auto-leftover-", "");
+        let warnings = world.warnings();
+        let said = warnings.iter().map(|w| (key(w.key), w.text.clone()));
+        said.collect()
+    };
+    for (seen_open, key, text) in [
+        (
+            true,
+            "stops",
+            "but 2 of its stops are still open (cancel refused) and could",
+        ),
+        (
+            false,
+            "stops-manual",
+            "but 2 auto stop loss orders are still open and could",
+        ),
+    ] {
+        let mut world = closed(seen_open, SYMBOL);
+        let counted = said(&world);
+        assert_eq!(counted.len(), 1, "said once, not on every retry");
+        assert_eq!(counted[0].0, key);
+        assert!(counted[0].1.contains(text), "{}", counted[0].1);
+        assert_eq!(world.cancelled().len() > 2, seen_open);
+
+        world.set_orders(vec![sized("b", 2.0, 58_000.0)]);
+        for _ in 0..12 {
+            world.pass();
+            world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
+        }
+        let named = said(&world);
+        assert_eq!(named.len(), 2);
+        assert_eq!(named[1].0, key.replace("stops", "stop"));
+        assert!(named[1].1.contains("at 58000"), "{}", named[1].1);
+    }
+    let perp = closed(true, "BTC_USDC-PERPETUAL");
+    assert!(perp.cancelled().len() > 2 && perp.warnings().is_empty());
+}

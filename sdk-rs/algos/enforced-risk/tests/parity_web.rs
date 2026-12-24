@@ -1339,7 +1339,7 @@ fn check_family(family: &str, shard: Option<(usize, usize)>) {
             "auto-part-uncovered",
             "auto-stop-too-large",
             "auto-leftover-stop",
-            "auto-leftover-stop-manual",
+            "auto-leftover-stops",
             "auto-cancel-failed",
         ] {
             assert!(
@@ -1348,6 +1348,13 @@ fn check_family(family: &str, shard: Option<(usize, usize)>) {
                 checked.reached
             );
         }
+        // one stop or several: a shard may draw only one of the two
+        assert!(
+            checked.reached.contains("auto-leftover-stop-manual")
+                || checked.reached.contains("auto-leftover-stops-manual"),
+            "the draws no longer reach a leftover stop the trader must cancel: {:?}",
+            checked.reached
+        );
         assert!(!checked.reached.contains("amend"), "Coinbase takes none");
     }
     assert_agrees(&label, &checked);
