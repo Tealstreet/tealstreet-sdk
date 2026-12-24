@@ -7,6 +7,34 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-24 — #4507 (TEAL-943) raises twelve family ceilings after merging master `dd09eaa6e27`
+
+#4507 adds about 2 KB to each of these families, #4568's swarm result 4.7 to 6.2 KB and #4574's landed
+chase orders 1.4 to 2.0 KB. Together they pass eight caps and leave the other four under 500 B. No CI run had
+measured the merged code yet, so each size is a projection: #4507's own
+[run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51461024196) plus what the
+[#4568](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51439765151),
+[#4574](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51451799114) and
+[#4552](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51460958052) (6 to 17 B either way) runs
+measured over [master's](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51437531246) at
+`a42e6305fc0`. #4558 measured no change on the families compared. Each cap is rule 17 on the projection: plus the
+10240 B reserve, rounded up to a KiB. The other caps are unchanged.
+
+| module | #4507 B | #4568 adds | #4574 adds | projected B | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| apexomni | 2404331 | 4752 | 1407 | 2410475 | 2410496 | 2420736 |
+| asterdex | 2609156 | 4752 | 1408 | 2615301 | 2615296 | 2626560 |
+| backpack | 2434378 | 4718 | 1406 | 2440487 | 2440192 | 2451456 |
+| bitrue | 2205479 | 4757 | 1411 | 2211632 | 2211840 | 2222080 |
+| blofin | 2432440 | 4760 | 1409 | 2438594 | 2438144 | 2449408 |
+| cryptocom | 2105805 | 4759 | 1523 | 2112072 | 2112512 | 2122752 |
+| kraken | 2562537 | 4760 | 1528 | 2568810 | 2567168 | 2579456 |
+| kucoinspot | 2883787 | 6155 | 2001 | 2891960 | 2891776 | 2903040 |
+| orderly | 2040332 | 4747 | 1520 | 2046584 | 2046976 | 2057216 |
+| phemex | 2434573 | 4731 | 1391 | 2440685 | 2438144 | 2451456 |
+| weex | 2305152 | 4755 | 1523 | 2311415 | 2309120 | 2322432 |
+| woo | 3153425 | 6162 | 2015 | 3161619 | 3161088 | 3172352 |
+
 ## 2026-12-24 — #4568 raises five family ceilings
 
 The swarm's combined result (TEAL-1082) first added about 7.4 KB to every family. Writing it with
