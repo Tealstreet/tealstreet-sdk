@@ -161,7 +161,10 @@ copy unsent rather than guessing a plan type or endpoint. A UTA entry preset can
 also prove its regular cancel route from its listed or kept limit parent on the
 same symbol, when neither has strategy metadata. Naming the entry with its
 dropped presets then sends one regular cancel for their shared native identity;
-a preset named alone still refuses rather than cancelling its entry. 25204 ends it as done,
+a preset named alone still refuses rather than cancelling its entry. In a cancel of several
+orders, a preset that cannot go alone stays and the rest are cancelled; an order Bitget refuses
+does not stop the ones after it, and the command fails naming each that stayed (TEAL-1169).
+An unclear answer still stops the rest. 25204 ends it as done,
 like a listed row; an Unknown or refused answer keeps the copy and is never
 resent. An entry's presets share its native id, so its accepted or 25204 cancel
 also ends the kept copies of `<id>__stop_loss` / `<id>__take_profit` that name

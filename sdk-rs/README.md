@@ -269,7 +269,9 @@ replaced ticker table is read whole. Every Store change to a ticker or market mu
 therefore advance its revision, and `Venue::order_minimum` may read venue state only if
 that state changes together with `set_markets`, or the venue calls
 `Store::order_minimums_changed` (Bybit's refresh, which skips unchanged rows). Orders,
-positions and balances are still read whole. `cargo run --release -p safe-cex-algos --example projection_profile` times it.
+positions and balances are still read whole. So is the list of symbols whose price may be
+old (`Venue::stale_tickers`, TEAL-943): a price grows old without a write, so an unchanged
+row is never proof of a fresh one. `cargo run --release -p safe-cex-algos --example projection_profile` times it.
 
 ## Ticker reference seen-times across table replacement
 

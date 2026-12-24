@@ -1,7 +1,8 @@
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { nativeCloseSize, prepareCliOrder } from '../../order/prepareCliOrder';
-import { OrderSide, OrderTimeInForce, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { hasOnlySizedMarketStops, sizedStopNote, wholeStopAmount } from '../../order/wholeStop';
+import { OrderSide, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 
 /**
  * Stop command - creates stop orders
@@ -127,14 +128,27 @@ export class StopCommand extends TradingBaseCommand {
           return this.error(`trigger: '${triggerArg}' must be an absolute positive price`);
         }
         triggerPrice = parsed;
+        if (triggerPrice !== limitPrice && hasOnlySizedMarketStops(exchange)) {
+          return this.error(
+            `${exchange.name} stops run at market once triggered and can't take a limit price. Use \`stop ${triggerArg}\`; nothing was placed`,
+          );
+        }
       }
 
       // Use mark price if available, otherwise use last price
       const mark = ticker?.mark ?? currentPrice;
 
-      const positionSides: { side: PositionSide }[] = [];
+      const hasExplicitSize = sizePosition !== -1 && sizePosition < args.length;
+      const positionSides: { side: PositionSide; contracts?: number }[] = [];
       if (side) {
-        positionSides.push({ side: side === OrderSide.Buy ? PositionSide.Short : PositionSide.Long });
+        const closes = side === OrderSide.Buy ? PositionSide.Short : PositionSide.Long;
+        const held = exchange.store?.positions?.find(
+          (p) => p.symbol === targetSymbol && p.side === closes && p.contracts !== 0,
+        );
+        if (!held && !hasExplicitSize && hasOnlySizedMarketStops(exchange)) {
+          return this.error(`No ${closes} position found for ${targetSymbol}`);
+        }
+        positionSides.push({ side: closes, contracts: held?.contracts });
       } else {
         // When side is not specified, find all positions for the symbol
         const positions = (exchange.store?.positions ?? []).filter(
@@ -143,17 +157,16 @@ export class StopCommand extends TradingBaseCommand {
         if (positions.length > 1) {
           return this.error('More than one position are opened, specify <buy|sell> in a command.');
         }
-        positionSides.push(...positions.map((p) => ({ side: p.side })));
+        positionSides.push(...positions.map((p) => ({ side: p.side, contracts: p.contracts })));
       }
 
       if (positionSides.length === 0) {
         return this.error(`No position found for ${targetSymbol}`);
       }
 
-      const hasExplicitSize = sizePosition !== -1 && sizePosition < args.length;
-      let amount = hasExplicitSize
+      let sizedAmount = hasExplicitSize
         ? this.notionalToSize(exchange, targetSymbol, this.parseUsdAmount(args[sizePosition]), limitPrice)
-        : 0;
+        : undefined;
       // Exchanges run a whole-position stop at market only, so a limit stop is sized to the position (TEAL-1178).
       if (!hasExplicitSize && triggerPrice !== limitPrice) {
         const [{ side: held }] = positionSides;
@@ -163,18 +176,21 @@ export class StopCommand extends TradingBaseCommand {
         if (!position) {
           return this.error(`No open ${held} on ${targetSymbol} to size the limit stop from. Nothing was placed.`);
         }
-        amount = nativeCloseSize(exchange, position);
+        sizedAmount = nativeCloseSize(exchange, position);
       }
       // Zero is the Full/Infinity sentinel; an explicit sub-lot size must not
       // silently become a stop for the entire position.
-      if (hasExplicitSize && (!Number.isFinite(amount) || amount <= 0)) {
+      if (sizedAmount !== undefined && (!Number.isFinite(sizedAmount) || sizedAmount <= 0)) {
+        if (!hasExplicitSize) return this.error(`Position size is unknown for ${targetSymbol} — stop not placed.`);
         return this.error(
           `Size "${args[sizePosition]}" is below the lot step or invalid for ${targetSymbol} — stop not placed.`,
         );
       }
 
-      for (const { side } of positionSides) {
+      let note = '';
+      for (const { side, contracts = 0 } of positionSides) {
         const isLong = side === PositionSide.Long;
+        const amount = sizedAmount ?? wholeStopAmount(exchange, { contracts });
         // TP vs SL is decided by trigger vs mark — that's when the
         // order fires, regardless of what limit price it routes to.
         const stopOrder = {
@@ -187,16 +203,21 @@ export class StopCommand extends TradingBaseCommand {
             : triggerPrice <= mark
               ? OrderType.TakeProfit
               : OrderType.StopLoss,
-          timeInForce: OrderTimeInForce.GoodTillCancel,
+          // No timeInForce: every venue then uses its own for a stop, and Derive refuses good-till-cancelled.
           reduceOnly: true,
           price: limitPrice,
           triggerPrice,
           amount,
         };
-        await exchange.placeOrder(prepareCliOrder(exchange, stopOrder));
+        const prepared = prepareCliOrder(exchange, stopOrder);
+        await exchange.placeOrder(prepared);
+        if (!hasExplicitSize) note = sizedStopNote(prepared.amount);
       }
 
-      this.printSuccess(ctx, triggerIdx !== -1 ? 'Placing a limit stop order' : 'Placing a stop order');
+      this.printSuccess(
+        ctx,
+        `${triggerIdx !== -1 ? 'Placing a limit stop order' : 'Placing a stop order'}${note && `.${note}`}`,
+      );
       return this.success();
     }
 

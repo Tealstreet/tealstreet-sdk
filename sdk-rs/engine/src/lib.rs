@@ -70,6 +70,7 @@ pub mod signing_policy;
 mod signing_release;
 mod store_output;
 pub mod text;
+pub mod ticker_interest;
 pub use signing_dispatch::{DispatchContext, SignStep};
 pub use signing_release::{SigningRelease, StampFloor};
 pub mod frame_fed;
