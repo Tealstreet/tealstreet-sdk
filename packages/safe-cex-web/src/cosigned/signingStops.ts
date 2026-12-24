@@ -105,8 +105,8 @@ export function createSigningStops<Account>() {
     signing: signing as ReadonlyMap<string, Account>,
 
     /**
-     * Call once the removal was sent. `wipe` must drop the signer: it runs once, when the page may no
-     * longer sign. `onReport` runs exactly once, after it.
+     * Call once the removal was sent. `wipe` must drop the signer and not throw: it runs once, when the
+     * page may no longer sign. `onReport` runs exactly once, after it.
      */
     begin(
       { account, instanceId, running }: { account: Account; instanceId: string; running: AlgoOrderLeft[] },
@@ -118,12 +118,7 @@ export function createSigningStops<Account>() {
         if (wiped) return;
         wiped = true;
         signing.delete(instanceId);
-        try {
-          wipe();
-        } catch (error) {
-          // The signer is already dropped above; the report and the close must still happen.
-          console.error('[cosigned] a removed account did not shut down cleanly', error);
-        }
+        wipe();
       };
       const signingTimer = setTimeout(endSigning, STOP_SIGNING_MS);
       const reportTimer = setTimeout(() => end(instanceId), STOP_REPORT_MS);

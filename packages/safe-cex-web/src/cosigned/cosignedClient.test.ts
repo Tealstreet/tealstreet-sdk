@@ -456,6 +456,23 @@ describe('removing an account while an algo runs', () => {
     expect(FakeSocket.all).toHaveLength(1);
   });
 
+  it('still reports and closes when the engine fails to shut down while offline', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await connected();
+    engine.store.activeChasers = [chase];
+    latest().close(1006);
+    engine.dispose.mockImplementationOnce(() => {
+      throw new Error('engine bug');
+    });
+    client.close();
+    expect(onRemovedAlgos).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ outcome: 'unknown', open: [chase] }),
+    );
+    expect(logged).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(FakeSocket.all.filter(({ readyState }) => readyState !== FakeSocket.CLOSED)).toEqual([]);
+  });
+
   it('finishes the removal and the close when the host handler throws', async () => {
     const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     onRemovedAlgos.mockImplementationOnce(() => {
