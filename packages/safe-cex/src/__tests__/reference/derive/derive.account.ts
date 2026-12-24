@@ -18,9 +18,9 @@ import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { deriveCall } from './derive.api';
 import { deriveNumber } from './derive.public';
 
-// Matches the Rust venue: one get_subaccount read carries positions, open
-// orders and margin; a snapshot commits orders only if no streamed row landed
-// while it was in flight. Spec: docs/plans/DERIVE_RUST_PORT.md "Private account".
+// Matches the Rust venue: get_trigger_orders, then one get_subaccount read with
+// positions, open orders and margin; a snapshot commits orders only if no streamed
+// row landed while it was in flight. Spec: docs/plans/DERIVE_RUST_PORT.md "Private account".
 export const DERIVE_REFRESH_MS = 10_000;
 
 export type DeriveWireOrder = {
@@ -200,6 +200,10 @@ export class DeriveAccount {
     this.due = false;
     const revision = this.ordersRevision;
     try {
+      // Untriggered stops are not in open_orders, and a trigger only ever moves to the book:
+      // reading its list first means one that fires in between is never missed.
+      const triggers = await this.triggerOrders();
+      if (this.cx.disposed()) return;
       const row = await deriveCall<DeriveSubaccount>(this.cx.xhr, 'private/get_subaccount', {
         subaccount_id: this.subaccountId,
       });
@@ -222,15 +226,12 @@ export class DeriveAccount {
         { positions, balance, loaded: { positions: true, balance: true } },
         this.cx.store.markets.map((m) => m.symbol),
       );
-      // Untriggered stops are not in open_orders; both lists commit together.
-      const triggers = await deriveCall<{ subaccount_id: number; orders: DeriveWireOrder[] }>(
-        this.cx.xhr,
-        'private/get_trigger_orders',
-        { subaccount_id: this.subaccountId },
-      );
-      if (this.cx.disposed() || triggers.subaccount_id !== this.subaccountId) return;
+      if (!triggers) return;
       if (revision === this.ordersRevision) {
-        const orders = [...row.open_orders, ...triggers.orders].flatMap((o) => {
+        const orders = [
+          ...row.open_orders,
+          ...triggers.filter((t) => !row.open_orders.some((o) => o.order_id === t.order_id)),
+        ].flatMap((o) => {
           const market = this.cx.marketById(o.instrument_name);
           const order = market && mapDeriveOrder(o, market);
           return order && order.status === OrderStatus.Open ? [order] : [];
@@ -249,6 +250,21 @@ export class DeriveAccount {
     } finally {
       this.inflight = false;
       if (this.due && !this.cx.disposed()) void this.snapshot();
+    }
+  };
+
+  /** Undefined when the read failed: positions and balance still refresh, orders do not. */
+  private triggerOrders = async (): Promise<DeriveWireOrder[] | undefined> => {
+    try {
+      const triggers = await deriveCall<{ subaccount_id: number; orders: DeriveWireOrder[] }>(
+        this.cx.xhr,
+        'private/get_trigger_orders',
+        { subaccount_id: this.subaccountId },
+      );
+      return triggers.subaccount_id === this.subaccountId ? triggers.orders : undefined;
+    } catch (error) {
+      this.cx.reportError(error instanceof Error ? error : new Error('Derive trigger order read failed'));
+      return undefined;
     }
   };
 

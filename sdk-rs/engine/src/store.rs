@@ -2,6 +2,8 @@
 //! the changes with [`Store::take_pending`] and writes them into the flush
 //! frame with [`Store::write`].
 use crate::fence::{Epoch, Stamp};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::model::FilledStopGroup;
 use crate::model::{
     Balance, CoinBalance, CurrencyBalance, Loaded, MarginType, Market, Order, OrderStatus,
     Position, StopTriggerType, Ticker,
@@ -15,6 +17,8 @@ use crate::order_read_cover::{Covers, OrderReadMark, OrderReadScope};
 use crate::wire::market_flag;
 use crate::wire::{self, FrameWriter, loaded_flag, section};
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
 
 /// Captured provider rows retain receive time, so snapshots do not freshen their age.
 type PublicMessageStats = std::collections::BTreeMap<(u8, String), (bool, bool, Option<f64>)>;
@@ -71,6 +75,8 @@ pub struct Store {
     ticker_revision: u64,
     ticker_by_symbol: HashMap<Box<str>, u32>,
     orders: Vec<Order>,
+    #[cfg(not(target_arch = "wasm32"))]
+    filled_stop_groups: Option<Arc<VecDeque<FilledStopGroup>>>,
     /// Broad late-ACK fence: every row change advances it. Kept separate from
     /// the snapshot fence by docs/plans/RUST_ORDER_FENCE_DOMAINS.md.
     orders_revision: u64,
@@ -718,6 +724,23 @@ impl Store {
         &self.orders
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn filled_stop_groups(&self) -> Option<Arc<VecDeque<FilledStopGroup>>> {
+        self.filled_stop_groups.clone()
+    }
+
+    /// Publish venue-validated stop closures to native algo hosts.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_filled_stop_groups(&mut self, groups: VecDeque<FilledStopGroup>) {
+        if self.filled_stop_groups.as_deref() == Some(&groups)
+            || (groups.is_empty() && self.filled_stop_groups.is_none())
+        {
+            return;
+        }
+        self.filled_stop_groups = (!groups.is_empty()).then(|| Arc::new(groups));
+        self.changes.orders = true;
+    }
+
     pub fn order(&self, id: &str) -> Option<&Order> {
         self.orders.iter().find(|order| order.id == id)
     }
@@ -1121,6 +1144,10 @@ impl Store {
     /// Frame ingest: a data source's snapshot replaces every account section,
     /// so they start empty and unloaded (markets and tickers stay).
     pub fn reset_account(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.filled_stop_groups = None;
+        }
         let before = std::mem::take(&mut self.orders);
         // Failed snapshots may leave candidates from an earlier reset. Bound
         // their combined list by the larger batch, never by the number of resets.

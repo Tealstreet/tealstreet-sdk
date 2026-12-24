@@ -574,3 +574,13 @@ fn unreadable_public_messages_log_once_a_minute() {
         2
     );
 }
+
+#[test]
+fn the_minimum_order_value_reaches_the_order_minimum() {
+    let h = Harness::public();
+    let market = h.engine.store().market("BTCUSDT").unwrap();
+    let minimum = h
+        .engine
+        .order_minimum(market, safe_cex_engine::model::OrderType::Market);
+    assert_eq!(minimum.value, 5.0);
+}

@@ -1041,6 +1041,11 @@ impl Lighter {
     }
 }
 impl Venue for Lighter {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("Lighter")
     }
@@ -1057,7 +1062,13 @@ impl Venue for Lighter {
                 ..minimum
             }
         } else {
-            minimum
+            safe_cex_engine::order_minimum::OrderMinimum {
+                value: self
+                    .metadata
+                    .get(&market.symbol)
+                    .map_or(0.0, |meta| meta.min_quote),
+                ..minimum
+            }
         }
     }
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
