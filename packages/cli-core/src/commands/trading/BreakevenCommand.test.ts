@@ -203,9 +203,11 @@ describe('BreakevenCommand', () => {
     vi.useFakeTimers();
     try {
       const c = ctx(line, ex);
+      const began = performance.now();
+      const tookMs = () => performance.now() - began;
       const settled = cmd.execute(c).then(
-        (value) => ({ value, error: undefined }),
-        (error) => ({ value: undefined, error }),
+        (value) => ({ value, error: undefined, tookMs: tookMs() }),
+        (error) => ({ value: undefined, error, tookMs: tookMs() }),
       );
       await vi.runAllTimersAsync();
       const said = (name: 'printSuccess' | 'printWarning') =>
@@ -351,6 +353,83 @@ describe('BreakevenCommand', () => {
       const { error } = await run(ex);
       expect(error).toMatchObject({ outcome: 'unknown', message: expect.stringMatching(/last seen: 47000 \(a\)/) });
       expect(ex.cancelOrders).not.toHaveBeenCalled();
+    });
+
+    // Taking another order's stop for the new one would cancel the old stops with nothing in their place.
+    describe('telling the new stop from others like it', () => {
+      const entry = order({ id: 'e', type: OrderType.Limit, side: OrderSide.Buy, amount: 1, reduceOnly: false });
+      const leg = order({ id: 'e__stop_loss', parentId: 'e', price: 50_000, amount: 1, reduceOnly: false });
+      const own = (o: Partial<Order> = {}) => order({ id: 'own', price: 50_000, ...o });
+      const old = [sized({ id: 'a' }), sized({ id: 'b', price: 48_000 })];
+      const answering = (ids: string[], appears: Order[], existing = old) => {
+        const ex = makeExchange([pos()], existing);
+        vi.mocked(ex.placeOrder!).mockImplementation(async () => {
+          const replaced = new Set(appears.map(({ id }) => id));
+          ex.store!.orders = [...ex.store!.orders.filter(({ id }: Order) => !replaced.has(id)), ...appears];
+          return ids;
+        });
+        return ex;
+      };
+
+      it.each([
+        ["an unfilled entry's stop, with the new id not listed", ['new'], [entry, leg]],
+        ["an unfilled entry's stop, with no id returned", [], [entry, leg]],
+        ['a stop placed elsewhere, with the new id not listed', ['new'], [own()]],
+        ['a larger stop, with no id returned', [], [own({ amount: 3 })]],
+        ['two new stops alike, with no id returned', [], [own(), own({ id: 'own2' })]],
+        ['an earlier stop changed meanwhile, with no id returned', [], [order({ id: 'b', price: 50_000 })]],
+      ])('keeps the old stops when all it sees is %s', async (_name, ids, appears) => {
+        const ex = answering(ids, appears);
+        const { error, success } = await run(ex);
+        expect(ex.cancelOrders).not.toHaveBeenCalled();
+        expect(error).toMatchObject({ outcome: 'unknown', message: expect.stringContaining('47000 (a)') });
+        expect(success).toBe('');
+      });
+
+      // Bybit's whole-position stop is a position setting, so no order id comes back.
+      it.each([
+        ['whole', 0],
+        ['full-size', 1],
+      ])('takes the one new %s stop when no id came back', async (_name, amount) => {
+        const ex = answering([], [entry, leg, own({ amount })]);
+        expect((await run(ex)).success).toContain('Stop moved to 50000');
+        expect(stopsOf(ex)).toEqual([
+          ['e__stop_loss', 50_000],
+          ['own', 50_000],
+        ]);
+      });
+
+      it('takes the edited stop under its old id when no id came back', async () => {
+        const ex = makeExchange([pos()], [order({ id: 'sl' })]);
+        const edit = vi.mocked(ex.updateOrder!).getMockImplementation()!;
+        vi.mocked(ex.updateOrder!).mockImplementation(async (change) => {
+          await edit(change);
+          return [];
+        });
+        expect((await run(ex)).success).toContain('Stop moved to 50000');
+      });
+    });
+
+    it.each([
+      ['open orders', (ex: ExchangeLike) => (ex.requestOrdersRead = vi.fn(() => new Promise<string>(() => {})))],
+      [
+        'positions',
+        (ex: ExchangeLike) => {
+          ex.capabilities = { freshPositions: true };
+          ex.readPositions = vi.fn(() => new Promise<never>(() => {}));
+          vi.mocked(ex.placeOrder!).mockImplementation(async () => {
+            ex.store!.positions = [];
+            return ['new'];
+          });
+        },
+      ],
+    ])('gives up, unconfirmed, when a read of the %s is never answered', async (_name, hang) => {
+      const ex = makeExchange([pos()], [sized({ id: 'a' })]);
+      hang(ex);
+      const { error, tookMs } = await run(ex);
+      expect(error).toMatchObject({ outcome: 'unknown', message: expect.stringContaining('47000 (a)') });
+      expect(ex.cancelOrders).not.toHaveBeenCalled();
+      expect(tookMs).toBeLessThan(21_000);
     });
 
     // Bybit and MEXC add an accepted order to the store before the exchange lists it.
@@ -525,7 +604,6 @@ describe('BreakevenCommand', () => {
     it.each([
       ['its own id', 'new'],
       ['a suffixed id', 'new_tp'],
-      ['another id', 'algo-7'],
     ])('finds the new take profit by %s, not one that was already there', async (_name, id) => {
       const twin = order({ id: 'old-tp', type: OrderType.TakeProfit, price: 52_000 });
       const ex = underwater([twin]);

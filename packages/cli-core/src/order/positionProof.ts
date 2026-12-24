@@ -5,6 +5,13 @@ import { hasFreshPositionsRead } from './enforcedRisk/ledger';
 /** When a read still out is given up: Bitget holds one for up to 5 s after a fill. */
 export const READ_LIMIT_MS = 10_000;
 
+/** Undefined when `request` has not answered within `waitMs`: the engine lets a read take minutes. */
+export const answered = <T>(request: Promise<T>, waitMs: number): Promise<T | undefined> =>
+  new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve(undefined), Math.max(0, waitMs));
+    void request.then(resolve, reject).finally(() => clearTimeout(timer));
+  });
+
 export const positionsComplete = (exchange: ExchangeLike): boolean =>
   exchange.store?.loaded?.positionsComplete === true;
 
@@ -22,21 +29,13 @@ export const currentPositions = async (
     const open = exchange.store?.positions;
     return complete && open ? { open, skipped: [] } : undefined;
   }
-  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const read = await Promise.race([
-      exchange.readPositions!(),
-      new Promise<undefined>((resolve) => {
-        timer = setTimeout(() => resolve(undefined), waitMs);
-      }),
-    ]);
+    const read = await answered(exchange.readPositions!(), waitMs);
     if (!Array.isArray(read?.open) || !Array.isArray(read.skipped)) return undefined;
     exchange.syncAccountState?.();
     return read;
   } catch {
     return undefined; // A failed read proves nothing.
-  } finally {
-    clearTimeout(timer);
   }
 };
 
