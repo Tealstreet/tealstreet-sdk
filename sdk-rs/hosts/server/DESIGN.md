@@ -1795,8 +1795,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   admission, makes admission refuse it (the count rose past the one it carries), and the settle
   starts again from the refusal, with a recheck when it ends (#4464 review J2).
 - **Risk events (TEAL-984).** A stop placement that fails sends `risk.autoStop.failed`
-  `{symbol, side, reason}` (T1 the stop price) through the account's host-notify lane
-  (`AlgoNotify::push_event`, v1 ingest; `DELEGATED_RETENTION.md` "Host notification lane"). Reasons
+  `{symbol, side, reason}` (T1 the stop price) over the event link
+  (`AlgoNotify::push_risk`; `DELEGATED_RETENTION.md` "Host notification lane"). Reasons
   are closed: `notSent` (the engine proved it unsent), `venueRejected` (refused, no order kept) and
   `unconfirmed` (no answer, an unreadable one, one that may have rested, or a stop taken and not listed
   15 s later: its side is held); the

@@ -1530,23 +1530,23 @@ fn keyless_resident(
     })
 }
 
-fn notifying_registry() -> (Arc<Registry>, crate::host_notify::HostNotifier) {
-    let notifier = crate::host_notify::HostNotifier::unstarted();
+fn notifying_registry() -> (Arc<Registry>, Arc<crate::event_link::Outbox>) {
+    let notifier = crate::event_link::Outbox::new("exchange-01");
     (registry_notifying(&notifier), notifier)
 }
 
-fn registry_notifying(notifier: &crate::host_notify::HostNotifier) -> Arc<Registry> {
+fn registry_notifying(notifier: &Arc<crate::event_link::Outbox>) -> Arc<Registry> {
     let mut registry = Registry::new(
         EngineThreads::start(1).unwrap(),
         Duration::from_millis(1),
         Duration::from_secs(60),
     )
-    .with_host_notify(Some(notifier.clone()));
+    .with_events(Some(notifier.clone()));
     testing::set_join_admission(&mut registry, false);
     Arc::new(registry)
 }
 
-fn notified(notifier: &crate::host_notify::HostNotifier) -> Vec<serde_json::Value> {
+fn notified(notifier: &crate::event_link::Outbox) -> Vec<serde_json::Value> {
     notifier
         .queued()
         .iter()
@@ -1572,13 +1572,13 @@ async fn shutdown_warning_fires_one_hour_before_retention_expiry_then_shutdown()
             assert_eq!(queued.len(), 1);
             let warning = &queued[0];
             assert_eq!(warning["kind"], "delegated.shutdownWarning");
-            assert_eq!(warning["severity"], "warning");
-            assert_eq!(warning["user"], "warned");
-            assert_eq!(warning["venue"], "bybit");
+            assert_eq!(warning["owner"], "warned");
+            assert_eq!(warning["account"]["venue"], "bybit");
             assert_eq!(warning["clientPresent"], false);
-            assert_eq!(warning["fields"], serde_json::json!({"cause": "noClient48h"}));
+            assert_eq!(warning["t0"]["cause"], "noClient48h");
             // The wall clock does not move under paused Tokio time.
-            let lead = warning["deadline"].as_u64().unwrap() - warning["occurredAt"].as_u64().unwrap();
+            let lead =
+                warning["t0"]["deadline"].as_u64().unwrap() - warning["observedAt"].as_u64().unwrap();
             let retain_ms = RETAIN.as_millis() as u64;
             assert!((retain_ms - 5_000..=retain_ms).contains(&lead), "{lead}");
             assert!(inbox.try_recv().is_err(), "the warning stops nothing");
@@ -1591,11 +1591,17 @@ async fn shutdown_warning_fires_one_hour_before_retention_expiry_then_shutdown()
             assert_eq!(queued.len(), 2);
             let shutdown = &queued[1];
             assert_eq!(shutdown["kind"], "delegated.shutdown");
-            assert_eq!(shutdown["severity"], "critical");
             assert_eq!(shutdown["clientPresent"], false);
-            assert_eq!(shutdown["fields"], serde_json::json!({"cause": "noClient48h"}));
-            assert!(shutdown.get("deadline").is_none());
-            assert_eq!(shutdown["accountDigest"], warning["accountDigest"]);
+            assert_eq!(shutdown["t0"], serde_json::json!({"cause": "noClient48h"}));
+            assert_eq!(shutdown["account"], warning["account"]);
+            assert_eq!(
+                shutdown["stream"]["epoch"], warning["stream"]["epoch"],
+                "both carry the resident's epoch"
+            );
+            assert_eq!(
+                (warning["stream"]["seq"].as_u64(), shutdown["stream"]["seq"].as_u64()),
+                (Some(1), Some(2))
+            );
             assert_ne!(shutdown["id"], warning["id"]);
         })
         .await;
@@ -1645,7 +1651,7 @@ async fn short_proxy_interval_skips_the_warning_and_reports_its_cause() {
             assert_eq!(queued.len(), 1, "an interval under one hour has no warning");
             assert_eq!(queued[0]["kind"], "delegated.shutdown");
             assert_eq!(
-                queued[0]["fields"],
+                queued[0]["t0"],
                 serde_json::json!({"cause": "proxyTokenExpired"})
             );
         })
@@ -1671,14 +1677,14 @@ async fn drain_reports_server_restart_for_delegated_residents_with_client_presen
             for notification in &queued {
                 assert_eq!(notification["kind"], "delegated.shutdown");
                 assert_eq!(
-                    notification["fields"],
+                    notification["t0"],
                     serde_json::json!({"cause": "serverRestart"})
                 );
-                let present = notification["user"] == "held-user";
+                let present = notification["owner"] == "held-user";
                 assert_eq!(notification["clientPresent"], present, "{notification}");
             }
             assert_eq!(
-                queued.iter().filter(|n| n["user"] == "held-user").count(),
+                queued.iter().filter(|n| n["owner"] == "held-user").count(),
                 1
             );
             drop(held);
@@ -1691,18 +1697,34 @@ async fn drain_flushes_the_algo_stops_each_host_queues_after_its_dispose() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let delivered = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
-            let transport: crate::host_notify::Transport = {
-                let delivered = delivered.clone();
-                Arc::new(move |_: crate::host_notify::Lane, body: Vec<u8>| {
-                    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                    delivered
-                        .lock()
-                        .unwrap()
-                        .extend(body["notifications"].as_array().unwrap().iter().cloned());
-                    Box::pin(std::future::ready(crate::host_notify::Delivery::Accepted))
+            let notifier = crate::event_link::Outbox::new("exchange-01");
+            // A hub that acks every frame the link would send.
+            let hub = {
+                let (delivered, outbox) = (delivered.clone(), notifier.clone());
+                tokio::task::spawn_local(async move {
+                    loop {
+                        outbox.wake.notified().await;
+                        let mut ids = Vec::new();
+                        for frame in outbox.unsent() {
+                            match frame {
+                                tealstreet_events::v1::BoxFrame::Events { events } => {
+                                    for event in events {
+                                        ids.push(event.meta.id.clone());
+                                        delivered
+                                            .lock()
+                                            .unwrap()
+                                            .push(serde_json::to_value(&event).unwrap());
+                                    }
+                                }
+                                tealstreet_events::v1::BoxFrame::Epoch(epoch) => ids.push(epoch.id),
+                                tealstreet_events::v1::BoxFrame::Gap(gap) => ids.push(gap.id),
+                                _ => {}
+                            }
+                        }
+                        outbox.ack(&ids, &[]);
+                    }
                 })
             };
-            let notifier = crate::host_notify::HostNotifier::with_transport(transport);
             let registry = registry_notifying(&notifier);
             let (account, mut inbox) = keyless_resident(&registry, "running-user", false);
             // Stands in for the algo host, which queues its stops after the Dispose
@@ -1718,23 +1740,21 @@ async fn drain_flushes_the_algo_stops_each_host_queues_after_its_dispose() {
                         panic!("a drain marks its Dispose as a box stop");
                     };
                     tokio::time::sleep(Duration::from_millis(500)).await;
-                    use crate::host_notify::*;
-                    notifier.push(HostNotification::build(
-                        &scope,
-                        Draft {
-                            kind: Kind::AlgoStopped,
-                            severity: Severity::Warning,
-                            natural_key: "chase\0c1".into(),
-                            fields: Fields::default()
-                                .algo(Algo::Chase)
-                                .verb(Verb::Stopped)
-                                .cause(Cause::ServerRestart),
-                            deadline: None,
-                            collapse: None,
+                    use tealstreet_events::v1::*;
+                    let body = AccountBody::AlgoStopped {
+                        t0: AlgoStoppedT0 {
+                            algo: AlgoType::Chase,
+                            cause: AlgoStopCause::ServerRestart,
+                            symbol: None,
+                            side: None,
                         },
-                        false,
-                        now_ms(),
-                    ));
+                        t1: T1::Absent,
+                    };
+                    notifier.push(
+                        crate::host_notify::Draft::new(body, "chase\0c1".into(), Source::Algo)
+                            .build(&scope, false, now_ms()),
+                        None,
+                    );
                     queued.send(()).unwrap();
                 })
             };
@@ -1749,11 +1769,12 @@ async fn drain_flushes_the_algo_stops_each_host_queues_after_its_dispose() {
                 kinds,
                 [
                     serde_json::json!("delegated.shutdown"),
-                    serde_json::json!("algoStopped")
+                    serde_json::json!("algo.stopped")
                 ],
                 "the drain returns only once the host's stops are delivered"
             );
             host.await.unwrap();
+            hub.abort();
         })
         .await;
 }
@@ -1808,7 +1829,7 @@ async fn without_a_notifier_retention_arms_no_warning_and_queues_nothing() {
         .run_until(async {
             let registry = tests::registry();
             let (account, mut inbox) = keyless_resident(&registry, "off", false);
-            assert!(registry.host_notify.is_none());
+            assert!(registry.events.is_none());
             registry.release(&account, 7, Disposal::SocketClosed);
             advance(RETAIN).await;
             assert!(matches!(
