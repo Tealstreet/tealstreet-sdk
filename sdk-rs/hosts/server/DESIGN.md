@@ -1944,7 +1944,7 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   flat. A placement with no id or tag proves nothing by being absent and stays held. One that shows
   late and farther is cancelled only while a current list shows others covering the whole position; a
   closed side's replaced stop only once the side is proven flat. A refused cancel keeps
-  both stops and is retried; an unknown one holds the side as above. An untagged placement cut short before
+  both stops and is retried after 2 s, doubling to 60 s; an unknown one holds the side as above. An untagged placement cut short before
   its answer (its task ended mid-write) is reported as unresolved too; a tagged one is not, since
   its tag still finds it. **Coinbase (TEAL-1103)** refuses every stop amend, so there a stop is
   resized that way too. Its US futures do not enforce reduce-only, so a price that crosses both in

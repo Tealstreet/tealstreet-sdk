@@ -149,8 +149,11 @@ at most `MAX_UNSEEN_REPLACEMENTS` per old stop. A late one still settles it. A n
 price, or covering less than the smaller of the old stop and the position, never takes its place. Shown late and farther it is
 `unneeded`: never moved, counted or kept as the side's stop, and cancelled only while other listed stops, at least as near, cover
 the whole position. One right by price that rests too small counts as missed and keeps its record, or it would be sent again without
-end. No such cancel goes out on an out-of-date list; a refused one waits 10 s, doubling to 180 s, says `auto_unneeded_stop` and
-holds up nothing else. A cancel still owed is dropped if the new stop is gone: an open position keeps its old stop as any other, and
+end. No such cancel goes out on an out-of-date list; a refused one waits 2 s, doubling to 60 s, says so and
+holds up nothing else; the wait ends when the position or the side's own stops change (`side_now`, never a status). The old stop's
+own refused cancel follows the same rule (`cancel_not_taken`). One the venue answers with "no such order" warns nobody; that one, and
+one of unknown outcome, is not sent again before an account order list asked for later shows the stop (`awaits_order_list`). The
+resident's engine proves no orders read, so there only the next such list ends that wait. A cancel still owed is dropped if the new stop is gone: an open position keeps its old stop as any other, and
 a closed trade's goes through `clear_leftovers` with its guards (`owed_cancel`). Over the max lot Bitrue's engine makes several stops
 of one: all must show, their sum is compared, and they count as one when the side is sized (`engine_splits_stop`). A host with
 `arriving_by_id` follows the same path on Coinbase too, takes a row by its price only when it already knows it as its own, and
