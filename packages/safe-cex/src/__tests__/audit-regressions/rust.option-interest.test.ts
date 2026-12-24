@@ -183,8 +183,8 @@ describe('setTickerInterest', () => {
     'names the rows on screen, and a running TWAP, beside an open list on %s',
     async (venue) => {
       const { exchange, store, named } = await started(undefined, venue);
-      exchange.setTickerInterest('all', [ETH, BTC, BTC]);
-      exchange.setTickerInterest('all', [BTC, ETH]);
+      expect(exchange.setTickerInterest('all', [ETH, BTC, BTC])).toBe(true);
+      expect(exchange.setTickerInterest('all', [BTC, ETH])).toBe(true);
       expect(await named(), 'an unchanged window sends nothing').toEqual([{ all: [BTC, ETH] }]);
       exchange.setTickerInterest('all', [ETH]);
       store.apply(nativeFixture({ activeTWAPs: [{ id: 't', symbol: SOL, status: 'running' }] as never }));
@@ -205,7 +205,8 @@ describe('setTickerInterest', () => {
       expect(tickerSymbols, 'nothing sent by naming one before startup').toEqual([]);
       exchange.setActiveTickerSymbols([BTC, ETH]);
       expect(await sent()).toEqual([BTC, ETH]);
-      for (const interest of [[SOL], [], 'all', [BTC]] as const) exchange.setTickerInterest(interest);
+      for (const interest of [[SOL], [], 'all', [BTC], [BTC]] as const)
+        expect(exchange.setTickerInterest(interest), 'the host is told').toBe(false);
       store.apply(nativeFixture({ activeTWAPs: [{ id: 't', symbol: SOL, status: 'running' }] as never }));
       await sent();
       expect(tickerSymbols, 'no interest reaches the engine as a ticker set').toEqual([[BTC, ETH]]);

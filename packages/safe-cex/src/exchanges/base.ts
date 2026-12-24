@@ -577,9 +577,10 @@ export interface Exchange {
   setOptionInterest?: (viewId: string, symbols: readonly string[]) => void;
   /**
    * Rust engines only: the symbols the host reads, or 'all' while it lists every market, with the
-   * ones that need a live price meanwhile (TEAL-943).
+   * ones that need a live price meanwhile (TEAL-943). False when this venue streams what it did
+   * before, whatever is named.
    */
-  setTickerInterest?: (interest: readonly string[] | 'all', visible?: readonly string[]) => void;
+  setTickerInterest?: (interest: readonly string[] | 'all', visible?: readonly string[]) => boolean;
   listenOHLCV: (
     o: OHLCVOptions,
     c: (c: Candle) => void,

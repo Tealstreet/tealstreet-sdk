@@ -20,6 +20,8 @@ anything read them. `setTickerInterest` lets a host say what it reads.
 - **Call it on the page's exchange.** A worker mirror sends it on as `ui:state`
   `{ tickerInterest, visibleTickers }`, and the worker keeps it for a recovered engine. Name
   every symbol read, including alerts, favourites, conversion pairs and anything a script reads.
+- **It returns whether the venue follows it.** `false` means every ticker streams as before, so a
+  host has nothing to keep naming.
 - **A host sends changes at once.** A newly named ticker is subscribed straight away, and a
   released one is kept for 30 s, so naming it again within that time moves nothing.
 - **Say `'all'` only while something lists every market**, and pass as `visible` the rows on

@@ -1470,9 +1470,10 @@ export class RustEngineExchange extends BaseExchange {
    * rows on screen and everything else that needs a live price. Only an engine that reads an
    * old price again before trading on it is told (`helpers.tickerInterest`: Bybit, Bitget);
    * every other venue streams what it did before, and options follow `setOptionInterest` and
-   * active symbols.
+   * active symbols. Returns whether the venue follows it.
    */
-  setTickerInterest = (interest: readonly string[] | 'all', visible: readonly string[] = []) => {
+  setTickerInterest = (interest: readonly string[] | 'all', visible: readonly string[] = []): boolean => {
+    const followed = this.helperCapabilities.tickerInterest === true;
     const clean = (symbols: readonly string[]) =>
       [...new Set(symbols.filter((symbol) => typeof symbol === 'string' && symbol.trim()))].sort();
     const next = interest === 'all' ? interest : clean(interest);
@@ -1482,12 +1483,13 @@ export class RustEngineExchange extends BaseExchange {
       this.emitter.emit('ui:state', { tickerInterest: next, ...(shown.length && { visibleTickers: shown }) });
     const previous = this.declaredTickers;
     const same = previous === next || (Array.isArray(previous) && next !== 'all' && sameSymbols(previous, next));
-    if (same && sameSymbols(this.visibleTickers, shown)) return;
+    if (same && sameSymbols(this.visibleTickers, shown)) return followed;
     this.declaredTickers = next;
     this.visibleTickers = shown;
-    if (this.helperCapabilities.tickerInterest !== true) return;
+    if (!followed) return false;
     this.watchAccountTickers();
     this.sendTickerInterest();
+    return true;
   };
 
   /** What `setTickerInterest` last named; undefined while every ticker streams by default. */
