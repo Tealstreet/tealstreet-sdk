@@ -1051,14 +1051,16 @@ fn reconciliation_created_at_cannot_invalidate_pending_cancel_acknowledgements()
     }
 }
 
+/// An amend's size is the new total, so the replacement leaves out the 2 already filled.
+/// It pinned the whole total until TEAL-866; a fill during the cancel still does not shrink it.
 #[test]
-fn legacy_amend_keeps_the_requested_total_when_stream_fills_change()
+fn an_amend_replaces_only_what_the_known_fills_leave_of_its_total()
 -> Result<(), Box<dyn std::error::Error>> {
     for (later, requested, expected) in [
-        ("2", None, "5.00"),
-        ("3", None, "5.00"),
-        ("3", Some(4.), "4.00"),
-        ("5", None, "5.00"),
+        ("2", None, "3.00"),
+        ("3", None, "3.00"),
+        ("3", Some(4.), "2.00"),
+        ("5", None, "3.00"),
     ] {
         let old = ORDER.replace(r#""executedQuantity":"0""#, r#""executedQuantity":"2""#);
         let (mut e, socket) = ready_orders(&format!("[{old}]"));
@@ -1880,8 +1882,108 @@ fn a_lost_proof_read_is_unprotected_with_no_put_back() {
     assert!(posts(&out).is_empty());
 }
 
+/// The resting stop of 5 with 2 already filled.
+fn part_filled_stop() -> Driver {
+    let stop = ORDER
+        .replace("\"orderType\":\"Limit\"", "\"orderType\":\"Market\",\"triggerPrice\":\"130\",\"triggerQuantity\":\"5\",\"reduceOnly\":true")
+        .replace("\"side\":\"Bid\"", "\"side\":\"Ask\"")
+        .replace(r#""executedQuantity":"0""#, r#""executedQuantity":"2""#);
+    let (mut e, _) = ready_orders(&format!("[{stop}]"));
+    e.drain_actions().for_each(drop);
+    assert_eq!(e.store().order("123").unwrap().filled, 2.0);
+    fresh(&mut e, 140.0);
+    e
+}
+fn trigger_quantity(request: &safe_cex_engine::HttpRequest) -> String {
+    let row: serde_json::Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    row["triggerQuantity"].as_str().unwrap().to_owned()
+}
+/// Amends the 5-lot stop, answers its cancel with `executed` filled and refuses the
+/// replacement: the replacement's size, then what was put back.
+fn refused_resize(e: &mut Driver, amount: Option<f64>, executed: &str) -> (String, String) {
+    use safe_cex_engine::error::Protection;
+    e.handle(
+        2000.0,
+        Event::Command(Command::AmendOrder {
+            command: 1,
+            id: "123".into(),
+            price: Some(125.0),
+            amount,
+        }),
+    );
+    let cancel = requests(e).pop().expect("the cancel");
+    assert_eq!(cancel.method, Method::Delete);
+    reply(
+        e,
+        &cancel,
+        200,
+        &format!(r#"{{"id":"123","status":"Cancelled","executedQuantity":"{executed}"}}"#),
+    );
+    let place = posts(&actions(e)).pop().expect("the replacement");
+    reply(e, &place, 400, REFUSED);
+    let read = requests(e)
+        .into_iter()
+        .find(|r| r.method == Method::Get && r.url.contains("/api/v1/orders"))
+        .expect("an open-orders proof read");
+    reply(e, &read, 200, "[]");
+    let restore = posts(&actions(e)).pop().expect("the put-back");
+    assert!(
+        restore
+            .body
+            .as_deref()
+            .unwrap()
+            .contains(r#""triggerPrice":"130.00"#)
+    );
+    reply(
+        e,
+        &restore,
+        200,
+        r#"{"id":"777","status":"New","orderType":"Market","side":"Ask"}"#,
+    );
+    let error = failure(&actions(e));
+    assert!(error.message.contains("put back"), "{}", error.message);
+    assert_eq!(error.protection, Some(Protection::Restored));
+    (trigger_quantity(&place), trigger_quantity(&restore))
+}
+
 #[test]
-fn a_stop_that_filled_during_its_cancel_is_not_put_back() {
+fn a_part_filled_stop_is_replaced_and_put_back_for_what_is_left() {
+    for (total, replaced) in [(None, "3.00"), (Some(4.0), "2.00"), (Some(6.0), "4.00")] {
+        let mut e = part_filled_stop();
+        assert_eq!(
+            refused_resize(&mut e, total, "2"),
+            (replaced.to_owned(), "3.00".to_owned()),
+            "{total:?}"
+        );
+    }
+}
+
+#[test]
+fn a_total_already_filled_never_cancels_the_stop() {
+    let mut e = part_filled_stop();
+    e.handle(
+        2000.0,
+        Event::Command(Command::AmendOrder {
+            command: 1,
+            id: "123".into(),
+            price: None,
+            amount: Some(2.0),
+        }),
+    );
+    let out = actions(&mut e);
+    assert!(posts(&out).is_empty(), "the stop stays");
+    assert!(failure(&out).message.contains("already filled"));
+}
+
+/// It was left with no stop until TEAL-866: any fill during the cancel vetoed the put-back.
+#[test]
+fn a_stop_that_partly_filled_during_its_cancel_is_put_back_for_the_rest() {
+    assert_eq!(refused_resize(&mut resting_stop(), None, "1").1, "4.00");
+    assert_eq!(refused_resize(&mut part_filled_stop(), None, "4").1, "1.00");
+}
+
+#[test]
+fn a_stop_that_filled_whole_during_its_cancel_is_not_put_back() {
     use safe_cex_engine::error::Protection;
     let mut e = resting_stop();
     amend_stop(&mut e, 125.0);
@@ -1890,7 +1992,7 @@ fn a_stop_that_filled_during_its_cancel_is_not_put_back() {
         &mut e,
         &cancel,
         200,
-        r#"{"id":"123","status":"Cancelled","executedQuantity":"1"}"#,
+        r#"{"id":"123","status":"Cancelled","executedQuantity":"5"}"#,
     );
     let place = posts(&actions(&mut e)).pop().expect("the replacement");
     reply(&mut e, &place, 400, REFUSED);

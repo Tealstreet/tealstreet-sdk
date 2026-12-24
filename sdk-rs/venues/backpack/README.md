@@ -75,6 +75,19 @@ after this check, so a later ambiguous replacement reply remains Unknown and is
 never retried. This is a deliberate parity exception: legacy TS cancels without
 checking the published limit band.
 
+## Amend size and put-back (TEAL-866)
+
+An amend's size is the order's new total, fills included, and Backpack has no order modify.
+So the replacement carries the total less the fills known when the edit is planned; a total
+already filled is refused before the cancel. This departs from legacy TS, which placed the
+whole total again. A fill that lands during the cancel does not shrink the replacement.
+
+A stop, take profit or trigger order whose replacement is refused is put back for what the
+cancel's `executedQuantity` leaves unfilled, once an open-orders read shows no replacement
+resting. The new stop is not placed first: that Backpack accepts a second reduce-only stop
+beside the old one is unproven. With no cancel proof, a lost read or a refused put-back, the
+error says the stop was removed and must be placed again.
+
 ## Entry-cancel TP/SL cascade (TEAL-180)
 
 A limit entry's SL and TP are standalone reduce-only trigger orders, so cancelling

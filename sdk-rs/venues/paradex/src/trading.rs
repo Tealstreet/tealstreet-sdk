@@ -1299,7 +1299,8 @@ impl Trading {
                     && row.price == proof.guard.raw.price
             })
             && cx.store.order(&proof.guard.raw.id).is_none_or(|row| {
-                row.filled == 0. && row.status != safe_cex_engine::model::OrderStatus::Closed
+                row.filled <= proof.guard.filled
+                    && row.status != safe_cex_engine::model::OrderStatus::Closed
             })
             && self
                 .jobs
@@ -1315,7 +1316,7 @@ impl Trading {
                 cx,
                 account,
                 job,
-                "target cancellation was not confirmed unfilled",
+                "target cancellation was not confirmed without new fills",
             );
             return;
         }
@@ -1985,11 +1986,17 @@ fn replace_trigger(
             unchanged()
         )
     })?;
+    // The replacement is a new order, so only what the fills leave is placed (TEAL-866).
+    let left = num::left_of_total(size, order.filled)?;
+    let step = cx
+        .store
+        .market(&order.symbol)
+        .map_or(0., |market| market.precision.amount);
     let opts = PlaceOrderOpts {
         symbol: order.symbol.clone(),
         kind: order.kind,
         side: order.side,
-        amount: size,
+        amount: num::adjust(left, step),
         price: if order.kind == OrderType::Conditional {
             Some(price)
         } else {
@@ -2031,6 +2038,7 @@ fn replace_trigger(
         symbol: order.symbol.clone(),
         side: order.side,
         kind: order.kind,
+        filled: order.filled,
         trigger: trigger_price.ok_or("Paradex stop replacement has no trigger")?,
     };
     guard
@@ -2049,8 +2057,8 @@ fn replace_trigger(
     });
     Ok((operations, Some(restore)))
 }
-/// The original native stop as a new order: every field from its reconciled row,
-/// with a fresh client id. None when a field has no exact native form.
+/// The original native stop as a new order for what is unfilled: every field from its
+/// reconciled row, with a fresh client id. None when a field has no exact native form.
 fn restore_operation(
     cx: &Cx<'_, Pending>,
     account: &Account,
@@ -2076,8 +2084,7 @@ fn restore_operation(
     let flags = raw.flags.as_deref().unwrap_or_default();
     let reduce_only = raw.reduce_only.unwrap_or(false) || flags.iter().any(|f| f == "REDUCE_ONLY");
     if flags.iter().any(|f| f != "REDUCE_ONLY")
-        || raw.size.is_empty()
-        || raw.size != raw.remaining_size
+        || raw.remaining_size.is_empty()
         || raw.trigger_price.is_empty()
     {
         return None;
@@ -2090,7 +2097,7 @@ fn restore_operation(
         market: raw.market.clone(),
         side: if raw.side == "BUY" { "BUY" } else { "SELL" },
         kind,
-        size: raw.size.clone(),
+        size: raw.remaining_size.clone(),
         price: limit.then(|| raw.price.clone()),
         trigger_price: Some(raw.trigger_price.clone()),
         instruction,
@@ -2169,7 +2176,7 @@ fn cancel_proven(body: &str, original: &NativeOrder) -> bool {
         && row.status == "CLOSED"
         && row.cancel_reason == "USER_CANCELED"
         && same_quantity(&row.size, &original.size)
-        && same_quantity(&row.remaining_size, &original.size)
+        && same_quantity(&row.remaining_size, &original.remaining_size)
         && row.trigger_price == original.trigger_price
         && row.client_id == original.client_id
         && row.created_at == original.created_at
@@ -2197,6 +2204,8 @@ pub(crate) struct StopGuard {
     symbol: String,
     side: OrderSide,
     kind: OrderType,
+    /// Its fills when the edit was planned.
+    filled: f64,
     /// The replacement's rounded native trigger.
     trigger: f64,
 }

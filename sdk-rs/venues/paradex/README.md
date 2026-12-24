@@ -54,6 +54,10 @@ when no proof read was sent; transport failures omit status.
 Leverage requests carry a JSON integer.
 After an amendment, another amendment requires coherent native order evidence;
 an old replica response cannot restore the previous signed price, size or trigger.
+A stop edit is a cancel and a new order, so the replacement carries the amended total less
+the fills, and a refused replacement puts the old stop back for what was unfilled
+(TEAL-866). A fill that lands during the cancel leaves its proof unconfirmed: nothing is
+placed and the error says to check open orders.
 
 `docs/plans/RUST_PARADEX.md` records phase reviews and replay gates. The harness
 verifies emitted authentication/order signatures independently and replays
