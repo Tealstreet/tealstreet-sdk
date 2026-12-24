@@ -5,6 +5,7 @@ import { nativeCloseSize, prepareCliOrder } from '../../order/prepareCliOrder';
 import { sizedStopNote, wholeStopAmount } from '../../order/wholeStop';
 import { breakevenPrice } from '@tealstreet/script-api-core/src/order/breakevenPrice';
 import { OrderSide, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
+import type { SerializedCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
 import type { Order } from '@tealstreet/safe-cex/src/types';
 
 /**
@@ -144,8 +145,12 @@ export class BreakevenCommand extends TradingBaseCommand {
     const note = sized && `.${sized}`;
 
     if (type === OrderType.StopLoss) {
-      if ((await moveStop(exchange, target, existingStops, covers)) === 'closed') return this.closed(ctx, targetSymbol);
-      this.printSuccess(ctx, `Stop moved to ${target.price}${offset}${note}`);
+      const end = await moveStop(exchange, target, existingStops, covers);
+      if (end === 'closed') return this.closed(ctx, targetSymbol);
+      const said = { moved: 'Stop moved to', accepted: 'New stop accepted at', already: 'Your stop is already at' }[
+        end
+      ];
+      this.printSuccess(ctx, `${said} ${target.price}${offset}${note}`);
       return this.success();
     }
 
@@ -160,8 +165,10 @@ export class BreakevenCommand extends TradingBaseCommand {
       ids = await exchange.placeOrder(target);
     } catch (error) {
       const why = error instanceof Error ? error.message : String(error);
+      const { outcome } = error as SerializedCommandError;
+      const ended = outcome === 'rejected' || outcome === 'notSent' ? 'refused' : 'not confirmed';
       throw failed(
-        `${targetSymbol}: break-even is beyond the market, and the take profit at ${target.price} was not confirmed. ${protection()}: ${why}`,
+        `${targetSymbol}: break-even is beyond the market, and the take profit at ${target.price} was ${ended}. ${protection()}: ${why}`,
         error,
       );
     }
@@ -175,7 +182,7 @@ export class BreakevenCommand extends TradingBaseCommand {
         'unknown',
       );
     }
-    this.printSuccess(ctx, `Take profit placed at ${target.price}${offset}${note}`);
+    this.printSuccess(ctx, `Take profit ${listed.proven ? 'placed' : 'accepted'} at ${target.price}${offset}${note}`);
     this.printWarning(ctx, beyond);
     return this.success();
   }

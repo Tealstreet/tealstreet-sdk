@@ -146,13 +146,14 @@ export const failed = (message: string, cause: unknown, outcome?: CommandOutcome
  * engine edits in place, or cancels and places again; when it can't put the old stop back it says so, and so does the
  * error here. Otherwise the new stop goes first, and the old ones are cancelled only once the exchange's own open
  * orders show it. Throws unless the new stop is listed or the position has closed meanwhile.
+ * `accepted`: listed only in the engine's own copy, as this exchange's reads can't be matched. `already`: nothing sent.
  */
 export const moveStop = async (
   exchange: ExchangeLike,
   target: PlaceOrderOpts,
   existing: readonly Order[],
   covers: (order: Order) => boolean,
-): Promise<'moved' | 'closed'> => {
+): Promise<'moved' | 'accepted' | 'already' | 'closed'> => {
   const { symbol, price } = target;
   const covering = existing.filter(covers);
   const inPlace = covering.find((stop) => stop.price === price);
@@ -189,7 +190,8 @@ export const moveStop = async (
   const extras = positionStops(exchange, symbol, target.side).filter(
     (stop) => stop.id !== listed.order.id && replaced.has(stop.id),
   );
-  if (extras.length === 0) return 'moved';
+  const moved = inPlace ? 'already' : listed.proven ? 'moved' : 'accepted';
+  if (extras.length === 0) return moved;
   if (!listed.proven) {
     throw failed(
       `${symbol}: the exchange took the new stop at ${price}, but the CLI can't re-read its open orders to confirm that, so your old stops stay: ${named(extras)}. Check your open orders, then cancel the old stops`,
@@ -209,7 +211,7 @@ export const moveStop = async (
       'unknown',
     );
   }
-  return 'moved';
+  return moved;
 };
 
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
