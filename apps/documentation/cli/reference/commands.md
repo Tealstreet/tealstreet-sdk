@@ -523,8 +523,8 @@ Source: `PositionsCommand.ts`.
 Card-style display for a single position (size, entry → mark, uPnL, liq,
 leverage). `pos btc` reads the symbol as described in [Symbols](#symbols); a
 bare base prefers a market you hold a position on. A written quote
-(`pos BTCUSDT`) means that market when the account lists it, and otherwise its
-USD stand-in (`BTC-PERP` on Hyperliquid), held or not. `show` modifier is a no-op.
+means that market, held or not, and is refused where the account does not list it.
+`show` modifier is a no-op.
 Source: `PositionCommand.ts`.
 
 ---
