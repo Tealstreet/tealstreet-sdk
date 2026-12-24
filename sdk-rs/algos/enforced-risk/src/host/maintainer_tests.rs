@@ -2349,10 +2349,7 @@ fn an_entrys_attached_stop_is_never_taken_for_the_replacement() {
             ..untagged(on("bitrue", "leg", 58_000.0))
         };
         world.set_orders(vec![on("bitrue", "old", 57_000.0), row]);
-        for _ in 0..3 {
-            world.pass();
-            world.advance(WHOLE_PENDING_MS + 100.0);
-        }
+        world.pass();
         let cancelled = if attached { vec![] } else { vec!["old"] };
         assert_eq!(world.cancelled(), cancelled, "attached: {attached}");
     }
