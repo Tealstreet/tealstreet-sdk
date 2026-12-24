@@ -431,21 +431,31 @@ fn partial_cancel_is_effective_before_its_rejection_is_reported() {
             first.id,
             r#"{"code":0,"data":{"successList":[{"orderId":"protect"}],"failureList":[]}}"#,
         );
-        let second = requests(&mut e).remove(0);
-        reply(
-            &mut e,
-            second.id,
-            r#"{"code":20003,"msg":"Insufficient balance"}"#,
-        );
-        let kept = requests(&mut e)
-            .into_iter()
-            .find(|request| request.method == safe_cex_engine::Method::Post)
-            .expect("later kept-leg write follows resolved native refusal");
-        assert!(
-            kept.url.ends_with("/tpsl/position/place_order")
-                || kept.url.ends_with("/tpsl/place_order")
-        );
-        reply(&mut e, kept.id, r#"{"code":0,"data":{"orderId":"kept"}}"#);
+        // A cancel of the entry itself goes out before the kept position leg is placed again;
+        // an entry that is to be placed again waits until that leg is back.
+        let calls = if ordinary == "one" {
+            ["cancel", "place"]
+        } else {
+            ["place", "cancel"]
+        };
+        for call in calls {
+            let write = (requests(&mut e).into_iter())
+                .find(|request| request.method == safe_cex_engine::Method::Post)
+                .expect("the next write");
+            let answer = if call == "cancel" {
+                assert!(write.url.ends_with("/trade/cancel_orders"), "{}", write.url);
+                r#"{"code":20003,"msg":"Insufficient balance"}"#
+            } else {
+                assert!(
+                    write.url.ends_with("/tpsl/position/place_order")
+                        || write.url.ends_with("/tpsl/place_order"),
+                    "{}",
+                    write.url
+                );
+                r#"{"code":0,"data":{"orderId":"kept"}}"#
+            };
+            reply(&mut e, write.id, answer);
+        }
         let actions = safe_cex_engine::test_support::prepared_now(&mut e);
         assert!(actions.iter().all(|action| !matches!(action, Action::Http(request)
             if request.url.ends_with("get_order_detail") || request.method == safe_cex_engine::Method::Post)));

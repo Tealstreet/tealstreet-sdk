@@ -1078,32 +1078,277 @@ fn incomplete_cancel_ack_never_places_replacement() {
     assert_eq!(e.store().order("one").unwrap().status, OrderStatus::Open);
 }
 #[test]
-fn cancelling_both_attached_limit_legs_needs_no_recreation() {
-    let (mut e, s) = startup();
-    event(
-        &mut e,
-        s,
-        r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","tpOrderType":"LIMIT","tpOrderPrice":"79"}}"#,
-    );
-    safe_cex_engine::test_support::prepared_now(&mut e)
-        .into_iter()
-        .for_each(drop);
-    list_entry_unfilled(&mut e);
+fn cancelling_every_leg_of_an_entry_places_it_again_without_them() {
+    // A LIMIT-execution leg cannot be placed again, and here none has to be.
+    for limit in [false, true] {
+        let (mut e, socket) = startup();
+        list_second_entry(&mut e, socket, r#""tpPrice":"120","slPrice":"80""#);
+        if limit {
+            event(
+                &mut e,
+                socket,
+                r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"two","tpOrderType":"LIMIT","tpOrderPrice":"121"}}"#,
+            );
+            after_failure_actions(&mut e);
+        }
+        let read = legs_cancel_to_fill_read(&mut e, 15, "two", &["two__tp", "two__sl"]);
+        reply(&mut e, read.id, &second_unfilled());
+        let actions = after_failure_actions(&mut e);
+        // Nothing is said before Bitunix has taken the order.
+        assert!(no_stop_warnings(&actions).is_empty());
+        let place = after_failure_writes(&actions)[0].clone();
+        assert!(place.url.ends_with("/place_order"));
+        let mut body: serde_json::Value =
+            serde_json::from_str(place.body.as_deref().unwrap()).unwrap();
+        body.as_object_mut().unwrap().remove("clientId");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "symbol": "BTCUSDT", "qty": "3", "price": "90", "side": "BUY",
+                "tradeSide": "OPEN", "orderType": "LIMIT", "effect": "GTC", "reduceOnly": false
+            })
+        );
+        reply(&mut e, place.id, r#"{"code":0,"data":{"orderId":"again"}}"#);
+        let actions = after_failure_actions(&mut e);
+        assert_eq!(
+            no_stop_warnings(&actions),
+            ["Your BTCUSDT order was placed again without a stop loss."]
+        );
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            Action::Notice(Notice::CommandDone { command: 15, result }) if result == r#"["again"]"#
+        )));
+    }
+}
+
+fn no_stop_warnings(actions: &[Action]) -> Vec<String> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::Event(event)) if event.code == "setting.caution" => {
+                assert_eq!(event.level, safe_cex_engine::Level::Warn);
+                Some(event.message.to_string())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Cancels `legs` of the unfilled `entry`, up to the read of what filled.
+fn legs_cancel_to_fill_read(
+    e: &mut TestEngine,
+    command: u32,
+    entry: &str,
+    legs: &[&str],
+) -> safe_cex_engine::HttpRequest {
     e.handle(
         1.0,
         Event::Command(Command::CancelOrders {
-            command: 15,
-            ids: vec!["one__tp".into(), "one__sl".into()],
+            command,
+            ids: legs.iter().map(|id| (*id).into()).collect(),
         }),
     );
-    let r = requests(&mut e).remove(0);
-    assert!(r.url.ends_with("cancel_orders"));
-    reply(
-        &mut e,
-        r.id,
-        r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#,
+    entry_cancel_to_fill_read(e, entry)
+}
+/// Answers the cancel of `entry` alone, up to the read of what filled.
+fn entry_cancel_to_fill_read(e: &mut TestEngine, entry: &str) -> safe_cex_engine::HttpRequest {
+    let cancel = parity_next_write(e);
+    assert!(cancel.url.ends_with("/cancel_orders"), "{}", cancel.url);
+    assert_eq!(
+        cancel.body.as_deref().unwrap(),
+        format!(r#"{{"symbol":"BTCUSDT","orderList":[{{"orderId":"{entry}"}}]}}"#)
     );
-    assert_eq!(done(&mut e, 15).unwrap(), "[]");
+    reply(
+        e,
+        cancel.id,
+        &format!(
+            r#"{{"code":0,"data":{{"successList":[{{"orderId":"{entry}"}}],"failureList":[]}}}}"#
+        ),
+    );
+    let read = requests(e).remove(0);
+    assert!(
+        read.url
+            .contains(&format!("get_order_detail?orderId={entry}")),
+        "{}",
+        read.url
+    );
+    read
+}
+/// Lists another unfilled entry, with the legs given as its own fields.
+fn list_second_entry(e: &mut TestEngine, socket: safe_cex_engine::SocketId, legs: &str) {
+    event(
+        e,
+        socket,
+        &format!(
+            r#"{{"ch":"order","data":{{"event":"CREATE","symbol":"BTCUSDT","orderId":"two","side":"Buy","type":"LIMIT","qty":"3","price":"90","dealAmount":"0",{legs}}}}}"#
+        ),
+    );
+    after_failure_actions(e);
+}
+
+/// The read of the second entry after its cancel. The fixture's first one had already filled 1.
+fn second_unfilled() -> String {
+    final_detail("CANCELED", "0").replace("\"one\"", "\"two\"")
+}
+
+/// An entry with one leg has nothing left once that leg goes, and still stays.
+#[test]
+fn cancelling_an_entrys_only_leg_keeps_the_entry() {
+    for (field, leg, warned) in [
+        (r#""slPrice":"80""#, "two__sl", true),
+        (r#""tpPrice":"120""#, "two__tp", false),
+    ] {
+        let (mut e, socket) = startup();
+        list_second_entry(&mut e, socket, field);
+        let read = legs_cancel_to_fill_read(&mut e, 1130, "two", &[leg]);
+        reply(&mut e, read.id, &second_unfilled());
+        let place = parity_next_write(&mut e);
+        assert!(place.url.ends_with("/place_order"));
+        let body = place.body.as_deref().unwrap();
+        assert!(body.contains(r#""price":"90""#) && body.contains(r#""side":"BUY""#));
+        assert!(
+            !body.contains("tpPrice") && !body.contains("slPrice"),
+            "{body}"
+        );
+        reply(&mut e, place.id, r#"{"code":0,"data":{"orderId":"again"}}"#);
+        let actions = after_failure_actions(&mut e);
+        assert_eq!(!no_stop_warnings(&actions).is_empty(), warned);
+    }
+}
+
+/// Dropping the stop loss alone warns too; dropping the take profit alone does not.
+#[test]
+fn only_a_removed_stop_loss_is_warned_of() {
+    for (leg, warned) in [("two__sl", true), ("two__tp", false)] {
+        let (mut e, socket) = startup();
+        list_second_entry(&mut e, socket, r#""tpPrice":"120","slPrice":"80""#);
+        let read = legs_cancel_to_fill_read(&mut e, 1131, "two", &[leg]);
+        reply(&mut e, read.id, &second_unfilled());
+        let place = parity_next_write(&mut e);
+        reply(&mut e, place.id, r#"{"code":0,"data":{"orderId":"again"}}"#);
+        let actions = after_failure_actions(&mut e);
+        assert_eq!(!no_stop_warnings(&actions).is_empty(), warned, "{leg}");
+    }
+}
+
+/// Every outcome of the fill read when both legs were cancelled.
+#[test]
+fn an_entry_that_lost_both_legs_reports_what_happened_to_it() {
+    let (mut e, _) = startup();
+    list_entry_unfilled(&mut e);
+    let read = legs_cancel_to_fill_read(&mut e, 1132, "one", &["one__sl", "one__tp"]);
+    let (body, warnings) = placed_rest(
+        &mut e,
+        1132,
+        read,
+        &final_detail("PART_FILLED_CANCELED", "1"),
+    );
+    assert_eq!(body["qty"], "2");
+    assert!(body.get("slPrice").is_none() && body.get("tpPrice").is_none());
+    assert_eq!(
+        warnings,
+        [
+            "1 of 3 of your BTCUSDT order had filled before its stop loss and take profit were cancelled. That part still has its stop loss at 110 and take profit at 80; only the rest goes without the stop loss and take profit. Check your position."
+        ]
+    );
+    for (status, filled, text) in [
+        (
+            "FILLED",
+            "3",
+            "Your BTCUSDT order filled before its stop loss and take profit were cancelled, so the stop loss and take profit are still active. Check your position.",
+        ),
+        (
+            "PART_FILLED_CANCELED",
+            "2.9",
+            "2.9 of 3 of your BTCUSDT order had filled before its stop loss and take profit were cancelled. The remaining 0.1 was not placed again because Bitunix’s smallest order is 0.5. The filled part still has its stop loss at 110 and take profit at 80. Check your position.",
+        ),
+        (
+            "EXPIRED",
+            "0",
+            "Bitunix ended your BTCUSDT order before its stop loss and take profit were cancelled, so nothing was placed again. Check your position before trying again.",
+        ),
+        (
+            "NEW",
+            "0",
+            "Bitunix hasn’t finished cancelling your BTCUSDT order to remove its stop loss and take profit, so nothing was placed. The order may still be open. Check your open orders and position before trying again.",
+        ),
+    ] {
+        let mut e = startup_with_minimum();
+        list_entry_unfilled(&mut e);
+        let read = legs_cancel_to_fill_read(&mut e, 1133, "one", &["one__sl", "one__tp"]);
+        reply(&mut e, read.id, &final_detail(status, filled));
+        assert_eq!(failed_without_write(&mut e, 1133), (text.into(), false));
+    }
+}
+
+/// A `cancel stops` over two entries: each is cancelled only once the one before is back.
+#[test]
+fn entries_losing_their_stops_are_placed_again_one_at_a_time() {
+    for refused in [false, true] {
+        let (mut e, socket) = startup();
+        list_entry_unfilled(&mut e);
+        list_second_entry(&mut e, socket, r#""tpPrice":"120","slPrice":"80""#);
+        let read = legs_cancel_to_fill_read(&mut e, 1134, "one", &["one__sl", "two__sl"]);
+        reply(&mut e, read.id, &final_detail("PART_FILLED_CANCELED", "1"));
+        let place = parity_next_write(&mut e);
+        if refused {
+            reply(
+                &mut e,
+                place.id,
+                r#"{"code":20003,"msg":"Insufficient balance"}"#,
+            );
+            let (error, wrote) = failed_without_write(&mut e, 1134);
+            assert!(error.contains("Insufficient balance"), "{error}");
+            assert!(!wrote);
+            for id in ["two", "two__sl", "two__tp"] {
+                assert_eq!(e.store().order(id).unwrap().status, OrderStatus::Open);
+            }
+            continue;
+        }
+        reply(
+            &mut e,
+            place.id,
+            r#"{"code":0,"data":{"orderId":"again-one"}}"#,
+        );
+        let read = entry_cancel_to_fill_read(&mut e, "two");
+        reply(&mut e, read.id, &second_unfilled());
+        let place = parity_next_write(&mut e);
+        let body = place.body.as_deref().unwrap();
+        assert!(body.contains(r#""tpPrice":"120""#) && !body.contains("slPrice"));
+        reply(
+            &mut e,
+            place.id,
+            r#"{"code":0,"data":{"orderId":"again-two"}}"#,
+        );
+        assert_eq!(done(&mut e, 1134).unwrap(), r#"["again-one","again-two"]"#);
+    }
+}
+
+/// A leg cancelled together with its entry never brings the entry back.
+#[test]
+fn cancelling_an_entry_with_its_legs_places_nothing_again() {
+    for ids in [
+        vec!["one"],
+        vec!["one", "one__sl", "one__tp"],
+        vec!["one__sl", "one"],
+    ] {
+        let (mut e, _) = startup();
+        list_entry_unfilled(&mut e);
+        e.handle(
+            1.0,
+            Event::Command(Command::CancelOrders {
+                command: 1135,
+                ids: ids.iter().map(|id| (*id).into()).collect(),
+            }),
+        );
+        let cancel = parity_next_write(&mut e);
+        reply(
+            &mut e,
+            cancel.id,
+            r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#,
+        );
+        assert_eq!(done(&mut e, 1135).unwrap(), "[]", "{ids:?}");
+    }
 }
 
 #[test]
@@ -2015,12 +2260,7 @@ fn a_leg_cancel_with_nothing_filled_warns_of_nothing() {
         r#"{"code":0,"data":{"successList":[{"orderId":"two"}],"failureList":[]}}"#,
     );
     let read = requests(&mut e).remove(0);
-    let (body, warnings) = placed_rest(
-        &mut e,
-        1122,
-        read,
-        &final_detail("CANCELED", "0").replace("\"one\"", "\"two\""),
-    );
+    let (body, warnings) = placed_rest(&mut e, 1122, read, &second_unfilled());
     assert_eq!(body["qty"], "3");
     assert!(warnings.is_empty(), "{warnings:?}");
 }
