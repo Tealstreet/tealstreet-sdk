@@ -201,6 +201,13 @@ fn replacement_stale_refusal(status: u16, code: i64, unknown: bool) {
         cancel.id,
         r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#,
     );
+    let read = requests(&mut e).remove(0);
+    assert!(read.url.contains("/trade/get_order_detail"));
+    reply(
+        &mut e,
+        read.id,
+        r#"{"code":0,"data":{"symbol":"BTCUSDT","orderId":"one","qty":"3","tradeQty":"1","status":"CANCELED"}}"#,
+    );
     let replacement = requests(&mut e).remove(0);
     assert!(replacement.url.ends_with("/trade/place_order"));
     assert_eq!(replacement.method, Method::Post);
@@ -209,7 +216,7 @@ fn replacement_stale_refusal(status: u16, code: i64, unknown: bool) {
             .body
             .as_deref()
             .unwrap()
-            .contains(r#""qty":"3""#)
+            .contains(r#""qty":"2""#)
     );
     e.handle(
         110.0,
