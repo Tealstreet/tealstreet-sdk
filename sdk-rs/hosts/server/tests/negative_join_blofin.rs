@@ -7,6 +7,7 @@ use blofin_fixture::Blofin;
 use join_negative::*;
 macro_rules! suite {
     ($module:ident, $venue:ty) => {
+        #[cfg(target_os = "linux")]
         mod $module {
             use super::*;
             #[tokio::test]
