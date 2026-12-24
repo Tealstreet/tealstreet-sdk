@@ -1,5 +1,25 @@
 # Hosted exchange server
 
+Resident Auto SL waits for a loaded, current order list before planning, writing or
+releasing an unresolved stop hold based on order evidence, but only on a venue that declares
+`Venue::reports_unreadable_orders` (OKX, Phemex): every order keeping its list stale is told
+there. Elsewhere the resident keeps its pre-TEAL-935 gate (a loaded list), since a stale list
+could hold it silently, until per-symbol coverage (TEAL-992). A wait's start and end (with
+its duration) are journal lines, at most one start a minute; a wait begun within that minute is
+logged once it is over. A wait lasting a minute while the resident writes sends `risk.autoStop.paused`
+(`ordersUnconfirmed`) once per maintained side, and the list current again sends each of them
+`risk.autoStop.resumed`. Contract: `DESIGN.md` "Resident Auto SL". A frame that restores order
+freshness wakes a waiting resident even when the orders table has identical rows (TEAL-935).
+Native admission checks the resident's projected order view (`OrderView`: order revision plus
+the store's freshness generation, which every gap advances) and live freshness in the same actor
+turn as dispatch. A hold release needs that view unchanged on the port after the native read. When freshness drops during an await, the resident records the
+write's outcome and stops planning until the next covering frame.
+A matching native order read confirms each hold that was ready to release before that read.
+Outstanding `orders.unreadable` notices are engine state (`Engine::unreadable_order_events`): the
+native host replays them to every client that joins after they were told, right after its
+snapshot, so a client that was away still learns which orders hold Auto SL. `orders.readable`
+clears one; a client rebuilds its set from a join's replay.
+
 Read the repository root `AGENTS.md` and this directory's `DESIGN.md` before
 changing server behavior. Validate scoped Rust changes with
 `cargo test -p safe-cex-exchange-server` and

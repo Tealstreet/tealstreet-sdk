@@ -633,7 +633,9 @@ mod tests {
             hold.tag = Some("tsasltagged".into());
             sides.hold(key.clone(), hold, 1_000.0);
             assert!(
-                sides[&key].reconciled(&store).is_none(),
+                sides[&key]
+                    .reconciled(&store, crate::resident_auto_stop::OrderCoverage::Current)
+                    .is_none(),
                 "control: its stop is still live"
             );
             sides.restore(&other_box(3_000.0, true, &["new"]), "main", NOW);
@@ -644,7 +646,9 @@ mod tests {
                 super::super::Pending::Place { filled: false }
             ));
             assert!(
-                merged.reconciled(&store).is_none(),
+                merged
+                    .reconciled(&store, crate::resident_auto_stop::OrderCoverage::Current)
+                    .is_none(),
                 "the cancelled stop is still live: the side stays held"
             );
         }
@@ -662,7 +666,7 @@ mod tests {
         let mut gone = super::super::tests::long_store();
         gone.orders.clear();
         assert!(matches!(
-            control[&key].reconciled(&gone),
+            control[&key].reconciled(&gone, crate::resident_auto_stop::OrderCoverage::Current),
             Some(super::super::Reconciled::Ended)
         ));
     }

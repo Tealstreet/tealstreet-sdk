@@ -77,6 +77,11 @@ telemetry unknown; terminal clear is unavailable. Exchange schemas and prompt
 presets are generated with the help catalog, with a scoped drift check. Legacy
 sequential callers without reqId receive the TS worker's refusal-log fallback.
 
+**A symbol cancel refused unsent still cancels what the store shows (TEAL-935).** OKX refuses
+a symbol-wide cancel NotSent while its order list is stale, since an empty list there proves
+nothing. Before any close, a nuke then cancels by id the open orders the store shows for that
+target. The refusal stays a named failure, so the nuke never reports the symbol cleared.
+
 **Nuke and close-all on options (TEAL-426, Sam 2026-12-09).** An option is a
 symbol in `AlgoStore::option_symbols` (engine derivative products naming a call
 or put), never a guess from its text. Its orders are cancelled first: a nuke

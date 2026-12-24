@@ -64,6 +64,15 @@ const command = (args) => {
   records.push({ t: clock += 400, type: 'command', ...args });
   return ++commandCount;
 };
+// OKX confirms each subscription; orders stay stale until both sockets' order topics are (TEAL-935).
+// The acknowledgements share the login's time, so every later record keeps its time and the
+// declared replay divergences stay pinned to the same checkpoints.
+const login = (socket) => {
+  ws(socket, { event: 'login', code: '0', msg: '' });
+  for (const channel of socket === 'private' ? ['orders'] : ['orders-algo', 'algo-advance'])
+    for (const instType of eea ? ['SWAP', 'FUTURES'] : ['SWAP'])
+      records.push({ t: clock, type: 'ws', url: `${WS}/${socket}`, text: JSON.stringify({ event: 'subscribe', arg: { channel, instType } }) });
+};
 const push = (socket, channel, rows) => {
   if (channel === 'account') return ws(socket, { arg: { channel }, data: rows });
   if (socket === 'public') {
@@ -144,8 +153,8 @@ if (legsOnly) {
       http('GET', `/api/v5/trade/orders-algo-pending?instType=SWAP&ordType=${kind}`, rows.filter((row) => row.ordType === kind), undefined, metadata);
   };
   legsCensus([held]);
-  ws('private', { event: 'login', code: '0', msg: '' });
-  ws('business', { event: 'login', code: '0', msg: '' });
+  login('private');
+  login('business');
   let stage = command({ op: 'placeOrders', orders: [{ symbol: 'BTCUSDT', type: 'take_profit_market', side: 'sell', amount: 0, price: 42000 }] });
   http('POST', '/api/v5/trade/amend-algos', [{ algoId: '501', algoClOrdId: '', sCode: '0', sMsg: '' }],
     { instId: BTC, algoId: '501', cxlOnFail: false, newTpTriggerPx: '42000', newTpOrdPx: '-1', newTpTriggerPxType: 'last' });
@@ -209,8 +218,8 @@ for (const [kind, rows] of [['oco', [oco]], ['conditional', [stop]], ['trigger',
   http('GET', `/api/v5/trade/orders-algo-pending?instType=SWAP&ordType=${kind}`, rows);
 }
 
-ws('private', { event: 'login', code: '0', msg: '' });
-ws('business', { event: 'login', code: '0', msg: '' });
+login('private');
+login('business');
 push('public', 'mark-price', [{ instId: BTC, markPx: '40000' }, { instId: ETH, markPx: '3000' }, { instId: INVERSE, markPx: '40000' }, ...(eea ? [{ instId: XPERP, markPx: '40000' }] : [])]);
 push('business', 'orders-algo', [oco, stop]);
 push('business', 'algo-advance', [trigger, trailing]);

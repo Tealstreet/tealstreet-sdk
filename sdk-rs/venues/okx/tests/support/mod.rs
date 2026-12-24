@@ -150,6 +150,42 @@ pub fn public(options: Options) -> (Engine<Okx>, SocketId, SocketId) {
 pub fn ws(engine: &mut Engine<Okx>, socket: SocketId, text: &str) {
     engine.handle(4.0, Event::WsMessage { socket, text });
 }
+
+pub fn acknowledge_order_topic(
+    engine: &mut Engine<Okx>,
+    socket: SocketId,
+    at: f64,
+    topic: &str,
+    instrument_type: &str,
+) -> Vec<Action> {
+    let text = format!(
+        r#"{{"event":"subscribe","arg":{{"channel":"{topic}","instType":"{instrument_type}"}}}}"#
+    );
+    engine.handle(
+        at,
+        Event::WsMessage {
+            socket,
+            text: &text,
+        },
+    );
+    prepared(engine, at)
+}
+
+pub fn handoff_actions(engine: &mut Engine<Okx>, now: f64) -> Vec<Action> {
+    let mut pending = std::collections::VecDeque::from(prepared(engine, now));
+    let mut output = Vec::new();
+    while let Some(action) = pending.pop_front() {
+        match action {
+            Action::SetTimer { timer, at_ms } if at_ms == now => {
+                engine.handle(now, Event::TimerFired { timer });
+                pending.extend(prepared(engine, now));
+            }
+            action => output.push(action),
+        }
+    }
+    output
+}
+
 pub fn is_get(action: &Action, suffix: &str) -> bool {
     matches!(action, Action::Http(r) if r.method == Method::Get && r.url.ends_with(suffix))
 }
@@ -159,15 +195,16 @@ pub fn trading_engine() -> Engine<Okx> {
 }
 
 pub fn trading_engine_configure(configure: impl FnOnce(&mut Engine<Okx>)) -> Engine<Okx> {
-    trading_engine_with(
-        Options {
-            key: Some("test-key".into()),
-            secret: Some("test-secret".into()),
-            passphrase: Some("test-passphrase".into()),
-            ..Options::default()
-        },
-        configure,
-    )
+    trading_engine_with(trading_options(), configure)
+}
+
+pub fn trading_options() -> FixtureOptions {
+    FixtureOptions {
+        key: Some("test-key".into()),
+        secret: Some("test-secret".into()),
+        passphrase: Some("test-passphrase".into()),
+        ..FixtureOptions::default()
+    }
 }
 
 /// A ready private account from explicit credentials, e.g. with read keys.
@@ -193,6 +230,11 @@ pub fn trading_engine_at_level_with_instrument(
     level: &str,
     instrument: &str,
 ) -> Engine<Okx> {
+    let instrument_types: &[&str] = if options.eea {
+        &["SWAP", "FUTURES"]
+    } else {
+        &["SWAP"]
+    };
     let mut e = engine(options);
     configure(&mut e);
     e.start(0.0);
@@ -212,7 +254,38 @@ pub fn trading_engine_at_level_with_instrument(
         &envelope(&format!(r#"{{"posMode":"net_mode","acctLv":"{level}"}}"#)),
         3.0,
     );
-    let mut pending: Vec<_> = prepared(&mut e, 3.0)
+    let mut startup = prepared(&mut e, 3.0);
+    let order_sockets: Vec<_> = out
+        .iter()
+        .chain(&startup)
+        .filter_map(|action| match action {
+            Action::WsConnect { socket, url, .. } if url.ends_with("/private") => {
+                Some((*socket, &["orders"][..]))
+            }
+            Action::WsConnect { socket, url, .. } if url.ends_with("/business") => {
+                Some((*socket, &["orders-algo", "algo-advance"][..]))
+            }
+            _ => None,
+        })
+        .collect();
+    for (socket, topics) in order_sockets {
+        e.handle(4., Event::WsOpened { socket });
+        startup.extend(prepared(&mut e, 4.));
+        ws(&mut e, socket, r#"{"event":"login","code":"0","msg":""}"#);
+        startup.extend(handoff_actions(&mut e, 4.));
+        for instrument_type in instrument_types {
+            for topic in topics {
+                startup.extend(acknowledge_order_topic(
+                    &mut e,
+                    socket,
+                    4.,
+                    topic,
+                    instrument_type,
+                ));
+            }
+        }
+    }
+    let mut pending: Vec<_> = startup
         .into_iter()
         .filter(|a| matches!(a, Action::Http(_)))
         .collect();

@@ -2679,6 +2679,26 @@ fn review_b_c_a_lost_row_an_unapplied_incremental_row_reports_filled_is_forgotte
     );
 }
 
+/// CodeRabbit (#4482): an unreadable finished row older than the order's native version
+/// keeps its lost copy, which may be the only evidence a cancel by id can route on.
+#[test]
+fn an_older_unreadable_cancel_keeps_the_lost_copy_a_cancel_needs() {
+    let (mut e, a, s) = started();
+    seed(&mut e, &a);
+    authenticate(&mut e, s);
+    push_orders(&mut e, s, "snapshot", 1, &order("New", 5));
+    e.store_mut().set_orders(vec![]);
+    let older = order("Canceled", 2).replace("Limit", "FutureKind");
+    push_orders(&mut e, s, "incremental", 2, &older);
+    assert!(e.store().lost_order("one").is_some());
+    let sent = review_b_c_cancel_requests(&mut e, "one");
+    assert_eq!(
+        sent.len(),
+        1,
+        "the live order's cancel never reached the wire"
+    );
+}
+
 #[test]
 fn review_b_c_a_lost_bracket_finished_on_a_discarded_snapshot_forgets_its_legs() {
     let (mut e, a, s) = started();

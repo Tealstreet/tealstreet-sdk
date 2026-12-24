@@ -74,6 +74,17 @@ An IP-whitelisted key authenticated from an unlisted IP: WS auth does not enforc
 **The first private order list is judged from the login, not the dial (TEAL-933).** It answers the
 subscription sent right after the login, so only an order change after that makes it unsafe. It is
 never trusted while a write is unfinished (`trading.settled()`): it may show either side of that write,
-and taken as the truth it lost a stop being moved. An unsafe list keeps rows it left out, so
-`loaded.ordersStale` stays set until the next reconnect. Do not reopen the stream to get a clean list:
-a stop being moved waits on that stream for its cancel.
+and taken as the truth it lost a stop being moved. An unsafe list keeps rows it left out and
+`loaded.ordersStale` stays set. Skipped working orders and replacements without a successor row
+also leave the list incomplete. A list taken as current holds only rows the snapshot itself maps:
+a cached copy never survives it. A row with a finished status ends its order and legs even when its
+order type is unreadable, in a snapshot or an incremental frame. A working row it cannot read leaves
+the list incomplete on the live stream too, as in a snapshot.
+A frame refused before its orders land still holds coverage while replacement evidence is pending.
+Reconnect with backoff for a new account snapshot once trading is settled, except while the list
+is stale only because unreadable working orders still rest: a new snapshot would list them again, so
+the stream is kept until they end or read, then refreshed once; a 15-minute backstop also
+refreshes it once in case their end is never delivered. Each such order is told once through
+the engine's `orders.unreadable` notice and cleared by `orders.readable` (TEAL-935; per-symbol
+coverage is TEAL-992).
+Keep the stream open while a stop replacement still needs it for the cancel.

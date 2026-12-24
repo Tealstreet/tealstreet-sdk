@@ -97,6 +97,8 @@ pub struct Store {
     /// While `loaded.orders_stale`: when the stream closed or reopened, and the parts of the
     /// account listed by reads sent since.
     orders_gap: (f64, Vec<Box<str>>),
+    /// Advances on every loss of order freshness, which moves no row and so no `orders_revision`.
+    orders_freshness: u64,
     #[cfg(feature = "repair-mutations")]
     snapshot_begins: u64,
     positions: Vec<Position>,
@@ -873,6 +875,11 @@ impl Store {
         self.orders_revision
     }
 
+    /// A view confirmed under one generation says nothing after a gap opened since (TEAL-935).
+    pub fn orders_freshness(&self) -> u64 {
+        self.orders_freshness
+    }
+
     /// Capture once before issuing a logical order read. Exhaustion is permanent.
     pub fn begin_orders_snapshot(&mut self) -> Option<OrderSnapshotToken> {
         #[cfg(feature = "repair-mutations")]
@@ -959,6 +966,7 @@ impl Store {
     /// the account has been listed again.
     pub(crate) fn mark_orders_stale(&mut self, now: f64) {
         self.orders_gap = (now, Vec::new());
+        self.orders_freshness = self.orders_freshness.wrapping_add(1);
         self.set_loaded(|loaded| loaded.orders_stale = loaded.orders);
     }
 
@@ -1170,6 +1178,7 @@ impl Store {
             }
         }
         self.orders_revision = self.orders_revision.saturating_add(1);
+        self.orders_freshness = self.orders_freshness.wrapping_add(1);
         self.read_covers.reset();
         self.positions.clear();
         self.position_native_extras.clear();
@@ -4448,6 +4457,30 @@ mod tests {
         assert!(read(31., "stop", &[String::new()]), "partly unreadable");
         assert!(read(31., "stop", &["BTC".into()]), "an unreadable market");
         assert!(!read(31., "stop", &[]));
+    }
+
+    /// TEAL-935: a gap read over with the same rows moves no `orders_revision`, so only the
+    /// freshness generation tells a view confirmed before the gap from one after it.
+    #[test]
+    fn a_gap_read_over_with_identical_rows_still_moves_the_freshness_generation() {
+        const ACCOUNT: &[&str] = &["all"];
+        let mut store = Store::default();
+        store.set_orders(Vec::new());
+        let (revision, freshness) = (store.orders_revision(), store.orders_freshness());
+        store.mark_orders_stale(10.);
+        let mark = OrderReadMark {
+            seq: store.order_read_sequence(),
+            sent: 11.,
+            epoch: 0,
+        };
+        let scope = OrderReadScope::Account {
+            key: "all",
+            account: ACCOUNT,
+        };
+        store.commit_orders_read(mark, scope, |_| true, Vec::new(), &[]);
+        assert!(!store.loaded().orders_stale);
+        assert_eq!(store.orders_revision(), revision);
+        assert_ne!(store.orders_freshness(), freshness);
     }
 
     /// A market that changed while the list was out keeps its old rows, so a stop only the list
