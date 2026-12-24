@@ -2856,39 +2856,161 @@ fn next_cycle(
     panic!("no further account read");
 }
 
-/// The failed currency is named each time, asked again, and named by the startup watch
-/// too; the currency that was read stays listed. Its first answer loads the balance.
+const NO_WALLET: &str =
+    r#"{"code":11097,"msg":"TE_CANNOT_FIND_WALLET_OF_THIS_CURRENCY","data":null}"#;
+
+fn read_ok(e: &mut Engine<PhemexPerpetuals>, a: &[Action], now: f64, currency: &str) {
+    let body = match currency {
+        "USDT" => envelope("USDT", 1000., 69., BTC),
+        _ => envelope("USDC", 200., 19., ETH),
+    };
+    let id = request(a, &format!("currency={currency}")).id;
+    response(e, now, id, 200, &body);
+}
+
+/// TEAL-1133: a currency that keeps failing is no reading, never 0, and stops holding back
+/// the other after three misses. Each miss is reported, and it is asked until it answers.
 #[test]
-fn a_failed_currency_is_reported_and_retried_until_it_is_read() {
+fn a_currency_that_keeps_failing_holds_back_only_itself() {
+    for (status, body) in [
+        (503, "unavailable"),
+        (429, "slow down"),
+        (429, NO_WALLET),
+        (
+            200,
+            r#"{"code":11028,"msg":"TE_CURRENCY_INVALID","data":null}"#,
+        ),
+        (400, r#"{"code":99999,"msg":"unknown","data":null}"#),
+    ] {
+        for (good, bad) in [("USDT", "USDC"), ("USDC", "USDT")] {
+            let (mut e, mut a, _) = started();
+            let mut now = NOW;
+            for miss in 1..=4 {
+                read_ok(&mut e, &a, now, good);
+                let id = request(&a, &format!("currency={bad}")).id;
+                response(&mut e, now, id, status, body);
+                assert!(listed(&e, good).unwrap().total > 0.);
+                assert_eq!(e.store().loaded().balance, miss >= 3, "{status} {body}");
+                match listed(&e, bad) {
+                    None => assert!(miss < 3),
+                    Some(row) => assert!(miss >= 3 && row.total.is_nan() && row.free.is_nan()),
+                }
+                if miss >= 3 {
+                    assert_eq!(e.store().balance().total, listed(&e, good).unwrap().total);
+                }
+                let drained: Vec<_> = e.drain_actions().collect();
+                let (at, reads, logs) = next_cycle(&mut e, drained);
+                let named = format!("Phemex {bad} account read");
+                assert!(logs.iter().any(|m| m.contains(&named)), "{logs:?}");
+                (now, a) = (at, reads);
+            }
+            read_ok(&mut e, &a, now, bad);
+            read_ok(&mut e, &a, now, good);
+            assert_eq!(e.store().balance().total, 1090.);
+            assert!(listed(&e, bad).unwrap().total > 0.);
+        }
+    }
+}
+
+/// Unanswered reads count as misses too, but only for the currency that did not answer.
+#[test]
+fn a_currency_that_never_answers_holds_back_only_itself() {
+    let (mut e, mut a, _) = started();
+    let mut now = NOW;
+    for miss in 1..=3 {
+        read_ok(&mut e, &a, now, "USDT");
+        a.extend(e.drain_actions());
+        let deadline = timer(&a, now + 20_000.);
+        now += 20_000.;
+        assert!(!e.store().loaded().balance);
+        e.handle(now, Event::TimerFired { timer: deadline });
+        assert_eq!(e.store().loaded().balance, miss == 3);
+        let drained: Vec<_> = e.drain_actions().collect();
+        (now, a, _) = next_cycle(&mut e, drained);
+    }
+    assert!(listed(&e, "USDC").unwrap().total.is_nan());
+    assert_eq!(e.store().balance().total, 990.);
+}
+
+/// With nothing read at all there is no balance, however often the reads fail.
+#[test]
+fn no_currency_read_never_loads_a_balance() {
     let (mut e, mut a, _) = started();
     e.set_account_startup(true); // As every host does for an account.
     let mut now = NOW;
-    let mut failures = 0;
     let mut watched = false;
     while !watched {
         assert!(now < NOW + 120_000., "the wait was never reported");
-        let usdt = request(&a, "currency=USDT").id;
-        response(&mut e, now, usdt, 200, &envelope("USDT", 1000., 69., BTC));
-        let usdc = request(&a, "currency=USDC").id;
-        response(&mut e, now, usdc, 503, "unavailable");
+        for (currency, status, body) in [("USDT", 503, "down"), ("USDC", 200, NO_WALLET)] {
+            let id = request(&a, &format!("currency={currency}")).id;
+            response(&mut e, now, id, status, body);
+        }
         assert!(!e.store().loaded().balance);
-        assert_eq!(listed(&e, "USDT").unwrap().total, 990.);
-        assert_eq!(listed(&e, "USDC"), None);
+        assert_eq!(e.store().currency_balances(), None);
         let drained: Vec<_> = e.drain_actions().collect();
         let (at, reads, logs) = next_cycle(&mut e, drained);
-        assert!(logs.iter().any(|m| m.contains("Phemex USDC account read")));
-        failures += 1;
         watched = logs
             .iter()
             .any(|m| m.starts_with("Startup incomplete") && m.contains("balance"));
         (now, a) = (at, reads);
     }
-    assert!(failures > 1);
-    for (currency, total, used, rows) in [("USDT", 1000., 69., BTC), ("USDC", 200., 19., ETH)] {
-        let id = request(&a, &format!("currency={currency}")).id;
-        response(&mut e, now, id, 200, &envelope(currency, total, used, rows));
+}
+
+/// A definite "no such wallet" is a read with nothing in it: not listed, not waited for, not a
+/// failure. A wallet opened later is listed from its first read.
+#[test]
+fn a_currency_with_no_wallet_is_read_and_left_out() {
+    for status in [200, 400] {
+        for first in ["USDT", "USDC"] {
+            let (mut e, a, _) = started();
+            for currency in [first, if first == "USDT" { "USDC" } else { "USDT" }] {
+                if currency == "USDT" {
+                    read_ok(&mut e, &a, NOW, "USDT");
+                } else {
+                    let id = request(&a, "currency=USDC").id;
+                    response(&mut e, NOW, id, status, NO_WALLET);
+                }
+            }
+            assert!(e.store().loaded().balance);
+            assert_eq!(e.store().balance().total, 990.);
+            assert_eq!(listed(&e, "USDC"), None);
+            assert_eq!(e.store().positions().len(), 1);
+            let drained: Vec<_> = e.drain_actions().collect();
+            let (now, a, logs) = next_cycle(&mut e, drained);
+            assert!(!logs.iter().any(|m| m.contains("account read")), "{logs:?}");
+            assert!(now <= NOW + 2_000., "no failure backoff");
+            read_ok(&mut e, &a, now, "USDC");
+            assert_eq!(e.store().balance().total, 1090.);
+            assert!(listed(&e, "USDC").is_some());
+        }
     }
-    assert!(e.store().loaded().balance);
+}
+
+/// A position proves the wallet: until its balance is read its currency is no reading, and a
+/// later "no such wallet" changes nothing.
+#[test]
+fn a_position_overrules_no_wallet() {
+    let (mut e, a, s) = started();
+    read_ok(&mut e, &a, NOW, "USDT");
+    let id = request(&a, "currency=USDC").id;
+    response(&mut e, NOW, id, 200, NO_WALLET);
+    authenticate(&mut e, s);
+    ws(
+        &mut e,
+        s,
+        &format!(r#"{{"type":"incremental","sequence":1,"positions_p":[{ETH}]}}"#),
+    );
+    assert!(e.store().position("ETHUSDC:long").is_some());
+    assert!(listed(&e, "USDC").unwrap().total.is_nan());
+    assert_eq!(e.store().balance().total, 990.);
+
+    let (mut e, a, _) = started();
+    seed(&mut e, &a);
+    let drained: Vec<_> = e.drain_actions().collect();
+    let (now, a, _) = next_cycle(&mut e, drained);
+    let id = request(&a, "currency=USDC").id;
+    response(&mut e, now, id, 200, NO_WALLET);
+    assert!(e.store().position("ETHUSDC:long").is_some());
     assert_eq!(e.store().balance().total, 1090.);
 }
 
