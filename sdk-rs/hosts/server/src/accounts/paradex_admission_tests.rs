@@ -125,3 +125,66 @@ async fn paradex_attach_refuses_a_resident_of_another_account() {
         })
         .await;
 }
+
+#[tokio::test]
+async fn paradex_join_with_no_stark_binding_is_refused() {
+    use safe_cex_engine::signing::{Identities, KeyRef};
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for bound in [true, false] {
+                let registry = registry();
+                let init = cosigned("0x123");
+                let resident = testing::trading_account(&registry, "alice", &init);
+                let mut scalar = vec![0; 32];
+                scalar[31] = 7;
+                let mut local = safe_cex_crypto::signer::LocalSigner::new();
+                let credential = KeyRef("resident/credential".into());
+                let signing = KeyRef("resident/signing".into());
+                local.insert(credential.clone(), b"synthetic-public-identity".to_vec());
+                local
+                    .insert_declared(signing.clone(), scalar, Family::Stark.algorithm())
+                    .unwrap();
+                let primary = bound
+                    .then(|| safe_cex_engine::signing::Identity::new(credential, Some(signing)));
+                resident
+                    .signing
+                    .set_test_resident(ResidentCopy::test_provider_with_identities(
+                        Arc::new(local),
+                        Identities {
+                            primary,
+                            secondary: None,
+                        },
+                    ));
+                assert!(resident.delegated().is_some());
+                let permit = registry
+                    .probe_permit("alice", &init)
+                    .unwrap()
+                    .verified_fixture(7);
+                if bound {
+                    assert_eq!(permit.check_resident_public(&resident), Ok(()));
+                    resident.handle.dispose();
+                    continue;
+                }
+                let refusal = registry
+                    .obtain_probed_join(
+                        "alice",
+                        &init,
+                        7,
+                        Some(("synthetic-token".into(), now_ms() + 60_000)),
+                        Arc::new(|_| true),
+                        None,
+                        permit,
+                    )
+                    .await
+                    .err()
+                    .expect("a missing binding must be refused");
+                assert_eq!(
+                    refusal.transition,
+                    Some(crate::envelope::ModeTransitionRefusal::Unavailable)
+                );
+                assert!(!registry.holds(&resident, 7));
+                resident.handle.dispose();
+            }
+        })
+        .await;
+}
