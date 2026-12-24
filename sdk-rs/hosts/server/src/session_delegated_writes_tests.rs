@@ -79,12 +79,20 @@ impl Tape {
             .unwrap();
     }
     fn finish_unknown(&self) {
+        self.finish(json!({}));
+    }
+    #[cfg(feature = "delegated-order-frames")]
+    fn finish_placed(&self) {
+        let link = self.client_order_ids.lock().unwrap().last().cloned();
+        self.finish(json!({"list":[
+            {"orderId":"native-one","orderLinkId":link,"symbol":"BTCUSDT"}
+        ]}));
+    }
+    fn finish(&self, result: Value) {
         for (id, events) in self.waiting.lock().unwrap().drain(..) {
-            answer(
-                &events,
-                id,
-                json!({"retCode":0,"retMsg":"OK","result":{}}).to_string(),
-            );
+            let reply = json!({"retCode":0,"retMsg":"OK","result":result,
+                "retExtInfo":{"list":[{"code":0,"msg":"OK"}]}});
+            answer(&events, id, reply.to_string());
         }
     }
 }
