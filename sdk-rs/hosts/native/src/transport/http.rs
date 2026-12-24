@@ -726,7 +726,7 @@ fn is_proxy_auth_refusal(body: &str) -> bool {
 }
 
 /// The edge's exact answers, given before it forwards anything. They stand in for its
-/// `x-ts-edge-refusal` mark until every edge sends that.
+/// `x-ts-edge-refusal` mark: TEAL-1120, remove once every proxy sends the header.
 fn edge_refused(status: u16, body: &str) -> bool {
     matches!(
         (status, body),
@@ -1431,6 +1431,53 @@ mod tests {
     async fn a_venues_own_401_or_403_through_the_proxy_reaches_the_engine_unchanged() {
         for status in ["401 Unauthorized", "403 Forbidden"] {
             venue_refusal_passes_through(status).await;
+        }
+    }
+
+    /// Only an authorized route's 401 or 403 can be a refusal of our login.
+    #[tokio::test]
+    async fn an_answer_that_cannot_refuse_our_login_reaches_the_engine_unchanged() {
+        for (authorize, status, body) in [
+            (false, "401 Unauthorized", "Authorization header is missing"),
+            (false, "403 Forbidden", "Invalid JWT"),
+            (
+                false,
+                "403 Forbidden\r\nX-Ts-Edge-Refusal: 1",
+                "Invalid JWT",
+            ),
+            (true, "200 OK\r\nX-Ts-Edge-Refusal: 1", "{}"),
+            (true, "403 Forbidden\r\nX-Ts-Edge-Refusal: 0", "{}"),
+        ] {
+            let (url, _server) = answer_once(status, body).await;
+            let transport = NetworkTransport::with_routing(
+                RoutingPlan {
+                    http: HttpRoute {
+                        authorize,
+                        ..HttpRoute::default()
+                    },
+                    ..RoutingPlan::default()
+                },
+                Arc::new(|| Box::pin(async { Ok("edge-token".to_owned()) })),
+            );
+            let packet = request(&url);
+            let prepared = transport
+                .prepare_http(packet.clone(), RoutingIntent::Primary)
+                .await
+                .unwrap();
+            let (events, mut inbox) = mpsc::unbounded_channel();
+            let _task = prepared.bind(packet).unwrap().dispatch(events);
+            let mut answer = Vec::new();
+            loop {
+                match inbox.recv().await.unwrap() {
+                    HostEvent::HttpStart { status: seen, .. } => {
+                        assert_eq!(seen.to_string(), status[..3])
+                    }
+                    HostEvent::HttpChunk(_, chunk) => answer.extend(chunk),
+                    HostEvent::HttpEnd(_) => break,
+                    other => panic!("{authorize} {status}: {other:?}"),
+                }
+            }
+            assert_eq!(answer, body.as_bytes(), "{authorize} {status}");
         }
     }
 

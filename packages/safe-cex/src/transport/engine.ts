@@ -535,8 +535,8 @@ const readBody = async (body: HttpResponse['body']): Promise<Uint8Array> => {
 };
 
 const PROXY_AUTHORIZATION_MISSING = 'Tealstreet proxy authorization missing';
-// The edge marks its own refusal, given before it forwards anything. Until every edge
-// sends the mark, its exact status and text count as well.
+// The edge marks its own refusal, given before it forwards anything. Its exact status and
+// text count as well for now: TEAL-1120, remove once every proxy sends the header.
 const EDGE_REFUSAL_MARK = /^x-ts-edge-refusal: *1\r?$/im;
 const EDGE_REFUSALS: Readonly<Record<number, string>> = {
   401: 'Authorization header is missing',

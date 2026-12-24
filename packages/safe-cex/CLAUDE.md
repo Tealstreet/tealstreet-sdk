@@ -2558,7 +2558,7 @@ Is requiresCors true?
   token refresh, never as a 401/403: venues classify those as a refused key
   (`auth.rejected`). The edge checks the login before it forwards, so its own refusal
   means nothing was sent: its `x-ts-edge-refusal: 1` header, or its exact status and body pair
-  (`EDGE_REFUSALS`, native `edge_refused`) until every edge sends the header. A write settles
+  (`EDGE_REFUSALS`, native `edge_refused`; TEAL-1120, remove once every proxy sends the header). A write settles
   `notSent` with cause `PROXY_AUTHORIZATION` through `httpProxyRefused`, is never resent, and
   stops a chaser. An unmarked mismatched pair, an engine without that export, or a grouped write stays
   `unknown`. Any other 401/403 body, and every direct route, stays the venue's. The engine transport reports either failure once per
