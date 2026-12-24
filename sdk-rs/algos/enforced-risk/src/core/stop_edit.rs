@@ -101,7 +101,7 @@ fn risk_refusal(reason: StopEditRefusal, entries: Option<&[UnknownBracketEntry]>
         StopEditRefusal::BeyondLastStop => Refusal::BeyondLastStop,
         _ => unreachable!("stop-specific refusals have their own message"),
     };
-    refusal_message(risk, entries)
+    refusal_message(risk, entries, false)
 }
 
 fn refuse_edit(
@@ -1941,16 +1941,21 @@ pub fn decide_stop_edit(
             refuse.message_info = Some(MessageInfo::StopEditUnbounded(StopEditUnboundedParams {
                 refusal: refuse.message_info.take().map(Box::new),
                 entries: warning.entries.clone(),
+                auto_stop: book.auto_stop_loss.then_some(Literal),
             }));
             refuse.warning = Some(warning);
         }
-        StopEditDecision::Allow(allow) => merge_warning(&mut allow.warning, warning),
-        StopEditDecision::Snap(snap) => merge_warning(&mut snap.warning, warning),
+        StopEditDecision::Allow(allow) => {
+            merge_warning(&mut allow.warning, warning, book.auto_stop_loss)
+        }
+        StopEditDecision::Snap(snap) => {
+            merge_warning(&mut snap.warning, warning, book.auto_stop_loss)
+        }
     }
     decision
 }
 
-fn merge_warning(current: &mut Option<Warning>, warning: Warning) {
+fn merge_warning(current: &mut Option<Warning>, warning: Warning, auto_stop_loss: bool) {
     let Some(prior) = current.take() else {
         *current = Some(warning);
         return;
@@ -1977,6 +1982,7 @@ fn merge_warning(current: &mut Option<Warning>, warning: Warning) {
             entries: warning.entries,
             preceding: prior.message_info.map(Box::new),
             cancellable: None,
+            auto_stop: auto_stop_loss.then_some(Literal),
         })),
         entries,
     });

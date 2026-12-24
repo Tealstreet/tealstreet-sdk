@@ -76,7 +76,11 @@ enum Call {
         guard: Box<PartialStopGuard>,
     },
     /// Clears an attached TP/SL, a field of its parent, by amending the field to 0.
-    ClearAttachedLeg,
+    ClearAttachedLeg {
+        symbol: String,
+        parent: String,
+        stop_loss: bool,
+    },
     Cancel {
         ids: Vec<String>,
     },
@@ -1431,7 +1435,9 @@ impl BybitLinear {
         amount: Option<f64>,
     ) -> Result<Job, VenueError> {
         if order.status != OrderStatus::Open {
-            return Err("Only an open Partial position stop can be amended".into());
+            return Err(safe_cex_engine::protective_amend::refused(Some(
+                "Only an open Partial position stop can be amended".into(),
+            )));
         }
         let native_price_only = price.is_some() && amount.is_none();
         if price.is_some_and(|value| !value.is_finite() || value <= 0.0)
@@ -1793,11 +1799,8 @@ impl BybitLinear {
             if real.iter().any(|order| order.id == parent) {
                 continue;
             }
-            let field = if leg.id.ends_with(STOP_LOSS_SUFFIX) {
-                "stopLoss"
-            } else {
-                "takeProfit"
-            };
+            let stop_loss = leg.id.ends_with(STOP_LOSS_SUFFIX);
+            let field = if stop_loss { "stopLoss" } else { "takeProfit" };
             job.steps.push_back(Step {
                 delay_ms: 0.0,
                 requests: vec![Planned {
@@ -1809,7 +1812,11 @@ impl BybitLinear {
                         .str("orderId", parent)
                         .str(field, "0")
                         .finish(),
-                    call: Call::ClearAttachedLeg,
+                    call: Call::ClearAttachedLeg {
+                        symbol: leg.symbol.clone(),
+                        parent: parent.to_owned(),
+                        stop_loss,
+                    },
                 }],
             });
         }

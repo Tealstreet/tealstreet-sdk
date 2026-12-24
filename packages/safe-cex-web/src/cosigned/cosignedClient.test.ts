@@ -84,8 +84,8 @@ const add = (over: object = {}) =>
     ...over,
   });
 const instanceId = () => latest().of('init')[0].instanceId as string;
-const snapshot = (seq = 1) =>
-  latest().receive('msg', { op: 'frame', accountName: 'Main', seq, snapshot: true, data: frameData });
+const snapshot = (over: object = {}) =>
+  latest().receive('msg', { op: 'frame', accountName: 'Main', seq: 1, snapshot: true, data: frameData, ...over });
 
 async function connected() {
   await flush();
@@ -134,8 +134,22 @@ describe('attaching an account', () => {
     expect(JSON.stringify(latest().sent)).not.toContain(SECRET);
   });
 
+  it('sends the Hyperliquid agent address it derives, never one it is given, and never the secret', async () => {
+    await flush();
+    latest().open();
+    const secret = `${'0'.repeat(63)}1`;
+    const applicationId = `0x${'2'.repeat(40)}`;
+    const options = { key: `0x${'1'.repeat(40)}`, secret, applicationId, hyperliquidSignerAddress: 'stale' };
+    await add({ exchangeName: 'hyperliquid', options });
+    expect(latest().of('init')).toMatchObject([
+      { key: options.key, applicationId, hyperliquidSignerAddress: '0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf' },
+    ]);
+    expect(JSON.stringify(latest().sent)).not.toContain(secret);
+  });
+
   it.each([
     ['a venue that cannot sign COSIGNED', { exchangeName: 'paradex' }],
+    ['a Hyperliquid account with no trading wallet', { exchangeName: 'hyperliquid' }],
     ['a DELEGATED account', { options: { key: 'k', secret: SECRET, signingMode: 'delegated' } }],
     ['an account without its secret', { options: { key: 'k' } }],
   ])('refuses %s before building or sending anything', async (_, over) => {
@@ -211,6 +225,16 @@ describe('answering the server', () => {
     });
   });
 
+  it('refuses a request that names no account at once, and says so to the page once', async () => {
+    await connected();
+    await add({ accountName: 'Other' });
+    ask('http', { accountName: undefined, instanceId: undefined });
+    await flush();
+    expect(latest().of('sign-res')).toMatchObject([{ id: 'r1', reason: 'no_account' }]);
+    expect(onSignIssue).toHaveBeenCalledExactlyOnceWith({ reason: 'no_account', kind: 'http' });
+    expect(engine.signHttpRequest).not.toHaveBeenCalled();
+  });
+
   it('ignores frames for an earlier registration', async () => {
     await connected();
     latest().receive('msg', {
@@ -244,6 +268,114 @@ describe('reconnecting', () => {
     expect(latest().of('resume')).toEqual([{ resumeProof: 'p1' }]);
     expect(instanceId()).toBe(first);
     expect(createExchange).toHaveBeenCalledOnce();
+  });
+
+  describe('an account removed while disconnected', () => {
+    const wire = () => latest().sent.map(({ t, d }) => (d.accountName ? `${t}:${d.accountName}` : t));
+
+    it('is stopped on the server first thing after the reconnect, even when it was the last one', async () => {
+      const account = await connected();
+      session(1);
+      latest().close(1006);
+      account.dispose();
+      await redial();
+      expect(wire()).toEqual(['resume', 'dispose:Main']);
+    });
+
+    it('goes alone when others stay', async () => {
+      const account = await connected();
+      await add({ accountName: 'Other' });
+      session(1);
+      latest().close(1006);
+      account.dispose();
+      await redial();
+      expect(wire()).toEqual(['resume', 'dispose:Main', 'init:Other']);
+    });
+
+    it('is stopped before its re-added registration starts, and only once', async () => {
+      const account = await connected();
+      session(1);
+      const removed = instanceId();
+      latest().close(1006);
+      account.dispose();
+      const again = await add();
+      await redial();
+      expect(wire()).toEqual(['resume', 'dispose:Main', 'init:Main']);
+      expect(instanceId()).not.toBe(removed);
+
+      // Its first snapshot shows the server has moved on: a later blip must not stop it.
+      session(2);
+      snapshot({ instanceId: instanceId() });
+      await again.ready;
+      latest().close(1006);
+      await redial();
+      expect(wire()).toEqual(['resume', 'init:Main']);
+    });
+
+    it('stays removed until a ping sent after it is answered', async () => {
+      const account = await connected();
+      session(1);
+      await vi.advanceTimersByTimeAsync(5_000);
+      account.dispose();
+      latest().receive('pong', { accounts: ['Main'] });
+      latest().close(1006);
+      await redial();
+      expect(wire()).toEqual(['resume', 'dispose:Main']);
+      session(2);
+      await vi.advanceTimersByTimeAsync(5_000);
+      latest().receive('pong', { accounts: [] });
+      latest().close(1006);
+      await redial();
+      expect(wire()).toEqual(['resume']);
+    });
+
+    it('is not asked for again when its session was released', async () => {
+      const account = await connected();
+      session(1);
+      latest().close(4100);
+      account.dispose();
+      await redial();
+      expect(wire()).toEqual([]);
+    });
+
+    it('never passes what is left of it to its re-added registration', async () => {
+      const account = await connected();
+      session(1);
+      latest().close(1006);
+      account.dispose();
+      const again = await add();
+      const onError = vi.fn();
+      again.exchange.on('error', onError);
+      await redial();
+      const refused = ['Account is not admitted on this connection', { sessionRefused: true, reason: 'not-admitted' }];
+      // The resumed session answers for the old registration until it reads the dispose.
+      snapshot();
+      latest().receive('msg', { op: 'error', accountName: 'Main', data: refused });
+      expect(engine.ingestSourceFrame).not.toHaveBeenCalled();
+      expect(onError).not.toHaveBeenCalled();
+      snapshot({ instanceId: instanceId() });
+      latest().receive('msg', { op: 'error', accountName: 'Main', data: ['later'] });
+      expect(engine.ingestSourceFrame).toHaveBeenCalledOnce();
+      expect(onError).toHaveBeenCalledExactlyOnceWith('later');
+    });
+  });
+
+  it('answers only stamped sign requests while a removal is owed', async () => {
+    const account = await connected();
+    session(1);
+    latest().close(1006);
+    account.dispose();
+    await add();
+    await redial();
+    const ask = (id: string, over: object = {}) =>
+      latest().receive('sign-req', { id, type: 'http', accountName: 'Main', ...over });
+    ask('old');
+    await flush();
+    expect(engine.signHttpRequest).not.toHaveBeenCalled();
+    expect(latest().of('sign-res')).toMatchObject([{ id: 'old', reason: 'no_account' }]);
+    ask('new', { instanceId: instanceId() });
+    await flush();
+    expect(latest().of('sign-res')).toMatchObject([{ id: 'old' }, { id: 'new', headers: { sign: 'ok' } }]);
   });
 
   it('starts a new session after a draining close', async () => {

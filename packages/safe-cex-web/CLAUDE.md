@@ -20,11 +20,46 @@ Usage is in [`README.md`](README.md).
 - An answer goes only to the connection, registration and request copy that asked. Call
   `connectionChanged()` on every open and close. Admission proofs have their own single-use route
   and never fall back to ordinary signing.
+- A plain page sets the responder's `isPage`: it signs for every account it holds, so a request that
+  names no account or an unknown kind is refused at once, touching no request that shares its id. A
+  worker host forwards those instead.
+- Only a registered account signs. Signing state left without its registration is refused.
 - `registerSigningExchange` makes the engine that sends manual orders also answer the server, so
   one engine issues every nonce. `registerSigningAccount` builds a separate engine from options.
 - A host's own admission rule goes through `registerSigningAccount`'s `admit`: it runs after the
   previous credentials are dropped, so a refusal never leaves an old key signing.
 - `buildHostedInitPayload` is an allowlist. The secret never leaves the page, and
   `refusesCosignedInit` is asked before anything is sent because an init carries the API key.
+- A removed account's `dispose` is owed until the server is known to have read it (a later pong, or
+  the re-added account's own snapshot). It goes again on each resume, before any `init`. Never close
+  the socket instead: that parks the account, and its algos, for 60 seconds. `owedRemovals.ts` keeps
+  this for every host; pass its `has` to the responder as `removalOwed`, and drop frames for an owed
+  name that carry no `instanceId`.
 - On a resumed socket the `resume` proof is the first frame. A `4100` close released the session,
   so the next connection starts a new one.
+- A Hyperliquid account needs `applicationId`, the wallet holding the funds. With only the API wallet
+  the join succeeds and orders go out, but the balance, orders and positions never arrive.
+
+## The npm package (`npm/`)
+
+`npm/` packs the COSIGNED client for apps outside this repo. It holds packaging only: client changes
+go in `src/cosigned/`. It sits inside this package because Copybara carries listed package
+directories, and a new `packages/*` one would be outside the slice.
+
+```bash
+GH_TOKEN=$(gh auth token) node npm/build.mjs [--newest-wasm]  # dist/*.tgz, with its file list
+node --import tsx npm/test-consumer.mts [--chrome <path>]     # installs it outside the repo
+```
+
+- **Released wasm, never a local build.** The build takes the `rust-beta-wasm-*` release whose inputs
+  match this checkout and verifies each file against its pin. `--newest-wasm` is for tests only.
+- **Adding a venue:** add its wasm family to `VENUES` in `npm/build.mjs`, a row to the README's venue
+  table, and a live test. Each is its own import, so an app's build holds only the venues it uses;
+  every packaged venue is still downloaded by `npm install`.
+- **Node built-ins are empty stubs**, which Hyperliquid never reaches. Check a new venue's signing in
+  a real browser: neither the type check nor the build notices a stub that is called.
+- `check-pack.mjs` refuses unexpected files, source maps, credentials, private hosts and any
+  dependency.
+- **`"private": true` stays in `npm/package.json`,** and the pack check requires it. Publishing, the
+  name and the licence are Sam's call; the release step is in `README.md`, and there is no publish job.
+  When it is approved, follow the tag release in `packages/exchange-mcp/CLAUDE.md`.
