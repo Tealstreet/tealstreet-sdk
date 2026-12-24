@@ -13,6 +13,23 @@ export type PercentScope = 'position' | 'balance';
 /** The modifiers `buy` / `sell` take. Matched exactly: a case variant is never one. */
 export const BUY_SELL_MODIFIERS = ['reduce', 'po', 'best', 'at', 'stop', 'tp'] as const;
 
+const PRICED_BUY_SELL_MODIFIERS: ReadonlySet<string> = new Set(['at', 'stop', 'tp']);
+
+/**
+ * Where a size-first buy/sell may name its market, nearest the end first: any slot after
+ * the size that is not a modifier or the price after `at`, `stop` or `tp`. Both the CLI and
+ * the trigger classifier pick the first of these that is a market, so `buy $100 X at 5` and
+ * `buy $100 at 5 X` place the same order.
+ */
+export function buySellSymbolSlots(args: readonly string[]): number[] {
+  const modifiers: ReadonlySet<string> = new Set(BUY_SELL_MODIFIERS);
+  const slots: number[] = [];
+  for (let i = args.length - 1; i >= 2; i--) {
+    if (!modifiers.has(args[i]) && !PRICED_BUY_SELL_MODIFIERS.has(args[i - 1])) slots.push(i);
+  }
+  return slots;
+}
+
 /** A `close` selector: one side of a symbol, or a sweep of every matching position. */
 export type CloseSelector =
   { kind: 'side'; side: 'long' | 'short' } | { kind: 'global'; target: 'all' | 'longs' | 'shorts' };
@@ -49,8 +66,10 @@ export type OrderSize =
       defaultScope: PercentScope;
     };
 
-export type OrderSizeParse =
-  { ok: true; size: OrderSize } | { ok: false; reason: 'invalidSize' | 'invalidPercentage'; message: string };
+/** `plainSize` is a bare number, which a typo like `buy 100` would be: no command takes one. */
+export type OrderSizeRefusal = 'invalidSize' | 'invalidPercentage' | 'plainSize';
+
+export type OrderSizeParse = { ok: true; size: OrderSize } | { ok: false; reason: OrderSizeRefusal };
 
 const USD_PREFIX_RE = /^\$\d+(\.\d+)?$/;
 const USD_SUFFIX_RE = /^\d+(\.\d+)?\$$/;
@@ -95,6 +114,7 @@ export function looksLikeNonSymbolToken(token: string): boolean {
  * Parse a size token: `$1000` / `1000$` (USD notional) and, when
  * `allowPercent`, `50%` / `50%bal` / `50%pos`. A bare `%` takes
  * `defaultPercentScope`: entry commands pass `'balance'`, exits `'position'`.
+ * Nothing is converted, and a refusal is a reason the host words.
  */
 export function parseOrderSize(
   size: string,
@@ -113,18 +133,14 @@ export function parseOrderSize(
     }
     const percent = parseFloat(digits);
     if (!Number.isFinite(percent) || percent <= 0) {
-      return { ok: false, reason: 'invalidPercentage', message: `Invalid percentage: ${size}` };
+      return { ok: false, reason: 'invalidPercentage' };
     }
     return { ok: true, size: { kind: 'percent', percent, scope, defaultScope: defaultPercentScope } };
   }
   const usd = isUsdSizeToken(trimmed) ? usdSizeAmount(trimmed) : undefined;
   // A digit run too long for a double reads as Infinity: refuse it rather than size an order with it.
   if (usd !== undefined && Number.isFinite(usd)) return { ok: true, size: { kind: 'usd', usd } };
-  return {
-    ok: false,
-    reason: 'invalidSize',
-    message: `Invalid size "${size}". Use $1000, 1000$, or NN% (or NN%bal / NN%pos).`,
-  };
+  return { ok: false, reason: /^\d+(?:\.\d+)?$/.test(trimmed) ? 'plainSize' : 'invalidSize' };
 }
 
 /** A price operand: `100`, `100.5`, `$100`, `+100`, `-50`, `5%`, `-0.1%`. */
