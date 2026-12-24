@@ -21,7 +21,12 @@ type Built = { params: Record<string, unknown> };
 
 /** Runs a command; on Derive its order goes through the Derive order builder, which throws on a refusal. */
 const run = async (command: StopCommand | BreakevenCommand, raw: string, side = PositionSide.Long, name = 'derive') => {
+  const isLong = side === PositionSide.Long;
   const store = {
+    // the exchange's own list, read after each order
+    hasOrdersReadCover: () => true,
+    // Derive never proves its position list complete
+    loaded: { positions: true },
     markets: [market],
     tickers: [{ symbol: 'ETHUSDC', last: 3000, mark: 3000, index: 3000 }],
     orders: [
@@ -30,7 +35,9 @@ const run = async (command: StopCommand | BreakevenCommand, raw: string, side = 
         symbol: 'ETHUSDC',
         status: OrderStatus.Open,
         type: OrderType.StopLoss,
-        side: side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy,
+        side: isLong ? OrderSide.Sell : OrderSide.Buy,
+        price: isLong ? 2700 : 3300,
+        amount: 0.5,
       },
     ],
     positions: [{ symbol: 'ETHUSDC', side, entryPrice: 2900, contracts: 0.5, positionMode: PositionMode.OneWay }],
@@ -44,7 +51,14 @@ const run = async (command: StopCommand | BreakevenCommand, raw: string, side = 
   const sent: Record<string, unknown>[] = [];
   const placeOrder = vi.fn(async (order: PlaceOrderOpts) => {
     sent.push(name === 'derive' ? trading.build(market, order, new Set()).params : { ...order });
+    store.orders = [...store.orders, { ...order, id: 'new', status: OrderStatus.Open } as (typeof store.orders)[0]];
     return ['new'];
+  });
+  const cancelOrders = vi.fn(async (orders: { id: string }[]) => {
+    store.orders = store.orders.filter(({ id }) => !orders.some((order) => order.id === id));
+  });
+  const updateOrder = vi.fn(async () => {
+    throw new Error('Derive amends only open limit orders');
   });
   const printSuccess = vi.fn();
   const args = raw.split(' ');
@@ -53,10 +67,18 @@ const run = async (command: StopCommand | BreakevenCommand, raw: string, side = 
     args: { _: args },
     symbol: 'ETHUSDC',
     accountName: 'a',
-    exchange: { name, store, placeOrder, cancelOrders: vi.fn(async () => undefined) } as unknown as ExchangeLike,
+    exchange: {
+      name,
+      store,
+      placeOrder,
+      cancelOrders,
+      // Derive edits limit orders only; the whole-stop venues are covered in BreakevenCommand.test.ts
+      ...(name === 'derive' ? { updateOrder } : {}),
+      requestOrdersRead: vi.fn(async () => 'read'),
+    } as unknown as ExchangeLike,
     adapter: { print: vi.fn(), printInfo: vi.fn(), printError: vi.fn(), printSuccess },
   } as unknown as CommandContext);
-  return { sent, result, said: JSON.stringify(printSuccess.mock.calls) };
+  return { sent, result, said: JSON.stringify(printSuccess.mock.calls), left: store.orders.map(({ id }) => id) };
 };
 
 describe('Derive stops from the CLI (TEAL-1145)', () => {
@@ -73,6 +95,7 @@ describe('Derive stops from the CLI (TEAL-1145)', () => {
     expect(sent[0]).toMatchObject({ ...stop, ...expected, amount: '0.5' });
     expect(sent[0]).not.toHaveProperty('time_in_force');
     expect(said).toContain('It covers the 0.5 you hold now');
+    expect(said.includes('take profit order, not a stop')).toBe(expected.trigger_type === 'takeprofit');
   });
 
   it('keeps a size the trader named', async () => {
@@ -82,9 +105,10 @@ describe('Derive stops from the CLI (TEAL-1145)', () => {
   });
 
   it('`be` moves the stop to break-even at the position size', async () => {
-    const { sent, result, said } = await run(new BreakevenCommand(), 'be');
+    const { sent, result, said, left } = await run(new BreakevenCommand(), 'be');
     expect(result.success).toBe(true);
     expect(sent[0]).toMatchObject({ ...stop, amount: '0.5', trigger_type: 'stoploss', trigger_price: '2900' });
+    expect(left).toEqual(['new']);
     expect(said).toContain('It covers the 0.5 you hold now');
   });
 

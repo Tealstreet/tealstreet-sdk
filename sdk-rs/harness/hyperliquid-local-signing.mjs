@@ -45,6 +45,8 @@ export async function checkHyperliquidLocalSigning(WasmEngine, spot) {
         case 'userAbstraction': return 'disabled';
         case 'userFees': return { userCrossRate: '0.00045', userAddRate: '0.00015' };
         case 'maxBuilderFee': return '30';
+        // Already referred, so the engine sends no setReferrer and the write table stays orders only.
+        case 'referral': return { referredBy: { referrer: '0xb2f44d7297312f52e599591b0038d702d3248c3e', code: 'TEALSTREET' } };
         case 'frontendOpenOrders': return [];
         case 'clearinghouseState': return { assetPositions: [], time: now, marginSummary: { accountValue: '100', totalMarginUsed: '0' } };
         case 'spotClearinghouseState': return { balances: [{ coin: 'USDC', total: '100', hold: '0' }], tokenToAvailableAfterMaintenance: [[0, '100']] };

@@ -4,7 +4,7 @@ import { CommandCategory, type CommandContext, type CommandResult } from '../Com
 import { releaseUnsentCliOrders } from '../../order/enforcedRisk/gate';
 import { prepareCliOrders } from '../../order/prepareCliOrder';
 import { BUY_SELL_MODIFIERS, buySellSymbolSlots } from '../../order/orderTokens';
-import { OrderSide, OrderTimeInForce, OrderType, PlaceOrderOpts, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderTimeInForce, OrderType, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 
 /** The Rust engine's `REDUCE_ONLY_LEGS_REFUSAL` (sdk-rs/engine/src/model.rs), word for word. */
 export const REDUCE_ONLY_LEGS_REFUSAL =
@@ -361,7 +361,7 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
     const exchange = ctx.exchange;
     if (!exchange) throw new Error('Not connected to exchange');
     if (typeof exchange.placeOrder !== 'function') throw new Error('Exchange does not support placing orders');
-    const prepared = prepareCliOrders(exchange, orders);
+    const prepared = prepareCliOrders(exchange, orders, this.cutNotice(ctx));
     // read after preparing: enforced risk mode wraps the method to settle what its gate admitted
     const placeOrder = exchange.placeOrder;
     const notionals = new Map<PlaceOrderOpts, number>();
@@ -427,17 +427,12 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
     reduceOnly = false,
     price?: number,
   ): number {
-    // A reduce-only order closes the OPPOSITE side — a buy reduces a
-    // short, a sell reduces a long. Pass that PositionSide so a bare `%`
-    // sizes off the correct leg on hedged accounts (no-op on one-way
-    // accounts, which only have a single leg per symbol).
-    const reduceSide = reduceOnly ? (this.side === OrderSide.Buy ? PositionSide.Short : PositionSide.Long) : undefined;
     const amount = this.parseSizeAndConvertIfUsd(
       exchange,
       symbol,
       size,
       true,
-      reduceSide,
+      this.sizingSide(exchange, symbol, this.side, reduceOnly),
       reduceOnly ? 'position' : 'balance',
       price,
     );

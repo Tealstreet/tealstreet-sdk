@@ -85,6 +85,8 @@ Source: `packages/cli-core/src/commands/trading/BuyCommand.ts`, `SellCommand.ts`
 ### `stop`
 
 Reduce-only stop loss or take-profit. Decided by trigger price vs mark.
+A trigger on the profit side of the market is a take profit, not a stop, and the
+command says so: on a long, `stop 1%` prints `Placing a take profit order, not a stop`.
 
 `at` is optional — `stop 18500` and `stop at 18500` do the same thing.
 
@@ -142,20 +144,52 @@ little in. On a SHORT the profitable side is DOWN, so the same buffer is
 `be $entry -3%`; `be +3%` there widens the stop instead of tightening it. A bare
 `be -3%` is [refused for now](./sizing-and-prices.md#negative-offsets).
 
-**It cancels stop losses only — your take-profits are left alone.** Writing this
+**It replaces stop losses only — your take-profits are left alone.** Writing this
 by hand as `cancel stops; stop $entry` does not do the same thing: `cancel
 stops` means "everything that is not a limit or a market", which includes every
-rung of a TP ladder.
+rung of a TP ladder. It also leaves you without a stop if the new one is refused.
 
-**If cancelling an old stop fails, `be` still tries to place the new one.** It then
-reports an error that says whether the new stop was placed and which old stops
-are still listed as open, so check those before running it again.
+**On accounts the CLI trades itself, `be` never cancels your old stop first.** The rest of
+this section describes those accounts. On accounts our servers run (Hosted), `be` still
+cancels the old stop first, so you can be left without a stop if the new one is refused or
+if you are underwater. Check your stop after `be` there.
 
-**If you are underwater, `be` warns you.** Break-even on a losing position sits
-on the far side of the market, so the order becomes a reduce-only take-profit
-rather than a stop — and the stop it replaced has already been cancelled. The
-command says so plainly when that happens; it does not report "Stop moved" and
-leave you to find out.
+A stop that covers the whole position is edited. `be` places the new stop first and then
+removes the old ones when:
+
+- you only have smaller stops;
+- your stop has a limit price; or
+- you trade on BingX, where an edit can lose the stop, or on Derive, which can't edit one.
+
+On Derive the stop covers the size you hold now. If you add to the position, run `be` again.
+If the position closes while `be` runs there, `be` can't confirm that and exits 1.
+
+It removes them only once the exchange's own open orders show the new stop, and only
+then says "Stop moved". `be` exits 1, and names the stops it knows of, when:
+
+- **The new stop is refused.** Your old stop stays.
+- **An edit fails halfway.** Many exchanges edit a stop by cancelling and placing it
+  again. If the old stop can't be put back, `be` says it may be gone. Check your
+  position right away.
+- **The new stop isn't confirmed within about 10 seconds.** Your old stops stay, so you may
+  have both the old and new stop open. `be` counts only a stop it can tell is its own,
+  not a similar one attached to an entry that hasn't filled.
+- **The CLI can't confirm it at all.** On Bitunix, KuCoin, MEXC and WOO, `be` can't prove
+  the new stop is listed, so it keeps your old stops. Check, then cancel them. With no old
+  stops to remove, it exits 0 and says "New stop accepted" instead of "Stop moved".
+
+OKX, Binance and Bitunix hold one whole-position stop. If yours has a limit price, they
+may refuse `be` every time. Replace it with a market stop by hand.
+
+A stop attached to an entry order that hasn't filled is left alone.
+
+**If you are underwater, `be` keeps your stop and adds a take profit.** Break-even on
+a losing position sits on the far side of the market, where an order can only be a
+take profit. `be` places that, leaves your stop where it is, and says which price it
+is at, or that you have no stop loss.
+
+Right after an entry, break-even is almost the market price, so many exchanges
+refuse the order. Run `be` again once the price has moved.
 
 **Fees are not included**, because a live position does not carry them — so
 this is break-even on price, and the round trip still costs you the taker fee.
@@ -203,6 +237,29 @@ Source: `TrailCommand.ts`.
 | `close all` / `allpos`     | Every open position                  |
 | `close 50%` / `close $100` | Partial close of focused             |
 | `close longs 50%`          | Partial close of every long globally |
+
+In the CLI on your own computer, a full close (`close 100%` included) reports
+success only once the exchange shows the position is gone. If part of it is still
+open, or that isn't confirmed yet, the command fails and says so. When your
+resting close orders reduce the size of a close, the command prints the reduced
+size.
+
+**When nothing is open, `close` says so and exits 0**: "No open position on X", or
+"No open positions" for the global variants. With several symbols, it closes the ones
+that are open and names the rest.
+
+**If a position might be missing from the list, `close` checks before it calls anything
+closed.** That is when the one you name isn't listed, when only one side is listed in hedge
+mode, and always for the global variants. It closes what is listed first (a partial close checks
+first), asks the exchange again where it can, and closes what that shows too. If the list
+can't be confirmed, `close` says a position may still be open and exits 1, even when it closed
+others. On Derive the list never counts as complete, so every full close there, and any close with
+nothing listed, ends this way.
+
+Plain `close` closes both legs in hedge mode.
+
+In the web terminal, `close` reports success when the exchange accepts the order.
+Check your positions to see that it filled.
 
 Global variants (`longs`, `shorts`, `all`, `allpos`) honor the
 [whitelist](./safety.md#whitelist). Source: `CloseCommand.ts`.

@@ -32,6 +32,7 @@ export type {
   InvokedFrom,
   Market,
   OpeningOrderSizing,
+  ReducedOrderCut,
   Order,
   OrderPartResult,
   OrderBook,

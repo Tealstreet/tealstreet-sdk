@@ -1,0 +1,51 @@
+import type { ExchangeLike, PositionList } from '../types';
+
+import { hasFreshPositionsRead } from './enforcedRisk/ledger';
+
+/** When a read still out is given up: Bitget holds one for up to 5 s after a fill. */
+export const READ_LIMIT_MS = 10_000;
+
+/** Undefined when `request` has not answered within `waitMs`: the engine lets a read take minutes. */
+export const answered = <T>(request: Promise<T>, waitMs: number): Promise<T | undefined> =>
+  new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve(undefined), Math.max(0, waitMs));
+    void request.then(resolve, reject).finally(() => clearTimeout(timer));
+  });
+
+export const positionsComplete = (exchange: ExchangeLike): boolean =>
+  exchange.store?.loaded?.positionsComplete === true;
+
+/**
+ * The positions the exchange has now, or undefined when nothing proves them: a store row can be missing for a moment,
+ * or not listed yet after a fill. Where the exchange can be asked, only a read issued now counts, and its rows are in
+ * the store afterwards. Elsewhere the store counts if the engine proved it `complete`.
+ */
+export const currentPositions = async (
+  exchange: ExchangeLike,
+  complete: boolean,
+  waitMs = READ_LIMIT_MS,
+): Promise<PositionList | undefined> => {
+  if (!hasFreshPositionsRead(exchange)) {
+    const open = exchange.store?.positions;
+    return complete && open ? { open, skipped: [] } : undefined;
+  }
+  try {
+    const read = await answered(exchange.readPositions!(), waitMs);
+    if (!Array.isArray(read?.open) || !Array.isArray(read.skipped)) return undefined;
+    exchange.syncAccountState?.();
+    return read;
+  } catch {
+    return undefined; // A failed read proves nothing.
+  }
+};
+
+/**
+ * Whether a position missing from the store is really closed. Without a fresh read it relies on the engine's flag as it
+ * was at this call. To learn what was open before an order, call it before sending, as a fill can clear the flag. To
+ * learn whether a listed position has gone since, call it once the row is gone. The returned function resolves with the
+ * symbols the current list leaves out, or undefined when nothing proves that list.
+ */
+export const provePositions = (exchange: ExchangeLike): (() => Promise<readonly string[] | undefined>) => {
+  const complete = positionsComplete(exchange);
+  return async () => (await currentPositions(exchange, complete))?.skipped;
+};

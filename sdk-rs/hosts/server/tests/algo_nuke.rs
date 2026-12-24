@@ -242,6 +242,7 @@ async fn run_nuke(
                 reason: "account disposed".into(),
                 server_stopped: None,
                 stopped: None,
+                signer_failed: false,
             })
             .unwrap();
     }
@@ -261,6 +262,7 @@ async fn run_nuke(
         reason: "account disposed".into(),
         server_stopped: None,
         stopped: None,
+        signer_failed: false,
     });
     let commands = commands.lock().unwrap().clone();
     (done, commands)

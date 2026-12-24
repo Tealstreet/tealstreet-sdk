@@ -5874,6 +5874,35 @@ This raise includes, from master `e0567c26253` at 3,178,415 B:
 | --- | ---: | ---: | ---: | ---: | --- |
 | bitget | 3203357 | 3200000 | 3214336 | 10979 | `83f1f85455fbbb67b896a01903d353f1a32d4e8330e475d23607412f7e43029c` |
 
+## 2026-12-24 — Exchange cancel events (#4659)
+
+The engine describes an order the exchange ended by itself, and Bitget raises it (TEAL-1190). The shared
+code takes four families over their caps, by 1,937 B (BloFin) to 8,659 B (Bitget).
+Measured by CI at `3db4f01c7f`: Rust SDK run 51629605623, `Rust / wasm family` jobs 159586184876 (`bitget`), 159586185229 (`blofin`), 159586185335 (`kucoinspot`), 159586185100 (`woo`).
+The web, Node and replay outputs are identical. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
+Other families and the combined cap are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3195347 | 3186688 | 3206144 | 10797 | `873bf55117cb281648e49d941f49dbc42778a95ae6aa1da588f23e67d057a525` |
+| blofin | 2450321 | 2448384 | 2460672 | 10351 | `bad5ad306e267cc8c80984c5acaa0e996741e1d329654ff27f37125e3d0879c9` |
+| kucoinspot | 2905107 | 2900992 | 2916352 | 11245 | `60f5562cb38db5e79316e824928fe23ecec573609b319ddbc689ba119a951d14` |
+| woo | 3174756 | 3170304 | 3185664 | 10908 | `00f1b2d75f54e9b5ef5c94d212debcb58ebb6fc5828324fe561da4db28d9a88b` |
+
+## 2026-12-24 — Exchange cancel events merged with master (#4659)
+
+With master `824de05676` merged into #4659 (TEAL-1190), three families are over their caps: Bitget by 45 B,
+Coinbase by 219 B and Bitunix by 2,012 B.
+Measured by CI at `aa218db02d`: Rust SDK run 51659444463, `Rust / wasm family` jobs 159685653540 (`bitget`), 159685653626 (`bitunix`), 159685653607 (`coinbase`).
+The web, Node and replay outputs are identical. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
+Other families and the combined cap are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3214381 | 3214336 | 3225600 | 11219 | `77b022a3c74e59ddf3aa159bc1ec01b709f86f8edd4b829708a8ba20c55fb274` |
+| bitunix | 2362332 | 2360320 | 2372608 | 10276 | `1fa836f9388eca632d07e86daa3473d5bfeb5b3eba5f7be5a3bad4c8939219bb` |
+| coinbase | 2634971 | 2634752 | 2646016 | 11045 | `e78a32e571cc9612b6ca0574b85eb1df67c4e1ab665423779abdc505459e9f8e` |
+
 ## 2026-12-24 — hosted break-even keeps the old stop (#4651)
 
 `be` waits for the exchange to list the new stop before the old one goes (TEAL-1179), which adds about 6 KB
@@ -5924,3 +5953,10 @@ rounds up to a KiB. Other families are unchanged.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | weex | [2320420](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51654515271/job/159669623438) | 2320384 | 2331648 | 11228 | `835f20538e9b66cc6d41f5d77218d799b26a0526f0dd2bf17da9ae6b923fe20f` |
+
+## 2026-12-24 — #4651 merged with master
+
+Master's #4659 raised Bitget, Bitunix, BloFin, Coinbase, KuCoin Spot and WOO on its own measurements. This merge
+takes the higher of master's cap and #4651's cap for each family: #4651's for BloFin, master's for the other five.
+Families only one side changed keep that side's cap. CI on this merge measures the combined sizes; a family that
+comes out over its cap is raised under rule 17.

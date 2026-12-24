@@ -1,7 +1,7 @@
 // Rule 5 (Sam, 2026-11-20): display pins move; outcome and no-resend assertions stay.
 //! Released writes cannot prove refusal from an ambiguous status or native rate code.
 mod support;
-use safe_cex_engine::model::{OrderType, PlaceOrderOpts};
+use safe_cex_engine::model::{OrderStatus, OrderType, PlaceOrderOpts};
 use safe_cex_engine::{Action, Command, Event, Method, Notice, Outcome, Response};
 use support::*;
 
@@ -573,4 +573,53 @@ fn native_10001_cancel_rows_with_refused_siblings_present_unknown_guidance() {
         },
     );
     assert_batch_unknown(&mut e, 110.0, 10001, true);
+}
+
+/// A bare `20007` for two orders does not say which one is gone.
+#[test]
+fn a_whole_answer_not_found_for_two_orders_stays_refused() {
+    let (mut e, socket) = startup();
+    for id in ["two", "three"] {
+        event(
+            &mut e,
+            socket,
+            &serde_json::json!({"ch":"order", "data":{
+                "event":"CREATE", "symbol":"BTCUSDT", "orderId":id,
+                "side":"Buy", "type":"LIMIT", "qty":"1", "price":"90", "dealAmount":"0",
+            }})
+            .to_string(),
+        );
+    }
+    e.handle(
+        100.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["two".into(), "three".into()],
+        }),
+    );
+    let writes = requests(&mut e);
+    assert_eq!(writes.len(), 1);
+    reply(
+        &mut e,
+        writes[0].id,
+        r#"{"code":20007,"msg":"Order not found"}"#,
+    );
+    let actions = safe_cex_engine::test_support::prepared_actions(&mut e, 110.0);
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 7, error }) => Some(error),
+            _ => None,
+        })
+        .expect("refused cancel");
+    assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.method != Method::Get)),
+        "nothing is sent again"
+    );
+    for id in ["two", "three"] {
+        assert_eq!(e.store().order(id).unwrap().status, OrderStatus::Open);
+    }
 }

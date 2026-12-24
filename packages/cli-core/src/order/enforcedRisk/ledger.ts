@@ -28,16 +28,13 @@ import {
  */
 
 /** The fresh reads the release loop needs; the Rust engine exchange implements both. */
-type ReadableExchange = ExchangeLike & {
+export type ReadableExchange = ExchangeLike & {
   refreshAccountOrders?: (symbols?: string[]) => Promise<void>;
-  readPositions?: () => Promise<unknown>;
-  capabilities?: { freshPositions?: boolean };
 };
 
 /** The venue can prove its positions with a read issued now (the engine refuses `readPositions` otherwise). */
 export const hasFreshPositionsRead = (exchange: ExchangeLike): boolean => {
-  const readable = exchange as ReadableExchange;
-  return typeof readable.readPositions === 'function' && readable.capabilities?.freshPositions === true;
+  return typeof exchange.readPositions === 'function' && exchange.capabilities?.freshPositions === true;
 };
 
 interface Flight {

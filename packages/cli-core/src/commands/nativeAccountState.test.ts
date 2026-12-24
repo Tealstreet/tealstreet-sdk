@@ -5,6 +5,7 @@ import type { CLIPlatformAdapter, ExchangeLike } from '../types';
 import { executeCommand } from './CommandExecutor';
 import { preprocessCommand } from '../preprocess/preprocess';
 import { MemoryPreprocessStore } from '../preprocess/memoryStore';
+import { fillCloses } from '../order/fillingExchange.fixtures';
 import { parseConditionText } from '../preprocess/conditions';
 
 function fixture() {
@@ -27,14 +28,15 @@ function fixture() {
       orders: [], positions: [],
     },
     emitter: { on: vi.fn(), off: vi.fn(), emit: vi.fn() },
-    placeOrder: vi.fn().mockResolvedValue(['accepted']),
     cancelOrders: vi.fn().mockResolvedValue(undefined),
     syncAccountState: vi.fn(() => {
-      exchange.store!.positions = [position];
+      // Native state holds the position until the close is sent.
+      exchange.store!.positions = vi.mocked(exchange.placeOrder!).mock.calls.length > 0 ? [] : [position];
       exchange.store!.orders = [order];
       exchange.store!.balance = { free: 123, used: 0, total: 123, upnl: 0 };
     }),
   };
+  fillCloses(exchange, ['accepted']);
   const adapter = {
     print: vi.fn(), printInfo: vi.fn(), printWarning: vi.fn(),
     printSuccess: vi.fn(), printError: vi.fn(),
@@ -48,7 +50,9 @@ describe('native state at CLI decision boundaries', () => {
     const { exchange, adapter } = fixture();
     const result = await executeCommand('close BTCUSDT', 'BTCUSDT', 'account', exchange, adapter);
     expect(result.success).toBe(true);
-    expect(exchange.syncAccountState).toHaveBeenCalledOnce();
+    expect(vi.mocked(exchange.syncAccountState!).mock.invocationCallOrder[0]).toBeLessThan(
+      vi.mocked(exchange.placeOrder!).mock.invocationCallOrder[0],
+    );
     expect(exchange.placeOrder).toHaveBeenCalledWith(expect.objectContaining({
       symbol: 'BTCUSDT', amount: 5, reduceOnly: true, side: OrderSide.Sell,
     }));

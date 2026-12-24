@@ -921,6 +921,7 @@ async fn an_unanswered_resident_write_lets_go_of_the_key_when_its_host_ends() {
                         reason: "test".into(),
                         stopped: None,
                         server_stopped: None,
+                        signer_failed: false,
                     })
                     .is_ok()
             );
@@ -991,6 +992,7 @@ async fn the_resident_auto_stop_ends_with_its_algo_host() {
                         reason: "test".into(),
                         stopped: None,
                         server_stopped: None,
+                        signer_failed: false,
                     }
                 };
                 assert!(algos.send(input).is_ok());

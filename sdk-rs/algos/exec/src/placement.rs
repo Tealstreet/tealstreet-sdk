@@ -357,9 +357,21 @@ fn clamp(order: &mut Value, store: &Value, market: &Value, ticker: &Value) {
     } else {
         1.
     };
-    let mut reduced = (n(order, "amount") * conversion).min(n(position, "contracts"));
+    let requested = n(order, "amount") * conversion;
+    let mut reduced = requested.min(n(position, "contracts"));
+    let lot = positive(n(&market["precision"], "amount"), 1e-8);
+    // Half a step absorbs float noise between the position and its rounded native size.
+    // Venues that fill a full market close whatever rests (`fullCloseIgnoresResting`, TEAL-1174).
+    let ignores_resting = order["type"] == "market"
+        && requested > n(position, "contracts") - lot / 2.
+        && position["positionMode"] == "hedged"
+        && crate::capabilities::full_close_ignores_resting(
+            store["venue"].as_str().unwrap_or(""),
+            store["unifiedAccount"] == true,
+        );
     for o in rows(store, "orders").iter().filter(|o| {
-        o["symbol"] == order["symbol"]
+        !ignores_resting
+            && o["symbol"] == order["symbol"]
             && o["side"] == order["side"]
             && o["type"] == "limit"
             && matches!(o["status"].as_str(), Some("open" | "creating"))
@@ -373,8 +385,7 @@ fn clamp(order: &mut Value, store: &Value, market: &Value, ticker: &Value) {
         reduced -= n(o, "amount");
     }
     if reduced > 0. {
-        order["amount"] =
-            json!(nearest(reduced, positive(n(&market["precision"], "amount"), 1e-8)) / conversion);
+        order["amount"] = json!(nearest(reduced, lot) / conversion);
     }
 }
 pub(crate) fn tradfi_preflight(store: &Value, market: &Value) -> Result<(), String> {
