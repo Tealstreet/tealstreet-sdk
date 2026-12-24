@@ -2255,8 +2255,20 @@ impl BitgetFutures {
                     .cloned(),
             );
         } else {
+            let native = |o: &Order| o.parent_id.clone().unwrap_or_else(|| o.id.clone());
             for current in cx.store.orders() {
+                // The read lists this strategy under other row names: it gained or lost a leg.
+                let reshaped = self
+                    .account
+                    .plans
+                    .get(&current.id)
+                    .is_some_and(|plan| plan == "uta_tpsl")
+                    && self.order_revision(&current.id) <= stream_revision
+                    && rows
+                        .iter()
+                        .any(|r| r.id != current.id && native(r) == native(current));
                 if current.status == OrderStatus::Open
+                    && !reshaped
                     && !confirmed_absent.contains(&current.id)
                     && !is_preset_child(current)
                     && !rows.iter().any(|r| r.id == current.id)
@@ -2731,6 +2743,9 @@ impl BitgetFutures {
                     let Some(order) = orders.first() else {
                         continue;
                     };
+                    if self.account.uta && channel == "strategy-order" {
+                        self.drop_reshaped_rows(cx, &orders);
+                    }
                     // post_only_cancel: native cancelReason on the private order channel.
                     // https://www.bitget.com/api-doc/contract/websocket/private/Orders-Channel
                     if raw.cancel_reason == "post_only_cancel"
@@ -3063,6 +3078,45 @@ impl BitgetFutures {
         self.account.execution_prices.remove(id);
         self.account.cancel_checks.retain(|c| c.target.id != id);
         cx.store.remove_orders(&[id]);
+    }
+
+    /// A strategy that gains or loses a leg keeps its ID while its rows are named anew.
+    fn drop_reshaped_rows(&mut self, cx: &mut Cx<'_, Pending>, listed: &[Order]) {
+        let native = |o: &Order| o.parent_id.clone().unwrap_or_else(|| o.id.clone());
+        let Some(id) = listed.first().map(native) else {
+            return;
+        };
+        let stale: Vec<_> = cx
+            .store
+            .orders()
+            .iter()
+            .filter(|o| {
+                native(o) == id
+                    && !listed.iter().any(|row| row.id == o.id)
+                    && self
+                        .account
+                        .plans
+                        .get(&o.id)
+                        .is_some_and(|p| p == "uta_tpsl")
+            })
+            .map(|o| o.id.clone())
+            .collect();
+        for id in &stale {
+            self.account.opened.remove(id);
+            self.account.plans.remove(id);
+        }
+        let stale: Vec<_> = stale.iter().map(String::as_str).collect();
+        cx.store.remove_orders(&stale);
+    }
+
+    pub(crate) fn revive_strategy_rows(&mut self, id: &str) {
+        for row in [
+            id.to_owned(),
+            format!("{id}__stop_loss"),
+            format!("{id}__take_profit"),
+        ] {
+            self.account.terminal.remove(&row);
+        }
     }
 
     pub(crate) fn mark_canceled(&mut self, cx: &mut Cx<'_, Pending>, id: &str) {
@@ -3567,6 +3621,9 @@ impl BitgetFutures {
         // A whole-position TP/SL closes whatever is open when it triggers: it holds no size, even
         // when its row reports the current position size (AGT-70).
         let amount = if raw.tpsl_mode == "full"
+            || (self.account.uta
+                && kind.is_none()
+                && crate::trading::is_whole_tag(&raw.client_oid.text()))
             || matches!(plan_type(&raw.plan_type), Some("pos_loss" | "pos_profit"))
         {
             0.0

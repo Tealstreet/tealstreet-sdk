@@ -199,6 +199,8 @@ pub struct Trading {
     /// Published `buyLimitPriceRatio`/`sellLimitPriceRatio` by symbol; zero is unpublished.
     pub(crate) price_limits: HashMap<String, (f64, f64)>,
     acknowledged: HashMap<String, (String, Planned)>,
+    /// The last accepted whole-position TP/SL: its row may not have streamed yet.
+    whole_placed: Option<WholePlaced>,
     /// Commands behind the active job, each a Preflight parked with no I/O.
     queue: VecDeque<Queued>,
     active: Option<Job>,
@@ -207,6 +209,12 @@ pub struct Trading {
     /// A released write whose Plan the engine sealed itself (unproven status):
     /// restore and reconcile at the next callback that holds Cx.
     retired_write: Option<(Planned, bool)>,
+}
+
+struct WholePlaced {
+    id: String,
+    payload: Payload,
+    at: f64,
 }
 
 struct Queued {
@@ -407,6 +415,9 @@ struct Payload {
     /// Local diagnostic custody only; never part of signed native bytes.
     #[serde(skip)]
     close_diagnostic: Option<crate::telemetry::CloseRequest>,
+    /// Set when the other leg was copied from a row that may not be whole-position.
+    #[serde(skip)]
+    copied_from: Option<(String, OrderType)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     long_leverage: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2386,7 +2397,12 @@ impl BitgetFutures {
         }
         for o in orders.iter().filter(|o| is_algo(o.kind)) {
             let (path, payload) = if self.account.uta {
-                (paths::UTA_STRATEGY, self.strategy_payload(cx, o)?)
+                let payload = if whole_position(o) {
+                    self.whole_payload(cx, o, &calls)?
+                } else {
+                    self.strategy_payload(cx, o)?
+                };
+                (paths::UTA_STRATEGY, payload)
             } else {
                 (
                     if o.kind == OrderType::TrailingStopLoss {
@@ -2611,6 +2627,92 @@ impl BitgetFutures {
         self.strategy_payload_with_trailing(cx, o, None)
     }
 
+    /// Bitget keeps one whole-position TP/SL per side and placing another replaces both its
+    /// legs, so the leg this order does not set is sent again (live, 2026-12-24).
+    fn whole_payload(
+        &self,
+        cx: &Cx<'_, Pending>,
+        o: &PlaceOrderOpts,
+        planned: &[Planned],
+    ) -> Result<Payload, String> {
+        let mut payload = self.strategy_payload(cx, o)?;
+        let sized = payload.clone();
+        payload.tpsl_mode = Some("full");
+        payload.qty = None;
+        if o.client_order_id.is_none() {
+            payload.client_oid = Some(mint_whole(cx)?);
+        }
+        let other = if o.kind == OrderType::StopLoss {
+            OrderType::TakeProfit
+        } else {
+            OrderType::StopLoss
+        };
+        let same_slot = |p: &Payload| {
+            p.tpsl_mode == Some("full")
+                && p.symbol == payload.symbol
+                && p.pos_side == payload.pos_side
+        };
+        if let Some(earlier) = planned.iter().rev().find(|c| same_slot(&c.payload)) {
+            payload.copy_leg(&earlier.payload, other);
+            return Ok(payload);
+        }
+        let recent = self.trading.whole_placed.as_ref().filter(|placed| {
+            cx.now - placed.at < WHOLE_ROW_WAIT_MS
+                && same_slot(&placed.payload)
+                && !self.order_terminal(&placed.id)
+        });
+        if let Some(recent) = recent {
+            payload.copy_leg(&recent.payload, other);
+            return Ok(payload);
+        }
+        let contracts = cx
+            .store
+            .positions()
+            .iter()
+            .find(|p| {
+                p.symbol == o.symbol
+                    && (!cx.store.hedged() || p.side == protected_position(o.side))
+                    && p.contracts > 0.0
+            })
+            .map_or(0.0, |p| p.contracts);
+        let resting: Vec<_> = cx
+            .store
+            .orders()
+            .iter()
+            .filter(|row| {
+                row.symbol == o.symbol
+                    && row.side == o.side
+                    && row.kind == other
+                    && matches!(row.status, OrderStatus::Open | OrderStatus::Canceling)
+                    && self
+                        .account
+                        .plans
+                        .get(&row.id)
+                        .is_some_and(|plan| plan == "uta_tpsl")
+            })
+            .collect();
+        if let Some(leg) = resting.iter().find(|row| row.amount == 0.0) {
+            strategy_leg(&mut payload, leg)?;
+            return Ok(payload);
+        }
+        // One Bitget named itself (its app, or an entry's own TP/SL) never says which kind it is.
+        let mut unmarked = resting.iter().filter(|row| {
+            row.amount == contracts
+                && row
+                    .client_order_id
+                    .as_ref()
+                    .is_none_or(|client| *client == native_id(row))
+        });
+        if let Some(leg) = unmarked.next() {
+            if unmarked.next().is_some() {
+                return Ok(sized);
+            }
+            strategy_leg(&mut payload, leg)?;
+            payload.copied_from = Some((native_id(leg), other));
+        }
+        Ok(payload)
+    }
+
     fn strategy_payload_with_trailing(
         &self,
         cx: &Cx<'_, Pending>,
@@ -2723,7 +2825,33 @@ impl BitgetFutures {
             if !seen.insert((strategy, id.clone())) {
                 continue;
             }
-            if self.account.uta {
+            if self.account.uta
+                && strategy
+                && order.amount == 0.0
+                && let Some(kept) = cx.store.orders().iter().find(|row| {
+                    native_id(row) == id
+                        && row.kind != order.kind
+                        && row.status == OrderStatus::Open
+                        && !orders.iter().any(|named| named.id == row.id)
+                })
+            {
+                // Cancelling the order itself would end the leg nobody asked to cancel.
+                let mut payload = Payload {
+                    order_id: Some(id),
+                    ..Payload::default()
+                };
+                strategy_leg(&mut payload, kept)?;
+                payload.drop_leg(order.kind);
+                calls.push(Planned {
+                    path: "/api/v3/trade/modify-strategy-order",
+                    payload,
+                    effect: Effect::ProtectiveAmend {
+                        sources: vec![kept.clone()],
+                        updated: Vec::new(),
+                        cleared: vec![order.id.clone()],
+                    },
+                });
+            } else if self.account.uta {
                 let payload = Payload {
                     category: (!strategy).then(|| self.product().to_uppercase()),
                     order_id: (!order
@@ -3995,6 +4123,9 @@ impl BitgetFutures {
                 }
                 if error.is_none() {
                     self.retain_trailing(&request, &ids);
+                    if let Some(trim) = self.whole_accepted(&request.call.payload, &ids, cx.now) {
+                        job.calls.push_front(trim);
+                    }
                 }
                 job.ids.extend(ids);
             }
@@ -4113,6 +4244,9 @@ impl BitgetFutures {
                     Effect::Amend { .. } => {
                         format!("Your {symbol} order was not changed: {message}")
                     }
+                    _ if request.call.trims_copied_leg() => format!(
+                        "{message}; your new stop or take profit is placed, but it also carries a copy of the other one. Check your open orders"
+                    ),
                     _ => format!("{message}; your stop is unchanged"),
                 };
             }
@@ -4273,11 +4407,16 @@ impl BitgetFutures {
                     .order_id
                     .clone()
                     .expect("amend order id");
-                let ids = vec![native_id];
-                answer = Answer::Accepted(ids.clone());
-                job.ids.extend(ids);
+                if !request.call.trims_copied_leg() {
+                    self.trading.whole_placed = None;
+                }
+                if !job.ids.contains(&native_id) {
+                    job.ids.push(native_id.clone());
+                }
+                answer = Answer::Accepted(vec![native_id]);
             }
             Effect::Cancel { orders, .. } if !confirming => {
+                self.trading.whole_placed = None;
                 for order in orders {
                     job.settled_if_absent.insert(native_id(order));
                     self.mark_canceled(cx, &order.id);
@@ -4477,6 +4616,50 @@ impl BitgetFutures {
     }
 
     /// A settled order's placement custody ends under its native and client ids alike.
+    /// Remembers an accepted whole-position TP/SL until its row streams. Returns the edit that
+    /// removes a copied leg when the row it came from turned out to be a separate order.
+    fn whole_accepted(&mut self, sent: &Payload, ids: &[String], now: f64) -> Option<Planned> {
+        let [id] = ids else { return None };
+        if sent.tpsl_mode != Some("full") {
+            return None;
+        }
+        // A leg cancelled moments ago may be this new one's row id.
+        self.revive_strategy_rows(id);
+        let mut payload = sent.clone();
+        let copied = payload.copied_from.take().filter(|(from, _)| from != id);
+        let trim = copied.map(|(_, leg)| {
+            let mut edit = Payload {
+                order_id: Some(id.clone()),
+                ..Payload::default()
+            };
+            edit.copy_leg(
+                sent,
+                if leg == OrderType::StopLoss {
+                    OrderType::TakeProfit
+                } else {
+                    OrderType::StopLoss
+                },
+            );
+            edit.drop_leg(leg);
+            payload.forget_leg(leg);
+            Planned {
+                path: "/api/v3/trade/modify-strategy-order",
+                payload: edit,
+                effect: Effect::ProtectiveAmend {
+                    sources: Vec::new(),
+                    updated: Vec::new(),
+                    cleared: Vec::new(),
+                },
+            }
+        });
+        self.trading.whole_placed = Some(WholePlaced {
+            id: id.clone(),
+            payload,
+            at: now,
+        });
+        trim
+    }
+
     fn retire_acknowledged(&mut self, order: &Order) {
         self.trading.acknowledged.remove(&native_id(order));
         if let Some(client) = &order.client_order_id {
@@ -5100,6 +5283,25 @@ fn needs_position_read(cx: &Cx<'_, Pending>, command: &Command, uta: bool) -> bo
 fn mint(cx: &Cx<'_, Pending>) -> Result<String, String> {
     safe_cex_crypto::uuid::uuid_with_entropy(|bytes| cx.fill_entropy(bytes))
 }
+/// How long an accepted whole-position TP/SL stands in for its unstreamed row.
+const WHOLE_ROW_WAIT_MS: f64 = 10_000.0;
+/// Bitget's rows never say whether a TP/SL is whole-position, so its client ID does.
+/// Mirrored by `mintClientOrderId` in rust.exchange.ts.
+const WHOLE_TAG: &str = "tsfullpos";
+pub(crate) fn is_whole_tag(client: &str) -> bool {
+    client.starts_with(WHOLE_TAG)
+}
+fn mint_whole(cx: &Cx<'_, Pending>) -> Result<String, String> {
+    let mut id = format!("{WHOLE_TAG}{}", mint(cx)?.replace('-', ""));
+    id.truncate(32);
+    Ok(id)
+}
+/// Another caller ID (Auto SL's own) keeps the size held now, as it always had.
+fn whole_position(o: &PlaceOrderOpts) -> bool {
+    matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit)
+        && o.amount == 0.0
+        && o.client_order_id.as_deref().is_none_or(is_whole_tag)
+}
 fn side_text(side: OrderSide) -> &'static str {
     if side == OrderSide::Buy {
         "buy"
@@ -5285,6 +5487,31 @@ impl Planned {
     }
 }
 impl Payload {
+    fn copy_leg(&mut self, from: &Payload, leg: OrderType) {
+        if leg == OrderType::StopLoss {
+            self.stop_loss.clone_from(&from.stop_loss);
+            self.sl_trigger_by = from.sl_trigger_by;
+            self.sl_order_type = from.sl_order_type;
+            self.sl_limit_price.clone_from(&from.sl_limit_price);
+        } else {
+            self.take_profit.clone_from(&from.take_profit);
+            self.tp_trigger_by = from.tp_trigger_by;
+            self.tp_order_type = from.tp_order_type;
+            self.tp_limit_price.clone_from(&from.tp_limit_price);
+        }
+    }
+    fn forget_leg(&mut self, leg: OrderType) {
+        self.copy_leg(&Payload::default(), leg);
+    }
+    /// Bitget removes a leg sent as "0"; an empty one is ignored (live, 2026-12-24).
+    fn drop_leg(&mut self, leg: OrderType) {
+        if leg == OrderType::StopLoss {
+            self.stop_loss = Some("0".into());
+        } else {
+            self.take_profit = Some("0".into());
+        }
+    }
+
     fn placement_identities(
         &self,
         outer_symbol: Option<&str>,
@@ -5619,6 +5846,11 @@ impl Job {
 impl Planned {
     fn is_place(&self) -> bool {
         matches!(self.effect, Effect::Place { .. })
+    }
+
+    /// The edit that removes a leg copied onto a new whole-position TP/SL.
+    fn trims_copied_leg(&self) -> bool {
+        matches!(&self.effect, Effect::ProtectiveAmend { sources, .. } if sources.is_empty())
     }
 
     fn is_cancel(&self) -> bool {
