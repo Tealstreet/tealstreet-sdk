@@ -33,6 +33,7 @@
     "enforced-risk-runtime-auto-leftover-stop-manual": "{{symbol}} {{side}}: there is no open position, but an auto stop loss order at {{price}} is still open and could open a new position. Cancel that order yourself.",
     "enforced-risk-runtime-auto-move-stuck": "Not sent. Your stop couldn’t be moved, so this add would risk more than your max loss.",
     "enforced-risk-runtime-auto-move-unanswered": "the exchange did not answer in time",
+    "enforced-risk-auto-stop-failed": "Auto SL couldn’t place or move your stop on {{venue}} {{symbol}} {{side}}. The position may have no stop, or one past your max loss. Check it now.",
     "enforced-risk-auto-stop-paused-ordersUnconfirmed": "Auto SL paused on {{venue}} {{symbol}} {{side}}: your stop isn’t being updated because your open orders on {{venue}} can’t be confirmed right now. It resumes by itself once they can.",
     "enforced-risk-auto-stop-resumed": "Auto SL resumed on {{venue}} {{symbol}} {{side}}: your stop is being updated again.",
     "enforced-risk-runtime-auto-move-handed-over": "{{symbol}} {{side}}: the stop has not moved to {{price}}{{reason}}. The session running auto stop loss for this account has to move it; check your stop.",
