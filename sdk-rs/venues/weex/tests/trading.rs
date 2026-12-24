@@ -841,13 +841,7 @@ fn position_leg(id: &str, kind: &str, trigger: &str, quantity: &str) -> Value {
 }
 #[test]
 fn a_leg_sharing_its_entrys_id_is_never_cancelled_without_the_entry() {
-    for legs in [
-        &["55__tp"][..],
-        &["55__sl"][..],
-        &["55__tp", "55__sl"][..],
-        // One unremovable leg holds back the whole command, so nothing is half done.
-        &["66", "55__sl"][..],
-    ] {
+    for legs in [&["55__tp"][..], &["55__sl"][..], &["55__tp", "55__sl"][..]] {
         let mut e = engine();
         import_orders(
             &mut e,
@@ -880,11 +874,125 @@ fn a_leg_sharing_its_entrys_id_is_never_cancelled_without_the_entry() {
             .unwrap();
         assert_eq!(refusal.outcome, Some(safe_cex_engine::Outcome::NotSent));
         assert!(
-            refusal.message.contains("wasn’t cancelled") && refusal.message.contains("order 55"),
+            refusal.message.contains("t cancelled: WEEX") && refusal.message.contains("order 55"),
             "{}",
             refusal.message
         );
         assert_eq!(e.store().orders(), before);
+    }
+}
+/// "Cancel all stops": the attached legs stay with their entry, every other stop goes.
+#[test]
+fn a_leg_that_cannot_go_alone_does_not_hold_back_the_other_cancels() {
+    let start = || {
+        let mut e = engine();
+        import_orders(
+            &mut e,
+            json!([]),
+            json!([
+                linked_entry("55", "0.02"),
+                position_leg("66", "STOP_MARKET", "67000", "0"),
+                position_leg("77", "TAKE_PROFIT_MARKET", "71000", "0")
+            ]),
+        );
+        let actions = command(
+            &mut e,
+            Command::CancelOrders {
+                command: 1,
+                ids: ["55__tp", "66", "55__sl", "77"].map(str::to_owned).into(),
+            },
+        );
+        let sent = writes(&actions);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].url.ends_with("/algoOrder?orderId=66"));
+        (e, sent)
+    };
+    let status = |e: &Engine<WeexFutures>, id: &str| e.store().order(id).unwrap().status;
+
+    let (mut e, sent) = start();
+    let actions = response(&mut e, &sent[0], json!({"orderId":"66","success":true}));
+    let sent = writes(&actions);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].url.ends_with("/algoOrder?orderId=77"));
+    let actions = response(&mut e, &sent[0], json!({"orderId":"77","success":true}));
+    assert!(writes(&actions).is_empty());
+    let error = failure(&actions);
+    assert!(
+        error
+            .message
+            .contains("Orders 55__tp, 55__sl are attached to order 55, so they weren’t cancelled")
+            && error.message.ends_with("Your other orders were cancelled."),
+        "{}",
+        error.message
+    );
+    // Something was cancelled, so the command as a whole is not "not sent".
+    assert_ne!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert_eq!(status(&e, "66"), OrderStatus::Canceled);
+    assert_eq!(status(&e, "77"), OrderStatus::Canceled);
+    for id in ["55", "55__tp", "55__sl"] {
+        assert_eq!(status(&e, id), OrderStatus::Open, "{id}");
+    }
+
+    // A refused cancel among the rest still names the legs that stayed.
+    let (mut e, sent) = start();
+    let refused = json!({"orderId":"66","success":false,"errorCode":"42002","errorMessage":"busy"});
+    let actions = response(&mut e, &sent[0], refused);
+    let error = failure(&actions);
+    assert!(
+        error.message.contains("busy") && error.message.contains("55__sl"),
+        "{}",
+        error.message
+    );
+    assert_eq!(status(&e, "66"), OrderStatus::Open);
+}
+#[test]
+fn an_unclear_reply_to_cancelling_an_entry_and_its_legs_is_unknown_and_never_resent() {
+    for (status, body) in [
+        (502, "Bad Gateway"),
+        (200, "{"),
+        (200, r#"{"orderId":"9"}"#),
+    ] {
+        let mut e = engine();
+        import_orders(&mut e, json!([]), json!([linked_entry("55", "0.02")]));
+        let actions = command(
+            &mut e,
+            Command::CancelOrders {
+                command: 1,
+                ids: ["55", "55__tp", "55__sl"].map(str::to_owned).into(),
+            },
+        );
+        let sent = writes(&actions);
+        assert_eq!(sent.len(), 1);
+        e.handle(
+            1001.0,
+            Event::HttpResponse {
+                request: sent[0].id,
+                response: Response {
+                    status,
+                    headers: "",
+                    body,
+                },
+            },
+        );
+        let actions = e.drain_actions().collect::<Vec<_>>();
+        assert!(writes(&actions).is_empty(), "{body}");
+        let error = failure(&actions);
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "{body}"
+        );
+        assert!(error.message.contains("Check your open orders"));
+        // None of the three is called cancelled.
+        for id in ["55", "55__tp", "55__sl"] {
+            assert!(
+                matches!(
+                    e.store().order(id).unwrap().status,
+                    OrderStatus::Open | OrderStatus::Canceling
+                ),
+                "{id} {body}"
+            );
+        }
     }
 }
 #[test]

@@ -1302,6 +1302,95 @@ fn a_position_stop_without_a_reduce_only_mark_is_listed_as_closing() {
     }
 }
 #[test]
+fn an_attached_stop_and_take_profit_are_listed_with_the_closing_side() {
+    use safe_cex_engine::model::OrderSide;
+    for (native, position, entry, closing) in [
+        ("BUY", "LONG", OrderSide::Buy, OrderSide::Sell),
+        ("SELL", "SHORT", OrderSide::Sell, OrderSide::Buy),
+    ] {
+        let (mut e, actions) = started(false);
+        let row = format!(
+            r#"[{{"algoId":"55","algoType":"CONDITIONAL","symbol":"BTCUSDT","side":"{native}","positionSide":"{position}","orderType":"STOP","algoStatus":"UNTRIGGERED","quantity":"0.01","triggerPrice":"69000","price":"69000","tpTriggerPrice":"70500","slTriggerPrice":"68000","reduceOnly":false,"updateTime":1773295700000}}]"#
+        );
+        complete(&mut e, &actions, "[]", &row);
+        let parent = e.store().order("55").unwrap();
+        assert_eq!((parent.side, parent.reduce_only), (entry, false));
+        for (id, kind) in [
+            ("55__sl", OrderType::StopLoss),
+            ("55__tp", OrderType::TakeProfit),
+        ] {
+            let leg = e.store().order(id).unwrap();
+            assert_eq!(
+                (leg.side, leg.kind, leg.reduce_only),
+                (closing, kind, true),
+                "{native} {id}"
+            );
+            assert_eq!(leg.parent_id.as_deref(), Some("55"));
+        }
+    }
+}
+#[test]
+fn a_hedge_mode_shorts_stop_is_listed_as_a_closing_buy() {
+    let (mut e, actions) = started(false);
+    complete(
+        &mut e,
+        &actions,
+        "[]",
+        r#"[{"algoId":"56","symbol":"BTCUSDT","side":"BUY","positionSide":"SHORT","separatedType":"SEPARATED","planType":"STOP_LOSS","algoStatus":"UNTRIGGERED","quantity":"0.01","triggerPrice":"72000","updateTime":1773295700000}]"#,
+    );
+    let order = e.store().order("56").unwrap();
+    assert_eq!(
+        (order.side, order.kind, order.reduce_only, order.price),
+        (
+            safe_cex_engine::model::OrderSide::Buy,
+            OrderType::StopLoss,
+            true,
+            72000.0
+        )
+    );
+}
+/// The order channel may name a stop only by its type: a known position stop stays one, an unknown
+/// one is an entry until the list says otherwise.
+#[test]
+fn a_pushed_row_without_plan_or_type_fields_never_reopens_a_known_stop() {
+    let push = |id: &str, kind: &str, trigger: &str| {
+        format!(
+            r#"{{"e":"orders","d":[{{"id":"{id}","symbol":"BTCUSDT","orderSide":"SELL",{kind}"status":"UNTRIGGERED","size":"0.01","triggerPrice":"{trigger}","updatedTime":"1773295701000"}}]}}"#
+        )
+    };
+    let stop = r#""type":"STOP_MARKET","#;
+    for (id, kind, price, order_type, closes) in [
+        ("57", stop, 68500.0, OrderType::StopLoss, true),
+        // No type at all: nothing says what it is, so the listed row stands.
+        ("57", "", 68000.0, OrderType::StopLoss, true),
+        ("58", stop, 68500.0, OrderType::Conditional, false),
+    ] {
+        let (mut e, actions) = started(true);
+        let socket = private_socket(&actions);
+        e.handle(NOW, Event::WsOpened { socket });
+        let _ = e.prepared_actions(NOW).count();
+        complete(
+            &mut e,
+            &actions,
+            "[]",
+            r#"[{"algoId":"57","symbol":"BTCUSDT","side":"SELL","positionSide":"LONG","orderType":"STOP_MARKET","planType":"STOP_LOSS","workingType":"MARK_PRICE","algoStatus":"UNTRIGGERED","quantity":"0.01","triggerPrice":"68000","updateTime":1773295700000}]"#,
+        );
+        e.handle(
+            NOW,
+            Event::WsMessage {
+                socket,
+                text: &push(id, kind, "68500"),
+            },
+        );
+        let order = e.store().order(id).unwrap();
+        assert_eq!(
+            (order.kind, order.reduce_only, order.price),
+            (order_type, closes, price),
+            "{id} {kind}"
+        );
+    }
+}
+#[test]
 fn malformed_position_row_keeps_the_known_position() {
     let (mut e, actions) = started(false);
     complete(&mut e, &actions, NORMAL, ALGO);

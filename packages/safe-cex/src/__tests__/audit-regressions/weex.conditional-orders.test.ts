@@ -161,6 +161,33 @@ describe('audit regression: WEEX opening conditional orders', () => {
     expect(protectiveTakeProfit.type).toBe(OrderType.TakeProfit);
   });
 
+  it('lists the attached stop and take profit with the closing side', () => {
+    const row = {
+      algoId: 'algo-1',
+      algoType: 'CONDITIONAL',
+      orderType: 'STOP_MARKET',
+      symbol: 'BTCUSDT',
+      quantity: '0.1',
+      triggerPrice: '60000',
+      algoStatus: 'UNTRIGGERED',
+      tpTriggerPrice: '65000',
+      slTriggerPrice: '58000',
+    };
+    const sides = (side: string, positionSide: string) =>
+      normalizeAlgoOrder({ ...row, side, positionSide }).map((order) => [order.type, order.side]);
+
+    expect(sides('BUY', 'LONG')).toEqual([
+      [OrderType.Conditional, OrderSide.Buy],
+      [OrderType.TakeProfit, OrderSide.Sell],
+      [OrderType.StopLoss, OrderSide.Sell],
+    ]);
+    expect(sides('SELL', 'SHORT')).toEqual([
+      [OrderType.Conditional, OrderSide.Sell],
+      [OrderType.TakeProfit, OrderSide.Buy],
+      [OrderType.StopLoss, OrderSide.Buy],
+    ]);
+  });
+
   it('cancel-replaces a trigger edit through algo endpoints while preserving its execution price', async () => {
     const { exchange, post, remove } = createExchange();
     const [order] = normalizeAlgoOrder({

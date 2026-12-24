@@ -335,6 +335,10 @@ impl OrderRow<'_> {
                 child.parent_id = Some(order.id.clone());
                 child.price = price;
                 child.kind = kind;
+                // The row carries the entry's side; its stop and take profit close what it opens.
+                if !order.reduce_only {
+                    child.side = order.side.opposite();
+                }
                 child.reduce_only = true;
                 child.filled = 0.0;
                 child.remaining = child.amount;
