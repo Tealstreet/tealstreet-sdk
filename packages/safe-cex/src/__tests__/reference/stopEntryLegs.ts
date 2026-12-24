@@ -1,6 +1,6 @@
 import type { PlaceOrderOpts } from '../../types';
 
-import { OrderType } from '../../types';
+import { OrderTimeInForce, OrderType } from '../../types';
 
 /** AGT-115: mirrors the Rust engine's `PlaceOrderOpts::stop_entry_with_attached_legs`. */
 export const stopEntryWithAttachedLegs = (order: PlaceOrderOpts) =>
@@ -20,6 +20,17 @@ export const reduceOnlyWithAttachedLegs = (order: PlaceOrderOpts) =>
 /** The Rust engine's `REDUCE_ONLY_LEGS_REFUSAL`, which it applies before any venue sees the order. */
 export const REDUCE_ONLY_LEGS_REFUSAL =
   "A stop-loss or take-profit can't be attached to a reduce-only order. Place it as its own order.";
+
+/** TEAL-1181: mirrors the Rust engine's `PlaceOrderOpts::resting_entry_with_attached_legs`. */
+export const restingEntryWithAttachedLegs = (order: PlaceOrderOpts) =>
+  order.type === OrderType.Limit &&
+  order.timeInForce !== OrderTimeInForce.ImmediateOrCancel &&
+  order.timeInForce !== OrderTimeInForce.FillOrKill &&
+  [order.stopLoss, order.takeProfit].some((leg) => leg != null && leg !== 0);
+
+/** The Rust engine's `resting_entry_legs_refusal`. */
+export const restingEntryLegsRefusal = (venue: string) =>
+  `${venue} can't attach a stop-loss or take-profit to a limit order that may rest. Place it after the order fills, or use a market order.`;
 
 const replacingExchanges = new WeakSet<object>();
 

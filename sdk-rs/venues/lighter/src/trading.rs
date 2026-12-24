@@ -713,6 +713,7 @@ impl Lighter {
                     bybit_slippage_tolerance_ticks: None,
                     implied_volatility: None,
                     attached_stop_scope: None,
+                    replaces_order_id: None,
                 };
                 let prepared = if tied {
                     self.prepare_tied(cx, opts, &old)
