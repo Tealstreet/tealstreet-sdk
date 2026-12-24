@@ -1334,6 +1334,18 @@ fn resident_auto_stop_gate_when(
     })
 }
 
+/// `AccountSigner::hold_resident` for the algo host's background writes, held weakly.
+fn resident_holder(signing: &Arc<AccountSigner>) -> crate::algos::ResidentSigner {
+    let signing = Arc::downgrade(signing);
+    Arc::new(move || signing.upgrade()?.hold_resident())
+}
+
+/// `AccountSigner::resident_authority` for those writes, held weakly.
+fn resident_authority(signing: &Arc<AccountSigner>) -> crate::algos::ResidentAuthority {
+    let signing = Arc::downgrade(signing);
+    Arc::new(move || signing.upgrade()?.resident_authority())
+}
+
 /// Runs `take` while the resident may send on `revision`: the account is still the registry's
 /// current entry, its holders not disposed, no live client writes Auto SL (TEAL-838: one standing
 /// down does not), no maintaining client held it since `maintaining` (the count the resident's
@@ -3283,6 +3295,7 @@ impl Registry {
         let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let algo_held = held.clone();
         let running = Arc::new(crate::algos::Running::new(self.algos_ended.clone()));
+        running.set_resident_signer(resident_holder(&signing), resident_authority(&signing));
         let identity = if public_only {
             None
         } else {

@@ -181,6 +181,9 @@ it.each<[number, number, boolean, boolean]>([
             case 'maxBuilderFee':
               body = 30;
               break;
+            case 'referral':
+              body = { referredBy: { referrer: '0xb2f44d7297312f52e599591b0038d702d3248c3e', code: 'TEALSTREET' } };
+              break;
             case 'clearinghouseState':
               expect(JSON.parse(request.body!).user).toBe(key);
               body = state(account, dex);

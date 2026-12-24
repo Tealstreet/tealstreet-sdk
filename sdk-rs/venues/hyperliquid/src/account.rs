@@ -89,6 +89,8 @@ pub enum Request {
         startup: bool,
     },
     Fees,
+    /// The master account's `referral` record: whether a referrer is already set.
+    Referral,
     AmendSource {
         id: String,
         amend: crate::trading::AmendRead,
@@ -138,7 +140,9 @@ impl Request {
                 (ReadPriority::Core, true)
             }
             Self::State { .. } | Self::Orders { .. } => (ReadPriority::Financial, true),
-            Self::Fees | Self::Builder { startup: true } => (ReadPriority::Background, true),
+            Self::Fees | Self::Referral | Self::Builder { startup: true } => {
+                (ReadPriority::Background, true)
+            }
             // A placement waits on this approval read; it must not queue behind staging.
             Self::Builder { startup: false } => (ReadPriority::Background, false),
             Self::Asset { .. }
@@ -162,6 +166,7 @@ impl Request {
             Self::Asset { .. } => "asset",
             Self::Builder { .. } => "builder",
             Self::Fees => "fees",
+            Self::Referral => "referral",
             Self::AmendSource { .. } => "amendSource",
             Self::AmendQuote { .. } => "amendQuote",
             Self::AmendRole { .. } => "amendRole",
@@ -372,6 +377,16 @@ pub struct Account {
     valuation_warned: bool,
     /// `position:coin` / `order:coin` keys already warned as on an unknown market.
     unknown_warned: HashSet<String>,
+    /// The bootstrap `referral` read's answer for the master account.
+    pub(crate) referral: crate::trading::Referral,
+    /// This engine already sent `setReferrer`; another start retries, never this one.
+    pub(crate) referrer_sent: bool,
+    /// The sent write's outcome has been logged (`referrer_answered`).
+    pub(crate) referrer_logged: bool,
+    /// The engine sealed the write without the venue seeing it; logged next turn.
+    pub(crate) referrer_sealed: bool,
+    /// The saved address is a sub-account (`userRole`), whose referral is its master's.
+    pub(crate) sub_account: bool,
 }
 #[derive(Default, PartialEq, Eq)]
 enum Mode {
@@ -430,6 +445,7 @@ impl Hyperliquid {
                 "user" => self.options.application_id = self.options.key.clone(),
                 "agent" => self.options.application_id = role.data.user.map(|v| v.into_owned()),
                 "subAccount" => {
+                    self.account.sub_account = true;
                     self.options.application_id = role.data.master.map(|v| v.into_owned())
                 }
                 "vault" => self.options.vault = self.options.key.clone(),
@@ -627,7 +643,9 @@ impl Hyperliquid {
             .filter(|(_, read)| {
                 let ancillary = matches!(
                     &read.continuation,
-                    ReadContinuation::Account(Request::Fees | Request::Builder { startup: true })
+                    ReadContinuation::Account(
+                        Request::Fees | Request::Referral | Request::Builder { startup: true }
+                    )
                 );
                 // Startup-only work follows the financial census before its 20 s
                 // deadline starts. A live placement may promote its queued builder read.
@@ -1090,6 +1108,16 @@ impl Hyperliquid {
             return true;
         }
         self.request_builder(cx, false)
+    }
+    /// Follows the fee read, so startup never holds more than two ancillary reads:
+    /// a third would take the last background slot a fence's order read needs.
+    /// `referrer_master` excludes vaults, so the read names the master account.
+    pub(crate) fn read_referral(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.referrer_eligible(cx) {
+            self.account_read(cx, "referral", None, Request::Referral, false);
+        } else if self.referrer_master().is_some() && !cx.frame_fed() {
+            self.account.referral = crate::trading::Referral::Deferred;
+        }
     }
     fn request_builder(&mut self, cx: &mut Cx<'_, Pending>, startup: bool) -> bool {
         let user = self.options.application_id.as_deref();
@@ -1912,6 +1940,9 @@ impl Hyperliquid {
                     .ok_or_else(|| "the mark read was unreadable".to_owned());
                 self.amend_mark_answered(cx, &id, amend, &symbol, read);
             }
+            Request::Referral => {
+                self.account.referral = crate::trading::Referral::answered(raw, cx.now);
+            }
             Request::Fees => {
                 #[derive(serde::Deserialize)]
                 #[serde(rename_all = "camelCase")]
@@ -1927,6 +1958,7 @@ impl Hyperliquid {
                         m.maker_fee = Some(f.user_add_rate);
                     });
                 }
+                self.read_referral(cx);
             }
             Request::State {
                 dex,
@@ -2354,7 +2386,18 @@ impl Hyperliquid {
             Request::AmendQuote { id, amend, symbol } => {
                 self.amend_quote_answered(cx, &id, amend, &symbol, None);
             }
-            Request::Fees => {}
+            Request::Fees => self.read_referral(cx),
+            // Never sent on an unread answer, so its failure is no account fault.
+            Request::Referral => {
+                self.account.referral = crate::trading::Referral::Unknown;
+                cx.event(
+                    Level::Info,
+                    code::REQUEST_FAILED,
+                    error,
+                    vec![("readKind", read_kind.into())],
+                );
+                return;
+            }
         }
         if let Some(kind) = kind {
             self.private_read_failed(cx, kind, error);
@@ -4235,6 +4278,7 @@ mod read_class_tests {
             (state("xyz"), Financial, true),
             (orders("xyz"), Financial, true),
             (Request::Fees, Background, true),
+            (Request::Referral, Background, true),
             (Request::Builder { startup: true }, Background, true),
             (Request::Builder { startup: false }, Background, false),
             (
