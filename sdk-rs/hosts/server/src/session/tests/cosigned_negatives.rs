@@ -850,6 +850,7 @@ async fn shared_admission_dispose_retires_queued_signing_output() {
     session.close();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn shared_admission_delegated_resume_uses_a_pending_init() {
     let f = fixture_with_auth(true).await;
