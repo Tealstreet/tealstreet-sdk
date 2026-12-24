@@ -125,6 +125,9 @@ pub struct ReservationFill {
     pub send_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleared_side: Option<OrderSide>,
+    /// The venue's id of its order: an answer that names it later proves whose fill it is (TEAL-1150).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_id: Option<String>,
     pub signed_native: f64,
     pub price: f64,
     pub heard_at: f64,
@@ -141,6 +144,10 @@ pub struct ReservationFillJournal {
     pub baseline: Option<f64>,
     pub baseline_at: f64,
     pub fills: Vec<ReservationFill>,
+    /// Unowned fills a venue read proved the position holds while an answer was pending. They count
+    /// nowhere; an answer that names their order credits them to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_fills: Option<Vec<ReservationFill>>,
 }
 
 /// TS: EnforcedRiskReservations.
@@ -367,6 +374,7 @@ trade_leg_of!(
     Reservation,
     ReservationFillJournal,
     ReservationFillEvent,
+    ReservationBaseline,
     ReservationAmend
 );
 
@@ -386,7 +394,7 @@ pub(crate) struct UnheardRange {
     pub(crate) max: f64,
 }
 
-/// Beyond this many fills in one journal, subsets are not enumerated: nothing absorbs until a resync.
+/// Beyond this many fills in one journal, subsets are not enumerated: only a whole side's fills are proven.
 pub(crate) const MAX_JOURNAL_FILLS: usize = 14;
 
 /// Statuses a venue read shows an order live in.
@@ -914,6 +922,103 @@ pub fn reserve_send(
     Ok(out)
 }
 
+/// TS: ReservationBaseline. `position`: `number | null`, null when it is not known.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReservationBaseline {
+    pub account: String,
+    pub symbol: String,
+    pub leg: ReservationLeg,
+    #[serde(default)]
+    pub position: Option<f64>,
+    pub at: f64,
+}
+
+/// TS: openFillJournal. Starts a send's leg journal from the position it was reserved at, beside its
+/// `reserve_send`, so a frame that beats its fill is not taken for the position before it (TEAL-1150).
+pub fn open_fill_journal(state: &Reservations, start: &ReservationBaseline) -> Reservations {
+    let mut out = state.clone();
+    if known_position(start.position)
+        && !state.journals.iter().any(|journal| on_leg(start, journal))
+    {
+        out.journals.push(ReservationFillJournal {
+            account: start.account.clone(),
+            symbol: start.symbol.clone(),
+            leg: start.leg,
+            baseline: start.position,
+            baseline_at: start.at,
+            fills: Vec::new(),
+            landed_fills: None,
+        });
+    }
+    out
+}
+
+/// TS: awaitsAnswer. An answer still to come may name an order whose fills were already heard.
+fn awaits_answer(r: &Reservation) -> bool {
+    r.read_after.is_none() || r.pending_amends.is_some()
+}
+
+fn leg_awaits_answer(sends: &[Reservation], journal: &ReservationFillJournal) -> bool {
+    sends.iter().any(|r| on_leg(journal, r) && awaits_answer(r))
+}
+
+/// TS: withoutStaleLanded.
+fn without_stale_landed(mut state: Reservations) -> Reservations {
+    for journal in &mut state.journals {
+        if journal.landed_fills.is_some() && !leg_awaits_answer(&state.sends, journal) {
+            journal.landed_fills = None;
+        }
+    }
+    state
+}
+
+/// TS: learnVenueIds. Binds venue ids to the send at `index` and claims the fills heard under them before it
+/// held them (TEAL-1150). Only an exact venue id on its own leg and side proves a fill is its own, never size,
+/// price or timing: a wrong claim would put the stop past the max loss, a missed one only nearer.
+fn learn_venue_ids(state: &Reservations, index: usize, ids: &[String]) -> Reservations {
+    let r = &state.sends[index];
+    let learned: Vec<&String> = ids
+        .iter()
+        .filter(|id| !r.venue_order_ids.contains(id))
+        .collect();
+    if learned.is_empty() {
+        return state.clone();
+    }
+    let is_own = |fill: &ReservationFill| {
+        fill.send_id.is_none()
+            && fill
+                .order_id
+                .as_ref()
+                .is_some_and(|id| learned.contains(&id))
+            && side_of_move(r.leg, fill.signed_native) == r.side
+    };
+    let mut out = state.clone();
+    let mut landed = 0.0;
+    for journal in out
+        .journals
+        .iter_mut()
+        .filter(|journal| on_leg(r, *journal))
+    {
+        for fill in journal.fills.iter_mut().filter(|fill| is_own(fill)) {
+            fill.cleared_side = None;
+            fill.send_id = Some(r.send_id.clone());
+        }
+        if let Some(fills) = journal.landed_fills.take() {
+            let (own, rest): (Vec<_>, Vec<_>) = fills.into_iter().partition(|fill| is_own(fill));
+            landed += sum_abs(&own);
+            journal.landed_fills = Some(rest);
+        }
+    }
+    let more: Vec<Option<String>> = ids.iter().cloned().map(Some).collect();
+    out.sends[index] = Reservation {
+        venue_order_ids: union(&r.venue_order_ids, &more),
+        absorbed_native: r.absorbed_native + landed,
+        ..r.clone()
+    };
+    out
+}
+
 /// TS: amendHolder. The index of the send holding that pending amend.
 pub(crate) fn amend_holder(state: &Reservations, amend_id: &str) -> Option<usize> {
     state.sends.iter().position(|r| {
@@ -950,8 +1055,27 @@ fn answered_by(holder: &Reservation, ack: &ReservationAck) -> Reservation {
     }
 }
 
-/// TS: acknowledgeSend. A send or an amend was answered or timed out.
+/// TS: acknowledgeSend. A send or an amend was answered or timed out. Its fills heard before the answer named its
+/// order become its own; the host then runs `absorb_fills`, since no later frame need come to release them.
 pub fn acknowledge_send(state: &Reservations, id: &str, ack: &ReservationAck) -> Reservations {
+    let Some(index) = amend_holder(state, id)
+        .or_else(|| state.sends.iter().position(|r| r.send_id == id))
+        .or_else(|| late_holder(state, id))
+    else {
+        return state.clone();
+    };
+    let learned = learn_venue_ids(state, index, ack.venue_order_ids.as_deref().unwrap_or(&[]));
+    let credited = learned.sends[index].absorbed_native != state.sends[index].absorbed_native;
+    let settled = without_stale_landed(settle_answer(&learned, id, ack));
+    if credited {
+        release_absorbed(settled)
+    } else {
+        settled
+    }
+}
+
+/// TS: settleAnswer.
+fn settle_answer(state: &Reservations, id: &str, ack: &ReservationAck) -> Reservations {
     let Some(index) =
         amend_holder(state, id).or_else(|| state.sends.iter().position(|r| r.send_id == id))
     else {
@@ -1193,6 +1317,7 @@ pub(crate) fn blind_leg(state: &Reservations, leg: &dyn OnLeg, at: f64) -> Reser
             baseline: None,
             baseline_at: at,
             fills: Vec::new(),
+            landed_fills: None,
         });
         return out;
     }
@@ -1231,6 +1356,7 @@ pub fn clear_reservation(state: &Reservations, send_id: &str, at: f64) -> Reserv
     let unheard = ReservationFill {
         send_id: None,
         cleared_side: Some(r.side),
+        order_id: None,
         signed_native: signed_move(r.leg, r.side, unexplained(state, r)),
         price: worst_fill_of(r)
             .unwrap_or_else(|| fill_of(r.side, &r.terms))
@@ -1258,10 +1384,10 @@ pub fn clear_reservation(state: &Reservations, send_id: &str, at: f64) -> Reserv
 
 /// TS: reserveAmend. Any amend of a resting opening order, reserved like a send.
 pub fn reserve_amend(
-    state: &Reservations,
+    before: &Reservations,
     amend: &ReservationAmend,
 ) -> Result<Reservations, ReservationError> {
-    if id_taken(state, &amend.amend_id) {
+    if id_taken(before, &amend.amend_id) {
         return Err(refused(
             ReservationErrorCode::AlreadyReserved,
             format!(
@@ -1275,11 +1401,8 @@ pub fn reserve_amend(
         id: Some(&amend.venue_order_id),
         client_order_id: amend.client_order_id.as_deref(),
     };
-    let Some(index) = state
-        .sends
-        .iter()
-        .position(|r| on_leg(amend, r) && r.side == amend.side && is_order_of(r, ids))
-    else {
+    let holds = |r: &Reservation| on_leg(amend, r) && r.side == amend.side && is_order_of(r, ids);
+    let Some(index) = before.sends.iter().position(holds) else {
         return Err(refused(
             ReservationErrorCode::NotReserved,
             format!(
@@ -1288,6 +1411,8 @@ pub fn reserve_amend(
             ),
         ));
     };
+    // a row can name its order before the answer does: fills heard under that id are its own from here
+    let state = &learn_venue_ids(before, index, std::slice::from_ref(&amend.venue_order_id));
     let held = &state.sends[index];
     // since it was reserved, its order has filled at least what the row shows and what was heard
     let heard = held.absorbed_native + sum_abs(&own_fills(state, &held.send_id));
@@ -1461,6 +1586,7 @@ pub fn record_fill(
     let fill = ReservationFill {
         send_id: owner.map(|r| r.send_id.clone()),
         cleared_side: None,
+        order_id: event.order_id.clone(),
         signed_native: if readable {
             signed_move(event.leg, event.side, event.native_size)
         } else {
@@ -1492,6 +1618,7 @@ pub fn record_fill(
             ),
         },
         fills,
+        landed_fills: journal.and_then(|j| j.landed_fills.clone()),
     };
     let mut out = state.clone();
     match at {
@@ -1499,6 +1626,40 @@ pub fn record_fill(
         None => out.journals.push(next),
     }
     out
+}
+
+/// TS: certainlyAbsorbedInFull. For a journal too long to enumerate: if every fill one way explains the move,
+/// one is certain when all the others and every unheard fill together fall short.
+fn certainly_absorbed_in_full(
+    fills: &[ReservationFill],
+    moved: f64,
+    unheard: UnheardRange,
+    tolerance: f64,
+) -> Vec<usize> {
+    let mut absorbed = Vec::new();
+    for way in [1.0, -1.0] {
+        let total = fills.iter().fold(0.0, |sum, fill| {
+            sum + math_max(0.0, way * fill.signed_native)
+        });
+        let (least, most) = if way > 0.0 {
+            (unheard.min, unheard.max)
+        } else {
+            (-unheard.max, -unheard.min)
+        };
+        let rest = way * moved - total;
+        if rest < least - tolerance || rest > most + tolerance {
+            continue;
+        }
+        for (i, fill) in fills.iter().enumerate() {
+            let size = way * fill.signed_native;
+            if size > 0.0 && total - size + most < way * moved - tolerance {
+                absorbed.push(i);
+            }
+        }
+    }
+    // TS adds to a `Set` and reads it in fill order
+    absorbed.sort_unstable();
+    absorbed
 }
 
 /// TS: certainlyAbsorbed. Indices of fills in every explanation of the move (TS `Set<number>`,
@@ -1510,10 +1671,13 @@ pub(crate) fn certainly_absorbed(
     scale: f64,
 ) -> Vec<usize> {
     let n = fills.len();
-    if n == 0 || n > MAX_JOURNAL_FILLS {
+    if n == 0 {
         return Vec::new();
     }
     let tolerance = noise(scale);
+    if n > MAX_JOURNAL_FILLS {
+        return certainly_absorbed_in_full(fills, moved, unheard, tolerance);
+    }
     let mut must: u32 = (1 << n) - 1;
     let mut any = false;
     for mask in 0u32..(1 << n) {
@@ -1703,7 +1867,25 @@ pub fn apply_venue_read(
                 add_credit(&mut credit, send_id, fill.signed_native.abs());
             }
         }
+        let mut landed_fills = journal.landed_fills.clone();
+        // the position holds these too, but whose they are waits for an answer still to come
+        if leg_awaits_answer(&state.sends, journal) {
+            let unnamed: Vec<ReservationFill> = journal
+                .fills
+                .iter()
+                .filter(|fill| {
+                    fill.heard_at <= read.issued_at
+                        && fill.send_id.is_none()
+                        && fill.order_id.is_some()
+                })
+                .cloned()
+                .collect();
+            if !unnamed.is_empty() {
+                landed_fills.get_or_insert_default().extend(unnamed);
+            }
+        }
         journals.push(ReservationFillJournal {
+            landed_fills,
             baseline: at,
             baseline_at: read.issued_at,
             fills: journal
@@ -1792,6 +1974,14 @@ pub fn apply_venue_read(
         }
     }
     release_absorbed(drop_settled_journals(without_sends(&result, &gone, false)))
+}
+
+/// The position is proven to hold `held` of what a resting reservation's row showed filled.
+pub(crate) fn confirm_landed(r: &mut Reservation, held: f64) {
+    let shown = r.filled_before_reserved.unwrap_or(0.0);
+    let left = math_max(0.0, shown - held);
+    r.filled_before_reserved = Some(left);
+    r.filled_unconfirmed = left > noise(shown);
 }
 
 /// TS: confirmFilled. The position holds what a resting reservation's row showed filled.

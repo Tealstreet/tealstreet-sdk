@@ -1745,7 +1745,8 @@ a socket uses, as one more in-process client:
 `src/resident_auto_stop.rs` runs `safe-cex-enforced-risk`'s Auto SL maintainer (`host::maintainer`,
 the policy the web page runs) on a DELEGATED account's algo thread, over the same account port.
 Its book is the CLI gate's (`cli_gate::read_store_book`): the store alone, every resting opening
-reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in the monorepo.
+reserved on a fresh ledger, less the filled lots `LandedFills` proves the position holds (TEAL-1150,
+`algos/enforced-risk/README.md`). Plan of record: `REALTIME_EVENTS_v1` §14–15 in the monorepo.
 
 - **Writer.** It sends only while all hold: `TEALSTREET_RESIDENT_AUTO_STOP` on (the default; read
   once per process), a client delivered the account's policy (`AlgoInput::RiskPolicy`, highest revision

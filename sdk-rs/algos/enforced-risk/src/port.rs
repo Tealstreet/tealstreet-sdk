@@ -316,10 +316,10 @@ pub fn read_trade(store: &AlgoStore, extras: &StoreExtras, symbol: &str) -> Opti
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn engine_market(symbol: &str) -> engine::Market {
+    pub(crate) fn engine_market(symbol: &str) -> engine::Market {
         engine::Market {
             id: symbol.into(),
             symbol: symbol.into(),
@@ -355,7 +355,7 @@ mod tests {
         }
     }
 
-    fn engine_order(id: &str, symbol: &str) -> engine::Order {
+    pub(crate) fn engine_order(id: &str, symbol: &str) -> engine::Order {
         let mut order = engine::CancelOrderRef {
             id: id.into(),
             symbol: symbol.into(),
@@ -367,7 +367,7 @@ mod tests {
         order
     }
 
-    fn engine_position(symbol: &str, notional: f64) -> engine::Position {
+    pub(crate) fn engine_position(symbol: &str, notional: f64) -> engine::Position {
         engine::Position {
             id: format!("{symbol}:long"),
             symbol: symbol.into(),

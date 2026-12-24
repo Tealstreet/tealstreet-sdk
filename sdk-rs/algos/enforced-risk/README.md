@@ -40,12 +40,22 @@ regressions cover admissions and the stranding refusals that must remain.
 The maintenance pass keeps a standing stop up to 5 bps closer to the market
 than the target. Clamped targets and pre-entry tightening use tick equality.
 
-## Known gap: an order counted twice (TEAL-1150)
+## An order counts once, whatever arrives first (TEAL-1150)
 
-`tests/order_counted_twice.rs` pins two over-counts, each putting the stop too near. `read_store_book` reserves
-resting rows on a new ledger every pass, so a part-filled entry's filled lots count beside the position until it is
-done. `reservations.rs` lacks the TypeScript ledger's late claim of fills by order id; `parity/reservationFamilies.ts`
-drops the fields it has not ported.
+A send, its answer, its fills and the position frames that hold them arrive in any order. While it is unclear
+whether the position holds a lot, it counts beside it: twice puts the stop too near, left out puts it past the max loss.
+
+- **`reservations.rs`** is the ledger, matched to the TypeScript case by case. Its rules are in
+  `packages/script-api-core/CLAUDE.md`, "Arrivals come in any order". `tests/order_arrivals.rs` plays every order.
+- **`landed_fills.rs`** is for a host that reads its book from the store alone, the box resident. Such a book reserves
+  the resting rows anew each pass, and used to count what a row showed filled beside the position until the order was
+  done. `LandedFills` follows rows, fills and positions and credits a lot only when the position moved by it from a
+  known start, or a complete positions read was asked for after it showed. It credits what left the list first, then the
+  entries that lose least. Two things it does not prove, so they keep counting until a read: what a row already showed
+  filled when the host first saw it, and anything after a gap in the private feed. A venue `fill_event_units` does not
+  list is followed by its rows alone. A move or fill still unmatched 15 s after the last change is dropped from the
+  match, never credited; a fill of an order that has left the list stops counting then, as it always did.
+- The CLI gate passes no `LandedFills`: it reads one book and keeps nothing between commands.
 
 ## Parity: the TypeScript is the oracle
 

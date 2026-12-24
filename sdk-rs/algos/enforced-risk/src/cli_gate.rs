@@ -12,9 +12,10 @@ use serde::{Deserialize, Serialize};
 use crate::attached_legs::fold_attached_legs;
 use crate::core::decide::enforce_opening_risk;
 use crate::currency::{RiskCurrencyContext, risk_currency_of};
+use crate::landed_fills::LandedFills;
 use crate::port::{StoreExtras, TradeRead, read_trade};
 use crate::reservations::{
-    RestingOptions, no_reservations, reserve_resting_entries, with_reservations,
+    RestingOptions, confirm_landed, no_reservations, reserve_resting_entries, with_reservations,
 };
 use crate::settings::{
     AccountPolicy, EnforcedPolicy, ModeSettings, PlannedStops, planned_stop_for,
@@ -491,22 +492,34 @@ fn read_book(exchange: &CliExchange, trade: &TradeRead, governed: &Governed, at:
         AccountPolicy::Enforced(governed.policy.clone()),
         Some(governed.planned_stops),
         running_cli_algo_entries(exchange, symbol, trade.reference_price),
+        None,
         at,
     )
 }
 
 /// The book of a host that knows only the account's store and its running algos: the CLI gate's,
 /// and the resident's Auto SL maintainer's (TEAL-835). Every resting opening order is reserved on
-/// a fresh ledger stamped `at`.
+/// a fresh ledger stamped `at`. What a row shows filled counts beside the position but for the part `landed`
+/// proves the position holds; without it all of it does (TEAL-1150).
 pub fn read_store_book(
     trade: &TradeRead,
     account: &str,
     policy: AccountPolicy,
     planned_stops: Option<&PlannedStops>,
-    extra_entries: Vec<Rc<WorkingEntry>>,
+    mut extra_entries: Vec<Rc<WorkingEntry>>,
+    landed: Option<&LandedFills>,
     at: f64,
 ) -> Book {
     let symbol = trade.market.symbol.as_str();
+    extra_entries.extend(landed.into_iter().flat_map(|landed| {
+        landed.heard_lots(symbol).into_iter().map(|lot| {
+            Rc::new(WorkingEntry {
+                filled: true,
+                id: None,
+                ..algo_entry(lot.side, "", lot.price, lot.native_size)
+            })
+        })
+    }));
     let base = build_cli_enforced_risk_book(
         trade,
         account,
@@ -519,7 +532,17 @@ pub fn read_store_book(
         at,
         hedged: is_hedged(&base),
     };
-    let ledger = reserve_resting_entries(&no_reservations(), &base, account, symbol, &options);
+    let mut ledger = reserve_resting_entries(&no_reservations(), &base, account, symbol, &options);
+    if let Some(landed) = landed {
+        for send in &mut ledger.sends {
+            let held: f64 = send
+                .venue_order_ids
+                .iter()
+                .map(|id| landed.landed(id))
+                .sum();
+            confirm_landed(send, held);
+        }
+    }
     with_reservations(&base, &ledger, account, symbol)
 }
 

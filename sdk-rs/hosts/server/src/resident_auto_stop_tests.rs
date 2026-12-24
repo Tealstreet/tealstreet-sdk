@@ -1357,6 +1357,108 @@ async fn run_maintains_on_a_delivery_and_ends_on_stop() {
     assert_eq!(sent.sent.borrow().len(), 1);
 }
 
+// TEAL-1150: a part-filled entry's filled lots are in the position, so the stop is the one its unfilled rest calls
+// for, whichever of its row, its fill and the position came first.
+#[tokio::test]
+async fn a_part_filled_entry_counts_once_whatever_arrives_first() {
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Row,
+        Fill,
+        Frame,
+    }
+    let entry = |amount: f64, filled: f64| {
+        let mut row = engine::CancelOrderRef {
+            id: "entry".into(),
+            symbol: SYMBOL.into(),
+        }
+        .limit_stand_in();
+        row.side = engine::OrderSide::Buy;
+        row.price = 59_900.0;
+        row.amount = amount;
+        row.filled = filled;
+        row.remaining = amount - filled;
+        row
+    };
+    async fn stop_after(first: engine::Order, held: f64, steps: &[(Step, engine::Order)]) -> f64 {
+        let world = world();
+        let venue = world.venue.clone();
+        {
+            let mut store = venue.store.borrow_mut();
+            store.orders = vec![first];
+            store.positions[0].contracts = held;
+            store.positions[0].notional = held * 60_000.0;
+        }
+        let steps = steps.to_vec();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let task = tokio::task::spawn_local(world.resident.run(rx));
+                while venue.subscribers.borrow().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                for (step, row) in steps {
+                    let mut change = Change::default();
+                    match step {
+                        Step::Row => {
+                            change.orders = true;
+                            venue.store.borrow_mut().orders = vec![row];
+                        }
+                        Step::Fill => change.fills.push(Fill {
+                            id: None,
+                            order_id: row.id,
+                            symbol: SYMBOL.into(),
+                            side: row.side,
+                            price: row.price,
+                            amount: row.filled,
+                        }),
+                        Step::Frame => {
+                            change.positions = true;
+                            let mut store = venue.store.borrow_mut();
+                            store.positions[0].contracts += row.filled;
+                            store.positions[0].notional += row.filled * 60_000.0;
+                        }
+                    }
+                    for subscriber in venue.subscribers.borrow().iter() {
+                        let _ = subscriber.send(change.clone());
+                    }
+                    for _ in 0..5 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                tx.send(Input::Deliver(Box::new(delivery(1, true))))
+                    .unwrap();
+                while venue.sent.borrow().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                tx.send(Input::Stop).unwrap();
+                task.await.unwrap();
+                match &venue.sent.borrow()[0] {
+                    Command::PlaceOrders { orders, .. } => orders[0].price.unwrap(),
+                    other => panic!("expected a stop: {other:?}"),
+                }
+            })
+            .await
+    }
+    let right = stop_after(entry(0.06, 0.0), 0.14, &[]).await;
+    use Step::{Fill as Heard, Frame, Row};
+    for order in [
+        [Row, Heard, Frame],
+        [Row, Frame, Heard],
+        [Heard, Row, Frame],
+        [Heard, Frame, Row],
+        [Frame, Row, Heard],
+        [Frame, Heard, Row],
+    ] {
+        let steps = order.map(|step| (step, entry(0.1, 0.04)));
+        let stop = stop_after(entry(0.1, 0.0), 0.1, &steps).await;
+        assert_eq!(stop, right, "{order:?}");
+    }
+    // nothing says the position holds what a row already showed filled: it counts, and the stop sits nearer
+    let unproven = stop_after(entry(0.1, 0.04), 0.14, &[]).await;
+    assert!(unproven > right, "{unproven} against {right}");
+}
+
 // CodeRabbit, Codex: a trade the resident did not see start is priced with the freeze the client
 // delivered for it, not the one an earlier revision carried.
 #[tokio::test]
