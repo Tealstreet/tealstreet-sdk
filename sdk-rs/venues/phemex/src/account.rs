@@ -28,6 +28,10 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 const CURRENCIES: [&str; 2] = ["USDT", "USDC"];
+/// Missed reads before a currency stops holding back the others: a slow one still does.
+const UNREAD_MISSES: u32 = 3;
+/// Phemex TE_CANNOT_FIND_WALLET_OF_THIS_CURRENCY.
+const NO_WALLET: i64 = 11097;
 const RETAINED_EVENTS: usize = 20_000;
 const SNAPSHOT_DEADLINE_MS: f64 = 20_000.;
 const SOCKET: Config = Config {
@@ -42,7 +46,12 @@ const SOCKET: Config = Config {
 #[derive(Default)]
 struct Slice {
     positions_clean: bool,
-    balance: Balance,
+    /// `None` until a read or an account push carries this currency.
+    balance: Option<Balance>,
+    /// The venue's last answer: the account has no wallet in this currency.
+    no_wallet: bool,
+    /// Reads failed or unanswered in a row without ever giving a balance.
+    misses: u32,
     revision: u64,
     last_timestamp: u64,
 }
@@ -184,6 +193,16 @@ pub(crate) fn read_refusal(response: &Response<'_>) -> Option<safe_cex_engine::V
                 .kind(safe_cex_engine::ErrorKind::RateLimited)
         })
     })
+}
+/// Phemex's definite answer that the account has no wallet in the currency asked for.
+pub(crate) fn no_wallet(response: &Response<'_>) -> bool {
+    #[derive(Deserialize)]
+    struct Evidence {
+        code: i64,
+    }
+    response.status < 500
+        && !matches!(response.status, 401 | 403 | 429)
+        && serde_json::from_str::<Evidence>(response.body).is_ok_and(|e| e.code == NO_WALLET)
 }
 pub(crate) fn key_refusal(response: &Response<'_>) -> Option<safe_cex_engine::VenueError> {
     #[derive(Deserialize)]
@@ -874,6 +893,53 @@ impl PhemexPerpetuals {
             self.account_failed(cx, read.native, error);
         }
     }
+    /// No wallet is a read with nothing in it: neither listed nor waited for. While a position
+    /// in that currency is stored the answer contradicts it, so the read counts as failed.
+    pub(crate) fn account_read_no_wallet(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: Background<Request>,
+    ) {
+        let currency = read.native.currency;
+        if holds_position(cx, currency) {
+            self.account_read_failed(cx, read, "no wallet, but a position is open");
+            return;
+        }
+        let current = self.currency_read_current(&read);
+        let _ = cx.finish_http_context(read.read.context());
+        if !current {
+            return;
+        }
+        self.account.reads[currency] = None;
+        self.account.read_error = None;
+        let request = read.native;
+        let slice = &mut self.account.slices[currency];
+        if request.write_revision == self.account.write_revision
+            && request.slice_revision == slice.revision
+        {
+            slice.balance = None;
+            slice.no_wallet = true;
+            slice.misses = 0;
+            slice.revision += 1;
+            slice.positions_clean =
+                request.position_observation == self.account.position_observation;
+            cx.store.set_positions(cx.store.positions().to_vec());
+            cx.store
+                .reconcile_positions(self.account.slices.iter().all(|s| s.positions_clean));
+            self.account_publish_balance(cx);
+            let (key, cycle) = (currency as u8, request.cycle as u32);
+            self.account.fresh_positions.committed(cx, key, cycle, &[]);
+        }
+        self.account_finish(cx, currency, false);
+    }
+    /// A read of `currency` failed or went unanswered; one read before keeps its last value.
+    fn account_missed(&mut self, cx: &mut Cx<'_, Pending>, currency: usize) {
+        let slice = &mut self.account.slices[currency];
+        if slice.balance.is_none() {
+            slice.misses = slice.misses.saturating_add(1);
+            self.account_publish_balance(cx);
+        }
+    }
     fn orders_read_current(&self, read: &Background<OrdersRead>) -> bool {
         self.account
             .reconcile
@@ -1162,13 +1228,15 @@ impl PhemexPerpetuals {
             }
             // Derived over the committed slice, retained copies included, as WS pushes do.
             let upnl = currency_upnl(cx, currency);
-            self.account.slices[currency].balance = Balance {
+            self.account.slices[currency].no_wallet = false;
+            self.account.slices[currency].misses = 0;
+            self.account.slices[currency].balance = Some(Balance {
                 // Account pushes use the same raw field and subtract this currency's UPnL.
                 total: envelope.data.account.total - upnl,
                 used: envelope.data.account.used,
                 free: envelope.data.account.total - envelope.data.account.used,
                 upnl,
-            };
+            });
             self.account.slices[currency].revision += 1;
             self.account_publish_balance(cx);
             let key = currency as u8;
@@ -1203,27 +1271,53 @@ impl PhemexPerpetuals {
         });
         let (key, read) = (request.currency as u8, request.cycle as u32);
         self.account.fresh_positions.failed(cx, key, read, &fresh);
+        self.account_missed(cx, request.currency);
         self.account_finish(cx, request.currency, true);
     }
+    /// Lists each currency once it is read; the total, which marks the balance loaded, waits for
+    /// all of them. An unread currency is never a zero (TEAL-1133): once its reads keep failing it
+    /// is listed as NaN, no reading, so only its own markets wait. One with no wallet is left out.
     fn account_publish_balance(&self, cx: &mut Cx<'_, Pending>) {
-        let mut balance = Balance::default();
-        for slice in &self.account.slices {
-            balance.total += slice.balance.total;
-            balance.used += slice.balance.used;
-            balance.free += slice.balance.free;
-            balance.upnl += slice.balance.upnl;
+        let mut total = Balance::default();
+        let mut currencies = Vec::with_capacity(CURRENCIES.len());
+        let read = cx.store.loaded().balance
+            || self
+                .account
+                .slices
+                .iter()
+                .any(|slice| slice.balance.is_some());
+        let mut waiting = false;
+        for (index, slice) in self.account.slices.iter().enumerate() {
+            let balance = if let Some(balance) = &slice.balance {
+                total.total += balance.total;
+                total.used += balance.used;
+                total.free += balance.free;
+                total.upnl += balance.upnl;
+                balance.clone()
+            } else if slice.no_wallet && !holds_position(cx, index) {
+                continue;
+            } else if read && (slice.no_wallet || slice.misses >= UNREAD_MISSES) {
+                Balance {
+                    total: f64::NAN,
+                    used: f64::NAN,
+                    free: f64::NAN,
+                    upnl: f64::NAN,
+                }
+            } else {
+                waiting = true;
+                continue;
+            };
+            currencies.push(CurrencyBalance {
+                currency: CURRENCIES[index].to_owned(),
+                balance,
+            });
         }
-        balance.upnl = (balance.upnl * 100.).round() / 100.;
-        cx.store.set_balance(balance);
-        // Unread slices publish as zeros, matching TS failing closed per currency.
-        let mut currencies: Vec<CurrencyBalance> = CURRENCIES
-            .iter()
-            .zip(&self.account.slices)
-            .map(|(currency, slice)| CurrencyBalance {
-                currency: (*currency).to_owned(),
-                balance: slice.balance.clone(),
-            })
-            .collect();
+        if !waiting {
+            total.upnl = (total.upnl * 100.).round() / 100.;
+            cx.store.set_balance(total);
+        } else if currencies.is_empty() {
+            return;
+        }
         currencies.sort_by(|a, b| a.currency.cmp(&b.currency));
         cx.store.set_currency_balances(currencies);
     }
@@ -1851,7 +1945,9 @@ impl PhemexPerpetuals {
                     cx.store.set_positions(keep);
                 }
                 self.account.slices[currency].revision += 1;
-                self.account.slices[currency].balance.upnl = currency_upnl(cx, currency);
+                if let Some(balance) = &mut self.account.slices[currency].balance {
+                    balance.upnl = currency_upnl(cx, currency);
+                }
             }
             self.account_publish_balance(cx);
         }
@@ -1869,12 +1965,14 @@ impl PhemexPerpetuals {
                 }
                 self.account.slices[currency].last_timestamp = message.timestamp;
                 let upnl = currency_upnl(cx, currency);
-                self.account.slices[currency].balance = Balance {
+                self.account.slices[currency].no_wallet = false;
+                self.account.slices[currency].misses = 0;
+                self.account.slices[currency].balance = Some(Balance {
                     used: row.used,
                     free: row.total - row.used,
                     total: row.total - upnl,
                     upnl,
-                };
+                });
                 self.account.slices[currency].revision += 1;
             }
             self.account_publish_balance(cx);
@@ -2953,6 +3051,11 @@ impl PhemexPerpetuals {
                 let read = self.account.cycle as u32;
                 self.account.fresh_positions.failed(cx, key, read, &lost);
             }
+            for currency in 0..CURRENCIES.len() {
+                if self.account.pending & (1 << currency) != 0 {
+                    self.account_missed(cx, currency);
+                }
+            }
             self.account.cycle += 1;
             self.account.pending = 0;
             self.account.failures = self.account.failures.saturating_add(1);
@@ -3001,6 +3104,13 @@ impl State {
         }
         cx.store.set_hedged(self.any_hedged());
     }
+}
+fn holds_position(cx: &Cx<'_, Pending>, currency: usize) -> bool {
+    cx.store.positions().iter().any(|p| {
+        cx.store
+            .market(&p.symbol)
+            .is_some_and(|m| m.quote == CURRENCIES[currency])
+    })
 }
 fn currency_upnl(cx: &Cx<'_, Pending>, currency: usize) -> f64 {
     let upnl: f64 = cx

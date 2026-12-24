@@ -765,7 +765,10 @@ fn native_cycle_timer_revokes_late_currency_and_retains_successful_slice() {
         200,
         &envelope("USDC", 999., 0., ETH),
     );
-    assert_eq!(e.store().balance().total, 990.);
+    let listed = e.store().currency_balances().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].balance.total, 990.);
+    assert!(!e.store().loaded().balance);
     assert_eq!(e.store().positions().len(), 1);
     let actions: Vec<_> = e.drain_actions().collect();
     let refresh = actions
