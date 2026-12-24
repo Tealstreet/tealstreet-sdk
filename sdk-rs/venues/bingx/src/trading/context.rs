@@ -261,6 +261,7 @@ impl Entry {
         &self,
         cx: &mut Cx<'_, Pending>,
         count: usize,
+        refusals_complete: bool,
     ) -> Option<(Plan, Slot)> {
         let Self::Preflight(owner, credential) = self else {
             return None;
@@ -272,7 +273,7 @@ impl Entry {
         let policy = SerialPolicy {
             credential: Some(credential.clone()),
             pacing: None,
-            refusals_complete: false,
+            refusals_complete,
         };
         match cx.admit_serial_plan(owner, SERIAL, policy) {
             Ok(admitted) => Some(admitted),

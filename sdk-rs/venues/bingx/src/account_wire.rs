@@ -120,16 +120,6 @@ impl ListenKey<'_> {
 }
 
 #[derive(Deserialize)]
-pub struct ModeEnvelope {
-    pub data: Mode,
-}
-#[derive(Deserialize)]
-pub struct Mode {
-    #[serde(rename = "dualSidePosition", deserialize_with = "boolean")]
-    pub dual: bool,
-}
-
-#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BalanceRow<'a> {
     #[serde(borrow)]

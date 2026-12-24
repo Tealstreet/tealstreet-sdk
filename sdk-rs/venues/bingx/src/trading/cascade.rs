@@ -2888,7 +2888,7 @@ impl Job {
     pub(super) fn next_call(&self) -> safe_cex_engine::request_context::plan::SerialCall {
         use safe_cex_engine::request_context::{Operation, plan::SerialCall};
         match self.steps.front().map(|step| &step.call) {
-            Some(Call::Read { .. }) => SerialCall {
+            Some(Call::Read { .. } | Call::ReadMode) => SerialCall {
                 operation: Operation::Read,
                 attempts: 1,
                 ..SERIAL
@@ -2901,6 +2901,9 @@ impl Job {
                 ..SERIAL
             },
             Some(Call::Cancel { .. }) if self.cascade.is_some() => SERIAL,
+            Some(Call::Leverage { .. }) if self.leverage.as_ref().is_some_and(|c| c.repeats()) => {
+                SERIAL
+            }
             _ => SerialCall {
                 attempts: 1,
                 ..SERIAL

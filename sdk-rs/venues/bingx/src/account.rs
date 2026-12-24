@@ -30,7 +30,8 @@ use safe_cex_engine::{
 use std::collections::{HashMap, HashSet, VecDeque};
 
 const LISTEN_KEY: &str = "/openApi/user/auth/userDataStream";
-const POSITION_MODE: &str = "/openApi/swap/v1/positionSide/dual";
+use crate::paths::POSITION_MODE;
+use crate::wire::ModeEnvelope;
 const POSITIONS: &str = "/openApi/swap/v2/user/positions";
 const BALANCE: &str = "/openApi/swap/v3/user/balance";
 const OPEN_ORDERS: &str = "/openApi/swap/v2/trade/openOrders";
@@ -926,6 +927,20 @@ impl Account {
 
     pub(crate) fn mode_known(&self) -> bool {
         self.mode_known
+    }
+
+    /// A command read or set the mode, or BingX refused the stored one, which the
+    /// next poll or command re-reads.
+    pub(crate) fn mode_changed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        credentials: &Credentials,
+        known: bool,
+    ) {
+        if !std::mem::replace(&mut self.mode_known, known) && known {
+            self.bump_positions();
+            self.fetch_positions(cx, credentials);
+        }
     }
 
     pub fn reconcile(&mut self, cx: &mut Cx<'_, Pending>, credentials: &Credentials) {

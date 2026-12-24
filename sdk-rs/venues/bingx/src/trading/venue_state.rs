@@ -1,6 +1,6 @@
 //! BingX's VENUE_STATE section (`Venue::export_venue_state`): what a frame-fed
-//! engine's writes read that the store frames do not carry. Places refuse until
-//! the position mode is known, and amends need each open order's native
+//! engine's writes read that the store frames do not carry. Places, leverage
+//! and price moves read an unknown position mode first, and amends need each open order's native
 //! observation (kind, position side, attached, native status).
 //!
 //! Version 6, little-endian: a version byte; a flags byte (mode known); the

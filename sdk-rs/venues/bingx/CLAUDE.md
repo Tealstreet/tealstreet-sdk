@@ -1,5 +1,8 @@
 # BingX agent notes
 
+An unread or BingX-refused position mode is unknown, never one-way: any write that picks a
+side or `reduceOnly` goes through `Trading::needs_mode` (TEAL-1164, README "Position mode").
+
 Protective amend admission preserves the guard's `PROTECTIVE_AMEND_REFUSED` cause
 alongside `invalidInput` / `notSent` so callers can warn based on the typed refusal (TEAL-784).
 
