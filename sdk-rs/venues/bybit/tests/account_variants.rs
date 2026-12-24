@@ -219,6 +219,32 @@ fn hyro_stream_during_snapshot_requires_fresh_snapshot() {
     assert!(h.engine.store().loaded().positions);
 }
 
+/// Captured live on 2026-12-23 (TEAL-972), ids, symbol, amounts and times replaced: HyroTrader lists a
+/// position's own stop with `tpslMode`, and pushes every change of it without.
+#[test]
+fn hyro_live_push_keeps_a_whole_position_stop_whole() {
+    const LISTED: &str = r#"{"retCode":0,"retMsg":"OK","result":{"category":"linear","list":[{"activePrice":"","avgPrice":"","createType":"CreateByStopLoss","createdTime":"1700000071566","cumExecFee":"0","cumExecQty":"0","feeRateBps":0,"leavesQty":"2","liquidityType":"None","ocoGroupId":"","orderId":"whole","orderLinkId":"","orderStatus":"Untriggered","orderType":"Market","positionIdx":0,"price":"","qty":"2","reduceOnly":true,"rejectReason":"EC_NoError","side":"Sell","statusReason":"","stopLoss":"","stopOrderType":"StopLoss","symbol":"BTCUSDT","takeProfit":"","timeInForce":"GTC","tpslMode":"Full","trailingActive":false,"trailingPeakPrice":"","trailingStop":"","triggerBy":"MarkPrice","triggerPrice":"60000","updatedTime":"1700000071566"}],"nextPageCursor":""}}"#;
+    // After a partial close: the same stop at the position's new size.
+    const PUSHED: &str = r#"{"topic":"order","data":[{"activePrice":"","avgPrice":"","createdTime":"1700000071566","cumExecFee":"0","cumExecQty":"0","feeRateBps":0,"leavesQty":"1.5","liquidityType":"None","ocoGroupId":"","orderId":"whole","orderLinkId":"","orderStatus":"Untriggered","orderType":"Market","positionIdx":0,"price":"","qty":"1.5","reduceOnly":true,"rejectReason":"EC_NoError","side":"Sell","statusReason":"","stopOrderType":"StopLoss","symbol":"BTCUSDT","timeInForce":"GTC","trailingActive":false,"trailingPeakPrice":"","trailingStop":"","triggerBy":"MarkPrice","triggerPrice":"60000","updatedTime":"1700000076759"}]}"#;
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    h.respond("/v5/order/realtime", 200, LISTED);
+    h.respond("/v5/position/list", 200, POSITIONS);
+    h.respond("/v5/account/wallet-balance", 200, WALLET);
+    let amount = |h: &Harness, id: &str| h.engine.store().order(id).unwrap().amount;
+    assert_eq!(amount(&h, "whole"), 0.0, "listed");
+    h.message("/v5/private", PUSHED);
+    assert_eq!(amount(&h, "whole"), 0.0, "pushed");
+    // First seen live: a new whole stop, and a sized one beside it.
+    h.message("/v5/private", &PUSHED.replace("\"whole\"", "\"new\""));
+    assert_eq!(amount(&h, "new"), 0.0);
+    let sized = PUSHED
+        .replace("\"whole\"", "\"sized\"")
+        .replace("\"StopLoss\"", "\"PartialStopLoss\"");
+    h.message("/v5/private", &sized);
+    assert_eq!(amount(&h, "sized"), 1.5);
+}
+
 #[test]
 fn hyro_malformed_snapshot_never_becomes_empty_authority() {
     let mut h = startup(Variant::Hyrotrader);

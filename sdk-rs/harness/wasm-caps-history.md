@@ -7,6 +7,18 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-24 — #4567 raises the Bitunix ceiling
+
+Telling a whole-position TP/SL from a sized one after a reload (TEAL-972) adds a fills read and its
+proofs, on top of the 4.7 to 4.8 KB #4568 added to every family. CI measured `d714e2fef5` at the size
+below. The review fixes after it add 122 B (2350797 to 2350919 B, both built with one local toolchain),
+so about 2349519 B in CI. The cap is rule 17 on that: plus the 10240 B reserve, rounded up to a KiB.
+The combined cap is unchanged.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitunix | [2349397](https://github.com/Tealstreet/tealstreet-sdk/commit/d714e2fef55c9b2680d33067dba68116a4fa5fe4) | 2343936 | 2360320 |
+
 ## 2026-12-24 — one-off combined ceiling for six named PRs
 
 Master `dd09eaa6e2` measures 19951785 B in [its run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136198750),
@@ -5819,6 +5831,18 @@ Other families are unchanged.
 | --- | ---: | ---: | ---: | ---: | --- |
 | bybit | 3033815 | 3033088 | 3044352 | 10537 | `b0a32747cd99289f211b404690c4df859ac5c5c18a77aed70694a34ab5475a5e` |
 
+## 2026-12-24 — Hyperliquid edits of partly filled orders (#4655)
+
+A limit edit now reads what is left of the order before sizing it, and cuts the new order for a fill that
+lands during the edit (TEAL-1185). That puts the family 6,046 B over its cap. Measured by CI at
+`719907d7528` merged into `b2f2826cf05`: Rust SDK run 51620671163, job 159556597085
+(`Rust / wasm family (hyperliquid)`); the web, Node and replay outputs are identical. Rule 17 adds the
+10,240 B reserve and rounds up to a KiB. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| hyperliquid | 2691998 | 2685952 | 2702336 | 10338 | `f70254eab5de11de5df9b9c65f823af0291ec72b814bbcdceb008fd85728e52a` |
+
 ## 2026-12-24 — hosted break-even keeps the old stop (#4651)
 
 `be` waits for the exchange to list the new stop before the old one goes (TEAL-1179), which adds about 6 KB
@@ -5856,3 +5880,6 @@ also sets for its own growth, so the two PRs agree. Other families are unchanged
 | kucoin | [2177104](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686389) | 2177024 | 2188288 | 11184 | `c46095c7519a09aa47c28c7d9952edf6bddf0e1bfb77823030e3874eae7282c9` |
 | lighter | [2614877](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686370) | 2615296 | 2625536 | 10659 | `ed8a95a2e2fc8fecde3e955b30f651f2c84a3a332441029927d7cfe54518c36b` |
 | okx | [2430277](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686452) | 2430976 | 2441216 | 10939 | `d940b43c3d3b52552f5dd58dd8cee523711242ce41da39ef76e64017463c7af2` |
+
+Merged with master `5efe90cc2d`: Bitunix keeps 2361344 above, the higher of this cap and the 2360320 from
+#4567, and Hyperliquid takes the cap from #4655.

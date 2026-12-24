@@ -80,7 +80,19 @@ pub type AuthorityGuard = Box<dyn std::any::Any + Send>;
 /// (`Engine::take_signing_authority`): held until the work itself ends.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
-pub struct SigningLease(#[allow(dead_code)] Vec<AuthorityGuard>);
+pub struct SigningLease(Vec<AuthorityGuard>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SigningLease {
+    pub fn new(guards: Vec<AuthorityGuard>) -> Self {
+        Self(guards)
+    }
+
+    /// Whether one of the signing command's authorities issued a `T` guard.
+    pub fn holds<T: std::any::Any>(&self) -> bool {
+        self.0.iter().any(|guard| (**guard).is::<T>())
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 impl std::fmt::Debug for SigningLease {
@@ -7685,6 +7697,22 @@ impl<V: Venue> Engine<V> {
                         *command,
                         VenueError::new(crate::model::REDUCE_ONLY_LEGS_REFUSAL)
                             .outcome(crate::Outcome::NotSent),
+                    );
+                    return;
+                }
+                // TEAL-1181: the entry would fill later with no stop, so nothing is sent.
+                if let Command::PlaceOrders { command, orders } = &command
+                    && self.venue.capabilities().refuses_resting_entry_legs
+                    && orders
+                        .iter()
+                        .any(crate::model::PlaceOrderOpts::resting_entry_with_attached_legs)
+                {
+                    cx.refuse_before_entry(
+                        *command,
+                        VenueError::new(crate::model::resting_entry_legs_refusal(
+                            self.venue.display_name(),
+                        ))
+                        .outcome(crate::Outcome::NotSent),
                     );
                     return;
                 }

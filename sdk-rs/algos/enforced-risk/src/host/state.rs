@@ -90,9 +90,17 @@ const TRADER_WHOLE_STOP_VENUES: [&str; 5] = ["okx", "okxdemo", "okxeu", "okxeude
 /// again as a pair with the other one just placed.
 const PAIRED_BY_REPLACEMENT_VENUES: [&str; 2] = ["woo", "blofin"];
 /// TS: NO_LEGACY_ADOPTION_VENUES. Their list cannot tell an older build's whole stop from the
-/// trader's, so it is taken as the trader's (TEAL-939).
-const NO_LEGACY_ADOPTION_VENUES: [&str; 7] = [
-    "woofi", "kodiakfi", "mode", "what", "woo", "blofin", "bitunix",
+/// trader's, so it is taken as the trader's (TEAL-939). On Hyperliquid every own stop carries its
+/// tag, and an adopted one would be cancelled to move it (TEAL-1150).
+const NO_LEGACY_ADOPTION_VENUES: [&str; 8] = [
+    "woofi",
+    "kodiakfi",
+    "mode",
+    "what",
+    "woo",
+    "blofin",
+    "bitunix",
+    "hyperliquid",
 ];
 
 /// TS: AutoStopTradeState (`undefined` is `None` at the call: nothing known, the record stays).
