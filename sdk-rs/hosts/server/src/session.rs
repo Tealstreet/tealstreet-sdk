@@ -1102,6 +1102,7 @@ impl Session {
     /// Exercise the trusted construction entry point from this authenticated
     /// socket without enabling a new socket operation.
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn delegated_test_build(
         &self,
         init: InitPayload,

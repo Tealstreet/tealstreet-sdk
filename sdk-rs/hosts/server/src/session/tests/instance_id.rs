@@ -1,3 +1,5 @@
+// The protected signer store is Linux-only, so tests that need it are Linux-only too.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 use super::*;
 
 fn init(instance_id: Option<&str>) -> InitPayload {
@@ -1271,6 +1273,7 @@ async fn delegated_mode_refusal_reply(
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn delegated_mode_refusal_uses_the_requested_registration_after_join() {
     delegated_mode_refusal_reply(
@@ -1281,26 +1284,31 @@ async fn delegated_mode_refusal_uses_the_requested_registration_after_join() {
     .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn delegated_mode_refusal_preserves_no_id_bytes_after_a_tagged_join() {
     delegated_mode_refusal_reply(true, Some("prior-registration"), None).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn delegated_mode_refusal_uses_a_fresh_registration() {
     delegated_mode_refusal_reply(false, None, Some("current-registration")).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn delegated_mode_refusal_preserves_legacy_bytes() {
     delegated_mode_refusal_reply(true, None, None).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn delegated_mode_refusal_preserves_empty_id_bytes_after_a_tagged_join() {
     delegated_mode_refusal_reply(true, Some("prior-registration"), Some("")).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn delegated_mode_refusal_preserves_fresh_legacy_bytes() {
     delegated_mode_refusal_reply(false, None, None).await;
@@ -1429,16 +1437,19 @@ async fn queued_mode_refusal_retired_queue(
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn queued_mode_refusal_retires_before_legacy_replacement() {
     queued_mode_refusal_retired_queue(None, None, false).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn queued_mode_refusal_retires_before_tagged_replacement() {
     queued_mode_refusal_retired_queue(Some("prior"), Some("refused-current"), false).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn queued_mode_refusal_retires_during_user_switch() {
     queued_mode_refusal_retired_queue(Some("prior"), Some("refused-current"), true).await;

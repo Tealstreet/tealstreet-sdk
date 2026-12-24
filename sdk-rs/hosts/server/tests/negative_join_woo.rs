@@ -8,6 +8,7 @@ use woo_fixture::Woo;
 
 macro_rules! suite {
     ($module:ident, $venue:ty) => {
+        #[cfg(target_os = "linux")]
         mod $module {
             use super::*;
             #[tokio::test]

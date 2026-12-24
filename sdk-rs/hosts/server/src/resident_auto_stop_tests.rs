@@ -1,3 +1,5 @@
+// The protected signer store is Linux-only, so tests that need it are Linux-only too.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 use super::*;
 use safe_cex_algos::{Change, CommandFuture};
 use safe_cex_engine::engine::CommandId;
