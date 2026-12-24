@@ -138,7 +138,7 @@ is why a stop's mint must not carry it; a caller that sends a broker-prefixed ID
 Because NX asks for a mint on every manual stop, the OKX and BloFin TS rules honor only sized stops:
 a whole-position stop gets no caller ID there, so it keeps an engine ID and still merges with the
 other full leg as before. Bitget never merges and honors both. An edit that the venue
-performs as cancel and re-place (a Bitget UTA full-position stop) gives the replacement a generated
+performs as cancel and re-place (giving a Bitget UTA full-position stop a size) gives the replacement a generated
 ID, as every cancel+replace does; NX still adopts untagged stops on an Auto SL side.
 
 ## Protective orders and child namespace continuity
