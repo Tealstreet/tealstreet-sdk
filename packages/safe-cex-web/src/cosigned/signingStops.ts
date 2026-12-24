@@ -118,7 +118,12 @@ export function createSigningStops<Account>() {
         if (wiped) return;
         wiped = true;
         signing.delete(instanceId);
-        wipe();
+        try {
+          wipe();
+        } catch (error) {
+          // The signer is already dropped above; the report and the close must still happen.
+          console.error('[cosigned] a removed account did not shut down cleanly', error);
+        }
       };
       const signingTimer = setTimeout(endSigning, STOP_SIGNING_MS);
       const reportTimer = setTimeout(() => end(instanceId), STOP_REPORT_MS);
