@@ -308,7 +308,9 @@ describe('BreakevenCommand', () => {
     it('sends nothing when the stop is already at break-even', async () => {
       for (const name of ['okx', 'bingx']) {
         const ex = makeExchange([pos()], [order({ id: 'sl', price: 50_000 })], name);
-        expect((await run(ex)).value?.success).toBe(true);
+        const { value, success } = await run(ex);
+        expect(value?.success).toBe(true);
+        expect(success).toContain('Your stop is already at 50000');
         expect(ex.updateOrder).not.toHaveBeenCalled();
         expect(ex.placeOrder).not.toHaveBeenCalled();
       }
@@ -395,6 +397,19 @@ describe('BreakevenCommand', () => {
       });
     });
 
+    it.each([
+      ['edited', [order({ id: 'sl' })], pos(), 'New stop accepted at 50000'],
+      ['placed with none before', [], pos(), 'New stop accepted at 50000'],
+      ['a take profit', [], pos({ entryPrice: 52_000 }), 'Take profit accepted at 52000'],
+    ])('claims only acceptance where reads prove nothing: %s', async (_name, orders, position, says) => {
+      const ex = makeExchange([position], orders, 'bitunix');
+      vi.mocked(ex.requestOrdersRead!).mockRejectedValue(refusal('notSent', { kind: 'unsupported' }));
+      const { value, success } = await run(ex);
+      expect(value?.success).toBe(true);
+      expect(success).toContain(says);
+      expect(success).not.toMatch(/moved|placed/);
+    });
+
     it('names an old stop that could not be cancelled', async () => {
       const ex = makeExchange([pos()], [sized({ id: 'a' })]);
       vi.mocked(ex.cancelOrders!).mockRejectedValue(refusal('rejected'));
@@ -438,7 +453,11 @@ describe('BreakevenCommand', () => {
       const { error } = await run(ex);
       expect(error).toMatchObject({
         outcome,
-        message: expect.stringMatching(/stop stays: 47000 \(sl\): venue said no/),
+        message: expect.stringMatching(
+          new RegExp(
+            `take profit at 52000 was ${outcome === 'unknown' ? 'not confirmed' : 'refused'}.*stop stays: 47000 \\(sl\\): venue said no`,
+          ),
+        ),
       });
       expect(ex.cancelOrders).not.toHaveBeenCalled();
     });

@@ -163,7 +163,8 @@ then says "Stop moved". `be` exits 1, and names the stops it knows of, when:
 - **The new stop isn't confirmed within 10 seconds.** You may have both the old and new
   stop open.
 - **The CLI can't confirm it at all.** On Bitunix, KuCoin, MEXC and WOO, `be` can't prove
-  the new stop is listed, so it keeps your smaller stops. Check, then cancel them.
+  the new stop is listed, so it keeps your old stops. Check, then cancel them. With no old
+  stops to remove, it exits 0 and says "New stop accepted" instead of "Stop moved".
 
 OKX, Binance and Bitunix hold one whole-position stop. If yours has a limit price, they
 may refuse `be` every time. Replace it with a market stop by hand.
