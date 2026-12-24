@@ -5843,6 +5843,37 @@ lands during the edit (TEAL-1185). That puts the family 6,046 B over its cap. Me
 | --- | ---: | ---: | ---: | ---: | --- |
 | hyperliquid | 2691998 | 2685952 | 2702336 | 10338 | `f70254eab5de11de5df9b9c65f823af0291ec72b814bbcdceb008fd85728e52a` |
 
+## 2026-12-24 — TEAL-1158 Bitget kept-size read-back (#4628)
+
+Commit `8438863a959` reads a stop back after an edit of both its price and size. Measured by CI in Rust SDK run
+51592636803, job 159462476484 (`Rust / wasm family (bitget)`), 2,251 B over the cap; the web, Node and replay
+outputs are identical. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3188939 | 3186688 | 3200000 | 11061 | `c34fcd6c235d5b6f49b74f8913070e796d9ea67cc62ac37120b2c775a8cf7761` |
+
+## 2026-12-24 — Bitget after #4507, #4639 and the rest of #4628
+
+Measured by CI on head `355b9dbfbbe` merged with master `6b6237106ff`, in Rust SDK run 51620194085, job 159555322456
+(`Rust / wasm family (bitget)`), 3,357 B over the cap; the web, Node and both replay jobs give the same size. Rule 17
+adds the 10,240 B reserve and rounds up to a KiB. Other families are unchanged.
+
+This raise includes, from master `e0567c26253` at 3,178,415 B:
+
+| change | growth B |
+| --- | ---: |
+| #4507 (Bybit ticker interest; shared code), merged | +2029 |
+| #4639 (cancel the rest when one named order has to stay), merged | +4155 |
+| #4628 (read a stop back after an edit of its price and size, and accept wrapped lists) | +18758 |
+
+#4556, merged since, adds nothing. #4615, #4649 and #4652 are not included; their own CI shows +27 B, +47 B and
++13,152 B, so #4652 needs its own raise on top of this one.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3203357 | 3200000 | 3214336 | 10979 | `83f1f85455fbbb67b896a01903d353f1a32d4e8330e475d23607412f7e43029c` |
+
 ## 2026-12-24 — hosted break-even keeps the old stop (#4651)
 
 `be` waits for the exchange to list the new stop before the old one goes (TEAL-1179), which adds about 6 KB
