@@ -307,6 +307,14 @@ pub struct PlaceOrderOpts {
         skip_serializing_if = "Option::is_none"
     )]
     pub attached_stop_scope: Option<AttachedStopScope>,
+    /// The resting stop this one replaces, by order id. Coinbase leaves it out of its reduce-only
+    /// size check (TEAL-1122); other venues ignore it.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub replaces_order_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
@@ -802,6 +810,12 @@ mod strict_codecs {
             skip_serializing_if = "Option::is_none"
         )]
         attached_stop_scope: Option<AttachedStopScope>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        replaces_order_id: Option<String>,
     }
 
     impl<'de> serde::Deserialize<'de> for super::PlaceOrderOpts {

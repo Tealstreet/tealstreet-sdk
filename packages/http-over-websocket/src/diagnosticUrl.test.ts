@@ -3,11 +3,20 @@ import { describe, expect, it, test } from 'vitest';
 import { diagnosticUrl, stripDiagnosticUrlQueries } from './diagnosticUrl';
 import { parseRelayUrl } from './tunnelEndpoints';
 
+// A public canary built from short pieces, as redaction fixtures are.
+const hookSecret = ['k9QzP2', 'xWv7Lm', 'R4tYb8', 'Nc'].join('');
+
 describe('diagnostic URLs', () => {
   it.each([
     ['https://user:password@api.example.com/private?signature=secret#token', 'https://api.example.com/private'],
     ['/private?sign=secret#token', '/private'],
     ['not-a-url?key=secret', '[invalid URL]'],
+    // A webhook's path segment after its id is its secret (TEAL-656, REALTIME_EVENTS_v1 §13.3).
+    [
+      `https://connect-tyo.tealstreet.io/hooks/v1/wh_01/${hookSecret}?x=1`,
+      'https://connect-tyo.tealstreet.io/hooks/v1/wh_01/[REDACTED]',
+    ],
+    [`/hooks/v1/wh_01/${hookSecret}`, '/hooks/v1/wh_01/[REDACTED]'],
   ])('keeps only origin and path for %s', (url, expected) => {
     expect(diagnosticUrl(url)).toBe(expected);
   });
@@ -30,6 +39,18 @@ describe('diagnostic URLs', () => {
       expect((error as Error).message).not.toContain('secret');
     }
   });
+});
+
+test.each([
+  ['double-encoded', `lost %252Fhooks%252Fv1%252Fwh_01%252F${hookSecret} upstream`],
+  ['escaped secret characters', `lost /hooks/v1/wh_01/${hookSecret.slice(0, 4)}%6B${hookSecret.slice(4)} upstream`],
+])('does not leak a %s webhook secret', (_, text) => {
+  const stripped = stripDiagnosticUrlQueries(text);
+  expect(stripped).not.toContain(hookSecret.slice(4));
+  const projected = diagnosticUrl(`https://connect-tyo.tealstreet.io/${text.split(' ')[1].replace(/^\//, '')}`);
+  // The webhook id stays; separators may still be escaped once.
+  expect(projected).toMatch(/wh_01(?:\/|%2F)\[REDACTED\]$/);
+  expect(projected).not.toContain(hookSecret.slice(4));
 });
 
 test.each([

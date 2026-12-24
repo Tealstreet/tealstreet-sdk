@@ -898,7 +898,7 @@ export class CoinbaseExchange extends BaseExchange {
           this.emitAndLogError(`Coinbase CFM market skipped: invalid contract size for ${m.product_id}`);
           continue;
         }
-        const contractSize = cfmContractSize ?? parseFloat(m.future_product_details?.contract_size || '1');
+        const contractSize = cfmContractSize ?? 1; // Only CFM futures are ordered in contracts (TEAL-1113).
         const base = m.future_product_details?.contract_root_unit || m.base_currency_id || m.product_id.split('-')[0];
 
         const market: Market = {
