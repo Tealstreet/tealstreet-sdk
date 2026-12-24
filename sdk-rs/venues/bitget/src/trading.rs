@@ -5480,10 +5480,23 @@ fn listed_stop_size(body: &str, id: &str, updated: &[Order]) -> Option<f64> {
         #[serde(default)]
         take_profit: Number,
     }
-    let rows = serde_json::from_str::<Envelope<Vec<Row<'_>>>>(body)
-        .ok()?
-        .checked()
-        .ok()?;
+    /// The census reads these shapes for this endpoint too.
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Wrapped<'a> {
+        #[serde(borrow)]
+        entrusted_list: Option<Vec<Row<'a>>>,
+        #[serde(borrow)]
+        list: Option<Vec<Row<'a>>>,
+    }
+    let rows = match serde_json::from_str::<Envelope<Vec<Row<'_>>>>(body) {
+        Ok(reply) => reply.checked().ok()?,
+        Err(_) => {
+            let reply = serde_json::from_str::<Envelope<Wrapped<'_>>>(body).ok()?;
+            let data = reply.checked().ok()?;
+            data.entrusted_list.or(data.list)?
+        }
+    };
     let mut matching = rows.iter().filter(|row| row.order_id.text() == id);
     let row = matching.next()?;
     if matching.next().is_some() {

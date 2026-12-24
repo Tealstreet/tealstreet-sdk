@@ -314,6 +314,19 @@ fn only_a_row_at_the_new_price_with_the_requested_size_confirms_it() {
     let applied = r#"{"orderId":"stop","qty":"0.3","stopLoss":"85"}"#;
     for (case, status, body, confirmed) in [
         ("applied", 200, listed(&format!("[{applied}]")), true),
+        (
+            "wrapped in entrustedList",
+            200,
+            listed(&format!(r#"{{"entrustedList":[{applied}]}}"#)),
+            true,
+        ),
+        (
+            "wrapped in list",
+            200,
+            listed(&format!(r#"{{"list":[{applied}]}}"#)),
+            true,
+        ),
+        ("null list", 200, listed(r#"{"list":null}"#), false),
         ("server error", 500, listed(&format!("[{applied}]")), false),
         (
             "error code",
