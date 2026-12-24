@@ -5923,3 +5923,10 @@ identical. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. #4652 is no
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | bitget | 3255531 | 3255296 | 3266560 | 11029 | `6b5bd76a6c81a8b5ec35d275a08763974793b873fc5e9241cf2c969ac069551e` |
+
+The combined module is 6,966 B over its cap in the same run (job 159731267496, `Rust / replay combined consumers`);
+job 159731267444 measures the same bytes.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | 20085558 | 20078592 | 20096000 | 10442 | `cbbb6b0f175001f82dd6f8e75d54bf542b6091a9cae7a09848beabfa87dff077` |
