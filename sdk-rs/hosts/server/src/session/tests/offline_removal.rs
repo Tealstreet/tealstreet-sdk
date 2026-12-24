@@ -12,6 +12,8 @@ async fn settle() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 }
 
+const PROOF: &str = "proof-r1";
+
 /// One account running algos under socket 7, whose session parked as `r1`.
 async fn parked(other_device: bool) -> Page {
     let registry = crate::accounts::tests::registry();
@@ -42,6 +44,7 @@ async fn parked(other_device: bool) -> Page {
         );
     }
     registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+    registry.bind_resume_proof("r1", PROOF);
     Page {
         registry,
         account,
@@ -54,6 +57,7 @@ async fn connect(
     registry: &Arc<Registry>,
     user: &str,
     from: &str,
+    proof: &str,
 ) -> (Session, crate::out::Receiver) {
     let (out, sent, _) = Out::channel(64);
     let identity = Identity {
@@ -68,6 +72,7 @@ async fn connect(
     let metrics = Arc::new(Metrics::default());
     let mut session = Session::new(registry.clone(), metrics, identity, out);
     session.open().await;
+    session.present_resume_proof(proof).await;
     (session, sent)
 }
 
@@ -105,7 +110,7 @@ async fn a_resumed_page_stops_what_it_removed_unless_another_device_holds_it() {
         .run_until(async {
             for other_device in [false, true] {
                 let page = parked(other_device).await;
-                let (mut session, mut sent) = connect(&page.registry, "u", "r1").await;
+                let (mut session, mut sent) = connect(&page.registry, "u", "r1", PROOF).await;
                 assert!(session.joined.contains_key("acct"), "resumed");
                 assert_eq!(page.link.socket(), session.socket);
                 let asked = super::signing_diagnostics::signing(page.link.clone());
@@ -139,13 +144,13 @@ async fn a_removal_reaches_a_session_that_a_dropped_socket_already_resumed() {
                 [(true, false), (true, true), (false, false), (false, true)]
             {
                 let page = parked(other_device).await;
-                let (second, _second_sent) = connect(&page.registry, "u", "r1").await;
+                let (second, _second_sent) = connect(&page.registry, "u", "r1", PROOF).await;
                 assert!(second.joined.contains_key("acct"), "resumed");
                 let mut second = Some(second);
                 if drop_seen {
                     second.take().unwrap().close();
                 }
-                let (mut third, mut sent) = connect(&page.registry, "u", "r1").await;
+                let (mut third, mut sent) = connect(&page.registry, "u", "r1", PROOF).await;
                 assert!(
                     third.joined.is_empty(),
                     "a used resume id takes nothing back"
@@ -177,9 +182,9 @@ async fn a_removal_reaches_a_session_the_resume_could_not_take_over() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let page = parked(false).await;
-            let (first, _first_sent) = connect(&page.registry, "u", "r1").await;
-            let id = first.resume_id.clone();
-            let (mut second, mut sent) = connect(&page.registry, "u", &id).await;
+            let (first, _first_sent) = connect(&page.registry, "u", "r1", PROOF).await;
+            let (id, proof) = (first.resume_id.clone(), first.resume_proof.clone());
+            let (mut second, mut sent) = connect(&page.registry, "u", &id, &proof).await;
             assert!(second.joined.is_empty(), "the first never parked");
             assert!(dispose(&mut second, &mut sent).await);
             assert_removed(&page, false);
@@ -193,11 +198,31 @@ async fn a_removal_never_reaches_another_users_session() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let page = parked(false).await;
-            let (mut stranger, mut sent) = connect(&page.registry, "other", "r1").await;
+            let (mut stranger, mut sent) = connect(&page.registry, "other", "r1", PROOF).await;
             assert!(!dispose(&mut stranger, &mut sent).await);
-            let (_owner, _owner_sent) = connect(&page.registry, "u", "r1").await;
+            let (_owner, _owner_sent) = connect(&page.registry, "u", "r1", PROOF).await;
             assert!(!dispose(&mut stranger, &mut sent).await);
             assert!(page.account.handle.disposal_cause().is_none());
+        })
+        .await;
+}
+
+/// The resume id alone removes nothing, whether its session is parked, resumed or still open.
+#[tokio::test(start_paused = true)]
+async fn a_removal_needs_the_proof_of_the_session_it_names() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let page = parked(false).await;
+            let (mut unproven, mut sent) = connect(&page.registry, "u", "r1", "wrong").await;
+            assert!(!dispose(&mut unproven, &mut sent).await, "parked");
+            let (owner, _owner_sent) = connect(&page.registry, "u", "r1", PROOF).await;
+            assert!(owner.joined.contains_key("acct"), "still there to resume");
+            assert!(!dispose(&mut unproven, &mut sent).await, "resumed");
+            let (mut late, mut late_sent) =
+                connect(&page.registry, "u", &owner.resume_id, "wrong").await;
+            assert!(!dispose(&mut late, &mut late_sent).await, "still open");
+            assert!(page.account.handle.disposal_cause().is_none());
+            assert!(page.registry.holds(&page.account, owner.socket));
         })
         .await;
 }

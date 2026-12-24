@@ -69,8 +69,6 @@ pub struct Symbol<'a> {
     pub min_leverage: Option<f64>,
     #[serde(default, deserialize_with = "public_optional_number")]
     pub max_leverage: Option<f64>,
-    #[serde(default, deserialize_with = "public_optional_number")]
-    pub contract_val: Option<f64>,
     /// Limit-price band ratios; WEEX does not name their reference price (TEAL-244).
     #[serde(default, deserialize_with = "public_optional_number")]
     pub buy_limit_price_ratio: Option<f64>,
@@ -115,7 +113,8 @@ impl Symbol<'_> {
                 },
                 price: None,
             },
-            contract_size: Some(self.contract_val.unwrap_or(1.0)),
+            // Orders are sized in coin; the row's `contractVal` is only the lot (TEAL-1113).
+            contract_size: Some(1.0),
             maker_fee: Some(self.maker_fee_rate),
             taker_fee: Some(self.taker_fee_rate),
             is_expiring: None,

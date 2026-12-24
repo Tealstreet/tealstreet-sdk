@@ -1,3 +1,5 @@
+// The protected signer store is Linux-only, so tests that need it are Linux-only too.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 use super::*;
 use crate::delegated::{DelegatedPair, prepare_delegated};
 use crate::envelope::InitPayload;
@@ -103,6 +105,7 @@ fn wallet_init() -> InitPayload {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn wallet_public_metadata_cannot_satisfy_private_admission() {
     tokio::task::LocalSet::new()
@@ -161,6 +164,7 @@ async fn wallet_public_metadata_cannot_satisfy_private_admission() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn wallet_private_startup_retains_the_public_address() {
     tokio::task::LocalSet::new()
@@ -228,6 +232,7 @@ fn paradex_pair(subkey: &str) -> DelegatedPair {
     DelegatedPair::new(subkey.into(), String::new(), None).with_signing_key(MATERIAL.into())
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn wallet_paradex_key_only_shape_uses_the_existing_trusted_mapping() {
     let subkey = stark_public(1);
@@ -238,6 +243,7 @@ fn wallet_paradex_key_only_shape_uses_the_existing_trusted_mapping() {
     assert!(prepare_delegated(&paradex_init(&subkey), paradex_pair(&subkey)).is_ok());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn wallet_delegated_identity_claims_must_be_the_sealed_key() {
     let other_signer = safe_cex_crypto::ethereum::private_key_address(&format!("0x{:064x}", 2))
@@ -287,6 +293,7 @@ fn wallet_delegated_identity_claims_must_be_the_sealed_key() {
     assert!(prepare_delegated(&paradex_init(&other), paradex_pair(&other)).is_err());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn wallet_paradex_ethereum_derived_key_goes_through_the_sealed_signer_check() {
     // 64 hex digits is an Ethereum key; a 66-character key would be a Stark scalar.
@@ -335,6 +342,7 @@ fn wallet_key_only_support_does_not_admit_empty_hmac_material() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn wallet_resident_reconfiguration_keeps_public_setup_metadata() {
     let init = wallet_init();
