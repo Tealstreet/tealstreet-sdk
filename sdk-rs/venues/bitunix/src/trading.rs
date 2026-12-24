@@ -6,7 +6,7 @@ use crate::sign::Params;
 use crate::wire::Str;
 use crate::{BitunixFutures, Pending, codes, error};
 use safe_cex_engine::classify::{
-    self, BatchItem, Intent, Native, NativeCode, Released, Verdict, WriteFact,
+    self, BatchItem, Intent, Native, NativeCode, Released, SatisfiedIntent, Verdict, WriteFact,
 };
 use safe_cex_engine::credential_selection::CredentialRole;
 use safe_cex_engine::model::*;
@@ -2424,7 +2424,7 @@ impl BitunixFutures {
                     ("null", None)
                 }
                 Err(error) if self.target_gone(&request, &response, &error) => {
-                    return self.cancel_gone(cx, request, error.message);
+                    return self.cancel_gone(cx, request, &response, error);
                 }
                 Err(error) => return self.write_refused(cx, request, &response, error),
             };
@@ -3106,30 +3106,36 @@ impl BitunixFutures {
     }
     /// Ends the command's cancel of an order Bitunix no longer has. The rows keep their status
     /// for the order read that follows: 20007 does not say how the order ended.
-    fn cancel_gone(&mut self, cx: &mut Cx<'_, Pending>, request: Request, message: String) {
+    fn cancel_gone(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        response: &Response<'_>,
+        error: VenueError,
+    ) {
+        let fact = match cx.classify_write(
+            &request.context,
+            &codes::BITUNIX_CANCEL,
+            Some(&Native {
+                code: NativeCode::Int(codes::NOT_FOUND),
+                message: "",
+            }),
+            error.message.clone(),
+        ) {
+            Ok(fact) if fact.verdict() == Verdict::Satisfied(SatisfiedIntent::Cancel) => fact,
+            _ => return self.write_refused(cx, request, response, error),
+        };
         let Call::Cancel { ids, covered, .. } = &request.step.call else {
             return;
         };
-        let recorded = cx
-            .classify_write(
-                &request.context,
-                &codes::BITUNIX_CANCEL,
-                Some(&Native {
-                    code: NativeCode::Int(codes::NOT_FOUND),
-                    message: "",
-                }),
-                message,
-            )
-            .and_then(|fact| {
-                cx.http_write_fact(
-                    &request.context,
-                    WriteFact::Failed {
-                        fact,
-                        known_effects: false,
-                    },
-                    None,
-                )
-            });
+        let recorded = cx.http_write_fact(
+            &request.context,
+            WriteFact::Failed {
+                fact,
+                known_effects: false,
+            },
+            None,
+        );
         if recorded.is_err() {
             return;
         }

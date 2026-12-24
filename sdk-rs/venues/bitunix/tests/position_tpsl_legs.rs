@@ -1597,7 +1597,12 @@ fn null_id_readback_is_one_bounded_read_and_its_failure_stays_unknown() {
 
 #[test]
 fn kept_sibling_is_replaced_only_after_history_proves_the_cancel() {
-    for (history_status, proven) in [("CANCELED", true), ("NEW", false)] {
+    // Bitunix cancels a stop itself when its position closes, so nothing goes back after that.
+    for (history_status, proven) in [
+        ("CANCELED", true),
+        ("NEW", false),
+        ("SYSTEM_CANCELED", false),
+    ] {
         let (mut e, socket) = startup();
         event(&mut e, socket, &WS_BOTH.replace("UPDATE", "CREATE"));
         let actions = prepared_now(&mut e);

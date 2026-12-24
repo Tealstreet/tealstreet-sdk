@@ -1,6 +1,7 @@
 //! TEAL-919: Bitunix answers a TP/SL cancel with a typed receipt that only acknowledges the
-//! request. The cancel is Applied only when TP/SL history shows that exact order CANCELED;
-//! anything else stays Unknown, as #11959's positive-only rule requires.
+//! request. The cancel is Applied only when TP/SL history shows that exact order CANCELED, or,
+//! for a command that places nothing afterwards, SYSTEM_CANCELED or a clean `20007` answer.
+//! Anything else stays Unknown, as #11959's positive-only rule requires.
 mod support;
 use safe_cex_engine::model::*;
 use safe_cex_engine::test_support::prepared_now;
@@ -206,7 +207,7 @@ fn a_stop_already_gone_at_bitunix_counts_as_cancelled() {
             r#"{{"code":0,"data":{{"successList":[],"failureList":[{{"orderId":"{STOP}","errorCode":20007,"errorMsg":"Order not found"}}]}}}}"#
         ),
     ] {
-        let (mut e, _, cancel) = cancel_stop(5);
+        let (mut e, ids, cancel) = cancel_stop(5);
         reply(&mut e, cancel.id, &body);
         let (result, actions) = outcome(&mut e, 5);
         assert!(result.is_ok(), "{body}: {result:?}");
@@ -215,6 +216,26 @@ fn a_stop_already_gone_at_bitunix_counts_as_cancelled() {
                 .iter()
                 .any(|a| matches!(a, Action::Http(r) if r.method != Method::Get)),
             "nothing is sent again"
+        );
+        // 20007 does not say how the order ended, so an order read settles the rows.
+        for id in &ids {
+            assert_ne!(e.store().order(id).unwrap().status, OrderStatus::Canceled);
+        }
+        let timers: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+                _ => None,
+            })
+            .collect();
+        for (timer, at_ms) in timers {
+            e.handle(at_ms, Event::TimerFired { timer });
+        }
+        assert!(
+            requests(&mut e)
+                .iter()
+                .any(|r| r.url.contains("get_pending_orders")),
+            "an order read is queued"
         );
     }
 }
