@@ -1509,7 +1509,9 @@ impl PhemexPerpetuals {
             }
         };
         let skipped = orders.iter().flatten().filter(|row| {
-            cx.store.market(&row.symbol.to_ascii_uppercase()).is_some() && row.unrecognized()
+            cx.store.market(&row.symbol.to_ascii_uppercase()).is_some()
+                && row.unrecognized()
+                && !row.replaced_out()
         });
         let skipped = skipped
             .map(|row| {

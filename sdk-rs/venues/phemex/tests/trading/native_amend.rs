@@ -1516,3 +1516,172 @@ fn a_census_showing_the_accepted_price_settles_the_amend() {
         cancel[0].url
     );
 }
+
+/// A resting mark-price stop on a long, 0.1 or the whole position (0).
+fn stop(e: &mut Engine<PhemexPerpetuals>, kind: OrderType, amount: f64) {
+    let mut old = order("old");
+    old.kind = kind;
+    old.side = OrderSide::Sell;
+    old.reduce_only = true;
+    old.trigger_type = Some(StopTriggerType::MarkPrice);
+    old.price = if kind == OrderType::StopLoss {
+        68000.
+    } else {
+        71000.
+    };
+    old.amount = amount;
+    old.remaining = 0.;
+    e.store_mut().upsert_order(old);
+    protected_long(e);
+}
+
+/// The live accepted answer to a stop's replace (2026-12-24): a blank template.
+fn blank_ack() -> Value {
+    json!({"code":0,"msg":"","data":{"bizError":0,"orderID":"","clOrdID":"","symbol":"UNSPECIFIED","side":"None","actionTimeNs":0,"transactTimeNs":0,"orderType":"UNSPECIFIED","priceRp":"","orderQtyRq":"","timeInForce":"UNSPECIFIED","cumQtyRq":"","leavesQtyRq":"","stopDirection":"UNSPECIFIED","stopPxRp":"","trigger":"UNSPECIFIED","execStatus":"Init","ordStatus":"Created","execInst":"None"}})
+}
+
+fn listed_stop(trigger: &str) -> String {
+    rows(vec![json!({
+        "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Sell","posSide":"Merged",
+        "orderType":"Stop","ordStatus":"Untriggered","execStatus":"Registered","orderQtyRq":"0.1",
+        "cumQtyRq":"0","leavesQtyRq":"0","priceRp":"0","stopPxRp":trigger,
+        "stopDirection":"Falling","trigger":"ByMarkPrice","execInst":"CloseOnTrigger",
+        "timeInForce":"ImmediateOrCancel","transactTimeNs":1_950_000_100_u64
+    })])
+}
+
+/// The live frame a refused replace sends: the same id, Rejected, with no order type.
+fn replace_rejected(socket: SocketId, e: &mut Engine<PhemexPerpetuals>) -> Vec<Action> {
+    let text = json!({"type":"incremental","timestamp":1_960_000_000_u64,"orders_p":[{
+        "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"None","posSide":"Merged",
+        "ordStatus":"Rejected","execStatus":"ReplaceRejected","action":"Replace","code":11044,
+        "orderQty":"0","cumQty":"0","leavesQty":"0","execQty":"0","execPriceRp":"0",
+        "priceRp":"0","stopPxRp":"70000",
+        "actionTimeNs":1_960_000_100_u64,"transactTimeNs":1_960_000_000_u64
+    }]})
+    .to_string();
+    at(
+        e,
+        1003.,
+        Event::WsMessage {
+            socket,
+            text: &text,
+        },
+    )
+}
+
+/// A cancelled stop leaves the position bare while its replacement travels (TEAL-1158).
+#[test]
+fn a_stops_trigger_moves_in_place_and_is_never_cancelled() {
+    for (kind, amount, to) in [
+        (OrderType::StopLoss, 0.1, 67900.),
+        (OrderType::StopLoss, 0., 67900.),
+        (OrderType::TakeProfit, 0.1, 71100.),
+    ] {
+        for restated in [None, Some(amount)] {
+            let mut e = engine();
+            stop(&mut e, kind, amount);
+            let w = writes(&amend(&mut e, Some(to), restated));
+            assert_eq!(w.len(), 1, "{kind:?} {amount} {restated:?}");
+            assert_eq!(w[0].method, Method::Put);
+            assert!(w[0].url.contains("/g-orders/replace?"), "{}", w[0].url);
+            assert_eq!(p(&w[0], "orderID").as_deref(), Some("old"));
+            assert_eq!(p(&w[0], "posSide").as_deref(), Some("Merged"));
+            assert_eq!(p(&w[0], "stopPxRp"), Some(to.to_string()));
+            assert_eq!(p(&w[0], "priceRp"), None, "a trigger is not a limit price");
+            assert_eq!(p(&w[0], "orderQtyRq"), None, "a move keeps the size");
+        }
+    }
+}
+
+/// The blank answer proves only that Phemex took the edit; the census proves the trigger.
+#[test]
+fn a_stops_blank_answer_is_accepted_and_its_census_proves_the_trigger() {
+    let mut e = engine();
+    stop(&mut e, OrderType::StopLoss, 0.1);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], blank_ack());
+    assert_eq!(done(&a).as_deref(), Ok(r#"["old"]"#));
+    assert!(writes(&a).is_empty());
+    assert_eq!(e.store().order("old").unwrap().price, 68000.);
+    let (census, _) = census_timers(&a, 1001.);
+    let read = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
+    reply(&mut e, 1300., &read[0], 200, &listed_stop("67900"));
+    let stored = e.store().order("old").unwrap();
+    assert_eq!(stored.price, 67900.);
+    assert_eq!(stored.status, OrderStatus::Open);
+    assert_eq!(stored.trigger_type, Some(StopTriggerType::MarkPrice));
+}
+
+/// A trigger Phemex accepted but never shows is reported, not taken as moved.
+#[test]
+fn a_stop_every_census_lists_at_its_old_trigger_is_reported_unconfirmed() {
+    let mut e = engine();
+    stop(&mut e, OrderType::StopLoss, 0.1);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], blank_ack());
+    let (_, seen) = drive(&mut e, a, 1001., &listed_stop("68000"), 40_000.);
+    assert!(amend_unconfirmed(&seen));
+    assert_eq!(e.store().order("old").unwrap().price, 68000.);
+}
+
+/// Live: 11044 with data null, a `ReplaceRejected` frame, and the stop still resting.
+#[test]
+fn a_refused_stop_move_leaves_the_stop_resting() {
+    let (mut e, socket) = authenticated("OneWay");
+    stop(&mut e, OrderType::StopLoss, 0.1);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = replace_rejected(socket, &mut e);
+    assert!(
+        !a.iter().any(|a| matches!(a, Action::Notice(Notice::Event(event)) if event.message.contains("skipped"))),
+        "{a:?}"
+    );
+    let a = respond(
+        &mut e,
+        &w[0],
+        json!({"code":11044,"msg":"TE_FALLING_TRIGGER_DIRECTLY","data":null}),
+    );
+    assert!(writes(&a).is_empty(), "nothing follows a refusal");
+    let error = failure(&a);
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert_eq!(error.protection, None);
+    assert!(
+        error.message.contains("BTCUSDT stop loss was not changed"),
+        "{}",
+        error.message
+    );
+    let stored = e.store().order("old").unwrap();
+    assert_eq!((stored.price, stored.status), (68000., OrderStatus::Open));
+}
+
+/// Only the live template counts as a blank acceptance.
+#[test]
+fn a_stop_answer_that_is_not_the_blank_template_is_unknown() {
+    for (field, value) in [
+        ("bizError", json!(11044)),
+        ("ordStatus", json!("Rejected")),
+        ("execStatus", json!("ReplaceRejected")),
+        ("symbol", json!("ETHUSDT")),
+        ("stopPxRp", json!("68000")),
+        ("orderID", json!("someone-else")),
+    ] {
+        let mut e = engine();
+        stop(&mut e, OrderType::StopLoss, 0.1);
+        let w = writes(&amend(&mut e, Some(67900.), None));
+        let mut ack = blank_ack();
+        ack["data"][field] = value;
+        let a = respond(&mut e, &w[0], ack);
+        assert!(writes(&a).is_empty(), "{field}: never resent");
+        assert_eq!(
+            failure(&a).outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "{field}"
+        );
+    }
+    // A limit's answer always names it, so a blank one proves nothing.
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], blank_ack());
+    assert_eq!(failure(&a).outcome, Some(safe_cex_engine::Outcome::Unknown));
+}

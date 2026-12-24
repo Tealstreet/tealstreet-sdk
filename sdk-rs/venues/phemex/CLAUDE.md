@@ -28,6 +28,14 @@ unproven 30 s after its ack is reported unconfirmed and stops holding edits, and
 entry opened only for its census stops reading. An amended order
 the census does not list stays in view (TEAL-226 model).
 
+A standalone stop's or take profit's trigger moves the same way, with `stopPxRp` (TEAL-1158, live
+2026-12-24, DOGEUSDT hedged): the id, size (0, whole position, included) and an omitted trigger source are
+kept, and no cancel leaves the position bare. Its accepted answer is a blank template (`orderID` "",
+`UNSPECIFIED`, `Created`/`Init`), so only the census or the `Untriggered`/`Registered` frame proves the
+trigger. A crossed trigger answers `11044` and changes nothing. A refused replace, limit or stop, also sends
+a frame with the same id `Rejected`/`ReplaceRejected` and no `ordType`: it never ends the order. A resize, an
+attached leg and a stop that has begun filling keep the older path.
+
 An entry's attached `stopLossRp`/`takeProfitRp` is position-scoped, and Phemex documents no
 per-order mode (TEAL-478). On mainnet (2026-12-09, DOGEUSDT hedged Long) a 150 entry with SL
 0.044 made one `<account>_DOGEUSDT_1_SL` stop of qty 0 (whole position); a 150 add with SL

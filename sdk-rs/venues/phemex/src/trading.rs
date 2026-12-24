@@ -434,12 +434,47 @@ struct ReplaceAck {
     biz_error: i64,
     ord_status: String,
     exec_status: String,
-    #[serde(deserialize_with = "crate::wire::optional_number")]
+    #[serde(deserialize_with = "safe_cex_engine::de::optional_number_or_blank")]
     price_rp: Option<f64>,
     #[serde(default)]
     code: i64,
     #[serde(default)]
     symbol: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "safe_cex_engine::de::optional_number_or_blank"
+    )]
+    stop_px_rp: Option<f64>,
+}
+impl ReplaceAck {
+    fn accepts(&self, before: &Order, price: f64) -> bool {
+        if self.biz_error != 0 || self.code != 0 {
+            return false;
+        }
+        // An untriggered stop's accepted answer is a blank template (live, 2026-12-24):
+        // no id, `Created`/`Init`. The census proves its trigger, as it does a limit's price.
+        if is_stop(before.kind) {
+            return self.order_id.is_empty()
+                && self.ord_status == "Created"
+                && self.exec_status == "Init"
+                && self.symbol.as_deref() == Some("UNSPECIFIED")
+                && self.stop_px_rp.is_none();
+        }
+        self.order_id == before.id
+            && matches!(self.ord_status.as_str(), "New" | "PartiallyFilled")
+            && matches!(
+                self.exec_status.as_str(),
+                "PendingReplace" | "Replaced" | "ReAdded"
+            )
+            && self.price_rp == Some(price)
+            && self
+                .symbol
+                .as_deref()
+                .is_none_or(|symbol| symbol.eq_ignore_ascii_case(&before.symbol))
+    }
+}
+fn is_stop(kind: OrderType) -> bool {
+    matches!(kind, OrderType::StopLoss | OrderType::TakeProfit)
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1267,7 +1302,12 @@ impl PhemexPerpetuals {
             None => parent.reduce_only,
         };
         if !child_amend
-            && parent.kind == OrderType::Limit
+            && matches!(
+                parent.kind,
+                OrderType::Limit | OrderType::StopLoss | OrderType::TakeProfit
+            )
+            // A part-filled stop has fired; its edit is refused below.
+            && (parent.kind == OrderType::Limit || parent.filled == 0.)
             && tp.is_none()
             && sl.is_none()
             && let Some(price) = price
@@ -1355,8 +1395,8 @@ impl PhemexPerpetuals {
         Ok(cancel)
     }
 
-    /// A plain limit's price move in place: Phemex answers a refusal with data null
-    /// and keeps the order resting (live, 2026-12-01). Whether `orderQtyRq` counts
+    /// A plain limit's price or a stop's trigger moved in place: a refusal keeps the order
+    /// resting (live), and an omitted trigger source is kept. Whether `orderQtyRq` counts
     /// fills is undocumented, so a resize keeps the cancel and re-place.
     fn native_replace(
         &self,
@@ -1384,7 +1424,14 @@ impl PhemexPerpetuals {
             ("symbol", self.native_symbol(&m.symbol).to_owned()),
             ("orderID", parent.id.clone()),
             ("posSide", pos_side),
-            ("priceRp", num::format(price)),
+            (
+                if is_stop(parent.kind) {
+                    "stopPxRp"
+                } else {
+                    "priceRp"
+                },
+                num::format(price),
+            ),
         ];
         Ok(VecDeque::from([Step {
             method: Method::Put,
@@ -2605,8 +2652,15 @@ impl PhemexPerpetuals {
                     resolved = true;
                     refusal_code = Some(NativeCode::Int(code));
                     return Err(format!(
-                        "Your {} limit order was not changed: Phemex {} {}",
-                        before.symbol, code, env.msg
+                        "Your {} {} was not changed: Phemex {} {}",
+                        before.symbol,
+                        match before.kind {
+                            OrderType::StopLoss => "stop loss",
+                            OrderType::TakeProfit => "take profit",
+                            _ => "limit order",
+                        },
+                        code,
+                        env.msg
                     ));
                 }
                 if matches!(call, Call::Place { .. })
@@ -2755,20 +2809,7 @@ impl PhemexPerpetuals {
                         .ok_or("Phemex missing replace acknowledgement")?;
                     let ack: ReplaceAck = serde_json::from_str(raw.get())
                         .map_err(|_| "Phemex’s replace reply couldn’t be read")?;
-                    if ack.order_id != before.id
-                        || ack.biz_error != 0
-                        || ack.code != 0
-                        || !matches!(ack.ord_status.as_str(), "New" | "PartiallyFilled")
-                        || !matches!(
-                            ack.exec_status.as_str(),
-                            "PendingReplace" | "Replaced" | "ReAdded"
-                        )
-                        || ack.price_rp != Some(*price)
-                        || ack
-                            .symbol
-                            .as_deref()
-                            .is_some_and(|symbol| !symbol.eq_ignore_ascii_case(&before.symbol))
-                    {
+                    if !ack.accepts(before, *price) {
                         return Err("Phemex replace acknowledgement does not prove the edit".into());
                     }
                     known_effects = true;

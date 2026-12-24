@@ -548,7 +548,8 @@ fn a_list_asked_for_behind_an_unfinished_write_never_overrules_its_answer() {
                 command: 1,
                 id: "one".into(),
                 price: Some(67900.),
-                amount: None,
+                // A move alone edits in place; a resize cancels first.
+                amount: Some(0.2),
             }
         } else {
             Command::CancelOrders {
