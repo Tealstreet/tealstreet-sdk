@@ -193,9 +193,7 @@ impl Trading {
         request: &Request,
         error: &VenueError,
     ) -> bool {
-        if error.outcome != Some(Outcome::Rejected)
-            || !matches!(request.call, Call::Leverage { side: None, .. })
-        {
+        if error.outcome != Some(Outcome::Rejected) || !request.call.sets_one_way_leverage() {
             return false;
         }
         let Some(run) = self
@@ -273,6 +271,12 @@ impl Trading {
             return;
         }
         self.advance(cx, credentials, request.command);
+    }
+}
+
+impl Call {
+    fn sets_one_way_leverage(&self) -> bool {
+        matches!(self, Self::Leverage { side: None, .. })
     }
 }
 
