@@ -775,6 +775,9 @@ fn cancels_ten_regulars_then_algo_once_and_honors_row_failures() {
         ids.push(id.clone());
         e.store_mut().upsert_order(order(&id, OrderType::Limit));
     }
+    ids.push("99".into());
+    e.store_mut()
+        .upsert_order(order("99", OrderType::Conditional));
     for id in ["99__tp", "99__sl"] {
         ids.push(id.into());
         let mut o = order(id, OrderType::TakeProfit);
@@ -827,6 +830,128 @@ fn cancels_ten_regulars_then_algo_once_and_honors_row_failures() {
     assert!(done(&actions).is_err());
     assert_eq!(e.store().order("1").unwrap().status, OrderStatus::Canceled);
     assert_eq!(e.store().order("2").unwrap().status, OrderStatus::Open);
+}
+/// WEEX's documented `openAlgoOrders` row: a pending entry carrying both legs under one id.
+fn linked_entry(id: &str, quantity: &str) -> Value {
+    json!({"algoId":id,"algoType":"CONDITIONAL","orderType":"STOP","symbol":"BTCUSDT","side":"BUY","positionSide":"LONG","timeInForce":"GTC","quantity":quantity,"algoStatus":"UNTRIGGERED","actualOrderId":null,"actualPrice":"0","triggerPrice":"68900","price":"68800","tpTriggerPrice":"70500","tpPrice":"70500","slTriggerPrice":"68000","slPrice":"0","tpOrderType":"MARK_PRICE","workingType":"MARK_PRICE","closePosition":false,"reduceOnly":false,"createTime":1764505800123u64,"updateTime":1764505800123u64,"triggerTime":0})
+}
+/// A position leg from `placeTpSlOrder`: one leg per order, `quantity` 0 for the whole position.
+fn position_leg(id: &str, kind: &str, trigger: &str, quantity: &str) -> Value {
+    json!({"algoId":id,"algoType":"CONDITIONAL","orderType":kind,"symbol":"BTCUSDT","side":"SELL","positionSide":"LONG","timeInForce":"GTC","quantity":quantity,"algoStatus":"UNTRIGGERED","triggerPrice":trigger,"price":"0","closePosition":quantity == "0","reduceOnly":true,"createTime":1764505800123u64,"updateTime":1764505800123u64})
+}
+#[test]
+fn a_leg_sharing_its_entrys_id_is_never_cancelled_without_the_entry() {
+    for legs in [
+        &["55__tp"][..],
+        &["55__sl"][..],
+        &["55__tp", "55__sl"][..],
+        // One unremovable leg holds back the whole command, so nothing is half done.
+        &["66", "55__sl"][..],
+    ] {
+        let mut e = engine();
+        import_orders(
+            &mut e,
+            json!([]),
+            json!([
+                linked_entry("55", "0.02"),
+                position_leg("66", "STOP_MARKET", "67000", "0")
+            ]),
+        );
+        let before = e.store().orders().to_vec();
+        assert_eq!(before.len(), 4);
+        let actions = command(
+            &mut e,
+            Command::CancelOrders {
+                command: 1,
+                ids: legs.iter().map(|id| (*id).to_owned()).collect(),
+            },
+        );
+        assert!(
+            writes(&actions).is_empty(),
+            "{legs:?}: {:?}",
+            writes(&actions)
+        );
+        let refusal = actions
+            .iter()
+            .find_map(|action| match action {
+                Action::Notice(Notice::CommandFailed { error, .. }) => Some(error),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(refusal.outcome, Some(safe_cex_engine::Outcome::NotSent));
+        assert!(
+            refusal.message.contains("wasn’t cancelled") && refusal.message.contains("order 55"),
+            "{}",
+            refusal.message
+        );
+        assert_eq!(e.store().orders(), before);
+    }
+}
+#[test]
+fn an_entry_named_with_its_legs_is_cancelled_once() {
+    for ids in [
+        &["55"][..],
+        &["55__sl", "55"][..],
+        &["55", "55__tp", "55__sl"][..],
+    ] {
+        let mut e = engine();
+        import_orders(&mut e, json!([]), json!([linked_entry("55", "0.02")]));
+        let actions = command(
+            &mut e,
+            Command::CancelOrders {
+                command: 1,
+                ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+            },
+        );
+        let sent = writes(&actions);
+        assert_eq!(sent.len(), 1, "{ids:?}");
+        assert!(sent[0].url.ends_with("/algoOrder?orderId=55"));
+        let actions = response(&mut e, &sent[0], json!({"orderId":"55","success":true}));
+        assert_eq!(done(&actions).unwrap(), "[]");
+        assert!(
+            e.store()
+                .orders()
+                .iter()
+                .all(|o| o.status == OrderStatus::Canceled)
+        );
+    }
+}
+#[test]
+fn cancelling_one_position_leg_names_only_that_leg_and_keeps_the_other() {
+    for quantity in ["0", "0.01"] {
+        for (cancelled, kept) in [("71", "72"), ("72", "71")] {
+            let mut e = engine();
+            import_orders(
+                &mut e,
+                json!([]),
+                json!([
+                    position_leg("71", "TAKE_PROFIT_MARKET", "70500", quantity),
+                    position_leg("72", "STOP_MARKET", "68000", quantity)
+                ]),
+            );
+            let actions = command(
+                &mut e,
+                Command::CancelOrders {
+                    command: 1,
+                    ids: vec![cancelled.into()],
+                },
+            );
+            let sent = writes(&actions);
+            assert_eq!(sent.len(), 1);
+            assert!(
+                sent[0]
+                    .url
+                    .ends_with(&format!("/algoOrder?orderId={cancelled}"))
+            );
+            let ack = json!({"orderId":cancelled,"success":true});
+            assert_eq!(done(&response(&mut e, &sent[0], ack)).unwrap(), "[]");
+            assert_eq!(
+                e.store().order(cancelled).unwrap().status,
+                OrderStatus::Canceled
+            );
+            assert_eq!(e.store().order(kept).unwrap().status, OrderStatus::Open);
+        }
+    }
 }
 #[test]
 fn cancel_symbol_always_attempts_both_families_and_only_cancels_acknowledged_rows() {
