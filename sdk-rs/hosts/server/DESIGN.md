@@ -1956,9 +1956,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   **The wait is bounded, as NX #11900's is:** with no cover after 3 s the stop is placed all the same,
   since a second reduce-only stop is recoverable and a position with none is not. Every other hold
   still comes first (`Unresolved`, the frame and refusal waits, put-back, ownership, the trader's
-  Full slot). An engine that cannot prove a read (`Venue::refreshes_orders` false: apexomni,
-  asterdex, backpack, bitrue, bitunix, cryptocom, derive, weex, HyroTrader, Binance options) refuses
-  it `Unsupported`: that first stop goes at the next look (0.6 s), and later ones on the symbol at
+  Full slot). An engine that cannot prove a read (`Venue::refreshes_orders` false; the list is
+  `UNSUPPORTED` in `registry/tests/orders_read_support.rs`) refuses it `Unsupported`: that first stop goes at the next look (0.6 s), and later ones on the symbol at
   once, as does every one when the OS gives no randomness to name a read. There, and wherever a
   stop goes without a cover, the two-device race stays open; each is journaled with its reason.
   **What withdraws a cover:** any later order row change on the symbol, and on a venue that reads
