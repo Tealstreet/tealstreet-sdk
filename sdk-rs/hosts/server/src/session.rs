@@ -69,6 +69,8 @@ struct Pending {
     incomplete: Option<Box<HistoryCompleteness>>,
     /// Order-affecting commands are logged with their result when they settle.
     audit: Option<Audit>,
+    /// Tells the account's resident Auto SL how the whole orders this placed ended.
+    whole_orders: Option<crate::resident_auto_stop::WholeOrdersWatch>,
 }
 
 struct Audit {
@@ -136,8 +138,12 @@ pub struct Session {
     pub socket: u64,
     sign_responses: crate::signing_diagnostics::ReplyMisses,
     pub resume_id: String,
-    /// In-band companion to `resume_id` for DELEGATED claims (AGT-54).
+    /// In-band companion to `resume_id` for DELEGATED claims (AGT-54) and every resume (TEAL-376).
     resume_proof: String,
+    /// A presented resume waits for the socket's first frame, which must carry the parking proof.
+    resume_pending: bool,
+    /// The session the URL named, once its in-band proof has matched.
+    proven_resume: Option<String>,
     out: Out,
     joined: HashMap<String, Joined>,
     /// Current fallback reply registration, independent of live account authority.
@@ -316,6 +322,8 @@ impl Session {
             sign_responses: crate::signing_diagnostics::ReplyMisses::new(socket),
             resume_id: crate::accounts::resume_id(),
             resume_proof: crate::accounts::resume_id(),
+            resume_pending: false,
+            proven_resume: None,
             out,
             joined: HashMap::new(),
             registration_outputs: HashMap::new(),
@@ -341,6 +349,13 @@ impl Session {
         }
     }
 
+    /// The user is being moved off this box: nothing resumes onto this socket.
+    fn draining_closed(&self) -> bool {
+        self.user_socket
+            .as_ref()
+            .is_some_and(crate::user_drain::Socket::should_close)
+    }
+
     fn router_fenced(&self) -> bool {
         self.identity
             .user
@@ -364,11 +379,7 @@ impl Session {
     /// Whether a drain moves this socket now: break-glass moves every socket,
     /// a waiting drain only one whose accounts run no chase or TWAP.
     pub fn drain_close(&mut self) -> Option<Close> {
-        let user_moves = self.router_fenced()
-            || self
-                .user_socket
-                .as_ref()
-                .is_some_and(crate::user_drain::Socket::should_close);
+        let user_moves = self.router_fenced() || self.draining_closed();
         let moves = user_moves
             || match self.registry.drain_state() {
                 crate::accounts::Drain::Off => false,
@@ -387,11 +398,7 @@ impl Session {
         if self.router_fenced() {
             return true;
         }
-        if self
-            .user_socket
-            .as_ref()
-            .is_some_and(crate::user_drain::Socket::should_close)
-        {
+        if self.draining_closed() {
             return true;
         }
         match self.registry.drain_state() {
@@ -1126,20 +1133,52 @@ impl Session {
             self.send(envelope::session(&self.resume_id, false));
             return;
         }
-        if self
-            .user_socket
-            .as_ref()
-            .is_some_and(crate::user_drain::Socket::should_close)
-        {
+        if self.draining_closed() {
             self.send(envelope::session(&self.resume_id, false));
             return;
         }
+        if let Some(user) = &self.identity.user {
+            self.taken_over =
+                self.registry
+                    .open_session(&self.resume_id, user, &self.resume_proof, self.socket);
+        }
+        if self.identity.user.is_some() && self.identity.resume_from.is_some() {
+            // The resume id rides the URL; resuming waits for the first frame's in-band proof.
+            self.resume_pending = true;
+            return;
+        }
+        self.send(envelope::session_with_delegated(
+            &self.resume_id,
+            false,
+            &self.resume_proof,
+            &[],
+        ));
+    }
+
+    /// A presented resume's first frame, as the client sends it: the parking session's proof.
+    #[cfg(test)]
+    pub(crate) async fn present_resume_proof(&mut self, proof: &str) {
+        let frame = serde_json::json!({"t": "resume", "d": {"resumeProof": proof}});
+        self.handle(&frame.to_string()).await.unwrap();
+    }
+
+    /// The first frame after a presented resume. Only the parking session's in-band proof
+    /// resumes it or takes it over; anything else leaves it alone (TEAL-376).
+    async fn finish_resume(&mut self, proof: Option<&str>) {
         let mut resumed = false;
+        self.proven_resume = self
+            .identity
+            .resume_from
+            .clone()
+            .filter(|from| self.registry.resume_proven(from, self.user(), proof));
         if let (Some(from), Some(user), Some(token)) = (
-            self.identity.resume_from.clone(),
+            self.proven_resume.clone(),
             self.identity.user.clone(),
             self.identity.token.clone(),
-        ) {
+        ) && self.admission_token_valid()
+            && !self.router_fenced()
+            && !self.draining_closed()
+        {
             let outputs = Arc::new(Mutex::new(HashMap::<String, Out>::new()));
             let (routes, socket_out) = (outputs.clone(), self.out.clone());
             let outbox = move |name: &str| {
@@ -1156,10 +1195,12 @@ impl Session {
             // Not parked yet: the old socket dropped without a close frame. Close it now.
             if accounts.is_empty()
                 && !self.token_expired()
-                && let Some(parked) = self.registry.take_over(&from, &user)
+                && let Some(parked) = self.registry.take_over(&from, &user, proof)
             {
                 let _ = tokio::time::timeout(TAKEOVER_WAIT, parked).await;
-                if self.admission_token_valid() {
+                // A fence or user drain may have landed during the wait.
+                if self.admission_token_valid() && !self.router_fenced() && !self.draining_closed()
+                {
                     accounts = self
                         .registry
                         .resume(&from, &user, self.socket, token, &outbox);
@@ -1208,9 +1249,6 @@ impl Session {
             }
             _ => Vec::new(),
         };
-        if let Some(user) = &self.identity.user {
-            self.taken_over = self.registry.open_session(&self.resume_id, user);
-        }
         self.send(envelope::session_with_delegated(
             &self.resume_id,
             resumed,
@@ -1307,6 +1345,15 @@ impl Session {
 
     pub async fn handle(&mut self, text: &str) -> Result<(), Close> {
         self.frame_received = Some(std::time::Instant::now());
+        if std::mem::take(&mut self.resume_pending) {
+            let resume = envelope::resume_frame(text);
+            self.finish_resume(resume.as_ref().and_then(Option::as_deref))
+                .await;
+            if resume.is_some() {
+                self.frame_received = None;
+                return Ok(());
+            }
+        }
         let handled = self.handle_frame(text).await;
         self.frame_received = None;
         handled
@@ -1583,7 +1630,9 @@ impl Session {
                     return Ok(());
                 }
                 self.forget_disposed();
-                if !self.joined.contains_key(&account_name) {
+                if !self.joined.contains_key(&account_name)
+                    && !self.dispose_unresumed(&account_name)
+                {
                     self.refuse_session(&account_name, envelope::SessionRefusal::NotAdmitted);
                 }
                 self.drop_early(&account_name);
@@ -1636,6 +1685,27 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// A `dispose` for a label the session this socket proved still holds, because the
+    /// resume found that session already resumed, or still open. False when it holds none.
+    fn dispose_unresumed(&self, name: &str) -> bool {
+        let Some(from) = self.proven_resume.as_deref() else {
+            return false;
+        };
+        let released = self.identity.resumable
+            && self.identity.user.is_some()
+            && self
+                .registry
+                .release_unresumed_label(from, self.user(), self.socket, name);
+        if released {
+            Log::info(&format!(
+                "dispose label {name} of the session socket {} could not resume",
+                self.socket
+            ));
+            self.metrics.note_dispose();
+        }
+        released
     }
 
     fn refuse_delegated_not_offered(&mut self, name: &str) {
@@ -3216,6 +3286,7 @@ impl Session {
             group: group.clone(),
             incomplete: None,
             audit: None,
+            whole_orders: None,
         };
         if !self.joined[name].account.running.io_allowed() {
             self.command_failure(
@@ -3284,6 +3355,7 @@ impl Session {
             },
         });
         completion.audit = audit;
+        completion.whole_orders = joined.account.watch_whole_orders(&command);
         joined.client.pending.lock().unwrap().insert(id, completion);
         let (client, handle) = (joined.client.id, joined.account.handle.clone());
         let (pending, out, name) = (joined.client.pending.clone(), out, name.to_owned());
@@ -3591,7 +3663,27 @@ fn after_load_pool<'a>(
     }
 }
 
+/// TS: not mayHaveTakenEffect.
+fn proven_no_effect(error: &Value) -> bool {
+    error["outcome"] == "notSent"
+        || (error["outcome"] == "rejected"
+            && !error["partial"].is_object()
+            && error["partialOrderIds"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+            && error["partialOrderCount"]
+                .as_u64()
+                .is_none_or(|kept| kept == 0))
+}
+
 fn settle(out: &Out, name: &str, mut pending: Pending, outcome: Result<Value, Value>) {
+    if let Some(watch) = pending.whole_orders.take() {
+        match &outcome {
+            Ok(ids) => watch.answered(ids),
+            Err(error) if proven_no_effect(error) => watch.had_no_effect(),
+            Err(_) => {}
+        }
+    }
     let audit = pending.audit.take().map(|mut audit| {
         if let Err(error) = &outcome
             && error["outcome"] == "notSent"
@@ -4513,6 +4605,7 @@ mod tests {
     mod delegated_instance_id;
     mod delegated_venue_admission;
     mod instance_id;
+    mod offline_removal;
 
     const WEB_CHASE: &str = r#"{"symbol":"BTCUSDT","size":0.01,"side":"buy","maxAttempts":1000,"reduceOnly":false,"delay":500,"origin":"web"}"#;
     const WEB_TWAP: &str = r#"{"accountName":"acct","activeMarket":{"id":"BTCUSDT","symbol":"BTCUSDT","base":"BTC","quote":"USDT","active":true,"precision":{"amount":0.001,"price":0.1},"limits":{"amount":{"min":0.001,"max":1000},"leverage":{"min":1,"max":100}},"isPerpetual":true},"size":0.1,"duration":600,"ordersCount":10,"side":"buy","chaserDelay":500,"reduceOnly":false,"randomnessPercentage":0,"useLimitOrders":false,"useChaserOrders":false,"origin":"web"}"#;
@@ -6025,6 +6118,7 @@ mod tests {
                 refuse(&account);
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 refuse(&account);
                 settle().await;
 
@@ -6041,6 +6135,7 @@ mod tests {
                 let mut session =
                     Session::new(registry, Arc::new(Metrics::default()), identity, out);
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 settle().await;
                 let mut errors = Vec::new();
                 let mut resumed = false;
@@ -6148,6 +6243,7 @@ mod tests {
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 let (out, mut sent, _) = Out::channel(64);
                 let identity = Identity {
                     user: Some("u".into()),
@@ -6161,6 +6257,7 @@ mod tests {
                 let mut session =
                     Session::new(registry.clone(), Arc::new(Metrics::default()), identity, out);
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 settle().await;
                 session.handle(r#"{"t":"ping"}"#).await.ok();
                 settle().await;
@@ -6296,8 +6393,10 @@ mod tests {
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 let (mut session, mut sent) = sign_silent_session(registry);
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 settle().await;
                 while sent.try_recv().is_ok() {}
 
@@ -6340,8 +6439,10 @@ mod tests {
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 let (mut session, mut sent) = sign_silent_session(registry);
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 settle().await;
                 while sent.try_recv().is_ok() {}
                 session.handle(NUKE_CALL).await.ok();
@@ -6399,6 +6500,7 @@ mod tests {
                 refuse();
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 let frames = Arc::new(Mutex::new(Vec::<String>::new()));
                 let record = frames.clone();
                 let outbox: Outbox = Arc::new(move |frame| {
@@ -6499,6 +6601,7 @@ mod tests {
                 );
                 // Its drop is seen: signing hands over, which attaches and marks it heard.
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 assert_eq!(crate::accounts::tests::signing(&account), Some(3));
                 // Raised with the tab parked: only the second device can be told now.
                 refuse();
@@ -6519,6 +6622,7 @@ mod tests {
                 let mut session =
                     Session::new(registry, Arc::new(Metrics::default()), identity, out);
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 settle().await;
                 let mut replayed = 0;
                 while let Ok(frame) = sent.try_recv() {
@@ -6570,6 +6674,7 @@ mod tests {
                     .unwrap();
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 let resume = |from: &str| Identity {
                     user: Some("u".into()),
                     chat_handle: None,
@@ -6594,14 +6699,16 @@ mod tests {
                     out,
                 );
                 first.open().await;
+                first.present_resume_proof("proof-r1").await;
                 settle().await;
                 assert_eq!(errors(&mut sent), 1, "replayed to the first resume");
-                let dead = first.resume_id.clone();
+                let (dead, dead_proof) = (first.resume_id.clone(), first.resume_proof.clone());
                 first.close();
                 let (out, mut sent, _) = Out::channel(64);
                 let mut second =
                     Session::new(registry, Arc::new(Metrics::default()), resume(&dead), out);
                 second.open().await;
+                second.present_resume_proof(&dead_proof).await;
                 settle().await;
                 assert_eq!(errors(&mut sent), 1, "no frame came back: replayed again");
             })
@@ -6711,6 +6818,7 @@ mod tests {
                     out,
                 );
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 let wire = format!(
                     r#"{{"t":"init","d":{}}}"#,
                     serde_json::to_string(&init).unwrap()
@@ -7634,6 +7742,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 audit: None,
+                whole_orders: None,
             },
         );
         notice_to_msg(&out, "acct", &json!({"type":"event","command":1}), &pending);
@@ -7671,6 +7780,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 audit: None,
+                whole_orders: None,
             },
         );
         let event = json!({"type":"event","level":"info","code":"history.incomplete","message":"partial","fields":{"command":3}});
@@ -7744,6 +7854,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 audit: None,
+                whole_orders: None,
             },
         );
         let notice =
@@ -7771,6 +7882,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 audit: None,
+                whole_orders: None,
             },
         );
         let message = "Your BTCUSDT edit was sent before the old stop’s cancellation was confirmed ({}). Check your open orders for a second stop.";
@@ -7780,6 +7892,78 @@ mod tests {
         let reply: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert_eq!(reply["d"]["data"]["success"], false);
         assert_eq!(reply["d"]["data"]["result"]["message"], message);
+    }
+
+    /// TEAL-1060: the resident hears the ids a client's take profit was answered with, or
+    /// whether its failure proves nothing rests; a client that left before the answer proves nothing.
+    #[test]
+    fn a_clients_take_profit_tells_the_resident_its_answer() {
+        use crate::resident_auto_stop::{Input, WholeOrdersAnswer, watch_whole_orders};
+        let take_profit: safe_cex_engine::model::PlaceOrderOpts = serde_json::from_value(json!({
+            "symbol": "BTCUSDT", "type": "take_profit_market", "side": "sell", "amount": 0.0,
+            "price": 70_000.0}))
+        .unwrap();
+        let (out, _sent, _) = Out::channel(16);
+        for (notice, expected) in [
+            (
+                Some(json!({"type":"done","command":3,"result":"[\"88\",\"89\"]"})),
+                WholeOrdersAnswer::Placed(vec!["88".to_owned(), "89".to_owned()]),
+            ),
+            (
+                Some(
+                    json!({"type":"done","command":3,"error":"refused","detail":{"outcome":"notSent"}}),
+                ),
+                WholeOrdersAnswer::NoEffect,
+            ),
+            (
+                Some(
+                    json!({"type":"done","command":3,"error":"refused","detail":{"outcome":"rejected"}}),
+                ),
+                WholeOrdersAnswer::NoEffect,
+            ),
+            (
+                Some(
+                    json!({"type":"done","command":3,"error":"refused","detail":{
+                    "outcome":"rejected","partialOrderIds":["88"]}}),
+                ),
+                WholeOrdersAnswer::Unknown,
+            ),
+            (
+                Some(json!({"type":"done","command":3,"error":"no answer"})),
+                WholeOrdersAnswer::Unknown,
+            ),
+            (None, WholeOrdersAnswer::Unknown),
+        ] {
+            let (tell, told) = std::sync::mpsc::channel();
+            let watch =
+                watch_whole_orders("woo", std::slice::from_ref(&take_profit), move |input| {
+                    tell.send(input).unwrap();
+                });
+            let pending = Arc::new(Mutex::new(HashMap::from([(
+                3,
+                Pending {
+                    request_id: json!(9),
+                    method: "placeOrder".into(),
+                    reply: methods::Reply::Result,
+                    group: None,
+                    incomplete: None,
+                    audit: None,
+                    whole_orders: watch,
+                },
+            )])));
+            assert!(matches!(
+                told.try_recv().unwrap(),
+                Input::WholeOrdersSent(..)
+            ));
+            match notice {
+                Some(notice) => notice_to_msg(&out, "acct", &notice, &pending),
+                None => drop(pending),
+            }
+            let Input::WholeOrdersAnswered(_, answer) = told.try_recv().unwrap() else {
+                panic!("told of the answer");
+            };
+            assert_eq!(answer, expected);
+        }
     }
 
     #[test]
@@ -7797,6 +7981,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 audit: None,
+                whole_orders: None,
             },
         );
         let notice = json!({"type":"done","command":3,"result":"[\"o1\"]"});

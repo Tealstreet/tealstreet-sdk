@@ -131,7 +131,7 @@ pub const AUTO_STOP_LIMIT_CANCEL_DEFAULT: &str = "Cancel your stop-limit on {{sy
 /// Every message the crate can emit, as `(key, English default)`. The English is the web's
 /// `riskText` default; `en/trade.json` holds it only for keys the SDK wrote (the Auto SL distance
 /// copy, TEAL-737 and TEAL-844, and the TEAL-736 bounds). Other locales translate these keys.
-pub const RUNTIME_MESSAGES: [(&str, &str); 38] = [
+pub const RUNTIME_MESSAGES: [(&str, &str); 39] = [
     AUTO_STOP_DISTANCE_CAP,
     (NOT_SENT.0, NOT_SENT.1),
     (AUTO_MARKET.0, AUTO_MARKET.1),
@@ -173,6 +173,7 @@ pub const RUNTIME_MESSAGES: [(&str, &str); 38] = [
     (AUTO_TIGHTEN_KEPT.0, AUTO_TIGHTEN_KEPT.1),
     (AUTO_MOVING.0, AUTO_MOVING.1),
     (AUTO_TIGHTEN_FAILED.0, AUTO_TIGHTEN_FAILED.1),
+    (AUTO_MOVE_STUCK.0, AUTO_MOVE_STUCK.1),
     (AUTO_AWAITING_CONFIRMATION.0, AUTO_AWAITING_CONFIRMATION.1),
     (SIDE_LONG.0, SIDE_LONG.1),
     (SIDE_SHORT.0, SIDE_SHORT.1),
@@ -311,6 +312,10 @@ const AUTO_MOVING: Entry = (
 const AUTO_TIGHTEN_FAILED: Entry = (
     "trade.enforced-risk-runtime-auto-tighten-failed",
     "Not sent. Auto stop loss could not tighten the stop for this order first{{reason}}. The stop is unchanged.",
+);
+const AUTO_MOVE_STUCK: Entry = (
+    "trade.enforced-risk-runtime-auto-move-stuck",
+    "Not sent. Your stop couldn’t be moved, so this add would risk more than your max loss.",
 );
 const AUTO_AWAITING_CONFIRMATION: Entry = (
     "trade.enforced-risk-runtime-auto-awaiting-confirmation",
@@ -577,6 +582,11 @@ pub fn auto_tighten_failed(reason: Param) -> RuntimeMessage {
     )
 }
 
+/// TS: riskMessages.autoMoveStuck.
+pub fn auto_move_stuck() -> RuntimeMessage {
+    entry(AUTO_MOVE_STUCK)
+}
+
 /// TS: riskMessages.autoAwaitingConfirmation.
 pub fn auto_awaiting_confirmation() -> RuntimeMessage {
     entry(AUTO_AWAITING_CONFIRMATION)
@@ -677,6 +687,7 @@ mod tests {
             auto_tighten_kept("S", side, 1.0),
             auto_moving(),
             auto_tighten_failed(reason()),
+            auto_move_stuck(),
             auto_awaiting_confirmation(),
             risk_side(PositionSide::Long),
             risk_side(PositionSide::Short),

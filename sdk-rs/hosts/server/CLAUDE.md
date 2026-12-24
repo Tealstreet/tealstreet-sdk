@@ -789,6 +789,20 @@ field, and never log the token. Contract, env vars and delivery semantics:
 `DELEGATED_RETENTION.md` "Host notification lane".
 
 
+## Reconnect resume needs the in-band proof
+
+TEAL-376: the resume id is not a secret, so `resume=<id>` alone never resumes
+or takes over a session, COSIGNED included. A socket that presents it
+sends `resume {resumeProof}` as its first frame; `open()` registers the socket's
+own proof and defers the session frame until then, and `finish_resume` checks
+`Registry::resume_proven` (the open session's proof while it is still open,
+else the parked entry's bound proof), the router fence and a user drain before
+`resume` or `take_over`, and again after a takeover's wait; `take_over` also
+checks the proof itself. A `dispose` for what that session still holds
+(`release_unresumed_label`) needs the same proof. Any other first frame gets
+`session {resumed:false}` and is then handled normally. `Parked::expires_at`
+makes the 60-second grace a deadline at every claim, independent of its timer.
+
 ## Realtime events link (TEAL-653)
 
 `src/event_link.rs` is the box's end of REALTIME_EVENTS_v1 §7/§8: one WebSocket to
@@ -960,6 +974,9 @@ DELEGATED account, behind `TEALSTREET_RESIDENT_AUTO_STOP` (on by default since S
 ship decision; `0` off), a delivered policy and no live holder. Contract and what is still missing:
 `DESIGN.md` "Resident Auto SL". Held placements outlive a box restart or move only through the
 ownership record's `holds` map, which clients are to save from `auto-stop-owned` (TEAL-875; TEAL-918).
+A failed stop placement sends `risk.autoStop.failed` once per side through the host-notify
+lane's v1 events queue (TEAL-984; DESIGN "Resident Auto SL" -> Risk events); build risk events only
+through `host_notify::account_event`, never a second envelope.
 Its decisions are the crate's; change policy in the crate (TS
 parity), never here. It is inert until TEAL-656 delivers a risk policy. **Do not ship TEAL-656**
 before the auto stop caller-id tag on every venue (it is sent only where the adapter keeps it on
