@@ -17,7 +17,7 @@ fn sized(id: &str, size: f64, price: f64) -> Order {
 }
 
 /// [`ok_venue`] whose order list shows each move, and each placed stop as `stop`, `stop-2`, …, at once
-fn listing_venue() -> Box<dyn FnMut(&Action, &mut Vec<Rc<Order>>) -> SendResult> {
+fn listing_venue() -> VenueAnswer {
     let mut placed = 0;
     Box::new(move |action, orders| {
         let (price, amount) = match action {
