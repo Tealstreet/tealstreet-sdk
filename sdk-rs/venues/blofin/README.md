@@ -141,7 +141,13 @@ TP/SL leg's source is only its per-leg field: live (2026-12-18, DOGE-USDT), the
 `orders-algo` push for a mark stop read `slTriggerPriceType` `mark` beside a
 generic `triggerPriceType` `last`. A later stream or snapshot row that omits an
 unchanged leg's source keeps the one that leg's own latest row reported; a
-carried source is not read-back proof for an edit. A guarded replacement's cancel
+carried source is not read-back proof for an edit. When a frame at a leg edit's new
+trigger omits the source before the read-back is handled, the source that read-back
+reports fills the gap and counts as carried; it never replaces one a row reported
+(TEAL-868). A sibling leg put back with a replaced entry takes its source from the
+entry's latest row where that row lists the leg with a known one, since the frames move
+only the entry's; its price, execution price and an unknown source stay the leg's own
+(TEAL-868). A guarded replacement's cancel
 must clear every one of master's own reference for the leg (a carried copy reads
 as last), the reference the replacement sends, and last when the entry's source
 was carried, at planning and at the final send. A merged leg sends

@@ -1374,6 +1374,175 @@ fn a_tpsl_frame_newer_than_the_read_back_keeps_its_stop() {
     assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
 }
 
+/// A tpsl order whose stop reads `sl` with the fields in `types`.
+fn tpsl_frame(sl: &str, types: &str) -> String {
+    format!(
+        r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"500","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"{sl}","slOrderPrice":"-1"{types},"state":"live"}}]}}"#
+    )
+}
+/// Moves the mark stop to 56000: `frames` land between BloFin's ack and the read-back,
+/// whose stop carries the fields in `read`.
+fn raced_stop_edit(h: &mut Harness, frames: &[String], read: &str) {
+    h.open_private();
+    h.seed();
+    h.ws(&tpsl_frame("55000", r#","slTriggerPriceType":"mark""#));
+    amend(h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply(
+        "amend-tpsl",
+        r#"{"code":"0","msg":"success","data":{"tpslId":"500","code":"0","msg":null}}"#,
+    );
+    let request = h.take("orders-tpsl-pending");
+    for frame in frames {
+        h.ws(frame);
+    }
+    h.respond(request, &format!(r#"{{"code":"0","data":[{{"tpslId":"500","tpTriggerPrice":"65000","slTriggerPrice":"56000"{read},"size":"4","state":"live"}}]}}"#));
+    assert!(done(h), "{:?}", failure(h).map(|e| e.message));
+}
+/// Cancels the take-profit; BloFin refuses the in-place removal, so the stop goes back.
+fn put_back_after_tp_cancel(h: &mut Harness) -> serde_json::Value {
+    h.actions.clear();
+    h.handle(
+        h.now + 1.0,
+        Event::Command(Command::CancelOrders {
+            command: 8,
+            ids: vec!["500__take_profit".into()],
+        }),
+    );
+    h.collect();
+    h.reply(
+        "amend-tpsl",
+        r#"{"code":"1","msg":"refused","data":{"tpslId":"500","code":"102014","msg":"refused"}}"#,
+    );
+    h.reply(
+        "cancel-tpsl",
+        r#"{"code":"0","data":[{"tpslId":"500","code":"0","msg":null}]}"#,
+    );
+    if !h.pending.iter().any(|r| r.url.contains("order-tpsl")) {
+        fire_next_timer(h);
+    }
+    body(&h.take("order-tpsl"))
+}
+
+/// TEAL-868: an untyped frame at the new price lands before the read-back that says mark.
+/// The stop a later take-profit cancel puts back stays on mark, in either order.
+#[test]
+fn a_read_back_source_survives_an_untyped_frame_that_beat_it() {
+    use safe_cex_engine::model::StopTriggerType::MarkPrice;
+    const MARK: &str = r#","slTriggerPriceType":"mark""#;
+    for frame_first in [true, false] {
+        let mut h = Harness::new();
+        let untyped = tpsl_frame("56000", "");
+        if frame_first {
+            raced_stop_edit(&mut h, std::slice::from_ref(&untyped), MARK);
+        } else {
+            raced_stop_edit(&mut h, &[], MARK);
+            h.ws(&untyped);
+        }
+        let extra = stored(&h, "500__stop_loss").extra.unwrap();
+        // A later row that omits it again keeps it.
+        h.ws(&untyped);
+        let sent = put_back_after_tp_cancel(&mut h);
+        assert_eq!(sent["slTriggerPrice"], "56000", "{sent}");
+        assert_eq!(sent["slTriggerPriceType"], "mark", "{frame_first}: {sent}");
+        assert!(sent.get("tpTriggerPrice").is_none(), "{sent}");
+        assert_eq!(extra.sl_trigger_type, Some(MarkPrice), "{frame_first}");
+    }
+}
+
+/// The read-back fills only a source no row reported: a frame's own report stands, and a
+/// read that omits the source, or names one BloFin does not document, proves none.
+#[test]
+fn a_read_back_never_guesses_or_replaces_a_reported_source() {
+    for (frame, read, source) in [
+        (
+            r#","slTriggerPriceType":"last""#,
+            r#","slTriggerPriceType":"mark""#,
+            "last",
+        ),
+        (
+            r#","slTriggerPriceType":"index""#,
+            r#","slTriggerPriceType":"mark""#,
+            "index",
+        ),
+        ("", "", "last"),
+        ("", r#","slTriggerPriceType":null"#, "last"),
+        ("", r#","slTriggerPriceType":"other""#, "last"),
+        ("", r#","tpTriggerPriceType":"mark""#, "last"),
+        ("", r#","triggerPriceType":"mark""#, "last"),
+    ] {
+        let mut h = Harness::new();
+        raced_stop_edit(&mut h, &[tpsl_frame("56000", frame)], read);
+        let sent = put_back_after_tp_cancel(&mut h);
+        assert_eq!(sent["slTriggerPriceType"], source, "{frame} {read}: {sent}");
+    }
+    // A frame showing a newer stop keeps the proof, its source included, off the leg.
+    let mut h = Harness::new();
+    raced_stop_edit(
+        &mut h,
+        &[tpsl_frame("57000", "")],
+        r#","slTriggerPriceType":"mark""#,
+    );
+    let sent = put_back_after_tp_cancel(&mut h);
+    assert_eq!(sent["slTriggerPrice"], "57000", "{sent}");
+    assert_eq!(sent["slTriggerPriceType"], "last", "{sent}");
+}
+
+/// An attached stop's read-back is its entry's: the entry then replaced for a take-profit
+/// edit carries mark. A stop move last does not clear is still refused, as on master.
+#[test]
+fn an_attached_read_back_source_reaches_the_replacement_and_keeps_masters_veto() {
+    let entry = |filled: &str, state: &str| {
+        format!(
+            r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"{filled}","price":"60000","state":"{state}","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"56000","slOrderPrice":"-1"}}]}}"#
+        )
+    };
+    for (kind, price) in [
+        (OrderType::TakeProfit, 66000.0),
+        (OrderType::StopLoss, 57000.0),
+    ] {
+        let mut h = Harness::new();
+        attached(&mut h, "0", "live");
+        amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+        h.reply(
+            "amend-order",
+            r#"{"code":"0","msg":"success","data":{"orderId":"12","code":"0","msg":null}}"#,
+        );
+        let read = h.take("order-detail");
+        h.ws(&entry("0", "live"));
+        h.respond(read, r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","attachAlgoOrders":[{"tpTriggerPrice":"65000","slTriggerPrice":"56000","slTriggerPriceType":"mark"}],"state":"live"}}"#);
+        assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+        h.ws(&entry("4", "partially_filled"));
+        h.actions.clear();
+        // Mark clears the stop move; last does not.
+        h.e.store_mut().update_ticker("BTCUSDT", |t| {
+            t.mark = 57010.0;
+            t.index = 57010.0;
+            t.last = 56990.0;
+        });
+        amend(&mut h, kind, Some(price), None);
+        if kind == OrderType::StopLoss {
+            assert!(!destructive(&h));
+            let error = failure(&h).expect("the move is refused");
+            assert!(error.message.contains("last price"), "{}", error.message);
+            continue;
+        }
+        h.reply(
+            "cancel-batch-orders",
+            r#"{"code":"0","data":[{"orderId":"12","code":"0","msg":null}]}"#,
+        );
+        fire_next_timer(&mut h);
+        h.reply("order-detail", r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"canceled","filledSize":"4"}}"#);
+        let sent = body(&h.take("batch-orders"));
+        assert_eq!(sent[0]["tpTriggerPrice"], "66000", "{sent}");
+        assert_eq!(sent[0]["slTriggerPrice"], "56000", "{sent}");
+        assert_eq!(sent[0]["slTriggerPriceType"], "mark", "{sent}");
+        assert_eq!(
+            sent[0]["attachAlgoOrders"][0]["slTriggerPriceType"], "mark",
+            "{sent}"
+        );
+    }
+}
+
 /// CodeRabbit on #4024: an attached leg row sees no frame of its own, so an
 /// external edit its entry's frame shows after the edit was planned must keep the
 /// proof off the leg; nothing else would move it back (TEAL-216).

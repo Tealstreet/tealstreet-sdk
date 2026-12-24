@@ -2244,6 +2244,29 @@ impl Blofin {
             _ => StopTriggerType::LastPrice,
         }
     }
+    /// A sibling leg's own source, on the trigger reference its entry's latest row knows for
+    /// it (TEAL-868). An attached leg's copy is its snapshot's; the entry's frames move only
+    /// the entry's. A leg that row omits, and every other field, stays the leg's own.
+    fn sibling_source(&self, cx: &Cx<'_, Pending>, sibling: &Order) -> Option<account::Source> {
+        let mut source = self.account.sources.get(&sibling.id)?.clone();
+        if source.tpsl_id.is_empty()
+            && let Some(entry) = self.account.sources.get(&source.order_id)
+            && let Some(row) = cx.store.order(&source.order_id)
+            && (row.client_order_id == sibling.client_order_id
+                || row.client_order_id.is_none()
+                || sibling.client_order_id.is_none())
+        {
+            let (price, known, own) = if sibling.kind == OrderType::StopLoss {
+                (entry.sl, &entry.sl_type, &mut source.sl_type)
+            } else {
+                (entry.tp, &entry.tp_type, &mut source.tp_type)
+            };
+            if price > 0.0 && known_reference(known) {
+                own.clone_from(known);
+            }
+        }
+        Some(source)
+    }
     /// The final-claim re-check of an amend's destructive cancel.
     pub(crate) fn stop_release_veto(
         &self,
@@ -2616,8 +2639,14 @@ impl Blofin {
     }
     /// A proven native edit moves its stored rows and sources at once: with the
     /// private socket down no frame follows, and a REST census may not run (TEAL-216).
-    /// A fence keeps a frame sent before the edit from moving it back.
-    fn apply_proven_amend(&mut self, cx: &mut Cx<'_, Pending>, check: &AmendCheck) {
+    /// A fence keeps a frame sent before the edit from moving it back. `reported` is the
+    /// edited leg's trigger reference, where the read named one.
+    fn apply_proven_amend(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        check: &AmendCheck,
+        reported: Option<&str>,
+    ) {
         let changed = |before: f64, after: f64| {
             (!crate::account::near(before, after)).then_some((before, after))
         };
@@ -2689,16 +2718,31 @@ impl Blofin {
         // The next edit reads its sibling trigger back from these sources.
         if let Some((sl, _, trigger)) = check.leg {
             let (key, id) = (check.key.0, check.key.1.as_str());
-            for source in self
-                .account
-                .sources
-                .values_mut()
-                .filter(|source| match key {
-                    "tpslId" => source.tpsl_id == id,
-                    _ => source.order_id == id,
-                })
+            for (store_id, source) in
+                self.account
+                    .sources
+                    .iter_mut()
+                    .filter(|(_, source)| match key {
+                        "tpslId" => source.tpsl_id == id,
+                        _ => source.order_id == id,
+                    })
             {
-                *if sl { &mut source.sl } else { &mut source.tp } = trigger;
+                let slot = usize::from(sl);
+                let (price, kind) = if sl {
+                    (&mut source.sl, &mut source.sl_type)
+                } else {
+                    (&mut source.tp, &mut source.tp_type)
+                };
+                *price = trigger;
+                // The read fills only a reference no row reported (TEAL-868). It counts as
+                // carried, so a cancel must still clear master's last.
+                if let Some(reported) = reported.filter(|_| kind.is_empty()) {
+                    reported.clone_into(kind);
+                    source.carried[slot] = true;
+                    cx.store.update_order(store_id, |order| {
+                        account::publish_reference(order, sl, reported);
+                    });
+                }
             }
         }
         cx.store.invalidate_order_snapshots();
@@ -3315,6 +3359,7 @@ impl Blofin {
                             && o.id.split("__").next() == Some(real)
                             && matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit)
                     }) {
+                        let source = self.sibling_source(cx, sibling);
                         for (family, p, _) in &mut rows {
                             if *family == 0 || *family == 2 {
                                 let protection = if *family == 2 {
@@ -3325,14 +3370,12 @@ impl Blofin {
                                 } else {
                                     &mut p.protection
                                 };
-                                protection
-                                    .merge_leg(sibling, self.account.sources.get(&sibling.id));
+                                protection.merge_leg(sibling, source.as_ref());
                                 if *family == 0 {
                                     p.attach_algo_orders = vec![p.protection.clone()];
                                 }
                             } else if sibling.kind != order.kind {
-                                p.protection
-                                    .merge_leg(sibling, self.account.sources.get(&sibling.id));
+                                p.protection.merge_leg(sibling, source.as_ref());
                             }
                         }
                     }
@@ -4214,16 +4257,16 @@ impl Blofin {
             return self.end(cx, active, current, error);
         }
         if let Effect::VerifyAmend(check) = &request.step.effect {
-            let fault = amend_mismatch(&response, check);
+            let read = amend_read(&response, check);
             // BloFin reports an amend's result on its orders channel (`amendResult`), so a
             // read straight after the ack can predate the edit (Sentry ETG): read it again.
             let again = !matches!(
-                fault,
-                None | Some(ReadBackFault::Ended(_) | ReadBackFault::Filled(_))
+                read,
+                Ok(_) | Err(ReadBackFault::Ended(_) | ReadBackFault::Filled(_))
             ) && active.job.amend_reads + 1 < VERIFY_READS;
             // A tpsl order that triggered or was cancelled after the edit leaves the
             // pending list; its history shows which, and the edit (Sentry F97).
-            let history = matches!(fault, Some(ReadBackFault::Unlisted(_)))
+            let history = matches!(read, Err(ReadBackFault::Unlisted(_)))
                 && request.step.path == TPSL_PENDING;
             if again || history {
                 let mut step = request.step;
@@ -4249,9 +4292,9 @@ impl Blofin {
                     }
                 };
             }
-            return match fault {
-                None => {
-                    self.apply_proven_amend(cx, check);
+            return match read {
+                Ok(reported) => {
+                    self.apply_proven_amend(cx, check, reported.as_deref());
                     // Proven from history, the order has left the book since: refresh it.
                     if request.step.path == TPSL_HISTORY {
                         self.reconcile_orders(cx);
@@ -4260,7 +4303,7 @@ impl Blofin {
                     active.job.ids.push(check.order_id.clone());
                     self.drive(cx, active, At::Data(&request.slot, &request.context))
                 }
-                Some(fault) => {
+                Err(fault) => {
                     self.reconcile_orders(cx);
                     // The journal holds the accepted write, so the outcome is never
                     // NotSent or Rejected; the kind says what the read showed: no order,
@@ -5145,16 +5188,24 @@ impl ReadBackRow<'_> {
         }
     }
 }
-/// What an accepted native edit's read shows that differs from `expected`, if anything.
-fn amend_mismatch(response: &Response<'_>, expected: &AmendCheck) -> Option<ReadBackFault> {
+/// A trigger reference BloFin documents.
+fn known_reference(kind: &str) -> bool {
+    matches!(kind, "last" | "mark" | "index")
+}
+/// What an accepted native edit's read shows that differs from `expected`, or the edited
+/// leg's trigger reference where the read reports one.
+fn amend_read(
+    response: &Response<'_>,
+    expected: &AmendCheck,
+) -> Result<Option<String>, ReadBackFault> {
     if !(200..300).contains(&response.status) || check(response).is_err() {
-        return Some(ReadBackFault::Unread(format!(
+        return Err(ReadBackFault::Unread(format!(
             "the read answered HTTP {}",
             response.status
         )));
     }
     let Ok(reply) = serde_json::from_str::<Data<OneOrMany<ReadBackRow<'_>>>>(response.body) else {
-        return Some(ReadBackFault::Unread("the read was not understood".into()));
+        return Err(ReadBackFault::Unread("the read was not understood".into()));
     };
     let rows: Vec<&ReadBackRow<'_>> = match &reply.data {
         OneOrMany::One(row) => vec![row],
@@ -5162,10 +5213,10 @@ fn amend_mismatch(response: &Response<'_>, expected: &AmendCheck) -> Option<Read
     };
     let (key, id) = (&expected.key.0, &expected.key.1);
     let Some(row) = rows.into_iter().find(|row| row.id(key) == id.as_str()) else {
-        return Some(ReadBackFault::Unlisted(format!("{key} {id} is not listed")));
+        return Err(ReadBackFault::Unlisted(format!("{key} {id} is not listed")));
     };
     if matches!(&*row.state, "canceled" | "order_failed") {
-        return Some(ReadBackFault::Ended(row.state.to_string()));
+        return Err(ReadBackFault::Ended(row.state.to_string()));
     }
     // An order that filled as edited proves the edit. One that filled with only its edited
     // price or size reading otherwise lost to the fill; protection reading otherwise, or a leg
@@ -5177,7 +5228,7 @@ fn amend_mismatch(response: &Response<'_>, expected: &AmendCheck) -> Option<Read
         if (got - want).abs() > want.abs() * 1e-9 + 1e-12 {
             let found = format!("{field} reads {got}, expected {want}");
             if !(filled && matches!(*field, "price" | "size")) {
-                return Some(ReadBackFault::Differs(found));
+                return Err(ReadBackFault::Differs(found));
             }
             lost.get_or_insert(found);
         }
@@ -5185,15 +5236,24 @@ fn amend_mismatch(response: &Response<'_>, expected: &AmendCheck) -> Option<Read
     for (field, want) in &expected.texts {
         let got = row.text(field);
         if got != want {
-            return Some(ReadBackFault::Differs(format!(
+            return Err(ReadBackFault::Differs(format!(
                 "{field} reads {got:?}, expected {want:?}"
             )));
         }
     }
     if let Some(found) = lost {
-        return Some(ReadBackFault::Filled(found));
+        return Err(ReadBackFault::Filled(found));
     }
-    None
+    let reported = expected.leg.map(|(sl, ..)| {
+        row.text(if sl {
+            "slTriggerPriceType"
+        } else {
+            "tpTriggerPriceType"
+        })
+    });
+    Ok(reported
+        .filter(|kind| known_reference(kind))
+        .map(str::to_owned))
 }
 
 /// How many times the order a replacement cancelled, or an accepted native edit, is
