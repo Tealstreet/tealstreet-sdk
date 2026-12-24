@@ -43,7 +43,7 @@ const ACCOUNT: &str = "main";
 const SYMBOL: &str = "SYM";
 const T0: f64 = 1_765_800_000_000.0;
 /// Every family the oracle prints; one printed by only one side fails.
-const FAMILIES: [&str; 15] = [
+const FAMILIES: [&str; 16] = [
     "web.ownedRecord",
     "web.ownership",
     "web.autoStopOptionsOf",
@@ -56,6 +56,7 @@ const FAMILIES: [&str; 15] = [
     "web.maintainer",
     "web.closedTrade",
     "web.restingEntryStop",
+    "web.coinbase",
     "web.maintainerBooks",
     "web.blofinSlot",
     "web.coinbaseEntryStop",
@@ -376,6 +377,7 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
         | "web.restingEntryStop"
         | "web.maintainerBooks"
         | "web.blofinSlot"
+        | "web.coinbase"
         | "web.coinbaseEntryStop" => Replay::new(input).run(),
         "web.closedTrade" => Replay::new(input).run_closed_trade(input.get("notes")),
         _ => return None,
@@ -395,6 +397,8 @@ enum Timer {
     Recheck(String),
     Retry(String),
     PastLoss(String),
+    /// A pass waiting on a pause or an orders read goes on.
+    Resume(String),
     /// The exchange's answer to a positions read.
     Answer(SideAsk, SidePosition),
     /// The oracle read the frozen record now.
@@ -457,6 +461,12 @@ struct Replay {
     reads: VecDeque<Wire>,
     asks: Vec<Wire>,
     held: Vec<Wire>,
+    /// Whether the oracle's engine proves an orders read (`proves`).
+    proves: bool,
+    /// Passes waiting between two sends, by side, each with the answer it goes on with.
+    waiting: BTreeMap<String, (SidePass, SendResult)>,
+    /// Sides a round reached while their pass waited: another pass follows it (TS `rerun`).
+    rerun: BTreeSet<String>,
 }
 
 impl Replay {
@@ -505,6 +515,9 @@ impl Replay {
                 .map_or_else(VecDeque::new, |reads| reads.arr().iter().cloned().collect()),
             asks: Vec::new(),
             held: Vec::new(),
+            proves: input.get("proves").is_true(),
+            waiting: BTreeMap::new(),
+            rerun: BTreeSet::new(),
         }
     }
 
@@ -709,6 +722,11 @@ impl Replay {
                     ("at", Wire::Num(self.now)),
                     ("frozen", Wire::from_json(self.state.frozen().clone())),
                 ])),
+                Timer::Resume(k) => {
+                    let (mut pass, result) = self.waiting.remove(&k).expect("a waiting pass");
+                    let step = self.step(&mut pass, Step::Resolve(result));
+                    self.finish_all(VecDeque::from([(k, pass, step)]));
+                }
             }
         }
         self.now = limit;
@@ -743,28 +761,66 @@ impl Replay {
             T0 + self.now,
         );
         self.drain_events();
-        let mut applying = Vec::new();
+        let mut planned = Vec::new();
         for symbol in symbols {
-            for (side, name) in [(PositionSide::Long, "long"), (PositionSide::Short, "short")] {
+            for name in ["long", "short"] {
                 let k = format!("{}\u{0}{ACCOUNT}\u{0}{symbol}\u{0}{name}", self.owner);
-                let m = format!("{}\u{0}{k}", self.lifetime);
-                let mut pass = SidePass::new(ACCOUNT, &symbol, side, &k, &m);
-                if self.step(&mut pass, Step::Plan).is_none() {
-                    applying.push(pass);
+                if self.waiting.contains_key(&k) {
+                    self.rerun.insert(k);
+                    continue;
                 }
+                let mut pass = self.pass_on(&k);
+                let step = self.step(&mut pass, Step::Plan);
+                planned.push((k, pass, step));
             }
         }
         let mut pending = VecDeque::new();
-        for mut pass in applying {
-            if let Some(PassStep::Send(action)) = self.step(&mut pass, Step::Next) {
-                pending.push_back((pass, action));
-            }
+        for (k, mut pass, step) in planned {
+            let step = step.or_else(|| self.step(&mut pass, Step::Next));
+            pending.push_back((k, pass, step));
         }
-        while let Some((mut pass, action)) = pending.pop_front() {
-            let result = self.answer(&action);
-            if let Some(PassStep::Send(action)) = self.step(&mut pass, Step::Resolve(result)) {
-                pending.push_back((pass, action));
+        self.finish_all(pending);
+    }
+
+    fn pass_on(&self, k: &str) -> SidePass {
+        let parts: Vec<&str> = k.split('\u{0}').collect();
+        let side = if parts[3] == "long" {
+            PositionSide::Long
+        } else {
+            PositionSide::Short
+        };
+        let m = format!("{}\u{0}{k}", self.lifetime);
+        SidePass::new(ACCOUNT, parts[2], side, k, &m)
+    }
+
+    /// Runs each pass to its end or its next wait, alternating at each send.
+    fn finish_all(&mut self, mut pending: VecDeque<(String, SidePass, Option<PassStep>)>) {
+        while let Some((k, mut pass, step)) = pending.pop_front() {
+            let Some(PassStep::Send(action)) = step else {
+                if self.rerun.remove(&k) {
+                    let mut pass = self.pass_on(&k);
+                    let step = self
+                        .step(&mut pass, Step::Plan)
+                        .or_else(|| self.step(&mut pass, Step::Next));
+                    pending.push_back((k, pass, step));
+                }
+                continue;
+            };
+            let done = SendResult::Done { ids: Vec::new() };
+            let wait = match action {
+                Action::Pause { delay_ms } => Some(delay_ms),
+                // the web polls the read it asked for every 50 ms
+                Action::ReadOrders { .. } if self.proves => Some(50.0),
+                _ => None,
+            };
+            if let Some(delay) = wait {
+                self.waiting.insert(k.clone(), (pass, done));
+                self.add_timer(self.now + delay, Timer::Resume(k));
+                continue;
             }
+            let result = self.answer(&action);
+            let step = self.step(&mut pass, Step::Resolve(result));
+            pending.push_back((k, pass, step));
         }
     }
 
@@ -844,6 +900,13 @@ impl Replay {
 
     /// The oracle's venue: the answers it drew, in order, and its echo of each landed write.
     fn answer(&mut self, action: &Action) -> SendResult {
+        if matches!(action, Action::ReadOrders { .. }) {
+            return SendResult::Failed {
+                message: String::new(),
+                may_have_taken_effect: false,
+                fields: FailureFields::default(),
+            };
+        }
         let (kind, ids, price, amount) = match action {
             Action::Amend {
                 order,
@@ -859,6 +922,7 @@ impl Replay {
                 None,
                 None,
             ),
+            Action::Pause { .. } | Action::ReadOrders { .. } => unreachable!("no venue write"),
         };
         let mut send = vec![
             ("at", Wire::Num(self.now)),
@@ -940,6 +1004,7 @@ impl Replay {
                     self.orders.push(Rc::new(stop));
                 }
             }
+            Action::Pause { .. } | Action::ReadOrders { .. } => {}
         }
     }
 }
@@ -949,7 +1014,8 @@ struct Checked {
     cases: BTreeMap<String, usize>,
     failures: BTreeMap<String, Vec<(f64, String)>>,
     unknown: Vec<String>,
-    /// What `web.attachedStop` answered and the resting-entry families warned, by venue.
+    /// What `web.attachedStop` answered and `web.restingEntryStop` warned, by venue, and what
+    /// `web.coinbase` did.
     reached: BTreeSet<String>,
 }
 
@@ -970,6 +1036,70 @@ fn warnings_by_time(output: &Wire) -> Wire {
         });
     }
     Wire::Obj(fields)
+}
+
+/// What the web did in one `web.coinbase` case: each kind of write, and the short keys of its warnings.
+fn coinbase_reached(input: &Wire, expected: &Wire) -> BTreeSet<String> {
+    let mut reached = BTreeSet::new();
+    let sends = expected.get("sends").arr();
+    let events = input.get("events").arr();
+    let at = |row: &Wire| row.get("at").num();
+    let kind = |row: &Wire| row.get("kind").str().to_owned();
+    let ids = |row: &Wire| row.get("ids").to_json().to_string();
+    for (index, send) in sends.iter().enumerate() {
+        if kind(send) == "amend" {
+            reached.insert("amend".into());
+        }
+        let shown = events.iter().rev().find(|event| at(event) < at(send));
+        let next = sends.get(index + 1);
+        let flat = shown.is_some_and(|event| {
+            let rows = event.get("positions").arr();
+            rows.iter().all(|row| row.get("contracts").num() == 0.0)
+        });
+        if kind(send) == "cancel" && flat {
+            reached.insert("clear".into());
+        }
+        // a new stop and at once the old one's cancel: its price or its size is what changed
+        if let Some(cancel) = next.filter(|next| kind(next) == "cancel" && at(next) == at(send))
+            && kind(send) == "place"
+            && let Some(event) = shown
+            && let Some(old) = event
+                .get("orders")
+                .arr()
+                .iter()
+                .find(|o| cancel.get("ids").arr()[0].str() == o.get("id").str())
+        {
+            let changed = |name: &str| old.get(name).num() != send.get(name).num();
+            if changed("price") {
+                reached.insert("move".into());
+            }
+            if changed("amount") {
+                reached.insert("shrink".into());
+            }
+        }
+        // the old stop's second cancel, the orders read, then the new stop's cancel
+        if index > 0
+            && kind(send) == "cancel"
+            && ids(&sends[index - 1]) == ids(send)
+            && at(send) - at(&sends[index - 1]) == 1_000.0
+            && next.is_some_and(|next| {
+                kind(next) == "cancel" && ids(next) != ids(send) && at(next) - at(send) == 50.0
+            })
+        {
+            reached.insert("take back".into());
+        }
+    }
+    for warning in expected.get("warnings").arr() {
+        if let Some(key) = warning.get("message").opt("key") {
+            let key = key.str();
+            reached.insert(
+                key.strip_prefix("trade.enforced-risk-runtime-")
+                    .unwrap_or(key)
+                    .to_owned(),
+            );
+        }
+    }
+    reached
 }
 
 /// Runs the web oracle with `env` and every printed case through `run`. Its stderr goes to a file beside the
@@ -1016,11 +1146,7 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
             let venue = input.get("exchangeName").str();
             checked.reached.insert(format!("{venue} {answer}"));
         }
-        if matches!(
-            family.as_str(),
-            "web.restingEntryStop" | "web.coinbaseEntryStop"
-        ) && expected.opt("$error").is_none()
-        {
+        if family == "web.restingEntryStop" && expected.opt("$error").is_none() {
             let venue = input.get("venue").str();
             let warnings = expected.get("warnings").to_json().to_string();
             for (said, text) in [
@@ -1035,6 +1161,9 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
                 }
             }
         }
+        if family == "web.coinbase" && expected.opt("$error").is_none() {
+            checked.reached.extend(coinbase_reached(input, expected));
+        }
         let found = if expected.opt("$error").is_some() {
             Some(format!(
                 "the web oracle threw: {}",
@@ -1048,7 +1177,7 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
                     }
                     continue;
                 }
-                Ok(Some(actual)) if family == "web.coinbaseEntryStop" => {
+                Ok(Some(actual)) if family.starts_with("web.coinbase") => {
                     let actual = warnings_by_time(&actual);
                     diff(&warnings_by_time(expected), &actual, "output")
                         .map(|found| format!("{found}\n  rust: {}", actual.to_json()))
@@ -1190,8 +1319,26 @@ fn check_family(family: &str, shard: Option<(usize, usize)>) {
             );
         }
     }
-    if family == "web.coinbaseEntryStop" {
-        assert!(checked.reached.contains("coinbase left alone"));
+    if family == "web.coinbase" {
+        // a shard draws fewer cases, and still reaches each
+        for wanted in [
+            "move",
+            "shrink",
+            "clear",
+            "take back",
+            "auto-part-uncovered",
+            "auto-stop-too-large",
+            "auto-leftover-stop",
+            "auto-leftover-stop-manual",
+            "auto-cancel-failed",
+        ] {
+            assert!(
+                checked.reached.contains(wanted),
+                "the draws no longer reach {wanted}: {:?}",
+                checked.reached
+            );
+        }
+        assert!(!checked.reached.contains("amend"), "Coinbase takes none");
     }
     assert_agrees(&label, &checked);
 }
@@ -1229,6 +1376,10 @@ web_family! {
     web_closed_trade_0 => "web.closedTrade", shard 0 of 2;
     web_closed_trade_1 => "web.closedTrade", shard 1 of 2;
     web_resting_entry_stop => "web.restingEntryStop";
+    web_coinbase_0 => "web.coinbase", shard 0 of 4;
+    web_coinbase_1 => "web.coinbase", shard 1 of 4;
+    web_coinbase_2 => "web.coinbase", shard 2 of 4;
+    web_coinbase_3 => "web.coinbase", shard 3 of 4;
     web_maintainer_books_0 => "web.maintainerBooks", shard 0 of 2;
     web_maintainer_books_1 => "web.maintainerBooks", shard 1 of 2;
     web_blofin_slot_0 => "web.blofinSlot", shard 0 of 2;
