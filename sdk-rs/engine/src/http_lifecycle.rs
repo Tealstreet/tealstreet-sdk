@@ -1836,6 +1836,33 @@ impl<V: Venue> Engine<V> {
         })
     }
 
+    /// Command owners of a mutation, including observers of shared writes. The venue
+    /// names the owner of an unmanaged one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn http_write_commands(&self, request: crate::RequestId) -> Vec<crate::CommandId> {
+        let Some(managed) = self.io.core.managed_http.get(&request) else {
+            return self
+                .io
+                .pending
+                .get(&request)
+                .and_then(|pending| self.venue.http_write_command(&pending.value))
+                .into_iter()
+                .collect();
+        };
+        let context = managed.lifecycle.context();
+        if context.operation() != Operation::Mutation {
+            return Vec::new();
+        }
+        match context.owner() {
+            Owner::Command { id, .. } => vec![id],
+            #[cfg(all(feature = "http-plans", feature = "order-locks"))]
+            owner @ Owner::Execution { .. } => {
+                self.io.core.request_contexts.physical_observers(owner)
+            }
+            _ => Vec::new(),
+        }
+    }
+
     pub fn http_read_class(&self, request: crate::RequestId) -> super::HttpReadClass {
         self.io
             .pending
@@ -2272,6 +2299,35 @@ impl<V: Venue> Engine<V> {
         }
         #[cfg(feature = "repair-mutations")]
         self.flush_repair_notices(now);
+    }
+
+    /// Take back a mutation's release so its refusal settles like one before the claim.
+    /// `None` changes nothing. Spent pacing, nonces and write revisions stay spent.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn withdraw_release(&mut self, request: RequestId) -> Option<Preparation> {
+        let managed = self.io.core.managed_http.get_mut(&request)?;
+        // A refusal before the claim ends a whole group; its siblings may have been sent.
+        #[cfg(feature = "http-mutation-barriers")]
+        if managed.group.is_some() {
+            return None;
+        }
+        if managed.lifecycle.context().operation() != Operation::Mutation
+            || managed.response_started
+            || !managed.lifecycle.accepts_response()
+        {
+            return None;
+        }
+        self.io
+            .core
+            .request_contexts
+            .withdraw_release(managed.lifecycle.context(), request)
+            .ok()?;
+        managed.lifecycle.withdraw_release();
+        let preparation = managed.lifecycle.preparation();
+        if let Some(pending) = self.io.pending.get_mut(&request) {
+            self.venue.on_release_withdrawn(request, &mut pending.value);
+        }
+        Some(preparation)
     }
 
     /// Fail the attempts a Session retire fenced, each through the common

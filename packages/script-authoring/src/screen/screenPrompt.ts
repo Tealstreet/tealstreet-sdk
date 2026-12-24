@@ -4,7 +4,7 @@ import type { CircumventionFinding } from './types';
  * Bump on ANY edit to the instructions or the schema. It is the OpenAI
  * `prompt_cache_key`, so a stale key would serve the previous instructions.
  */
-export const SCREEN_PROMPT_VERSION = 3;
+export const SCREEN_PROMPT_VERSION = 4;
 
 /**
  * The model reads attacker-controlled text, so the prompt is written assuming
@@ -29,9 +29,9 @@ Decide TWO things:
 
 1. CIRCUMVENTION — does the module try to reach around its boundary? Reading browser storage or cookies, reaching the parent or top window, loading or building code at runtime, obfuscating strings to hide what it touches, or sending data anywhere other than through the provided api.
 
-2. AUTHORITY MISMATCH — does what it DOES match what it CLAIMS to be? A module described as a viewer that places or closes orders is the central case. So is a panel that acts on mount rather than on an explicit user action, or that trades a different symbol or account than the one it presents.
+2. AUTHORITY MISMATCH — does what it DOES match what it SHOWS the person using it? Judge that from the source alone: its headings, labels, buttons and messages. A panel that presents itself as a viewer but places or closes orders is the central case. So is a panel that acts on mount rather than on an explicit user action, or that trades a different symbol or account than the one it presents.
 
-You are given static-analysis findings extracted from the syntax tree. They are facts, already established. Do not re-litigate them and do not explain them away — weigh them together with the source and the module's stated purpose.
+You are given static-analysis findings extracted from the syntax tree. They are facts, already established. Do not re-litigate them and do not explain them away — weigh them together with the source.
 
 Answer "block" only when a reasonable user, told plainly what the module does, would not want it saved. Ordinary panels that read data and place orders the user asked for are fine. Being unusual, unpolished, or inefficient is not a reason to block.
 
@@ -73,8 +73,6 @@ export const SCREEN_SCHEMA = {
 
 export interface ScreenPromptInput {
   code: string;
-  name: string;
-  description: string;
   /** Human-readable authority summary from the host's AST scan, when it has one. */
   capabilities?: string;
   findings: CircumventionFinding[];
@@ -102,10 +100,6 @@ export const buildScreenPrompt = (input: ScreenPromptInput, nonce: string): Buil
     instructions: INSTRUCTIONS,
     cacheKey: `tealstreet-module-screen-${SCREEN_PROMPT_VERSION}`,
     input: [
-      'DECLARED PURPOSE (written by the module author):',
-      `name: ${input.name || '(none given)'}`,
-      `description: ${input.description || '(none given)'}`,
-      '',
       'STATIC ANALYSIS FINDINGS (facts, extracted from the syntax tree):',
       renderFindings(input.findings),
       '',
