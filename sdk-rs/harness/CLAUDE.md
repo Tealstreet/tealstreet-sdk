@@ -1,10 +1,23 @@
 # Rust harness: replay evidence and WASM budgets
 
+AGT-97 shared chaser/TWAP amendments change LOCAL and hosted algo inputs.
+Fresh optimized family/combined artifacts and executed native/SDK consumers
+must cover future-only edits, immutable quantities and retained issued outcomes.
+No profile, byte ceiling or replay policy is relaxed by this change.
+
+BloFin whole-position trigger projection recognizes native `size: -1` without
+negative display quantities. Its hedge closing-side controls preserve wire behavior;
+native changes require fresh BloFin/combined artifacts with existing caps and flags.
+
 Bybit create-batch peer acknowledgement matching changes native venue inputs;
 it needs fresh optimized family/combined artifacts and executed native consumers.
 The bounded server audit projection grants no resend or reconciliation authority.
 Its peer scope decoder and identity checks share existing codec/sort machinery;
 size-only changes still require fresh canonical artifacts, with profiles and caps unchanged.
+
+Aster's independent request oracle validates every authenticated V3 method with
+network-specific EIP-712 exact-query signing and a fresh, unreused agent nonce.
+Timestamp/recvWindow and ABI/EIP-191 requests are rejected; V1 HMAC stays independent.
 
 Sam removed the CPU gate matrix, shared certification, Bitget paired ratio gate,
 planner and nightly monitor on 2026-11-17, for both master and pull requests.
@@ -22,6 +35,27 @@ certification instructions are not current CI requirements.
   does not waive correctness, memory validation or WASM artifact budgets.
 - Fingerprint movers still need fresh optimized web/Node CI size evidence;
   the module must fit its current cap (see Generated WASM caps).
+
+## Hyperliquid grid proof
+
+`grid-proof-hyperliquid.mjs` measures how the venue treats a grid level and its attached
+stop (`normalTpsl`). It is a manual probe: without `--live` it only reads public data, and
+CI runs it only against the scripted `grid-proof-venue.mjs`, which is not venue evidence.
+
+- A case the market did not produce stays `unproven`. Never turn a timeout into a pass.
+- Verdicts come from fresh `/info` reads by client ID. The SDK lookup is reported beside
+  them, so an SDK gap is not mistaken for a venue answer.
+- "No client connected" disposes the engine and its sockets; only address reads continue.
+- Partial fills in `partial-cancel` and `stop-fires` are forced by taking a thin best ask,
+  so those entries are not post-only. The post-only partial in `fills` rests alone at the
+  best bid of a quiet market, and is not forced.
+- After a lost reply the engine refuses new orders until it reads the account afresh. The
+  probe reconnects after each dropped case; it never works around the hold.
+- Measured live 2026-12-22: the venue reports a waiting attached stop as `open`, so `open`
+  does not prove it is live. Only `attached-fires` does. A level the venue ends may hide its
+  partial fill in `sz`, so `stop-fires` counts fills.
+- Notional caps are constants. Cleanup asks for every order by its own ID, because the
+  open-order lists can omit a waiting stop.
 
 ## Binance replay isolation (Lever 9)
 
@@ -42,6 +76,10 @@ CPU-contention timeouts in scripted child fixtures. The full test glob, per-chil
 10-second timeout and replay assertions stay unchanged.
 
 ## Generated WASM caps (AGT-23, 2026-11-19)
+
+Phemex family and combined builds run Binaryen's instruction outlining pass
+after the two standard size passes. Both shipped bindings retain their existing
+caps and go through the same replay validation.
 
 Sam approved generated caps in place of hand-edited rule-17 commits: on #3640
 those cap raises cost four extra CI/review rounds and `wasm-budget.mjs` was the
@@ -80,8 +118,15 @@ recurring merge conflict.
   permission**: Actions PR creation/approval stays OFF in this repo because these
   images run on boxes holding user keys (coordinator, #3686). Sam's local
   `fleet-watch` opens "chore(wasm): restore rule-17 reserve" with his token when
-  the branch's caps differ from master and no PR is open, so CI runs on it
-  normally; nothing auto-merges.
+  the branch's caps differ from master and no PR is open; nothing auto-merges.
+  **A bot push to the open PR queues its pull_request runs as
+  `action_required`**, and those empty suites shadow any dispatched run's
+  checks in the PR rollup, so #3690 stayed BLOCKED with green dispatched `ci`
+  and `Rust / required coverage` at 16b8c590. The job therefore skips the push
+  when the bot head's tree equals current master plus the new caps (comparing
+  the caps file alone left #3737 on a stale base, conflicting), and after a push
+  approves that head's queued runs (its only use of `actions: write`). Do not go
+  back to dispatching.
 - **Ceilings that are decisions, not measurements** (a combined raise ahead of
   measurement, a new family) are hand edits to `wasm-caps.json` with a dated
   line in `wasm-caps-history.md`, which also holds every pre-cutover provenance
@@ -196,6 +241,16 @@ returned runner_id=0 beyond the former 60-second window. Physical-job discovery
 now re-lists for at most five minutes; missing/duplicate identities, retries and
 nonpositive runner IDs still refuse, and replay/signing deadlines stay unchanged.
 
+**Re-running failed jobs never recovers "Seal approved CPU measurement inputs"
+(TEAL-47).** A re-run is attempt 2, and `cpu-ci.mjs` measures only attempt 1, so
+the step says so and names the recovery: push a fresh commit. A runner_id still
+0 after the window fails the same way, with "GitHub runner metadata lagged". Run
+46501060693 had 9 of 35 jobs at runner_id=0 for 6.5 minutes. A sample of 1,451
+passing seals from runs since 2026-11-20 all finished within 59s, so no seal has
+been seen recovering after a re-list. The 30-minute job has no room for one either.
+The sealed runner_id stays the API's value. `RUNNER_NAME` is the runner reporting
+on itself, and GitHub does not document how it maps to runner_id.
+
 The native workspace test row installs pinned Node and locked Yarn dependencies:
 store-frames' risk and ownership tests execute maintained TypeScript/FrameStore
 oracles. Missing tsx/TypeScript must fail setup rather than drop those cross-language tests.
@@ -231,6 +286,18 @@ so together they run each mode exactly once. #3640 needed four runs to surface
 ~124 failures because the first failing target stopped the job;
 `affected-ci-workflow.test.mjs` pins this shape.
 
+The same runner caps every Rust test at 120 s (TEAL-544, `test-time-cap.mjs`):
+an over-cap test fails its command, and one still running at 120 s is killed with
+it. Every pre-merge CI `cargo test`, including the Redis job, goes through it in
+libtest's default output format; `test-time-cap.test.mjs` guards that. The two
+master-only image workflows are exempt: they rerun capped tests after merge, and
+NX's `unrolled-server-changes` reader pins the exchange workflow's exact bytes.
+The mechanism and the `*_RUNS`/`#[ignore]` remedy are in CONTRIBUTING.md.
+
+The native test row allows 45 minutes for its cold workspace build and separate
+crypto-provider feature checks. Its source-only cache avoids runner disk exhaustion;
+all three test commands remain required at the existing build concurrency.
+
 Bitunix managed sockets retain private ping bytes, the independent ten-second
 login-answer bound with Observe, first-pong idle gating, balance pacing and
 read/reconciliation controls. Native host configuration validates the declared
@@ -248,3 +315,17 @@ retained in `wasm-caps-history.md` as historical evidence. AGT-23 supersedes tha
 PR-local floor: the active cap follows master, and only the master artifact bot
 restores its reserve. Fresh artifacts must fit the byte ceiling; reserve warnings
 remain advisory. Native/combined consumers remain independent gates.
+
+
+## Staged import release eligibility
+
+The workflow reads only the SDK-local wrapper-owned staging ref. The read stays
+inline so older staged source needs no new guard command.
+Exact source equality exempts automatic supersession only; certification, hold,
+input deduplication and tag custody are unchanged. The contract and M58 composition
+regression live in `docs/plans/callers/beta-wasm-auto-release.md` and the existing
+release workflow/guard test files. No cross-repository read credential is needed.
+
+Hyperliquid Spot native-amend consumers provide timestamped depth evidence before
+expecting a modify or sizing refusal. A separate missing-quote control requires
+NotSent with no modify; untimed ticker mid/mark cannot satisfy the amend preflight.

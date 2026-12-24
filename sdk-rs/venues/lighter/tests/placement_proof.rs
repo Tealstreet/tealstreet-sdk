@@ -94,7 +94,7 @@ fn a_filled_market_order_is_proven_by_its_fill() {
 fn an_order_the_venue_cancels_for_margin_fails_rejected_with_the_reason() {
     for (status, reason) in [
         ("canceled-margin-not-allowed", "not enough margin"),
-        ("canceled-reduce-only", "would not reduce the position"),
+        ("canceled-reduce-only", "would not reduce a position"),
         ("canceled-not-enough-liquidity", "not enough liquidity"),
     ] {
         let (mut e, mut timers) = ready_testnet();
@@ -118,6 +118,50 @@ fn an_order_the_venue_cancels_for_margin_fails_rejected_with_the_reason() {
         );
         assert!(find(&out, "sendTx").is_none(), "nothing is resent");
     }
+}
+
+#[test]
+fn a_post_only_refusal_keeps_its_words_and_ends_with_the_engine_reason() {
+    use safe_cex_engine::error::POST_ONLY_REFUSED;
+    let (mut e, mut timers) = ready_testnet();
+    let (out, id) = acknowledged(&mut e, &mut timers, limit());
+    let proof = find(&out, "/api/v1/accountOrders?").unwrap();
+    reply(&mut e, &proof, 200, &rows(&id, "canceled-post-only", "0"));
+    let out = drain(&mut e, &mut timers);
+    let Some(Err(error)) = terminal(&out) else {
+        panic!("a refused placement fails: {out:?}");
+    };
+    assert_eq!(
+        error.message,
+        format!(
+            "Lighter did not place the order: the post-only order would have crossed the book: \
+             {POST_ONLY_REFUSED}"
+        )
+    );
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Rejected));
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(error.venue_message.as_deref(), Some("canceled-post-only"));
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::ErrorCause::PostOnlyWouldTake)
+    );
+}
+
+#[test]
+fn a_reduce_only_refusal_reads_as_the_engine_reason() {
+    use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+    let (mut e, mut timers) = ready_testnet();
+    let (out, id) = acknowledged(&mut e, &mut timers, limit());
+    let proof = find(&out, "/api/v1/accountOrders?").unwrap();
+    reply(&mut e, &proof, 200, &rows(&id, "canceled-reduce-only", "0"));
+    let out = drain(&mut e, &mut timers);
+    let Some(Err(error)) = terminal(&out) else {
+        panic!("a refused placement fails: {out:?}");
+    };
+    assert_eq!(error.message, REDUCE_ONLY_REFUSED);
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Rejected));
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(error.venue_message.as_deref(), Some("canceled-reduce-only"));
 }
 
 #[test]
@@ -277,4 +321,34 @@ fn an_untriggered_stop_is_proven_by_its_pending_row() {
     reply(&mut e, &proof, 200, &rows(&id, "pending", "0"));
     let out = drain(&mut e, &mut timers);
     assert_eq!(terminal(&out), Some(Ok(format!("[\"{id}\"]"))), "{out:?}");
+}
+
+#[test]
+fn a_failed_placement_transaction_resyncs_the_nonce_for_the_next_write() {
+    // AGT-77: a failed tx may not consume its nonce, so the next write refetches it.
+    let (mut e, mut timers) = ready_testnet();
+    let (out, _) = acknowledged(&mut e, &mut timers, limit());
+    let proof = find(&out, "/api/v1/accountOrders?").unwrap();
+    reply(&mut e, &proof, 200, r#"{"code":200,"orders":[]}"#);
+    let out = drain(&mut e, &mut timers);
+    let tx = find(&out, "/api/v1/tx?by=hash&value=0xplaced").expect("tx status read");
+    reply(
+        &mut e,
+        &tx,
+        200,
+        r#"{"code":200,"status":0,"event_info":"{\"ae\":\"not enough margin\"}"}"#,
+    );
+    let out = drain(&mut e, &mut timers);
+    assert!(matches!(terminal(&out), Some(Err(_))), "{out:?}");
+    let order: PlaceOrderOpts = serde_json::from_value(limit()).unwrap();
+    e.handle(
+        NOW,
+        Event::Command(Command::PlaceOrders {
+            command: 9,
+            orders: vec![order],
+        }),
+    );
+    let out = drain(&mut e, &mut timers);
+    assert!(find(&out, "sendTx").is_none(), "{out:?}");
+    assert!(find(&out, "nextNonce").is_some(), "{out:?}");
 }

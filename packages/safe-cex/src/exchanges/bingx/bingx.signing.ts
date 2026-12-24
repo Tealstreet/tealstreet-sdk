@@ -31,6 +31,8 @@ export const prepareBingxRequest = (config: InternalAxiosRequestConfig, timestam
 
 /** GET-style requests send the signed params as the query; POST sends them as
  * the JSON body with `quantity` and `price` as numbers, as the legacy client did.
+ * Only that body declares a Content-Type: BingX answers 109400 to a DELETE that
+ * declares JSON (TEALSTREET-NEXT-EK1); `false` stops axios adding its PUT form type.
  */
 export const finishBingxRequest = (
   prepared: ReturnType<typeof prepareBingxRequest>,
@@ -40,6 +42,7 @@ export const finishBingxRequest = (
   const signed: Record<string, any> = { ...prepared.sorted, signature };
   const headers = new AxiosHeaders({ ...prepared.config.headers, 'X-BX-APIKEY': key });
   if (prepared.config.method !== 'post') {
+    headers.set('Content-Type', false);
     return { ...(omit(prepared.config, 'data') as InternalAxiosRequestConfig), params: signed, headers };
   }
   for (const field of ['quantity', 'price']) if (signed[field]) signed[field] = +signed[field];

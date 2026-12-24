@@ -3,7 +3,7 @@ import type { ManipulateType } from 'dayjs';
 import type { BybitPlaceOrderOpts } from '../../../exchanges/bybit/bybit.order-params';
 import type { ClientOrderIdRule } from '../../../exchanges/clientOrderId';
 import type { StoreData } from '../../../generated/StoreData';
-import type { AccountGreeks, ExchangeName, OptionChainQuery, OptionChainRow } from '../../../types';
+import type { AccountGreeks, ExchangeName, OptionChainQuery, OptionChainRow, OptionChainSummary } from '../../../types';
 import type { BybitIncomeContext } from './bybit.income';
 
 import rateLimit from 'axios-rate-limit';
@@ -65,6 +65,7 @@ import {
   OrderHistoryOptions,
   OrderSide,
   OrderStatus,
+  OrderStopScope,
   OrderStopTriggerType,
   OrderTimeInForce,
   OrderType,
@@ -88,6 +89,13 @@ import { isUnknownOutcome } from '../../../utils/unknownSendOutcome';
 import { virtualClock } from '../../../utils/virtualClock';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { compareClosedPnlTimes } from '../closed-pnl-sort';
+import { inverseUnrealizedPnlInQuote } from '../inverseUnrealizedPnl';
+import {
+  REDUCE_ONLY_LEGS_REFUSAL,
+  refusesReduceOnlyLegs,
+  stopEntryLegsRefusal,
+  stopEntryWithAttachedLegs,
+} from '../stopEntryLegs';
 import { createAPI } from './bybit.api';
 import { mapBybitClosedPnl } from './bybit.closed-pnl';
 import { normalizeBybitExecutionTimestampMs, normalizeBybitExecutionTimestampSeconds } from './bybit.execution-time';
@@ -95,13 +103,14 @@ import { bybitFeeOverlay } from './bybit.fee-overlay';
 import { fetchBybitIncomeHistory, fetchBybitIncomeHistoryRange } from './bybit.income';
 import { isBybitInverseSymbol, positionUpnlInQuote } from './bybit.inverse';
 import {
+  ambiguousChainError,
   buildOptionChain,
   isBybitOptionSymbol,
   mapBybitCoinGreeks,
-  mapBybitOptionGreeks,
+  mapBybitPositionGreeks,
   mapBybitOptionInstrument,
   mapBybitOptionTicker,
-  optionExpiries,
+  optionChains,
 } from './bybit.options';
 import { BYBIT_TERMINAL_ORDER_STATUSES, mapBybitHistoricalOrder } from './bybit.order-history';
 import { BYBIT_RATE_LIMIT_TABLE, BybitAccountType, BybitProductType, BybitVipLevel } from './bybit.rateLimits';
@@ -288,6 +297,24 @@ class BybitTradingMarketsRequestError extends Error {
 
 const isBybitPositionTpslMode = (mode: unknown) => typeof mode === 'string' && BYBIT_POSITION_TPSL_MODES.has(mode);
 
+/**
+ * A stop's lifetime, as Rust `map_order` normalizes it (TEAL-528): Full and Partial TP/SL cancel when the position
+ * goes flat, a mode-less native stop is standalone, and HyroTrader or an unrecognized mode stays unknown. `leg` is
+ * what an entry's attached legs carry; `own` is the row's, set only on a protective stop.
+ */
+export const bybitStopScopes = (
+  o: Record<string, any>,
+  { isStop, isProtective, isHyro }: { isStop: boolean; isProtective: boolean; isHyro: boolean },
+) => {
+  const tpslMode = v(o, 'tpslMode');
+  const leg = !isHyro && isBybitPositionTpslMode(tpslMode) ? OrderStopScope.Position : undefined;
+  // Rust maps no `StopOrder` row (no order type), so only a native `Stop` is standalone.
+  const standalone = !tpslMode && v(o, 'stopOrderType') === 'Stop';
+  const own =
+    isStop && isProtective && !isHyro ? (leg ?? (standalone ? OrderStopScope.Standalone : undefined)) : undefined;
+  return { own, leg };
+};
+
 // An order that filled or was already cancelled between our decision to cancel
 // and the request landing. The chaser races this constantly: it cancels at the
 // touch, and the order can complete in the round trip. Treating it as a hard
@@ -398,6 +425,15 @@ const getBybitTriggerDirectionPrice = (opts: PlaceOrderOpts, ticker: Ticker) => 
   }
   return ticker.last;
 };
+
+/**
+ * AGT-115: trading-stop carries only the order's own price, so a trailing stop or a stop
+ * closing a covering position drops attached legs; a stop sent through order create keeps them.
+ */
+export const bybitDropsStopEntryLegs = (order: PlaceOrderOpts, closesPosition: boolean) =>
+  stopEntryWithAttachedLegs(order) &&
+  (order.type === OrderType.TrailingStopLoss ||
+    ((order.type === OrderType.StopLoss || order.type === OrderType.TakeProfit) && closesPosition));
 
 export class BybitExchange extends BaseExchange {
   protected readonly clientOrderIdRule: ClientOrderIdRule | undefined = patternClientOrderIdRule(
@@ -1177,7 +1213,8 @@ export class BybitExchange extends BaseExchange {
         {
           balance,
           // All three source reads completed; partial consumer flags are clamped.
-          loaded: { balance: true, orders: true, positions: true },
+          // The positions read covers every category, so absence is proven.
+          loaded: { balance: true, orders: true, positions: true, positionsComplete: true },
         },
         this.store.markets.map((row) => row.symbol),
       );
@@ -1261,7 +1298,12 @@ export class BybitExchange extends BaseExchange {
           // FrameStore clamps account flags until every dataset has decoded.
           // Publish source completion together; copying partial clamped flags
           // would erase the orders/positions reads that already completed.
-          loaded: { balance: true, positions: true, orders: fetchOrders || this.store.loaded.orders },
+          loaded: {
+            balance: true,
+            positions: true,
+            positionsComplete: true,
+            orders: fetchOrders || this.store.loaded.orders,
+          },
         },
         this.store.markets.map((row) => row.symbol),
       );
@@ -1789,6 +1831,8 @@ export class BybitExchange extends BaseExchange {
 
   fetchOptionChain = async (query: OptionChainQuery): Promise<OptionChainRow[]> => {
     this.assertOptionsEnabled();
+    const ambiguous = ambiguousChainError(this.store.markets, query);
+    if (ambiguous) throw ambiguous;
     const { data } = await this.xhr.get(ENDPOINTS.TICKERS, {
       params: { category: 'option', baseCoin: query.underlying },
     });
@@ -1797,9 +1841,9 @@ export class BybitExchange extends BaseExchange {
     return buildOptionChain(this.store.markets, quotes, query);
   };
 
-  fetchOptionExpiries = async (underlying: string): Promise<number[]> => {
+  fetchOptionChains = async (): Promise<OptionChainSummary[]> => {
     this.assertOptionsEnabled();
-    return optionExpiries(this.store.markets, underlying);
+    return optionChains(this.store.markets);
   };
 
   fetchAccountGreeks = async (): Promise<AccountGreeks[]> => {
@@ -1910,6 +1954,7 @@ export class BybitExchange extends BaseExchange {
       const limitCap = parseFloat(market.lotSizeFilter.maxOrderQty);
       const marketCap = parseFloat(market.lotSizeFilter.maxMktOrderQty);
       return {
+        reduceOnlyMarket: this.name !== 'hyrotrader',
         // old id isn't unique with expiring usdc futs
         // id: `${market.baseCoin}/${market.quoteCoin}:${market.settleCoin}`,
         id: market.symbol,
@@ -2724,6 +2769,9 @@ export class BybitExchange extends BaseExchange {
         );
   };
 
+  protected dropsStopEntryLegs = (order: PlaceOrderOpts) =>
+    bybitDropsStopEntryLegs(order, this._hasFullSizedPositionOppositeSide(order.symbol, order.side, order.amount));
+
   private getOrderExecutionParams = (opts: PlaceOrderOpts) => {
     try {
       return getBybitOrderExecutionParams(opts, this.getCategoryForSymbol(opts.symbol));
@@ -2735,8 +2783,11 @@ export class BybitExchange extends BaseExchange {
   };
 
   placeOrder = async (opts: BybitPlaceOrderOpts) => {
+    // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
+    if (refusesReduceOnlyLegs(this, opts)) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     const clientOrderId = this.resolveCallerClientOrderId(opts);
     this.validateOrderCapabilities(opts);
+    if (this.dropsStopEntryLegs(opts)) this.rejectPreflight(stopEntryLegsRefusal('Bybit'));
     const category = this.getCategoryForSymbol(opts.symbol);
     if (category === 'option') return this.placeOptionOrder(opts, clientOrderId);
     const orderExecutionParams = this.getOrderExecutionParams(opts);
@@ -3047,6 +3098,8 @@ export class BybitExchange extends BaseExchange {
   };
 
   placeOrders = async (orders: BybitPlaceOrderOpts[]): Promise<string[]> => {
+    // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
+    if (orders.some((order) => refusesReduceOnlyLegs(this, order))) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     if (orders.length === 0) {
       return [];
     }
@@ -3054,6 +3107,7 @@ export class BybitExchange extends BaseExchange {
     // Explicit execution controls and caller client IDs must reject atomically
     // before any request; the special-order loop continues after transport errors.
     this.assertCallerClientOrderIds(orders);
+    if (orders.some(this.dropsStopEntryLegs)) this.rejectPreflight(stopEntryLegsRefusal('Bybit'));
     for (const order of orders) {
       if (isBybitOptionSymbol(order.symbol)) this.assertOptionOrderPlaceable(order);
       else this.getOrderExecutionParams(order);
@@ -3728,18 +3782,20 @@ export class BybitExchange extends BaseExchange {
           ? PositionSide.Short
           : POSITION_SIDE[p.side] || PositionSide.Long;
 
-    let unrealizedPnl = parseFloat(v(p, 'unrealisedPnl') || 0);
+    const reportedUnrealizedPnl = parseFloat(v(p, 'unrealisedPnl') || 0);
+    let unrealizedPnl = reportedUnrealizedPnl;
     const market = this.store.marketsBySymbol[p.symbol];
     const contractsNative = contracts;
     let notional = parseFloat(v(p, 'positionValue') || 0);
     const inverse = isBybitInverseSymbol(p.symbol);
     if (inverse) {
-      // `size` is USD contracts. `contracts` is the coin amount at the mark, and `unrealizedPnl` stays in the coin,
-      // both as on `bybitinverse`.
+      // `size` is USD contracts. `contracts` is the coin amount at the mark, and the coin PnL is published at its
+      // quote value with the coin amount native, both as on `bybitinverse`.
       const ticker = this.store.tickersBySymbol[p.symbol];
       const referencePrice = ticker?.mark || parseFloat(v(p, 'markPrice') || 0) || ticker?.last || entryPrice;
       if (referencePrice > 0) contracts = Math.round((contractsNative / referencePrice) * 1e8) / 1e8;
       notional = contractsNative;
+      unrealizedPnl = inverseUnrealizedPnlInQuote(reportedUnrealizedPnl, notional, contracts, ticker?.mark);
     } else if (!p.symbol.endsWith('USDT')) {
       const ticker = this.store.tickersBySymbol[p.symbol];
       if (market && market.quote === 'USDC' && ticker) {
@@ -3775,13 +3831,13 @@ export class BybitExchange extends BaseExchange {
       marginType,
       extra: {
         contractsNative,
-        ...(inverse ? { unrealizedPnlNative: unrealizedPnl } : {}),
+        ...(inverse ? { unrealizedPnlNative: reportedUnrealizedPnl } : {}),
       },
       info: p,
       lastUpdate: virtualClock.getCurrentTimeMs(),
     };
     if (isBybitOptionSymbol(p.symbol)) {
-      const greeks = mapBybitOptionGreeks(p);
+      const greeks = mapBybitPositionGreeks(p);
       // Options carry no leverage; 1 (not 0) keeps notional / leverage finite for margin math.
       return { ...position, leverage: 1, liquidationPrice: null, option: greeks ? { greeks } : {} };
     }
@@ -3839,6 +3895,9 @@ export class BybitExchange extends BaseExchange {
     const remainingNative = o.leavesQty ? parseFloat(o.leavesQty) : subtract(o.qty ?? 0, v(o, 'cumExecQty') ?? 0);
     const price = parseFloat(oPrice);
     const isInverse = isBybitInverseSymbol(o.symbol);
+    const amount = (oType === 'StopLoss' || oType === 'TakeProfit') && tpslMode === 'Full' ? 0 : parseFloat(o.qty ?? 0);
+    const isHyro = this.name === 'hyrotrader';
+    const scopes = bybitStopScopes(o, { isStop, isProtective: isProtectiveOrder, isHyro });
 
     const orders: Order[] = [
       {
@@ -3848,12 +3907,12 @@ export class BybitExchange extends BaseExchange {
         type,
         side,
         ...this.remainingInStoreUnits(o.symbol, remainingNative, price),
-        extra: { remainingNative },
+        extra: { remainingNative, ...(scopes.own && { stopScope: scopes.own }) },
         price,
-        amount: (oType === 'StopLoss' || oType === 'TakeProfit') && tpslMode === 'Full' ? 0 : parseFloat(o.qty ?? 0),
+        amount,
         filled: parseFloat(v(o, 'cumExecQty') ?? 0),
-        reduceOnly,
-        close: closeOnTrigger,
+        reduceOnly: reduceOnly || (!isHyro && closeOnTrigger),
+        close: closeOnTrigger && (isHyro || tpslMode === 'Full' || amount === 0),
         info: o,
         timeInForce,
         lastUpdate: virtualClock.getCurrentTimeMs(),
@@ -3877,6 +3936,7 @@ export class BybitExchange extends BaseExchange {
         price: sl,
         filled: 0,
         ...(isInverse ? this.remainingInStoreUnits(o.symbol, remainingNative, sl) : { remaining: orders[0].amount }),
+        extra: { remainingNative, ...(scopes.leg && { stopScope: scopes.leg }) },
         lastUpdate: virtualClock.getCurrentTimeMs(),
         slTriggerType: ORDER_TRIGGER_TYPE[v(o, 'slTriggerBy')],
       });
@@ -3891,6 +3951,7 @@ export class BybitExchange extends BaseExchange {
         price: tp,
         filled: 0,
         ...(isInverse ? this.remainingInStoreUnits(o.symbol, remainingNative, tp) : { remaining: orders[0].amount }),
+        extra: { remainingNative, ...(scopes.leg && { stopScope: scopes.leg }) },
         lastUpdate: virtualClock.getCurrentTimeMs(),
         tpTriggerType: ORDER_TRIGGER_TYPE[v(o, 'tpTriggerBy')],
       });

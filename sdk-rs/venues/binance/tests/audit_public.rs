@@ -134,3 +134,56 @@ fn monthly_ranges_subtract_calendar_months_and_clamp_leap_day() {
         assert!(url.contains(&format!("&startTime={start}&")), "{url}");
     }
 }
+
+fn query_value<'a>(url: &'a str, key: &str) -> Option<&'a str> {
+    let query = url.split_once('?')?.1;
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(key)?.strip_prefix('='))
+}
+
+fn assert_integer_candle_bounds(url: &str) {
+    assert_eq!(
+        query_value(url, "startTime"),
+        Some("1700000000000"),
+        "{url}"
+    );
+    assert_eq!(query_value(url, "endTime"), Some("1700000120000"), "{url}");
+}
+
+#[test]
+fn candle_bounds_are_integer_milliseconds_even_with_a_fractional_clock() {
+    for variant in [
+        Variant::UsdM,
+        Variant::PortfolioMargin,
+        Variant::CoinM,
+        Variant::Spot,
+    ] {
+        for limit in [None, Some(2)] {
+            let url = candle_url(
+                variant,
+                "1m",
+                limit,
+                Some(1_700_000_000_000.75),
+                Some(1_700_000_120_000.75),
+            );
+            assert_integer_candle_bounds(&url);
+        }
+        let mut harness = Harness::started(Options {
+            variant,
+            public_data_only: true,
+            ..Options::default()
+        });
+        harness.now = 1_700_000_120_000.75;
+        harness.event(Event::Command(Command::FetchCandles {
+            command: 5,
+            symbol: "BTCUSDT".into(),
+            interval: safe_cex_engine::model::Interval::M1,
+            limit: Some(2),
+            from_ms: None,
+            to_ms: None,
+        }));
+        let url = harness.take("/klines").url;
+        assert_integer_candle_bounds(&url);
+    }
+}

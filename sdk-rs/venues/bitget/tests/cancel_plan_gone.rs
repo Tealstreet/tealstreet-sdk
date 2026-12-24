@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! A Classic cancel-plan-order answered with empty success and failure lists
 //! (Bitget's answer for a position TP/SL it already removed with the position)
 //! reads the plan back once: a clean, complete page without it proves it gone.
@@ -8,7 +9,7 @@ use support::*;
 
 const EMPTY_ACK: &str = r#"{"code":"00000","data":{"successList":[],"failureList":[]}}"#;
 const LISTED: &str = r#"{"code":"00000","data":{"entrustedList":[{"orderId":"target","symbol":"BTCUSDT","size":"0","triggerPrice":"120","side":"buy","holdSide":"short","planType":"pos_loss","planStatus":"live"}],"endId":"target"}}"#;
-const UNACKNOWLEDGED: &str = "Bitget batch cancel did not acknowledge every order; these may still be open: BTCUSDT buy stoploss target (acknowledged [], planType pos_loss); outcome unknown, check Open Orders";
+const UNACKNOWLEDGED: &str = "Bitget didn’t confirm cancellation of these orders, which may still be open: BTCUSDT buy stoploss target (confirmed [], planType pos_loss). Check your open orders before trying again.";
 
 fn ready() -> Harness {
     let mut h = Harness::classic();
@@ -422,4 +423,110 @@ fn non_object_pages_rows_or_acks_prove_nothing() {
         );
         assert!(result(&h).is_err(), "{ack}");
     }
+}
+
+fn unknown_events(h: &Harness) -> Vec<&safe_cex_engine::log::LogEvent> {
+    h.events
+        .iter()
+        .filter(|e| e.code == "order.outcome_unknown")
+        .collect()
+}
+
+#[test]
+fn an_unproven_plan_cancel_reports_its_acknowledged_cancel_once() {
+    // Every case runs before asserting, so a regression names all it breaks.
+    let mut counts = Vec::new();
+    for case in [
+        "listed",
+        "503",
+        "empty-data",
+        "not-json",
+        "lost",
+        "mode-change",
+    ] {
+        let mut h = ready();
+        h.command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["target".into()],
+        });
+        let cancel = h.take("/cancel-plan-order");
+        h.reply(cancel.id, 200, EMPTY_ACK);
+        let mut read = confirming_read(&mut h);
+        match case {
+            "listed" => h.reply(read, 200, LISTED),
+            "503" => h.reply(read, 503, "unavailable"),
+            "empty-data" => h.reply(read, 200, r#"{"code":"00000","data":{}}"#),
+            "not-json" => h.reply(read, 200, "not json"),
+            "lost" => {
+                while h.done.is_empty() {
+                    h.event(Event::HttpFailed {
+                        request: read,
+                        error: "connection reset",
+                    });
+                    while h.done.is_empty()
+                        && !h.requests.iter().any(|r| r.url.contains("orderId=target"))
+                    {
+                        next_timer(&mut h);
+                    }
+                    if h.done.is_empty() {
+                        read = confirming_read(&mut h);
+                    }
+                }
+            }
+            "mode-change" => {
+                h.reply(
+                    read,
+                    200,
+                    r#"{"code":"40085","msg":"account upgraded","data":null}"#,
+                );
+                while h
+                    .requests
+                    .iter()
+                    .any(|r| r.url.contains("/account/settings"))
+                {
+                    h.respond(
+                        "/account/settings",
+                        200,
+                        r#"{"code":"00000","data":{"holdMode":"one_way_mode"}}"#,
+                    );
+                }
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            h.failures.last().unwrap().outcome,
+            Some(Outcome::Unknown),
+            "{case}"
+        );
+        let events = unknown_events(&h);
+        if let [event] = events.as_slice() {
+            let request = cancel.id.0.to_string();
+            assert!(
+                event.fields.contains(&("request", request.as_str().into())),
+                "{case}: {:?}",
+                event.fields
+            );
+            assert!(
+                event.fields.contains(&("status", 200u16.into())),
+                "{case}: {:?}",
+                event.fields
+            );
+        }
+        counts.push((case, events.len()));
+    }
+    assert!(counts.iter().all(|(_, count)| *count == 1), "{counts:?}");
+}
+
+#[test]
+fn a_plan_cancel_proven_gone_reports_nothing() {
+    let mut h = ready();
+    cancel(&mut h, EMPTY_ACK);
+    let read = confirming_read(&mut h);
+    h.reply(
+        read,
+        200,
+        r#"{"code":"00000","data":{"entrustedList":[],"endId":null}}"#,
+    );
+    assert!(result(&h).is_ok());
+    assert!(unknown_events(&h).is_empty(), "{:?}", h.events);
 }

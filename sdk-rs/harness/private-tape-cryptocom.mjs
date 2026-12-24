@@ -10,7 +10,7 @@ const PRIVATE = 'wss://stream.crypto.com/exchange/v1/user';
 const records = [];
 const ok = (result) => ({ code: 0, result });
 const get = (path, data) => records.push({ t: 0, type: 'http', method: 'GET', url: REST + path, status: 200, body: JSON.stringify(ok({ data })) });
-const post = (path, params, result) => records.push({ t: 0, type: 'http', method: 'POST', url: REST + path, requestBody: JSON.stringify({ method: path, params }), status: 200, body: JSON.stringify(ok(result)) });
+const post = (path, params, result, metadata = {}) => records.push({ t: 0, type: 'http', method: 'POST', url: REST + path, ...metadata, requestBody: JSON.stringify({ method: path, params }), status: 200, body: JSON.stringify(ok(result)) });
 let clock = 1200;
 const ws = (url, body) => records.push({ t: clock += 300, type: 'ws', url, text: JSON.stringify(body) });
 const message = (channel, data) => ({ code: 0, result: { channel, data } });
@@ -32,19 +32,13 @@ const order = (order_id, instrument_name, side, quantity, limit_price, extra = {
   order_id, instrument_name, side, quantity, limit_price, order_type: 'LIMIT', time_in_force: 'GOOD_TILL_CANCEL',
   cumulative_quantity: '0', status: 'ACTIVE', create_time: 1610000000000, update_time: 1610000000000, ...extra,
 });
-post('private/get-open-orders', {}, { data: [order('9007199254740993', 'BTCUSD-PERP', 'BUY', '0.004', '90000', { client_oid: 'resting', cumulative_quantity: '0.001' })] });
+const resting = order('9007199254740993', 'BTCUSD-PERP', 'BUY', '0.004', '90000', { client_oid: 'resting', cumulative_quantity: '0.001' });
+post('private/get-open-orders', {}, { data: [resting] });
 post('private/advanced/get-open-orders', {}, { data: [] });
 
 ws(PRIVATE, { id: 1, method: 'public/auth', code: 0 });
 ws(PUBLIC, { code: 0, result: { channel: 'ticker', instrument_name: 'ETHUSD-PERP', data: [{ i: 'ETHUSD-PERP', b: '3000', k: '3001', a: '3000.5', c: '0.001', v: '50001', vv: '150000001', oi: '201' }] } });
 ws(PRIVATE, message('user.positions', [{ instrument_name: 'BTCUSD-PERP', quantity: '0.01', cost: '950', leverage: '20', open_position_pnl: '12.5', liquidation_price: '80000', update_timestamp_ms: 1610000001000 }]));
-const eth = order('1001', 'ETHUSD-PERP', 'BUY', '1', '3000', { client_oid: 'web' });
-ws(PRIVATE, message('user.order', [eth]));
-const trade = (trade_id, qty, price) => ({ trade_id, order_id: '1001', instrument_name: 'ETHUSD-PERP', side: 'BUY', traded_quantity: qty, traded_price: price, fees: '-0.01', fee_instrument_name: 'USD', create_time: 1610000001000 });
-ws(PRIVATE, message('user.trade', [trade('9007199254740997', '0.4', '2999.5')]));
-ws(PRIVATE, message('user.order', [{ ...eth, cumulative_quantity: '0.4', update_time: 1610000002000 }]));
-ws(PRIVATE, message('user.trade', [trade('9007199254740998', '0.6', '2999')]));
-ws(PRIVATE, message('user.order', [{ ...eth, cumulative_quantity: '1', status: 'FILLED', update_time: 1610000003000 }]));
 const stop = order('2001', 'ETHUSD-PERP', 'SELL', '1', '0', { order_type: 'STOP_LOSS', ref_price: '2900', exec_inst: ['REDUCE_ONLY'] });
 ws(PRIVATE, message('user.advance.order', [stop]));
 command({ op: 'placeOrders', orders: [{ symbol: 'BTCUSD-PERP', type: 'limit', side: 'buy', amount: 0.0021, price: 90500.04, clientOrderId: 'caller-123' }] });
@@ -54,6 +48,19 @@ ws(PRIVATE, message('user.order', [placed]));
 command({ op: 'amendOrder', id: '1003', price: 90510 });
 post('private/amend-order', { order_id: '1003', instrument_name: 'BTCUSD-PERP', new_quantity: '0.0021', new_price: '90510' }, { order_id: '1003' });
 ws(PRIVATE, message('user.order', [{ ...placed, limit_price: '90510', update_time: 1610000005000 }]));
+// The ack moves no row: Rust reads the order lists 250 ms and 2 s after it (TEAL-226).
+// A census replaces the list, so it answers with the open set after the amend, and both
+// reads land before the cancel and before any order ends. TS never reads them again.
+post('private/get-open-orders', {}, { data: [resting, { ...placed, limit_price: '90510', update_time: 1610000005000 }] }, { afterCommand: 2 });
+post('private/advanced/get-open-orders', {}, { data: [stop] }, { afterCommand: 2 });
+clock += 2400;
+const eth = order('1001', 'ETHUSD-PERP', 'BUY', '1', '3000', { client_oid: 'web' });
+ws(PRIVATE, message('user.order', [eth]));
+const trade = (trade_id, qty, price) => ({ trade_id, order_id: '1001', instrument_name: 'ETHUSD-PERP', side: 'BUY', traded_quantity: qty, traded_price: price, fees: '-0.01', fee_instrument_name: 'USD', create_time: 1610000001000 });
+ws(PRIVATE, message('user.trade', [trade('9007199254740997', '0.4', '2999.5')]));
+ws(PRIVATE, message('user.order', [{ ...eth, cumulative_quantity: '0.4', update_time: 1610000002000 }]));
+ws(PRIVATE, message('user.trade', [trade('9007199254740998', '0.6', '2999')]));
+ws(PRIVATE, message('user.order', [{ ...eth, cumulative_quantity: '1', status: 'FILLED', update_time: 1610000003000 }]));
 command({ op: 'cancelOrders', ids: ['1003'] });
 post('private/cancel-order', { instrument_name: 'BTCUSD-PERP', order_id: '1003' }, {});
 ws(PRIVATE, message('user.order', [{ ...placed, limit_price: '90510', status: 'CANCELED', update_time: 1610000006000 }]));

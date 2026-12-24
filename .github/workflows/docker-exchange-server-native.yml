@@ -7,7 +7,7 @@
 # The only builder and signer of these images since 2026-11-07: tealstreet-next's
 # docker-exchange-server-rust.yml is deleted, and the Vultr units' verified-run trusts this
 # workflow's exact identity alone (infra/tofu/exchange-services `cosign_identity_regexp`).
-# It pushes `:sdk-<sha>` only; nothing moves `:latest`, and boxes run digest pins. Adding a
+# It promotes `:sdk-<sha>` only after signing; nothing moves `:latest`, and boxes run digest pins. Adding a
 # `:latest` step would need ordering: runs are keyed per sha, so an older one could land last.
 #
 # Push-to-master only, never pull_request: a fork PR never gets packages: write
@@ -67,13 +67,13 @@ jobs:
         env:
           REGISTRY_TOKEN: ${{ github.token }}
         run: docker login ghcr.io -u "${{ github.actor }}" --password-stdin <<<"$REGISTRY_TOKEN"
-      - name: Build and push sdk-<sha>
+      - name: Build and push staging image
         run: |
           docker buildx create --use --name native >/dev/null
           docker buildx build . \
             --file sdk-rs/hosts/server/Dockerfile \
             --platform linux/amd64 \
-            --tag "$IMAGE:sdk-${GITHUB_SHA}" \
+            --tag "$IMAGE:staging-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             --label "org.opencontainers.image.source=https://github.com/Tealstreet/tealstreet-sdk" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
             --cache-from "type=registry,ref=$IMAGE:buildcache-sdk" \
@@ -89,11 +89,38 @@ jobs:
           sha256sum -c - <<<"${COSIGN_SHA256}  $RUNNER_TEMP/cosign"
           chmod 0755 "$RUNNER_TEMP/cosign"
       - name: Sign the pushed digest (keyless)
-        run: '"$RUNNER_TEMP/cosign" sign --yes "$IMAGE@$DIGEST"'
+        timeout-minutes: 15
+        run: |
+          signed=0
+          for delay in 0 5 10 20 40; do
+            if ((delay)); then sleep "$delay"; fi
+            if "$RUNNER_TEMP/cosign" sign --yes "$IMAGE@$DIGEST"; then
+              signed=1
+              break
+            fi
+            echo "::warning::Image signing attempt failed"
+          done
+          if ((signed == 0)); then
+            echo "::error::Image signing failed after 5 attempts; sdk tag was not published"
+            exit 1
+          fi
       - name: Verify against this workflow's exact identity
         run: |
           "$RUNNER_TEMP/cosign" verify \
             --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/docker-exchange-server-native.yml@refs/heads/master" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             "$IMAGE@$DIGEST" >/dev/null
-          printf 'signed and verified %s@%s (sdk-%s)\n' "$IMAGE" "$DIGEST" "$GITHUB_SHA"
+      - name: Promote the verified digest
+        run: |
+          docker buildx imagetools create --prefer-index=false \
+            --tag "$IMAGE:sdk-${GITHUB_SHA}" "$IMAGE@$DIGEST"
+      - name: Verify the published sdk tag
+        run: |
+          "$RUNNER_TEMP/cosign" verify \
+            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/docker-exchange-server-native.yml@refs/heads/master" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "$IMAGE:sdk-${GITHUB_SHA}" > "$RUNNER_TEMP/verified-image.json"
+          jq -e --arg digest "$DIGEST" \
+            'length > 0 and all(.[]; .critical.image["docker-manifest-digest"] == $digest)' \
+            "$RUNNER_TEMP/verified-image.json" >/dev/null
+          printf 'signed, verified and published %s@%s (sdk-%s)\n' "$IMAGE" "$DIGEST" "$GITHUB_SHA"

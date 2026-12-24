@@ -69,6 +69,35 @@ pub(crate) fn native_extras(
     }
 }
 
+pub(crate) fn coin_pnl_uses_mark(position: &Position, market: Option<&Market>, units: u32) -> bool {
+    position.unrealized_pnl != 0.0
+        && !matches!(units, 1 | 3)
+        && market.is_some_and(|market| market.is_inverse == Some(true))
+}
+
+/// Public inverse PnL is quote-valued (AGT-391); native_extras retains settle coin.
+/// Value at a valid mark, using the row's sizing price until one is available.
+pub(crate) fn unrealized_pnl(
+    position: &Position,
+    market: Option<&Market>,
+    units: u32,
+    mark: Option<f64>,
+) -> f64 {
+    if !coin_pnl_uses_mark(position, market, units) {
+        return position.unrealized_pnl;
+    }
+    if let Some(mark) = mark.filter(|p| p.is_finite() && *p > 0.0) {
+        position.unrealized_pnl * mark
+    } else if position.notional.is_finite()
+        && position.contracts.is_finite()
+        && position.contracts != 0.0
+    {
+        position.unrealized_pnl * position.notional.abs() / position.contracts.abs()
+    } else {
+        f64::NAN
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

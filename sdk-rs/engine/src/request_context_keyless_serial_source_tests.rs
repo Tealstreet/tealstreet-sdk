@@ -174,6 +174,7 @@ fn nonfinite_session_entry_refuses_before_ids_or_signing_work() {
         Event::Command(Command::CancelOrdersWithSymbols {
             command: 7,
             orders: vec![],
+            own_orders: false,
         }),
     );
     assert_eq!(e.venue.entry, Some(Err(Error::Invalid)));
@@ -343,6 +344,7 @@ fn retired_preflight_waits_until_expiry_and_command_custody_end() {
         Command::CancelOrdersWithSymbols {
             command: 9,
             orders: vec![],
+            own_orders: false,
         },
         None,
     )

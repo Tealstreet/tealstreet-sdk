@@ -13,6 +13,8 @@ const WALL: f64 = 1_700_000_000_000.0;
 thread_local! {
     /// Cancels fail as a lost transport while set: the browser is offline.
     static CANCELS_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The venue states this minimum, finer than the market's 0.001, while set.
+    static VENUE_MINIMUM: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
 }
 
 struct TestVenue {
@@ -143,6 +145,22 @@ impl Venue for TestVenue {
     fn books(&self) -> Box<dyn Iterator<Item = (&str, &Book)> + '_> {
         Box::new(std::iter::empty())
     }
+    fn order_minimum(
+        &self,
+        market: &Market,
+        _: OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        let minimum = safe_cex_engine::order_minimum::OrderMinimum::of_market(market);
+        VENUE_MINIMUM
+            .with(|cell| cell.get())
+            .map_or(minimum, |finer| {
+                safe_cex_engine::order_minimum::OrderMinimum {
+                    step: finer,
+                    amount: finer,
+                    ..minimum
+                }
+            })
+    }
 }
 
 fn market() -> Market {
@@ -171,6 +189,8 @@ fn market() -> Market {
         is_spot: None,
         is_perpetual: Some(true),
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     }
@@ -506,6 +526,24 @@ fn a_twap_slice_fires_as_the_host_advances() {
 }
 
 #[test]
+fn the_twap_gate_reads_the_engines_venue_minimum() {
+    // 0.0005 slices: below the market's 0.001 step, above the venue's 0.0001.
+    VENUE_MINIMUM.with(|cell| cell.set(Some(0.0001)));
+    let (mut engine, commands) = engine();
+    engine.algo_start("acct", 0.0, WALL).unwrap();
+    let options = serde_json::json!({
+        "accountName": "acct", "activeMarket": { "symbol": "BTCUSDT" }, "size": 0.001,
+        "duration": 1, "ordersCount": 2, "side": "buy", "chaserDelay": 1000,
+        "reduceOnly": false, "randomnessPercentage": 0, "useLimitOrders": false,
+        "useChaserOrders": false,
+    });
+    let started = engine.algo_op("twap:start", &options.to_string(), 0.0, WALL);
+    VENUE_MINIMUM.with(|cell| cell.set(None));
+    started.unwrap();
+    assert_eq!(placements(&commands).len(), 1, "{:?}", emits(&mut engine));
+}
+
+#[test]
 fn dispose_cancels_the_resting_chase_then_aborts_every_task() {
     let (mut engine, commands) = engine();
     engine.algo_start("acct", 0.0, WALL).unwrap();
@@ -680,6 +718,38 @@ fn a_failed_command_keeps_its_kind_for_the_chaser() {
     assert_eq!(settled.message, "HTTP transport request failed");
 }
 
+/// A TWAP names only the slices a batch cancel left open, from the per-element results.
+#[test]
+fn a_failed_batch_keeps_its_per_element_results_for_the_twap() {
+    use safe_cex_engine::write_plan::{
+        AppliedEffect, Element, ElementOutcome, ElementOutcomes, ElementResult,
+    };
+    let element = |index| Element {
+        index,
+        client_order_id: None,
+        role: None,
+    };
+    let elements = ElementOutcomes(vec![
+        ElementOutcome {
+            element: element(0),
+            result: ElementResult::Applied {
+                effect: AppliedEffect::Cancel,
+                target_order_id: Some("order-a".into()),
+                position_key: None,
+            },
+        },
+        ElementOutcome {
+            element: element(1),
+            result: ElementResult::NotSent { error: None },
+        },
+    ]);
+    let mut error = VenueError::new("order-b was refused");
+    error.outcome = Some(safe_cex_engine::Outcome::Rejected);
+    error.elements = Some(Box::new(elements.clone()));
+    let settled = completion_error(&error);
+    assert_eq!(settled.elements.as_deref(), Some(&elements));
+}
+
 /// LOCAL, no STOP: a requote's cancel is lost to the outage, the order fills
 /// at the venue meanwhile, and the store has not caught up at the reconnect.
 #[test]
@@ -719,4 +789,20 @@ fn a_requote_cancel_retried_through_an_outage_ends_with_the_fill() {
         seen.iter().any(|emit| emit["op"] == "chaser:complete"),
         "{seen:?}"
     );
+}
+
+#[test]
+fn the_slice_minimum_is_the_venues_own_and_unknown_markets_have_none() {
+    let (engine, _) = engine();
+    assert_eq!(
+        engine.slice_minimum("BTCUSDT", true, false, 2),
+        Some(vec![0.001, 0.001, 0.0])
+    );
+    VENUE_MINIMUM.with(|cell| cell.set(Some(0.01)));
+    assert_eq!(
+        engine.slice_minimum("BTCUSDT", true, false, 2),
+        Some(vec![0.01, 0.01, 0.0])
+    );
+    VENUE_MINIMUM.with(|cell| cell.set(None));
+    assert_eq!(engine.slice_minimum("NOPE", true, false, 2), None);
 }

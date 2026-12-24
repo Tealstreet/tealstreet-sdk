@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #![allow(dead_code)]
 
 use safe_cex_engine::{Action, Engine, Event, HttpRequest, Response, SocketId};
@@ -124,6 +125,7 @@ pub fn ready_with_dex_catalogue_retry() -> (Engine<Hyperliquid>, SocketId, safe_
             meta: "{}",
             hold_orders: None,
         },
+        false,
     );
     // The jittered startup backoff (~1 s) is the earliest timer armed.
     let retry = timers.iter().min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
@@ -149,11 +151,28 @@ fn ready_identity_policy(
     (Vec<String>, Vec<HttpRequest>),
 ) {
     let (engine, socket, reads, _) =
-        ready_identity_timers(mode, hip, builder, approval, vault, policy, hip3);
+        ready_identity_timers(mode, hip, builder, approval, vault, policy, hip3, false);
     (engine, socket, reads)
 }
+/// A started perp account built builder-fee exempt; its startup must never read `maxBuilderFee`.
+pub fn ready_builder_fee_exempt() -> (Engine<Hyperliquid>, SocketId) {
+    let (engine, socket, _, _) = ready_identity_timers(
+        "disabled",
+        false,
+        None,
+        "30",
+        None,
+        safe_cex_engine::PublicFeedPolicy::Direct,
+        Hip3 {
+            meta: HIP3_META,
+            hold_orders: None,
+        },
+        true,
+    );
+    (engine, socket)
+}
 /// `ready_identity_policy`, plus the timers armed after the start instant, unfired.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn ready_identity_timers(
     mode: &str,
     hip: bool,
@@ -162,6 +181,7 @@ fn ready_identity_timers(
     vault: Option<String>,
     policy: safe_cex_engine::PublicFeedPolicy,
     hip3: Hip3<'_>,
+    skip_builder_fee: bool,
 ) -> (
     Engine<Hyperliquid>,
     SocketId,
@@ -180,6 +200,7 @@ fn ready_identity_timers(
         application_id: Some("0x14791697260e4c9a71f18484c9f997b308e59325".into()),
         builder,
         vault,
+        skip_builder_fee,
         ..Options::default()
     }));
     e.set_signer(Some(signer)).unwrap();
@@ -211,6 +232,10 @@ fn ready_identity_timers(
                         held.push(r);
                         continue;
                     }
+                    assert!(
+                        !(skip_builder_fee && kind(&r) == "maxBuilderFee"),
+                        "a builder-fee exempt account read its approval"
+                    );
                     let body=match kind(&r).as_str(){"metaAndAssetCtxs" if dex.is_some()=>hip_meta.into(),"metaAndAssetCtxs"=>META.to_owned(),"perpDexs"=>if hip{r#"[null,{"name":"xyz"}]"#.into()}else{"[null]".into()},"userAbstraction"=>format!("\"{mode}\""),"maxBuilderFee"=>approval.into(),"userFees"=>r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#.into(),"clearinghouseState" if dex.is_some()=>r#"{"assetPositions":[],"time":1000}"#.into(),"clearinghouseState"=>STATE.into(),"frontendOpenOrders"=>"[]".into(),"spotClearinghouseState"=>r#"{"balances":[{"coin":"USDC","total":"1100","hold":"0"}],"tokenToAvailableAfterMaintenance":[[0,"1050"]]}"#.into(),other=>panic!("unexpected read {other}")};
                     reply(&mut e, &r, 200, &body);
                 }
@@ -481,12 +506,16 @@ pub fn answer_order_status(e: &mut Engine<Hyperliquid>, r: &HttpRequest) {
         "coin":coin,"oid":id.parse::<u64>().unwrap(),"side":side,"limitPx":order.price.to_string(),
         "origSz":order.amount.to_string(),"sz":order.remaining.to_string(),"reduceOnly":order.reduce_only,
         "orderType":native,"triggerPx":trigger.then(||order.price.to_string()),"isTrigger":trigger,
-        "isPositionTpsl":trigger && order.amount == 0.,"cloid":order.client_order_id
+        "isPositionTpsl":trigger && order.amount == 0.,"cloid":order.client_order_id,"children":[]
     },"status":"open"}}).to_string();
     reply(e, r, 200, &reply_body);
 }
 
-pub const ENGINE_UNKNOWN_TEXT: &str = "The outcome is unknown. Check Open Orders";
+pub const ENGINE_UNKNOWN_TEXT: &str =
+    "We couldn’t confirm this change. Check your open orders before trying again.";
+/// A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+pub const SETTING_UNKNOWN_TEXT: &str =
+    "We couldn’t confirm this change. Check the setting before trying again.";
 
 pub fn assert_unknown_publication(
     error: &serde_json::Value,
@@ -501,7 +530,18 @@ pub fn assert_unknown_publication(
         1,
         "Unknown telemetry must be emitted: {events:?}"
     );
-    let standard = ENGINE_UNKNOWN_TEXT;
+    let message = error["message"].as_str().unwrap_or_default();
+    let (standard, http) = if message.contains(SETTING_UNKNOWN_TEXT) {
+        (
+            SETTING_UNKNOWN_TEXT,
+            "The exchange reply didn’t confirm this change. Check the setting before trying again.",
+        )
+    } else {
+        (
+            ENGINE_UNKNOWN_TEXT,
+            safe_cex_engine::UNKNOWN_HTTP_OUTCOME_TEXT,
+        )
+    };
     assert_eq!(error["outcome"], "unknown");
     assert!(
         error["message"]
@@ -517,11 +557,10 @@ pub fn assert_unknown_publication(
         .collect();
     assert!(!unknown.is_empty(), "Unknown element must remain explicit");
     for row in &unknown {
+        let message = row["error"]["message"].as_str().expect("element message");
+        // Engine-sealed HTTP rows keep the engine's unproven-envelope guidance.
         assert!(
-            row["error"]["message"]
-                .as_str()
-                .expect("element message")
-                .contains(standard),
+            message.contains(standard) || message.contains(http),
             "{row}"
         );
     }
@@ -543,7 +582,9 @@ pub fn assert_unknown_publication(
         .collect();
     assert_eq!(emitted.len(), 1, "one Unknown telemetry event: {events:?}");
     let event = emitted[0];
-    assert!(event.message.contains(standard), "{event:?}");
+    assert_unknown_projection(event);
+    // Telemetry keeps the engine wording; only the user-facing setting text changes.
+    assert!(event.message.contains(ENGINE_UNKNOWN_TEXT), "{event:?}");
     let field = |key| {
         event
             .fields
@@ -551,8 +592,91 @@ pub fn assert_unknown_publication(
             .find(|(name, _)| *name == key)
             .and_then(|(_, value)| value.as_str())
     };
-    assert_eq!(field("command"), Some(command.to_string().as_str()));
+    assert_eq!(
+        field("command"),
+        Some(format!("command.{command}").as_str())
+    );
     assert_eq!(field("outcome"), Some("unknown"));
     assert_eq!(field("placedOrderIds"), Some(placed.as_str()));
     assert_eq!(field("unknownIndices"), Some(indices.as_str()));
+}
+
+pub fn assert_unknown_projection(event: &safe_cex_engine::LogEvent) {
+    let command = regex::Regex::new(r"\A[a-zA-Z][a-zA-Z0-9_.-]{0,63}\z").unwrap();
+    let request = regex::Regex::new(r"^[0-9]{1,20}$").unwrap();
+    let order = regex::Regex::new(r"\A[0-9]{1,32}\z").unwrap();
+    let index = regex::Regex::new(r"\A[0-9]{1,5}\z").unwrap();
+    let forbidden = regex::Regex::new(
+        r"(?i)https?://|/exchange|/info|\?|&|=|body|payload|signature|api_key|SYNTHETIC",
+    )
+    .unwrap();
+    let mut names = std::collections::HashSet::new();
+    for (key, value) in &event.fields {
+        assert!(names.insert(key), "duplicate field");
+        assert!(
+            matches!(
+                *key,
+                "command" | "outcome" | "placedOrderIds" | "unknownIndices" | "request" | "status"
+            ),
+            "extra field"
+        );
+        assert!(!forbidden.is_match(key));
+        assert!(
+            !forbidden.is_match(&format!("{value:?}")),
+            "unsafe field {key}"
+        );
+        match *key {
+            "command" => assert!(command.is_match(value.as_str().unwrap())),
+            "request" => assert!(request.is_match(value.as_str().unwrap())),
+            "outcome" => assert_eq!(value.as_str(), Some("unknown")),
+            "placedOrderIds" | "unknownIndices" => {
+                let value = value.as_str().unwrap();
+                let entries: Vec<_> = if value.is_empty() {
+                    vec![]
+                } else {
+                    value.split(',').collect()
+                };
+                assert!(entries.len() <= 16, "NX list cap");
+                for entry in entries {
+                    if *key == "placedOrderIds" {
+                        assert!(order.is_match(entry));
+                    } else {
+                        assert!(index.is_match(entry));
+                        assert!(entry.parse::<u16>().is_ok());
+                    }
+                }
+            }
+            "status" => match value {
+                safe_cex_engine::log::Value::Num(status) => {
+                    assert!(status.fract() == 0. && (100. ..=599.).contains(status))
+                }
+                _ => panic!("status must be a number"),
+            },
+            _ => unreachable!(),
+        }
+    }
+    assert_eq!(
+        event
+            .fields
+            .iter()
+            .find(|(key, _)| *key == "outcome")
+            .and_then(|(_, value)| value.as_str()),
+        Some("unknown")
+    );
+}
+
+/// Native modify fixtures supply an actual opposing quote rather than a ticker reference.
+pub fn subscribe_amend_quote(e: &mut Engine<Hyperliquid>, socket: SocketId, at: f64) {
+    e.handle(
+        at,
+        Event::Command(safe_cex_engine::Command::SubscribeOrderBook {
+            symbol: "BTC-PERP".into(),
+        }),
+    );
+    prepared_now(e);
+    amend_quote(e, socket, at);
+    prepared_now(e);
+}
+pub fn amend_quote(e: &mut Engine<Hyperliquid>, socket: SocketId, at: f64) {
+    message(e, socket, at, &serde_json::json!({"channel":"bbo","data":{"coin":"BTC","time":at,"bbo":[{"px":"99","sz":"1","n":1},{"px":"101","sz":"1","n":1}]}}).to_string());
 }

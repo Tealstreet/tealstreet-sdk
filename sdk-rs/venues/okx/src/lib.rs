@@ -8,6 +8,7 @@ mod history;
 mod sign;
 mod socket_codec;
 mod trading;
+mod unknown_telemetry;
 mod wire;
 
 use safe_cex_engine::Level;
@@ -27,10 +28,13 @@ use safe_cex_engine::{
     Command, CommandId, CredentialSlot, Cx, Method, PublicFeedPolicy, Response, SocketId, TimerId,
     Venue, num,
 };
+use socket_codec::MissingTopic;
 use std::collections::{HashMap, HashSet};
 
 const PUBLIC: usize = 0;
 const BUSINESS: usize = 2;
+/// A burst of refusals for one delisted instrument asks for one catalogue read.
+const RETIRED_REFRESH_MS: f64 = 60_000.;
 
 #[derive(Clone, Default, Debug)]
 pub struct Options {
@@ -39,6 +43,9 @@ pub struct Options {
     pub public_data_only: bool,
     pub credentials: Option<Identity>,
     pub read_credentials: Option<Identity>,
+    /// A per-account broker code (an OKX sub-broker) for order attribution.
+    /// Anything that is not a valid OKX `tag` is ignored in favour of the main code.
+    pub broker_id: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,7 +61,8 @@ impl InstrumentType {
         }
     }
 }
-struct Product {
+/// A catalogue row's routing metadata, staged with its chain until it settles.
+pub struct Product {
     kind: InstrumentType,
     underlying: String,
     settle_ccy: String,
@@ -90,8 +98,13 @@ pub enum Pending {
         context: Option<Context>,
         kind: InstrumentType,
         rows: Vec<Market>,
+        products: HashMap<String, Product>,
         scope_start: usize,
         incomplete: bool,
+        /// An earlier product page of this chain skipped a malformed row.
+        partial: bool,
+        /// The `load_catalogue` that started this chain.
+        generation: u64,
         invalid: bool,
     },
     Tickers {
@@ -131,8 +144,20 @@ pub struct Okx {
     history: history::HistoryState,
     closed: closed::ClosedState,
     connections: [Connection; 3],
-    /// Exact missing public topics stay retired across socket reconnections.
-    refused_public_topics: HashSet<String>,
+    /// Exact missing public topics stay retired across socket reconnections
+    /// while the catalogue keeps their instrument: interest key to the `instId`.
+    refused_public_topics: HashMap<String, String>,
+    /// Held instruments the last complete catalogue omitted, kept in the store
+    /// for their position or order. They stream as before; their relisting
+    /// releases what OKX refused meanwhile.
+    unlisted_instruments: HashSet<String>,
+    /// Instrument ids and underlyings a catalogue removed. OKX's refusals of
+    /// their topics, still in flight, name nothing we stream (TEALSTREET-NEXT-E76).
+    departed_instruments: HashSet<String>,
+    /// When a retired topic last asked for a catalogue refresh.
+    retired_refresh_at: Option<f64>,
+    /// A retirement inside the refresh window reads the catalogue at its end.
+    retired_refresh_timer: Option<TimerId>,
     books: HashMap<String, BookState>,
     marks: HashSet<String>,
     indexes: HashSet<String>,
@@ -144,13 +169,14 @@ pub struct Okx {
     /// Discovery retries wait out a rate-limit window the venue announced.
     discovery_paused_until: f64,
     catalogue_incomplete: bool,
+    /// Only the newest catalogue chain may prune what it does not list.
+    catalogue_generation: u64,
     ticker_reading: bool,
     ticker_refresh_pending: bool,
     live_tickers: safe_cex_engine::startup::LiveTickers,
     skipped_instruments: HashSet<String>,
     /// Instruments skipped as malformed by the catalogue read in flight.
     skipping_instruments: HashSet<String>,
-    catalogue_partial: bool,
 }
 
 fn discovery_read_policy() -> safe_cex_engine::selected_read::ReadPolicy {
@@ -197,6 +223,11 @@ fn discovery_error(response: &Response<'_>) -> safe_cex_engine::VenueError {
 }
 
 impl Okx {
+    /// The code every create is attributed to: the account's broker override, else ours.
+    pub(crate) fn broker_tag(&self) -> &str {
+        self.options.broker_id.as_deref().unwrap_or(trading::BROKER)
+    }
+
     fn public_failed(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -220,7 +251,10 @@ impl Okx {
         );
     }
 
-    pub fn new(options: Options) -> Self {
+    pub fn new(mut options: Options) -> Self {
+        options.broker_id = options
+            .broker_id
+            .filter(|id| trading::valid_broker_code(id));
         let credentials = options
             .credentials
             .clone()
@@ -244,13 +278,17 @@ impl Okx {
             startup: Default::default(),
             discovery_paused_until: 0.0,
             catalogue_incomplete: false,
+            catalogue_generation: 0,
             ticker_reading: false,
             ticker_refresh_pending: false,
             live_tickers: Default::default(),
             skipped_instruments: HashSet::new(),
-            refused_public_topics: HashSet::new(),
+            refused_public_topics: HashMap::new(),
+            unlisted_instruments: HashSet::new(),
+            departed_instruments: HashSet::new(),
+            retired_refresh_at: None,
+            retired_refresh_timer: None,
             skipping_instruments: HashSet::new(),
-            catalogue_partial: false,
         }
     }
 
@@ -434,12 +472,16 @@ impl Okx {
     }
 
     /// Product chains carry earlier products' rows so a later failure republishes nothing.
+    #[allow(clippy::too_many_arguments)]
     fn load_markets(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         kind: InstrumentType,
         rows: Vec<Market>,
+        products: HashMap<String, Product>,
         incomplete: bool,
+        partial: bool,
+        generation: u64,
     ) {
         let private = self.options.eea && self.credentials.is_some();
         let scope = if private { "account" } else { "public" };
@@ -452,10 +494,31 @@ impl Okx {
                 kind,
                 scope_start: rows.len(),
                 incomplete,
+                partial,
+                generation,
                 rows,
+                products,
                 invalid: false,
             },
         );
+    }
+
+    /// A newly retired topic reads the catalogue at most once a minute; one
+    /// inside the window reads it when the window ends, never not at all.
+    fn refresh_for_retired(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.retired_refresh_timer.is_some() {
+            return;
+        }
+        match self.retired_refresh_at {
+            Some(at) if cx.now - at < RETIRED_REFRESH_MS => {
+                let delay = at + RETIRED_REFRESH_MS - cx.now;
+                self.retired_refresh_timer = Some(cx.set_timer(delay));
+            }
+            _ => {
+                self.retired_refresh_at = Some(cx.now);
+                self.load_catalogue(cx);
+            }
+        }
     }
 
     fn load_catalogue(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -467,8 +530,17 @@ impl Okx {
             return;
         }
         self.skipping_instruments.clear();
-        self.catalogue_partial = false;
-        self.load_markets(cx, InstrumentType::Swap, Vec::new(), false);
+        self.catalogue_generation += 1;
+        let generation = self.catalogue_generation;
+        self.load_markets(
+            cx,
+            InstrumentType::Swap,
+            Vec::new(),
+            HashMap::new(),
+            false,
+            false,
+            generation,
+        );
     }
 
     fn load_tickers(
@@ -861,6 +933,26 @@ impl Okx {
 }
 
 impl Venue for Okx {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(unknown_telemetry::project)
+    }
+
+    fn display_name(&self) -> Option<&str> {
+        Some("OKX")
+    }
+    // OKX orders count contracts; `limits.amount.min` keeps the legacy `minSz * ctVal`.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum::in_contracts(market)
+    }
     fn http_release_veto(
         &self,
         store: &safe_cex_engine::Store,
@@ -868,6 +960,10 @@ impl Venue for Okx {
         release: &safe_cex_engine::request_context::HttpRelease,
     ) -> Result<(), safe_cex_engine::VenueError> {
         self.trailing_release_veto(store, pending, release)
+    }
+    /// `orders-algo` and `algo-advance`, its stop orders, are Business channels.
+    fn business_carries_orders() -> bool {
+        true
     }
     fn managed_sockets() -> bool {
         true
@@ -929,9 +1025,6 @@ impl Venue for Okx {
     }
     // reconcile_uncertain reads the uncertain symbols' orders at once.
     fn fence_uncertain_placements(&self) -> bool {
-        true
-    }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
         true
     }
 
@@ -1025,6 +1118,7 @@ impl Venue for Okx {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             position_history: safe_cex_engine::PositionHistory::Okx,
             closed_position_format: safe_cex_engine::ClosedPositionFormat::Okx,
             quantity_units: safe_cex_engine::QuantityUnits::ContractCount,
@@ -1094,16 +1188,61 @@ impl Venue for Okx {
             self.account_prices(cx);
             return;
         }
+        #[derive(serde::Deserialize)]
+        struct PositionTopic<'a> {
+            #[serde(default, borrow)]
+            event: Option<&'a serde_json::value::RawValue>,
+            #[serde(borrow)]
+            arg: PositionChannel<'a>,
+        }
+        #[derive(serde::Deserialize)]
+        struct PositionChannel<'a> {
+            channel: &'a str,
+        }
+        if self.connections[channel]
+            .feed
+            .is_some_and(|feed| cx.socket_authenticated(feed))
+            && serde_json::from_str::<PositionTopic<'_>>(text).is_ok_and(|message| {
+                message.arg.channel == "positions"
+                    && message.event.is_none_or(|event| {
+                        !matches!(
+                            event.get(),
+                            r#""subscribe""# | r#""unsubscribe""# | r#""error""# | r#""login""#
+                        )
+                    })
+            })
+        {
+            cx.store.invalidate_positions();
+            self.account.revision += 1;
+        }
         let Ok(message) = serde_json::from_str::<wire::Message<'_>>(text) else {
             return;
         };
         if message.event == "error" {
-            if channel == PUBLIC && self.retire_missing_public_topic(cx, &message) {
-                self.subscribe(cx, PUBLIC);
-                self.load_catalogue(cx);
+            if channel == PUBLIC && self.dropped_topic_unsubscribe_refused(cx.store, &message) {
+                return;
             }
+            let missing = if channel == PUBLIC {
+                self.retire_missing_public_topic(cx, &message)
+            } else {
+                None
+            };
+            let level = match missing {
+                // Already reported: a reconnect race or the unsubscribe's own refusal.
+                Some(MissingTopic::Repeat) => return,
+                Some(MissingTopic::Retired { reported }) => {
+                    self.subscribe(cx, PUBLIC);
+                    self.refresh_for_retired(cx);
+                    // One warning per instrument, however many of its channels OKX refuses.
+                    if reported {
+                        return;
+                    }
+                    Level::Warn
+                }
+                None => Level::Error,
+            };
             cx.notice(
-                Level::Error,
+                level,
                 code::SUBSCRIPTION_REJECTED,
                 format!("OKX {}: {}", message.code, message.msg),
             );
@@ -1156,6 +1295,7 @@ impl Venue for Okx {
             Pending::Markets {
                 kind,
                 rows,
+                products,
                 invalid,
                 ..
             } => match serde_json::from_str::<wire::Instrument<'_>>(item) {
@@ -1275,7 +1415,7 @@ impl Venue for Okx {
                         self.skipping_instruments.insert(m.inst_id.into());
                         return;
                     }
-                    self.products.insert(
+                    products.insert(
                         m.inst_id.into(),
                         Product {
                             kind: *kind,
@@ -1319,6 +1459,11 @@ impl Venue for Okx {
                         is_spot: None,
                         is_perpetual: None,
                         is_read_only: None,
+                        isolated_only: None,
+                        reduce_only_market: matches!(
+                            kind,
+                            InstrumentType::Swap | InstrumentType::Futures
+                        ),
                         taker_fee: None,
                         maker_fee: None,
                     });
@@ -1562,22 +1707,27 @@ impl Venue for Okx {
             Pending::Markets {
                 kind,
                 rows,
+                products,
                 invalid,
                 scope_start,
                 incomplete,
+                partial,
+                generation,
                 ..
             } => 'settle: {
                 let incomplete = incomplete || (invalid && rows.len() == scope_start);
-                self.catalogue_partial |= invalid;
+                // Partiality belongs to this chain: a newer load never clears it.
+                let partial = partial || invalid;
                 if let Some(next) = self.next_instrument_type(kind) {
                     // The settled product retires before the next one is admitted.
                     if let Some(context) = &discovery {
                         let _ = cx.finish_http_context(context);
                     }
-                    self.load_markets(cx, next, rows, incomplete);
+                    self.load_markets(cx, next, rows, products, incomplete, partial, generation);
                     break 'settle;
                 }
                 self.catalogue_incomplete = incomplete;
+                let newest = generation == self.catalogue_generation;
                 if rows.is_empty() && !cx.store.loaded().markets {
                     if let Some(context) = &discovery {
                         let _ = cx.finish_http_context(context);
@@ -1591,21 +1741,41 @@ impl Venue for Okx {
                     break 'settle;
                 }
                 // A partial catalogue commits so private reads start, and is re-read.
-                if incomplete || self.catalogue_partial {
+                if incomplete || partial {
                     self.public_failed(
                         cx,
                         true,
                         safe_cex_engine::VenueError::new("Incomplete OKX catalogue")
                             .kind(safe_cex_engine::ErrorKind::VenueUnavailable),
                     );
-                } else {
+                } else if newest {
+                    // A superseded chain must not cancel a newer chain's re-read.
                     self.startup.succeeded(cx, DiscoveryRead::Markets);
                 }
                 if rows.is_empty() && incomplete {
                     break 'settle;
                 }
                 let was_loaded = cx.store.loaded().markets;
+                // The newest complete catalogue drops what OKX no longer lists (a
+                // delisting); a superseded chain only adds and updates. An instrument
+                // the account still holds a position or order in stays.
+                let rows_listed: HashSet<String> = rows.iter().map(|row| row.id.clone()).collect();
+                let listed = (newest && !incomplete && !partial).then_some(&rows_listed);
                 let mut merged = cx.store.markets().to_vec();
+                let mut dropped: HashSet<String> = HashSet::new();
+                if let Some(listed) = &listed {
+                    let store = &*cx.store;
+                    merged.retain(|market| {
+                        let kept = listed.contains(&market.id)
+                            || store.positions().iter().any(|p| p.symbol == market.symbol)
+                            || store.orders().iter().any(|o| o.symbol == market.symbol);
+                        if !kept {
+                            dropped.insert(market.symbol.clone());
+                        }
+                        kept
+                    });
+                }
+                let removed = !dropped.is_empty();
                 let mut added = false;
                 for row in rows {
                     if let Some(old) = merged.iter_mut().find(|old| old.id == row.id) {
@@ -1616,10 +1786,33 @@ impl Venue for Okx {
                     }
                 }
                 cx.store.set_markets(merged);
+                // A dropped market's last quote leaves with it.
+                if cx
+                    .store
+                    .tickers()
+                    .iter()
+                    .any(|t| dropped.contains(&t.symbol))
+                {
+                    let tickers = cx
+                        .store
+                        .tickers()
+                        .iter()
+                        .filter(|t| !dropped.contains(&t.symbol))
+                        .cloned()
+                        .collect();
+                    cx.store.set_tickers(tickers);
+                }
                 self.startup.ready(cx);
                 let mut skipped = std::mem::take(&mut self.skipping_instruments);
                 skipped.retain(|id| cx.store.market_by_id(id).is_none());
                 self.skipped_instruments = skipped;
+                let known: Vec<String> = self
+                    .products
+                    .keys()
+                    .chain(self.underlying_products.keys())
+                    .cloned()
+                    .collect();
+                self.products.extend(products);
                 self.products
                     .retain(|id, _| cx.store.market_by_id(id).is_some());
                 self.price_tickers = price_ticker_indexes(cx.store);
@@ -1632,6 +1825,48 @@ impl Venue for Okx {
                             .push(market.id.clone());
                     }
                 }
+                let present = |id: &str| {
+                    cx.store.market_by_id(id).is_some() || self.underlying_products.contains_key(id)
+                };
+                self.departed_instruments.retain(|id| !present(id));
+                self.departed_instruments
+                    .extend(known.into_iter().filter(|id| !present(id)));
+                // A held instrument OKX omits keeps streaming; only what OKX refuses
+                // retires. Its relisting, or its leaving the store, releases those.
+                // A superseded chain's listing is stale and relists nothing.
+                let refused_before = self.refused_public_topics.len();
+                let relisted: HashSet<String> = if newest {
+                    self.unlisted_instruments
+                        .intersection(&rows_listed)
+                        .cloned()
+                        .collect()
+                } else {
+                    HashSet::new()
+                };
+                if let Some(listed) = listed {
+                    self.unlisted_instruments = cx
+                        .store
+                        .markets()
+                        .iter()
+                        .filter(|market| !listed.contains(&market.id))
+                        .map(|market| market.id.clone())
+                        .collect();
+                } else {
+                    self.unlisted_instruments
+                        .retain(|id| !relisted.contains(id));
+                }
+                let relisted_underlyings: HashSet<&str> = relisted
+                    .iter()
+                    .filter_map(|id| self.products.get(id))
+                    .map(|product| product.underlying.as_str())
+                    .collect();
+                let underlying_products = &self.underlying_products;
+                self.refused_public_topics.retain(|_, id| {
+                    let kept =
+                        cx.store.market_by_id(id).is_some() || underlying_products.contains_key(id);
+                    kept && !relisted.contains(id) && !relisted_underlyings.contains(id.as_str())
+                });
+                let streams_changed = self.refused_public_topics.len() != refused_before;
                 let authenticated = match self.finish_eea_config(cx) {
                     Some(Ok(())) => true,
                     Some(Err(())) => break 'settle,
@@ -1644,8 +1879,10 @@ impl Venue for Okx {
                     if !authenticated {
                         self.account_start(cx);
                     }
-                } else if added {
-                    self.ticker_seed(cx, true);
+                } else if added || removed || streams_changed {
+                    if added {
+                        self.ticker_seed(cx, true);
+                    }
                     if self.connections[PUBLIC]
                         .feed
                         .and_then(|f| cx.socket_epoch(f))
@@ -1832,7 +2069,7 @@ impl Venue for Okx {
             Pending::Candles { root, .. } => {
                 let _ = cx.fail_context(&root, error);
             }
-            Pending::History(read) => Self::history_sign_failed(cx, *read, error),
+            Pending::History(read) => self.history_sign_failed(cx, *read, error),
             pending => self.on_request_failed(cx, pending, &error.message),
         });
     }
@@ -1848,6 +2085,19 @@ impl Venue for Okx {
     }
 
     /// The managed leverage read keeps the engine's typed failure, e.g. Timeout.
+    fn independent_write_plans() -> bool {
+        true
+    }
+
+    fn independent_write_expired(
+        &mut self,
+        _cx: &Cx<'_, Pending>,
+        owner: safe_cex_engine::request_context::Owner,
+        error: safe_cex_engine::VenueError,
+    ) -> safe_cex_engine::VenueError {
+        self.independent_cleanup_expired(owner, error)
+    }
+
     fn on_http_failed(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -1883,6 +2133,12 @@ impl Venue for Okx {
     }
 
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
+        if self.retired_refresh_timer == Some(timer) {
+            self.retired_refresh_timer = None;
+            self.retired_refresh_at = Some(cx.now);
+            self.load_catalogue(cx);
+            return;
+        }
         if let Some(read) = self.startup.on_timer(timer) {
             if read == DiscoveryRead::Markets && cx.store.loaded().markets {
                 self.load_catalogue(cx);

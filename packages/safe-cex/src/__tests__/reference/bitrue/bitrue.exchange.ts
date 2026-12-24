@@ -9,7 +9,7 @@ import { mapSeries } from 'p-iteration';
 
 import { sleep } from '@tealstreet/sleep/src/sleep';
 import { BaseExchange } from '../../../exchanges/base';
-import { patternClientOrderIdRule } from '../../../exchanges/clientOrderId';
+import { bitrueClientOrderIdRule, inheritClientOrderIdPrefix } from '../../../exchanges/clientOrderId';
 import { FrameStore } from '../../../store/frameStore';
 import {
   Balance,
@@ -44,6 +44,7 @@ import { adjust } from '../../../utils/safe-math';
 import { uuid } from '../../../utils/uuid';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs, replacing } from '../stopEntryLegs';
 import { createAPI } from './bitrue.api';
 import {
   ENDPOINTS,
@@ -66,7 +67,7 @@ import { BitruePublicWebsocket } from './bitrue.ws-public';
 
 export class BitrueExchange extends BaseExchange {
   // Bitrue documents clientOrderId as shorter than 32 characters.
-  protected readonly clientOrderIdRule = patternClientOrderIdRule('Bitrue', /^.{1,31}$/);
+  protected readonly clientOrderIdRule = bitrueClientOrderIdRule;
 
   xhr: Axios;
   unlimitedXHR: Axios;
@@ -429,6 +430,7 @@ export class BitrueExchange extends BaseExchange {
   updateOrder = async ({ order, update }: UpdateOrderOpts) => {
     const newOrder = {
       ...order,
+      clientOrderId: undefined, // A cancel/replace uses a fresh identity, like the native adapter.
       symbol: order.symbol,
       type: order.type,
       side: order.side,
@@ -441,7 +443,7 @@ export class BitrueExchange extends BaseExchange {
     if ('amount' in update) newOrder.amount = update.amount;
 
     await this.cancelOrders([order]);
-    return await this.placeOrder(newOrder);
+    return await replacing(this, () => this.placeOrder(newOrder));
   };
 
   tick = async () => {
@@ -1094,6 +1096,7 @@ export class BitrueExchange extends BaseExchange {
     const markets: Market[] = data.map((market) => {
       const multiplier = market.multiplier;
       return {
+        reduceOnlyMarket: false,
         id: market.symbol,
         symbol: market.symbol,
         base: market.symbol.split('-')[1],
@@ -1286,7 +1289,7 @@ export class BitrueExchange extends BaseExchange {
         }>;
         if (opts.stopLoss !== undefined) {
           triggerOrderCreateParams.push({
-            clientOrderId: uuid(),
+            clientOrderId: inheritClientOrderIdPrefix(callerClientOrderId, uuid(), 8, false),
             triggerType: 1,
             triggerPriceType: opts.slTriggerType === OrderStopTriggerType.LastPrice ? 1 : 2,
             triggerPrice: opts.stopLoss,
@@ -1296,7 +1299,7 @@ export class BitrueExchange extends BaseExchange {
         }
         if (opts.takeProfit !== undefined) {
           triggerOrderCreateParams.push({
-            clientOrderId: uuid(),
+            clientOrderId: inheritClientOrderIdPrefix(callerClientOrderId, uuid(), 8, true),
             triggerType: 2,
             triggerPriceType: opts.tpTriggerType === OrderStopTriggerType.MarkPrice ? 2 : 1,
             triggerPrice: opts.takeProfit,
@@ -1312,6 +1315,8 @@ export class BitrueExchange extends BaseExchange {
   };
 
   placeOrder = async (opts: PlaceOrderOpts) => {
+    // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
+    if (refusesReduceOnlyLegs(this, opts)) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     this.resolveCallerClientOrderId(opts);
     const payloads = this.formatCreateOrder(opts);
     const res = await this.placeOrderBatch(payloads);
@@ -1324,6 +1329,8 @@ export class BitrueExchange extends BaseExchange {
   };
 
   placeOrders = async (orders: PlaceOrderOpts[]) => {
+    // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
+    if (orders.some((order) => refusesReduceOnlyLegs(this, order))) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     this.assertCallerClientOrderIds(orders);
     const requests = orders.flatMap((o) => this.formatCreateOrder(o));
     const res = await this.placeOrderBatch(requests);

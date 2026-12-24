@@ -11,15 +11,15 @@ names.
 
 Owners. Comment in your own section, and don't edit anyone else's.
 
-| Area | Owner | Where |
-|---|---|---|
-| Server binary, envelope, sessions, accounts, HTTP | claude-fe7lgm | `hosts/server` (crate `safe-cex-exchange-server`) |
-| FrameServer runtime account API | claude-fe7lgm | `hosts/native/src/server.rs` |
-| Remote signer (sign-req / sign-res provider) | claude-4yjlw0 | `hosts/server/src/signer.rs` |
-| Routing plan resolution | claude-m26ps4 | `safe_cex_native::routing::resolve` |
-| Web hosted client (frame decode) | claude-19pt8s | NX `hostedFrameClient` / `ExchangeServerWorker.ts` |
-| Docker images and GHCR workflows | codex-mxb4mq | SDK Dockerfiles, NX workflows |
-| Candle server | see its own section | `hosts/candle-server` |
+| Area                                              | Owner               | Where                                              |
+| ------------------------------------------------- | ------------------- | -------------------------------------------------- |
+| Server binary, envelope, sessions, accounts, HTTP | claude-fe7lgm       | `hosts/server` (crate `safe-cex-exchange-server`)  |
+| FrameServer runtime account API                   | claude-fe7lgm       | `hosts/native/src/server.rs`                       |
+| Remote signer (sign-req / sign-res provider)      | claude-4yjlw0       | `hosts/server/src/signer.rs`                       |
+| Routing plan resolution                           | claude-m26ps4       | `safe_cex_native::routing::resolve`                |
+| Web hosted client (frame decode)                  | claude-19pt8s       | NX `hostedFrameClient` / `ExchangeServerWorker.ts` |
+| Docker images and GHCR workflows                  | codex-mxb4mq        | SDK Dockerfiles, NX workflows                      |
+| Candle server                                     | see its own section | `hosts/candle-server`                              |
 
 ## Packaging (pinned for codex-mxb4mq)
 
@@ -60,26 +60,35 @@ Images do not contain credentials and the workflows do not deploy hosts.
 
 ## Environment
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `TEALSTREET_PORT` | `23456` | Listen port |
-| `TEALSTREET_BOX` | unset | Stable display / Sentry box label, e.g. `exchange-01`; never router ownership identity |
-| `TEALSTREET_ROUTER_BOX_ID` | unset | Opaque canonical ID from router `BOXES`, e.g. `01`; required to enable enforcement, exact heartbeat `box` match |
-| `TEALSTREET_ROUTER_LEASE_MS` | `90000` | Full lease in milliseconds (20000–3600000); asserted ownership may extend at most half this duration |
-| `TEALSTREET_ROUTER_LEASE_ENFORCE` | `0` | `0` records shadow ownership only; `1` enforces expiry and parks algos, with missing users fenced immediately unless an explicit enable grace is active |
-| `TEALSTREET_ROUTER_LEASE_ENABLE_GRACE_UNTIL` | unset | Optional absolute Unix-millisecond deadline for the first enforcement flip only, typically now + 90000; unset or past grants no grace, and restart never extends the deadline |
-| `TEALSTREET_ACCESS_TEAM_DOMAIN` | unset | Bare `<team>.cloudflareaccess.com` host for release-proof JWT verification; no scheme, port or path |
-| `TEALSTREET_ACCESS_AUD` | unset | Hexadecimal Access application AUD for `/proof/*`; either missing/invalid value disables Access-authenticated proof, heartbeat and interruption-header handling and logs once at startup |
-| `TEALSTREET_IDLE_RELEASE_TTL_MS` | `20000` | Idle-release lease in milliseconds; operator drains never expire |
-| `CONNECT_REGION` | unset | Region label. Routing uses it for `proxyRegion` defaults; it also appears in `/health` and logs |
-| `TEALSTREET_RELEASE` | unset | Image revision shown in `/health` and as the Sentry `release`; whitespace and placeholder values (`undefined`, `null`, `unknown`) are omitted |
-| `TEALSTREET_BOX` | unset | Stable Sentry `server_name` and `box` tag (for example `exchange-01`); no hostname fallback |
-| `EXCHANGE_SERVER_SENTRY_DSN` | unset | Native error capture (`src/telemetry.rs`); Sentry is off when unset |
-| `REDIS_URL` | unset | Optional. Not used in v1; it is accepted so that today's compose files keep working |
-| `TEALSTREET_ENGINE_THREADS` | number of CPUs | Account actor threads (see Runtime) |
-| `TEALSTREET_DIAGNOSTIC_BUILD` | `0` | `1` enables `diagnostic:server-health` frames for verbose clients |
-| `TEALSTREET_DELEGATED_ORDER_FRAMES` | `0` | Startup opt-in for hosted venues' `order.*` frames: `0` disables, `1` enables only with compiled protocol support and hosted signing/origin support; other nonempty values refuse startup |
-| `EXCHANGE_ALERT_SLACK_WEBHOOK_URL`, `EXCHANGE_ALERT_CRITICAL_SLACK_WEBHOOK_URL` | unset | Deferred past cutover. Accepted and ignored |
+| Variable                                                                        | Default        | Meaning                                                                                                                                                                                                |
+| ------------------------------------------------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `TEALSTREET_PORT`                                                               | `23456`        | Listen port                                                                                                                                                                                            |
+| `TEALSTREET_BOX`                                                                | unset          | Stable display / Sentry box label, e.g. `exchange-01`; never router ownership identity                                                                                                                 |
+| `TEALSTREET_ROUTER_BOX_ID`                                                      | unset          | Opaque canonical ID from router `BOXES`, e.g. `01`; required to enable enforcement, exact heartbeat `box` match                                                                                        |
+| `TEALSTREET_ROUTER_LEASE_MS`                                                    | `90000`        | Full lease in milliseconds (20000–3600000); asserted ownership may extend at most half this duration                                                                                                   |
+| `TEALSTREET_ROUTER_LEASE_ENFORCE`                                               | `0`            | `0` records shadow ownership only; `1` enforces expiry and parks algos, with missing users fenced immediately unless an explicit enable grace is active                                                |
+| `TEALSTREET_ROUTER_LEASE_ENABLE_GRACE_UNTIL`                                    | unset          | Optional absolute Unix-millisecond deadline for the first enforcement flip only, typically now + 90000; unset or past grants no grace, and restart never extends the deadline                          |
+| `TEALSTREET_ACCESS_TEAM_DOMAIN`                                                 | unset          | Bare `<team>.cloudflareaccess.com` host for release-proof JWT verification; no scheme, port or path                                                                                                    |
+| `TEALSTREET_ACCESS_AUD`                                                         | unset          | Hexadecimal Access application AUD for `/proof/*`; either missing/invalid value disables Access-authenticated proof, heartbeat and interruption-header handling and logs once at startup               |
+| `TEALSTREET_IDLE_RELEASE_TTL_MS`                                                | `20000`        | Idle-release lease in milliseconds; operator drains never expire                                                                                                                                       |
+| `CONNECT_REGION`                                                                | unset          | Region label. Routing uses it for `proxyRegion` defaults; it also appears in `/health` and logs                                                                                                        |
+| `TEALSTREET_RELEASE`                                                            | unset          | Image revision shown in `/health` and as the Sentry `release`; whitespace and placeholder values (`undefined`, `null`, `unknown`) are omitted                                                          |
+| `TEALSTREET_BOX`                                                                | unset          | Stable Sentry `server_name` and `box` tag (for example `exchange-01`); no hostname fallback                                                                                                            |
+| `EXCHANGE_SERVER_SENTRY_DSN`                                                    | unset          | Native error capture (`src/telemetry.rs`); Sentry is off when unset                                                                                                                                    |
+| `REDIS_URL`                                                                     | unset          | Optional. Not used in v1; it is accepted so that today's compose files keep working                                                                                                                    |
+| `TEALSTREET_ENGINE_THREADS`                                                     | number of CPUs | Account actor threads (see Runtime)                                                                                                                                                                    |
+| `TEALSTREET_DELEGATED_RESIDENTS_PER_USER`                                       | `64`           | Positive integer cap on each user's live, retained and pending DELEGATED residents                                                                                                                     |
+| `TEALSTREET_DELEGATED_RESIDENTS_PER_BOX`                                        | `4096`         | Positive integer cap on the box's live, retained and pending DELEGATED residents                                                                                                                       |
+| `FLOWSTACK_JWKS` | unset | The second token issuer's keys (see Authentication), `{"keys":[{"kty":"RSA","kid","n","e"}]}` on one line; unset refuses its tokens, an invalid list or Tealstreet's own key in it refuses startup |
+| `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_BOX` | `20` | Positive integer cap on the accounts all `fs:` users hold on the box together |
+| `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_APP` | `5` | Positive integer cap on the accounts one Flowstack app's users hold on the box |
+| `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_USER` | `2` | Positive integer cap on the accounts one `fs:` user holds on the box, kept below the app cap unless that is 1 |
+| `TEALSTREET_FLOWSTACK_EXCHANGES` | `hyperliquid,hyperliquidspot` | Comma-separated venue ids `fs:` users may open accounts on; an id this server does not host refuses startup |
+| `TEALSTREET_DIAGNOSTIC_BUILD`                                                   | `0`            | `1` enables `diagnostic:server-health` frames for verbose clients                                                                                                                                      |
+| `TEALSTREET_HOST_NOTIFY_URL`, `TEALSTREET_HOST_NOTIFY_TOKEN`                    | unset          | AGT-37 host notification lane to the gateway; unset URL is off. The token is required with the URL, and `TEALSTREET_BOX` (else `TEALSTREET_ROUTER_BOX_ID`) names the box. See `DELEGATED_RETENTION.md` |
+| `TEALSTREET_DELEGATED_ORDER_FRAMES`                                             | `0`            | Startup opt-in for hosted venues' `order.*` frames: `0` disables, `1` enables only with compiled protocol support and hosted signing/origin support; other nonempty values refuse startup              |
+| `TEALSTREET_RESIDENT_AUTO_STOP`                                                 | `1`            | Startup switch for the DELEGATED resident's Auto SL maintainer (TEAL-835, "Resident Auto SL" below): on by default, `0` off; other nonempty values refuse startup. Inert until TEAL-656 delivers a risk policy |
+| `EXCHANGE_ALERT_SLACK_WEBHOOK_URL`, `EXCHANGE_ALERT_CRITICAL_SLACK_WEBHOOK_URL` | unset          | Deferred past cutover. Accepted and ignored                                                                                                                                                            |
 
 The production image compiles the `delegated-order-frames` feature but keeps its
 runtime switch off. Change the container environment and drain/restart the same
@@ -125,6 +134,7 @@ from `TEALSTREET_BOX`; missing or invalid labels are omitted. Events omit
 the box location. The SDK infers no host, release or environment.
 
 What it captures:
+
 - panics, through a panic hook that captures without flushing (a caught panic
   on an engine thread never waits on Sentry), sending the code location and
   never the payload;
@@ -135,16 +145,29 @@ What it captures:
   transport failures, through `safe_cex_native::report`. Each account's
   transport is built `with_venue`, so its failures carry `venue` beside `kind`
   and `target` (host and route, never a URL). The shared HTTP-tunnel socket
-  pool serves many venues and reports none.
+  pool serves many venues and reports none. A transport failure also carries
+  closed `cause` (from the transport's own wording, e.g. `tunnel_closed`,
+  `timeout`, `http_5xx`) and, for a request, `route` (`direct`, `proxy`,
+  `tunnel`) and `endpoint_class` (the engine request class). It groups by
+  kind + route + cause for a request and kind + host + cause for a socket open:
+  venue and request class are tags, so one tunnel condition is one issue whose
+  venue split shows in its tags. The throttle key still includes `target`, so
+  each venue host and route sends its own sample. Transport failures are sent
+  at warning level (the engine retries them) except `proxy_auth`, our own proxy
+  refusing our authorization, which stays an error. Until this grouping, the
+  fingerprint was kind + target, so one tunnel condition became one issue per
+  venue host (EXCHANGE-SERVER-A7, AA, AD, AC, B2, AX and AP).
 
-Warnings are not sent.
+Other warnings are not sent.
 
 Every event is rebuilt from an allowlist:
-- a fixed summary per condition, never error text or a venue payload;
+
+- a fixed summary per condition, never error text or a venue payload; a
+  transport failure's summary appends its closed cause and route or host;
 - a scrubbed fingerprint and exception type;
 - stack frames' function, module, file, line and column only;
-- tags `service`, `box`, `kind`, `error_kind`, `venue_code`, `venue` and
-  `target`;
+- tags `service`, `box`, `kind`, `error_kind`, `venue_code`, `venue`,
+  `target`, `route`, `endpoint_class` and `cause`;
 - `user.id` and tag `user_id` from the account's captured, verified proxy-token
   `userId`, identical to the web Sentry authentication subject. This explicit
   identity is never an account label, key digest, credential or token. Only the
@@ -173,7 +196,7 @@ blocks or fails a trading path.
 
 ## HTTP routes
 
-- **`GET /health`:** `{ok, uptime, release, region, connections, accounts, engineThreads, remoteSigner}`. The last field carries aggregates only: no account, symbol or key ever appears here.
+- **`GET /health`:** `{ok, uptime, release, region, connections, accounts, engineThreads, remoteSigner, typedOutcomes}`. `remoteSigner` and `typedOutcomes` carry aggregates only: no account, symbol or key ever appears here. `typedOutcomes` is described under "Order audit stage timings".
 - **`GET /capabilities` and `GET /account/capabilities`:** the same JSON as `getExchangeServerRuntimeCapabilities()`, with `"runtime":"rust"` added.
 - **`OPTIONS`** on the three routes above returns 204 with the existing public CORS headers.
 - **WebSocket upgrade:** accepted on `/` and on `/account`.
@@ -197,8 +220,48 @@ chase or TWAP is cut short. `scripts/roll.sh` runs the whole roll on the box.
 - **While waiting:** a socket whose accounts run no chase or TWAP gets the moved close when the drain starts, and again as each algo ends. A socket with a running algo stays until those algos end. The drain never stops an algo.
   - An `init` from a user with no account on this box gets the moved close. A user already here (a second tab, a resume) is still accepted.
   - A moved socket releases its accounts instead of parking them: its page is reconnecting elsewhere.
+- **Unheard algo outcomes:** chase/TWAP ends and algo notices a device missed are replayed only from this box's memory (30 min, `hosts/server/CLAUDE.md` "Algo outcome notices"). A restart, drain or router-lease move to another box loses them; a device away then reads its chase as lost.
 - **Break-glass:** sticky force intent is published before any cleanup await and excludes planned-move classification until explicit undrain. It stops every account through the SIGTERM path. Each live page gets the algo host's own stop notice ("Chase on X stopped: the server is restarting."), and the cancels settle while browsers can still sign. Only then does every socket get the moved close, with the stop notice flushed first.
 - **`roll.sh [--now] [--ceiling SECONDS] [--unit NAME] [ADMIN_URL]`:** drains, then polls `/health` until no chase or TWAP runs. The ceiling defaults to 1800s; past it the script fails and leaves the box drained. It then runs `systemctl restart exchange-server`, waits up to 120s for `/health` ok, and undrains. `--now` uses break-glass instead of waiting.
+
+### Rolling a TWAP owner change (AGT-192)
+
+The canonical-identity release changes the native TWAP owner on every hosted
+venue except Bybit: from the bare user ID to the actor digest
+(`docs/plans/callers/hosted-account-identity.md`, "Rolling this change"). A TWAP
+row saved by one build is not restored by the other, so that release rolls, and
+rolls back, only with zero TWAPs on the box being restarted. There is no
+dual-owner path.
+
+**Pre-roll check.** On the jump box (`ssh jumpbox`; the fleet trusts only its key,
+and `ssh -J` or host aliases do not reach the boxes), for the box about to roll
+(forward or back), immediately before rolling it:
+
+```bash
+twap_preroll() { ssh -n -o BatchMode=yes -o ConnectTimeout=8 "root@$1" 'curl -sS --max-time 10 http://localhost:23456/health' | jq -e '.algos.twaps == 0'; }
+twap_preroll <private address of the box>   # exchange-01, then exchange-02 before its own roll
+```
+
+The boxes' private `10.20.0.x` addresses are `exchange-roll`'s `BOX_IP` map in
+the monorepo's `infra/tofu/jumpbox/exchange-roll.sh` (see `infra/tofu/CLAUDE.md`,
+"SSH: the fleet trusts only the jump box"); they are not repeated in this mirror.
+
+Roll a box only when its check prints `true` (exit 0). `false`, or an unreadable
+body, means do not roll it. The deployed build cannot tell owners apart, and on the
+old build every non-Bybit TWAP is owned by a bare uid, so this count (Bybit and
+paused TWAPs included) is an upper bound. If users keep starting TWAPs, drain the
+box first (new starts are refused, nothing running stops) and re-check. Never end
+TWAPs to reach 0 during this release: no `roll.sh --now`, no `force` or `cancel` at
+the roller's cap, and no `/admin/user-drain/force`. Those stop TWAPs that a page
+would later restore on a box running the other build.
+
+What it cannot see: a TWAP interrupted earlier (break-glass, crash, user-drain
+force) whose row survives only in a browser. After the roll the owner fence skips
+that row, places nothing, and the page gets the forced error toast "TWAP <symbol>
+not restored: persisted TWAP owner or generation does not match"
+(`session/tests/delegated_restart.rs`, `tests/algo_ops.rs`). So 0 means no live
+TWAP on the box is orphaned, not that every saved row restores. Web restore must
+also carry the box's owner unchanged (NX #10363, AGT-215) before this release.
 
 ### Per-user drain (psmp2r-1)
 
@@ -208,13 +271,13 @@ no forwarded headers. JSON bodies are bounded to 2 KiB. Never send them through
 the public router. Only the on-box inventory response contains raw user IDs;
 new drain logs contain `user_tag` only.
 
-| Path | JSON body | Result |
-|---|---|---|
-| `/admin/user-drain/start` | `{userId, capMs?}` | Install an admission latch and return the summary below. Default cap 1,800,000 ms; accepted range 1–86,400,000 ms. Repeating start returns the same drainId and original cap. |
-| `/admin/user-drain/status` | `{userId}` | Current summary, including users with no socket and parked algos. Does not start a drain. |
-| `/admin/user-drain/cancel` | `{userId, drainId}` | Remove that exact latch and return status. Stale/missing ID, an in-progress force, or sockets already committed to close returns 409. |
-| `/admin/user-drain/force` | `{userId, drainId}` | Explicit break-glass for that user only; return summary plus `settled`. Stale/missing ID or another force in progress returns 409. |
-| `/admin/users` | none | `{users:[{userId,userTag,liveSockets,hasRunningAlgo,runningJobs,drain}]}` sorted by userTag. `drain` is the same summary as status, or null. Includes idle parked accounts, parked jobs, live sockets and installed latches. More than 4096 inventory entries returns 503, never a partial roll inventory. |
+| Path                       | JSON body                                                | Result                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| -------------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/admin/user-drain/start`  | `{userId, capMs?, protectResidents?, rebalanceAttempt?}` | Install an admission latch and return the summary below. Default cap 1,800,000 ms; accepted range 1–86,400,000 ms. Repeating start returns the same drainId and original cap. `protectResidents` is described under Resident movement guards; `rebalanceAttempt` selects the create-only start below.                                                                                                                                 |
+| `/admin/user-drain/status` | `{userId}`                                               | Current summary, including users with no socket and parked algos. Does not start a drain.                                                                                                                                                                                                                                                                                                                                             |
+| `/admin/user-drain/cancel` | `{userId, drainId}`                                      | Remove that exact latch and return status. Stale/missing ID, an in-progress force, or sockets already committed to close returns 409.                                                                                                                                                                                                                                                                                                 |
+| `/admin/user-drain/force`  | `{userId, drainId}`                                      | Explicit break-glass for that user only; return summary plus `settled`. Stale/missing ID or another force in progress returns 409.                                                                                                                                                                                                                                                                                                    |
+| `/admin/users`             | none                                                     | `{users:[{userId,userTag,liveSockets,hasRunningAlgo,runningJobs,rebalanceStartToken,drain}],rebalanceStartV1,bootId}` sorted by userTag. `rebalanceStartToken` is null while a latch exists (create-only starts below). `drain` is the same summary as status, or null. Includes idle parked accounts, parked jobs, live sockets and installed latches. More than 4096 inventory entries returns 503, never a partial roll inventory. |
 
 The summary is `{userTag,drainId,state,capMs,elapsedMs,hasRunningAlgo,algosDone,
 pendingStarts,runningJobs,liveSockets,released,closeCode:4100}`. `drainId` and
@@ -310,6 +373,39 @@ admission reservation is acquired before interruption-header authentication and
 before HTTP 101, then held until `Session` owns the socket count, without a gap.
 No job is stopped, parked, canceled or replayed by this route.
 
+### Live Activity position read (TEAL-268)
+
+`POST /proof/live-activity/position {userId,exchange,accountName,symbol}` serves
+the router's Live Activity read (NX TEAL-267) behind the same fail-closed Access
+verifier and request limits as every `/proof/*` route. It answers
+`{status:"open",position:{side,size,entryPrice?,unrealizedPnl?}}`
+or `{status:"unavailable"}`, never `flat`, with `Cache-Control: no-store`, and
+logs nothing about the user or position.
+
+**It is a pure read.** It never admits a client, holds or parks an account,
+touches the DELEGATED 48 h retention clock, or starts, revives or restores
+anything: it finds an existing account with `Registry::delegated_by_label` and
+reads its store through the engine handle, with a one-second deadline.
+
+**`open` is answered only for a DELEGATED account this box holds**, under that
+exact user, venue and label, whose markets and positions have loaded, when a
+non-zero net leg exists for the symbol. The label is resolved again in the
+account's engine turn, at the same moment as the store read, so a label that
+moved to another account while the read queued, and back, never answers for it.
+A label naming two accounts of any signing mode is ambiguous, so a COSIGNED twin
+never yields its DELEGATED namesake's position. Each label scan snapshots the
+membership, holder-label and signing-mode generations before reading labels,
+then verifies all of them after reading. Mutations advance their generation
+under the corresponding lock. Resolution tries at most three scans;
+continued mutation or any poisoned scan lock answers `unavailable` without
+panicking on the engine task. Owner and venue filtering is unchanged. Everything
+else is `unavailable`, including no open leg: `loaded.positions` does not prove every
+venue row was kept (a rejected or dropped row leaves it set, TEAL-294), so the
+route never infers `flat`, and a card with no position shows price only. A row
+that cannot prove its size (non-finite contracts, or zero contracts with
+notional left) is `unavailable` too. Account names are counted
+in characters (at most 128), as the router and news-gateway count them.
+
 Both timestamps are Unix wall-clock milliseconds, captured once with
 `expiresAt = checkedAt + TEALSTREET_IDLE_RELEASE_TTL_MS`. A repeat of the same
 `(userId,requestId)` while the idle latch lives returns the exact original proof,
@@ -378,10 +474,25 @@ A valid batch skips only assertions that cannot fit the inventory, returning
 `untracked` beside `accepted` in the ACK; later existing users still renew.
 An all-overflow batch returns 200 with `accepted:0` and a nonzero `untracked`.
 The router's singleton renewal requires `accepted:1`, so overflow proves no grant.
-A separate bounded peer limiter allows a 1024-request burst and 512 requests/s,
-without consuming the proof endpoint's smaller allowance. There are at most
-4096 tracked users; epoch high-water marks are retained until process exit and
-capacity exhaustion refuses new private starts when enforced. Read-only socket
+Authenticated heartbeats use a per-user lease heartbeat budget. Each active lease
+reserves one fresh renewal every ten monotonic seconds, independently of other
+users and the shared reconnect allowance. Reservations live in the existing lease
+records; replays, expired leases and rejected assertions cannot spend them.
+Extra heartbeats allow a 40-assertion burst and ten assertions/s per user, under
+a shared 1024-assertion burst and 102.4 assertions/s. The 4096 reserved renewals
+and shared allowance total at most 512 assertions/s (`HEARTBEAT_RATE`). The named
+`HEARTBEAT_BURST` is the 4096-lease cap plus the original 1024 reconnect allowance:
+5120 assertions absorb one synchronized renewal for every slot while preserving
+that reconnect burst. Extra traffic never postpones a reserved renewal. New users use
+the shared allowance; a full inventory still reports `untracked` as above.
+A valid mixed batch independently admits each user; rate-limited assertions do
+not renew or increase `accepted`, and an entirely rate-limited batch returns 429.
+Invalid batches still fail validation atomically before admission. Authentication
+precedes user budgeting; refused requests use a separate bounded peer limiter
+(1024-request burst, 512 requests/s) and never spend a user's allowance or the
+proof endpoint's smaller allowance. There are at most 4096 tracked users;
+capacity exhaustion refuses new private starts when enforced.
+Expired entries with no socket, account or outstanding permit are reclaimed. Read-only socket
 fence checks never register users: an unknown user follows explicit missing-user
 grace below capacity, and is fenced whenever enforced at full capacity.
 No raw user IDs are logged.
@@ -399,11 +510,16 @@ same on-box admin guard. It returns only
 fencedUsers, wouldFenceUsers, liveWouldFenceUsers, liveUsersWithoutLease, checkedAt}`;
 no user or account IDs.
 `capacity` stays 4096; `remaining` is capacity minus the same snapshot's
-`trackedUsers`. Inventory holds distinct users for the process lifetime, not
-just active users: accepted epoch/sequence high-water marks are never evicted.
-One count-only journal warning is emitted at each 80% and 95% crossing (3277 and
-3892 users); plan a drain/roll before exhaustion. Safe eviction would require a
-future authenticated router retirement watermark; expiry alone is insufficient.
+`trackedUsers`. The existing lease tick and summary reclaim expired idle entries.
+Sockets, private residents (including disconnected ones), and outstanding permit
+references keep their records. High-water marks remain until both clocks pass
+the last accepted assertion's full validity horizon: half the configured lease
+plus the clock-skew allowance after receipt. This prevents an older captured
+heartbeat from becoming valid again after pruning, including on wall rollback.
+A record that issued account authority also preserves its existing 24-hour
+restore fence after retirement; pruning cannot turn a forced-paused restore into
+a normal restore. Unused and heartbeat-only records need no restore fence.
+Count-only warnings report each 80% and 95% capacity crossing (3277 and 3892 users).
 `wouldFenceUsers` counts the exact per-user `wouldFence` predicate, including
 wall-clock and monotonic expiry, independently of shadow/enforcement mode.
 `fencedUsers` counts the per-user actual `fenced` flag. Hosted users with private
@@ -477,6 +593,17 @@ private account init it sends one #8699 forced notice for that user, saying the
 previous server's algos stopped and must be checked. Missing, malformed or
 unauthenticated markers do nothing. Repeated upgrades with the same marker do
 not duplicate the notice; failed enqueue preserves it for the next account init.
+That is once per user for an init without `serverNoticesPerDevice` (older web,
+mobile). An init that sets it (TEAL-206) hears the notice on every private join
+for as long as the marker lives, whether or not another join already did, and
+the frame carries `noticeId` (the marker's `at`) so each device shows it once.
+Otherwise a fresh browser with no algos took the notice, and the device that ran
+them never heard. Any delivery still ends the once-per-user notice for inits
+that do not opt in, so an older client never sees more than before. A resumed
+socket's snapshot-only re-init delivers too, so a notice lost with the old socket
+still reaches the device. The field is connection-local: never a setting or
+fingerprint field, and each delivery reads it from the init it answers (a proof
+completion from its own verified init), never from per-socket state.
 `fromBox` is a bounded opaque router ID, with no validation against the display
 name. When it matches this box's router ID, the notice uses the configured
 `TEALSTREET_BOX` display name; otherwise it displays the router ID as-is.
@@ -533,6 +660,17 @@ explicit user action; no speculative restore or automatic cross-box replay runs.
 ## Authentication
 
 - **Token check:** `proxyToken` is an RS256 JWT, verified with today's `PROXY_PUBLIC_KEY`. That key is copied verbatim into `src/auth.rs`.
+- **Second issuer, Flowstack:** `FLOWSTACK_JWKS` adds that issuer's RS256 keys; unset, only Tealstreet's key is accepted.
+  - The token's `kid` picks one of the listed keys, and an unknown or missing `kid` is refused. To rotate, list the old and new keys together until the old key's last token expires, then drop it.
+  - The key that verified the token decides the namespace, never a claim: Flowstack's users are always `fs:<app-slug>:<32 hex>`, and a Tealstreet token naming an `fs:` id is refused.
+  - A Flowstack token needs `iss` `https://api.flowstack.build`, an unexpired `exp` and a `userId` of exactly `<app-slug>:<32 hex>`; no other claim is read. `chatHandle`, `builderFeeExempt` and `blofinBrokerId` are ignored, and so are an init's `hyperliquidBuilder` and `okxBrokerId`, so its orders carry the server's own broker codes.
+  - `fs:` users are COSIGNED only. A `delegated-key-req`, a DELEGATED init and a DELEGATED resume are each refused with `reason:"delegated_not_offered"` and `transient:false`, before a handover key is offered, and `obtain_with_setup` refuses to install such a key for any caller. The router refuses the init on its own as well.
+  - `fs:` users open accounts only on `TEALSTREET_FLOWSTACK_EXCHANGES`, private and public-only alike. Any other exchange is refused with `reason:"exchange_not_offered"`, `transient:false` and a message naming the supported ones, before a possession proof starts or a slot is taken; `apply-settings` answers with the same message, and `obtain_with_setup` refuses it for any caller. A testnet is the same venue id with `testnet`, so it follows its id.
+  - Neither issuer's token may carry `aud`: the verifier expects none and refuses one.
+  - Renewal is the ordinary one: the client reconnects with the renewed token and its resume id, and a resume binds to the user, so a token for another user takes nothing over.
+  - `fs:` users together hold at most `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_BOX` accounts on a box, one app's users at most `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_APP`, and one user at most `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_USER` or one fewer than the app cap, whichever is less but at least 1, so one visitor cannot fill an app's share unless that share is 1 (`src/accounts/flowstack_cap.rs`): live, parked, retained, public-only and in construction. A new one past that gets the resident-limit refusal with `reason:"flowstack-box-limit"`, `"flowstack-app-limit"` or `"flowstack-user-limit"`; the first two are `transient:true`, the user limit `transient:false` because that user must close an account first. Existing accounts rejoin and rebuild. Public-only accounts count because an authenticated one is never shared: it is an engine of its own that loads the venue's markets and opens its public sockets, saving only the private stream and signer. Tealstreet's users are never counted or refused by any of these. A join holds its slot from the start of its possession proof.
+  - **These caps count one box, not the fleet, by decision.** Each box allows 20 accounts, and 5 per app, by default. The router spreads users over the boxes, so with two boxes an app whose users land on both can hold up to 10, and all apps together up to 40. A user stays on one box, so the user cap holds fleet-wide, except that accounts parked on a box the user just left can overlap its new ones for up to the resume window.
+  - `fs:` users' sockets take at most an eighth of `TEALSTREET_MAX_CONNECTIONS` (512 by default); past that an upgrade answers 503.
 - **Claims:** it needs a nonempty string `userId` claim and an unexpired `exp`.
   - Once verified, the `userId` binds both the socket and any resume.
   - Optional `chatHandle` is the authenticated user's `chat_users.username`,
@@ -544,6 +682,26 @@ explicit user action; no speculative restore or automatic cross-box replay runs.
     `userId`, `user_tag`, account keys, routing or resume ownership. Browser init
     fields and query parameters cannot set it. Existing account labels retain
     their build-time value; the session-start line maps each fresh token's handle.
+  - Optional `builderFeeExempt` (TEAL-571), present only as `true` for users on
+    NX's allowlist. Only JSON `true` exempts; any other value keeps the fee
+    without refusing the token. A session whose token carries it marks its socket
+    (`BuilderFeeExemptSocket`), and every private account that socket builds, COSIGNED
+    or DELEGATED, gets the engine's one `builderFeeExempt` switch. Init fields can
+    never set it: `InitPayload` has no such field, `engine_options` copies an
+    allowlist, and the build fingerprint does not include it.
+  - Optional `blofinBrokerId` (TEAL-634): the BloFin BrokerID NX resolves from the
+    user's referring affiliate. Only a 1-32 ASCII-alphanumeric string is kept; any
+    other value is none, without refusing the token. A session whose token carries it
+    marks its socket (`BlofinBrokerSocket`), and every private `blofin` account that
+    socket builds, COSIGNED or DELEGATED, gets it as `extra.blofinBrokerId`, which the
+    venue sends as the payload `brokerId` only. Like the exemption, init fields can
+    never set it and the build fingerprint does not include it, and the next bullet's
+    build-time rule applies to it too.
+  - The exemption is taken from the token of the session that builds the account.
+    A shared or resumed account keeps the value it was built with; a token refresh
+    is a reconnect that rejoins the existing account (same fingerprint), so a changed
+    claim applies only after the account is rebuilt (`apply-settings`, or disposal
+    after the resume window and a fresh init).
   - At `exp + 30s` the socket closes with 1008. That 30s is the same reconnect grace as `PROXY_TOKEN_RECONNECT_GRACE_MS`.
 - **Use of the token:** it is also the per-socket proxy token behind the account's `ProxyTokenProvider` (see Routing). It is never logged.
 - **Private COSIGNED join proof:** fresh connections use the same isolated native
@@ -568,29 +726,84 @@ All application messages are JSON text frames of the form `{"t": <type>, "d": <d
 
 ### Client to server
 
-| `t` | `d` | Behaviour |
-|---|---|---|
-| `init` | `InitPayload` (same fields as `server.ts`) | Builds a new account or re-snapshots matching settings; changing an existing private account requires `apply-settings` |
-| `apply-settings` | `{accountName, instanceId}` | An admitted private client explicitly stops its current account before reinitializing with new settings |
-| `msg` | `{op, data?, accountName, instanceId?}` | Account op, see below |
-| `sign-res` | `{id, config?, wsAuthSignature?, error?}`, with `ts` as a sidecar | Goes to the signer (4yjlw0) |
-| `echo-res` | `{id}` | Echo RTT sample |
-| `ping` | `{accounts?: string[], link?}` | Replies with `pong`. Then reconciles: when `accounts` is nonempty, any server account not in that list is disposed |
-| `dispose` | `{accountName}` | Disposes the account |
-| `perf` | `{level}` | Legacy compatibility message; use `publishIntervalMs` for connection-local output pacing |
-| `verbose` | `{enabled}` | Authenticated sockets only. Diagnostics |
+| `t`              | `d`                                                               | Behaviour                                                                                                                                                                                                                                                                                                                  |
+| ---------------- | ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `resume`         | `{resumeProof}`                                                   | First frame of a socket that presented `resume=<id>`: only the parking session's in-band proof resumes or takes it over                                                                                                                                                                                                    |
+| `init`           | `InitPayload` (same fields as `server.ts`)                        | Builds a new account or re-snapshots matching settings; changing an existing private account requires `apply-settings`                                                                                                                                                                                                     |
+| `apply-settings` | `{accountName, instanceId}`                                       | An admitted private client explicitly stops its current account before reinitializing with new settings                                                                                                                                                                                                                    |
+| `msg`            | `{op, data?, accountName, instanceId?}`                           | Account op, see below                                                                                                                                                                                                                                                                                                      |
+| `sign-res`       | `{id, config?, wsAuthSignature?, error?}`, with `ts` as a sidecar | Goes to the signer (4yjlw0)                                                                                                                                                                                                                                                                                                |
+| `echo-res`       | `{id}`                                                            | Echo RTT sample                                                                                                                                                                                                                                                                                                            |
+| `ping`           | `{accounts?: string[], link?}`                                    | Replies with `pong`. Then reconciles: when `accounts` is nonempty, any server account not in that list is released like a `dispose`                                                                                                                                                                                        |
+| `dispose`        | `{accountName}`                                                   | Requires this socket's admitted label and releases its hold. A DELEGATED account keeps running only for a live DELEGATED holder of another client registration (AGT-79, `DELEGATED_RETENTION.md`). An unadmitted label receives a typed refusal; pending verification and early topics for that label are canceled locally |
+| `perf`           | `{level}`                                                         | Legacy compatibility message; use `publishIntervalMs` for connection-local output pacing                                                                                                                                                                                                                                   |
+| `verbose`        | `{enabled}`                                                       | Authenticated sockets only. Diagnostics                                                                                                                                                                                                                                                                                    |
 
 `msg` ops:
 
-| `op` | Behaviour |
-|---|---|
-| `callMethod` | `data: {requestId, method, args}`. Becomes an engine `Command` (see Trading); reply `callMethod:done` |
-| `subscribeOrderBook`, `unsubscribeOrderBook` | `data: {symbol}`. Becomes the engine book subscription |
-| `subscribeOHLCV`, `unsubscribeOHLCV` | `data: {symbol, interval}`. Becomes the engine candle subscription |
-| `sendSnapshot` | Sends a full `snapshot: true` frame to this socket |
-| `set-publish-interval` | `data: {publishIntervalMs}`. Changes public output cadence for this connection’s admitted `accountName` only |
-| `updatePositions` | Answered `updatePositions:done`. Positions are already engine-owned |
-| `exec`, `chaser:*`, `twap:*` | v1 replies `error` "not supported on the Rust exchange server". These are TS worker features; the post-cutover work is listed below |
+| `op`                                         | Behaviour                                                                                                                            |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `callMethod`                                 | `data: {requestId, method, args}`. Becomes an engine `Command` (see Trading); reply `callMethod:done`                                |
+| `subscribeOrderBook`, `unsubscribeOrderBook` | `data: {symbol}`. Becomes the engine book subscription                                                                               |
+| `subscribeOHLCV`, `unsubscribeOHLCV`         | `data: {symbol, interval}`. Becomes the engine candle subscription                                                                   |
+| `sendSnapshot`                               | Sends a full `snapshot: true` frame to this socket                                                                                   |
+| `set-publish-interval`                       | `data: {publishIntervalMs}`. Changes public output cadence for this connection’s admitted `accountName` only                         |
+| `set-active-ticker-symbols`                  | `data: {activeTickerSymbols}`. Changes which ticker rows this connection’s admitted `accountName` receives; `null` is the full table |
+| `updatePositions`                            | Answered `updatePositions:done`. Positions are already engine-owned                                                                  |
+| `exec`, `chaser:*`, `twap:*`                 | v1 replies `error` "not supported on the Rust exchange server". These are TS worker features; the post-cutover work is listed below  |
+
+### Bound pre-admission session state
+
+Book/candle topics wait only for an init pending on the receiving socket, or
+apply to its admitted label. A label without either receives a typed refusal.
+The session constants name these limits and their sizing rationale:
+
+| Constant               | Limit                      | Rationale                                                                                                                                               |
+| ---------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `EARLY_TOPICS`         | 64 per label               | Keeps the existing compatibility allowance, well above the ordinary book/candle pair                                                                    |
+| `EARLY_NAMES`          | 64 per socket              | Matches the pending verification/offer allowance                                                                                                        |
+| `EARLY_BYTES`          | 256 KiB per socket         | Retained name/op/symbol/interval UTF-8 bytes; enough for thousands of ordinary short topics, with independent entry limits bounding allocation overhead |
+| `SESSION_LABELS`       | 128 fallback registrations | Twice the pending-init allowance; existing labels can re-init at capacity and dispose frees their slot                                                  |
+| `SESSION_NAME_BYTES`   | 512                        | Fits 128 four-byte Unicode characters, matching the account-name observation contract                                                                   |
+| `TOPIC_SYMBOL_BYTES`   | 256                        | Twice the ticker-selection symbol allowance                                                                                                             |
+| `TOPIC_INTERVAL_BYTES` | 32                         | More than ten times the published SDK interval tokens' maximum of three bytes                                                                           |
+| `EARLY_LOG_EVERY`      | 30 seconds                 | First activity immediately, then coalesced counts at most twice per minute and a final close summary                                                    |
+
+On 2026-12-07, the web worker's private-topic admission tests measured **zero**
+topic frames before admission for fresh joins and reconnects. The ordinary
+book/candle case replayed **two** after the admitted snapshot; a pending
+subscribe/unsubscribe pair replayed only the surviving desired topic. The
+scoped `ExchangeServerWorker.test.ts` private-topic group passed 76 tests.
+The server allowance preserves pending-init compatibility with older callers.
+Successful same-resident re-inits replay queued changes after resnapshot too;
+a failed resnapshot drops that queue and returns its budget.
+
+Refusals use `msg/op:error`, `data:[message,{sessionRefused:true,kind:"session",
+reason,outcome:"notSent"}]`. `reason` is a closed enum: `not-admitted`,
+`name-too-long`, `symbol-too-long`, `interval-too-long`, `early-names-limit`,
+`early-topics-limit`, `early-bytes-limit` or `registration-limit`. Init refusals
+also set `initRefused:true`. Oversized names are not echoed. Limits refuse the
+individual operation without a policy close, evicting accepted topics or
+changing another account. Unsupported venues are validated before retaining a
+fallback output; their refusal echoes the attempt's own registration only.
+Early activity journal lines contain socket and queued/refused/applied/dropped
+counts on subsequent activity, with no topic fields. Applying, dropping or
+disposing an early queue returns its entire byte/name budget.
+
+Dispose uses the same socket-local admitted-label holder release as normal
+account teardown. A retained resident must first be rejoined through normal
+proof or valid resume before that socket can dispose it. NX's owning-facade
+dispose sends on its current account socket. The packaged browser client
+(`safe-cex-web`) sends `dispose` for an account it removed while disconnected on the
+resumed socket, after `resume` and before any re-added `init`; releasing only that
+session's hold, it never stops an account another device holds, live or parked
+(TEAL-1098). When the resume took nothing back, because its session is still open or
+was already resumed by a socket that dropped, that `dispose` releases the COSIGNED
+label from the session the resume named, or the one it was resumed as, at once. That
+needs the named session's proof in the `resume` frame, as resuming it does. It
+never reaches another user's session or a DELEGATED label. Late replaced-facade disposal is
+already withheld by the worker. The other-registration DELEGATED holder rules
+remain in force.
 
 ### Connection-local publication interval
 
@@ -610,7 +823,10 @@ Each connection/account pump coalesces ticker values, observation timestamps and
 books, retaining the latest value per field/level and encoding book deletions
 against its own last published baseline. It does not drop raw deltas or queue a
 history of frames. The first snapshot is immediate; a catalogue/readiness barrier
-publishes dependent public rows before announcing readiness. Output sequences
+publishes dependent public rows before announcing readiness. Its `POSITIONS` (with
+dependent greeks/holdings) waits to travel in the same frame as that `STATUS`, so
+no client shows a replacement table under the previous table's completeness proof
+(TEAL-294). Output sequences
 stay contiguous and filtered frames keep their original string references.
 Cadence/deadline maintenance runs after each received item, before another
 receive, so a ready inbox cannot starve publication or live interval updates.
@@ -621,15 +837,65 @@ pumps only finish pending replies and cannot publish cached public state.
 A resumed socket starts at the absent/default rate until its own init or live
 update reapplies a preference. No preference is inherited from a shared account.
 
+### Connection-local ticker selection
+
+`init.d.activeTickerSymbols` is optional (AGT-107). Absent or `null` keeps the
+venue's full ticker table; a list of 0–1024 strings of 1–128 bytes sends only the
+rows whose `symbol` is listed (unknown symbols match nothing). Anything else
+refuses the init before attaching, with closed `kind`
+`invalid_active_ticker_symbols` and `activeTickerSymbolsRefused:true` (plus
+`initRefused`/`forceToast`). The live form is `{t:"msg",d:{op:
+"set-active-ticker-symbols",accountName,data:{activeTickerSymbols}}}`; it refuses
+with that kind, `not_admitted` or `auth_expired` and keeps the current selection.
+It is unrelated to the engine's `tuning.activeTickerSymbols` venue-subscription
+hint: like the interval it is never an engine setting, fingerprint field or
+another holder's preference, and the public pseudo-account may set it too.
+
+The pump's `Publisher` keeps the selected source rows, in source order, as their
+own small ticker table. Its `TICKERS` replaces the client's whole table whenever
+the source table is replaced or the selection changes; per-row diffs become
+`TICKER_DELTAS` on output rows and observations are remapped to them. Books,
+private sections and every unpaced frame without ticker sections keep their
+original bytes. An unpaced frame with ticker sections is split into its other
+sections, then the selected tickers, then any `POSITIONS` unit together with its
+`STATUS`, so readiness still follows public rows and completeness stays with its table. A changed selection publishes at once rather than at the pacing
+deadline; clearing it sends the full table once, after which source frames pass
+through again. Before the snapshot nothing publishes. Resumed sockets and
+re-snapshots follow the interval's rules. An older server ignores the init field
+and logs the live op as an ignored account op, so clients need no capability gate.
+
+### Connection-local native section patches
+
+`init.d.scxfSectionDeltas` is optional (TEAL-406). A number of 2 or more asks
+for the native UI sections (26 to 33: socket health, chasers, TWAPs, orders risk,
+displayed positions and margin, balance info, managed orders) as revision-2
+patches; absent, or any other value, keeps whole revision-1 sections, so old
+clients are unchanged. It is never an engine option or account identity and is
+fixed for the connection (a re-init that carries it applies to its own pump).
+
+Each connection's pump keeps the revision-1 bytes it last sent per section and
+writes the next one as a keyed patch against them (`store_frame_wire::delta`):
+rows added, changed or removed by `id` (or record key, or index), down to the
+changed fields, at the existing flush cadence with nothing dropped or delayed. A
+patch carries `base`, the version it applies to. A whole section (`base` 0) goes
+first, at least every 10 s of frame time, when the clock steps back and whenever a
+patch would not be smaller. Every re-snapshot is a new pump, so it starts whole.
+
+A client must read every frame of the stream in order through one state
+(`NativeSectionState` in `wire.mjs`, or one `hosts/scxf-native` session). A patch
+whose base it does not hold throws; the client asks for a snapshot through the
+existing `fetchAndSetPrivateSnapshot` recovery, as for a sequence gap. The other
+sections (ORDERS, POSITIONS, tickers, books) are unchanged by this option.
+
 ### Server to client
 
-| `t` | `d` | When |
-|---|---|---|
-| `session` | `{resumeId, resumed}` | On open, for `resumable=1` sockets |
-| `msg` | `{op, accountName, data, ...}` | Account output (see Frames and Replies) |
-| `sign-req` | the signer request (4yjlw0) | Remote signing |
-| `echo` | `{id, pad}` | Echo probe every `SIGNER_ECHO_PROBE_MS`, default unchanged |
-| `pong` | `{accounts: string[], ...linkReport}` | Reply to `ping` |
+| `t`        | `d`                                                   | When                                                                                                                                       |
+| ---------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `session`  | `{resumeId, resumed, resumeProof?, delegatedResume?}` | On open for `resumable=1` sockets; when an admitted socket presented `resume=<id>`, after its first frame; `resumeProof` authorizes a later resume, `delegatedResume` lists labels this socket may claim |
+| `msg`      | `{op, accountName, data, ...}`                        | Account output (see Frames and Replies)                                                                                                    |
+| `sign-req` | the signer request (4yjlw0)                           | Remote signing                                                                                                                             |
+| `echo`     | `{id, pad}`                                           | Echo probe every `SIGNER_ECHO_PROBE_MS`, default unchanged                                                                                 |
+| `pong`     | `{accounts: string[], ...linkReport}`                 | Reply to `ping`                                                                                                                            |
 
 `apply-settings` reuses the settings-disposal path: algos stop with the recorded
 reason "its key or connection settings changed" (`settings_changed`). It accepts
@@ -692,9 +958,21 @@ irreversibly retired for signing while its account-notification identity remains
 usable. The existing protected allocation/erasure rules remain in force.
 
 An attached session receives `msg/op=account-signing-mode` with data
-`{version:1, requestedMode, actualMode, attached:true, reason}`. Modes are
+`{version:1, requestedMode, actualMode, attached:true, reason, accountDigest}`. Modes are
 `cosigned`/`delegated`; reason is `requested` when they match, otherwise
 `delegated-enabled-elsewhere` (another session, not proof of another device).
+When actualMode is `delegated` the data also carries boolean `returnsInPlace`: true
+when the account kept its browser signer link (built COSIGNED, upgraded), so a
+`releaseDelegated` join returns it in place and its algos keep running; false when
+it was built DELEGATED and a release stops and rebuilds it. It is read-only metadata
+for the client's confirm; it grants nothing and changes no dispatch.
+`accountDigest` is the account's host-notify digest (`Scope::account_digest`, a
+domain-separated hash of owner, venue and registry name): the id every realtime
+event and widget registration names the account by, which clients map back to their
+own label (REALTIME_EVENTS_v1 §6.1, Phase 0 account join). It grants nothing either.
+A client that relied on it sends `releaseInPlaceOnly: true` with the release; the
+join then refuses a resident with no link (transient `mode_transition_changed`,
+residentMode `delegated`) instead of stopping its algos, and nothing changes.
 An upgrade broadcasts to all confirmed live registrations with their own labels
 and instance IDs. Pending proofs and retired registrations get no confirmation.
 A refused handover uses the existing error envelope with initRefused=true,
@@ -899,7 +1177,7 @@ Server to client, one message per engine flush per account:
 - **Client side:** the client keeps one native `FrameStore` per account and applies frames in `seq` order. Its public rows use the generated types and retain unchanged section identities.
   - A `seq` gap, an `Invalid engine frame` or a `FrameApplyError` makes the client send the existing `{t:'msg', d:{op:'sendSnapshot', accountName}}`.
   - It then ignores deltas until a `snapshot: true` frame arrives. This reuses today's `hostedFrameClient.requestSnapshot` rate limit.
-- **Size:** FrameServer already splits a delta frame that is too big under `max_frame_bytes`. Each segment is its own `seq`.
+- **Size:** FrameServer splits delta frames that exceed `max_frame_bytes`. Each segment is its own `seq`. If omitting section 36 reduces segment count or makes a delta deliverable, the native host omits causal proof and its reserved strings while preserving ORDERS and the section 23 cover. It also omits causal proof from oversized snapshots before applying the existing snapshot limit. Missing proof leaves causal order absence unknown.
 
 All account state is carried by SCXF. The shared Rust `hosts/store-frames` producer
 adds socket health, active chasers/TWAPs, order risk, displayed positions/margin
@@ -936,8 +1214,9 @@ Each joined connection owns its reply output, so devices sharing one account
 receive their own IDs. Same-engine re-init and resume replace that connection's
 output before the new snapshot; queued frames and detached replies retain their
 captured output. Account-holder broadcasts stamp separately for each recipient.
-Each init refreshes fallback reply provenance after the connection's policy
-checks, even when rebuilding is refused or the venue is unsupported. Native
+Each supported, bounded init refreshes fallback reply provenance after the
+connection's policy checks, even when rebuilding is refused. Unsupported init
+refusals use the attempt's output without retaining fallback provenance. Native
 disposal or join cleanup cannot restore an older registration. Explicit client
 disposal removes it. Typed order receipts select the admitted joined registration's
 output, rather than a later refused init's fallback. Pending verification attempts
@@ -961,13 +1240,13 @@ legacy account messages before re-init retain their existing delivery.
 
 How FrameServer notices map onto `msg`:
 
-| FrameServer notice | `msg` op |
-|---|---|
-| `done` (result or error) | `callMethod:done` `{requestId, result}` or `{requestId, error}`. `error` is `SerializedCommandError`, with `outcome:'unknown'` for writes whose result is unknown |
-| `event` (level, code, message, fields) | `engine-event` |
-| `deactivate` | `deactivate-status` |
-| `startupFailed` | `start-status` `{ok:false, detail}`, plus `error` |
-| `accountAuth` | `engine-event` with code `accountAuth`. The server always opts in |
+| FrameServer notice                     | `msg` op                                                                                                                                                          |
+| -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `done` (result or error)               | `callMethod:done` `{requestId, result}` or `{requestId, error}`. `error` is `SerializedCommandError`, with `outcome:'unknown'` for writes whose result is unknown |
+| `event` (level, code, message, fields) | `engine-event`                                                                                                                                                    |
+| `deactivate`                           | `deactivate-status`                                                                                                                                               |
+| `startupFailed`                        | `start-status` `{ok:false, detail}`, plus `error`                                                                                                                 |
+| `accountAuth`                          | `engine-event` with code `accountAuth`. The server always opts in                                                                                                 |
 
 A command-owned `history.incomplete` event also records that pending read's
 positive assertion. A successful `callMethod:done` carries
@@ -1040,6 +1319,45 @@ shared typed decoder (`HostInput`). Module: `hosts/server/src/methods.rs`
 - **Unknown methods:** they fail with `callMethod:done` `{error: {name:'UnsupportedMethod'}}`. They never get a guessed command.
 - **No retries:** the server never retries a trading command. A disconnect never cancels or replays a write, which is FrameServer's orphan rule.
 
+### Order audit stage timings
+
+Every `order audit` line for a Session command (`callMethod` writes and each
+`order.submit`/`order.action` leg) carries `stages_us`: integer microseconds
+from the first stamp, keyed by stage name. Stamps are monotonic `Instant`s taken
+on this box; a stage that was never observed is omitted, never estimated.
+
+| Stage       | Stamped when                                                                                                                                   |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `received`  | `Session::handle` starts on the socket frame                                                                                                   |
+| `admitted`  | the command passed Session checks and holds its command ID                                                                                     |
+| `queued`    | the account engine's command queue accepted it, after any load wait; a busy or refused handoff has no `queued`                                 |
+| `sent`      | its native write identity arrives (`commandProgress`); the engine releases it immediately before that write's I/O, so only placements carry it |
+| `responded` | the native `done` completion arrives                                                                                                           |
+| `replied`   | the outcome frame is accepted by the socket's output queue                                                                                     |
+
+The origin is `received`, or `admitted` when no frame preceded the command.
+Non-final cancel-all legs have no `replied`: the group answers once. Algo
+(`origin: "algo"`), nuke and preflight refusal lines carry no stages. Stamps
+add only numbers to the existing allowlisted line; no new identifier is logged.
+
+`scripts/audit-latency.sh` (read-only, needs `jq`) reports per-venue
+p50/p95/p99 in milliseconds for `admit` (received to admitted), `queue`
+(admitted to queued), `release` (queued to sent), `venue` (sent to responded),
+`dispatch` (queued to responded, for every write), `reply` and `total`, plus
+each venue's count of all audit lines, stamped or not, and of those whose
+result outcome is `unknown`:
+
+```bash
+journalctl CONTAINER_NAME=exchange-server -o cat --since '1 hour ago' \
+  | sdk-rs/hosts/server/scripts/audit-latency.sh
+```
+
+Router time is not on this line: the box sees a frame only once the router has
+forwarded it. `/health` `typedOutcomes` counts every typed `order.outcome` and
+`order.actionOutcome` this process handed to a live output (`settled`) and
+those that were `unknown`; the box-wide unknown rate is their ratio since
+`bootId` changed. Box Slack alerting stays deferred, so nothing alerts on it yet.
+
 ## Accounts and runtime (fe7lgm)
 
 Engines are `!Send`, so accounts live on account threads: `TEALSTREET_ENGINE_THREADS`
@@ -1070,10 +1388,136 @@ Sizing, for 110 to 1,200 accounts per region (from the CI replay data):
   - markets are loaded once per venue.
   - This halves the venue socket fleet and protects public rate limits on mass reconnect.
 
+### Per-user admission fairness and resident capacity
+
+Possession proofs and account construction share `admission_fairness` limits:
+at most eight outstanding operations per authenticated user, across sockets and
+credential identities, and two pacing admissions per second per user. An
+operation canceled before dispatch returns its concurrency place immediately.
+The global pacer still permits at most seven starts per second, with its existing
+up-to-60 ms jitter. It advances only on actual admissions, so canceled or expired
+waiters leave no future timestamp reservations. Per-user pacing happens before
+the global wait; a user's later work cannot reserve the global queue in advance.
+Short disconnects preserve the user's pacing cooldown. Idle pacing records expire
+once no operation or cooldown remains; at most 4096 user records are retained.
+The existing per-identity proof serialization and composed deadline still apply.
+Excess per-user work returns the typed `init_unverified` refusal with
+`transient:true`, `stage:"capacity"` and `error_kind:"rateLimited"`; it does not
+close the socket or change another user's admissions.
+
+DELEGATED residents are bounded by `TEALSTREET_DELEGATED_RESIDENTS_PER_USER`
+(default 64) and `TEALSTREET_DELEGATED_RESIDENTS_PER_BOX` (default 4096).
+Both limits are read at startup; zero, malformed and overflowing values refuse
+startup. Both live and retained residents count, as do reserved new
+constructions and COSIGNED-to-DELEGATED upgrades. Existing-identity rejoins and
+settings successors reuse their slot. The sizing check on 2026-12-07 found a
+maximum of eight registered venue accounts per user, with p99 seven across 189
+users; among 101 users seen within 30 days, the maximum was eight and p99 six.
+The user limit leaves eight times that measured maximum; the box limit exceeds
+the existing 1200-account regional sizing by more than three times.
+
+A full user quota refuses the new admission without removing live accounts.
+The closed refusal is `kind:"admission"`, `reason:"delegated-user-limit"`,
+`initRefused:true`, `attached:false`, `outcome:"notSent"`; full box capacity uses
+`delegated-box-limit` and `transient:true`. It makes no credential-validity claim.
+An explicit DELEGATED init may set connection-local `replaceRetainedAccount`
+to one of its owner's disconnected account labels. Only the successful new proof
+and construction can replace it. The target must remain the same retained actor
+with no live holder at final publication, otherwise the request refuses with
+`retained-replacement-unavailable`. Ambiguous and foreign labels refuse. A failed
+proof or construction preserves the old resident. Successful replacement stops
+that retained actor's algos and erases its key through the normal disposal path;
+no live resident is selected automatically. The replacement label is not a setting
+or identity field and remains bound to the exact pending proof.
+
+`/health.delegatedMemory.lockingAvailable` is null before a lock attempt, true
+after successful locking, and sticky false after any failure. A failure emits one
+process-wide error describing unlocked key memory and the lock-limit action,
+with fixed telemetry kind `delegated.memory_lock_unavailable`.
+The box keeps serving and zeroizes allocations through the same ownership path.
+
+### Per-user venue request budget and fair notification queue
+
+`venue_budget` shares one allowance per verified user and venue family across
+keys, labels, sockets, proofs, retained residents and settings replacements.
+Sibling products (including Spot/inverse/PM/demo variants) share the same family;
+changing a route, site or network does not reset it. Authenticated public-only
+accounts share their owner's allowance too; only the anonymous shared public
+engine remains outside user attribution. Existing global venue pacing and ban handling
+still apply. This is a host request-count bound, not a replacement for each
+venue's weighted limits.
+
+| Lane                                      | Burst | Refill per second | Named constants                       |
+| ----------------------------------------- | ----: | ----------------: | ------------------------------------- |
+| Admission, startup, socket opens          |   192 |                 2 | `STARTUP_BURST`, `STARTUP_PER_SECOND` |
+| Live reads, history pages, candles        |   240 |                 8 | `READ_BURST`, `READ_PER_SECOND`       |
+| Writes and their owned read prerequisites |   128 |                16 | `WRITE_BURST`, `WRITE_PER_SECOND`     |
+
+Sizing uses the eight-account maximum from the registered-account census above,
+not the 64-resident quota as expected usage. The normal-heavy control admits
+eight eight-read proofs and resident startups plus four socket opens
+per account (160 operations), then eight reads and sixteen write operations per
+second for ten minutes. Read burst headroom permits thirty seconds of those
+reads at once; the write burst permits eight seconds of those operations. These
+are explicit workload allowances, not measured outbound request percentiles.
+The two-per-second startup refill is independent of #4142's existing two
+**admissions** per second: each physical request spends its own unit.
+
+The native HTTP preparation boundary charges every page and retry before route
+preparation (and before signing for managed HTTP); a write's managed read prerequisites retain their semantic
+request timeout/class while using the write reserve. Legacy POST reads use their
+command ancestry rather than HTTP method; write readbacks retain that ancestry
+through response and timer continuations. Deferred independent reads do not inherit
+the preceding response's write allowance. Hyperliquid amend sizing/mark/role reads
+and KuCoin trading metadata chains retain their own prerequisite ownership.
+On venues with partial-result history contracts, later-page budget refusals retain
+accepted rows with a closed typed `rateLimited/notSent` completeness record. Strict
+rejection contracts (including BingX) return the typed failure without rows;
+the first page still fails typed.
+Shared HTTP session authentication
+(Paradex JWT and Coinbase DRB) and GRVT builder authorization also use the write
+reserve so reads cannot prevent prerequisites needed by queued writes. A budget
+refusal of a builder check settles waiting writes with the same typed error;
+its normal network-failure retries remain unchanged. Read-only venue actions never borrow
+the write reserve. Probes force every class
+onto startup. Typed socket writes charge before claiming their physical handoff;
+opens use startup. Heartbeat, authentication and subscription maintenance on
+already admitted sockets remain under the existing engine socket/interest bounds,
+outside the request allowance: exhausting reads or startup cannot kill a live
+socket's heartbeat or deny authentication maintenance. A transport regression
+runs eight accounts' two five-second heartbeat streams for ten minutes with
+the request allowance exhausted. A refused HTTP preparation or
+typed socket write returns `kind:rateLimited`, `outcome:notSent` and the fixed
+calm allowance message, without waiting, automatic replay or retiring its socket.
+Earlier effects of a multi-leg action retain their existing uncertainty rules.
+Command history, funding, identity, leverage and candle reads preserve the typed
+pre-send refusal through venue callbacks instead of entering network retries.
+A budget-denied GRVT login stays temporary under the existing five-second
+session retry; it never marks credentials invalid. Protective band preflight
+reads preserve the same typed allowance refusal before any cancellation.
+No budget failure consumes another user's allowance or installs a venue-wide hold.
+
+`MAX_PAIRS` (32768) covers eight venue families for each of the box's 4096
+possible users. Only entries idle for `IDLE_TTL` (96 seconds, the longest full
+refill) may be reclaimed at capacity; reconnecting never clears debt. Capacity
+or poisoned state refuses the requesting operation and preserves existing entries.
+
+The host notification outbox retains `MAX_OUTBOX` (1000) and `MAX_BATCH` (50).
+`MAX_USER_OUTBOX` (200) gives an eight-account heavy user room for sixteen fill
+notices and three lifecycle notices each (152), plus 48 spare notices. At either
+cap, an incoming fill may replace only its own user's oldest fill or other
+low-priority notice. Lifecycle notices retain priority: within the user cap,
+they can replace another user's fill or low-priority notice at total capacity;
+otherwise they replace their own oldest priority notice when necessary.
+Failed batches return in order with the same user cap and lifecycle priority;
+retried fills cannot evict another user's notice. The existing single in-flight batch adds at most 50
+items outside the queued cap. Delivery, deduplication, retry backoff and bounded
+drain flush remain unchanged.
+
 Account identity:
 
-- **Hosted Bybit private accounts:** `(verified uid, identity digest)`, for both hosted signing modes. Each connection maps its account labels to that identity and receives its own label and current `instanceId` on account frames. Different labels for the same identity share one actor. This existing identity namespace is independent of venue-generic admission; other hosted venues keep their current account-label identity.
-- **Other accounts:** `(userId, accountName)` retains its existing behavior.
+- **Private accounts on hosted venues:** `(verified uid, identity digest)`, for both hosted signing modes. Each connection maps its account labels to that identity and receives its own label and current `instanceId` on account frames. Different labels for the same identity share one actor. This identity namespace is independent of venue-generic admission and possession proof.
+- **Public and unhosted accounts:** `(userId, accountName)` retains its existing behavior.
 - **Different users:** never share an account, even with equal names.
 - **Unauthenticated public:** `__pub_bybit` is a single shared, public-only bybit account.
 
@@ -1085,12 +1529,17 @@ The identity digest is lowercase SHA-256 hex. Its input starts with the UTF-8
 bytes `tealstreet/identity/v1`, followed by three UTF-8 components: verified uid,
 scope, and canonical public key id. Each component is prefixed by its byte length
 as an unsigned 64-bit big-endian integer. Scope is the compact JSON array
-`[venue, network, site]`, where network is `mainnet` or `testnet` and an absent
-site is the empty string. Credential trimming follows the venue's signer setup
+`[family, network, site]`; testnet and demo networks and regional namespaces
+remain separate. An absent site is the empty string. Credential trimming follows the venue's signer setup
 policy. The digest uses no process salt. Account labels and signing secrets are
-excluded. Enabled Bybit settings fingerprints exclude primary credentials.
+excluded. Private hosted settings fingerprints exclude public identity keys;
+GRVT's login key and provider-captured API passphrases participate through
+process-salted digests. Wallet IDs
+use canonical public signing values. Lighter keeps its `(userId, accountName)`
+label identity. See
+`docs/plans/callers/hosted-account-identity.md` for host field requirements.
 
-Settings changes on a held Bybit identity use the admitted connection's
+Settings changes on a held private identity use the admitted connection's
 `msg` operation `applySettings`, with `data: {requestId, settings: InitPayload}`.
 The settings must name the same label and identity. Replacement construction and
 its captured authority checks succeed before retiring the resident account through
@@ -1101,9 +1550,9 @@ The reply is `applySettings:done` with
 `{requestId, success, result}` and the current registration's `instanceId`.
 Parked holders and the DELEGATED resident copy participate in settings refusal.
 
-Bybit remote sign requests include `keyId` alongside the connection-local label.
-Hosted Bybit TWAP persistence carries the identity digest in `ownerId`.
-Restoration requires that identity and can follow a renamed label. Other TWAP
+Hosted remote sign requests include canonical `keyId` alongside the connection-local label.
+Hosted private TWAP persistence carries the identity digest in `ownerId`.
+Restoration requires that identity and can follow a renamed label. Public TWAP
 books retain their existing persistence shape. Connection-local labels and
 registration IDs remain the account binding at the hosted write-frame boundary.
 
@@ -1113,7 +1562,14 @@ Account construction, from `init`:
 2. Build options JSON for `safe_cex_venues::build_with_signer`:
    - credential refs only;
    - the remote signer's `options_json` (`remoteSigning: true`, `payloadSigner: false`);
-   - `hyperliquidBuilder` validated as in `server.ts`.
+   - `hyperliquidBuilder` validated as in `server.ts`;
+   - on OKX venues (`okx`, `okxeu`, `okxdemo`, `okxeudemo`) of a private account, the init's
+     optional `okxBrokerId` becomes `extra.okxBrokerId` only when it is 1-16 ASCII
+     alphanumerics (a valid OKX `tag`). Anything else, including a non-string, is dropped
+     without refusing the init, and the engine sends the main code. COSIGNED and DELEGATED
+     share this path; the box never looks the code up itself. The code is part of the
+     account fingerprint (`extra`), so a device joining with a different code needs
+     apply-settings, as for `hyperliquidBuilder`.
 3. Get the routing plan from m26ps4's `resolve_routing_plan`. Build `NetworkTransport::with_routing(plan, token_provider)`. `token_provider` returns the socket's current `proxyToken`; after a resume it returns the new socket's token.
 4. Register the account on an account thread, join this socket, and send a snapshot frame.
 
@@ -1132,7 +1588,7 @@ Sessions and resume (same semantics as today):
   - private accounts are parked under `resumeId` for 60s, bound to `userId`;
   - other accounts are disposed;
   - chases and TWAPs live with the account and keep running through the park (Sam, the COSIGNED blip window); a socket close no longer ends chases. A joining socket gets the algo store rows again.
-- **Resume:** a new socket presenting `resume=<id>` with the same `userId` adopts parked COSIGNED accounts. It receives `session {resumed:true}` when at least one account resumes. DELEGATED accounts use a fresh handover and shared admission; their previous parked holders retain the original expiry while verification is pending.
+- **Resume:** a new socket presenting `resume=<id>` with the same `userId` adopts parked COSIGNED accounts only when its first frame is `resume {resumeProof}` carrying the proof issued to that session (TEAL-376). The URL id alone resumes nothing and takes no live session over; any other first frame is handled normally after a `session {resumed:false}`, so the client joins with a fresh proof. A user the router has fenced, or a user drain is moving, when that frame arrives resumes nothing either, and both are checked again after a takeover's wait; `Registry::take_over` itself refuses without the open session's proof. The 60-second grace is a deadline checked at every claim, not only the expiry timer. It receives `session {resumed:true}` when at least one account resumes. DELEGATED accounts are not adopted at open. The socket whose resume consumed the id (and only it) may claim each parked DELEGATED label, within the same grace, with `init {signingMode:"delegated", resume:true, resumeProof}` and no `sealed`. `resumeProof` is the parking socket's in-band session-frame value, never sent in a URL; owner, label, venue, identity digest and handover settings must match the parked account. The claim keeps the resident actor and signer, with no key offer, handover or venue probe (AGT-54). Any mismatch, an expired grace, a foreign or second socket, a router fence or the DELEGATED kill switch answers the transient `resume_unavailable` init refusal, and the client falls back to the ordinary handover. On an account a Cosigned choice barred (a release or an AGT-383 in-place return), the refusal is the permanent `mode_released` instead. Unclaimed parked holders retain their original expiry; a sealed init always takes shared admission.
   - Its first `init` with an identical fingerprint keeps the account and sends a snapshot.
   - A different private fingerprint is refused until an admitted client uses an
     explicit settings action; parked clients and resident copies keep their settings.
@@ -1155,7 +1611,7 @@ This has landed as the crate `safe-cex-remote-signer` (`sdk-rs/hosts/remote-sign
   - `on_fatal(cb)`, which fires once after 10 consecutive failures spanning at least 30s. A timeout is not a failure here: only an error or undecodable answer, or a socket that cannot take the request. It disposes the account, and the page re-inits when its pong no longer lists it.
 - **Input:** `engine_options_json` holds the options the server would otherwise build. That includes the public `key` and an optional `passphrase`, with no secret.
 - **Output:** `options_json` has those fields stripped and carries `signing` (opaque refs), `remoteSigning: true`, `payloadSigner: false` and `publicMode`.
-- **`sign-res`:** call `link.resolve(socket_id, d)` only on links of accounts this socket joined. A request resolves only from the socket it was sent on, and only once. An oversized field settles as an error.
+- **`sign-res`:** call `link.resolve(socket_id, d)` only on links of accounts this socket joined. A `sign-res` names only its request, and one socket carries every account's requests, so every `sign-req` has a fresh random id: a venue-wide fixed id let one account's reply settle another's request (TEAL-1098). A request resolves only from the socket it was sent on, and only once. An oversized field settles as an error.
 - **Resume:** on park, call `link.suspend()`. A sign already sent keeps waiting, and a sign requested while suspended (an algo order during the gap) waits for `attach`. Both wait within their one 15s `SIGN_TIMEOUT`, then fail as unavailable without counting toward the fatal streak. Neither is queued past the timeout, and the chase or TWAP reports the failed placement. On resume, call `link.attach(new_socket_id, new_outbox)`, which re-sends every pending sign over the new socket; only that socket's answer resolves it, and a sign it cannot take aborts. On dispose, call `link.mark_unavailable()`, which aborts everything. A resume naming a session that is still open for the same user (its socket dropped with no close frame, so the 30s idle check has not fired) takes it over: the old socket loop is told to close now, parks its accounts, and the new socket resumes them (`Registry::take_over`), so an abrupt blip is a resume, never a re-init. A sign that times out with nothing heard from its socket since it was sent is `Suspended` (no browser), not a signer failure, so the blip never counts toward the fatal streak.
 - **Echo:** `link.send_echo()` alternates bare and padded-to-last-sign-req probes, one outstanding at a time. Feed `echo-res` `d` to `link.echo_res(d)`, which returns `(rtt, EchoSize)`.
 - **Wire coverage:** the wire is the existing browser responder's ws-auth wire. That covers:
@@ -1169,11 +1625,23 @@ This has landed as the crate `safe-cex-remote-signer` (`sdk-rs/hosts/remote-sign
 ### Signing correlation in the journal
 
 `sign.timeout` records the SHA-256 `request_id_hash`, original `sent_socket_id`
-(or null before enqueue/after duplicate-ID waiting), current server `socket_id`,
+(or null before enqueue), current server `socket_id`,
 monotonic `request_age_ms`, `attachment_age_ms`, `last_heard_age_ms` and a closed
-`cause` (`unanswered`, `suspended`, `duplicate`). Attachment age is time on the
+`cause` (`unanswered`, `suspended`, `held`). Attachment age is time on the
 current link attachment, not the lifetime of the browser tab. The original
 15-second deadline and all response/ownership/fatal guards are unchanged.
+
+**Silent browser (TEAL-824).** COSIGNED signs only in the page; a hidden tab's
+page can stop running while its worker keeps the socket heard. A sign request
+that times out on the current socket after a frame was heard marks the link
+silent. While silent, an HTTP `GET` sign request (a read) is sent only when no
+other request waits on the browser; the rest wait inside their own 15 s and fail
+NotSent as `held` (`Signing provider is unavailable`, not counted toward the
+fatal streak), never sent. Writes, WS logins and setup are asked as before. Any
+`sign-res` from the signing socket, even one past its deadline, an `attach`, a
+return or a promotion ends the silence and releases held reads at once. The one
+read still asked is how a woken page is noticed. A hidden COSIGNED tab cannot
+co-sign; DELEGATED is the mode that trades in the background.
 
 After all authenticated Session resolvers decline a reply,
 `sign.response_unmatched` records the same ID hash (null for a malformed ID),
@@ -1247,6 +1715,399 @@ a socket uses, as one more in-process client:
 - **Lifecycle:**
   - Algos are owned by the account entry in `accounts.rs` and die on dispose. Chases and TWAPs keep running while the account is parked.
 - **Wire:** algo ops (`chaser:*`, `twap:*`, `exec`) reach the algo through a registry in `accounts.rs`: `fn algo(op) -> Option<&dyn AlgoFactory>`. Replies use the existing op names.
+
+### Resident Auto SL (TEAL-835)
+
+`src/resident_auto_stop.rs` runs `safe-cex-enforced-risk`'s Auto SL maintainer (`host::maintainer`,
+the policy the web page runs) on a DELEGATED account's algo thread, over the same account port.
+Its book is the CLI gate's (`cli_gate::read_store_book`): the store alone, every resting opening
+reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in the monorepo.
+
+- **Writer.** It sends only while all hold: `TEALSTREET_RESIDENT_AUTO_STOP` on (the default; read
+  once per process), a client delivered the account's policy (`AlgoInput::RiskPolicy`, highest revision
+  kept; a newer one also replaces the trader's exclusions and merges its ownership record), the
+  resident key can still sign (`ResidentCopy::available`, false on a poisoned lock), the account
+  is still the published one (its holders not disposed: a settings successor sharing the key
+  keeps it signing, and the old host reads its `Dispose` only later), the account's disposal has
+  not begun, and no live client writes it (a standing-down holder does not). Each send rechecks, so a client that attaches mid-round
+  ends the round, as does a delivery queued during it; queued deliveries are all applied before
+  the next round. `Account::deliver_risk_policy` is the one ingress (TEAL-656 wires its message
+  to it): it publishes the revision on the account (`Running::risk_revision`) before the algo
+  host reads it, so a round on an older revision yields, and stops before its next write, even
+  while the newer one still waits in the host's inbox. A client whose DELEGATED init (or resume)
+  carries `autoStopStandsDown: true` (TEAL-838; web and mobile send it for a DELEGATED registration)
+  does not count as a writer; every hold path records it before the hold (a refused hold restores
+  what it was), and any other mode clears it. The algo host reads whether any live holder
+  maintains, and a count of maintaining holds ever recorded (a held socket that stops standing
+  down counts too); any other live holder makes the account the client's. It never takes the TEAL-648 lease.
+- **Not on Coinbase (TEAL-1074, `refuses_stop_amends`).** Its engine refuses every stop amend and US futures do not
+  enforce reduce-only, while the maintainer resizes by amending. So the resident sends nothing there, tells a joiner
+  `client`, and logs why once per account host. A client can place a first stop, but its amends are refused too
+  (TEAL-955, `venues/coinbase/CLAUDE.md`), and with none open nothing places one. This is a defence for later: no
+  client delivers a policy yet, so the resident writes nowhere today. Remove it once the maintainer can resize on
+  Coinbase without an amend.
+- **Advertisement.** When the writer changes it broadcasts `msg` op `auto-stop-writer` with
+  `{autoStopWriter: "resident" | "client"}` to live holders, and sends it again to each joiner
+  even when it did not change: a joiner is answered as its join is taken, also while a write waits
+  up to `WRITE_ANSWER` (60 s) on the venue, since the box counts a standing-down joiner as no writer
+  from its hold on. While a write waits, a joiner (one that maintains Auto SL itself included) and a
+  stop are answered with the writer the resident acts as (a stop sends nothing until then); the
+  change goes out once that write
+  settles, after its hold is recorded and the holds record (`auto-stop-owned`) published, so the
+  record that names the resident's stop goes out before a page is told `client`. A page knows the
+  stop from it only once clients read that record (TEAL-918, below). It says `client` on every exit: a stop, and a panic (the
+  algo host's task guard); an abort (dropping the resident: an algo host dispose or router fence)
+  says it at once, even with a write unanswered, since nothing runs after it. A standing-down
+  client stops its own maintainer while it reads `resident`, and holds back after each init or
+  reconnect until it hears (5 s at most); an older box sends nothing and an older client sends no
+  flag, so both fail toward the client writing. A same-socket re-init records the flag again, so a
+  flip is heard.
+- **Takeover settle.** When the resident becomes the writer after live clients were told `client`
+  (in a round or not), or after a client that maintains held since its last read (the count
+  rising, from zero, so one that came and went before any read counts), it says it writes at once
+  but waits `TAKEOVER_SETTLE` (2 s, the web's takeover settle) from that moment before its next
+  write, so a placement that client had in flight shows first. A holder released or parked on a
+  socket close wakes it, so the settle usually starts then; a departure it hears during a write, or
+  one with no wake (a detach), is seen at its next read. A maintaining client that joins, queues
+  its own stop and leaves after a write's settle check read the count, before that write's
+  admission, makes admission refuse it (the count rose past the one it carries), and the settle
+  starts again from the refusal, with a recheck when it ends (#4464 review J2).
+- **Risk events (TEAL-984).** A stop placement that fails sends `risk.autoStop.failed`
+  `{symbol, side, reason}` (T1 the stop price) through the account's host-notify lane
+  (`AlgoNotify::push_event`, v1 ingest; `DELEGATED_RETENTION.md` "Host notification lane"). Reasons
+  are closed: `notSent` (the engine proved it unsent), `venueRejected` (refused, no order kept) and
+  `unconfirmed` (no answer, an unreadable one, or one that may have rested: its side is held); the
+  set is closed in the events crate (`AUTO_STOP_FAILED_REASONS`, enforced by `validate`). Once per
+  position side, so a retry loop never pushes each attempt. The side is armed again when it holds
+  its maintained stop again, whoever placed it: a placement the venue acknowledges, a held placement
+  found resting, or an authoritative orders read (loaded, not stale) showing a working loss stop of
+  that side the policy owns whose id was not resting when the side alerted (a page that took the
+  account over placed it; a handover that placed none leaves the side alerted). The ids resting at
+  the alert are recorded with it, so the stop a refused move or WOO growth part leaves behind never
+  arms the side, and neither does a page's amend that keeps its id. It is also armed again when an authoritative positions read shows
+  it flat (`side_open`: a read still loading, or incomplete without the row, proves nothing)
+  (REALTIME_EVENTS_v1 §6.4). The set is in memory: a rebuilt
+  resident or a box restart may send a side's event again, under a new id. A side skipped because
+  an earlier stop may rest sends nothing more, nor does a write its authority fenced after
+  admission: a maintaining page joined, the key went back to a client, or a newer revision arrived
+  (the resident replans, and a failure then is not fenced). `risk.gate.refused` belongs to the
+  automated-opening gate (TEAL-985), which is not on this box yet.
+- **Holds.** The maintainer keeps the web's 15 s loosening hold, 30 s own-write hold and its skip
+  of attached legs, against writers it cannot see (a LOCAL page).
+- **Telemetry (TEAL-631).** Every Auto SL record the crate emits (`Event::Record`: decisions,
+  writes with the venue's code, lifecycle, unprotected windows, gate refusals; see the crate's
+  README) is one journal line, `resident auto-sl <type> key=value ...`. A window and a failed write
+  log at warn level, the rest at info. The run loop also wakes for the next window due
+  (`next_unprotected_overdue`). A window still open after 20 s logs at error level and sends one
+  `resident_auto_stop.unprotected` Sentry event per episode, carrying only the verified user, user
+  tag, venue, the closed reason (`target`; not `cause`, which would make it a transport warning),
+  error kind and a venue code only when short and plain: never the account name, a symbol or an
+  order id. Telling live clients `client`, or a round ending with a client writing, ends the
+  resident's open windows (`handedOver`), since their pages watch those sides from then on. A
+  symbol left with nothing ends its windows (`flat`) and its telemetry memory goes with it.
+- **Writes.** Stops are reduce-only `stop_market`, triggered at the price, good till cancelled,
+  amount 0 for a Full stop, carrying the auto stop tag where the venue keeps it (below) and no
+  caller id elsewhere; the resident remembers the ids it placed. They trigger
+  on mark wherever the venue's metadata lists mark (`sl_trigger_type`, from the crate's
+  `auto_stop_trigger`, TEAL-755); elsewhere no source is sent and the venue's default stands.
+  KuCoin Futures keeps its default (last) until it keeps mark fresh without an open book. The
+  price is still chosen against last, so a stop within the mark/last spread may trigger at once. A journal
+  line `resident auto stop <kind>` precedes each write's order audit line. Outcomes map as TS
+  `mayHaveTakenEffect`: `notSent` and `rejected` with no kept order took no effect (the maintainer
+  backs off; a refusal made while the private connection was down is tried again once it is back
+  and the orders were read since, TEAL-1060); anything else, an unreadable placement answer included, may rest. Hosted completion
+  retains the refusal kind and venue code. A definite BloFin whole-stop refusal with `102114`
+  backs off like any first-stop refusal (10 s doubling to 3 min) and also holds the side until a
+  loaded, non-stale order view shows the slot empty. A whole-position take profit on that side fills
+  the slot too, but there the resident's stop is sized to the position, as on WOO, which ends the hold; beside
+  the trader's whole stop it places none (TEAL-939, TEAL-1041). The observed stop gone, or a same-side whole-stop cancellation dated after the
+  refusal, releases it at once. The observed stop gone does so only until it is refuted: once a stop sent
+  before its backoff ended is refused again, later ones wait the backoff out, or a view that keeps dropping
+  the order would draw a refused stop each time. The backoff lasts until an own whole stop is placed
+  or kept, or the trade ends: it outlives a sized stop, which is kept until a refuted backoff ends. A complete post-refusal relist that lists no
+  blocker explains nothing, so it releases only once the backoff has run out, and repeat refusals keep
+  growing it (TEAL-995; it used to resend at every relist).
+  One refused with the private connection down is tried again once on the reconnect, refuted or not, and
+  a refusal then backs off from 10 s again, as on the web (TEAL-1060). Keeping an own whole stop ends the hold.
+  A trade closed and reopened between two views is never seen flat, so its position tells the two apart: an entry
+  that moved on a position that did not grow starts the slot clean, and a position that grew, which may be an add,
+  waits until 10 s after the last refusal at most. One reopened at the same entry and no larger still waits the
+  backoff out (TEAL-1063).
+  Each refusal keeps its warning, with BloFin's reason, up while the side is held. A new read cover
+  wakes a held side even if the order rows are unchanged (TEAL-969).
+  A placement that is or may be resting holds its side (`Unresolved`), reserved inside the admission step before
+  the command is queued, so a task cut short mid-write leaves it held; only a proven no-effect
+  answer frees it. Nothing on a held side is maintained (no placement, amend or cancel), past the
+  maintainer's 10 s frame hold too. An acknowledged one holds until an authoritative read of the
+  orders (`loaded.orders`) shows a working (`Open`) protective stop of its symbol and side under
+  one of the ids its answer returned (an id alone could be another symbol's order; a row still
+  creating, updating or cancelling keeps it held), or shows such a row closed or cancelled, or
+  one of its ids filled with no row of it live and its position side proven flat by the crate's
+  `side_open` (a partial fill, an incomplete positions read with no row, or zero contracts with
+  notional left keep it held; TEAL-898 1). For Orderly, a native terminal stop-loss execution can also settle an acknowledged
+  group when its symbol, side and group ID match and authoritative orders show no live stop in
+  that group. The native adapter joins a consistent terminal stop-child execution to an
+  authoritative flat observation of the guarded side at or after the fill. Both need venue
+  timestamps. A replay can supply a missing timestamp without invalidating an in-flight position
+  read. A contradictory quantity or an inherited root status cannot prove the child terminal.
+  A resting stop’s ids are handed to the maintainer as its own before the hold goes, so a successor
+  that inherited the hold moves that stop rather than placing a second. The resident's maintainer takes a sent stop as arrived only
+  by an id (`MaintainerState::arriving_by_id`; the page adopts one by its trigger price), so a
+  trader's untagged stop at that price is never owned or moved. **The auto stop tag (TEAL-871).**
+  Where the venue's adapter keeps a caller id on one standalone stop and maps it back onto its
+  rows (Bitget x3 and Hyperliquid on every stop; Bitrue on one unsplit stop, within its 31
+  characters; OKX x4 and BloFin on a sized stop only, since they merge a Full stop with the
+  opposite Full leg and refuse that merge for a caller id), the
+  resident sends its stop with a freshly minted id in the crate's auto stop namespace
+  (`auto_stop_tag`, `tag_auto_stop_client_order_id`), and the hold keeps it. A row carrying that
+  tag is that placement's order, by the same rules as an id: working and `Open` ends the hold as
+  resting (its id is handed to the maintainer as its own), closed or cancelled ends it as gone,
+  and a settled row's id is kept so a later fill names it. A creating row carrying it (BloFin's
+  optimistic `creating:<id>`) is not the venue's order and ends nothing. A row's absence ends
+  nothing either, including after a resync that reloads the orders without it. Elsewhere (Bybit,
+  Binance and every other venue) the stop goes untagged, as before: an unknown one, or an empty acknowledgement,
+  has no id to correlate, so it holds and that side stays the client's: it fails closed, never
+  re-sent. No row ends that untagged hold, not even the stop
+  landing at the price it was sent at after the plan has moved (Claude r2), since nothing tells
+  it from a trader's stop there; adopting it by price is not done. **The concession:** while no
+  client maintains (none attached, or only pages standing down, TEAL-838), that side has no
+  maintained stop and no time limit: a standing-down page hears `resident` and writes nothing, and
+  nothing tells it which side is held until the web reads the holds record (TEAL-918). Each such hold is reported as
+  `resident_auto_stop.unresolved`: an error journal line and a Sentry event, throttled per
+  fingerprint. Both carry only the closed fields `signer.failing` does (verified user, user tag,
+  venue name), never the account name, symbol or an order id. The holds live in the registry by
+  `(user, registry_name)` (`Registry::resident_holds`), so an account rebuilt on this box (new
+  settings, a replacement) inherits the holds still open. **Across a box restart or move
+  (TEAL-875)** they live in the TEAL-648 ownership record (`trade.enforcedRiskAutoStopOwned`), in
+  one map, `holds`: account -> `["symbol","buy"|"sell"]` -> `{at, held, ids}`, `at` epoch ms
+  (`resident_held_record.rs`). **Copies merge per side, the later `at` whole, held winning a tie.**
+  It is not merged like the record's other maps: split into a held and a released map, each capped
+  on its own, the cap could keep one half of a pair and so drop a live hold or revive a released
+  one. At most 200 sides are kept per account, and only released ones are dropped to keep to it.
+  Only symbol, side and venue ids are recorded, never key material.
+  The box keeps that record beside the holds and sends it, whenever it changed since they last
+  heard it and to every socket that joins, to live holders as `msg` op `auto-stop-owned`
+  `{autoStopOwned: {holds}}`; the client merges it into its ownership record and saves it.
+  A delivered policy's `owned` is merged into the box's record (the box's own later releases win,
+  so a stale copy never revives a hold) and every side it holds that the box does not is held
+  again. What copies may carry is bounded: they never take the account past 200 held
+  sides, a side with over 16 ids is held without them, and a time ahead of this box's clock counts
+  as now. A restored hold reconciles like any other, and also ends once its
+  write is past `WRITE_ANSWER` and an authoritative orders read shows no live protective stop of
+  its symbol and side under any id, so an id-less one does not hold for ever. A hold of this box's
+  own that another box released ends the same way. Until then it is recorded held after that
+  release, so a saved copy keeps it, and without ids, which at the new time could claim a stop the
+  trader took before it. Where another box later held a different placement of the side, either may
+  rest, so the side is held without ids and ends only on that evidence. Any hold found resting, restored or this box's own,
+  claims its ids as the resident's own only where the trader has not taken them (`disowned`)
+  since it was held.
+  An account whose last hold ended loses its release times with the registry entry, so a stale
+  copy can hold a side again after a rebuild; that fails closed and ends as above.
+  **The gap:** the record reaches
+  durable storage only through a client, and the resident writes only while none is attached, so a
+  hold made and then lost to a restart before any client joined is gone; the restored resident then
+  relies on the store, where any untagged stop that rests reads as the trader's; a tagged one is
+  still claimed by its tag. **A rebuild on this box keeps confirmed ownership (TEAL-871):** the
+  stops the resident confirmed as its own are kept beside the holds (`HeldSides::confirmed`,
+  memory only, pruned to those an authoritative orders read still lists, at most 200). Every
+  resident sharing the entry merges its own in at each round, writer or not, so a predecessor
+  not yet disposed that ends a shared hold still hands the stop on. The registry keeps such an
+  entry with no account using it for 48 h after its last confirmation (a rebuild may dispose
+  before it builds). A rebuilt account's resident takes each on once, at its first delivery or at the
+  first round after a predecessor confirms it, as its own at the time it was confirmed, and only
+  where the trader has not disowned the id since. An id the resident scoped to another symbol or
+  side owns nothing there, but a disown of it still stands. **An amend answered with
+  a replacement's id** (a venue that amends a stop by cancelling and re-placing, as Bitget does a
+  UTA whole stop) hands that id to the resident as its own and holds the side as a placement under
+  it until the store shows it, so the resident neither places beside the replacement nor reads it
+  as the trader's. **A write's answer settles only the holds it took**, by a token each hold carries, so a
+  predecessor's late answer never releases or replaces a successor's hold on the same side. **A side
+  held when a round planned** is planned again, not written, once its hold has ended, wherever
+  it ended: the plan was made without the stop that ended it. **Amends and cancels hold too (TEAL-898 3).** Each takes a hold on the sides it changes
+  inside the admission step, under the ids it targets; a proven no-effect or applied answer drops
+  it, and anything else keeps it (unknown, partial, no answer in `WRITE_ANSWER`, or a task cut short),
+  reported as `resident_auto_stop.unresolved` with its own summary. Nothing on that side is written
+  meanwhile, so an unknown amend or cancel is never resent. An amend's hold ends once an
+  authoritative read shows a working row of it at the amended trigger or amount, or no row of it
+  live with the side proven flat; a row at the old values proves nothing, since the amend may
+  still land. A cancel's ends once no row of it is live. **No placement while a stop may settle
+  (TEAL-898 2):** no stop is placed while the orders read is not authoritative, or while a
+  protective stop on that side is creating, updating or cancelling. **Held sides are checked again
+  under the locks (Claude r5):** admission refuses a write whose side another resident on the
+  account (a successor built before publication) held after the outside check, rather than
+  overwriting that hold. **No second stop on a reprice (TEAL-898 4):** Hyperliquid and Bitrue
+  reprice by placing the new stop before cancelling the old one (TS `placesBeforeCancel`); the
+  resident's maintainer (`MaintainerState::cancelling_first`) cancels the old stop first and
+  places the new one only once that cancel is answered and the store no longer shows the old stop.
+  The side is unprotected between the two, never doubled. A refused cancel keeps the old stop and
+  places nothing; an unknown one holds the side as above. An untagged placement cut short before
+  its answer (its task ended mid-write) is reported as unresolved too; a tagged one is not, since
+  its tag still finds it. The algo port settles the account's pre-dispatch refusals and keeps
+  partial-effect evidence only for the resident's own commands, each marked for as long as the
+  resident awaits its write (answered, refused before it was queued, timed out or drained on a
+  rejoin), so no id stays marked for another algo's later command; other algos' answers are
+  unchanged. The engine's uncertain-placement fence cannot stand in, since it admits enforced
+  reduce-only orders.
+- **Ownership (TEAL-871).** The resident's crate state is `AutoStopState::resident()`. An id it
+  remembers (an answered placement or amend, a shown hold) is scoped to the symbol and side it was
+  placed on, so another symbol's or side's order sharing that id (venue ids need not be unique
+  across symbols) is not its own; ids a client recorded, unscoped, stay account-wide, so the
+  TEAL-648 record format is unchanged. It adopts no stop by its shape or price: no older build's
+  whole stop (`adopt_legacy_auto_stops`) and no leg after its fill (HyroTrader
+  `is_own_leg_after_fill`). The page's state is unchanged.
+- **Admission and signer hold.** Each write is admitted in one step under the registry's
+  `accounts` lock, then the account's holders lock, the order `stop` takes them. It checks that
+  the account is still the registry's current entry for its key (a replacement is installed
+  before the old account's holders are disposed), that its holders are not disposed, that no
+  live client writes it (`Holders::client_writes_auto_stop`), that no maintaining hold was
+  recorded since the count the write's settle check read (`Holders::maintaining_holds`, passed to
+  `Gate::admit`; #4464 review J2), and that no revision newer than the round's was delivered
+  (`deliver_risk_policy` publishes under the holders lock). Then it holds the resident key
+  (`AccountSigner::hold_resident`, the barrier a signature in flight uses) and queues the command.
+  A client attaching, a replacement, retirement or a delivery lands wholly before or after it. The
+  hold lasts until the write settles, so an AGT-383 return to COSIGNED in place refuses
+  `mode_transition_busy` meanwhile rather than the browser signing a resident write. Its answer
+  is awaited at most 60 s (`WRITE_ANSWER`), so a write the account never answers cannot keep that
+  return busy for good; past the bound the write may still rest and its side stays held.
+  **Queued writes are fenced (TEAL-872..874).** The command goes out under a send authority
+  (`Gate::authority`, `AccountPort::command_with_authority`) that the engine reads again before
+  each signature and IO handoff it owns (`Engine::set_command_authority`, #4426). It runs the same
+  checks as admission under the same locks, for the round's revision and against the same
+  maintaining count admission was given (the settle check's, never one read later), and then takes a signing
+  lease on the resident key (`AccountSigner::resident_authority`). So a write already queued is
+  refused `notSent` once the account was replaced or retired, a client holds it live, a newer
+  revision was delivered (TEAL-873), or the key was returned to the browser or erased (TEAL-872);
+  a held lease keeps a return to the browser `mode_transition_busy` for one signature or claim.
+  Retirement (`Registry::stop`) does not wait for a held lease: it sets `disposed` under the
+  locks every lease is taken under, so a lease is either taken before it began or refused, and a
+  claim already under way may finish after it returns, its side held in the shared holds for a
+  successor. Waiting there would deadlock against a claim reading a second observer's authority
+  under those locks, or block an async thread for a native signing task's lease. A command
+  carrying a host authority cannot join a shared execution (a HyroTrader intent) while its write
+  is signing (`Cx::join_execution` refuses `State`): the signature's guards were taken from the
+  members present when it began (#4464 CodeRabbit).
+  A `notSent` or `rejected` answer whose authority no longer yields a guard is the gate ending
+  after admission, not the venue refusing: the resident answers the maintainer `AccountChanged`,
+  so it never enters the maintainer's first-stop refusal backoff (10 s doubling to 180 s). It
+  settles again when a maintaining client was held since (2 s from the answer) and otherwise
+  replans at once, on the newer revision when one was delivered (#4464 second review).
+  A failed move is tried again without a frame, 2 s after the first failure and doubling to 60 s
+  (`Event::RetryAfter`, TEAL-1049), whatever other recheck the side has due. A trade that closes ends
+  the wait.
+  A request already claimed may still reach the wire. On a venue whose command writes the engine
+  cannot fence (`Venue::fences_command_writes` false: coinbase, grvt, kraken, kucoin, mexc,
+  orderly, paradex, phemex, polymarket, woo) every resident write is refused `notSent`, so the
+  resident writes nothing there. The algo
+  port settles the native host's own pre-dispatch refusals (`pending command limit reached`,
+  `account command IDs exhausted`) as `notSent` at once; `command ID already pending` names an
+  earlier command still in flight and settles nothing.
+- **On by default, inert until TEAL-656.** `TEALSTREET_RESIDENT_AUTO_STOP` defaults on (Sam,
+  2026-12-18: ship it switched on); `0` turns it off. Nothing sends `RiskPolicy` until TEAL-656
+  wires its message to `deliver_risk_policy` (#4425), so until then no account has a delivered
+  policy and the maintainer writes nothing; it only wakes every 5 s. This merges as inert
+  infrastructure (lead, 2026-12-18): #4425 must not deliver a policy until every gate below
+  closes. They must land before TEAL-656 ships, because once a policy arrives two writers can act
+  on one side:
+  - the auto stop caller-id tag on every venue (TEAL-871 stays open for it). It is sent where the
+    adapter keeps it (above). Elsewhere the venue has no caller id on a stop at the endpoint the
+    SDK uses (Bybit, inverse, demo and HyroTrader set stops through Set Trading Stop) or no adapter
+    claims protective-id support (`CLIENT_ORDER_IDS.md` "Other venues"), so tagging there needs
+    venue work first. On those venues the crate's `owns_auto_stop` still claims every auto-stop-tagged order, so
+    the resident may amend, cancel or consolidate a LOCAL page's or a parked tab's tagged stops,
+    while that page reads the resident's untagged stop as the trader's. Two Tealstreet users who
+    register one venue key as DELEGATED get a resident each, and each reads the other's untagged
+    stop as the trader's and places its own. There an unknown placement's side stays held until a
+    restart or move;
+  - the resident's stops recorded in the TEAL-648 ownership record (clients standing down,
+    TEAL-838, is in place), and the web reading the holds record (TEAL-918): until it does, a
+    side held without an id has no writer while pages stand down, a page handed back `client`
+    after a write cannot tell the resident's not-yet-shown stop from the trader's, and the 2 s
+    takeover settle is a timer, not a wait for the departing page's own writes to settle;
+  - openings on their way in the resident's book (TEAL-633). The crate keeps a sent entry's frozen max loss
+    until its row shows, but reads the entry from the book's `extra_entries`, and the resident's book is the
+    store alone. A round between a standing-down page's send and the entry's row therefore still drops the
+    record, and the entry's stop is then priced from the balance at its row;
+  - a page that maintains Auto SL itself and joins after a resident write was claimed. While a
+    resident write is in flight it is told `resident`, and `client` once that write settles
+    (TEAL-838); a write still queued is refused by its send authority, which also refuses once
+    any maintaining client held the account after the write's settle check read the count, live or gone; but it learns of the claimed one only from
+    `auto-stop-owned`, which clients do not read yet (TEAL-918). On an untagged venue with no
+    optimistic row (Bybit, Binance) it can place a second stop until that stop shows;
+  - a departing page's own stop that shows within the takeover settle, on a venue where it
+    carries no auto stop tag. The settle lets it show first, but the resident reads an untagged
+    stop as the trader's: on Bybit it places its own beside it (two stops, or the second
+    overwriting the first in Bybit's one Set Trading Stop slot), and on Bitget the page's
+    tagged stop is adopted, so the tag protects there, not the settle. This closes with
+    TEAL-871's tags and the TEAL-648 ownership record (#4464 second review);
+  - a departing page's own placement past the takeover settle. The resident sees only store
+    rows: a placement the page had in flight that shows after `TAKEOVER_SETTLE` (2 s), or whose
+    outcome stayed Unknown with no row, is not seen, and the resident may place beside it. The
+    page's Unknown intents live in the router ledger, which the box does not read;
+  - ownership times across clocks and symbols (#4464 reviews). The crate records an answered
+    write's ids at the answer, on the box's clock, and a disown carries the page's clock, so a
+    disown made while the write was out, or stamped by a page clock behind the box, loses to it.
+    Disowns are account-wide while the resident's ids are scoped, so on a venue whose ids repeat
+    across symbols a disown of an id on one symbol disowns the resident's same id on another. Past
+    `MAX_RECORDED_PER_ACCOUNT` scoped ids the oldest falls back to the account-wide record. An amend
+    that stays Unknown on a venue that amends by re-placing (Bitget UTA) holds its side until the
+    position closes, since the replacement's id is never named;
+  - clients saving `auto-stop-owned` into the ownership record, and the settings route
+    and SQL merge keeping its `holds` map (TEAL-918; the box half, TEAL-875, is in place). Until then an
+    unknown placement's side is free again after a full **box restart**, and its stop may be sent
+    a second time; confirmed ownership is not recorded at all, so after a restart an untagged
+    resident stop reads as the trader's;
+  - the rest of the web's one-whole-stop rules (TEAL-959). The crate keeps NX master's: the
+    single slot on Bybit, HyroTrader, Orderly venues, Bitunix, WOO and paper, a whole stop of the
+    trader's left alone on OKX and BloFin too, a sized stop split over WOO's max lot counted as
+    one, and the 5 s wait on Bitunix, WOO and BloFin for a stop the engine puts back. BloFin
+    answers a placement with its pair's id, so the resident records and holds it as
+    `<id>__stop_loss`, the id its row has. Like the web on every frame, the resident notes those
+    stops on every round woken by rows, writer or not, so taking over mid-put-back still waits; a
+    stop shared and unshared within one round's sends is missed. No host decides openings
+    with the crate yet, so the put-back wait of one is not ported. The web's look for an answered stop no list shows
+    (`stopMayStillShow`) is a plain 30 s wait in the crate, with no orders read; the resident's
+    own hold on that side covers it (TEAL-1060).
+    Whole orders sent on the account by anyone but the resident (a client, a script, another algo)
+    are told to it before they go out, with the orders it shows then, and once answered
+    (`watch_whole_orders`, TEAL-1060), as the web's `sendTraderFullStops` does. The trader's own
+    whole stop takes the side's slot: the stop resting there is no longer the resident's, unless
+    the send is proven to have done nothing. An Auto SL stop a page sends without its tag reads as
+    the trader's here. On WOO and BloFin the engine puts the resident's whole stop back under a new
+    id beside a whole take profit; once the answer names that id, the resident keeps the row as its
+    own while the price is the same. A take profit set in the venue's app, one whose answer never
+    came, BloFin's stop put back after a take profit's cancel, or a stop already put back before the
+    note reads as the trader's, so the resident stands aside. Before the first policy arrives no
+    stop is known as the resident's, so what it is told is dropped.
+    Orderly, WOO, BloFin and Bitunix never adopt a whole stop as an older build's
+    (`NO_LEGACY_ADOPTION_VENUES`). Orderly and Bitunix add a price-based path: a slot stop owned by
+    the trigger Auto SL last kept there (`keep_own_slot_trigger_recorded`,
+    `adopt_own_legs_after_fill`), which is how the page knows its own stop after a take profit
+    rebuilds it under a new id. The resident has it off (`is_own_leg_after_fill` under
+    `AutoStopState::resident`, TEAL-871), so there a rebuilt stop reads as the trader's: the
+    resident stands aside on that whole-stop slot rather than adopting by price.
+- **Holders.** Any live socket that does not stand down makes the client the writer. A client that
+  stands down (TEAL-838) keeps the resident writing beside it; one that maintains no Auto SL and
+  sends no flag (an older mobile build) leaves nobody maintaining the account: it fails safe.
+- **Unread balance and pending sides (TEAL-1039).** Until the account's balance loads (`loaded.balance`, false
+  again after a reset even though the old balance is kept), a side whose max loss is a percentage of it
+  is not priced, frozen, placed or moved (`waits_for_balance`, NX's `waitsForBalance`); a fixed max loss or
+  one already frozen for the open trade goes on. The frame that loads the balance wakes a round. A side the
+  turn-on marked `'pending'` in `enforcedRiskAutoStopExcluded` (open then, balance unread) is left alone,
+  balance or not, until a delivery drops the mark or excludes the side, or the side is seen flat. **Only a page
+  judges it (NX #12235):** with none open since the balance loaded, that position keeps no auto stop. Both
+  show as `balanceUnread` unprotected windows. **A mark ends at flat, but only a page saves that:** the resident
+  keeps the marks it saw flat and drops them again from each delivery that still carries them, until one does
+  not or Auto SL is off. That memory goes with a box roll or an account rebuild. The new resident then forgets a mark
+  again if it sees the side flat; a trade already open on it by then reads as the marked one and is left alone
+  until a page judges it or it closes. A loaded balance of no positive, finite amount does not wait: as in NX, it is
+  a max loss of 0.
+- **Not yet.** `risk.*` events (warnings go to the journal), sizing automated openings, running
+  chases/TWAPs in the book, and the store extras the CLI reads (`currency_balances`,
+  `balance_info`, `contracts_native`): a percent max loss on a coin-margined or unified account can
+  read the wrong balance slice. Each step re-reads the store and rebuilds the book on the engine
+  thread, and every DELEGATED account runs a task that wakes every 5 s, before any policy
+  arrives too. Measured idle (1000 residents, debug build): about 0.08 ms CPU per resident per
+  minute.
 
 ## Multi-node (fe7lgm; post-cutover design, not implemented)
 
@@ -1327,7 +2188,7 @@ server by its `callMethod` name, using the same list as LOCAL
   - `fetchStpMode` (`stpControls`; private accounts);
   - `fetchLeverageForSymbol` as the engine's `fetchLeverage`. The mirror answers from its frame-fed rails first and asks only when they can't; a public account gets `null`.
 - **Unsupported on hosted.** These are visible `UnsupportedMethod` refusals, never a guessed command, and are pinned by `options_stp_writes_and_rails_max_leverage_stay_unsupported_hosted`:
-  - `fetchOptionChain`, `fetchOptionExpiries`, `fetchAccountGreeks`: options are out of scope;
+  - `fetchOptionChain`, `fetchOptionChains`, `fetchAccountGreeks`: options are out of scope;
   - `changeStpMode`: AsterDEX only, not a core venue;
   - `fetchSymbolMaxLeverage` with the `rails` source (Polymarket). The `market` source answers on the mirror.
 - HyroTrader challenge accounts use the canonical native REST origin and its
@@ -1345,7 +2206,6 @@ server by its `callMethod` name, using the same list as LOCAL
 ## Candle server
 
 Placeholder for its owner, covering binary, port, health and env.
-
 
 ## DELEGATED action frames v1
 
@@ -1373,7 +2233,7 @@ unknown. Actor-queued nuke work carries the original registration and rechecks
 its liveness, account holder and IO authority after load waits and after the
 actor's store read. A server-owned account-port adapter also rechecks that
 registration and both captured expiry bounds before every native command,
-including close legs after an awaited cancel. Nuke receipts carry the original
+including close legs after an awaited cancel (the one exception is below). Nuke receipts carry the original
 monotonic age deadline and UUID expiry through startup and actor store waits;
 neither wait resets the budget. Expiry blocks every remaining native leg and
 returns unknown with an expired message, without inventing a notSent proof.
@@ -1381,8 +2241,77 @@ Retirement fences new legs and drops stale outcomes; already handed-off work
 remains uncertain. An aborted/abandoned nuke settles unknown on
 its captured output, never another owner's registration.
 
+**Cleanup after a nuke's limit (TEAL-1034).** A nuke stops the account's chases and TWAPs
+first, and one of their orders can land, or need its cancel, after the 10 seconds. Those
+cancels go through `AccountPort::cancel_own_orders`, whose fence (`ActionGuard::check_cleanup`)
+gives 15 more seconds, but only for a cancel by order ID that only removes risk
+(`cancel_removes_risk`). Cancelling a reduce-only order, stop, take-profit or trailing stop
+does not, unless the account's complete position list shows that symbol closed; that order
+is left in place and named. Token expiry and a replaced registration still refuse
+everything, and placements, closes, amends and symbol-wide cancels keep the 10-second limit.
+Each cancel is sent at most three times, and again only when the last try provably did
+nothing (never sent, or rate limited): an unanswered or unknown one is never resent. All
+chases are settled at once, so a slow cancel does not use up another's time.
+When it ends, the nuke names each algo order it could not prove ended ("These automated
+orders may still be open: …") first in its unknown receipt, up to five, and each algo's own
+notice names its orders too. An accepted symbol cancel afterwards counts as proof, except
+where it misses unseen orders. A TWAP whose own outcome is unknown lets its chase slices'
+orders go without a write (#3355), but not once a nuke or disposal is settling those chases
+(`Chase::take_over`, TEAL-1066): an order still on its way is then cancelled when it lands.
+Disposal waits only for its 10-second deadline, so an order landing after that can stay open.
+A chase let go before the nuke stays in the book until its placement answers, so the nuke
+finds it too; an order whose cancel was already unknown is named, not cancelled again. With no
+nuke, the order that lands is named and left, but the book remembers it until it is seen to
+end (in memory only), so a later nuke cancels it once, an algos-only stop included, even though
+the notice told the trader to cancel it themselves. Disposal does not. If a reconnect drops the
+order's row without showing its end, that nuke still tries to cancel it and, when the refusal
+proves nothing, names it as possibly open. `stopAlgos` settles unknown with the same words; the legacy
+reply, whose browser goes on to cancel, carries them as `warning`, and its audit line
+records those words instead of `ok`.
+
+Hosted typed EXEC uses the same 10-second dispatch deadline. It can still
+report the venue's reply to a request handed off before expiry while the
+initiating registration and token are valid. The outcome notice and correlated
+EXEC reply describe the known effects and any skipped steps. Partial order IDs
+are retained as reconciliation evidence. Break-even warns
+of missing protection if the old stops may have been removed and the new stop
+was unsent or unconfirmed. The initiating guard follows queued commands to
+the final native send, including sequential batches and nuke cleanup cancels.
+Direct HTTP and HOW recheck the guard when the send begins. Exchange replies
+can still settle released work, and reads that settle it are never fenced. The
+typed action receipt still reports admission separately.
+
+Unmanaged venue writes keep the same guard: `Venue::http_write_command` names the
+command behind each one, so a write queued behind a session refresh (Paradex's
+JWT) or later in the same job is refused as `notSent` once that command expires.
+Shared prerequisites such as the refresh itself name no command. A venue that
+adds an unmanaged write must name its owner there. A managed write refused after
+the engine's release claim, at the handoff or by the transport's own recheck, is
+also `notSent` with its reason (`HostEvent::HttpNotSent`): the engine withdraws
+the release and settles it like a refusal before the claim, and a venue that
+recorded the release undoes that in `Venue::on_release_withdrawn`. Everything
+else stays unconfirmed and is never resent: a connection failure, a send that
+began, a timeout while a request waits in the tunnel's queue, a panic, and a
+member of a claimed mutation group, whose siblings may have been sent.
+A `notSent` error may still carry a batch's counts (Bybit names the row that
+stopped it); without an accepted order ID, an effect or an unsettled row they are
+not partial evidence (`order_frames::partial_effects`), for EXEC and typed receipts.
+An EXEC command that reaches its time limit keeps `notSent` as its own outcome only when
+its first step was the only one begun, that step's one reply proves nothing was sent, and
+no earlier request in it was answered or failed. A swarm needs that proof from every one of
+its orders. Anything else is `unknown`, always including a later step, an `@` step and a nuke
+(`safe_cex_exec` `deadline.rs`).
+
+This deadline guard is separate from a resident write's send authority (TEAL-872):
+the authority is a revocable signing lease that only venues with fenced writes
+accept, while the deadline covers every venue. A command can carry either or both
+(`AccountHandle::command_guarded`).
+
 Typed action outcomes are `applied`, `refused` with a proven `notSent`, or
 `unknown`. Multi-leg failures and errors lacking no-dispatch proof are unknown.
+An engine `rejected` error (every released leg definitively refused by the venue)
+with no partial IDs/counts, protection change or non-`notSent` element is that
+proof and settles `refused`/`notSent`, as placement intents already do (AGT-68).
 Every cancel-all leg settles through its shared completion group, including
 pre-dispatch lease, capacity and command-ID refusals. A locally unsent leg
 cannot refuse the whole action after another leg may have crossed physical IO.
@@ -1402,3 +2331,146 @@ restored job or create persistence. Client-held TWAPs retain the existing paused
 restore/explicit-resume gate; lost chases and absent schedules cannot be rebuilt.
 See [restart recovery](../../../docs/plans/callers/delegated-restart-recovery.md)
 for the wire contract, scope and measured recovery limits.
+
+### Financial references in a selected ticker table
+
+The server independently unions the requested selection with non-flat positions
+and nonterminal orders. Initial snapshot chunks retain private-first ordering
+for historical-fill handling; the union arrives before readiness. Zero contracts
+alone do not prove flatness: notional must
+also be zero. A changed live reference set publishes a complete public catalogue and
+ticker baseline before the private rows, retains the old/new union until those
+rows pass, then emits the reduced baseline. This also covers private-only updates
+while the public timer is waiting. Catalogue publication avoids references to a
+public catalogue still queued by pacing. Such structural changes are infrequent;
+ordinary quantity changes retain existing pacing. Legacy full-table bytes pass
+unchanged. All private section payloads/string references and their relative order
+remain original, and each frame's `STATUS` stays beside its positions table after
+the union; source ticker observations are remapped, never replaced with a
+receipt timestamp. Unreadable financial state uses the existing resnapshot path
+instead of guessing which ticker rows can be removed. No wire or input limit changes.
+
+### Algo Live Activity reads (TEAL-322)
+
+The same `/proof/live-activity/position` route accepts `kind: "algo"`, `jobId`
+and `algoType` (`twap`, `chaser`, `exec`). It resolves one unambiguous hosted
+account label under the user and venue, including COSIGNED accounts. Reads
+return `{status:"algo",algo:{jobId,algoType,symbol,side,status,target,filled,
+averagePrice,endsAt,updatedAt}}` or `unavailable`; they never restore or run a job.
+The account actor retains bounded recent job snapshots for the gateway after
+completion. TWAP/chaser progress uses measured fills; submitted slices do not count.
+Every EXEC instead reports `completedSteps`, `totalSteps`, `currentStepSymbol`
+and `currentStepSide`, including parallel, zero-step and non-order commands.
+The registration symbol stays `EXEC` while the current command's market changes.
+Expired action fences end the activity through a read-only observation; they
+never resume a command or weaken the trading fence.
+Unknown fills/prices are null. `algo:activity` broadcasts the same snapshots to
+connected clients; `algo:orders` associates acknowledged TWAP slice identities.
+
+Only a completion event reports `completed`, `stopped` or `failed`, and no later
+snapshot replaces those. Terminal `unknown` (with null `endsAt`) marks a TWAP
+halted by a typed `twap:outcome`, which no later snapshot revives; a running job
+missing from the account's complete chaser/TWAP lists, which may run again if a
+restore lists it; a chase whose `isStopped` is set while its cancel settles; and
+any non-terminal row when its algo host stops, whether by dispose, feed end or
+router fence. Once the host stops, later progress or listings cannot make a row
+live again; completions emitted while it settles still refine them.
+
+Each job's order journal is bounded: at most 64 unmeasured owned ids and 1024
+held (measured) orders. Overflow drops the id and withholds `averagePrice`, leaving
+measured fills as a lower bound. A held order retires into cumulative totals once
+the venue closes it, or once it has left both the book and its job's current ids. The
+last 256 retired ids are remembered so a re-listed one is never counted twice.
+A filled order that ends before its executions arrive waits, up to 64 per job,
+for them to price it; overflow folds the oldest in unpriced. The account keeps
+at most 8192 executions from every batch, rejoins included: unmatched ones are
+evicted first, and tracked evidence over half that budget is dropped and marks
+its jobs incomplete. A completion confirming the measured quantity keeps its average.
+
+Hosted activity observers and snapshot-only chaser/TWAP events compile only for native targets. Browser WASM retains its existing algo execution and app-owned LOCAL activity updates.
+
+### Owner algo observations (TEAL-340)
+
+`POST /proof/live-activity/algos {userId}` uses the same Access verifier and
+returns `{status:"algos",accounts,observedAt,ownerEpoch}` or `unavailable`, with
+`Cache-Control: no-store`. It observes only existing private DELEGATED accounts
+under the complete owner ID. It never joins, restores, holds, parks or renews
+retention, and never dispatches a trading command.
+
+Each account result has its canonical `accountId`, `exchange`, display
+`accountName`, up to two `algos` in Unicode scalar job-ID order and its full active `total`.
+Rows carry job/type/market/side/status, nullable measured fills and average,
+target and market-step display precision; EXEC additionally carries measured
+step progress. Precision preserves the shortest decimal step exactly (up to
+twelve digits); relative floating-point tolerances never drop display digits.
+Idle TWAPs never started and terminal rows are omitted. A late
+EXEC progress event cannot revive a terminal row. Quiet active rows are retained;
+evicting any active snapshot makes complete membership unavailable.
+
+All host observations are queued together under one one-second deadline. Each
+host reads its current chaser/TWAP membership and its event-owned EXEC snapshots,
+without publishing or extending account lifetime. Account membership and every
+candidate's signing generation must remain unchanged across the observation,
+including COSIGNED candidates that could become DELEGATED. Router lease fencing
+or a lease revision change refuses the result. `observedAt` is the request's
+initial wall-clock millisecond timestamp; price reads cannot renew it.
+
+At most 64 owner accounts and 64 KiB of encoded response are allowed. Any failed
+host, invalid active row, missing market precision, poisoned lock, changed
+membership/mode/lease or timeout answers `unavailable`, never a partial empty
+list. `ownerEpoch` is the observed router lease epoch, nullable when none exists;
+it is source metadata and grants no authority. The NX router companion must
+reconcile every possible owner, validate this explicit shape, and deduplicate
+canonical accounts by source epoch without guessing between conflicting copies.
+This is the engine prerequisite for the single price activity's bounded algo
+rows; the legacy per-job proof route remains available during native migration.
+
+## Resident movement guards (TEAL-659 prerequisite)
+
+The per-user drain start additionally accepts optional boolean
+`protectResidents` (default false). With it true, an unexpired retained DELEGATED
+provider refuses the start with HTTP 409
+`{released:false,reason:"delegated-resident"}` before latch creation or conversion.
+A live or reserved socket returns HTTP 409 with reason `live-socket`. A
+protected latch also rejects new socket reservations while it waits on jobs.
+The last socket remains counted until teardown finishes publishing retention.
+
+The idle-release proof additionally accepts optional `purpose`, either
+`"return-home"` or `"recovery"` (the default). Return-home requests apply the same
+resident guard; recovery requests keep the current release rules. Unknown purposes
+refuse parsing. A proof retry must use the original request ID and purpose.
+Reusing an active request ID with a different purpose returns `request-spent`.
+Both checks hold `User::state` through the registry/holder read and
+latch decision. Refusal does not revoke a provider, stop a job or change a latch.
+`/proof/user-drain` and the existing lease/release authorities are unchanged.
+
+The guards add no export path or transfer capability advertisement. Planned-roll
+resident migration still requires the reviewed box-to-box protocol and router
+coordinator; these prerequisites alone do not make a resident survive a restart.
+
+### Create-only rebalance starts (TEAL-818)
+
+The local admin inventory advertises `rebalanceStartV1: true` and `bootId`.
+Each candidate without a drain returns a `rebalanceStartToken`. The token
+proves only that no latch has existed for that user since it was minted: every
+latch creation (operator, protected, idle release or rebalance) clears it, and a
+later inventory mints a new one. Users absent from the inventory have none. For this path, callers persist the selected
+mode, cap and `rebalanceAttempt: {bootId, startToken, attemptId}` before posting
+to `/admin/user-drain/start`. The attempt ID is caller generated. Use the same
+request on an uncertain response. Only omission of `rebalanceAttempt` selects
+the legacy start. An explicit null or malformed attempt returns HTTP 400.
+
+Under the user admission lock, the start consumes the inventory token and
+creates a latch. A matching attempt replays the same latch with its current
+status. A different latch returns HTTP 409 `already-draining`, including an
+idle release latch. The original requested cap and protection mode are bound to the attempt.
+A retry with different values returns `attempt-mismatch`, even if a legacy
+operator request has strengthened the latch's effective protection. A token the box no longer holds
+(consumed, cleared by another latch, or never issued) returns
+`stale-start-token` if no latch can be replayed. A protected start refused with
+`delegated-resident` or `live-socket` installs no latch and spends the token
+under the user lock. Any delayed or retried start with that token is stale.
+The admin inventory advertises `rebalanceRefusalSpendsToken:true` for callers
+that require this behavior before sending protected starts. A different boot returns
+`source-restarted`. Losing the original latch or source incarnation requires
+reconciling the pending move before starting a new attempt.

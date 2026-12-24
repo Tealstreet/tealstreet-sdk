@@ -173,6 +173,142 @@ async fn hyperliquid_signer_not_read_wallet() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
+async fn reconnect_after_retirement(disposed_before_close: bool) {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mock = MockVenue::for_hyperliquid(address(8), scalar(7));
+            let observed = mock.observed.clone();
+            let registry = crate::accounts::testing::e2e_registry("alice", mock);
+            assert_eq!(registry.resume_grace, Duration::from_secs(60));
+            let (mut first, mut first_sent) = user_session(registry.clone(), "alice");
+            let mut verified = first.take_verified();
+            first.init(init("hyperliquid")).await.unwrap();
+            let request = challenge(&mut first_sent).await;
+            first.handle(&response(&request, 7)).await.unwrap();
+            let completed = verified.recv().await.unwrap();
+            first.verification_completed(completed).await.unwrap();
+            let original = first.joined["acct"].account.clone();
+            let (resume_id, proof) = (first.resume_id.clone(), first.resume_proof.clone());
+            assert!(registry.holds(&original, first.socket));
+
+            tokio::time::pause();
+            if disposed_before_close {
+                // Fatal signing can retire an actor before its socket processes close.
+                registry.dispose(&original, Disposal::SignerFailures);
+                assert!(!registry.holds(&original, first.socket));
+            }
+            first.close();
+            // Poll the parking task before advancing its unchanged 60-second timer.
+            tokio::task::yield_now().await;
+            if disposed_before_close {
+                tokio::time::advance(Duration::from_secs(1)).await;
+            } else {
+                tokio::time::advance(Duration::from_secs(59)).await;
+                assert_eq!(registry.account_count(), 1, "kept during the resume window");
+                assert!(original.handle.disposal_cause().is_none());
+                tokio::time::advance(Duration::from_secs(2)).await;
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(registry.account_count(), 0, "retired registry entry");
+            assert!(original.handle.disposal_cause().is_some());
+            tokio::time::resume();
+
+            // Native actors run on a separate runtime: await their actual stop too.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while original.handle.read(|_| ()).await.is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("expired actor stops without a browser");
+            assert!(matches!(
+                original.handle.join(registry.next_id(), true).await,
+                Err("account stopped")
+            ));
+
+            let (mut reconnect, mut sent) = user_session(registry.clone(), "alice");
+            reconnect.identity.resume_from = Some(resume_id);
+            reconnect.open().await;
+            reconnect.present_resume_proof(&proof).await;
+            let session: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
+            assert_eq!(session["t"], "session");
+            assert_eq!(session["d"]["resumed"], false);
+            assert!(
+                reconnect.joined.is_empty(),
+                "retired actors cannot be resumed"
+            );
+            let mut verified = reconnect.take_verified();
+            reconnect.init(init("hyperliquid")).await.unwrap();
+            let request = challenge(&mut sent).await;
+            reconnect.handle(&response(&request, 7)).await.unwrap();
+            let completed = verified.recv().await.unwrap();
+            reconnect.verification_completed(completed).await.unwrap();
+            let fresh = reconnect.joined.get("acct").expect("fresh actor joins");
+            assert!(!Arc::ptr_eq(&fresh.account, &original));
+            assert!(fresh.account.handle.disposal_cause().is_none());
+            assert!(registry.holds(&fresh.account, reconnect.socket));
+            assert_eq!(registry.account_count(), 1);
+            while let Ok(frame) = sent.try_recv() {
+                assert!(!frame.contains("account stopped"), "{frame}");
+            }
+            assert!(observed.lock().unwrap().writes.is_empty());
+            reconnect.identity.resumable = false;
+            reconnect.close();
+        })
+        .await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cosigned_hyperliquid_reconnect_after_resume_expiry_builds_a_fresh_account() {
+    reconnect_after_retirement(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cosigned_hyperliquid_reconnect_after_disposal_races_close_builds_a_fresh_account() {
+    reconnect_after_retirement(true).await;
+}
+
+/// TEAL-965: a fresh resident asks the device for its address while it is still being
+/// built; that request must reach the joining socket, not be dropped with the label's
+/// retired output generation and time out 15 s later with no private subscriptions.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cosigned_hyperliquid_fresh_resident_delivers_its_first_sign_request() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mock = MockVenue::for_hyperliquid(address(8), scalar(7));
+            let registry = crate::accounts::testing::e2e_registry("alice", mock);
+            let (mut session, mut sent) = user_session(registry.clone(), "alice");
+            let mut verified = session.take_verified();
+            session.init(init("hyperliquid")).await.unwrap();
+            let request = challenge(&mut sent).await;
+            session.handle(&response(&request, 7)).await.unwrap();
+            let completed = verified.recv().await.unwrap();
+            session.verification_completed(completed).await.unwrap();
+            assert!(session.joined.contains_key("acct"), "fresh resident joins");
+            let ws_auth = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let frame: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
+                    if frame["t"] == "sign-req" && frame["d"]["type"] == "ws-auth" {
+                        break frame;
+                    }
+                }
+            })
+            .await
+            .expect("the resident's first device sign request reaches the socket");
+            assert_eq!(
+                ws_auth["d"]["wsAuth"]["outputFormat"],
+                "hyperliquid-address"
+            );
+            session.identity.resumable = false;
+            session.close();
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn hyperliquid_replay_and_foreign_socket() {
     tokio::task::LocalSet::new()

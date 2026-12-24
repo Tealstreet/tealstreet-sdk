@@ -44,7 +44,16 @@ const positionsBody = (size: string) =>
     retCode: 0,
     retMsg: 'OK',
     result: {
-      list: [{ ...LONG_ROW, side: size === '0' ? '' : 'Buy', size, updatedTime: `${Date.now()}` }],
+      list: [
+        {
+          ...LONG_ROW,
+          // Bybit zeroes a closed row's value with its size, as in the generated tape.
+          ...(size === '0' && { side: '', avgPrice: '0', positionValue: '0', unrealisedPnl: '0' }),
+          ...(size !== '0' && { side: 'Buy' }),
+          size,
+          updatedTime: `${Date.now()}`,
+        },
+      ],
       nextPageCursor: '',
       category: 'linear',
     },

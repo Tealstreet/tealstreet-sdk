@@ -1,10 +1,11 @@
+// Rule 5: update display pins only; typed refusal, ownership and no-send assertions stay intact.
 import type { ExchangeName, ExchangeOptions, RemoteSigner } from '../../types';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { exchangeMetadata } from '../../exchangeMetadata';
 import { exchangeRegistry } from '../../exchanges/registry';
-import { assertBetaAccount } from '../../exchanges/rust/betaVenues';
+import { assertBetaAccount, remoteSignerPending } from '../../exchanges/rust/betaVenues';
 import { deriveRemoteSigningPolicy } from '../../exchanges/rust/construction';
 import { runsOnRustEngine, RUST_VENUES, RustEngineExchange } from '../../exchanges/rust/rust.exchange';
 import { createExchange } from '../../index';
@@ -34,14 +35,19 @@ describe('Rust-only hosted account selection', () => {
   it('constructs only declared delegated providers, otherwise refuses before I/O', async () => {
     vi.spyOn(virtualClock, 'start').mockResolvedValue(undefined as never);
     for (const name of RUST_VENUES) {
-      const options = hosted({ passphrase: 'hosted-passphrase' });
-      if (deriveRemoteSigningPolicy(name)?.enabled === true) {
+      // Derive is private only with its owner wallet (the Application ID).
+      const options = hosted({
+        passphrase: 'hosted-passphrase',
+        ...(name === 'derive' && { applicationId: '0x2222222222222222222222222222222222222222' }),
+      });
+      // A family whose remote-signer adapter cannot sign yet (Derive, TEAL-492) is refused too.
+      if (deriveRemoteSigningPolicy(name)?.enabled === true && !remoteSignerPending(name)) {
         const exchange = await createExchange(name, options);
         expect(exchange).toBeInstanceOf(RustEngineExchange);
         exchange.dispose();
       } else {
         expect(() => assertBetaAccount(name, options)).toThrow(
-          `${exchangeMetadata[name].prettyName} isn't available on the Hosted Server yet; turn Hosted Server off to trade it with your API key in this browser`,
+          `${exchangeMetadata[name].prettyName} isn’t available for server trading yet. Use browser trading for this exchange.`,
         );
         await expect(createExchange(name, options)).rejects.toMatchObject({ kind: 'unsupported', outcome: 'notSent' });
       }

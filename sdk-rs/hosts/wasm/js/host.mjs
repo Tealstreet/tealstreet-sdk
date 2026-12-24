@@ -3,10 +3,14 @@ export { historyFailureOf } from './history-failure.mjs';
 import { bingxWriteShapeFromError } from './bingx-write-shape.mjs';
 export { bingxWriteShapeOf, bingxWriteShapeFromError } from './bingx-write-shape.mjs';
 import { historyDecodeOf } from './history-decode.mjs';
+import { amendTargetOf } from './amend-target.mjs';
+export { amendTargetOf } from './amend-target.mjs';
 export { historyDecodeOf } from './history-decode.mjs';
-import { ManagedHttp, prepareFetch } from './managed-http.mjs';
+import { commandTimeoutEvidenceOf } from './command-timeout-evidence.mjs';
+export { commandTimeoutEvidenceOf, commandTimeoutEvidenceFromError } from './command-timeout-evidence.mjs';
+import { ENGINE_CANCEL_REASON, ManagedHttp, prepareFetch } from './managed-http.mjs';
 import { transportFailureMessage } from './request-failure.mjs';
-export { HttpPreparationError } from './managed-http.mjs';
+export { ENGINE_CANCEL_REASON, HttpPreparationError } from './managed-http.mjs';
 
 function signingNonce(value) {
   if (typeof value !== 'string' || value.length < 1 || value.length > 20
@@ -141,7 +145,7 @@ const commandTimeout = (value) => {
   }
   return value;
 };
-const WRITE_COMMANDS = new Set(['placeOrders', 'cancelOrders', 'cancelOrdersWithSymbols', 'amendOrder',
+const WRITE_COMMANDS = new Set(['placeOrders', 'cancelOrders', 'cancelOrdersWithSymbols', 'cancelVisibleOrder', 'amendOrder',
   'amendOrderWithSymbol', 'cancelSymbolOrders', 'setLeverage', 'setMarginType', 'setPositionMode', 'setStpMode',
   'setAccountTier', 'scheduleCancel']);
 export const writeCommandOf = (value) => typeof value === 'string' && WRITE_COMMANDS.has(value) ? value : undefined;
@@ -155,6 +159,55 @@ class CommandProgressCallbackError extends Error {
 class AccountAuthCallbackError extends Error {
   constructor(cause) { super('Account authentication callback failed', { cause }); }
 }
+// A host-wide observer (event, log, deactivate, startup) that throws on a host-owned
+// entry (engine timer, response delivery) would otherwise drop the batch's `done` and
+// strand a settled write until its caller deadline (TEALSTREET-NEXT-F87).
+class HostObserverCallbackError extends Error {
+  constructor(cause, handler, code) {
+    const diagnostic = observerFailureDiagnostic(cause, handler, code);
+    super(`Engine observer callback failed: ${diagnostic.handler}${diagnostic.eventCode ? ` ${diagnostic.eventCode}` : ''} threw ${diagnostic.errorName} at ${diagnostic.frame}`, { cause });
+    this.diagnostic = diagnostic;
+  }
+}
+// Names the failing listener from closed parts only: never the error's message or payload.
+// A frame is a real stack line (V8 `    at fn (url:l:c)`, Gecko `fn@url:l:c`) reduced to
+// the function name and the location's origin and path; anything else is no frame.
+// The name starts at a non-space so whitespace runs cannot backtrack quadratically.
+const V8_FRAME = /^\s+at\s+(?:(\S.{0,119}?)\s+\()?(\S+):(\d{1,7}):(\d{1,7})\)?\s*$/;
+const GECKO_FRAME = /^([^\s@]{0,120})@(\S+):(\d{1,7}):(\d{1,7})$/;
+const stackFrameOf = (stack) => {
+  for (const text of stack.slice(0, 8192).split('\n', 64)) {
+    const match = V8_FRAME.exec(text) ?? GECKO_FRAME.exec(text);
+    if (!match) continue;
+    let location;
+    try {
+      const url = new URL(match[2]);
+      const { protocol } = url;
+      if (protocol === 'http:' || protocol === 'https:') location = `${url.origin}${url.pathname}`;
+      else if (protocol === 'file:' || protocol.endsWith('-extension:')) location = `${protocol}//${url.host}${url.pathname}`;
+      else if (protocol === 'blob:') location = `blob:${url.origin}`;
+      else location = protocol; // data: and other schemes carry their payload in the path.
+    } catch { if (match[2] === '<anonymous>') location = match[2]; }
+    if (!location) continue;
+    const fn = /^[\w$.<>[\] ]{1,120}$/.test(match[1] ?? '') ? `${match[1]} ` : '';
+    return `${fn}(${location}:${match[3]}:${match[4]})`.replace(/[^\x20-\x7e]/g, '').slice(0, 240);
+  }
+  return 'no frame';
+};
+/** The closed `host.observer_failed` record `onHostDiagnostic` receives. */
+const observerFailureDiagnostic = (cause, handler, code) => {
+  let errorName = 'unknown', frame = 'no frame';
+  try {
+    // Each property is read once: a getter cannot pass the check and then return other text.
+    const causeName = cause?.name;
+    if (typeof causeName === 'string' && /^[A-Za-z_$][\w$]{0,63}$/.test(causeName)) errorName = causeName;
+    else if (cause === null || typeof cause !== 'object') errorName = typeof cause;
+    const stack = cause?.stack;
+    if (typeof stack === 'string') frame = stackFrameOf(stack);
+  } catch { /* A hostile error still gets a closed summary. */ }
+  const eventCode = typeof code === 'string' && /^[a-z0-9_.]{1,64}$/i.test(code) ? code : null;
+  return Object.freeze({ code: 'host.observer_failed', handler, eventCode, errorName, frame });
+};
 let nextReceiptSession = 0;
 
 const entropyFailure = (message) => new ExchangeError(message, { kind: 'invalidInput' });
@@ -218,7 +271,7 @@ function interruptedCommand(error, command, interrupted) {
   error.command = command.op;
   if (interrupted && WRITE_COMMANDS.has(command.op)) {
     error.outcome = 'unknown';
-    error.message += '; command outcome is unknown. Reconcile before retrying';
+    error.message += '. This action wasn’t confirmed. Check your open orders before trying again.';
   }
   if (command.clientOrderId !== undefined) error.clientOrderId = command.clientOrderId;
   if (command.clientOrderIds?.length) error.clientOrderIds = command.clientOrderIds;
@@ -266,6 +319,8 @@ function writePlanErrorOf(value, active, depth) {
     if (historyDecode) error.historyDecode = historyDecode;
     const bingxWriteShape = bingxWriteShapeFromError(value);
     if (bingxWriteShape) error.bingxWriteShape = bingxWriteShape;
+    const amendTarget = amendTargetOf(value.amendTarget);
+    if (amendTarget) error.amendTarget = amendTarget;
     const builder = builderAuthorizationOf(value.builderAuthorization);
     if (builder) error.builderAuthorization = builder;
     if (Number.isFinite(value.retryAfterMs) && value.retryAfterMs >= 0) error.retryAfterMs = value.retryAfterMs;
@@ -286,6 +341,8 @@ function writePlanErrorOf(value, active, depth) {
 }
 
 const APPLIED_EFFECTS = new Set(['cancel', 'amend', 'tradingStop', 'settings', 'deferredChild', 'positionTrigger']);
+// `write_plan::LegRole` (AGT-214): display data, so an unrecognised role drops only itself.
+const LEG_ROLES = new Set(['entry', 'takeProfit', 'stopLoss', 'other']);
 
 function parseWritePlanElements(value, active, depth) {
   if (!Array.isArray(value) || active.has(value) || depth > 32) return undefined;
@@ -297,6 +354,7 @@ function parseWritePlanElements(value, active, depth) {
         || (row.clientOrderId !== undefined && typeof row.clientOrderId !== 'string')) return undefined;
       const element = { index: row.index };
       if (row.clientOrderId !== undefined) element.clientOrderId = row.clientOrderId;
+      if (LEG_ROLES.has(row.role)) element.role = row.role;
       if (row.status === 'placed') {
         if (!Array.isArray(row.orderIds) || !row.orderIds.length
           || !Array.from(row.orderIds).every((id) => typeof id === 'string' && id.length > 0)) return undefined;
@@ -337,6 +395,8 @@ export class ExchangeError extends Error {
     if (historyDecode) this.historyDecode = historyDecode;
     const bingxWriteShape = bingxWriteShapeFromError(detail);
     if (bingxWriteShape) this.bingxWriteShape = bingxWriteShape;
+    const amendTarget = amendTargetOf(detail.amendTarget);
+    if (amendTarget) this.amendTarget = amendTarget;
     const venueCode = text(detail.venueCode);
     if (venueCode) this.venueCode = venueCode;
     const venueMessage = text(detail.venueMessage);
@@ -358,19 +418,40 @@ export class ExchangeError extends Error {
   }
 }
 
+/** The engine's request-deadline text: bare on wasm, with its diagnostic suffix natively. */
+const isRequestTimeout = (message) => typeof message === 'string' && /^Request timed out(?: \(|$)/.test(message);
+/** `transportFailureMessage`'s closed text: the request never got a venue answer. */
+// Only causes where the request never got an answer. A response that failed to decode, a
+// tunnel-reported error, an unclassified throw, or a cancelled/disposed request stays an error.
+const isUnansweredTransportFailure = (message) =>
+  typeof message === 'string' && /^HTTP transport request failed \(cause: (?:disconnect|direct-fetch|timeout)\)$/.test(message);
+/** A soft-shape read's transient failure kind, if it was one: the request was never answered. */
+const transientReadKind = (message) =>
+  isRequestTimeout(message) ? 'timeout' : isUnansweredTransportFailure(message) ? 'network' : undefined;
+/** Fetch/refresh ops only read; any other op (orders, cancels, settings, algos) keeps its failure unclassified. */
+const isReadCommand = (op) => typeof op === 'string' && /^(?:fetch|refresh)[A-Z]/.test(op) && !writeCommandOf(op);
+/** An unclassified read failure that was never answered gets the worker path's kind (EQV/EQZ); a typed kind stands. */
+const classifyUnansweredRead = (error, op) => {
+  const kind = error.kind === undefined && isReadCommand(op) ? transientReadKind(error.message) : undefined;
+  if (kind) error.kind = kind;
+};
+
 export class CommandTimeoutError extends Error {
-  constructor(timeoutMs, command) {
-    super(`Engine command timed out after ${timeoutMs} ms`);
+  constructor(timeoutMs, command, evidence) {
+    super(`This action timed out after ${timeoutMs} ms`);
     this.name = 'CommandTimeoutError';
     this.code = 'COMMAND_TIMEOUT';
     this.timeoutMs = timeoutMs;
     interruptedCommand(this, command, true);
+    // Diagnostic only: the outcome above stays as interruptedCommand set it.
+    const timeoutEvidence = commandTimeoutEvidenceOf(evidence);
+    if (timeoutEvidence) this.timeoutEvidence = timeoutEvidence;
   }
 }
 
 export class CommandDeadlineError extends Error {
   constructor(cause, command) {
-    super('Unable to establish engine command deadline', { cause });
+    super('This action’s time limit couldn’t be set', { cause });
     this.name = 'CommandDeadlineError';
     this.code = 'COMMAND_DEADLINE_FAILED';
     interruptedCommand(this, command, true);
@@ -379,7 +460,7 @@ export class CommandDeadlineError extends Error {
 
 export class CommandProtocolError extends Error {
   constructor(cause, command) {
-    super('Invalid exchange engine command response', { cause });
+    super('The account reply couldn’t be read', { cause });
     this.name = 'CommandProtocolError';
     this.code = 'ENGINE_PROTOCOL_ERROR';
     interruptedCommand(this, command, true);
@@ -388,7 +469,7 @@ export class CommandProtocolError extends Error {
 
 export class EngineDisposedError extends Error {
   constructor(command, interrupted = false) {
-    super('engine disposed');
+    super('The account was closed');
     this.name = 'EngineDisposedError';
     this.code = 'ENGINE_DISPOSED';
     interruptedCommand(this, command, interrupted);
@@ -398,7 +479,7 @@ export class EngineDisposedError extends Error {
 /** A trapped engine cannot be reused. An interrupted write may already exist at the venue. */
 export class EngineDeadError extends Error {
   constructor(cause, command) {
-    super('Exchange engine stopped unexpectedly', { cause });
+    super('Trading was interrupted for this account', { cause });
     this.name = 'EngineDeadError';
     this.code = 'ENGINE_DEAD';
     // A trap (a Rust panic) is the engine's own fault, never a venue answer.
@@ -407,7 +488,7 @@ export class EngineDeadError extends Error {
       this.command = command.op;
       if (WRITE_COMMANDS.has(command.op)) {
         this.outcome = 'unknown';
-        this.message = 'Exchange engine stopped; command outcome is unknown. Reconcile before retrying';
+        this.message = 'Trading was interrupted before this action was confirmed. Check your open orders before trying again.';
       }
       if (command.clientOrderId !== undefined) this.clientOrderId = command.clientOrderId;
       if (command.clientOrderIds?.length) this.clientOrderIds = command.clientOrderIds;
@@ -415,6 +496,15 @@ export class EngineDeadError extends Error {
     }
   }
 }
+
+// Rust-returned errors are thrown by the glue after the borrow is released. Any
+// other throw unwound through wasm frames with the `&mut self` borrow still held,
+// so every later entry would fail wasm-bindgen's guard; retire the engine instead.
+const BORROW_GUARD = /^(recursive use of an object detected|attempted to take ownership of Rust value while it was borrowed|null pointer passed to rust)/;
+const engineUnusable = (error) => !(error instanceof Error)
+  || (typeof WebAssembly !== 'undefined' && error instanceof WebAssembly.RuntimeError)
+  || error instanceof RangeError || error.name === 'InternalError'
+  || BORROW_GUARD.test(error.message);
 
 export class EngineHost {
   constructor(engine, transport, handlers = {}, options = {}) {
@@ -476,6 +566,9 @@ export class EngineHost {
     this.receiptSession = undefined;
     this.disposed = false;
     this.started = false;
+    this.backgroundAdmission = new AbortController();
+    this.backgroundSlots = new Map();
+    this.backgroundRequests = new Map();
     this.deadError = undefined;
     this.wsEncoder = undefined;
     this.wsScratch = undefined;
@@ -491,6 +584,8 @@ export class EngineHost {
     this.assertHttpHandoffIdle();
     if (this.disposed || this.started) return;
     this.started = true;
+    if (typeof this.transport.backgroundReadAdmission === 'function' && typeof this.engine.backgroundReadAdmission === 'function')
+      this.run(this.invoke(this.engine.backgroundReadAdmission, 0, 0, this.transport.now()));
     this.run(this.invoke(this.engine.start, this.transport.now()));
   }
 
@@ -498,7 +593,11 @@ export class EngineHost {
   syncHostTime(utc, now = this.transport.now()) {
     if (typeof this.engine.syncHostTime !== 'function')
       throw new Error('Engine does not support separate protocol time');
-    if (!this.invoke(this.engine.syncHostTime, now, utc))
+    // A clock sync is advisory: a disposed host, or one whose algo owner moved to a
+    // replacement worker, ignores it rather than dying here (TEALSTREET-NEXT-DYX/DYY).
+    if (this.disposed || !this.observeAlgoOwner()) return;
+    // `invoke` yields undefined when the host itself failed; only `false` is a refusal.
+    if (this.invoke(this.engine.syncHostTime, now, utc) === false)
       throw new Error('Engine refused host protocol time');
   }
 
@@ -584,9 +683,7 @@ export class EngineHost {
       return result;
     } catch (error) {
       // Do not inspect Rust state after a trap: its mutable borrow may be held.
-      const fatal = (typeof WebAssembly !== 'undefined' && error instanceof WebAssembly.RuntimeError)
-        || error instanceof RangeError;
-      if (!fatal) throw error;
+      if (!engineUnusable(error)) throw error;
       this.failEngine(error);
     }
   }
@@ -636,7 +733,9 @@ export class EngineHost {
     if (reply !== undefined && assertCurrent) this.commandAdmissions.set(reply, assertCurrent);
     const promise = reply === undefined
       ? Promise.resolve()
-      : new Promise((resolve, reject) => this.commands.set(reply, { resolve, reject, identity, onEvent, onStage }));
+      : new Promise((resolve, reject) => this.commands.set(reply, { resolve, reject, identity, onEvent, onStage,
+        // Timed commands only: they already carry stage attribution (TEALSTREET-NEXT-ES4).
+        ...(onStage ? { evidence: { stage: 'accepted', ownedSent: false, unattributedSend: false, socketSend: false } } : {}) }));
     try {
       const startedAt = this.transport.now();
       // Reply commands carry the caller's effective wait; the engine bounds
@@ -656,7 +755,7 @@ export class EngineHost {
           const notify = () => {
             if (this.deferHttpNotification(notify)) return;
             const current = this.commands.get(reply);
-            if (current) this.settleCommand(reply, new CommandTimeoutError(timeoutMs, current.identity), true);
+            if (current) this.settleCommand(reply, new CommandTimeoutError(timeoutMs, current.identity, current.evidence), true);
           };
           const timer = clock.setTimeout(notify, Math.max(0, timeoutMs - (this.transport.now() - startedAt)));
           pending.clearDeadline = () => clock.clearTimeout(timer);
@@ -690,6 +789,35 @@ export class EngineHost {
     const onStage = command === undefined ? undefined : this.commands.get(command)?.onStage;
     if (!onStage) return;
     try { onStage(name); } catch { /* Timing is diagnostic only. */ }
+  }
+
+  /** Whether any pending command keeps timeout evidence (it is timed). */
+  timeoutEvidencePending() {
+    for (const pending of this.commands.values()) if (pending.evidence) return true;
+    return false;
+  }
+
+  /**
+   * Records a physical send on every pending timed command's timeout evidence:
+   * `owner` (the command that owns the request, if any) owns an HTTP send; one
+   * no command owns is unattributed. Socket sends carry no owner at all.
+   */
+  noteSend(kind, owner) {
+    for (const [id, pending] of this.commands) {
+      const evidence = pending.evidence;
+      if (!evidence) continue;
+      if (kind === 'socket') evidence.socketSend = true;
+      else if (id === owner) {
+        evidence.ownedSent = true;
+        if (evidence.stage === 'accepted') evidence.stage = 'sent';
+      } else if (owner === undefined) evidence.unattributedSend = true;
+    }
+  }
+
+  /** A response arrived for a request `owner` owns. */
+  noteResponse(owner) {
+    const evidence = owner === undefined ? undefined : this.commands.get(owner)?.evidence;
+    if (evidence) evidence.stage = 'response';
   }
 
   /** Records that the running timed command owns `key` (a sign, request or preparation). */
@@ -767,6 +895,31 @@ export class EngineHost {
     this.invoke(this.engine.setSourceClockOffset, Number.isFinite(offsetMs) ? offsetMs : undefined);
   }
 
+  /** Venue state to keep for `scope` (the host's account key) across an engine
+   * restart, as bytes; `undefined` when the venue keeps none or the engine is gone. */
+  exportRestartState(scope) {
+    this.assertHttpHandoffIdle();
+    if (this.disposed || typeof this.engine.exportRestartState !== 'function') return undefined;
+    return this.invoke(this.engine.exportRestartState, scope) ?? undefined;
+  }
+
+  /** `{ step, minimum, contracts }` for each of `slices` orders of `symbol` now, in order units, as a
+   * TWAP start is gated on it; `contracts` when those units are contracts rather than coin; `undefined` for an unknown market, a disposed engine or an older build. */
+  sliceMinimum(symbol, { market = true, reduceOnly = false, slices = 1 } = {}) {
+    if (this.disposed || typeof this.engine.sliceMinimum !== 'function') return undefined;
+    const rules = this.invoke(this.engine.sliceMinimum, symbol, market, reduceOnly, slices);
+    return rules ? { step: rules[0], minimum: rules[1], contracts: rules[2] === 1 } : undefined;
+  }
+
+  /** Restore what an earlier engine for the same `scope` exported. `false`, applying
+   * nothing, for another account's record, an unreadable one, or an older build. */
+  restoreRestartState(scope, record) {
+    this.assertHttpHandoffIdle();
+    if (this.disposed || typeof this.engine.restoreRestartState !== 'function') return false;
+    const bytes = record instanceof Uint8Array ? record : new Uint8Array(record);
+    return this.invoke(this.engine.restoreRestartState, scope, bytes) === true;
+  }
+
   /** The whole current state as one frame (an ArrayBuffer), for a consumer
    * that starts late or skipped frames; later flushes apply on top of it. */
   snapshot() {
@@ -800,7 +953,7 @@ export class EngineHost {
   /** Engine health counters; see `Health` in sdk-rs/engine/src/log.rs. */
   health() {
     this.assertHttpHandoffIdle();
-    if (this.disposed) throw new Error('engine disposed');
+    if (this.disposed) throw new Error('The account was closed');
     const json = this.engine.health?.();
     return json ? JSON.parse(json) : undefined;
   }
@@ -842,6 +995,12 @@ export class EngineHost {
     return closed;
   }
 
+  reconnectRouteReads() {
+    this.assertHttpHandoffIdle();
+    if (!this.disposed && typeof this.engine.reconnectRoutes === 'function')
+      this.run(this.invoke(this.engine.reconnectRoutes, this.transport.now()));
+  }
+
   redialWaitingSockets() {
     this.assertHttpHandoffIdle();
     if (!this.disposed) void this.command({ op: 'networkRestored' });
@@ -879,14 +1038,14 @@ export class EngineHost {
     if (isOwnerCurrent !== undefined && typeof isOwnerCurrent !== 'function')
       throw new TypeError('Algo owner check must be a function');
     if (typeof this.engine.algoStart !== 'function')
-      throw new ExchangeError('This engine has no algos', { kind: 'unsupported', outcome: 'notSent' });
+      throw new ExchangeError('Automated orders aren’t available for this account', { kind: 'unsupported', outcome: 'notSent' });
     this.algoOwnerCurrent = isOwnerCurrent;
     if (twapOwner !== undefined) {
       const bound = twapOwner && typeof twapOwner.ownerId === 'string' && twapOwner.ownerId
         && Number.isSafeInteger(twapOwner.generation) && twapOwner.generation >= 0;
       const start = bound ? this.engine.algoStartOwned : this.engine.algoStartUnowned;
       if (typeof start !== 'function')
-        throw new ExchangeError('This engine build predates TWAP ownership; update the engine to run algos', { kind: 'unsupported', outcome: 'notSent' });
+        throw new ExchangeError('TWAP isn’t available in this version. Update Tealstreet to use it.', { kind: 'unsupported', outcome: 'notSent' });
       // An owner hook without a current owner still starts algos; only TWAP restores are refused.
       if (bound) this.invoke(start, accountName, JSON.stringify({ ownerId: twapOwner.ownerId, generation: twapOwner.generation }), this.transport.now(), Date.now());
       else this.invoke(start, accountName, this.transport.now(), Date.now());
@@ -932,7 +1091,7 @@ export class EngineHost {
     // A user nuke is execution, so keep the strict fence outside the pure getter.
     if (!this.checkAlgosForExecution()) return Promise.resolve({ stoppedChasers: [], stoppedTwaps: [], settled: true });
     if (typeof this.engine.algoStopAll !== 'function')
-      throw new ExchangeError('This engine cannot stop its algos for a nuke', { kind: 'unsupported', outcome: 'notSent' });
+      throw new ExchangeError('The account couldn’t stop automated orders before Nuke', { kind: 'unsupported', outcome: 'notSent' });
     const stopped = new Promise((resolve) => this.algoStopAllWaiters.push(resolve));
     this.runAlgos(this.invoke(this.engine.algoStopAll, this.transport.now(), Date.now(), reason));
     if (this.deadError) throw this.deadError;
@@ -1019,6 +1178,12 @@ export class EngineHost {
 
   cleanup() {
     this.assertHttpHandoffIdle();
+    this.backgroundAdmission.abort();
+    for (const request of this.backgroundRequests.values()) request.abort();
+    this.backgroundRequests.clear();
+    for (const slot of this.backgroundSlots.values()) void slot.release().catch(() => undefined);
+    this.backgroundSlots.clear();
+
     const attempt = (fn) => {
       try { fn(); } catch { /* A broken transport must not strand the remaining resources. */ }
     };
@@ -1098,8 +1263,10 @@ export class EngineHost {
     const id = action.request;
     const controller = new AbortController();
     this.requests.set(id, controller);
+    let prepared;
+    let bound;
     try {
-      const response = await this.transport.request({
+      const packet = {
         method: action.method,
         ...(action.route ? { route: action.route } : {}),
         ...(action.timeoutMs !== undefined ? { timeoutMs: action.timeoutMs } : {}),
@@ -1107,7 +1274,36 @@ export class EngineHost {
         headers: Object.fromEntries(action.headers),
         body: action.body,
         signal: controller.signal,
-      });
+      };
+      let response;
+      if (action.deadlineMs === undefined) {
+        response = await this.transport.request(packet);
+      } else {
+        const remaining = () => action.deadlineMs - this.transport.now();
+        const check = () => {
+          const left = remaining();
+          if (this.disposed || controller.signal.aborted || !Number.isFinite(left) || left <= 0)
+            throw new Error('Cancellation cleanup reached its deadline');
+        };
+        check();
+        packet.request = id;
+        packet.timeoutMs = Math.max(1, Math.min(packet.timeoutMs ?? Infinity, Math.floor(remaining())));
+        if (!this.transport.prepareHttp) throw new Error('Bounded HTTP is unsupported');
+        prepared = await this.transport.prepareHttp({ ...packet,
+          ...(action.route === 'secondary' ? { intent: 'secondary' } : {}) });
+        check();
+        bound = prepared.bind(packet);
+        const release = () => {
+          this.assertHttpHandoffIdle();
+          check();
+          if (!bound.ready()) throw new Error('Bounded HTTP is not ready');
+          check();
+          response = bound.dispatch();
+        };
+        if (bound.admitDispatch) await bound.admitDispatch(release);
+        else release();
+        response = await response;
+      }
       if (!this.disposed) await this.receive(id, response);
     } catch (error) {
       if (!this.disposed) {
@@ -1115,6 +1311,8 @@ export class EngineHost {
         if (!this.disposed) this.run(this.invoke(this.engine.httpFailed, id, message, this.transport.now()));
       }
     } finally {
+      bound?.cancel?.();
+      prepared?.cancel?.();
       this.requests.delete(id);
       this.stageCauses.delete(`http:${id}`);
     }
@@ -1142,7 +1340,7 @@ export class EngineHost {
       settled = true;
       clearTimer();
       if (code) {
-        try { controller.abort(); } catch { /* Provider listeners cannot strand completion. */ }
+        try { controller.abort(ENGINE_CANCEL_REASON()); } catch { /* Provider listeners cannot strand completion. */ }
       }
       complete(result, code);
       if (!executing) workJoined();
@@ -1346,8 +1544,12 @@ export class EngineHost {
     this.socketClosed(id, 1006);
     try { socket?.close(); } catch { /* The failed transport is already detached. */ }
     if (this.disposed) return;
-    this.handlers.onLog?.('error', message);
-    if (this.disposed || this.sockets.has(id)) return;
+    // A broken log consumer still gets the socket its close, and cannot skip the batch's tail.
+    let observerFailure;
+    try { this.handlers.onLog?.('error', message); }
+    catch (cause) { observerFailure = new HostObserverCallbackError(cause, 'onLog'); }
+    if (this.disposed) return;
+    if (this.sockets.has(id)) { if (observerFailure) throw observerFailure; return; }
     this.clearSocketFailure(id);
     const pending = { key: Symbol('socketFailure'), handle: undefined };
     this.socketFailures.set(id, pending);
@@ -1366,6 +1568,7 @@ export class EngineHost {
       this.socketFailures.delete(id);
       throw new Error('WebSocket failure reporting failed');
     }
+    if (observerFailure) throw observerFailure;
   }
 
   run(actionsJson) {
@@ -1394,11 +1597,12 @@ export class EngineHost {
     }
     for (const action of actions) {
       if (this.disposed) return;
-      // Unknown protocol actions remain errors, but cannot discard the batch's
-      // subsequent command completions. Ordinary callbacks still propagate.
+      // Neither unknown protocol actions nor consumer callbacks can discard the
+      // batch's subsequent command completions; each stays a distinct failure.
       try { this.execute(action); }
       catch (error) {
-        if (error instanceof CommandProgressCallbackError || error instanceof CommandDiagnosticCallbackError || error instanceof AccountAuthCallbackError) { callbackFailure ??= error; continue; }
+        if (error instanceof CommandProgressCallbackError || error instanceof CommandDiagnosticCallbackError
+          || error instanceof AccountAuthCallbackError || error instanceof HostObserverCallbackError) { callbackFailure ??= error; continue; }
         if (!(error instanceof UnknownEngineActionError)) throw error;
         unknown ??= error;
       }
@@ -1412,7 +1616,8 @@ export class EngineHost {
       const level = callbackFailure instanceof CommandProgressCallbackError ? 'error' : 'warning';
       let reported = false;
       try {
-        if (this.handlers.onLog) {
+        if (callbackFailure instanceof HostObserverCallbackError) reported = this.reportObserverFailure(callbackFailure);
+        else if (this.handlers.onLog) {
           this.handlers.onLog(level, callbackFailure.message);
           reported = true;
         }
@@ -1425,6 +1630,24 @@ export class EngineHost {
       }
     }
     if (unknown) throw unknown;
+  }
+
+  /**
+   * Once per host, through `onHostDiagnostic`: a channel apart from the observers that may
+   * be broken, and never a user-facing error. Without one it is a warning; repeats, console.
+   */
+  reportObserverFailure(failure) {
+    if (this.observerFailureReported) return false;
+    this.observerFailureReported = true;
+    try {
+      if (this.handlers.onHostDiagnostic) {
+        this.handlers.onHostDiagnostic(failure.diagnostic);
+        return true;
+      }
+    } catch { /* The ordinary log is the fallback. */ }
+    if (!this.handlers.onLog) return false;
+    this.handlers.onLog('warning', failure.message);
+    return true;
   }
 
   execute(action) {
@@ -1448,12 +1671,15 @@ export class EngineHost {
         const wsMessageBytes = typeof engine.wsMessageBytes === 'function' ? engine.wsMessageBytes : undefined;
         const wsMessage = typeof engine.wsMessageActions === 'function' ? engine.wsMessageActions : engine.wsMessage;
         if (action.headers?.length && !transport.webSocketHeaders) {
-          this.handlers.onLog?.('warning', 'WebSocket upgrade headers unavailable; continuing REST reconciliation');
+          let observerFailure;
+          try { this.handlers.onLog?.('warning', 'WebSocket upgrade headers unavailable; continuing REST reconciliation'); }
+          catch (cause) { observerFailure = new HostObserverCallbackError(cause, 'onLog'); }
           const notify = () => {
             if (this.deferHttpNotification(notify)) return;
             if (!this.disposed) this.run(this.invoke(engine.wsClose, id, 1006, transport.now()));
           };
           transport.setTimeout(notify, 0);
+          if (observerFailure) throw observerFailure;
           break;
         }
         const channel = Object.hasOwn(this.socketStats, action.channel) ? action.channel : 'public';
@@ -1566,8 +1792,14 @@ export class EngineHost {
         break;
       }
       case 'wsSend':
-        try { this.sockets.get(action.socket)?.send(action.text); }
-        catch { this.socketFailed(action.socket, 'WebSocket transport send failed'); }
+        try {
+          const socket = this.sockets.get(action.socket);
+          if (socket) {
+            // Before the send: a send that throws may still have written (conservative).
+            this.noteSend('socket');
+            socket.send(action.text);
+          }
+        } catch { this.socketFailed(action.socket, 'WebSocket transport send failed'); }
         break;
       case 'wsClose':
         this.clearSocketFailure(action.socket);
@@ -1580,6 +1812,8 @@ export class EngineHost {
         break;
       case 'http': {
         this.stage(this.ownStage(`http:${action.request}`), 'sent');
+        // The engine names no owner for a legacy request, and the running command is not one.
+        this.noteSend('http');
         void this.request(action);
         break;
       }
@@ -1608,7 +1842,8 @@ export class EngineHost {
         this.timers.delete(action.timer);
         break;
       case 'deactivate':
-        this.handlers.onDeactivate?.();
+        try { this.handlers.onDeactivate?.(); }
+        catch (cause) { throw new HostObserverCallbackError(cause, 'onDeactivate'); }
         break;
       case 'accountAuth': {
         if (!['primary', 'secondary'].includes(action.credential)
@@ -1623,8 +1858,45 @@ export class EngineHost {
         break;
       }
       case 'startupFailed':
-        this.handlers.onStartupFailed?.(action.detail);
+        try { this.handlers.onStartupFailed?.(action.detail); }
+        catch (cause) { throw new HostObserverCallbackError(cause, 'onStartupFailed'); }
         break;
+      case 'backgroundRead': {
+        const { token, weight, url, core } = action;
+        if (url === null) {
+          this.backgroundRequests.get(token)?.abort();
+          this.backgroundRequests.delete(token);
+          const slot = this.backgroundSlots.get(token);
+          this.backgroundSlots.delete(token);
+          if (slot) void slot.release().catch(() => undefined);
+          break;
+        }
+        const controller = new AbortController();
+        this.backgroundRequests.set(token, controller);
+        const signal = AbortSignal.any([controller.signal, this.backgroundAdmission.signal]);
+        const retire = () => {
+          if (this.backgroundRequests.get(token) === controller) this.backgroundRequests.delete(token);
+          controller.abort();
+        };
+        void Promise.resolve().then(() => this.transport.backgroundReadAdmission(url, weight, core, signal)).then(slot => {
+          if (this.disposed || controller.signal.aborted) { void slot.release().catch(() => undefined); retire(); return; }
+          this.backgroundSlots.set(token, slot);
+          this.run(this.invoke(this.engine.backgroundReadAdmission, token,
+            this.transport.now() + slot.remainingMs(), this.transport.now()));
+          retire();
+        }, () => {
+          if (this.disposed || controller.signal.aborted) { retire(); return; }
+          this.transport.setTimeout(() => {
+            if (!this.disposed && !controller.signal.aborted)
+              this.run(this.invoke(this.engine.backgroundReadAdmission, token, this.transport.now(), this.transport.now()));
+            retire();
+          }, 1000);
+        }).catch(error => {
+          retire();
+          try { this.failEngine(error); } catch { /* Retirement already owns cleanup. */ }
+        });
+        break;
+      }
       case 'event': {
         const { level, code, message, fields = {} } = action;
         // Registering the per-call handler before dispatch also covers synchronous events.
@@ -1642,9 +1914,12 @@ export class EngineHost {
         let callbackFailure;
         try { pending?.onEvent?.(event); }
         catch (cause) { callbackFailure = new CommandDiagnosticCallbackError(cause); }
-        if (this.handlers.onEvent) this.handlers.onEvent(event);
-        else if (level !== 'debug') this.handlers.onLog?.(level === 'warn' ? 'warning' : level, message);
-        // A broken per-command observer cannot skip a later native completion.
+        const handler = this.handlers.onEvent ? 'onEvent' : 'onLog';
+        try {
+          if (this.handlers.onEvent) this.handlers.onEvent(event);
+          else if (level !== 'debug') this.handlers.onLog?.(level === 'warn' ? 'warning' : level, message);
+        } catch (cause) { callbackFailure ??= new HostObserverCallbackError(cause, handler, code); }
+        // A broken observer cannot skip a later native completion.
         if (callbackFailure) throw callbackFailure;
         break;
       }
@@ -1690,6 +1965,7 @@ export class EngineHost {
         }
         if (action.error !== undefined && action.detail && typeof action.detail.message === 'string') {
           const error = new ExchangeError(action.detail.message, action.detail);
+          classifyUnansweredRead(error, pending.identity.op);
           commandReceiptSnapshot(error, pending.identity);
           this.settleCommand(action.command, error, true);
         }
@@ -1706,6 +1982,7 @@ export class EngineHost {
               error.failedOrderIndex = details.failedOrderIndex;
             }
           } catch { /* Plain venue errors carry only their message. */ }
+          classifyUnansweredRead(error, pending.identity.op);
           commandReceiptSnapshot(error, pending.identity);
           this.settleCommand(action.command, error, true);
         }
@@ -1719,6 +1996,12 @@ export class EngineHost {
             if (typeof pending.incomplete === 'string') Object.defineProperty(result, 'incompleteReason', { value: pending.incomplete, writable: true, configurable: true });
             if (pending.historyFailure) Object.defineProperty(result, 'historyFailure', { value: pending.historyFailure, writable: true, configurable: true });
           }
+          // A soft-shape read (OKX candles) answers [] after its request failed; say so, and whether it was transient.
+          if (pending.firstCommandError !== undefined && Array.isArray(result)) {
+            const kind = transientReadKind(pending.firstCommandError);
+            const commandError = { message: pending.firstCommandError, ...(kind ? { kind } : {}) };
+            Object.defineProperty(result, 'commandError', { value: commandError, writable: true, configurable: true });
+          }
           this.settleCommand(action.command, result);
         }
         // Settlement wins before any consumer runs: a broken toast/log handler
@@ -1726,7 +2009,8 @@ export class EngineHost {
         let callbackFailure;
         try { this.commandProgress(action.command, [], true, false); }
         catch (error) { callbackFailure = error; }
-        if (action.error === undefined && pending.firstCommandError !== undefined) {
+        // A timeout or transport failure was already logged as a warning; it is transient, not an error to report (E95, ECC).
+        if (action.error === undefined && pending.firstCommandError !== undefined && !transientReadKind(pending.firstCommandError)) {
           try { this.commandDiagnostic('error', pending.firstCommandError); }
           catch (error) { callbackFailure ??= error; }
         }

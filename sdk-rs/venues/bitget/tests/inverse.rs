@@ -135,6 +135,44 @@ fn inverse_positions_fetch_each_coin_atomically_and_preserve_native_pnl() {
     assert_eq!((rows[1].contracts, rows[1].notional), (0.1332, 333.0));
     assert_eq!(rows[0].unrealized_pnl, 0.01);
     assert_eq!(rows[0].realized_pnl, Some(0.17));
+    // AGT-391: published PnL is quote-valued at mark; the coin stays native.
+    let store = h.engine.store();
+    assert_eq!(store.public_unrealized_pnl(0), Some(500.0));
+    assert_eq!(store.position_output_extras(0).unwrap()[1], Some(0.01));
+}
+
+#[test]
+fn inverse_public_pnl_follows_mark_without_changing_native_pnl() {
+    let mut h = started(TICKERS);
+    positions(
+        &mut h,
+        position("BTCUSD", "1000", "25000", "100"),
+        position("ETHUSD", "333", "2000", "100"),
+    );
+    let mut tickers = h.engine.store().tickers().to_vec();
+    let ticker = tickers.iter_mut().find(|t| t.symbol == "BTCUSD").unwrap();
+    ticker.mark = 60_000.0;
+    ticker.last = 90_000.0;
+    h.engine.store_mut().set_tickers(tickers);
+    for (native, quote) in [(0.01, 600.0), (-0.01, -600.0), (0.0, 0.0)] {
+        h.engine.store_mut().update_positions(|p| {
+            if p.symbol == "BTCUSD" {
+                p.unrealized_pnl = native;
+            }
+        });
+        let store = h.engine.store();
+        let index = store
+            .positions()
+            .iter()
+            .position(|p| p.symbol == "BTCUSD")
+            .unwrap();
+        assert_eq!(store.public_unrealized_pnl(index), Some(quote));
+        assert_eq!(store.public_positions()[index].unrealized_pnl, quote);
+        assert_eq!(
+            store.position_output_extras(index).unwrap()[1],
+            Some(native)
+        );
+    }
 }
 
 #[test]

@@ -73,6 +73,8 @@ struct Strategy {
     initial_silent_connects: Option<usize>,
     ignored_messages: Option<Vec<String>>,
     direct_urls: Option<Vec<String>>,
+    #[serde(default)]
+    mainnet_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -402,6 +404,8 @@ pub fn rest_base_url(name: &str, testnet: bool) -> Result<&'static str, RoutingE
         ),
         // Match the TS challenge default, never a Bybit or production-as-testnet fallback.
         "hyrotrader" if !testnet => "https://sim-tealstreet.hyro.site",
+        // The paper venue has no testnet; its address is compiled in like the venue's.
+        "paper" => "https://paper-tyo.tealstreet.io",
         // Hosted Coinbase engines do not select sandbox endpoints.
         "coinbase" if !testnet => "https://drb.coinbase.com/api/v2",
         "coinbasespot" if !testnet => "https://api.coinbase.com",
@@ -440,6 +444,8 @@ pub fn rest_base_url(name: &str, testnet: bool) -> Result<&'static str, RoutingE
         ),
         "woo" => pick("https://api.woox.io", "https://api.staging.woox.io"),
         "bitunix" => "https://fapi.bitunix.com",
+        // Bitrue futures has no sandbox; never use its live origin for a hosted testnet account.
+        "bitrue" if !testnet => "https://fapi.bitrue.com",
         // MEXC has no sandbox; never use its live origin for a hosted testnet account.
         "mexc" if !testnet => "https://api.mexc.com",
         // The legacy Futures demo is retired; no supported hosted sandbox is mapped.
@@ -448,6 +454,7 @@ pub fn rest_base_url(name: &str, testnet: bool) -> Result<&'static str, RoutingE
         // Spot has its own native startup/origin; neither KuCoin name supports testnet.
         "kucoinspot" if !testnet => "https://api.kucoin.com",
         "backpack" if !testnet => "https://api.backpack.exchange",
+        "derive" => pick("https://api.derive.xyz", "https://testnet.api.derive.xyz"),
         "grvt" => pick("https://trades.grvt.io", "https://trades.testnet.grvt.io"),
         _ => return Err(RoutingError::NoBaseUrl(name.into())),
     })
@@ -600,6 +607,12 @@ fn resolve_ws(strategy: Option<&Strategy>, o: &RoutingInputs, egress: &str) -> R
     resolved.initial_silent_connects = strategy.initial_silent_connects;
     resolved.ignored_messages = strategy.ignored_messages.clone();
     resolved.direct_urls = strategy.direct_urls.clone();
+    // These passthroughs and relays reach only the mainnet venue, while testnet dials its
+    // own host: walking to one would stream production data, so testnet keeps retrying.
+    if strategy.mainnet_only && o.testnet.unwrap_or(false) {
+        resolved.fallback = None;
+        return resolved;
+    }
     if resolved.fallback.is_none() {
         resolved.fallback = strategy.fallback.clone();
     }
@@ -882,7 +895,7 @@ pub fn resolve_routing_plan(
     };
     let private = !o.public_data_only.unwrap_or(false) && o.has_key;
     let public_cors_http =
-        (tealstreet && matches!(name, "asterdex" | "txflow")).then(|| HttpRoute {
+        (tealstreet && matches!(name, "asterdex" | "derive" | "txflow")).then(|| HttpRoute {
             prefix: table().hosts.public_cors_proxy.clone(),
             authorization_header: proxy_authorization_header(name).into(),
             ..HttpRoute::default()
@@ -1049,12 +1062,13 @@ mod tests {
             !urls.iter().any(|u| u.starts_with(TABLE_TUNNEL)),
             "{urls:?}"
         );
-        // 15 strategy hosts and 6 fallbacks, each a relay under the tunnel.
+        // 15 strategy hosts and 7 fallbacks (Bitunix's private one since it left
+        // its passthrough), each a relay under the tunnel.
         let relayed = urls
             .iter()
             .filter(|u| u.starts_with(&format!("{to}?ts-relay=")))
             .count();
-        assert_eq!(relayed, 21);
+        assert_eq!(relayed, 22);
         assert!(urls.contains(&format!(
             "{to}?ts-relay=wss%3A%2F%2Fwss.woox.io%2Fv2%2Fws%2Fprivate%2Fstream%2F"
         )));

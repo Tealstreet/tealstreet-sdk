@@ -1,9 +1,15 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { CLISession, ExchangeLike, ExchangeAccountConfig } from '@tealstreet/cli-core';
-import { deferred, evaluate, sessionFixture, sourceFunction } from './deferred-test.fixture';
+import {
+  deferred,
+  evaluate,
+  removeTempConfigRoots,
+  sessionFixture,
+  sourceFunction,
+  tempConfigRoot,
+} from './deferred-test.fixture';
 vi.mock('./logger', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
   originalConsoleLog: vi.fn(),
@@ -17,12 +23,26 @@ vi.mock('../../../packages/safe-cex/src/health/ExchangeHealthMonitor', () => ({
     dispose() {}
   },
 }));
+// Each case re-imports after vi.resetModules and parses repl.ts; warm both once
+// so the first case's 5 s budget does not pay the cold compile (3-6 s on CI).
+beforeAll(async () => {
+  evaluate(`${sourceFunction('repl.ts', 'processSingleCommand')}\nprocessSingleCommand;`, {});
+  await Promise.all([
+    import('./config'),
+    import('./storage-context'),
+    import('./platform-adapter'),
+    import('./exchange-manager'),
+    import('@tealstreet/cli-core/src/commands/account/AccountCommand'),
+    import('./audit-log'),
+  ]);
+});
 beforeEach(() => {
   vi.resetModules();
-  const root = mkdtempSync(join(tmpdir(), 'cli-owner-deferred-'));
+  const root = tempConfigRoot('cli-owner-deferred-');
   vi.stubEnv('TEALSTREET_CONFIG_DIR', root);
   vi.stubEnv('TEALSTREET_CONFIG_FILE', join(root, 'config.json'));
 });
+afterAll(removeTempConfigRoots);
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
@@ -73,6 +93,7 @@ it.each(switches)('does not install an old account after the actual start await:
       preprocessStore: {},
       logger: { info() {} },
       getAdapterContext: () => undefined,
+      refreshEnforcedRiskSettingsIfStale: async () => {},
       recordWriteOp: audit.recordWriteOp,
       setupExchangeListeners() {},
       exchangeListenerContext: {},
@@ -215,6 +236,7 @@ it.each(switches)('keeps daemon shutdown out of the new audit owner: %s', async 
       G: {},
       BRAND: {},
       process: { once: (signal: string, fn: () => void) => handlers.set(signal, fn) },
+      onTerminalGone: () => () => {},
       createStandalonePlatformAdapter: () => ({ setExchangeManager() {} }),
       listAccounts: () => [],
       recordCrossTradeEvent: audit.recordCrossTradeEvent,

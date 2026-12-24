@@ -28,6 +28,7 @@ import { adjust, multiply, subtract } from '../../../utils/safe-math';
 import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { inverseUnrealizedPnlInQuote } from '../inverseUnrealizedPnl';
 import { BITGET_UTA_VARIANT_UNSUPPORTED_MESSAGE, BitgetExchange } from './bitget.exchange';
 
 /**
@@ -100,6 +101,7 @@ export class BitgetInverseExchange extends BitgetExchange {
         const pricePrecision = priceDecimals * parseFloat(m.priceEndStep);
 
         return {
+          reduceOnlyMarket: true,
           id: m.symbol,
           symbol: m.symbol,
           base: m.baseCoin,
@@ -234,8 +236,8 @@ export class BitgetInverseExchange extends BitgetExchange {
           const side = POSITION_SIDE[p.holdSide];
           const positionId = createPositionId(symbol, side, positionMode);
 
-          const unrealizedPnl = parseFloat(p.unrealizedPL);
-          const unrealizedPnlNative = unrealizedPnl; // PnL in native currency (crypto for inverse)
+          const unrealizedPnlNative = parseFloat(p.unrealizedPL); // PnL in the margin coin
+          let unrealizedPnl = unrealizedPnlNative;
 
           // For inverse contracts, convert USD contracts to crypto amount
           const market = this.store.marketsBySymbol[symbol];
@@ -260,6 +262,7 @@ export class BitgetInverseExchange extends BitgetExchange {
             }
             // For inverse, notional is the USD value (which is the native contract size)
             notional = contractsNative;
+            unrealizedPnl = inverseUnrealizedPnlInQuote(unrealizedPnlNative, notional, contracts, ticker?.mark);
           }
 
           const marginSize = p.marginSize != null ? parseFloat(p.marginSize) : undefined;

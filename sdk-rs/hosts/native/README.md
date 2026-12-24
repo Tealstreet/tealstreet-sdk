@@ -62,6 +62,11 @@ refuses `NoBaseUrl`: Kraken [retired the legacy demo](https://support.kraken.com
 and the native engine maps no supported replacement sandbox. Kraken Spot and the
 COSIGNED private-startup proof catalog are unchanged.
 
+Hosted Bitrue perpetuals resolve `https://fapi.bitrue.com` through the existing
+Japan HOW policy, which every saved proxy/tunnel flag and region normalizes to.
+Bitrue has no sandbox: hosted testnet refuses `NoBaseUrl`. Its native public and
+listen-key private sockets and the COSIGNED proof catalog are unchanged.
+
 A JavaScript launcher instead resolves once at the account boundary, after normalizing its `ExchangeOptions`:
 
 ```ts
@@ -115,6 +120,27 @@ readiness has a 30 s cap inside the original deadline. Timeout errors name the
 class, budget and elapsed milliseconds. Transport recovery never replays a sent
 HTTP write.
 
+**Binance IP bans are shared by every account in the process**
+(`transport/egress_bans.rs`, TEALSTREET-NEXT-EH0). A direct Binance send's 418, or
+a 429 with `"code":-1003` whose body names the IP, records its egress: the venue
+host and the proxy host it went through. `-1003` naming no IP can be queue overload,
+a `-1015` 429 is one key's order limit, and a `/sapi/` limit is one UID's, so none
+of those records anything. The ban ends at the body's `banned until <ms>` while that
+is still ahead, else at `Retry-After`, else after a minute (the fleet proxy's
+fallback too), capped at a day. While a ban holds, a GET to that egress is answered
+here with the venue's own status and body (at most 4 KiB kept), a live
+`retry-after` and `x-tealstreet-egress-hold: 1`, so the venue's rate-limit
+handling runs unchanged; an account whose IO authority expired still fails as
+that. Writes always go. Holding starts from the first refusal this **process**
+sees; it is in memory only, and another process on the same machine (the candle
+server) keeps its own. This process's own address holds on any ban. A proxy pool
+holds only when at least three of its named IPs refuse at once, and then only until
+the first of them frees up: that is a fallback for a fleet not yet running its own
+Binance IP hold, or just reloaded (which clears it), since each fleet proxy holds
+its own refused IP and the load balancer picks a node per request. A pool refusal
+that names no IP is not attributable and is dropped. Tunnelled sends are left to
+the tunnel's own policy.
+
 Private socket relays hide tunnel authentication and report open only after the
 upstream is ready, under a 15-second deadline. Per-feed silent connections
 advance the sticky candidate chain, matching the SDK's `WsDirectFallback`.
@@ -156,6 +182,122 @@ provider owns the keys; engine/venue options retain refs only. `add_venue` still
 normalizes legacy credential inputs through trusted setup until cutover callers
 migrate. Neither registration method adds credential setup to the client wire.
 See [the signer contract](../../../docs/plans/RUST_SIGNER.md).
+
+Each account actor also keeps a bounded, memory-only ledger of the order
+identities its own clients placed, read through `AccountHandle::placements`
+(poison-safe `own_placements::lock`):
+
+- **Receipts.** Engine-generated client ids from `PlaceOrders` dispatch receipts,
+  on the symbols the command was checked against. A command the venue
+  definitively refuses (`notSent`, or `rejected` with no accepted leg) forgets
+  them; an Unknown outcome keeps them.
+- **Caller-chosen client ids** never claim: a venue may report a duplicate as
+  Unknown (Bybit, BingX, BloFin), and a closed id can be reused by another
+  order. Only the venue's own native order id from a proven placement claims.
+  A completion's ids are recorded only for a single-symbol command, and never
+  an id equal to a caller id; a failed batch claims only the legs the venue
+  proved placed, matched by client id to their receipts, never by row index
+  (a client id sent on two symbols matches neither). Binance spot and
+  portfolio margin and GRVT key orders by client id, so their completions
+  carry it; their acks send `Notice::PlacementNativeId` with the native id
+  instead, and an ack without one records nothing. Their fills send
+  `Notice::OrderNativeId` with the fill's own id, applied before that fill's
+  frame reaches the fill tap, which resolves each fill's native id when it
+  records it (`OwnPlacements::resolve`): two orders under one client id stay
+  two notifications with two keys. **Coinbase** (`coinbase`, `coinbasespot`) answers a repeated
+  client id with the existing order's id, which may be another login's, so no
+  caller-id placement claims there at all (`set_idempotent_client_ids`).
+- **Amends** recognize a native-id prefix only for a fixed full-position SL/TP
+  synthetic row whose native placement proved that kind and closing side;
+  ordinary underscore IDs confer no ownership. They record their receipts and completion ids (Hyperliquid's
+  `{orderIds, clientOrderId}` replacement, BingX's new id, OKX's unchanged id)
+  only when the amended row's id or client id is already recorded; an id-only
+  amend whose id names rows on two symbols records nothing.
+- **Triggered children.** A venue's `Notice::OrderTriggered` adds one (an OKX
+  stop's `ordId`, a Binance futures algo's `ALGO_UPDATE.ai`) when the algo it
+  names, by id or client id, is already recorded.
+- **Joined orders** (AGT-333). OKX completes a full-position leg that joins a
+  held algo with that algo's id, and the joined `oco` then carries two logins'
+  legs under one `algoId`; a triggered child names only that id, never which leg
+  fired. So neither login claims a cross-login joined algo's children (both are
+  notified):
+  - The joiner: a completion id naming a row already open on its symbol at
+    dispatch, and not this login's, records nothing (`held_rows`). A held leg
+    row (`{algoId}_sl`) matches its native id; that only ever withholds.
+  - The placer: whenever order rows change, `observe_legs` notes this login's
+    own leg rows, known by native id, client id or parent (a lost OKX ack can
+    leave only the receipt's `algoClOrdId`). Fixed full-position SL/TP rows
+    retain their trigger price and closing side as well as their kind.
+    A new leg or a changed price outside this login's own command makes the
+    algo joint. This catches a same-kind leg swapped while the view missed
+    its deletion, and another login's re-price after an own join (TEAL-173).
+    During an own command, each observed change stays provisional: children
+    are unclaimed until `settle` checks the completion's algo id, whether it
+    was joinable at dispatch, and the command's exact kind, side and trigger
+    price. Intervening foreign prices remain evidence even if this login's
+    price appears before the ack. An explicit own full-leg amend supplies the
+    same evidence; command prices use the market's tick adjustment. Another
+    pending own command can still prove its changes, so an unrelated completion
+    does not reject them. Provisional prices are matched after the last eligible
+    pending command ends. Each transition keeps the highest command ID dispatched
+    when observed, including already acknowledged commands; a later dispatch
+    cannot explain an earlier foreign change.
+    Only pending commands within an observation's cutoff defer its settlement.
+    Repeated transitions remain separate, each requiring its own command proof.
+    Ambiguous repeated prices are matched across the full sequence. A bounded
+    journal retains acknowledged proofs and accepted observations while any
+    proof window remains live. Expiry is checked at each observation's time:
+    old proofs still explain old rows, and cannot explain new rows after expiry.
+    Pending batches snapshot in-time proofs and retain their journal through
+    settlement, even when a later acknowledgement outlives those proof windows.
+    Later rows can disambiguate a prior equal-price assignment without reusing a
+    proof or admitting a later dispatch. This also covers all-ack-first edits. Search exhaustion makes the algo joint. Ack-first edits retain individually expiring prices;
+    observing a newer price consumes older expectations for that leg. Repeated
+    prices retain separate command expectations, matched in order; a proven
+    row-first edit also consumes superseded ack-first expectations. Each command
+    retains its actor ID and the commands pending when it was dispatched: a
+    proven edit supersedes only commands already completed before its dispatch.
+    Overlapping own joins retain evidence in either apply/ack order; a delayed
+    completion cannot revive a causally superseded price. A repeated-price
+    expectation also survives intervening commands still pending at its dispatch,
+    even before those commands have acknowledged.
+  - Each placement identity retains what one native order it sent could carry
+    (`leg_kinds`): its stop/take-profit/trailing kind and non-zero attached
+    SL/TP, or a same-side full-position (`amount: 0`) SL and TP merged as an
+    `oco` (one merged group per symbol and closing side, avoiding a Cartesian
+    expansion of a batch's prices). A first look is joint unless all legs fit one group; full SL/TP
+    rows also require that group's side and trigger prices. Full orders with
+    attached legs do not fit full rows (BloFin's attached rows have size -1).
+    OKX `_sl`/`_tp` and BloFin `__stop_loss`/`__take_profit` read as SL/TP;
+    a sized reduce-only OKX `trigger` may read as either kind. Trailing levels
+    are not fixed-price ownership evidence.
+  - An ack-first own join expects only the kind, side and price it sent, for
+    one minute (`OWN_JOIN_WINDOW`). It accepts no different-price leg added
+    after an in-flight delete. A wholly absent algo keeps its last non-empty
+    price baseline through a resync, while remaining unavailable to new joins;
+    unchanged returning rows stay owned, and changed returning prices do not.
+    Deleting the other leg, or an old-price version
+    of the expected leg, preserves this expectation, restoring own claims for
+    both delete/join races. A row already proven during the command leaves no
+    further expectation. Deleting a provisional changed leg makes it joint.
+    Joint status persists while the algo stays recorded; its children link
+    to nobody through native id, row client ids or parents.
+  - Price evidence cannot distinguish a foreign replacement at the exact same
+    price and side, or a foreign join/re-price whose intermediate price was
+    never observed. Such indistinguishable changes have no ownership proof.
+    OKX-generated triggered-child `clOrdId` values do not identify the algo's
+    placing login; ownership depends on the `OrderTriggered` link.
+- **OKX TP/SL legs** placed with an order are their own `order-algo` writes,
+  never `attachAlgoOrds`, so each leg's `algoId` is in its completion and the
+  child its trigger creates links as above (`tests/own_placements_okx.rs`).
+
+Every identity is keyed by its symbol (venue ids repeat across symbols) and
+expires 24 hours after it was last recorded (`own_placements::RETENTION`); a
+resting order older than that is unclaimed. Matching is exact, never by leg
+suffix. It is how a host says which of a shared venue account's orders it placed
+(the exchange server's fill claims, AGT-196); a miss proves nothing, and it
+grants no command authority. The notice never reaches clients and does not
+exist on WASM.
 
 Register engines before sending them any commands, including subscriptions. All
 commands must enter through the server so its internal IDs cannot collide with

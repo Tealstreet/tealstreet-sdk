@@ -76,8 +76,11 @@ import { isUnknownOutcome } from '../../../utils/unknownSendOutcome';
 import { virtualClock } from '../../../utils/virtualClock';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { compareClosedPnlTimes } from '../closed-pnl-sort';
+import { inverseUnrealizedPnlInQuote } from '../inverseUnrealizedPnl';
+import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs, stopEntryLegsRefusal } from '../stopEntryLegs';
 import { createAPI } from './bybit.api';
 import { mapBybitClosedPnl } from './bybit.closed-pnl';
+import { bybitDropsStopEntryLegs, bybitStopScopes } from './bybit.exchange';
 import { normalizeBybitExecutionTimestampMs, normalizeBybitExecutionTimestampSeconds } from './bybit.execution-time';
 import { bybitFeeOverlay } from './bybit.fee-overlay';
 import { fetchBybitIncomeHistory, fetchBybitIncomeHistoryRange } from './bybit.income';
@@ -743,7 +746,8 @@ export class BybitInverseExchange extends BaseExchange {
       return this.store.balance;
     }
     const [firstAccount] = rawBalance;
-    const upnl = this.store.positions.reduce((acc, p) => acc + p.unrealizedPnl, 0);
+    // The coin account nets coin PnL; positions publish its quote value.
+    const upnl = this.store.positions.reduce((acc, p) => acc + (p.extra?.unrealizedPnlNative ?? p.unrealizedPnl), 0);
     const total = subtract(parseFloat(firstAccount.totalEquity), upnl);
 
     const balance: Balance = {
@@ -1078,6 +1082,7 @@ export class BybitInverseExchange extends BaseExchange {
         const limitCap = parseFloat(market.lotSizeFilter.maxOrderQty);
         const marketCap = parseFloat(market.lotSizeFilter.maxMktOrderQty);
         return {
+          reduceOnlyMarket: true,
           // old id isn't unique with expiring usdc futs
           // id: `${market.baseCoin}/${market.quoteCoin}:${market.settleCoin}`,
           id: market.symbol,
@@ -1564,6 +1569,9 @@ export class BybitInverseExchange extends BaseExchange {
     return this.publicInverseWebsocket.listenOrderBook(symbol, callback);
   };
 
+  private dropsStopEntryLegs = (order: PlaceOrderOpts) =>
+    bybitDropsStopEntryLegs(order, this._hasFullSizedPositionOppositeSide(order.symbol, order.side, order.amount));
+
   _hasFullSizedPositionOppositeSide = (symbol: string, side: OrderSide, amount: number) => {
     return side === OrderSide.Buy
       ? this.store.positions.some(
@@ -1585,7 +1593,11 @@ export class BybitInverseExchange extends BaseExchange {
   };
 
   placeOrder = async (opts: BybitPlaceOrderOpts) => {
+    // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
+    if (refusesReduceOnlyLegs(this, opts)) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     const clientOrderId = this.resolveCallerClientOrderId(opts);
+    // AGT-115: as linear, trailing and position stops would drop attached legs.
+    if (this.dropsStopEntryLegs(opts)) this.rejectPreflight(stopEntryLegsRefusal('Bybit'));
     const category = this.getCategoryForSymbol(opts.symbol);
     const orderExecutionParams = this.getOrderExecutionParams(opts);
 
@@ -1858,11 +1870,14 @@ export class BybitInverseExchange extends BaseExchange {
   };
 
   placeOrders = async (orders: BybitPlaceOrderOpts[]): Promise<string[]> => {
+    // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
+    if (orders.some((order) => refusesReduceOnlyLegs(this, order))) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     if (orders.length === 0) {
       return [];
     }
 
     this.assertCallerClientOrderIds(orders);
+    if (orders.some(this.dropsStopEntryLegs)) this.rejectPreflight(stopEntryLegsRefusal('Bybit'));
     for (const order of orders) {
       this.getOrderExecutionParams(order);
     }
@@ -2548,10 +2563,10 @@ export class BybitInverseExchange extends BaseExchange {
           ? PositionSide.Short
           : POSITION_SIDE[p.side] || PositionSide.Long;
 
-    let unrealizedPnl = parseFloat(v(p, 'unrealisedPnl') || 0);
+    const unrealizedPnlNative = parseFloat(v(p, 'unrealisedPnl') || 0); // PnL in the settle coin (BTC for inverse)
+    let unrealizedPnl = unrealizedPnlNative;
     const market = this.store.marketsBySymbol[p.symbol];
     let notional = parseFloat(v(p, 'positionValue') || 0);
-    let unrealizedPnlNative = unrealizedPnl; // PnL in native currency (BTC for inverse)
 
     // For BybitInverse, all markets should be inverse
     if (market?.isInverse) {
@@ -2577,6 +2592,7 @@ export class BybitInverseExchange extends BaseExchange {
       }
       // Notional is the USD value
       notional = contractsNative;
+      unrealizedPnl = inverseUnrealizedPnlInQuote(unrealizedPnlNative, notional, contracts, ticker?.mark);
     }
 
     const positionMode =
@@ -2640,6 +2656,16 @@ export class BybitInverseExchange extends BaseExchange {
 
     const remainingNative = o.leavesQty ? parseFloat(o.leavesQty) : subtract(o.qty ?? 0, v(o, 'cumExecQty') ?? 0);
     const price = parseFloat(oPrice);
+    const amount = (oType === 'StopLoss' || oType === 'TakeProfit') && tpslMode === 'Full' ? 0 : parseFloat(o.qty ?? 0);
+    const isProtective =
+      reduceOnly ||
+      closeOnTrigger ||
+      isPositionTpslMode ||
+      type === OrderType.StopLoss ||
+      type === OrderType.TakeProfit ||
+      type === OrderType.TrailingStopLoss;
+    const scopes = bybitStopScopes(o, { isStop, isProtective, isHyro: false });
+    const units = this.remainingInStoreUnits(remainingNative, price);
 
     const orders: Order[] = [
       {
@@ -2648,12 +2674,13 @@ export class BybitInverseExchange extends BaseExchange {
         symbol: o.symbol,
         type,
         side: ORDER_SIDE[o.side],
-        ...this.remainingInStoreUnits(remainingNative, price),
+        ...units,
+        extra: { ...units.extra, ...(scopes.own && { stopScope: scopes.own }) },
         price,
-        amount: (oType === 'StopLoss' || oType === 'TakeProfit') && tpslMode === 'Full' ? 0 : parseFloat(o.qty ?? 0),
+        amount,
         filled: parseFloat(v(o, 'cumExecQty') ?? 0),
-        reduceOnly,
-        close: closeOnTrigger,
+        reduceOnly: reduceOnly || closeOnTrigger,
+        close: closeOnTrigger && (tpslMode === 'Full' || amount === 0),
         info: o,
         timeInForce,
         lastUpdate: virtualClock.getCurrentTimeMs(),
@@ -2667,6 +2694,10 @@ export class BybitInverseExchange extends BaseExchange {
     const tp = parseFloat(v(o, 'takeProfit'));
 
     const inverseSide = orders[0].side === OrderSide.Buy ? OrderSide.Sell : OrderSide.Buy;
+    const legUnits = (level: number) => {
+      const legRemaining = this.remainingInStoreUnits(remainingNative, level);
+      return { ...legRemaining, extra: { ...legRemaining.extra, ...(scopes.leg && { stopScope: scopes.leg }) } };
+    };
 
     if (sl > 0) {
       orders.push({
@@ -2676,7 +2707,7 @@ export class BybitInverseExchange extends BaseExchange {
         side: inverseSide,
         price: sl,
         filled: 0,
-        ...this.remainingInStoreUnits(remainingNative, sl),
+        ...legUnits(sl),
         lastUpdate: virtualClock.getCurrentTimeMs(),
         slTriggerType: ORDER_TRIGGER_TYPE[v(o, 'slTriggerBy')],
       });
@@ -2690,7 +2721,7 @@ export class BybitInverseExchange extends BaseExchange {
         side: inverseSide,
         price: tp,
         filled: 0,
-        ...this.remainingInStoreUnits(remainingNative, tp),
+        ...legUnits(tp),
         lastUpdate: virtualClock.getCurrentTimeMs(),
         tpTriggerType: ORDER_TRIGGER_TYPE[v(o, 'tpTriggerBy')],
       });

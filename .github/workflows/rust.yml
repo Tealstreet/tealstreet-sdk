@@ -170,7 +170,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        family: [apexomni, asterdex, backpack, binance, bingx, bitget, bitrue, bitunix, blofin, bybit, coinbase, cryptocom, grvt, hyperliquid, kraken, kucoin, kucoinspot, lighter, mexc, okx, orderly, paradex, phemex, polymarket, txflow, weex, woo, combined]
+        family: [apexomni, asterdex, backpack, binance, bingx, bitget, bitrue, bitunix, blofin, bybit, coinbase, cryptocom, derive, grvt, hyperliquid, kraken, kucoin, kucoinspot, lighter, mexc, okx, orderly, paradex, phemex, polymarket, txflow, weex, woo, combined]
     env:
       WASM_BINDGEN_VERSION: 0.2.129
       SAFE_CEX_WASM_OPT: required
@@ -324,7 +324,7 @@ jobs:
           cache-dir: ${{ steps.yarn.outputs.cache-dir }}
           cache-key: ${{ steps.yarn.outputs.cache-key }}
           cache-hit: ${{ steps.yarn.outputs.cache-hit }}
-      - run: corepack yarn -s node --test --test-concurrency=1 sdk-rs/harness/*.test.mjs
+      - run: corepack yarn -s node scripts/node-test.mjs --test-concurrency=1 sdk-rs/harness/*.test.mjs
 
 
   bans:
@@ -359,6 +359,7 @@ jobs:
               cargo clippy --locked --workspace --exclude safe-cex-candle-cache --exclude safe-cex-num --exclude safe-cex-types --all-targets -- -D warnings
               cargo clippy --locked -p safe-cex-crypto --all-targets --features ed25519,es256,secp256k1,stark,schnorr,hmac-sha512 -- -D warnings
           - check: test
+            timeout: 45
             # Workspace builds unify crypto features; prove disabled and enabled provider arms.
             command: |
               RUSTFLAGS=-Dwarnings cargo test --locked --no-fail-fast --workspace --exclude safe-cex-candle-cache --exclude safe-cex-num --exclude safe-cex-types
@@ -374,7 +375,8 @@ jobs:
           - check: delegated-order-frames
             command: |
               cargo clippy --locked -p safe-cex-exchange-server --features delegated-order-frames --all-targets -j2 -- -D warnings
-              RUSTFLAGS=-Dwarnings cargo test --locked --no-fail-fast -p safe-cex-exchange-server --features delegated-order-frames --lib --tests -j2 -- --test-threads=2
+              # Debug probe and session fixtures construct multiple native account actors on the test thread.
+              RUST_MIN_STACK=8388608 RUSTFLAGS=-Dwarnings cargo test --locked --no-fail-fast -p safe-cex-exchange-server --features delegated-order-frames --lib --tests -j2 -- --test-threads=2
           # Workspace resolution unifies family features. Exercise each
           # standalone engine closure, including both Plan configurations.
           # Sharded: one serial job over every mode took 30-38 min and set the
@@ -393,7 +395,7 @@ jobs:
             command: python3 scripts/test-http-plan-feature-modes.py --shard 3/3
           - check: metadata
             command: |
-              node --test safe-cex-types/tests/metadata-freshness.test.cjs
+              node ../scripts/node-test.mjs safe-cex-types/tests/metadata-freshness.test.cjs
               cargo clippy --locked -p safe-cex-types --test exchange_metadata -- -D warnings
               cargo test --locked --no-fail-fast -p safe-cex-types --test exchange_metadata
           # The restored master candle-cache crates (mono candle-server image) build
@@ -408,6 +410,8 @@ jobs:
               cargo test --locked --no-fail-fast -p safe-cex-num --lib
               # Keep the restored types isolated while executing their live TS oracles.
               SAFE_CEX_TYPESCRIPT_PATH="$GITHUB_WORKSPACE/node_modules/typescript" cargo test --locked --no-fail-fast -p safe-cex-types --tests
+              # num's TS/lodash parity oracles fail, never skip, without this install (TEAL-744).
+              SAFE_CEX_TYPESCRIPT_PATH="$GITHUB_WORKSPACE/node_modules/typescript" cargo test --locked --no-fail-fast -p safe-cex-num --test get_key --test get_key_unknown --test lodash_case --test lodash_random --test order_policy --test order_policy_market -- --include-ignored
               python3 scripts/check-serde-json-features.py
           - check: mutation-barriers
             command: |
@@ -418,7 +422,7 @@ jobs:
               RUSTFLAGS=-Dwarnings cargo test --locked --no-fail-fast -p safe-cex-native --no-default-features --features http-mutation-barriers --lib managed_http
               CARGO_TARGET_DIR=target cargo test --locked --no-fail-fast --manifest-path hosts/native/tests/barrier-feature-unification/Cargo.toml
               CARGO_TARGET_DIR=target cargo test --locked --no-fail-fast --manifest-path hosts/native/tests/barrier-feature-unification/Cargo.toml --features host-barriers
-              node --test hosts/wasm/js/hostmanagedhttp.test.mjs hosts/wasm/js/hostmanagedhttp-group.test.mjs
+              node ../scripts/node-test.mjs hosts/wasm/js/hostmanagedhttp.test.mjs hosts/wasm/js/hostmanagedhttp-group.test.mjs
     steps:
       - uses: actions/checkout@v7
       # Workspace test binaries exhausted runner storage; that row caches sources only.
@@ -457,6 +461,52 @@ jobs:
         env:
           CHECK_NAME: Rust / native ${{ matrix.check }}
           CHECK_COMMANDS: ${{ matrix.command }}
+        run: node harness/run-all-checks.mjs
+
+
+  # The runtime_backends Redis tests are #[ignore]d without a real server. Not a
+  # required check: a Docker Hub pull outage must not block unrelated merges.
+  candle-cache-redis:
+    needs: selection
+    name: Rust / candle-cache Redis
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      redis:
+        image: redis:7.2
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            sdk-rs/target
+          key: ${{ runner.os }}-cargo-candle-cache-redis-${{ hashFiles('sdk-rs/Cargo.lock', 'sdk-rs/rust-toolchain.toml') }}
+          restore-keys: ${{ runner.os }}-cargo-candle-cache-redis-
+      - name: Install pinned toolchain
+        run: rustup show
+      - uses: ./.github/actions/prefetch-cargo
+      # The restart test spawns its own server; take the binary from the same 7.2 image.
+      - name: Extract redis-server from the service image
+        run: |
+          docker cp '${{ job.services.redis.id }}:/usr/local/bin/redis-server' "$RUNNER_TEMP/redis-server"
+          "$RUNNER_TEMP/redis-server" --version
+      # Every ignored test in runtime_backends needs Redis, so --ignored selects exactly them.
+      - name: Run the Redis-gated runtime backend tests
+        env:
+          P3B_REDIS_URL: redis://localhost:6379
+          P3B_REDIS_SERVER: ${{ runner.temp }}/redis-server
+          CHECK_NAME: Rust / candle-cache Redis
+          CHECK_COMMANDS: cargo test --locked --no-fail-fast -p safe-cex-candle-cache --test runtime_backends -- --ignored
+        # The runner enforces the 120 s per-test cap (harness/test-time-cap.mjs).
         run: node harness/run-all-checks.mjs
 
 
@@ -659,12 +709,12 @@ jobs:
 
       - name: Prove the shipped BingX engine keeps Spot fixture exports absent
         if: matrix.family == 'bingx'
-        run: corepack yarn -s node --test sdk-rs/harness/bingxspot-admission.integration.mjs
+        run: corepack yarn -s node scripts/node-test.mjs sdk-rs/harness/bingxspot-admission.integration.mjs
       - name: Build the nondefault BingX Spot fixture engine after shipped checks
         if: matrix.family == 'bingx'
         run: |
           corepack yarn rust:build-wasm --venue bingx --bingx-spot-replay
-          BINGX_SPOT_FIXTURE=1 corepack yarn -s node --test sdk-rs/harness/bingxspot-admission.integration.mjs
+          BINGX_SPOT_FIXTURE=1 corepack yarn -s node scripts/node-test.mjs sdk-rs/harness/bingxspot-admission.integration.mjs
           corepack yarn -s node sdk-rs/harness/ci-wasm.mjs --venue bingxspot --archive sdk-rs/hosts/wasm/pkg/ci-bingxspot
       - name: Retain the separate BingX Spot fixture engine
         if: matrix.family == 'bingx'
@@ -683,7 +733,7 @@ jobs:
           (cd sdk-rs && cargo build --locked -p safe-cex-wasm --no-default-features --features hosted-operation-proof --target wasm32-unknown-unknown)
           wasm-bindgen --target nodejs --out-dir "$RUNNER_TEMP/hosted-operation-proof" sdk-rs/target/wasm32-unknown-unknown/debug/safe_cex_wasm.wasm
           printf '{"type":"commonjs"}\n' > "$RUNNER_TEMP/hosted-operation-proof/package.json"
-          HOSTED_OPERATION_WASM="$RUNNER_TEMP/hosted-operation-proof/safe_cex_wasm.js" node --test --test-timeout=10000 sdk-rs/hosts/wasm/js/hosted-operation.integration.mjs
+          HOSTED_OPERATION_WASM="$RUNNER_TEMP/hosted-operation-proof/safe_cex_wasm.js" node scripts/node-test.mjs --test-timeout=10000 sdk-rs/hosts/wasm/js/hosted-operation.integration.mjs
 
 
   combined:
@@ -737,7 +787,10 @@ jobs:
       - name: Build the combined wasm engine
         run: corepack yarn rust:build-wasm
       - name: Combined capability command conformance
-        run: corepack yarn -s node --test sdk-rs/harness/capabilities-combined.integration.mjs
+        run: corepack yarn -s node scripts/node-test.mjs sdk-rs/harness/capabilities-combined.integration.mjs
+      # The changed-integration step below runs this only when the file itself changes.
+      - name: GRVT join proof on the combined engine
+        run: corepack yarn -s node scripts/node-test.mjs sdk-rs/harness/grvt-join-proof.integration.mjs
       - name: Check the shipped combined wasm size budget
         if: needs.selection.outputs.sizeRequired == 'true'
         run: corepack yarn -s rust:wasm-budget --combined
@@ -780,7 +833,7 @@ jobs:
           const tests = JSON.parse(process.env.CHANGED_INTEGRATION_TESTS);
           if (!Array.isArray(tests) || tests.some(path => !/^sdk-rs\/harness\/[a-z0-9-]+\.integration\.[cm]?[jt]s$/.test(path))) throw new Error('Invalid integration test selection');
           if (tests.length) {
-            const child = spawnSync(process.execPath, ['--import', 'tsx', '--test', ...tests], { stdio: 'inherit' });
+            const child = spawnSync(process.execPath, ['scripts/node-test.mjs', '--import', 'tsx', ...tests], { stdio: 'inherit' });
             if (child.error || child.signal || child.status !== 0) throw new Error('Changed integration controls failed');
           }
           JS
@@ -925,6 +978,9 @@ jobs:
         run: |
           corepack yarn ${{ matrix.private_script }}
           corepack yarn -s rust:gate:record --venue ${{ matrix.venue }} --tape sdk-rs/harness/tapes/${{ matrix.venue }}-private.jsonl --books ''
+      - name: Grid proof runner (scripted venue only)
+        if: matrix.venue == 'hyperliquid'
+        run: corepack yarn rust:test-grid-proof
       - name: Hyperliquid spot-enabled account and trading (correctness)
         if: matrix.venue == 'hyperliquid'
         run: |
@@ -951,7 +1007,7 @@ jobs:
         run: corepack yarn rust:test-krakenspot-parity
       - name: Backpack selected public-only history contracts
         if: matrix.venue == 'backpack'
-        run: corepack yarn -s node --test sdk-rs/harness/backpack-history.integration.mjs
+        run: corepack yarn -s node scripts/node-test.mjs sdk-rs/harness/backpack-history.integration.mjs
       - name: Aster V3 wallet auth, builder, STP and native query contracts
         if: matrix.venue == 'asterdex'
         run: |
@@ -976,6 +1032,11 @@ jobs:
             corepack yarn rust:private-tape-okx --venue "$venue"
             corepack yarn -s rust:gate:record --venue "$venue" --tape "sdk-rs/harness/tapes/$venue-private.jsonl" --books ''
           done
+      - name: OKX full-position TP/SL leg join and deletion (Rust-only correctness)
+        if: matrix.venue == 'okx'
+        run: |
+          corepack yarn rust:private-tape-okx --legs-only
+          corepack yarn -s rust:gate:record --venue okx --tape sdk-rs/harness/tapes/okx-legs-private.jsonl --books ''
 
       - name: Bybit inverse/spot/demo public data (correctness)
         if: matrix.venue == 'bybit'
@@ -1090,7 +1151,8 @@ jobs:
       - name: Rust book delta wire through the JS decoder and SDK
         run: corepack yarn rust:test-frame-wire
       - name: Build the offline native session fixture
-        run: cargo build --locked --manifest-path sdk-rs/Cargo.toml -p safe-cex-native --example session-adapter-fixture
+        working-directory: sdk-rs
+        run: cargo build --locked -p safe-cex-native --example session-adapter-fixture
       - name: Native frame session adapter through real WebSockets
         run: corepack yarn rust:test-server-adapter
 
@@ -1143,7 +1205,7 @@ jobs:
       - name: Build the combined wasm engine
         run: corepack yarn rust:build-wasm
       - name: Combined capability command conformance
-        run: corepack yarn -s node --test sdk-rs/harness/capabilities-combined.integration.mjs
+        run: corepack yarn -s node scripts/node-test.mjs sdk-rs/harness/capabilities-combined.integration.mjs
       - name: Check the shipped combined wasm size budget
         run: corepack yarn -s rust:wasm-budget --combined
       - name: Archive same-run combined browser diagnostic
@@ -1265,6 +1327,9 @@ jobs:
           - venue: weex
             books: BTCUSDT,ETHUSDT
             private_script: rust:private-tape:weex
+          - venue: derive
+            books: ETHUSDC,BTCUSDC
+            private_script: rust:private-tape-derive
           - venue: grvt
             books: BTC_USDT_PERP,ETH_USDT_PERP
             private_script: rust:private-tape-grvt
@@ -1345,7 +1410,7 @@ jobs:
         run: corepack yarn rust:build-wasm
       - name: Combined capability command conformance
         if: inputs.replay_artifact == 'combined'
-        run: corepack yarn -s node --test sdk-rs/harness/capabilities-combined.integration.mjs
+        run: corepack yarn -s node scripts/node-test.mjs sdk-rs/harness/capabilities-combined.integration.mjs
       - name: Check the shipped combined wasm size budget
         if: inputs.replay_artifact == 'combined'
         run: corepack yarn -s rust:wasm-budget --combined
@@ -1373,7 +1438,7 @@ jobs:
         if: matrix.venue == 'bingx'
         run: corepack yarn rust:private-tape-bingxspot
       - name: Replay request normalization
-        run: corepack yarn -s node --test --test-concurrency=1 sdk-rs/harness/*.test.mjs
+        run: corepack yarn -s node scripts/node-test.mjs --test-concurrency=1 sdk-rs/harness/*.test.mjs
       - name: Credentialed lifecycle runner (scripted transport only)
         if: matrix.venue == 'binance'
         run: corepack yarn rust:test-live-smoke
@@ -1420,6 +1485,9 @@ jobs:
         run: |
           corepack yarn ${{ matrix.private_script }}
           corepack yarn -s rust:gate:record --venue ${{ matrix.venue }} --tape sdk-rs/harness/tapes/${{ matrix.venue }}-private.jsonl --runs "$PRIVATE_REPLAY_RUNS" --books ''
+      - name: Grid proof runner (scripted venue only)
+        if: matrix.venue == 'hyperliquid'
+        run: corepack yarn rust:test-grid-proof
       - name: Hyperliquid spot-enabled account and trading (correctness)
         if: matrix.venue == 'hyperliquid'
         run: |
@@ -1448,7 +1516,7 @@ jobs:
         run: corepack yarn rust:test-krakenspot-parity
       - name: Backpack selected public-only history contracts
         if: matrix.venue == 'backpack'
-        run: corepack yarn -s node --test sdk-rs/harness/backpack-history.integration.mjs
+        run: corepack yarn -s node scripts/node-test.mjs sdk-rs/harness/backpack-history.integration.mjs
       - name: Aster V3 wallet auth, builder, STP and native query contracts
         if: matrix.venue == 'asterdex'
         run: |
@@ -1473,6 +1541,11 @@ jobs:
             corepack yarn rust:private-tape-okx --venue "$venue"
             corepack yarn -s rust:gate:record --venue "$venue" --tape "sdk-rs/harness/tapes/$venue-private.jsonl" --runs "$PRIVATE_REPLAY_RUNS" --books ''
           done
+      - name: OKX full-position TP/SL leg join and deletion (Rust-only correctness)
+        if: matrix.venue == 'okx'
+        run: |
+          corepack yarn rust:private-tape-okx --legs-only
+          corepack yarn -s rust:gate:record --venue okx --tape sdk-rs/harness/tapes/okx-legs-private.jsonl --runs "$PRIVATE_REPLAY_RUNS" --books ''
 
       - name: Bybit inverse/spot/demo public data (correctness, CPU and memory)
         if: matrix.venue == 'bybit'

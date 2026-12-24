@@ -46,6 +46,7 @@ import {
 import { createPositionId } from '../../../utils/createPositionId';
 import { virtualClock } from '../../../utils/virtualClock';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs } from '../stopEntryLegs';
 import {
   createAPI,
   isCryptocomAuthenticationErrorCode,
@@ -286,6 +287,7 @@ export class CryptocomExchange extends BaseExchange {
           const qtyTick = parseFloat(m.qty_tick_size);
           const priceTick = parseFloat(m.price_tick_size);
           return {
+            reduceOnlyMarket: true,
             id: m.symbol,
             symbol: m.symbol,
             base: m.base_ccy,
@@ -519,6 +521,8 @@ export class CryptocomExchange extends BaseExchange {
   };
 
   placeOrder = async (opts: PlaceOrderOpts): Promise<string[]> => {
+    // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
+    if (refusesReduceOnlyLegs(this, opts)) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     const callerClientOrderId = this.resolveCallerClientOrderId(opts);
     try {
       const market = this.store.marketsBySymbol[opts.symbol];
@@ -662,6 +666,8 @@ export class CryptocomExchange extends BaseExchange {
   };
 
   placeOrders = async (orders: PlaceOrderOpts[]): Promise<string[]> => {
+    // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
+    if (orders.some((order) => refusesReduceOnlyLegs(this, order))) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     this.assertCallerClientOrderIds(orders);
     const orderIds: string[] = [];
 

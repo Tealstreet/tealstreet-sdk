@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display pins move; outcome and no-resend assertions stay.
 //! Behavioral contracts use the documented native transaction fields.
 mod support;
 use safe_cex_engine::model::*;
@@ -101,7 +102,7 @@ fn failure(e: &mut Engine<Lighter>) -> String {
         .find_map(|a| match a {
             Action::Notice(Notice::CommandFailed { error, .. }) => {
                 if error.outcome == Some(Outcome::Unknown) {
-                    assert!(error.message.contains(ENGINE_UNKNOWN_TEXT), "{error:?}");
+                    assert!(error.message.contains(ENGINE_UNKNOWN_TEXT) || error.message.contains("The exchange reply didn’t confirm this change. Check your open orders before trying again."), "{error:?}");
                 }
                 Some(error.message)
             }
@@ -228,6 +229,32 @@ fn placement_scales_market_metadata_and_returns_native_index() {
     assert!(e.store().order(&id).is_some());
     assert!(e.store().order(&id).unwrap().client_order_id.is_none());
     assert!(safe_cex_engine::test_support::prepared_actions(&mut e, NOW).into_iter().any(|a|matches!(a,Action::Notice(Notice::CommandDone { result:ref ids,.. }) if ids==&format!("[\"{id}\"]"))));
+}
+
+#[test]
+fn an_ecdsa_api_key_signs_placements_and_auth_tokens_with_64_byte_signatures() {
+    let mut opts = options();
+    opts.testnet = true;
+    opts.secret = Some(format!("0x{}", "4c".repeat(32)));
+    let (mut e, _) = ready_with(opts);
+    let r = begin(&mut e, vec![limit()]);
+    // base64 of r || s: 64 bytes is 88 characters (the Schnorr key's 80 bytes are 108).
+    assert_eq!(wire(&r)["Sig"].as_str().unwrap().len(), 88);
+    reply(
+        &mut e,
+        &r,
+        200,
+        r#"{"code":200,"tx_hash":"transaction-hash"}"#,
+    );
+    // The placement proof is an authenticated read.
+    let proof = http(&mut e, "/api/v1/accountOrders?");
+    let token = proof
+        .url
+        .split_once("auth=")
+        .expect("proof read carries auth")
+        .1;
+    let signature = token.rsplit(':').next().unwrap();
+    assert_eq!(signature.len(), 128, "ECDSA auth token is hex r || s");
 }
 
 #[test]
@@ -423,7 +450,22 @@ fn known_invalid_nonce_rejection_allows_only_one_fresh_nonce_retry() {
         200,
         r#"{"code":21104,"message":"invalid nonce"}"#,
     );
-    assert!(failure(&mut e).contains("invalid nonce"));
+    // TEALSTREET-NEXT-FC5: a typed, expected refusal that asks for a retry, not raw venue text.
+    let error = failed_error(&mut e, NOW + 150.0).expect("command rejection");
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::ErrorCause::StaleNonce)
+    );
+    assert_eq!(error.venue_code.as_deref(), Some("21104"));
+    assert!(error.message.ends_with("Try again."), "{error:?}");
+    assert!(!error.message.contains("invalid nonce"), "{error:?}");
+    assert!(
+        !requests_at(&mut e, NOW + 1_000.0)
+            .iter()
+            .any(|r| r.url.contains("sendTx")),
+        "never a third send"
+    );
 }
 
 #[test]
@@ -461,6 +503,10 @@ fn a_limit_amend_is_one_native_modify_that_keeps_the_order() {
         200,
         r#"{"code":200,"tx_hash":"transaction-hash"}"#,
     );
+    // AGT-77: the ACK no longer completes the amend; its executed tx does
+    // (refusal and Unknown cases live in tests/amend_proof.rs).
+    let tx = http(&mut e, "/api/v1/tx?by=hash&value=transaction-hash");
+    reply(&mut e, &tx, 200, r#"{"code":200,"status":2}"#);
     let out = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
     assert!(
         !out.iter()
@@ -642,7 +688,7 @@ fn uncertain_settings_write_fences_queued_composition_until_fresh_snapshot() {
         })
         .unwrap();
     reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":20}"#);
-    assert!(failure(&mut e).contains("awaiting reconciliation"));
+    assert!(failure(&mut e).contains("settings update hasn’t been confirmed"));
 }
 
 #[test]
@@ -691,32 +737,39 @@ fn approval_requires_unexpired_matching_integrator_and_sufficient_fee_caps() {
 
 #[test]
 fn approved_attribution_is_present_on_signed_order() {
-    let (mut e, _) = ready();
-    place(&mut e, vec![limit()]);
-    let tier = http(&mut e, "accountLimits");
-    reply(
-        &mut e,
-        &tier,
-        200,
-        r#"{"code":200,"user_tier_name":"plus"}"#,
-    );
-    let approval = http(&mut e, "/account?");
-    reply(
-        &mut e,
-        &approval,
-        200,
-        &format!(
-            r#"{{"code":200,"accounts":[{{"approved_integrators":[{{"account_index":"158385","approval_expiry":{},"max_perps_taker_fee":300,"max_perps_maker_fee":0}}]}}]}}"#,
-            NOW as u64 + 100_000
-        ),
-    );
-    let nonce = http(&mut e, "nextNonce");
-    reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
-    let r = http(&mut e, "sendTx");
-    assert_eq!(
-        wire(&r)["L2TxAttributes"],
-        json!({"1":158385,"2":250,"3":0})
-    );
+    for taker in [false, true] {
+        let (mut e, _) = ready();
+        let input = if taker {
+            order(json!({"symbol":"ETH","type":"market","side":"buy","amount":0.2}))
+        } else {
+            limit()
+        };
+        place(&mut e, vec![input]);
+        let tier = http(&mut e, "accountLimits");
+        reply(
+            &mut e,
+            &tier,
+            200,
+            r#"{"code":200,"user_tier_name":"plus"}"#,
+        );
+        let approval = http(&mut e, "/account?");
+        reply(
+            &mut e,
+            &approval,
+            200,
+            &format!(
+                r#"{{"code":200,"accounts":[{{"approved_integrators":[{{"account_index":"158385","approval_expiry":{},"max_perps_taker_fee":300,"max_perps_maker_fee":0}}]}}]}}"#,
+                NOW as u64 + 100_000
+            ),
+        );
+        let nonce = http(&mut e, "nextNonce");
+        reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+        let r = http(&mut e, "sendTx");
+        assert_eq!(
+            wire(&r)["L2TxAttributes"],
+            json!({"1":158385,"2":250,"3":0})
+        );
+    }
 }
 
 #[test]
@@ -806,7 +859,7 @@ fn an_omitted_flat_market_does_not_clear_uncertain_settings_barrier() {
     );
     let nonce = http(&mut e, "nextNonce");
     reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":20}"#);
-    assert!(failure(&mut e).contains("awaiting reconciliation"));
+    assert!(failure(&mut e).contains("settings update hasn’t been confirmed"));
 }
 
 #[test]
@@ -890,7 +943,7 @@ fn completion(e: &mut Engine<Lighter>) -> (String, Option<Outcome>) {
         .find_map(|a| match a {
             Action::Notice(Notice::CommandFailed { error, .. }) => {
                 if error.outcome == Some(Outcome::Unknown) {
-                    assert!(error.message.contains(ENGINE_UNKNOWN_TEXT), "{error:?}");
+                    assert!(error.message.contains(ENGINE_UNKNOWN_TEXT) || error.message.contains("The exchange reply didn’t confirm this change. Check your open orders before trying again."), "{error:?}");
                 }
                 Some((error.message, error.outcome))
             }
@@ -919,6 +972,98 @@ fn only_uncertain_submissions_report_an_unknown_outcome() {
             "{status} {body}: {message}"
         );
     }
+}
+
+#[test]
+fn unknown_telemetry_is_once_per_completion_and_absent_for_refusals() {
+    check_unknown_telemetry(&[
+        (503, r#"{"code":503,"message":"unavailable"}"#, 1),
+        (400, r#"{"code":21600,"message":"invalid order"}"#, 0),
+    ]);
+}
+
+#[test]
+fn unknown_telemetry_is_once_for_venue_decoded_uncertainty() {
+    check_unknown_telemetry(&[
+        (200, "not json", 1),
+        (200, r#"{"code":23000,"message":"quota"}"#, 1),
+    ]);
+}
+
+fn check_unknown_telemetry(cases: &[(u16, &str, usize)]) {
+    for &(status, body, expected) in cases {
+        let (mut e, _) = ready_unattributed();
+        let r = begin(&mut e, vec![limit()]);
+        reply(&mut e, &r, status, body);
+        let actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+        let events: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown" => {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events.len(), expected, "{status} {body}");
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 7, .. })))
+                .count(),
+            1
+        );
+        // A nonempty Unknown journal reports through `trade_finish`'s journal
+        // event; only an empty journal uses the request-correlated projection.
+        if let Some(event) = events
+            .first()
+            .filter(|event| event.fields.iter().all(|(key, _)| *key != "journal"))
+        {
+            assert!(
+                event
+                    .fields
+                    .contains(&("request", r.id.0.to_string().into()))
+            );
+            assert!(event.fields.contains(&("status", status.into())));
+        }
+        reply(&mut e, &r, status, body);
+        reply(&mut e, &r, 200, r#"{"code":200,"tx_hash":"late"}"#);
+        assert!(
+            !safe_cex_engine::test_support::prepared_actions(&mut e, NOW)
+                .iter()
+                .any(|a| matches!(a,
+            Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown"))
+        );
+    }
+}
+
+#[test]
+fn unknown_telemetry_omits_status_for_released_transport_failure() {
+    let (mut e, _) = ready_unattributed();
+    let r = begin(&mut e, vec![limit()]);
+    e.handle(
+        NOW,
+        Event::HttpFailed {
+            request: r.id,
+            error: "synthetic transport loss",
+        },
+    );
+    let events: Vec<_> = safe_cex_engine::test_support::prepared_actions(&mut e, NOW)
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown" => {
+                Some(event)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert!(
+        events[0]
+            .fields
+            .contains(&("request", r.id.0.to_string().into()))
+    );
+    assert!(!events[0].fields.iter().any(|(key, _)| *key == "status"));
 }
 
 #[test]
@@ -1116,7 +1261,7 @@ fn released_http_throttles_are_unknown_and_never_replay() {
         if status == 429 {
             assert_eq!(error.kind, Some(ErrorKind::RateLimited));
             assert_eq!(error.outcome, Some(Outcome::Unknown));
-            assert!(error.message.contains(ENGINE_UNKNOWN_TEXT));
+            assert!(error.message.contains("The exchange reply didn’t confirm this change. Check your open orders before trying again."));
             assert_eq!(error.venue_code, None);
         } else {
             assert_eq!(error.kind, Some(ErrorKind::Internal));
@@ -1352,6 +1497,15 @@ fn rate_limits_do_not_enter_nonce_retry_and_failed_prerequisites_are_not_sent() 
             .any(|a| matches!(a,Action::SetTimer {at_ms,..} if *at_ms < NOW+500.0))
     );
     assert!(out.iter().any(|a|matches!(a,Action::Notice(Notice::CommandFailed {error,..}) if error.kind==Some(ErrorKind::Rejected)&&error.outcome==Some(Outcome::Rejected))), "{out:?}");
+    // A rate-limited 21104 is no stale-nonce refusal: it never says "try again" (FC5).
+    assert!(
+        out.iter().any(
+            |a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+        if error.cause_code != Some(safe_cex_engine::ErrorCause::StaleNonce)
+            && !error.message.contains("Try again"))
+        ),
+        "{out:?}"
+    );
     for status in [405, 429] {
         let (mut e, _) = ready_unattributed();
         place(&mut e, vec![limit()]);
@@ -1412,7 +1566,7 @@ fn bare_rate_code_fences_dependent_settings_until_reconciliation() {
         !out.iter()
             .any(|a| matches!(a,Action::Http(r) if r.url.contains("sendTx")))
     );
-    assert!(out.iter().any(|a|matches!(a,Action::Notice(Notice::CommandFailed {command:9,error}) if error.message.contains("awaiting reconciliation"))));
+    assert!(out.iter().any(|a|matches!(a,Action::Notice(Notice::CommandFailed {command:9,error}) if error.message.contains("settings update hasn’t been confirmed"))));
 }
 
 #[test]
@@ -1496,7 +1650,7 @@ fn unproven_codes_in_a_200_stay_unknown_and_clear_on_the_next_read() {
         assert!(
             fenced.iter().any(|a| matches!(a,
             Action::Notice(Notice::CommandFailed { error, .. })
-                if error.message.contains("uncertain"))),
+                if error.message.contains("confirm"))),
             "{code}: {fenced:?}"
         );
         for read in &reads {
@@ -1553,7 +1707,13 @@ fn a_maker_only_key_refusal_says_what_the_key_allows() {
             .expect("maker-only failure");
         let diagnostic = "This Lighter API key is maker-only, which allows only post-only orders and cancels; change leverage or place market and stop orders from a key that is not maker-only: maker-only api key can only send 0ms delay transactions";
         if error.outcome == Some(Outcome::Unknown) {
-            assert!(error.message.contains(ENGINE_UNKNOWN_TEXT));
+            // A leverage change is a setting, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+            assert!(
+                error.message.contains(
+                    "We couldn’t confirm this change. Check the setting before trying again."
+                ),
+                "{body}"
+            );
             assert_eq!(
                 error.venue_message.as_deref(),
                 Some("maker-only api key can only send 0ms delay transactions")
@@ -1930,7 +2090,7 @@ fn unknown_exception_empty_hash(mut e: Engine<Lighter>, orders: Vec<PlaceOrderOp
         error.legacy_text().contains(&accepted),
         "accepted prefix missing: {error:?}"
     );
-    assert!(error.message.contains(ENGINE_UNKNOWN_TEXT), "{error:?}");
+    assert!(error.message.contains(ENGINE_UNKNOWN_TEXT) || error.message.contains("The exchange reply didn’t confirm this change. Check your open orders before trying again."), "{error:?}");
     assert_eq!(
         error.partial.as_ref().unwrap().order_ids.as_slice(),
         std::slice::from_ref(&accepted)
@@ -1957,22 +2117,13 @@ fn unknown_exception_empty_hash(mut e: Engine<Lighter>, orders: Vec<PlaceOrderOp
             .iter()
             .any(|(key, value)| *key == "outcome" && value.as_str() == Some("unknown"))
     );
-    let report = event
-        .fields
-        .iter()
-        .find_map(|(key, value)| (*key == "journal").then(|| value.as_str()).flatten())
-        .expect("journal snapshot");
-    let decoded: Value = serde_json::from_str(report).unwrap();
-    // Pin the legacy Value encoding: sorted keys, compact arrays, and string indexes.
-    assert_eq!(
-        report,
-        format!(
-            r#"{{"notSent":{},"placed":{},"unknown":{}}}"#,
-            decoded["notSent"],
-            json!([accepted]),
-            json!(unknown_ids)
-        )
+    assert!(
+        event
+            .fields
+            .contains(&("placedOrderIds", accepted.clone().into())),
+        "{event:?}"
     );
+    assert!(!event.fields.iter().any(|(key, _)| *key == "journal"));
     assert_eq!(
         error.message,
         format!(
@@ -1981,10 +2132,6 @@ fn unknown_exception_empty_hash(mut e: Engine<Lighter>, orders: Vec<PlaceOrderOp
             json!([accepted])
         )
     );
-    let report = decoded;
-    assert_eq!(report["placed"], json!([accepted]));
-    assert_eq!(report["unknown"], json!(unknown_ids));
-    assert!(!report["notSent"].as_array().unwrap().is_empty());
 }
 
 #[test]
@@ -2127,31 +2274,793 @@ fn unknown_exception_prior_group(observed: usize) {
         .expect("terminal Unknown");
     assert_eq!(error.outcome, Some(Outcome::Unknown));
     assert!(error.message.contains(ENGINE_UNKNOWN_TEXT));
-    let journal = actions
+    let placed = actions
         .iter()
         .find_map(|a| match a {
-            Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown" => event
-                .fields
-                .iter()
-                .find_map(|(key, value)| (*key == "journal").then(|| value.as_str()).flatten()),
+            Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown" => {
+                event.fields.iter().find_map(|(key, value)| {
+                    (*key == "placedOrderIds").then(|| value.as_str()).flatten()
+                })
+            }
             _ => None,
         })
-        .expect("journal");
-    let journal: Value = serde_json::from_str(journal).unwrap();
-    assert_eq!(journal["placed"], json!(group_ids[..observed]), "{error:?}");
-    assert_eq!(journal["unknown"], json!(unknown), "{error:?}");
-    assert_eq!(journal["notSent"].as_array().unwrap().len(), 1);
+        .expect("Unknown telemetry");
+    assert_eq!(placed, group_ids[..observed].join(","), "{error:?}");
     assert!(
         error
             .message
-            .contains(&format!("unknown order indexes: {}", journal["unknown"]))
+            .contains(&format!("unknown order indexes: {}", json!(unknown)))
     );
     if observed == 0 {
         assert!(!error.message.contains("previously placed"), "{error:?}");
     } else {
         assert!(error.message.contains(&format!(
             "previously placed order indexes: {}",
-            journal["placed"]
+            json!(group_ids[..observed])
         )));
     }
+}
+
+fn exempt_options(robinhood: bool) -> Options {
+    let mut opts = options();
+    opts.robinhood = robinhood;
+    opts.skip_builder_fee = true;
+    opts
+}
+
+/// Off case: `approved_attribution_is_present_on_signed_order` (tier, approval, attributes).
+#[test]
+fn a_builder_fee_exempt_account_skips_the_tier_and_approval_reads_and_signs_without_attributes() {
+    for (robinhood, taker) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut e, _) = ready_with(exempt_options(robinhood));
+        let input = if taker {
+            order(json!({"symbol":"ETH","type":"market","side":"buy","amount":0.2}))
+        } else {
+            limit()
+        };
+        place(&mut e, vec![input]);
+        let actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+        let reads: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Http(r) => Some(r.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reads.len(), 1, "robinhood={robinhood}: {actions:?}");
+        assert!(
+            reads[0].url.contains("nextNonce"),
+            "no tier or approval read: {actions:?}"
+        );
+        reply(&mut e, &reads[0], 200, r#"{"code":200,"nonce":10}"#);
+        let r = http(&mut e, "sendTx");
+        if taker {
+            assert_eq!(wire(&r)["TimeInForce"], 0, "taker must stay IOC");
+        }
+        assert!(
+            wire(&r).get("L2TxAttributes").is_none(),
+            "robinhood={robinhood}"
+        );
+    }
+}
+
+#[test]
+fn a_nonce_retry_of_a_builder_fee_exempt_order_stays_unattributed() {
+    // The 21104 retry re-signs from the job's latched decision.
+    let (mut e, _) = ready_with(exempt_options(false));
+    let first = begin(&mut e, vec![limit()]);
+    assert!(wire(&first).get("L2TxAttributes").is_none());
+    reply(
+        &mut e,
+        &first,
+        200,
+        r#"{"code":21104,"message":"invalid nonce"}"#,
+    );
+    let later = NOW + 5_000.0;
+    let t = timer(&mut e);
+    e.handle(later, Event::TimerFired { timer: t });
+    let nonce = http_at(&mut e, later, "nextNonce");
+    reply_at(&mut e, later, &nonce, 200, r#"{"code":200,"nonce":20}"#);
+    let out = safe_cex_engine::test_support::prepared_actions(&mut e, later);
+    let mut sent = out.iter().filter_map(|a| match a {
+        Action::Http(r) => Some(r),
+        _ => None,
+    });
+    let retry = sent.next().expect("the one retry");
+    assert!(retry.url.contains("sendTx"), "{out:?}");
+    assert!(sent.next().is_none(), "{out:?}");
+    assert_eq!(wire(retry)["Nonce"], 20);
+    assert!(wire(retry).get("L2TxAttributes").is_none());
+}
+
+#[test]
+fn decoded_unknown_uses_closed_fields() {
+    for (status, body) in [
+        (200, "not json"),
+        (200, r#"{"code":23000,"message":"quota"}"#),
+    ] {
+        let (mut e, _) = ready_unattributed();
+        let r = begin(&mut e, vec![limit()]);
+        reply(&mut e, &r, status, body);
+        let actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+        let events: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notice(Notice::Event(ev)) if ev.code == "order.outcome_unknown" => Some(ev),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events.len(), 1);
+        let mut keys: Vec<_> = events[0].fields.iter().map(|(k, _)| *k).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "command",
+                "outcome",
+                "placedOrderIds",
+                "request",
+                "status",
+                "unknownIndices"
+            ],
+            "{body}: {:?}",
+            events[0]
+        );
+    }
+}
+
+#[test]
+fn review_venue_decoded_unknown_uses_the_closed_nx_projection() {
+    for body in ["not json", r#"{"code":23000,"message":"quota"}"#] {
+        let (mut e, _) = ready_unattributed();
+        let r = begin(&mut e, vec![limit()]);
+        reply(&mut e, &r, 200, body);
+        let actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+        let events: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown" => {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events.len(), 1, "{body}");
+        let event = events[0];
+        let mut keys: Vec<_> = event.fields.iter().map(|(key, _)| *key).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "command",
+                "outcome",
+                "placedOrderIds",
+                "request",
+                "status",
+                "unknownIndices"
+            ],
+            "{body}: NX #9262 closed field set, got {event:?}"
+        );
+        assert!(event.fields.contains(&("command", "command.7".into())));
+        assert!(
+            event
+                .fields
+                .contains(&("request", r.id.0.to_string().into()))
+        );
+        assert_eq!(event.level, safe_cex_engine::Level::Warn);
+        assert_eq!(event.message, safe_cex_engine::UNKNOWN_OUTCOME_TEXT);
+    }
+}
+
+#[test]
+fn review_decoded_setting_unknown_is_request_correlated_once() {
+    for body in ["not json", r#"{"code":23000,"message":"quota"}"#] {
+        let (mut e, _) = ready_unattributed();
+        e.handle(
+            NOW,
+            Event::Command(Command::SetLeverage {
+                command: 8,
+                symbol: "ETH".into(),
+                leverage: 12.0,
+                side: None,
+            }),
+        );
+        let nonce = http(&mut e, "nextNonce");
+        reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+        let write = http(&mut e, "sendTx");
+        reply(&mut e, &write, 200, body);
+        let actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+        assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 8, error }) if error.outcome == Some(Outcome::Unknown))), "{body}: {actions:?}");
+        let events: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown" => {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events.len(), 1, "{body}: {events:?}");
+        assert!(events[0].fields.contains(&("command", "command.8".into())));
+        assert!(
+            events[0]
+                .fields
+                .contains(&("request", write.id.0.to_string().into()))
+        );
+        assert!(events[0].fields.contains(&("status", 200u16.into())));
+    }
+}
+
+/// The account stream maps client index 42 to native order 99, then a snapshot
+/// replaces the rows. With `lost_42`, native order 42 (a different order) is kept as
+/// a lost copy; without it, 42 names only the placement.
+fn client_index_42_maps_to_native_99(lost_42: bool) -> Engine<Lighter> {
+    let (mut e, socket) = ready_unattributed();
+    assert!(e.store().order("42").is_some(), "native order 42 rests");
+    let row = json!({"order_index":"99","client_order_index":"42","market_id":1,"status":"open","type":"limit",
+        "time_in_force":1,"is_ask":false,"initial_base_amount":"2","filled_base_amount":"0",
+        "remaining_base_amount":"2","price":"90"});
+    message(
+        &mut e,
+        socket,
+        NOW,
+        &json!({"channel":"account_all_orders:718895","orders":{"1":[row]}}).to_string(),
+    );
+    let mapped = e.store().order("99").expect("stream row").clone();
+    e.store_mut().set_orders(vec![mapped]);
+    if !lost_42 {
+        e.store_mut().forget_lost_orders(&["42"]);
+    }
+    assert_eq!(e.store().lost_order("42").is_some(), lost_42);
+    e.handle(
+        NOW,
+        Event::Command(Command::CancelOrders {
+            command: 8,
+            ids: vec!["42".into()],
+        }),
+    );
+    e
+}
+
+/// A lost copy of native order 42 never replaces client index 42's mapping: the
+/// mapping wins, as before TEAL-303, so the cancel signs 99 and never 42.
+#[test]
+fn a_lost_native_row_never_overrides_a_different_orders_client_index() {
+    let mut e = client_index_42_maps_to_native_99(true);
+    let nonce = http(&mut e, "nextNonce");
+    reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    let cancel = http(&mut e, "sendTx");
+    assert_eq!(param(&cancel, "tx_type"), "15");
+    assert_eq!(wire(&cancel)["Index"], 99);
+    assert!(e.store().lost_order("42").is_some(), "42 is untouched");
+}
+
+/// Control: with no other order claiming 42, the client index cancels native 99.
+#[test]
+fn a_client_index_cancel_without_a_colliding_row_signs_its_native_order() {
+    let mut e = client_index_42_maps_to_native_99(false);
+    let nonce = http(&mut e, "nextNonce");
+    reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    let cancel = http(&mut e, "sendTx");
+    assert_eq!(param(&cancel, "tx_type"), "15");
+    assert_eq!(wire(&cancel)["Index"], 99);
+}
+
+const NAMED_NATIVE: &str = "2533274198957701";
+
+/// Places one limit, then the account stream names its native order: returns its
+/// client index (the id `PlaceOrders` returned).
+fn placed_and_named(e: &mut Engine<Lighter>, socket: safe_cex_engine::SocketId) -> String {
+    let r = begin(e, vec![limit()]);
+    ack(e, &r);
+    let client = wire(&r)["ClientOrderIndex"].as_u64().unwrap().to_string();
+    let row = json!({"order_index":NAMED_NATIVE,"client_order_index":client,"market_id":1,"status":"open",
+        "type":"limit","time_in_force":1,"is_ask":false,"initial_base_amount":"0.2","filled_base_amount":"0",
+        "remaining_base_amount":"0.2","price":"90"});
+    message(
+        e,
+        socket,
+        NOW,
+        &json!({"channel":"account_all_orders:718895","orders":{"1":[row]}}).to_string(),
+    );
+    assert!(
+        e.store().order(NAMED_NATIVE).is_some(),
+        "the stream names it"
+    );
+    client
+}
+
+/// Cancels `id` at `now`; returns the order index the signed cancel names.
+fn cancel_signs(e: &mut Engine<Lighter>, now: f64, id: &str) -> Value {
+    e.handle(
+        now,
+        Event::Command(Command::CancelOrders {
+            command: 8,
+            ids: vec![id.into()],
+        }),
+    );
+    let mut actions = safe_cex_engine::test_support::prepared_actions(e, now);
+    if let Some(nonce) = actions.iter().find_map(|a| match a {
+        Action::Http(r) if r.url.contains("nextNonce") => Some(r.clone()),
+        _ => None,
+    }) {
+        reply_at(e, now, &nonce, 200, r#"{"code":200,"nonce":20}"#);
+        actions = safe_cex_engine::test_support::prepared_actions(e, now);
+    }
+    let cancel = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.contains("sendTx") => Some(r.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no signed cancel: {actions:?}"));
+    assert_eq!(param(&cancel, "tx_type"), "15");
+    wire(&cancel)["Index"].clone()
+}
+
+/// A snapshot without the placement row keeps it as a lost copy under its client
+/// index. That copy is the placement itself, so cancelling the returned id signs
+/// the native order the stream named.
+#[test]
+fn a_kept_copy_of_our_placement_row_cancels_its_named_native_order() {
+    let (mut e, socket) = ready_unattributed();
+    let client = placed_and_named(&mut e, socket);
+    let named = e.store().order(NAMED_NATIVE).unwrap().clone();
+    e.store_mut().set_orders(vec![named]);
+    assert!(e.store().order(&client).is_none());
+    assert!(
+        e.store().lost_order(&client).is_some(),
+        "kept as a lost copy"
+    );
+    assert_eq!(
+        cancel_signs(&mut e, NOW, &client),
+        NAMED_NATIVE.parse::<u64>().unwrap()
+    );
+}
+
+/// The same in sequence: the census the acknowledgement requests answers after the
+/// stream names the order, and lists only its native row.
+#[test]
+fn a_post_write_census_keeps_the_returned_id_cancelling_its_native_order() {
+    let (mut e, socket) = ready_unattributed();
+    place(&mut e, vec![limit()]);
+    let nonce = http(&mut e, "nextNonce");
+    reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    let send = http(&mut e, "sendTx");
+    let client = wire(&send)["ClientOrderIndex"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    reply(
+        &mut e,
+        &send,
+        200,
+        r#"{"code":200,"tx_hash":"transaction-hash"}"#,
+    );
+    let acked = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+    let rest = answer_proofs(&mut e, NOW, acked, "open");
+    let census = rest
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.contains("accountActiveOrders") => Some(r),
+            _ => None,
+        })
+        .expect("post-write census");
+    let row = json!({"order_index":NAMED_NATIVE,"client_order_index":client,"market_id":1,"status":"open",
+        "type":"limit","time_in_force":1,"is_ask":false,"initial_base_amount":"0.2","filled_base_amount":"0",
+        "remaining_base_amount":"0.2","price":"90"});
+    message(
+        &mut e,
+        socket,
+        NOW,
+        &json!({"channel":"account_all_orders:718895","orders":{"1":[row.clone()]}}).to_string(),
+    );
+    let listed = json!({"code":200,"orders":[row]}).to_string();
+    reply(&mut e, &census, 200, &listed);
+    // The stream outran that census, so a follow-up census reads again.
+    let mut now = NOW;
+    let follow_up = loop {
+        let actions = safe_cex_engine::test_support::prepared_actions(&mut e, now);
+        if let Some(read) = actions.iter().find_map(|a| match a {
+            Action::Http(r) if r.url.contains("accountActiveOrders") => Some(r.clone()),
+            _ => None,
+        }) {
+            break read;
+        }
+        let (timer, at) = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+                _ => None,
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap_or_else(|| panic!("no follow-up census: {actions:?}"));
+        now = at;
+        e.handle(now, Event::TimerFired { timer });
+    };
+    reply_at(&mut e, now, &follow_up, 200, &listed);
+    assert!(e.store().order(&client).is_none(), "the census drops it");
+    assert!(
+        e.store().lost_order(&client).is_some(),
+        "kept as a lost copy"
+    );
+    assert_eq!(
+        cancel_signs(&mut e, now, &client),
+        NAMED_NATIVE.parse::<u64>().unwrap()
+    );
+}
+
+/// Cancels `id` at `now` expecting a refusal: nothing is signed, and the refusal
+/// is NotSent.
+fn cancel_refused(e: &mut Engine<Lighter>, now: f64, id: &str) -> String {
+    e.handle(
+        now,
+        Event::Command(Command::CancelOrders {
+            command: 8,
+            ids: vec![id.into()],
+        }),
+    );
+    let actions = safe_cex_engine::test_support::prepared_actions(e, now);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.contains("sendTx") || r.url.contains("nextNonce"))),
+        "nothing is signed: {actions:?}"
+    );
+    let failed = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 8, error }) => Some(error.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("refused: {actions:?}"));
+    assert_eq!(failed.outcome, Some(Outcome::NotSent), "{failed:?}");
+    failed.message
+}
+
+/// A different native order later arrives under our placement's client index, then a
+/// snapshot drops both. The returned id still maps to the named native order, whose
+/// row is gone, so the cancel is refused unsent exactly as before TEAL-303; neither
+/// lost copy is signed.
+#[test]
+fn a_stale_placement_id_never_routes_a_different_native_orders_cancel() {
+    let (mut e, socket) = ready_unattributed();
+    let client = placed_and_named(&mut e, socket);
+    let other = json!({"order_index":client,"client_order_index":0,"market_id":1,"status":"open",
+        "type":"limit","time_in_force":1,"is_ask":false,"initial_base_amount":"0.3","filled_base_amount":"0",
+        "remaining_base_amount":"0.3","price":"95"});
+    message(
+        &mut e,
+        socket,
+        NOW,
+        &json!({"channel":"account_all_orders:718895","orders":{"1":[other]}}).to_string(),
+    );
+    assert_eq!(
+        e.store().order(&client).unwrap().price,
+        95.0,
+        "the native row"
+    );
+    e.store_mut().set_orders(vec![]);
+    assert!(e.store().lost_order(&client).is_some());
+    assert!(e.store().lost_order(NAMED_NATIVE).is_some());
+    let message = cancel_refused(&mut e, NOW, &client);
+    assert!(message.contains("has no row yet"), "{message}");
+    assert!(e.store().lost_order(&client).is_some());
+    assert!(e.store().lost_order(NAMED_NATIVE).is_some());
+}
+
+/// The bounded client mapping table cycles while our placement's row is a lost copy;
+/// a later stream row restores the mapping, and the returned id signs its native order.
+#[test]
+fn a_cycled_client_mapping_keeps_the_returned_id_cancelling_its_native_order() {
+    let (mut e, socket) = ready_unattributed();
+    let client = placed_and_named(&mut e, socket);
+    let named = e.store().order(NAMED_NATIVE).unwrap().clone();
+    e.store_mut().set_orders(vec![named]);
+    assert!(e.store().lost_order(&client).is_some());
+    let others: Vec<Value> = (0..1_001u64)
+        .map(|i| {
+            json!({"order_index":(3_000_000_000_000_000 + i).to_string(),"client_order_index":(1_000 + i).to_string(),
+                "market_id":1,"status":"open","type":"limit","time_in_force":1,"is_ask":false,
+                "initial_base_amount":"0.1","filled_base_amount":"0","remaining_base_amount":"0.1","price":"80"})
+        })
+        .collect();
+    message(
+        &mut e,
+        socket,
+        NOW,
+        &json!({"channel":"account_all_orders:718895","orders":{"1":others}}).to_string(),
+    );
+    assert!(
+        e.store().lost_order(&client).is_some(),
+        "the copy outlives the cycle"
+    );
+    let row = json!({"order_index":NAMED_NATIVE,"client_order_index":client,"market_id":1,"status":"open",
+        "type":"limit","time_in_force":1,"is_ask":false,"initial_base_amount":"0.2","filled_base_amount":"0",
+        "remaining_base_amount":"0.2","price":"90"});
+    message(
+        &mut e,
+        socket,
+        NOW,
+        &json!({"channel":"account_all_orders:718895","orders":{"1":[row]}}).to_string(),
+    );
+    assert_eq!(
+        cancel_signs(&mut e, NOW, &client),
+        NAMED_NATIVE.parse::<u64>().unwrap()
+    );
+}
+
+/// TEAL-303: an id with no current row and no client mapping cancels through its
+/// lost copy.
+#[test]
+fn an_unmapped_id_with_only_a_lost_copy_cancels_through_it() {
+    let (mut e, _socket) = ready_unattributed();
+    assert!(e.store().order("42").is_some(), "native order 42 rests");
+    e.store_mut().set_orders(vec![]);
+    assert!(e.store().order("42").is_none());
+    assert!(e.store().lost_order("42").is_some(), "kept as a lost copy");
+    assert_eq!(cancel_signs(&mut e, NOW, "42"), 42);
+}
+
+fn failed_error(e: &mut Engine<Lighter>, now: f64) -> Option<safe_cex_engine::VenueError> {
+    safe_cex_engine::test_support::prepared_actions(e, now)
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { error, .. }) => Some(error),
+            _ => None,
+        })
+}
+
+/// Sends one cancel transaction: answers the nonce read with `nonce` if the engine
+/// asks for one, and returns the signed sendTx.
+fn cancel_send(e: &mut Engine<Lighter>, now: f64, nonce: u64) -> HttpRequest {
+    let mut actions = safe_cex_engine::test_support::prepared_actions(e, now);
+    if let Some(read) = actions.iter().find_map(|a| match a {
+        Action::Http(r) if r.url.contains("nextNonce") => Some(r.clone()),
+        _ => None,
+    }) {
+        let body = format!(r#"{{"code":200,"nonce":{nonce}}}"#);
+        reply_at(e, now, &read, 200, &body);
+        actions = safe_cex_engine::test_support::prepared_actions(e, now);
+    }
+    let send = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.contains("sendTx") => Some(r.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no signed cancel: {actions:?}"));
+    assert_eq!(param(&send, "tx_type"), "15");
+    assert_eq!(wire(&send)["Nonce"], nonce);
+    send
+}
+
+fn fire_pace(e: &mut Engine<Lighter>, at: f64) {
+    let t = timer(e);
+    e.handle(at, Event::TimerFired { timer: t });
+}
+
+/// TEALSTREET-NEXT-FC5: another session on the same API key takes nonces between
+/// this engine's writes. Every transaction of a multi-order cancel must recover its
+/// own stale nonce; the one resync used to be spent for the whole command, so the
+/// second cancel's `21104 invalid nonce` failed it.
+#[test]
+fn every_cancel_of_a_multi_order_cancel_resyncs_its_own_stale_nonce() {
+    let (mut e, _) = ready_unattributed();
+    let mut second = e.store().order("42").unwrap().clone();
+    second.id = "43".into();
+    let first = e.store().order("42").unwrap().clone();
+    e.store_mut().set_orders(vec![first, second]);
+    e.handle(
+        NOW,
+        Event::Command(Command::CancelOrders {
+            command: 8,
+            ids: vec!["42".into(), "43".into()],
+        }),
+    );
+    let refused = r#"{"code":21104,"message":"invalid nonce"}"#;
+    let send = cancel_send(&mut e, NOW, 10);
+    assert_eq!(wire(&send)["Index"], 42);
+    reply(&mut e, &send, 200, refused);
+    fire_pace(&mut e, NOW + 150.0);
+    let send = cancel_send(&mut e, NOW + 150.0, 11);
+    assert_eq!(wire(&send)["Index"], 42);
+    reply_at(
+        &mut e,
+        NOW + 150.0,
+        &send,
+        200,
+        r#"{"code":200,"tx_hash":"cancel-42"}"#,
+    );
+    fire_pace(&mut e, NOW + 250.0);
+    // The other session took 12 as well.
+    let send = cancel_send(&mut e, NOW + 250.0, 12);
+    assert_eq!(wire(&send)["Index"], 43);
+    reply_at(&mut e, NOW + 250.0, &send, 200, refused);
+    let actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 250.0);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { .. }))),
+        "the second cancel's stale nonce failed the command: {actions:?}"
+    );
+    let t = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms == NOW + 400.0 => Some(*timer),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no resync wait: {actions:?}"));
+    e.handle(NOW + 400.0, Event::TimerFired { timer: t });
+    let send = cancel_send(&mut e, NOW + 400.0, 13);
+    assert_eq!(wire(&send)["Index"], 43);
+    reply_at(
+        &mut e,
+        NOW + 400.0,
+        &send,
+        200,
+        r#"{"code":200,"tx_hash":"cancel-43"}"#,
+    );
+    assert!(
+        safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 400.0)
+            .into_iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 8, .. })))
+    );
+}
+
+/// An acknowledged cancel may have landed, so a later cancel of the same command
+/// that exhausts its 21104 retry keeps the plain refusal: no "try again", no cause.
+#[test]
+fn a_final_nonce_refusal_after_an_acknowledged_cancel_never_says_try_again() {
+    let (mut e, _) = ready_unattributed();
+    let mut second = e.store().order("42").unwrap().clone();
+    second.id = "43".into();
+    let first = e.store().order("42").unwrap().clone();
+    e.store_mut().set_orders(vec![first, second]);
+    e.handle(
+        NOW,
+        Event::Command(Command::CancelOrders {
+            command: 8,
+            ids: vec!["42".into(), "43".into()],
+        }),
+    );
+    let refused = r#"{"code":21104,"message":"invalid nonce"}"#;
+    let send = cancel_send(&mut e, NOW, 10);
+    assert_eq!(wire(&send)["Index"], 42);
+    reply(&mut e, &send, 200, r#"{"code":200,"tx_hash":"cancel-42"}"#);
+    fire_pace(&mut e, NOW + 100.0);
+    let send = cancel_send(&mut e, NOW + 100.0, 11);
+    assert_eq!(wire(&send)["Index"], 43);
+    reply_at(&mut e, NOW + 100.0, &send, 200, refused);
+    fire_pace(&mut e, NOW + 250.0);
+    let send = cancel_send(&mut e, NOW + 250.0, 12);
+    assert_eq!(wire(&send)["Index"], 43);
+    reply_at(&mut e, NOW + 250.0, &send, 200, refused);
+    let error = failed_error(&mut e, NOW + 250.0).expect("command rejection");
+    assert_eq!(error.cause_code, None, "{error:?}");
+    assert!(!error.message.contains("Try again"), "{error:?}");
+    assert!(
+        !requests_at(&mut e, NOW + 1_000.0)
+            .iter()
+            .any(|r| r.url.contains("sendTx")),
+        "never a third send"
+    );
+}
+
+/// A write queued behind an unproven placement waits for it and takes the next
+/// local nonce: one engine never signs two transactions concurrently.
+#[test]
+fn a_cancel_issued_during_a_placement_waits_and_takes_the_next_nonce() {
+    let (mut e, _) = ready_unattributed();
+    let placement = begin(&mut e, vec![limit()]);
+    assert_eq!(wire(&placement)["Nonce"], 10);
+    e.handle(
+        NOW,
+        Event::Command(Command::CancelOrders {
+            command: 9,
+            ids: vec!["42".into()],
+        }),
+    );
+    assert!(
+        !requests(&mut e).iter().any(|r| r.url.contains("sendTx")),
+        "the cancel waits for the placement's reply"
+    );
+    ack(&mut e, &placement);
+    let mut timers = Timers::new();
+    let actions = advance(&mut e, &mut timers, NOW + 1_000.0);
+    let cancel = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.contains("sendTx") => Some(r.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no cancel: {actions:?}"));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.contains("nextNonce"))),
+        "the local sequence continues"
+    );
+    assert_eq!(param(&cancel, "tx_type"), "15");
+    assert_eq!(wire(&cancel)["Nonce"], 11);
+}
+
+/// A modify answered 21104 is never resent; its journal keeps Lighter's own words
+/// while the user sees the presented refusal.
+#[test]
+fn a_modify_nonce_refusal_keeps_the_venue_text() {
+    let (mut e, _) = ready_unattributed();
+    e.handle(
+        NOW,
+        Event::Command(Command::AmendOrder {
+            command: 8,
+            id: "42".into(),
+            price: Some(92.0),
+            amount: None,
+        }),
+    );
+    let nonce = http(&mut e, "nextNonce");
+    reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    let send = http(&mut e, "sendTx");
+    assert_eq!(param(&send, "tx_type"), "17");
+    reply(
+        &mut e,
+        &send,
+        200,
+        r#"{"code":21104,"message":"invalid nonce"}"#,
+    );
+    let error = failed_error(&mut e, NOW).expect("command rejection");
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(
+        error.venue_message.as_deref(),
+        Some("invalid nonce"),
+        "{error:?}"
+    );
+    assert!(
+        error.message.starts_with("Lighter order not changed: "),
+        "{error:?}"
+    );
+    assert!(
+        !requests_at(&mut e, NOW + 1_000.0)
+            .iter()
+            .any(|r| r.url.contains("sendTx") || r.url.contains("nextNonce")),
+        "a modify is never resent"
+    );
+}
+
+/// A batch answered 21104 may have had some transactions accepted: Unknown, never
+/// resent, and no expected-refusal cause.
+#[test]
+fn a_batch_answered_21104_is_unknown_and_never_resent() {
+    let (mut e, _) = ready_unattributed();
+    let send = begin(&mut e, vec![limit(), limit()]);
+    assert!(send.url.contains("sendTxBatch"), "{}", send.url);
+    reply(
+        &mut e,
+        &send,
+        200,
+        r#"{"code":21104,"message":"invalid nonce"}"#,
+    );
+    let actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { error, .. }) => Some(error.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no terminal: {actions:?}"));
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert_eq!(error.cause_code, None);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::SetTimer { at_ms, .. } if *at_ms < NOW + 500.0)),
+        "no resync wait"
+    );
+    assert!(
+        !requests_at(&mut e, NOW + 1_000.0)
+            .iter()
+            .any(|r| r.url.contains("sendTx") || r.url.contains("nextNonce")),
+        "a batch is never resent"
+    );
 }

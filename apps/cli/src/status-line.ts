@@ -1,9 +1,13 @@
 /**
- * Reserved top status line ("toaster"). Pins terminal row 1 (the bar) via an
- * ANSI scroll region (DECSTBM), keeps row 2 as a blank gap, and lets the REPL
- * output + readline prompt live in rows 3..N below it. Mirrors the latest
- * *notable* log event (warn/error/critical) on the bar with category styling,
- * auto-dimming after a few seconds.
+ * Reserved alert bar ("toaster"). Pins one row directly above the footer via the
+ * shared ANSI scroll region (DECSTBM, `scroll-region.ts`); the REPL output and
+ * readline prompt scroll in rows 1..N above it. Mirrors the latest *notable* log
+ * event (warn/error/critical) on the bar with category styling, auto-dimming
+ * after a few seconds.
+ *
+ * It sat at rows 1-2 until TEAL-53. A region whose top margin is not row 1
+ * discards every scrolled-off line instead of saving it to scrollback, so on
+ * Linux terminals the REPL had no scrollback at all. Keep it at the bottom.
  *
  * It is an ADDITIONAL glanceable surface — the full lines still print in
  * scrollback (Phase 2 writeAbovePrompt) and the file. Routine info/operational
@@ -24,7 +28,7 @@ import chalk from 'chalk';
 import { captureStorageSession, isStorageSessionCurrent, onStorageOwnerChange } from './storage-context';
 
 import type { LogCategory } from './log-classify';
-import { addResizeListener, reserveTop, resumeRegion, suspendRegion } from './scroll-region';
+import { addResizeListener, alertRow, reserveAlert, resumeRegion, suspendRegion } from './scroll-region';
 import { G, terminalText } from './console-glyphs';
 
 const ESC = '\x1b';
@@ -38,10 +42,9 @@ const NOTABLE: ReadonlySet<LogCategory> = new Set<LogCategory>(['warn', 'error',
 
 const DIM_AFTER_MS = 5000;
 
-// Row 1 = the alert bar, row 2 = a divider rule (drawn only once an alert
-// exists; blank before that) separating the alert from the scrolling output.
-// The scroll region therefore starts at row 3.
-const REGION_TOP = 3;
+// One row: the bar, directly above the footer (or the last row without one).
+// Blank until the first notable event.
+const ALERT_ROWS = 1;
 
 let enabled = false;
 let suspended = false;
@@ -51,7 +54,6 @@ let removeResizeListener: (() => void) | null = null;
 
 const isTty = (): boolean => Boolean(process.stdout.isTTY);
 const cols = (): number => process.stdout.columns || 80;
-const rows = (): number => process.stdout.rows || 24;
 
 /**
  * Build the styled row-1 string for a notable event. Pure (given a width) so it
@@ -94,45 +96,39 @@ export function formatStatusContent(text: string, category: LogCategory, width: 
   return paint(line);
 }
 
-/** Reserve the top bar + divider rows via the scroll-region coordinator and blank them. */
+/** Reserve the bar row via the scroll-region coordinator and blank it. */
 function establishRegion(): void {
-  reserveTop(REGION_TOP - 1); // rows 1 (bar) + 2 (divider)
-  blankBarRows();
+  reserveAlert(ALERT_ROWS);
+  blankBarRow();
 }
 
 /**
- * Blank the pinned bar (row 1) + divider (row 2) without moving the prompt.
- * Only touches row 2 when the terminal actually has it, so we never emit a
- * cursor move to a non-existent row during a resize to height 1.
+ * Blank the pinned bar row without moving the prompt. Draws nothing when the
+ * coordinator has no reservation in effect (too short, suspended, or pinned
+ * surfaces off inside tmux/screen): that row then belongs to the output.
  */
-function blankBarRows(): void {
-  const row2 = rows() >= 2 ? moveTo(2, 1) + CLEAR_ROW : '';
-  process.stdout.write(SAVE_CURSOR + moveTo(1, 1) + CLEAR_ROW + row2 + RESTORE_CURSOR);
+function blankBarRow(row: number | null = alertRow()): void {
+  if (row === null) return;
+  process.stdout.write(SAVE_CURSOR + moveTo(row, 1) + CLEAR_ROW + RESTORE_CURSOR);
 }
 
 function drawStatus(dim: boolean): void {
-  // Skip when the terminal is too short to hold the bar (row 1) + divider
-  // (row 2) — otherwise we'd emit a cursor move to a non-existent row 2 during
-  // an aggressive resize. (The coordinator leaves the region full-screen here.)
-  if (!enabled || suspended || !current || rows() < REGION_TOP) return;
+  const row = alertRow();
+  if (!enabled || suspended || !current || row === null) return;
   const styled = formatStatusContent(current.text, current.category, cols(), dim);
-  // Row 1 = the alert bar; row 2 = a dimmed divider rule separating the alert
-  // from the scrolling content below. The divider only appears once an alert
-  // exists (before that, rows 1+2 are blank). Single write, cursor preserved.
-  const divider = chalk.dim(G.rule.repeat(cols()));
-  process.stdout.write(
-    SAVE_CURSOR + moveTo(1, 1) + CLEAR_ROW + styled + moveTo(2, 1) + CLEAR_ROW + divider + RESTORE_CURSOR,
-  );
+  // Single write, cursor preserved.
+  process.stdout.write(SAVE_CURSOR + moveTo(row, 1) + CLEAR_ROW + styled + RESTORE_CURSOR);
 }
 
-/** Release the top reservation (coordinator preserves any footer reservation) and clear the rows. */
+/** Release the bar row (coordinator preserves any footer reservation) and clear it. */
 function teardownRegion(): void {
-  reserveTop(0);
-  blankBarRows();
+  const row = alertRow();
+  reserveAlert(0);
+  blankBarRow(row);
 }
 
 /**
- * Pin row 1 and start mirroring notable events. Call EARLY in startRepl (before
+ * Pin the bar row and start mirroring notable events. Call EARLY in startRepl (before
  * the banner) so startup output flows into the region. Idempotent; no-op on
  * non-TTY.
  */
@@ -143,11 +139,12 @@ export function enableStatusLine(): void {
   establishRegion();
 
   // The scroll-region coordinator owns the resize + exit region handling
-  // (including the too-short reset). We only redraw the bar's content at the
-  // new width after a resize; it fires after the region is re-applied.
+  // (including the too-short reset). We redraw the bar after a resize or a
+  // footer reservation change, both of which can move its row.
   removeResizeListener = addResizeListener(() => {
     if (!enabled || suspended || !ownerSession.isCurrent()) return;
-    drawStatus(false);
+    if (current) drawStatus(false);
+    else blankBarRow();
   });
 }
 
@@ -177,14 +174,24 @@ export function suspendStatusLine(): void {
   suspendRegion();
 }
 
-/** Re-pin row 1 and redraw the last status after returning from alt-screen. */
+/** Re-pin the bar row and redraw the last status after returning from alt-screen. */
 export function resumeStatusLine(): void {
   if (!enabled || !suspended) return;
   suspended = false;
   resumeRegion();
-  // The alt screen wiped the bar/gap rows — re-blank and redraw.
-  blankBarRows();
+  // The alt screen wiped the bar row — re-blank and redraw.
+  blankBarRow();
   if (current) drawStatus(false);
+}
+
+/**
+ * Repaint the bar after readline's `_refreshLine`, whose `clearScreenDown` wipes
+ * every row below the prompt — the footer and this bar alike. No-op when
+ * disabled / suspended / non-TTY.
+ */
+export function redrawStatusLine(): void {
+  if (!enabled || suspended || !isTty()) return;
+  if (current) drawStatus(dimTimer === null);
 }
 
 /**

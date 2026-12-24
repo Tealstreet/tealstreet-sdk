@@ -8,6 +8,7 @@ mod public_trades;
 mod reads;
 pub mod sign;
 mod trading;
+mod unknown_outcome;
 mod wire;
 
 use safe_cex_engine::Level;
@@ -522,14 +523,31 @@ impl Cryptocom {
 }
 
 impl Venue for Cryptocom {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
+    fn display_name(&self) -> Option<&str> {
+        Some("Crypto.com")
+    }
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(unknown_outcome::project)
+    }
+
     fn http_pacing(&self) -> &[safe_cex_engine::request_context::Pacing] {
         &[public_trades::PACING]
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             account: safe_cex_engine::AccountLookup::Query,
             order_book_query: true,
             fresh_positions: true,
+            order_read_covers: true,
+            // `plan_place` sends exec_inst REDUCE_ONLY; it "can only reduce an existing position, not
+            // increase or open a new position" (exchange-developer.crypto.com trading.md, TEAL-486).
+            enforces_reduce_only: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -585,13 +603,14 @@ impl Venue for Cryptocom {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
-        true
-    }
     /// The engine asks once per uncertain seal and re-asks while fenced; the fresh
     /// order read reports through `orders_reconciled`.
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
         self.reconcile_uncertain_placement(cx);
+    }
+    // Every census of both order lists commits its cover (`ORDERS_READ`).
+    fn refreshes_orders(&self) -> bool {
+        true
     }
 
     type Pending = Pending;
@@ -645,6 +664,22 @@ impl Venue for Cryptocom {
                     .update_ticker(push.result.instrument_name, |t| row.apply(t));
             }
             return;
+        }
+        #[derive(serde::Deserialize)]
+        struct PositionEvidence<'a> {
+            #[serde(borrow)]
+            result: PositionTopic<'a>,
+        }
+        #[derive(serde::Deserialize)]
+        struct PositionTopic<'a> {
+            channel: &'a str,
+        }
+        if channel == 1
+            && serde_json::from_str::<PositionEvidence<'_>>(text)
+                .is_ok_and(|event| event.result.channel == "user.positions")
+        {
+            cx.store.invalidate_positions();
+            self.account.revision += 1;
         }
         let result = (|| {
             let envelope: Envelope<'_> = serde_json::from_str(text)?;
@@ -1197,6 +1232,15 @@ impl Venue for Cryptocom {
         if self.account.timer == Some(timer) {
             self.account.timer = None;
             self.reconcile(cx);
+            return;
+        }
+        if self.account.amend_census == Some(timer) || self.account.amend_confirm == Some(timer) {
+            if self.account.amend_census == Some(timer) {
+                self.account.amend_census = None;
+            } else {
+                self.account.amend_confirm = None;
+            }
+            self.amend_census_due(cx);
             return;
         }
         for channel in 0..2 {

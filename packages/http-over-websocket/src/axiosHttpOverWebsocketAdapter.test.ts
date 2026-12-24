@@ -45,8 +45,12 @@ vi.mock('./HOWWebSocket', () => {
       this.sentMessages.push(data);
       // Microtask so the awaiting Promise sees the listener registered first.
       queueMicrotask(() => this.replyTo(data));
+      return Date.now();
     };
-    sendPrepared = (message: string) => this.send(JSON.parse(message));
+    sendPrepared = (message: string) => {
+      this.send(JSON.parse(message));
+      return Date.now();
+    };
     sendToken = vi.fn();
     connectAndSubscribe = vi.fn();
   }
@@ -58,6 +62,7 @@ import { configureHOW } from './config';
 import {
   TRADE_TUNNEL_RPC_VERSION,
   READINESS_CAP_MS,
+  UnsupportedVenueRouteError,
   createAxiosHttpOverWebsocketAdapter,
   howWebSocketJA,
   howWebSocketSG,
@@ -72,6 +77,7 @@ const mockWs = howWebSocketSG as unknown as {
   emitter: Emitter.TinyEmitter;
   sentMessages: any[];
   sendToken: ReturnType<typeof vi.fn>;
+  sendPrepared: (message: string, url?: string) => void;
   replyTo: (sent: any) => void;
 };
 const mockWsJA = howWebSocketJA as unknown as {
@@ -140,7 +146,7 @@ describe('axiosHttpOverWebsocketAdapter — config preservation invariant', () =
     }
   });
 
-  it('prepares and binds without HTTP, then hands exact signed bytes off synchronously once', async () => {
+  it.each(['prepare', 'prepareLegacy'] as const)('%s binds without HTTP, then hands exact signed bytes off synchronously once', async (method) => {
     const adapter = createAxiosHttpOverWebsocketAdapter({ customParser: (body) => body });
     const controller = new AbortController();
     const initial: any = {
@@ -151,7 +157,7 @@ describe('axiosHttpOverWebsocketAdapter — config preservation invariant', () =
       signal: controller.signal,
       timeout: 1000,
     };
-    const prepared = await adapter.prepare(initial);
+    const prepared = await adapter[method](initial);
     expect(mockWs.sentMessages).toHaveLength(0);
     const final = {
       ...initial,
@@ -163,7 +169,14 @@ describe('axiosHttpOverWebsocketAdapter — config preservation invariant', () =
     expect(bound.ready()).toBe(true);
     expect(mockWs.sentMessages).toHaveLength(0);
     mockWs.replyTo = (sent) => mockWs.emitter.emit('sub:' + sent.nonce, { data_raw: '[]', status: 200, headers: {} });
+    expect(bound.wasHandedOff?.()).toBe(false);
+    expect(bound.handedOffAt?.()).toBeUndefined();
+    const dispatchAt = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(dispatchAt);
     const response = bound.dispatch();
+    clock.mockRestore();
+    expect(bound.wasHandedOff?.()).toBe(true);
+    expect(bound.handedOffAt?.()).toBe(dispatchAt);
     expect(mockWs.sentMessages).toHaveLength(1);
     expect(mockWs.sentMessages[0].arg).toEqual({
       headers: { 'X-Test': 'exact' },
@@ -504,6 +517,57 @@ it('attaches caller config (with custom keys + headers) to the resolved tunnel r
     },
   );
 
+  it.each([
+    ['HTTP request error: The URL is not allowed', true],
+    ['The URL is not allowed', false],
+    ['HTTP request error: The URL is not allowed: upstream timed out', false],
+    [{ message: 'HTTP request error: The URL is not allowed' }, false],
+    ['HTTP request error: transport timeout', false],
+  ])('classifies only the exact allowlist refusal: %j', async (refusal, terminal) => {
+    const adapter = createAxiosHttpOverWebsocketAdapter();
+    mockWs.replyTo = (sent) => mockWs.emitter.emit('sub:' + sent.nonce, { error: refusal });
+    const config: any = { url: 'https://api.kraken.com/0/public/AssetPairs', method: 'GET', headers: {} };
+    try {
+      await expect(adapter(config)).rejects.toMatchObject({
+        name: terminal ? 'UnsupportedVenueRouteError' : 'TradeTunnelError',
+        ...(terminal ? { code: 'UNSUPPORTED_VENUE_ROUTE', kind: 'unsupported' } : {}),
+        config,
+      });
+    } finally {
+      adapter.dispose();
+    }
+  });
+
+  it.each([undefined, '/private?signature=fixture-secret', 'invalid fixture-secret'])(
+    'keeps a generic refusal when no absolute URL is available: %j',
+    (url) => {
+      expect(new UnsupportedVenueRouteError(url).message).toBe(
+        'this venue route is unsupported by the Tealstreet relay. Change account routing or reconnect after the route is supported.',
+      );
+    },
+  );
+
+  it('keeps only the refused hostname in the unsupported-route message', async () => {
+    const adapter = createAxiosHttpOverWebsocketAdapter();
+    mockWs.replyTo = (sent) => mockWs.emitter.emit('sub:' + sent.nonce, {
+      error: 'HTTP request error: The URL is not allowed',
+    });
+    const config: any = {
+      url: 'https://fixture-user:fixture-password@fapi.asterdex-testnet.com:443/fapi/v3/account?nonce=123&signature=fixture-secret#fragment',
+      method: 'GET',
+      headers: {},
+    };
+    try {
+      await expect(adapter(config)).rejects.toMatchObject({
+        name: 'UnsupportedVenueRouteError',
+        message: 'this venue route (host: fapi.asterdex-testnet.com) is unsupported by the Tealstreet relay. Change account routing or reconnect after the route is supported.',
+      });
+      expect(mockWs.sentMessages[0]?.arg.url).toBe(config.url);
+    } finally {
+      adapter.dispose();
+    }
+  });
+
   it('attaches caller config to the rejected tunnel error', async () => {
     const adapter = createAxiosHttpOverWebsocketAdapter();
     const callerConfig: any = {
@@ -602,6 +666,126 @@ it('attaches caller config (with custom keys + headers) to the resolved tunnel r
 
     expect(getProxyToken).not.toHaveBeenCalled();
     expect(mockWs.sendToken).not.toHaveBeenCalled();
+  });
+
+  describe.each(['prepare', 'prepareLegacy'] as const)('%s pre-readiness deadlines', (method) => {
+    it.each([500, READINESS_CAP_MS, READINESS_CAP_MS + 1_000])(
+      'checks the readiness cap on an already-authenticated socket after %i ms of setup',
+      async (setupMs) => {
+        vi.useFakeTimers();
+        vi.setSystemTime(Date.parse('2026-12-12T00:00:00Z'));
+        const lookup = vi.fn(async () => 'fixture-token');
+        configureHOW({
+          bindProxyToken: () => {
+            vi.setSystemTime(Date.now() + setupMs);
+            return lookup;
+          },
+        });
+        const adapter = createAxiosHttpOverWebsocketAdapter();
+        const callerConfig = {
+          url: 'https://venue.test/instruments-info',
+          method: 'GET',
+          headers: new AxiosHeaders(),
+          timeout: 90_000,
+        };
+        try {
+          const pending = adapter[method](callerConfig);
+          if (setupMs < READINESS_CAP_MS) {
+            const prepared = await pending;
+            expect(prepared.bind(callerConfig).ready()).toBe(true);
+            prepared.cancel();
+          } else {
+            await expect(pending).rejects.toMatchObject({
+              name: 'TradeTunnelReadinessError',
+              config: callerConfig,
+              budgetMs: 90_000,
+              elapsedMs: setupMs,
+            });
+          }
+          expect(lookup).not.toHaveBeenCalled();
+          expect(mockWs.sendToken).not.toHaveBeenCalled();
+          expect(mockWs.sentMessages).toEqual([]);
+          expect(vi.getTimerCount()).toBe(0);
+        } finally {
+          adapter.dispose();
+          configureHOW({ bindProxyToken: undefined });
+          vi.useRealTimers();
+        }
+      },
+    );
+
+    it.each([
+      ['connect', 1_000],
+      ['connect', 90_000],
+      ['authorization', 1_000],
+      ['authorization', 90_000],
+    ] as const)('bounds stalled %s from request entry with a %i ms budget', async (stage, timeout) => {
+      vi.useFakeTimers();
+      const startedAt = Date.parse('2026-12-12T00:00:00Z');
+      vi.setSystemTime(startedAt);
+      const token = Promise.withResolvers<string>();
+      const lookup = vi.fn(() => token.promise);
+      configureHOW({
+        bindProxyToken: () => {
+          // Synchronous host setup consumes the same budget as the later awaits.
+          vi.setSystemTime(Date.now() + 500);
+          return lookup;
+        },
+        isTokenExpired: () => false,
+      });
+      mockWs.isOpen = stage !== 'connect';
+      mockWs.authState = 'Unknown';
+      const adapter = createAxiosHttpOverWebsocketAdapter();
+      const callerConfig = {
+        url: 'https://venue.test/instruments-info',
+        method: 'GET',
+        headers: new AxiosHeaders(),
+        timeout,
+      };
+      try {
+        const settled = vi.fn();
+        const pending = adapter[method](callerConfig).then(
+          (prepared) => {
+            prepared.cancel();
+            settled(prepared);
+          },
+          (error: unknown) => {
+            settled(error);
+            return error;
+          },
+        );
+        const expiresAfter = Math.min(timeout, READINESS_CAP_MS);
+        await vi.advanceTimersByTimeAsync(expiresAfter - 501);
+        expect(settled).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(settled).toHaveBeenCalledOnce();
+        expect(await pending).toMatchObject({
+          name:
+            stage === 'authorization'
+              ? 'ProxyTokenUnavailableError'
+              : timeout > READINESS_CAP_MS
+                ? 'TradeTunnelReadinessError'
+                : 'TradeTunnelTimeoutError',
+          config: callerConfig,
+          budgetMs: timeout,
+          elapsedMs: expiresAfter,
+        });
+        expect(Date.now()).toBe(startedAt + expiresAfter);
+        expect(lookup).toHaveBeenCalledTimes(stage === 'authorization' ? 1 : 0);
+        mockWs.isOpen = true;
+        mockWs.authState = 'Good';
+        token.resolve('late-fixture-token');
+        await vi.advanceTimersByTimeAsync(90_000);
+        expect(settled).toHaveBeenCalledOnce();
+        expect(mockWs.sendToken).not.toHaveBeenCalled();
+        expect(mockWs.sentMessages).toEqual([]);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        adapter.dispose();
+        configureHOW({ bindProxyToken: undefined });
+        vi.useRealTimers();
+      }
+    });
   });
 
   describe.each(['prepare', 'prepareLegacy'] as const)('%s token-wait deadlines', (method) => {
@@ -1236,6 +1420,20 @@ it('attaches caller config (with custom keys + headers) to the resolved tunnel r
       adapter.dispose();
       vi.useRealTimers();
     }
+  });
+
+  it('reports no handoff when socket send rejects inside the dispatch promise', async () => {
+    const adapter = createAxiosHttpOverWebsocketAdapter();
+    const config: any = { url: 'https://example.com/info', method: 'POST', headers: {}, data: '{}', timeout: 1000 };
+    const prepared = await adapter.prepare(config);
+    const bound = prepared.bind(config);
+    const send = vi.spyOn(mockWs, 'sendPrepared').mockImplementation(() => { throw new Error('socket refused'); });
+    try {
+      expect(bound.ready()).toBe(true);
+      await expect(bound.dispatch()).rejects.toThrow('socket refused');
+      expect(bound.wasHandedOff?.()).toBe(false);
+      expect(mockWs.sentMessages).toHaveLength(0);
+    } finally { send.mockRestore(); prepared.cancel(); adapter.dispose(); }
   });
 
 });

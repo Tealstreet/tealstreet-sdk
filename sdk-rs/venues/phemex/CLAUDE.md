@@ -1,0 +1,79 @@
+# Phemex agent notes
+
+Candle HTTP 429 responses and reads refused during the existing retry-after
+pause retain `rateLimited` and `retryAfterMs`, for credentialed and public-only
+sources. The SDK candle caller logs those refusals as warnings and owns retry
+backoff; it still receives a rejection rather than a successful empty history.
+
+Phemex moves a plain limit's price with one native `/g-orders/replace`, which keeps the order id;
+the command reports that id, so a DELEGATED receipt settles applied, not Unknown (TEAL-212). Its
+private frame reports the replaced version as `ReplaceToCanceled`/Canceled before the same id
+`ReAdded`: that row never ends the order (`OrderRow::replaced_out`). Taken as terminal, it hid live orders.
+The replace ack is `PendingReplace` (accepted, not applied), so it moves no row: the symbol's
+`/g-orders/activeList` census at 250 ms and 2 s after its last ack moves a listed amended row's price,
+unless a frame or snapshot outran the read (an outrun census asks once more) or the listed row is older
+than the order's last frame, which already proved its price. A census due while one is out
+still owes its orders, and a read that can't prove its price (foreign rows, the 20-row cut, a lagging
+row listed at another price, which it still writes, or an omitted row, even from a whole read) reads again
+on a growing backoff, up to 4 such reads; after those, or on a symbol whose rows can't be read, the amend
+is reported unconfirmed. An order that has ended (gone, Closed or Canceled) owes no census; a pending
+cancel or update has not ended it, so a listed price it kept off the row is still owed. A census that moves a row holds that row's
+version and moves its fill quantities with its price, so an older frame can neither put its
+price back nor leave a fill unstored. Like any write, a row move makes a private snapshot already
+pending merge-only, since its rows may predate the move. A census that shows the accepted price
+settles the amend, so the confirming census no longer owes it, unless an ack followed that read. A resize or bracket edit, which inherits the row's price,
+waits while an accepted price is still owed. Frame-fed, no census runs: the price is owed until
+the source's frames show it or end the order. However reads fail or are outrun, an amend still
+unproven 30 s after its ack is reported unconfirmed and stops holding edits, and a reconcile
+entry opened only for its census stops reading. An amended order
+the census does not list stays in view (TEAL-226 model).
+
+An entry's attached `stopLossRp`/`takeProfitRp` is position-scoped, and Phemex documents no
+per-order mode (TEAL-478). On mainnet (2026-12-09, DOGEUSDT hedged Long) a 150 entry with SL
+0.044 made one `<account>_DOGEUSDT_1_SL` stop of qty 0 (whole position); a 150 add with SL
+0.046 replaced it with one 0.046 stop for the whole 300. A resting entry's stop exists only on
+fill. Do not treat a Phemex attached stop as covering only its own order.
+
+Every `perp_market24h_pack_p` row carries last, mark and index, so the handler records all three as
+observed (`observe_ticker_fields`) even when unchanged. Without it a flat but live mark aged past
+`FRESH_TICKER_MS` and the protective-edit guard refused the edit as "the mark price reference is stale"
+(TEALSTREET-NEXT-F6S).
+
+Order history (`/api-data/g-futures/orders`) decodes rows as mainnet returns them, not as the docs
+describe (2026-12-13, TEALSTREET-NEXT-DQK): no row carries `stopPxRp`, so a conditional's trigger is
+checked only when present (plain orders may send `"0"`); qty may be 0, and a qty-0 conditional is a
+whole-position close that reads reduce-only; a reduce-only conditional with `stopDirection: UNSPECIFIED`
+(seen on refused rows) reads `conditional`; and a venue-initiated close (liquidation,
+deleverage) has `ordType: UNSPECIFIED`, read as market. One row failing decode fails its whole page, and
+ingestion re-asks the same window every hour, so a strict check against a field the venue never sends
+loses the account's order history for good. Unknown values (other directions, statuses, peg types) still
+fail closed.
+
+The 32-job trading cap refuses new writes before any position-mode read or mutation is admitted.
+It returns `rateLimited` / `notSent` with `PHEMEX_TRADING_CAPACITY`. A chaser stops on this
+placement refusal. Once a slot frees, a new explicit request can proceed.
+If a repricing cancel hits the cap, the chaser stops and warns that the refused
+orders may still be open. Each leg records its refusal as soon as it answers.
+Cleanup waits for an in-flight Phemex cancel before checking which IDs to send.
+After a capacity refusal, a sibling whose cancel answered is reported possibly open only if its
+row has not ended within `ROW_CLOSE_WAIT_MS`: the answer outruns the frame that ends it.
+A TWAP halt after capacity refusal keeps chaser cleanup responsible for sibling
+orders. Chaser completion waits for shutdown's outstanding cancels and reports
+the orders whose cancellation is still unconfirmed.
+DELEGATED receipts preserve the classification on a proven whole-command refusal.
+The Rust chaser's capacity handling links into the Phemex WASM family.
+
+A refused private `user.auth` (id 999) keeps Phemex's numeric error code as `venueCode` and claims no
+auth kind, so it stays an unclassified `error` (TEAL-806, TEALSTREET-NEXT-ETN). Phemex documents no auth
+failure, and live (2026-12-16) `6012 invalid login token` answered a wrong key, a wrong secret AND an
+expired or too-distant expiry, which is our clock or signer; `6001 invalid argument` is a malformed
+request. Neither proves the user's key, so do not map 6012 to `authInvalid`. The socket decoder
+ignores reply text fields, including null or structured `msg` values.
+An IP-whitelisted key authenticated from an unlisted IP: WS auth does not enforce the whitelist.
+
+**The first private order list is judged from the login, not the dial (TEAL-933).** It answers the
+subscription sent right after the login, so only an order change after that makes it unsafe. It is
+never trusted while a write is unfinished (`trading.settled()`): it may show either side of that write,
+and taken as the truth it lost a stop being moved. An unsafe list keeps rows it left out, so
+`loaded.ordersStale` stays set until the next reconnect. Do not reopen the stream to get a clean list:
+a stop being moved waits on that stream for its cancel.

@@ -57,7 +57,7 @@ function check(text) {
   assert.match(job(text, 'wasm'), /if: needs.selection.outputs.nativeFull == 'true'/);
   assert.match(job(text, 'combined'), /if: needs.selection.outputs.combinedRequired == 'true'/);
   assert.match(job(text, 'combined'), /CHANGED_INTEGRATION_TESTS: \$\{\{ needs.selection.outputs.integrationTests \}\}/);
-  assert.match(job(text, 'combined'), /\['--import', 'tsx', '--test', \.\.\.tests\]/);
+  assert.match(job(text, 'combined'), /\['scripts\/node-test\.mjs', '--import', 'tsx', \.\.\.tests\]/);
   const native = job(text, 'native');
   // Fail-complete (AGT-24): `--no-fail-fast` joined every native cargo test so one
   // run reports all failures; the selection after it is unchanged.
@@ -160,6 +160,41 @@ test('types suite rejects a skipped audit, library-only selection or missing com
   ]) assert.throws(() => checkIsolatedTypes(changed));
 });
 
+// The workspace test excludes safe-cex-num and its lib run reaches no oracle, so this one line
+// is the only CI execution of these TypeScript/lodash parity targets (TEAL-744).
+const NUM_PARITY_TARGETS = ['get_key', 'get_key_unknown', 'lodash_case', 'lodash_random', 'order_policy', 'order_policy_market'];
+
+function checkNumParity(text) {
+  const native = job(text, 'native');
+  const candle = /- check: candle-cache\n([\s\S]*?)(?=          - check:)/.exec(native)?.[1];
+  assert(candle, 'missing isolated candle-cache lane');
+  const command = candle.split('\n')
+    .find(line => !line.trim().startsWith('#') && /cargo test .* -p safe-cex-num .*--test /.test(line));
+  assert(command, 'missing num parity test command');
+  assert.match(command, /SAFE_CEX_TYPESCRIPT_PATH="\$GITHUB_WORKSPACE\/node_modules\/typescript" cargo test/);
+  const targets = [...command.matchAll(/--test (\S+)/g)].map(match => match[1]);
+  assert.deepEqual(targets, NUM_PARITY_TARGETS, 'num parity targets');
+  assert.match(command, / -- --include-ignored\s*$/);
+  assert.doesNotMatch(command, /--skip|--lib|--exact|--ignored(?!\S)/);
+  for (const target of NUM_PARITY_TARGETS) {
+    readFileSync(new URL(`../safe-cex-num/tests/${target}.rs`, import.meta.url));
+  }
+}
+
+test('safe-cex-num TypeScript parity oracles run with the compiler install', () => checkNumParity(source));
+
+test('num parity guard rejects a dropped target, missing compiler, filter or ignored opt-out', () => {
+  const line = /^.*-p safe-cex-num --test .*$/m.exec(source)[0];
+  for (const changed of [
+    line.replace(' --test order_policy_market', ''),
+    line.replace(' --test get_key ', ' '),
+    line.replace('SAFE_CEX_TYPESCRIPT_PATH="$GITHUB_WORKSPACE/node_modules/typescript" ', ''),
+    line.replace(' -- --include-ignored', ''),
+    line.replace('--include-ignored', '--include-ignored --skip market_order_policy'),
+    `              # ${line.trim()}`,
+  ]) assert.throws(() => checkNumParity(source.replace(line, changed)), changed);
+});
+
 function checkFailComplete(text) {
   const native = job(text, 'native');
   const tests = native.split('\n').filter((line) => /\bcargo test\b/.test(line) && !line.trim().startsWith('#'));
@@ -196,7 +231,7 @@ test('the Kraken hosted proof runs after the sealed family upload on selected an
   assert.match(step, /CARGO_BUILD_JOBS: 4/);
   assert.match(step, /cargo build --locked.*--features hosted-operation-proof/);
   assert.match(step, /RUNNER_TEMP\/hosted-operation-proof/);
-  assert.match(step, /node --test --test-timeout=10000.*hosted-operation\.integration\.mjs/);
+  assert.match(step, /node scripts\/node-test\.mjs --test-timeout=10000.*hosted-operation\.integration\.mjs/);
   assert.doesNotMatch(step, /continue-on-error|github\.event_name|pkg\/web/);
 });
 

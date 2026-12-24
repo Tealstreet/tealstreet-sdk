@@ -1,5 +1,5 @@
-import type { EngineCapabilities, QuantityUnits } from './capabilities.mjs';
-export type { EngineCapabilities, QuantityUnits } from './capabilities.mjs';
+import type { EngineCapabilities, OptionCapabilities, QuantityUnits } from './capabilities.mjs';
+export type { EngineCapabilities, OptionCapabilities, QuantityUnits } from './capabilities.mjs';
 import type { StoreData } from '../../../../packages/safe-cex/src/generated/StoreData.js';
 import type { Balance } from '../../../../packages/safe-cex/src/generated/Balance.js';
 export type { Balance } from '../../../../packages/safe-cex/src/generated/Balance.js';
@@ -27,6 +27,7 @@ export const SECTION: {
   CAPABILITIES: 19;
   UNDERLYING_TOKENS: 20;
   ACCOUNT_READ: 21;
+  ORDERS_READ: 23;
   TICKER_OBSERVATIONS: 24;
   MESSAGE_HANDLER_STATS: 25;
   SOCKET_HEALTH: 26;
@@ -39,6 +40,7 @@ export const SECTION: {
   MANAGED_ORDERS: 33;
   PUBLIC_MESSAGE_HANDLER_STATS: 34;
   REQUEST_STATS: 35;
+  ORDERS_READ_TOKEN: 36;
 };
 export const NONE: number;
 export const TICKER_FIELDS: readonly [
@@ -51,13 +53,21 @@ export const MARKET_COLUMNS: readonly [
   'maxLeverage', 'minPrice', 'contractSize', 'takerFee', 'makerFee',
 ];
 export type MarketColumn = (typeof MARKET_COLUMNS)[number];
-export const ORDER_TRIGGER_WORD: { TP_SHIFT: 0; SL_SHIFT: 8; TRIGGER_MASK: 255; NATIVE_ALGO: 65536 };
-export const MARKET_FLAG: { ACTIVE: 1; INVERSE: 2; SPOT: 4; PERPETUAL: 8; EXPIRING: 16; READ_ONLY: 32 };
+export const ORDER_TRIGGER_WORD: {
+  TP_SHIFT: 0;
+  SL_SHIFT: 8;
+  TRIGGER_MASK: 255;
+  NATIVE_ALGO: 65536;
+  STOP_SCOPE_SHIFT: 17;
+  STOP_SCOPE_MASK: 3;
+  STOP_LOSS_ABSENT: 524288;
+};
+export const MARKET_FLAG: { ACTIVE: 1; INVERSE: 2; SPOT: 4; PERPETUAL: 8; EXPIRING: 16; READ_ONLY: 32; ISOLATED_ONLY: 64; REDUCE_ONLY_MARKET: 128 };
 export const QUANTITY_UNITS: readonly QuantityUnits[];
 /** A market's quantity convention, from its MARKETS flags. */
 export function marketQuantityUnits(flags: number): QuantityUnits;
 
-export const LOADED_FLAG: { BALANCE: 1; ORDERS: 2; MARKETS: 4; TICKERS: 8; POSITIONS: 16 };
+export const LOADED_FLAG: { BALANCE: 1; ORDERS: 2; MARKETS: 4; TICKERS: 8; POSITIONS: 16; POSITIONS_COMPLETE: 32; ORDERS_STALE: 64 };
 export const STATUS_FLAG: { HEDGED: 1; LATENCY_MEASURED: 2 };
 export const ORDER_COLUMNS: readonly ['price', 'amount', 'filled', 'remaining', 'lastUpdate', 'takeProfit', 'stopLoss'];
 export type OrderColumn = (typeof ORDER_COLUMNS)[number];
@@ -135,11 +145,15 @@ export interface DerivativeProductTable {
   kind: Uint32Array;
   expiry: Float64Array;
   strike: Float64Array;
+  /** NaN until published; absent when the producer predates the option chain columns. */
+  settlementPrice: Float64Array | undefined;
   underlying(i: number): string;
   settleAsset(i: number): string | undefined;
   premiumAsset(i: number): string | undefined;
   style(i: number): string | undefined;
   settlement(i: number): string | undefined;
+  chain(i: number): string | undefined;
+  index(i: number): string | undefined;
 }
 export interface PositionGreekTable {
   count: number;
@@ -147,8 +161,11 @@ export interface PositionGreekTable {
   gamma: Float64Array;
   vega: Float64Array;
   theta: Float64Array;
+  /** NaN is unpublished, in every greek column. */
+  rho: Float64Array;
   positionId(i: number): string;
   units(i: number): string;
+  convention(i: number): 'bsQuote' | 'paPremium' | 'unmeasured';
 }
 export interface PredictionMarketTable {
   count: number;
@@ -199,6 +216,9 @@ export type OrderTable = { count: number; market: Uint32Array; enums: Uint32Arra
   filledInPlacementUnits?: Float64Array;
   remainingNotional?: Float64Array;
   conditionalOrderPrice?: Float64Array;
+  stopScope?(i: number): 'position' | 'standalone' | undefined;
+  /** The venue's own row says the order has no stop-loss, as opposed to not saying (TEAL-963). */
+  stopLossAbsent?(i: number): boolean;
   tpTriggerType?(i: number): OrderEnums['triggerType'];
   slTriggerType?(i: number): OrderEnums['triggerType'];
   symbol?(i: number): string | undefined;
@@ -254,6 +274,13 @@ export type ManagedOrderOwnership = Pick<NonNullable<StoreData['orders'][number]
   isFromTwap?: boolean;
   twapId?: string;
 };
+/** The source's orders read covers, on the source's clock (ms). */
+export interface OrdersRead {
+  /** Send time of the last complete account-wide read; it speaks for every symbol. */
+  account: number | undefined;
+  /** Symbols read more recently than the account, and their send times. */
+  symbols: ReadonlyMap<string, number>;
+}
 export class Frame {
   constructor(buffer: ArrayBuffer);
   readonly buffer: ArrayBuffer;
@@ -261,7 +288,13 @@ export class Frame {
   readonly time: number;
   /** NONE is absent; other references require a valid STRINGS entry. */
   string(index: number): string | undefined;
+  first(kind: number): { kind: number; revision: number; offset: number; length: number } | undefined;
+  of(kind: number): IterableIterator<{ kind: number; revision: number; offset: number; length: number }>;
   accountRead(): boolean;
+  /** ORDERS_READ revision 1; undefined when absent, malformed or another revision. */
+  ordersRead(): OrdersRead | undefined;
+  ordersReadToken(): { token: string; account: boolean; symbols: ReadonlySet<string> } | undefined;
+  ordersReadTokens(): { token: string; account: boolean; symbols: ReadonlySet<string> }[];
   markets(): MarketTable | undefined;
   predictionMarkets(): PredictionMarketTable | undefined;
   instrumentClassifications(): InstrumentClassificationTable | undefined;
@@ -281,21 +314,39 @@ export class Frame {
   orders(): OrderTable | undefined;
   positions(): PositionTable | undefined;
   balance(): Balance | undefined;
-  /** Complete replacement of the named section; undefined means absent/unchanged. */
-  socketHealth(): StoreData['socketHealth'] | undefined;
-  activeChasers(): StoreData['activeChasers'] | undefined;
-  activeTWAPs(): StoreData['activeTWAPs'] | undefined;
-  ordersRisk(): StoreData['ordersRisk'] | undefined;
-  displayedPositions(): StoreData['displayedPositions'] | undefined;
-  displayedMargin(): StoreData['displayedMargin'] | undefined;
+  /**
+   * Complete replacement of the named section; undefined means absent/unchanged.
+   * A revision-2 patch applies to what `state` holds; without it only a whole
+   * revision-2 section reads.
+   */
+  socketHealth(state?: NativeSectionState): StoreData['socketHealth'] | undefined;
+  activeChasers(state?: NativeSectionState): StoreData['activeChasers'] | undefined;
+  activeTWAPs(state?: NativeSectionState): StoreData['activeTWAPs'] | undefined;
+  ordersRisk(state?: NativeSectionState): StoreData['ordersRisk'] | undefined;
+  displayedPositions(state?: NativeSectionState): StoreData['displayedPositions'] | undefined;
+  displayedMargin(state?: NativeSectionState): StoreData['displayedMargin'] | undefined;
   /** null explicitly clears info; undefined means the section is absent. */
-  balanceInfo(): Balance['info'] | undefined;
-  managedOrders(): Readonly<Record<string, ManagedOrderOwnership>> | undefined;
+  balanceInfo(state?: NativeSectionState): Balance['info'] | undefined;
+  managedOrders(state?: NativeSectionState): Readonly<Record<string, ManagedOrderOwnership>> | undefined;
   requestStats(): StoreData['requestStats'] | undefined;
   status(): Status | undefined;
   capabilities(): EngineCapabilities | undefined;
   settings(): SettingTable | undefined;
   fills(): FillRows | undefined;
+}
+
+/** POSITION_GREEKS convention codes; NaN greek columns are unpublished. */
+export const GREEK_CONVENTIONS: readonly ['unmeasured', 'bsQuote', 'paPremium'];
+/** The revision native-store sections take as keyed patches (TEAL-406). */
+export const NATIVE_DELTA_REVISION: 2;
+/**
+ * One stream's native-store sections for revision-2 patches. Read every frame
+ * of the stream through it, in order, and `reset()` it on each snapshot. A patch
+ * it cannot apply throws: ask for a snapshot.
+ */
+export class NativeSectionState {
+  reset(): void;
+  read(frame: Frame, kind: number): unknown;
 }
 
 /** Owned ticker columns and identities remain valid after transferring source frames. */
@@ -305,4 +356,25 @@ export class TickerState {
   columns: Partial<Columns<TickerField>>;
   identity?: (i: number) => TickerIdentity;
   apply(frame: Frame): void;
+}
+
+/**
+ * Decoded ORDERS rows kept across one stream's frames (TEAL-388): a row byte-identical
+ * to one of the last table keeps that row, and one whose text is identical reuses its
+ * strings. Every row equals what decoding the frame afresh gives.
+ */
+export class OrderRows<Row> {
+  clear(): void;
+  /**
+   * Undefined without an ORDERS section. `decode` builds row `i`, taking its strings from
+   * `text`, an earlier row with byte-identical text, when given. Returns the previous
+   * array when every row is unchanged and in place and the caller left it as it was.
+   * Revision-0 rows name their market by index, so they are reused only against the
+   * same `context` (the market catalogue).
+   */
+  read(
+    frame: Frame,
+    decode: (table: OrderTable, i: number, text: Row | undefined) => Row,
+    context?: unknown,
+  ): Row[] | undefined;
 }

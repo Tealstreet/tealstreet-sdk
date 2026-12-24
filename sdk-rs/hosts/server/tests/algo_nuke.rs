@@ -43,6 +43,9 @@ struct NukeVenue {
     cancel_all: safe_cex_engine::CancelAll,
 }
 impl Venue for NukeVenue {
+    fn answers_cancel_with_symbols(&self) -> bool {
+        true
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
             cancel_all: self.cancel_all,
@@ -76,6 +79,8 @@ impl Venue for NukeVenue {
             is_spot: None,
             is_perpetual: Some(true),
             is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         }]);
@@ -124,6 +129,8 @@ impl Venue for NukeVenue {
             margin_size: None,
             last_update: None,
         }]);
+        // This venue's table is its whole account: absence proves flat.
+        cx.store.reconcile_positions(true);
         cx.connect("test");
     }
     fn on_open(&mut self, _: &mut Cx<'_, ()>, _: SocketId) {}
@@ -207,6 +214,8 @@ async fn run_nuke(
             safe_cex_exchange_server::algos::Holding {
                 live: vec![1],
                 parked: false,
+                client_writes_auto_stop: true,
+                maintaining_holds: 0,
             }
         }),
         None,
@@ -231,6 +240,7 @@ async fn run_nuke(
         inbox
             .send(AlgoInput::Dispose {
                 reason: "account disposed".into(),
+                server_stopped: None,
                 stopped: None,
             })
             .unwrap();
@@ -249,6 +259,7 @@ async fn run_nuke(
     .expect("nuke answers");
     let _ = inbox.send(AlgoInput::Dispose {
         reason: "account disposed".into(),
+        server_stopped: None,
         stopped: None,
     });
     let commands = commands.lock().unwrap().clone();

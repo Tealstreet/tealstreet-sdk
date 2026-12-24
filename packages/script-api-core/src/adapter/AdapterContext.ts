@@ -39,9 +39,12 @@ import type {
   AccountInfo,
   CancelFilter,
   ClosePositionOpts,
+  ClosePositionResult,
   CombinedBalance,
   HistoricalPosition,
   PlaceOrderOptions,
+  PlaceOrderResult,
+  PlaceOrdersResult,
   PrintKind,
   RunCommandResult,
   UpdateOrderPatch,
@@ -50,6 +53,10 @@ import type {
 export type MaybePromise<T> = T | Promise<T>;
 
 export interface CoreAdapter {
+  /** Capture account owners synchronously before a run can yield; the returned
+   * check rejects a replaced or newly connected owner before write dispatch. */
+  captureAccountOwners(): (account: string) => void;
+
   // ── Ambient state ──────────────────────────────────────────────────────
   getActiveAccount(): MaybePromise<string>;
   /** Streaming-account names only. */
@@ -89,18 +96,13 @@ export interface CoreAdapter {
    * dispatcher already normalized it; carrying it would create two sources
    * of truth.
    */
-  placeOrder(opts: Omit<PlaceOrderOptions, 'account'>, account: string): MaybePromise<{ orderIds: readonly string[] }>;
-  placeOrders(
-    opts: ReadonlyArray<Omit<PlaceOrderOptions, 'account'>>,
-    account: string,
-  ): MaybePromise<{ orderIds: readonly string[] }>;
+  placeOrder(opts: Omit<PlaceOrderOptions, 'account'>, account: string): MaybePromise<PlaceOrderResult>;
+  placeOrders(opts: ReadonlyArray<Omit<PlaceOrderOptions, 'account'>>, account: string): MaybePromise<PlaceOrdersResult>;
   cancelOrder(orderId: string, opts: { account: string; symbol?: string }): MaybePromise<void>;
   cancelOrders(filter: CancelFilter, account: string): MaybePromise<{ canceled: number }>;
   updateOrder(orderId: string, patch: UpdateOrderPatch, account: string): MaybePromise<void>;
-  closePosition(
-    opts: Omit<ClosePositionOpts, 'account'>,
-    account: string,
-  ): MaybePromise<{ orderIds: readonly string[] }>;
+  amendEntryStop(entryOrderId: string, stopPrice: number, account: string): MaybePromise<void>;
+  closePosition(opts: Omit<ClosePositionOpts, 'account'>, account: string): MaybePromise<ClosePositionResult>;
   /** `side` names one leg of a hedge-mode position. Hosts whose venue has no
    *  per-side leverage ignore it; dropping it from the contract instead would
    *  silently set the wrong leg on the venues that do. */

@@ -3,6 +3,7 @@ use crate::{Kraken, Pending, sign};
 use safe_cex_engine::classify::{
     self, CodeTable, Intent, Key, Native, NativeCode, Released, Row, Verdict,
 };
+use safe_cex_engine::error::post_only_refused_text;
 use safe_cex_engine::model::*;
 use safe_cex_engine::num;
 use safe_cex_engine::request_context::Operation;
@@ -17,6 +18,12 @@ pub struct Trading {
     waiting: bool,
     deferred_failures: Vec<(safe_cex_engine::request_context::Context, VenueError)>,
 }
+impl Trading {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn command(&self) -> Option<CommandId> {
+        self.active.as_ref().map(|job| job.command)
+    }
+}
 struct Job {
     command: CommandId,
     root: Option<safe_cex_engine::request_context::Context>,
@@ -25,6 +32,10 @@ struct Job {
     canceled_ids: Vec<String>,
     /// A write took effect, so a later failure cannot mean nothing happened.
     effective: bool,
+    telemetry_request: Option<safe_cex_engine::RequestId>,
+    telemetry_status: Option<u16>,
+    telemetry_managed: bool,
+    telemetry_native_response: bool,
 }
 #[derive(Clone)]
 enum Step {
@@ -61,6 +72,12 @@ pub struct Request {
     step: Step,
     settings_revision: u64,
     pub(super) context: Option<safe_cex_engine::request_context::Context>,
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl Request {
+    pub(super) fn budget_write_owned(&self) -> bool {
+        !self.step.is_read()
+    }
 }
 #[derive(Deserialize, Default)]
 struct Reply {
@@ -288,6 +305,10 @@ impl Kraken {
                         ids: Vec::new(),
                         canceled_ids: Vec::new(),
                         effective: false,
+                        telemetry_request: None,
+                        telemetry_status: None,
+                        telemetry_managed: false,
+                        telemetry_native_response: false,
                     });
                     self.trading_pump(cx);
                 }
@@ -731,6 +752,18 @@ impl Kraken {
             return;
         }
     }
+    pub(crate) fn note_trading_request(
+        &mut self,
+        request: safe_cex_engine::RequestId,
+        managed: bool,
+    ) {
+        if let Some(job) = self.trading.active.as_mut() {
+            job.telemetry_request = Some(request);
+            job.telemetry_status = None;
+            job.telemetry_managed = managed;
+            job.telemetry_native_response = false;
+        }
+    }
     pub(crate) fn trading_http(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -744,6 +777,10 @@ impl Kraken {
             .as_ref()
             .map_or(0, |job| job.ids.len() + job.canceled_ids.len());
         let ok = (200..300).contains(&response.status);
+        if let Some(job) = self.trading.active.as_mut() {
+            job.telemetry_status = Some(response.status);
+            job.telemetry_native_response = true;
+        }
         let leverage_read = request.step.is_read();
         let intent = match &request.step {
             Step::Place(_) => Intent::Place,
@@ -911,6 +948,11 @@ impl Kraken {
                     "placed" | "partiallyFilled" | "filled"
                 ) || status.order_id.is_empty()
                 {
+                    // A documented refusal, read as the engine's one reduce-only reason.
+                    if status.status == "wouldNotReducePosition" {
+                        return Err(VenueError::reduce_only_refused(status.status.as_str())
+                            .venue_code(status.status.as_str()));
+                    }
                     return Err(status_failure(
                         format!("Kraken placement rejected or incomplete: {}", status.status),
                         &status.status,
@@ -1134,6 +1176,20 @@ impl Kraken {
                         cx.placement_resolved(job.command);
                     }
                     let unknown = error.outcome == Some(Outcome::Unknown);
+                    // Managed transport failures emit through the engine hook; only a
+                    // native response belongs to this emitter on the managed lane.
+                    if unknown
+                        && (!job.telemetry_managed || job.telemetry_native_response)
+                        && let Some(request) = job.telemetry_request
+                    {
+                        let event = crate::unknown_outcome::native(
+                            job.command,
+                            request,
+                            job.telemetry_status,
+                            &job.ids,
+                        );
+                        cx.event(event.level, event.code, event.message, event.fields);
+                    }
                     fail_job(cx, &job, error);
                     if unknown {
                         // Admission preceded this uncertainty; never pump those
@@ -1162,7 +1218,7 @@ impl Kraken {
         error: &str,
     ) {
         let error = VenueError::new(format!(
-            "Kraken request failed; write outcome may be uncertain: {error}"
+            "Kraken didn’t confirm this change: {error}. Check your open orders before trying again."
         ))
         .kind(ErrorKind::Network);
         let error = if request.step.is_read() {
@@ -1202,17 +1258,20 @@ fn blocks_after_uncertainty(job: &Job) -> bool {
 }
 fn queued_uncertainty() -> VenueError {
     not_sent(
-        "Kraken Futures queued write was not sent: earlier write outcome is uncertain. Check Open Orders before retrying",
+        "This Kraken Futures change wasn’t sent because an earlier change hasn’t been confirmed. Check your open orders before trying again.",
     )
 }
 fn trading_failure(mut error: VenueError, partial: bool) -> VenueError {
     if partial {
         error.outcome = Some(Outcome::Unknown);
     }
-    if error.outcome == Some(Outcome::Unknown) && !error.message.contains("Check Open Orders") {
+    if error.outcome == Some(Outcome::Unknown)
+        && !error.message.contains("Check Open Orders")
+        && !error.message.contains("Check your open orders")
+    {
         error.message = format!(
-            "Kraken write outcome is unknown. Check Open Orders: {}",
-            error.message
+            "Kraken didn’t confirm this change: {}. Check your open orders before trying again.",
+            error.message.trim_end_matches('.')
         );
     }
     error
@@ -1253,6 +1312,14 @@ const ERROR_CODES: CodeTable = CodeTable {
         },
         Row {
             key: Key::Text("insufficientFunds"),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
+            only: None,
+        },
+        // "The venue is in cancel-only mode and accepts only cancellations until it is lifted":
+        // the shared Error schema of send, edit, cancel and batch order (TEALSTREET-NEXT-F9W).
+        // https://docs.kraken.com/api/docs/futures-api/trading/send-order/
+        Row {
+            key: Key::Text("cancelOnly"),
             verdict: Verdict::Refused(ErrorKind::Rejected),
             only: None,
         },
@@ -1364,12 +1431,18 @@ fn classified_failure(
     let released = Released::Response(response);
     let verdict = classify::verdict(&ERROR_CODES, intent, released, native.as_ref());
     let mut error = classify::error(verdict, intent, released, native.as_ref(), message);
+    if native.as_ref().is_some_and(|n| n.message == "cancelOnly")
+        && error.outcome == Some(Outcome::Rejected)
+    {
+        error.message = CANCEL_ONLY_TEXT.into();
+    }
     if intent != Intent::Read
         && error.outcome == Some(Outcome::Unknown)
         && (matches!(response.status, 408 | 429 | 500..)
             || error.kind == Some(ErrorKind::RateLimited))
     {
-        error.message = "Kraken write outcome is unknown. Check Open Orders".into();
+        error.message =
+            "Kraken didn’t confirm this change. Check your open orders before trying again.".into();
     }
     error
 }
@@ -1522,6 +1595,13 @@ const STATUS_CODES: CodeTable = CodeTable {
             verdict: Verdict::Refused(ErrorKind::Rejected),
             only: None,
         },
+        // "Refused because the venue is in cancel-only mode": sendStatus, editStatus and
+        // batchStatus, never cancelStatus. docs.kraken.com/api/docs/futures-api/trading/send-order/
+        Row {
+            key: Key::Text("marketIsCancelOnly"),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
+            only: None,
+        },
     ],
     success: &[],
     unlisted: Verdict::Unknown(None),
@@ -1534,10 +1614,29 @@ fn documented_status_refusal(status: &str) -> bool {
         .any(|row| matches!(row.key, Key::Text(code) if code == status))
 }
 
+/// Kraken's own reason for a cancel-only refusal, the same words its account reads use.
+const CANCEL_ONLY_TEXT: &str = "Kraken is in cancel-only mode; new orders are paused";
+
 /// A send/edit/cancel status that is not success. Only Kraken's documented
 /// refusal statuses prove nothing happened.
 fn status_failure(message: String, status: &str, edit: bool) -> VenueError {
-    let error = VenueError::new(message);
+    let message = if status == "marketIsCancelOnly" {
+        CANCEL_ONLY_TEXT.to_owned()
+    } else {
+        message
+    };
+    // A refused post-only send ends with the engine reason (TEAL-209); an edit's
+    // postWouldExecute cancels the resting order, a loss that must not read as one.
+    let mut error = VenueError::new(if status == "postWouldExecute" && !edit {
+        post_only_refused_text(&message)
+    } else {
+        message
+    });
+    // postWouldExecute: only a send is a harmless refusal; edit cancels the old order.
+    // https://docs.kraken.com/api-reference/order-management/send-order
+    if status == "postWouldExecute" && !edit {
+        error.cause_code = Some(safe_cex_engine::ErrorCause::PostOnlyWouldTake);
+    }
     // A success status with a missing or mismatched id does not prove what happened.
     if status.is_empty() || matches!(status, "placed" | "filled" | "cancelled" | "edited") {
         return error.outcome(Outcome::Unknown);
@@ -1593,4 +1692,93 @@ fn leverage_result(
             "cross"
         }
     )
+}
+
+// Rule 5 (#3726): display decoration must preserve existing guidance and all typed error facts.
+#[cfg(test)]
+mod notification_display_tests {
+    use super::*;
+
+    fn display(error: &VenueError) -> VenueError {
+        trading_failure(error.clone(), false)
+    }
+
+    #[test]
+    fn already_guided_unknown_display_is_idempotent() {
+        for message in [
+            "We couldn’t confirm this change. Check your open orders before trying again.",
+            "The exchange reply didn’t confirm this change. Check your open orders before trying again.",
+            "The outcome of this order change is unknown. Check Open Orders",
+            "Restoring the original wasn’t confirmed. Check your open orders before adding protection.",
+        ] {
+            let original = VenueError::new(message)
+                .outcome(Outcome::Unknown)
+                .kind(ErrorKind::RateLimited)
+                .venue_code("429");
+            let rendered = display(&original);
+            assert_eq!(rendered.message, message);
+            assert_eq!(display(&rendered).message, message);
+            assert_eq!(rendered.outcome, original.outcome);
+            assert_eq!(rendered.kind, original.kind);
+            assert_eq!(rendered.venue_code, original.venue_code);
+        }
+    }
+
+    #[test]
+    fn unguided_unknown_gets_one_action_and_refusals_remain_unchanged() {
+        let original = VenueError::new("No reply arrived").outcome(Outcome::Unknown);
+        let rendered = display(&original);
+        assert_eq!(
+            rendered
+                .message
+                .matches("Check your open orders before trying again.")
+                .count(),
+            1
+        );
+        assert_eq!(display(&rendered).message, rendered.message);
+        assert_eq!(rendered.outcome, original.outcome);
+        for outcome in [None, Some(Outcome::NotSent), Some(Outcome::Rejected)] {
+            let mut refusal = VenueError::new("Order declined")
+                .kind(ErrorKind::Rejected)
+                .venue_code("10001");
+            refusal.outcome = outcome;
+            let rendered = display(&refusal);
+            assert_eq!(rendered.message, refusal.message);
+            assert_eq!(rendered.outcome, refusal.outcome);
+            assert_eq!(rendered.kind, refusal.kind);
+            assert_eq!(rendered.venue_code, refusal.venue_code);
+        }
+    }
+
+    #[test]
+    fn partial_effect_stays_unknown_without_repeating_existing_guidance() {
+        let original = VenueError::new(
+            "We couldn’t confirm this change. Check your open orders before trying again.",
+        )
+        .outcome(Outcome::Rejected)
+        .kind(ErrorKind::Rejected)
+        .venue_code("insufficientFunds");
+        let rendered = trading_failure(original.clone(), true);
+        assert_eq!(rendered.outcome, Some(Outcome::Unknown));
+        assert_eq!(rendered.message, original.message);
+        assert_eq!(rendered.kind, original.kind);
+        assert_eq!(rendered.venue_code, original.venue_code);
+    }
+}
+
+#[cfg(test)]
+mod typed_refusal_tests {
+    use super::*;
+    #[test]
+    fn post_only_send_is_typed_but_a_lost_edit_is_not() {
+        for edit in [false, true] {
+            let error = status_failure("native".into(), "postWouldExecute", edit);
+            assert_eq!(error.cause_code.is_some(), !edit);
+        }
+        assert!(
+            status_failure("native".into(), "new-code", false)
+                .cause_code
+                .is_none()
+        );
+    }
 }

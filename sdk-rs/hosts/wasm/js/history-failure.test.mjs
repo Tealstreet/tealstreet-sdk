@@ -25,3 +25,11 @@ test('malformed or unavailable evidence never invents a failure classification',
     { get operation() { throw Error('PRIVATE_CANARY'); } },
   ]) assert.equal(historyFailureOf(value), undefined);
 });
+
+test('a request-budget refusal retains only its closed kind and not-sent outcome', () => {
+  const refusal = { operation: 'requestBudget', kind: 'rateLimited', outcome: 'notSent' };
+  assert.deepEqual(historyFailureOf({ ...refusal, message: 'PRIVATE_CANARY' }), refusal);
+  for (const change of [{ kind: 'network' }, { outcome: 'unknown' }, { outcome: undefined }, { venueCode: '10006' }]) {
+    assert.equal(historyFailureOf({ ...refusal, ...change }), undefined);
+  }
+});

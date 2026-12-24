@@ -18,7 +18,7 @@ const createTransactionClient = () => {
     httpClient,
     crypto,
     chainId: 304,
-    privateKey: '1'.repeat(64),
+    privateKey: '1'.repeat(80),
     accountIndex: 1n,
     apiKeyIndex: 0,
   });

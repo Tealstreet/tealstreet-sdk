@@ -159,16 +159,90 @@ fn one_v1_signature_rejection_can_still_recover_on_its_existing_resend() {
 fn v3_signature_refusal_keeps_its_existing_no_resend_startup_behavior() {
     let (mut engine, first) = starting(Options::v3_wallet());
     let done = reply(&mut engine, &first, 400, REJECTED);
-    assert!(
-        !done
-            .iter()
-            .any(|a| matches!(a, Action::Notice(Notice::StartupFailed { .. })))
-    );
+    assert!(done.iter().any(
+        |a| matches!(a, Action::Notice(Notice::StartupFailed { error, .. })
+        if error.kind == Some(ErrorKind::AuthInvalid))
+    ));
     assert!(
         !done
             .iter()
             .any(|a| matches!(a,Action::Http(r) if account(r)))
     );
+}
+
+#[test]
+fn v3_account_read_recovers_after_nonce_refusal_and_fresh_clock() {
+    let (mut engine, first) = starting(Options::v3_wallet());
+    let resync = reply(
+        &mut engine,
+        &first,
+        400,
+        r#"{"code":-1000,"msg":"Signature check failed"}"#,
+    );
+    let clock = resync
+        .iter()
+        .find_map(|action| match action {
+            Action::Http(request) if request.url.ends_with("/time") => Some(request),
+            _ => None,
+        })
+        .unwrap();
+    let resent = reply(&mut engine, clock, 200, r#"{"serverTime":1700000120000}"#);
+    let second = retry(&resent, &first);
+    let done = reply(&mut engine, &second, 200, BALANCE);
+    assert!(engine.store().loaded().balance);
+    assert!(
+        !done
+            .iter()
+            .any(|action| matches!(action, Action::Notice(Notice::StartupFailed { .. })))
+    );
+}
+
+#[test]
+fn v3_wallet_nonce_refusal_resyncs_once_before_ending_startup() {
+    for status in [200, 400] {
+        let (mut engine, first) = starting(Options::v3_wallet());
+        let resync = reply(
+            &mut engine,
+            &first,
+            status,
+            r#"{"code":-1000,"msg":"Signature check failed"}"#,
+        );
+        assert!(
+            !resync
+                .iter()
+                .any(|action| matches!(action, Action::Notice(Notice::StartupFailed { .. })))
+        );
+        let clock = resync
+            .iter()
+            .find_map(|action| match action {
+                Action::Http(request) if request.url.ends_with("/time") => Some(request),
+                _ => None,
+            })
+            .unwrap();
+        let resent = reply(&mut engine, clock, 200, r#"{"serverTime":1700000120000}"#);
+        let second = retry(&resent, &first);
+        let done = reply(
+            &mut engine,
+            &second,
+            status,
+            r#"{"code":-1000,"msg":"Signature check failed"}"#,
+        );
+        let failures: Vec<_> = done
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notice(Notice::StartupFailed { error, .. }) => Some(error),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failures.len(), 1, "one terminal nonce refusal");
+        assert_eq!(failures[0].kind, Some(ErrorKind::Rejected));
+        assert!(failures[0].message.contains("device clock"));
+        assert!(
+            !done
+                .iter()
+                .any(|a| matches!(a, Action::Http(r) if account(r)))
+        );
+    }
 }
 
 fn listen_key_refusal_during_account_read(status: u16) {

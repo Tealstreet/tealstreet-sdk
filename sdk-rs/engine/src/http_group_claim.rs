@@ -114,6 +114,8 @@ impl<V: Venue> Engine<V> {
         }
         let mut wait: Option<f64> = None;
         let mut earliest = f64::MAX;
+        // Every member's guards, held across the release (TEAL-872).
+        let mut held = Vec::new();
         for (&request, &token) in ids.iter().zip(permit.members()) {
             let managed = self
                 .io
@@ -122,12 +124,13 @@ impl<V: Venue> Engine<V> {
                 .get(&request)
                 .expect("checked member");
             let result = managed
-                .validate_send(
+                .validate_send_guarded(
                     &self.io.core.request_contexts,
                     now,
                     self.io.core.signing.provider_floor(),
                 )
-                .and_then(|()| {
+                .and_then(|guards| {
+                    held.push(guards);
                     managed
                         .lifecycle
                         .prepare_claim(token, time, &self.io.core.http_pacing)
@@ -183,7 +186,7 @@ impl<V: Venue> Engine<V> {
                     now,
                     preparation,
                     reason,
-                    VenueError::new("HTTP group admission failed"),
+                    VenueError::new("This group of requests couldn’t be prepared"),
                 );
                 return Err(reason);
             }

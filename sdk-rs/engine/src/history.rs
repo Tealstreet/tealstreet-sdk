@@ -70,6 +70,8 @@ pub use failure::HistoryOperation;
 pub struct Incomplete {
     reason: IncompleteReason,
     message: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    budget_refused: bool,
     #[cfg(feature = "history-page-diagnostics")]
     failure: Option<failure::HistoryFailure>,
 }
@@ -79,6 +81,8 @@ impl Incomplete {
         Self {
             reason,
             message,
+            #[cfg(not(target_arch = "wasm32"))]
+            budget_refused: false,
             #[cfg(feature = "history-page-diagnostics")]
             failure: None,
         }
@@ -93,6 +97,10 @@ impl Incomplete {
         #[cfg(feature = "history-page-diagnostics")]
         if let Some(failure) = self.failure {
             failure.append_fields(&mut fields);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.budget_refused {
+            fields.push(("requestBudgetRefused", Value::Bool(true)));
         }
         crate::LogEvent {
             level: Level::Warn,
@@ -341,7 +349,12 @@ impl<A: HistoryAuthority> Completion<A> {
     }
 
     fn later_failure(&mut self, error: &VenueError) {
-        if self.incomplete.is_some() {
+        if let Some(_incomplete) = self.incomplete.as_mut() {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                _incomplete.budget_refused |= error.kind == Some(ErrorKind::RateLimited)
+                    && error.outcome == Some(crate::Outcome::NotSent);
+            }
             return;
         }
         #[allow(unused_mut)]
@@ -349,6 +362,11 @@ impl<A: HistoryAuthority> Completion<A> {
             IncompleteReason::LaterPageFailed,
             format!("history is INCOMPLETE: {}", error.message),
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            incomplete.budget_refused = error.kind == Some(ErrorKind::RateLimited)
+                && error.outcome == Some(crate::Outcome::NotSent);
+        }
         #[cfg(feature = "history-page-diagnostics")]
         if let Some(operation) = self.operation {
             incomplete.failure = Some(failure::HistoryFailure::new(operation, error));
@@ -606,16 +624,18 @@ impl<T, A: HistoryAuthority> CursorHistory<T, A> {
     /// A fully validated native page can still advertise coverage the adapter
     /// cannot consume. Record that fact atomically with admission, never from a
     /// failed response or after the owner has completed.
-    fn advance_coverage_inner(&mut self, page: CursorPage, gap: Option<String>) -> CursorStep {
+    fn advance_coverage_inner(
+        &mut self,
+        page: CursorPage,
+        gap: Option<(IncompleteReason, String)>,
+    ) -> CursorStep {
         if self.finished || self.lifecycle_error.is_some() {
             self.lifecycle_error
                 .get_or_insert("history cursor coverage admitted after completion");
             return CursorStep::Done;
         }
-        if let Some(message) = gap {
-            self.rows
-                .completion
-                .incomplete(IncompleteReason::CoverageGap, message);
+        if let Some((reason, message)) = gap {
+            self.rows.completion.incomplete(reason, message);
         }
         self.advance_page(page)
     }
@@ -924,7 +944,7 @@ impl<T> CursorHistory<T, LegacyAuthority> {
         self.advance_probe_inner(page)
     }
     pub fn advance_with_coverage(&mut self, page: CursorPage, gap: Option<String>) -> CursorStep {
-        self.advance_coverage_inner(page, gap)
+        self.advance_coverage_inner(page, gap.map(|m| (IncompleteReason::CoverageGap, m)))
     }
 }
 impl<T> RangeHistory<T, LegacyAuthority> {
@@ -1155,9 +1175,18 @@ impl<T, P> CursorAdmission<'_, '_, T, P> {
         self.owner.advance_probe_inner(page)
     }
     pub fn advance_with_coverage(&mut self, page: CursorPage, gap: Option<String>) -> CursorStep {
+        self.advance_with_incomplete(page, gap.map(|m| (IncompleteReason::CoverageGap, m)))
+    }
+    /// As `advance_with_coverage`, for a page whose shortfall has a more specific
+    /// reason than a coverage gap, such as a venue retention boundary.
+    pub fn advance_with_incomplete(
+        &mut self,
+        page: CursorPage,
+        incomplete: Option<(IncompleteReason, String)>,
+    ) -> CursorStep {
         self.owner.rows.completion.bind_page(self.leg, self.attempt);
         self.commit_page_identities();
-        self.owner.advance_coverage_inner(page, gap)
+        self.owner.advance_coverage_inner(page, incomplete)
     }
 }
 impl<T, P> RangeAdmission<'_, '_, T, P> {
@@ -1558,3 +1587,20 @@ mod read_page_identity_tests {
 #[cfg(test)]
 #[path = "history_context_tests.rs"]
 mod context_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn later_page_budget_refusal_keeps_closed_typed_fact() {
+    let mut completion = Completion::new(7);
+    completion.later_failure(
+        &VenueError::new("Allowance reached. Try again shortly.")
+            .kind(ErrorKind::RateLimited)
+            .outcome(crate::Outcome::NotSent),
+    );
+    let event = completion.incomplete.unwrap().event(7);
+    assert!(
+        event.fields.iter().any(
+            |(key, value)| *key == "requestBudgetRefused" && matches!(value, Value::Bool(true))
+        )
+    );
+}

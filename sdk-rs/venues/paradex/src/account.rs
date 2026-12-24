@@ -670,6 +670,10 @@ impl Account {
             headers.push(("PARADEX-PARTNER", "TEALSTREET".into()));
         }
         let url = format!("{}{}", self.rest(), request.path);
+        let correlation = match &request.pending {
+            Pending::Trade(trade) => trade.correlation().cloned(),
+            _ => None,
+        };
         let id = if let Some(at) = request.at {
             cx.request_streamed_body(
                 request.method,
@@ -682,6 +686,10 @@ impl Account {
         } else {
             cx.request(request.method, url, headers, request.body, request.pending)
         };
+        if let Some(correlation) = correlation {
+            // Bind only the opaque physical ID after any JWT wait.
+            correlation.get_or_init(|| id);
+        }
         if let Some(step) = signing {
             sign(cx, id, step);
         }
@@ -711,14 +719,15 @@ impl Account {
         cx.route_request(id, safe_cex_engine::RequestRoute::Direct);
         sign(cx, id, Box::new(signature));
     }
-    fn auth_failed(&mut self, cx: &mut Cx<'_, Pending>, error: &str) {
+    pub(crate) fn auth_failed(&mut self, cx: &mut Cx<'_, Pending>, error: impl Into<VenueError>) {
+        let error = error.into();
         self.auth_in_flight = false;
         self.token = None;
         self.refresh_at = 0.;
         for queued in self.queue.drain(..) {
-            self.failed.push((queued.pending, VenueError::new(error)));
+            self.failed.push((queued.pending, error.clone()));
         }
-        cx.notice(Level::Warn, code::REQUEST_FAILED, error);
+        cx.notice(Level::Warn, code::REQUEST_FAILED, &error.message);
         if self.retry.is_none() {
             self.retry = Some(cx.set_timer(2_000.));
         }
@@ -907,6 +916,24 @@ impl Account {
         if !self.handles_socket(socket) || !self.open {
             return;
         }
+        #[derive(Deserialize)]
+        struct PositionTopic<'a> {
+            method: &'a str,
+            #[serde(borrow)]
+            params: PositionChannel<'a>,
+        }
+        #[derive(Deserialize)]
+        struct PositionChannel<'a> {
+            channel: &'a str,
+        }
+        if self.authenticated
+            && serde_json::from_str::<PositionTopic<'_>>(text).is_ok_and(|event| {
+                event.method == "subscription" && event.params.channel == "positions"
+            })
+        {
+            cx.store.invalidate_positions();
+            self.bump_positions();
+        }
         let Ok(message) = serde_json::from_str::<Message<'_>>(text) else {
             return;
         };
@@ -1014,6 +1041,10 @@ impl Account {
     pub fn on_binary(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId, bytes: &[u8]) {
         if !self.handles_socket(socket) || !self.open || !self.authenticated {
             return;
+        }
+        if bytes.get(2..4).is_some_and(|id| id == 22u16.to_le_bytes()) {
+            cx.store.invalidate_positions();
+            self.bump_positions();
         }
         let result =
             crate::sbe::Frame::parse(bytes).and_then(|mut frame| self.binary(cx, &mut frame));
@@ -1424,6 +1455,9 @@ impl Account {
         });
     }
     pub fn on_item(&mut self, cx: &mut Cx<'_, Pending>, request: &mut Request, item: &str) {
+        if matches!(request, Request::Positions { .. }) {
+            cx.store.invalidate_positions();
+        }
         let registered = registered_market(
             cx,
             &self.excluded_perps,
@@ -1766,6 +1800,9 @@ impl Account {
                         }
                     }
                     cx.store.set_positions(snapshot);
+                    cx.store.reconcile_positions(
+                        coverage.rejected() == 0 && !held && unlisted.is_empty(),
+                    );
                     self.update_upnl(cx);
                     if coverage.rejected() != 0 {
                         let error = VenueError::new("Paradex positions: a row could not be mapped");
@@ -2193,7 +2230,15 @@ impl Account {
             self.native.remove(&row.id);
         }
         // The user's own cancel is not a rejection.
-        if !row.cancel_reason.is_empty() && row.cancel_reason != "USER_CANCELED" {
+        // POST_ONLY_WOULD_CROSS: a post-only order would match immediately.
+        // https://docs.paradex.trade/api/prod/orders/new
+        if row.cancel_reason == "POST_ONLY_WOULD_CROSS" {
+            let error = VenueError::post_only_refused(
+                format!("Paradex order rejected: {}", row.cancel_reason),
+                row.cancel_reason.as_str(),
+            );
+            cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
+        } else if !row.cancel_reason.is_empty() && row.cancel_reason != "USER_CANCELED" {
             cx.notice(
                 Level::Error,
                 code::ORDER_REJECTED,
@@ -2207,6 +2252,8 @@ impl Account {
         true
     }
     fn position_message(&mut self, cx: &mut Cx<'_, Pending>, text: &str) -> bool {
+        cx.store.invalidate_positions();
+        self.bump_positions();
         let Ok(rows) = raw_rows(text) else {
             return false;
         };
@@ -2263,6 +2310,7 @@ impl Account {
                 cx.store.update_positions(|p| {
                     if p.symbol == symbol {
                         p.contracts = 0.;
+                        p.notional = 0.;
                     }
                 });
             }
@@ -2384,7 +2432,7 @@ impl Account {
             }
         }
         cx.fill(Fill {
-            id: None,
+            id: Some(row.id.into()),
             order_id: row.order_id.into(),
             symbol: row.market.into(),
             side,

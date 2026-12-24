@@ -77,7 +77,10 @@ fn socket_reply(request: &Value, authenticated: bool, seen: &mut Observed) -> Va
                 .contains(&channel)
                 {
                     private = true;
-                } else if !channel.starts_with("ticker.") && !channel.starts_with("book.") {
+                } else if !["ticker.", "book.", "mark.", "index.", "funding."]
+                    .iter()
+                    .any(|prefix| channel.starts_with(prefix))
+                {
                     seen.writes += 1;
                     panic!("unhandled Crypto.com channel: {channel}");
                 }

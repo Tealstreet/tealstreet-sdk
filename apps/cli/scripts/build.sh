@@ -20,7 +20,7 @@ fi
 # Usage: build.sh [brand] [version]
 #   brand   tealstreet (default) | disrupt — see src/brand.ts. Selects the
 #           binary name, the web app the CLI logs in through, and which
-#           release repo the updater polls. Relay URLs are shared.
+#           release repo the updater polls.
 #   version defaults to package.json's version.
 BRAND="${1:-tealstreet}"
 case "$BRAND" in
@@ -74,12 +74,7 @@ for PLATFORM in "${PLATFORMS[@]}"; do
 
   OUTPUT="${DIST_DIR}/${BIN_NAME}-${PLATFORM}"
 
-  # Production URLs - bundled into the release
-  # These can be overridden at runtime via env vars for local development.
-  # PROD_WEB_URL is per brand (above); the relay is shared infrastructure.
-  PROD_RELAY_URL="https://connect.tealstreet.io"
-  PROD_RELAY_WS="wss://connect.tealstreet.io/account"
-
+  # The brand's production web URL (above), inlined into the release.
   "$BUN" build src/index.ts \
     --compile \
     --minify \
@@ -88,10 +83,7 @@ for PLATFORM in "${PLATFORMS[@]}"; do
     --outfile="$OUTPUT" \
     --define "process.env.TEALSTREET_CLI_VERSION='${VERSION}'" \
     --define "process.env.TEALSTREET_BRAND='${BRAND}'" \
-    --define "process.env.TEALSTREET_API='${PROD_WEB_URL}'" \
-    --define "process.env.TEALSTREET_WEB_URL='${PROD_WEB_URL}'" \
-    --define "process.env.TEALSTREET_EXCHANGE_RELAY_URL='${PROD_RELAY_URL}'" \
-    --define "process.env.TEALSTREET_EXCHANGE_RELAY_WS='${PROD_RELAY_WS}'"
+    --define "process.env.TEALSTREET_API='${PROD_WEB_URL}'"
 
   # Make executable
   chmod +x "${OUTPUT}${EXT}"

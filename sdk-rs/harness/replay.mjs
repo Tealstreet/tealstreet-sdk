@@ -374,8 +374,12 @@ async function runRust() {
       const settlement = derivativeProducts.settlement(i);
       const premiumAsset = derivativeProducts.premiumAsset(i);
       const settleAsset = derivativeProducts.settleAsset(i);
-      if (Number.isFinite(expiry) && Number.isFinite(strike) && style === 'european' && settlement === 'cash' && premiumAsset && settleAsset) {
-        row.option = { underlying: derivativeProducts.underlying(i), expiry, strike, right: derivativeProducts.kind[i] === 2 ? 'call' : 'put', style, settlement, premiumAsset, settleAsset };
+      const chain = derivativeProducts.chain(i);
+      const index = derivativeProducts.index(i);
+      const settlementPrice = derivativeProducts.settlementPrice?.[i];
+      if (Number.isFinite(expiry) && Number.isFinite(strike) && style === 'european' && settlement === 'cash' && premiumAsset && settleAsset && chain && index) {
+        row.option = { underlying: derivativeProducts.underlying(i), expiry, strike, right: derivativeProducts.kind[i] === 2 ? 'call' : 'put', style, settlement, premiumAsset, settleAsset,
+          chain, index, settlementPrice: Number.isFinite(settlementPrice) ? settlementPrice : null };
       }
     }
     const tickerRows = [];
@@ -519,8 +523,8 @@ async function tsCommand(exchange, store, record) {
       return exchange.fetchOHLCV(args);
     case 'fetchOptionChain':
       return exchange.fetchOptionChain(args.query);
-    case 'fetchOptionExpiries':
-      return exchange.fetchOptionExpiries(args.underlying);
+    case 'fetchOptionChains':
+      return exchange.fetchOptionChains();
     case 'fetchAccountGreeks':
       return exchange.fetchAccountGreeks();
     case 'subscribeCandles':
@@ -557,7 +561,7 @@ function rustAccount({ markets, orders, positions, positionGreeks, balance, sett
       if (column !== 'contractsNative' && column !== 'unrealizedPnlNative') row[column] = positions[column][i];
     }
     const greekIndex = positionGreeks && Array.from({ length: positionGreeks.count }, (_, index) => index).find((index) => positionGreeks.positionId(index) === positions.id(i));
-    if (greekIndex !== undefined) row.option = { greeks: { delta: positionGreeks.delta[greekIndex], gamma: positionGreeks.gamma[greekIndex], vega: positionGreeks.vega[greekIndex], theta: positionGreeks.theta[greekIndex], units: positionGreeks.units(greekIndex) } };
+    if (greekIndex !== undefined) row.option = { greeks: { ...Object.fromEntries(['delta', 'gamma', 'vega', 'theta', 'rho'].map((name) => [name, Number.isNaN(positionGreeks[name][greekIndex]) ? null : positionGreeks[name][greekIndex]])), convention: positionGreeks.convention(greekIndex), units: positionGreeks.units(greekIndex) } };
     if (positions.contractsNative[i] !== undefined || positions.unrealizedPnlNative[i] !== undefined) {
       row.extra = { contractsNative: positions.contractsNative[i], unrealizedPnlNative: positions.unrealizedPnlNative[i] };
     }
@@ -843,8 +847,12 @@ async function runTs() {
       await venue.prepareTsReady?.(exchange, { isPrivate });
       await until(() => venue.tsBooksSubscribed(exchange, bookSymbols.length), 'TS book subscriptions');
       if (venue.tsBooksBeforeStart) await until(() => bookSymbols.every((symbol) => finalBooks[symbol]), 'TS first books');
+      // Match Rust replay startup's loaded categories. Completeness is separate
+      // census proof that the retained TS reference adapters do not produce.
       const loaded = () =>
-        accountReady ? Object.values(store.loaded).every(Boolean) : store.loaded.markets && store.loaded.tickers;
+        accountReady
+          ? ['balance', 'orders', 'markets', 'tickers', 'positions'].every((key) => store.loaded[key])
+          : store.loaded.markets && store.loaded.tickers;
       await until(() => !(isPrivate || venue.polling) || loaded(), `TS account startup (${JSON.stringify(store.loaded)})`);
       await until(() => replayTransportReady(venue, tape.open.size), 'TS initial transport');
       await until(() => !tape.audit || tape.audit.ready(accountReady), 'TS protocol readiness');

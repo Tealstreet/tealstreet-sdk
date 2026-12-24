@@ -73,8 +73,9 @@ async fn native_socket_authentication_is_bound_to_each_connection() {
                 format!("|{timestamp}").as_bytes(),
                 Encoding::Hex,
             );
-            // Native WOO serializes protocol milliseconds as a JSON f64 number.
-            let auth = json!({"event":"auth","params":{"apikey":credentials["key"],"sign":mac,"timestamp":timestamp as f64}});
+            // Native WOO sends protocol milliseconds as a JSON integer; live WOO refuses
+            // the f64 form `….0` as "timestamp invalid" (TEAL-192).
+            let auth = json!({"event":"auth","params":{"apikey":credentials["key"],"sign":mac,"timestamp":timestamp}});
             let private = json!({"event":"subscribe","topic":"executionreport"});
             let (mut socket, _) = tokio_tungstenite::connect_async(&fixture.websocket_url)
                 .await

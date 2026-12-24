@@ -47,6 +47,7 @@ import { uuid } from '../../../utils/uuid';
 import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs } from '../stopEntryLegs';
 import { createAPI } from './paradex.api';
 import { mapParadexFillToIncomeRecords } from './paradex.income';
 import { mapParadexHistoricalOrder } from './paradex.order-history';
@@ -640,6 +641,7 @@ export class ParadexExchange extends BaseExchange {
         }
 
         return {
+          reduceOnlyMarket: true,
           id: symbol,
           symbol: symbol,
           base: m.base_currency,
@@ -1457,6 +1459,8 @@ export class ParadexExchange extends BaseExchange {
   };
 
   placeOrder = async (opts: PlaceOrderOpts): Promise<string[]> => {
+    // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
+    if (refusesReduceOnlyLegs(this, opts)) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     this.resolveCallerClientOrderId(opts);
     try {
       const orderIds: string[] = [];
@@ -1998,6 +2002,8 @@ export class ParadexExchange extends BaseExchange {
   };
 
   placeOrders = async (orders: PlaceOrderOpts[]): Promise<string[]> => {
+    // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
+    if (orders.some((order) => refusesReduceOnlyLegs(this, order))) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     this.assertCallerClientOrderIds(orders);
     const results: string[] = [];
     let nativeBatch: PlaceOrderOpts[] = [];

@@ -440,6 +440,14 @@ impl Kucoin {
             }
         }
     }
+    pub(crate) fn funding_refused(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        error: VenueError,
+    ) {
+        let _ = request.owner.reject(cx, error);
+    }
     fn funding_finish(
         &mut self,
         cx: &mut Cx<'_, Pending>,

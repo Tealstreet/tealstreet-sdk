@@ -402,3 +402,161 @@ async fn delegated_restart_owner_switch_during_proof_cannot_clear_the_old_wait()
     returned.close();
     bob.close();
 }
+
+// Review B on #3844 (round 3): the host must drop a released TWAP from a restore before it
+// dispatches, tell every holder it ended, and restore the rest.
+#[tokio::test]
+async fn a_restore_drops_a_released_twap_and_reports_it_stopped() {
+    let f = fixture().await;
+    let (mut session, mut sent) = user_session(f.registry.clone(), "alice");
+    let mut done = session.take_verified();
+    let init = payload(&mut session, Some("returned-key"));
+    session.init(init.clone()).await.unwrap();
+    finish(&mut session, &mut done).await;
+    f.registry
+        .release_twaps_for_test("alice", &init, &["released-twap"]);
+    let options: Value = serde_json::from_str(WEB_TWAP).unwrap();
+    let now = crate::accounts::now_ms();
+    let state = json!({
+        "accountName":"acct", "activeMarket":options["activeMarket"],
+        "size":0.1, "ordersSizes":[0.01,0.01,0.01], "side":"buy",
+        "status":"paused", "ordersCount":10, "ordersExecuted":7,
+        "nextOrderAt":now+60_000, "origin":"web", "createdAt":now-180_000,
+        "startedAt":now-180_000
+    });
+    let owner = session.joined["acct"].account.twap_owner.snapshot();
+    let row = |id: &str| {
+        json!({"id":id, "options":options, "state":state,
+            "ownerId":owner.owner_id, "ownerGeneration":owner.generation})
+    };
+    while sent.try_recv().is_ok() {}
+    session
+        .msg(AccountMsg {
+            op: "twap:state".into(),
+            account_name: Some("acct".into()),
+            data: json!([row("released-twap"), row("kept-twap")]),
+        })
+        .await;
+    let mut loaded = session.take_loaded();
+    let mut completed = false;
+    let rows = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = tokio::select! {
+                callback = loaded.recv() => {
+                    let (name, client) = callback.expect("session loaded channel");
+                    session.account_loaded(&name, client).await;
+                    continue;
+                }
+                frame = sent.recv() => frame.expect("account output ended before the TWAP row"),
+            };
+            let frame: Value = serde_json::from_str(&frame).unwrap();
+            assert_ne!(
+                frame["d"]["op"], "error",
+                "unexpected algo refusal: {frame}"
+            );
+            if frame["d"]["op"] == "twap:complete" {
+                let data: Value = match &frame["d"]["data"] {
+                    Value::String(text) => serde_json::from_str(text).unwrap(),
+                    data => data.clone(),
+                };
+                assert_eq!(data, json!({"id":"released-twap","end":"stopped"}));
+                completed = true;
+            }
+            if let Some(rows) = crate::accounts::testing::native_frame_data(&frame)
+                && let Some(rows) = rows["activeTWAPs"].as_array()
+                && rows.iter().any(|row| row["id"] == "kept-twap")
+            {
+                return rows.clone();
+            }
+        }
+    })
+    .await
+    .expect("native algo reply");
+    assert!(completed, "the released TWAP's saved copy is told it ended");
+    assert!(
+        rows.iter().all(|row| row["id"] != "released-twap"),
+        "the released TWAP is never restored: {rows:?}"
+    );
+    assert_eq!(session.joined["acct"].account.running.counts(), (0, 1));
+    session.close();
+}
+
+/// TEAL-206 through the production proof path: the waiting notice before the proof
+/// (`deliver_waiting_for_key`) and the one at completion (`verification_completed`).
+#[tokio::test]
+async fn per_device_restart_notice_reaches_every_opted_in_delegated_handover() {
+    for (per_device, heard) in [(true, [2, 2]), (false, [1, 0])] {
+        let f = fixture().await;
+        let at = crate::accounts::now_ms();
+        f.registry
+            .interruptions
+            .record(
+                "alice",
+                crate::interruption::Marker {
+                    reason: crate::interruption::Reason::WaitingForKey,
+                    from_box: "01".into(),
+                    at,
+                },
+            )
+            .unwrap();
+        for (device, expected) in heard.into_iter().enumerate() {
+            let (mut session, mut sent) = user_session(f.registry.clone(), "alice");
+            let mut done = session.take_verified();
+            let mut init = payload(&mut session, Some(&format!("device-{device}")));
+            init.server_notices_per_device = per_device.then_some(true);
+            session.init(init).await.unwrap();
+            finish(&mut session, &mut done).await;
+            assert!(f.registry.held("alice", "acct", session.socket).is_some());
+            let notices: Vec<Value> = std::iter::from_fn(|| sent.try_recv().ok())
+                .map(|frame| serde_json::from_str::<Value>(&frame).unwrap())
+                .filter(|frame| {
+                    frame["d"]["data"][1]["noticeCode"] == "server_interrupted_key_needed"
+                })
+                .collect();
+            assert_eq!(
+                notices.len(),
+                expected,
+                "per_device={per_device} device={device}"
+            );
+            for notice in notices {
+                assert_eq!(notice["d"]["data"][1]["noticeId"], at.to_string());
+            }
+            session.close();
+        }
+    }
+}
+
+/// A later init that is refused cannot rewrite the preference of the init whose proof is
+/// still pending: the completion uses the verified init's own `serverNoticesPerDevice`.
+#[tokio::test]
+async fn a_refused_later_init_keeps_the_pending_inits_per_device_notice() {
+    let f = fixture().await;
+    record_restart(&f, "alice");
+    // Another device already used up the once-per-user notice.
+    let (elsewhere, _elsewhere_sent, _) = crate::out::Out::channel(4);
+    assert!(
+        f.registry
+            .interruptions
+            .deliver("alice", "acct", &elsewhere, false)
+    );
+    let (mut session, mut sent) = user_session(f.registry.clone(), "alice");
+    let mut done = session.take_verified();
+    let mut init = payload(&mut session, Some("opted-in"));
+    init.server_notices_per_device = Some(true);
+    session.init(init).await.unwrap();
+    session
+        .handle(
+            &json!({"t":"init","d":{"accountName":"acct","exchangeName":"bybit","key":"synthetic-key","publishIntervalMs":"250"}})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+    assert!(session.pending_verifications.contains_key("acct"));
+    finish(&mut session, &mut done).await;
+    let notices = std::iter::from_fn(|| sent.try_recv().ok())
+        .map(|frame| serde_json::from_str::<Value>(&frame).unwrap())
+        .filter(|frame| frame["d"]["data"][1]["noticeCode"] == "server_owner_released")
+        .count();
+    assert_eq!(notices, 1);
+    session.close();
+}

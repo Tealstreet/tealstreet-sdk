@@ -251,6 +251,8 @@ impl Client {
                 token: Some(("synthetic-negative-join-token".into(), now_ms() + 120_000)),
                 resume_from: None,
                 resumable: false,
+                builder_fee_exempt: false,
+                blofin_broker_id: None,
             },
             out,
         );
@@ -301,6 +303,14 @@ impl Client {
         .expect("real Session handover offer")
     }
     pub async fn finish<V: Venue>(&mut self, device: &mut Device, answer: Answer) {
+        self.finish_with::<V>(device, |_| answer).await;
+    }
+    /// `finish` with the device's answer chosen per signing request.
+    pub async fn finish_with<V: Venue>(
+        &mut self,
+        device: &mut Device,
+        mut answer: impl FnMut(&Value) -> Answer,
+    ) {
         tokio::time::timeout(WAIT, async {
             loop {
                 tokio::select! {
@@ -309,7 +319,7 @@ impl Client {
                         let frame: Value = serde_json::from_str(&text.unwrap()).unwrap();
                         self.frames.push(frame.clone());
                         if frame["t"] == "sign-req" {
-                            let reply = device.answer::<V>(&frame, answer);
+                            let reply = device.answer::<V>(&frame, answer(&frame));
                             self.send(json!({"t":"sign-res", "d":reply})).await;
                         } else if frame["d"]["data"][1]["initRefused"] == true { break; }
                     }

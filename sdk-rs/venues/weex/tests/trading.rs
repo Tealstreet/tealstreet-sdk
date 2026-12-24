@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Contract V3 documented trading examples and adversarial lifecycle contracts.
 use safe_cex_engine::model::*;
 use safe_cex_engine::store::MarketSetting;
@@ -7,6 +8,8 @@ use safe_cex_engine::{
 #[path = "trading/pulled_unknown.rs"]
 mod pulled_unknown;
 mod support;
+#[path = "trading/unknown_hook.rs"]
+mod unknown_hook;
 use safe_cex_venue_weex::WeexFutures;
 use serde_json::{Value, json};
 use support::PreparedActions;
@@ -72,6 +75,8 @@ fn engine_from(
         is_spot: None,
         is_perpetual: Some(true),
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     }]);
@@ -106,6 +111,7 @@ fn opts(id: &str) -> PlaceOrderOpts {
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
         implied_volatility: None,
+        attached_stop_scope: None,
     }
 }
 
@@ -190,13 +196,21 @@ fn dispatched_ambiguity_covers_ordinary_and_protective_writes() {
                 );
                 assert_eq!(error.protection, None);
                 assert!(
-                    error.message.to_lowercase().contains("unknown"),
+                    error.message.to_lowercase().contains("confirm"),
                     "{operation} {status}: {error:?}"
                 );
-                assert!(
-                    error.message.contains("Check Open Orders"),
-                    "{operation} {status}: {error:?}"
-                );
+                // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+                let guidance = if operation == "setting" {
+                    error
+                        .message
+                        .contains("Check the setting before trying again.")
+                } else {
+                    error
+                        .message
+                        .replace("Check your open orders", "Check Open Orders")
+                        .contains("Check Open Orders")
+                };
+                assert!(guidance, "{operation} {status}: {error:?}");
                 assert!(!error.message.contains("refused"), "{error:?}");
                 assert!(!error.message.contains("no stop"), "{error:?}");
                 assert!(writes(&actions).is_empty(), "no resend or put-back");
@@ -225,10 +239,16 @@ fn dispatched_ambiguity_native_rate_row_says_unknown() {
     let error = failure(&actions);
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
     assert!(
-        error.message.to_lowercase().contains("unknown"),
+        error.message.to_lowercase().contains("confirm"),
         "{error:?}"
     );
-    assert!(error.message.contains("Check Open Orders"), "{error:?}");
+    assert!(
+        error
+            .message
+            .replace("Check your open orders", "Check Open Orders")
+            .contains("Check Open Orders"),
+        "{error:?}"
+    );
     assert!(writes(&actions).is_empty());
 }
 fn order(id: &str, kind: OrderType) -> Order {
@@ -1191,6 +1211,8 @@ fn conditional_amount_replacement_preserves_trigger_and_execution() {
     let mut old = order("1", OrderType::Conditional);
     old.price = 68900.0;
     old.extra = Some(OrderExtra {
+        take_profit_known: true,
+        stop_loss_known: true,
         conditional_order_price: Some(68800.0),
         ..OrderExtra::default()
     });
@@ -1367,6 +1389,51 @@ fn respond_account_reads(
     }
     actions
 }
+#[test]
+fn websocket_protection_flags_refuse_amend_before_cancel_when_prices_are_unknown() {
+    for (tp, sl) in [(true, false), (false, true), (true, true)] {
+        for (price, amount) in [(Some(60000.0), None), (None, Some(0.3))] {
+            let mut e = engine_with_private_ws(true);
+            e.start(1000.0);
+            e.prepared_actions(1000.0).for_each(drop);
+            let socket = import_orders_with_socket(&mut e, json!([]), json!([])).unwrap();
+            e.handle(1001.0, Event::WsOpened { socket });
+            let row = json!({"e":"orders","d":[{
+                "id":"1","symbol":"BTCUSDT","orderSide":"BUY","type":"LIMIT",
+                "status":"NEW","size":"0.2","price":"59000","cumFillSize":"0",
+                "setOpenTp":tp,"setOpenSl":sl,"updatedTime":"1773295700000"
+            }]});
+            e.handle(
+                1002.0,
+                Event::WsMessage {
+                    socket,
+                    text: &row.to_string(),
+                },
+            );
+            assert_eq!(e.store().order("1").unwrap().status, OrderStatus::Open);
+            let actions = command(
+                &mut e,
+                Command::AmendOrder {
+                    command: 1,
+                    id: "1".into(),
+                    price,
+                    amount,
+                },
+            );
+            assert!(
+                writes(&actions).is_empty(),
+                "{tp}/{sl}: {:?}",
+                writes(&actions)
+            );
+            assert!(actions.iter().any(|action| matches!(action,
+                Action::Notice(Notice::CommandFailed { error, .. })
+                if error.outcome == Some(safe_cex_engine::Outcome::NotSent)
+                    && error.message.contains("TP/SL"))));
+            assert_eq!(e.store().order("1").unwrap().status, OrderStatus::Open);
+        }
+    }
+}
+
 #[test]
 fn imported_algo_bracket_children_preserve_both_working_types_on_amend() {
     let mut e = engine();
@@ -1602,6 +1669,23 @@ fn imported_trailing_market_order_cancels_through_the_algo_endpoint() {
     assert!(cancel.url.ends_with("/algoOrder?orderId=66"));
 }
 
+fn observe_no_attachments(e: &mut Engine<WeexFutures>, socket: SocketId) {
+    let order = e.store().order("1").unwrap();
+    let row = json!({"e":"orders","d":[{
+        "id":"1","symbol":"BTCUSDT","orderSide":"SELL","type":"LIMIT",
+        "status":"PARTIALLY_FILLED","size":order.amount,"price":order.price,
+        "cumFillSize":order.filled,"updatedTime":order.last_update,
+        "setOpenTp":false,"setOpenSl":false
+    }]});
+    e.handle(
+        1002.0,
+        Event::WsMessage {
+            socket,
+            text: &row.to_string(),
+        },
+    );
+}
+
 #[test]
 fn fill_only_socket_event_during_cancel_blocks_replacement_before_order_update() {
     let mut e = engine_with_private_ws(true);
@@ -1609,6 +1693,7 @@ fn fill_only_socket_event_during_cancel_blocks_replacement_before_order_update()
     e.prepared_actions(1000.0).for_each(drop);
     let socket=import_orders_with_socket(&mut e,json!([{"orderId":"1","symbol":"BTCUSDT","side":"SELL","type":"LIMIT","status":"PARTIALLY_FILLED","origQty":"0.2","executedQty":"0.1","price":"59000","updateTime":1773295700000u64}]),json!([])).unwrap();
     e.handle(1002.0, Event::WsOpened { socket });
+    observe_no_attachments(&mut e, socket);
     e.drain_actions().for_each(drop);
     let actions = command(
         &mut e,
@@ -1668,6 +1753,7 @@ fn fill_only_socket_event_before_amend_waits_for_authoritative_order_reconciliat
     e.prepared_actions(1000.0).for_each(drop);
     let socket=import_orders_with_socket(&mut e,json!([{"orderId":"1","symbol":"BTCUSDT","side":"SELL","type":"LIMIT","status":"PARTIALLY_FILLED","origQty":"0.2","executedQty":"0.1","price":"59000","updateTime":1773295700000u64}]),json!([])).unwrap();
     e.handle(1002.0, Event::WsOpened { socket });
+    observe_no_attachments(&mut e, socket);
     let before_fill: Vec<_> = e
         .prepared_actions(1002.)
         .filter_map(|action| match action {
@@ -1740,6 +1826,7 @@ fn fill_only_socket_event_before_amend_waits_for_authoritative_order_reconciliat
         })
         .collect();
     respond_account_reads(&mut e, fresh, current, json!([]));
+    observe_no_attachments(&mut e, socket);
     let actions = command(
         &mut e,
         Command::AmendOrder {
@@ -2087,12 +2174,14 @@ fn write_failures_preserve_native_text_with_unknown_guidance() {
         if matches!(status, 429 | 502) {
             assert_eq!(
                 error.message,
-                "Response does not prove the write outcome. The outcome is unknown. Check Open Orders"
+                "The exchange reply didn’t confirm this change. Check your open orders before trying again."
             );
         } else {
             assert_eq!(
                 error.message,
-                format!("HTTP {status}: {body}. The outcome is unknown. Check Open Orders")
+                format!(
+                    "HTTP {status}: {body}. We couldn’t confirm this change. Check your open orders before trying again."
+                )
             );
         }
         assert_eq!(
@@ -2500,5 +2589,67 @@ fn a_limit_whose_replacement_is_refused_says_the_order_is_gone() {
         json!({"code":"40006","msg":"invalid signature"}),
     );
     let error = done(&actions).unwrap_err();
-    assert!(error.contains("Your BTCUSDT order is gone"), "{error}");
+    assert!(
+        error.contains("Your BTCUSDT order was cancelled and its replacement was declined"),
+        "{error}"
+    );
+}
+
+// AGT-115: the placeTpSlOrder payload has no tp/sl fields, so a stop or take-profit entry
+// dropped its attached legs while the optimistic row kept them. It now refuses the whole
+// command before any write; a conditional entry keeps carrying its legs natively.
+#[test]
+fn a_stop_entry_with_attached_legs_is_refused_before_any_write() {
+    let stop_refusal = stop_entry_legs_refusal("WEEX");
+    // AGT-120: a reduce-only one is refused by the engine first, with its own copy.
+    for reduce in [false, true] {
+        let refusal = if reduce {
+            safe_cex_engine::model::REDUCE_ONLY_LEGS_REFUSAL.to_owned()
+        } else {
+            stop_refusal.clone()
+        };
+        for kind in [OrderType::StopLoss, OrderType::TakeProfit] {
+            for (stop_loss, take_profit) in [
+                (Some(58000.0), None),
+                (None, Some(70000.0)),
+                (Some(0.0), Some(70000.0)),
+            ] {
+                let mut e = engine();
+                let mut stop = opts("");
+                stop.kind = kind;
+                stop.side = OrderSide::Sell;
+                stop.price = Some(68000.0);
+                stop.reduce_only = Some(reduce);
+                stop.stop_loss = stop_loss;
+                stop.take_profit = take_profit;
+                let actions = command(
+                    &mut e,
+                    Command::PlaceOrders {
+                        command: 1,
+                        orders: vec![opts(""), stop],
+                    },
+                );
+                assert!(writes(&actions).is_empty(), "{kind:?}");
+                assert!(e.store().orders().is_empty());
+                assert_eq!(done(&actions).unwrap_err(), refusal);
+                assert_eq!(
+                    failure(&actions).outcome,
+                    Some(safe_cex_engine::Outcome::NotSent)
+                );
+            }
+        }
+    }
+    let mut e = engine();
+    let mut conditional = opts("");
+    conditional.kind = OrderType::Conditional;
+    conditional.trigger_price = Some(70000.0);
+    conditional.stop_loss = Some(60000.0);
+    let actions = command(
+        &mut e,
+        Command::PlaceOrders {
+            command: 1,
+            orders: vec![conditional],
+        },
+    );
+    assert_eq!(body(&writes(&actions)[0])["presetStopLossPrice"], "60000");
 }

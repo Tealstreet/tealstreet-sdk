@@ -3,14 +3,20 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import test from 'node:test';
+import test, { after } from 'node:test';
 
 import { betaWasmInputPaths, betaWasmInputs, HARNESS_NOT_BUILT } from './beta-wasm-inputs.mjs';
 
 const TOOLCHAIN = { wasmBindgen: '0.2.129', wasmOpt: 'required', profile: 'release', target: 'wasm32-unknown-unknown' };
 
+const tempDirs = [];
+after(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+});
+
 const tree = () => {
   const root = mkdtempSync(join(tmpdir(), 'beta-inputs-'));
+  tempDirs.push(root);
   for (const [path, text] of [
     ['packages/safe-cex/src/exchange-display-policy.json', '{}'],
     ['sdk-rs/Cargo.lock', 'lock'],
@@ -238,7 +244,7 @@ test('the build roots are the scripts the release actually runs', () => {
   assert.deepEqual(specifiers(read('sdk-rs/harness/build.sh')), ['./hosts/wasm/js/venues.mjs']);
   const scripts = JSON.parse(read('package.json')).scripts;
   assert.equal(scripts['rust:build-wasm'], 'bash sdk-rs/harness/build.sh');
-  assert.equal(scripts['rust:test-families'], 'node --test sdk-rs/harness/families.integration.mjs');
+  assert.equal(scripts['rust:test-families'], 'node scripts/node-test.mjs sdk-rs/harness/families.integration.mjs');
   const workflow = read('.github/workflows/rust-beta-wasm-release.yml');
   for (const used of ['rust:build-wasm', 'rust:test-families', 'sdk-rs/hosts/wasm/js/generate-beta-loader.mjs', 'sdk-rs/harness/beta-wasm-inputs.mjs']) {
     assert.ok(workflow.includes(used), used);

@@ -11,8 +11,10 @@ use safe_cex_engine::request_context::{
 };
 use safe_cex_engine::signing::{Algorithm, KeyUse, Need};
 use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementResult, WritePlan};
+use std::borrow::Cow;
 
-const CANCEL_UNKNOWN: &str = "The outcome is unknown. Check Open Orders";
+const CANCEL_UNKNOWN: &str =
+    "We couldn’t confirm this change. Check your open orders before trying again.";
 
 pub(crate) const PACING: safe_cex_engine::request_context::Pacing =
     safe_cex_engine::request_context::Pacing {
@@ -44,6 +46,15 @@ impl Custody {
     pub(super) fn owner(&self) -> safe_cex_engine::request_context::Owner {
         self.preflight.owner()
     }
+    pub(super) fn amend_deadline(&self, now: f64) -> f64 {
+        (now + AMEND_READ_MS).min(self.intent_deadline)
+    }
+}
+/// Plain placements of separate commands sharing one `na` order action (AGT-145).
+/// The engine seals each command with its own rows' outcomes.
+pub(super) struct Batch {
+    /// Each command's rows of the action, the founding job's first.
+    pub(super) members: Vec<(CommandId, std::ops::Range<usize>)>,
 }
 
 impl Hyperliquid {
@@ -56,7 +67,7 @@ impl Hyperliquid {
         if self.trading.queue.len() >= 256 {
             cx.refuse_command(
                 Operation::Mutation,
-                safe_cex_engine::request_context::Error::Capacity.venue_error(),
+                job.amend_error(safe_cex_engine::request_context::Error::Capacity.venue_error()),
             );
             return;
         }
@@ -64,7 +75,7 @@ impl Hyperliquid {
         let authority = match selected {
             Ok((selection, identity)) if !self.options.public_data_only => {
                 if let Err(error) = identity.verified_signing_address() {
-                    cx.refuse_command(Operation::Mutation, error.venue_error());
+                    cx.refuse_command(Operation::Mutation, job.amend_error(error.venue_error()));
                     return;
                 }
                 selection.authority(identity)
@@ -72,7 +83,9 @@ impl Hyperliquid {
             _ => {
                 cx.refuse_command(
                     Operation::Mutation,
-                    not_sent("Hyperliquid signing key is missing").kind(ErrorKind::AuthInvalid),
+                    job.amend_error(
+                        not_sent("Hyperliquid signing key is missing").kind(ErrorKind::AuthInvalid),
+                    ),
                 );
                 return;
             }
@@ -84,7 +97,7 @@ impl Hyperliquid {
                 algorithm: Algorithm::Secp256k1Digest,
             }],
         ) {
-            cx.refuse_command(Operation::Mutation, error.venue_error());
+            cx.refuse_command(Operation::Mutation, job.amend_error(error.venue_error()));
             return;
         }
         let remaining = match cx.command_wait() {
@@ -99,14 +112,7 @@ impl Hyperliquid {
             }
         };
         job.journal = write_plan::Journal::new(&job.steps);
-        let remaining = if job.amend_source.is_some() {
-            remaining.min(AMEND_READ_MS as u32)
-        } else {
-            remaining
-        };
         let intent_deadline = cx.now + f64::from(remaining);
-        // Read continuations and final cancel Claim copy this one captured bound.
-        job.amend_deadline = job.amend_source.as_ref().map(|_| intent_deadline);
         let preflight = match cx.begin_preflight(PreflightPolicy {
             purpose: PreflightPurpose::WriteAfterReads,
             read_credential: None,
@@ -119,7 +125,7 @@ impl Hyperliquid {
         let intent_timer = cx.set_timer(f64::from(remaining));
         if !ready && let Err(error) = cx.park_preflight_for(&preflight, None) {
             cx.clear_timer(intent_timer);
-            let _ = cx.fail_preflight(&preflight, error.venue_error());
+            let _ = cx.fail_preflight(&preflight, job.amend_error(error.venue_error()));
             return;
         }
         job.custody = Some(Custody {
@@ -264,6 +270,139 @@ impl Hyperliquid {
             self.pump_trades(cx);
         }
     }
+    /// Before a plain placement's first write, adopt the plain placements
+    /// queued directly behind it into the same order action. Only commands
+    /// already waiting join: nothing is held back for later arrivals.
+    pub(super) fn batch_queued_placements(&mut self, cx: &mut Cx<'_, Pending>) {
+        let Some(job) = self.trading.active.as_ref() else {
+            return;
+        };
+        let Some((class, founder_rows)) = self.batchable(cx, job) else {
+            return;
+        };
+        let custody = job.custody.as_ref().unwrap();
+        if custody.plan.is_some() || custody.intent_expired {
+            return;
+        }
+        // The founder's deadline gates the shared release, so a follower
+        // must not have an earlier one.
+        let deadline = custody.intent_deadline;
+        let mut total = founder_rows;
+        let mut candidates = 0;
+        for queued in &self.trading.queue {
+            let parked = queued.custody.as_ref().is_some_and(|custody| {
+                !custody.ready
+                    && custody.plan.is_none()
+                    && !custody.intent_expired
+                    && custody.intent_deadline >= deadline
+            });
+            match self.batchable(cx, queued) {
+                Some((other, rows)) if parked && other == class && total + rows <= MAX_BATCH => {
+                    total += rows;
+                    candidates += 1;
+                }
+                _ => break,
+            }
+        }
+        if candidates == 0 {
+            return;
+        }
+        let Ok(authority) = self
+            .credentials
+            .select(CredentialRole::Mutation)
+            .map(|(selection, identity)| selection.authority(identity))
+        else {
+            return;
+        };
+        let job = self.trading.active.as_mut().unwrap();
+        let founder = job.command;
+        let custody = job.custody.as_mut().unwrap();
+        // A refusal is atomic: the founder then admits its own Plan as before.
+        let Ok((plan, slot, _, _)) = cx.begin_serial_row_execution(
+            &custody.preflight,
+            call(),
+            SerialPolicy {
+                credential: Some(authority),
+                pacing: None,
+                refusals_complete: false,
+            },
+            &founder.to_string(),
+            founder_rows,
+        ) else {
+            return;
+        };
+        custody.plan = Some(plan.clone());
+        custody.slot = Some(slot);
+        let mut orders = batch_orders(job.steps.pop_front());
+        let mut members = vec![(founder, 0..founder_rows)];
+        for _ in 0..candidates {
+            let follower = self.trading.queue.front().unwrap();
+            let rows = orders.len()..orders.len() + batch_rows(follower);
+            if cx
+                .adopt_planned_observer(
+                    &plan,
+                    &follower.custody.as_ref().unwrap().preflight,
+                    &follower.command.to_string(),
+                    rows.clone(),
+                )
+                .is_err()
+            {
+                break;
+            }
+            let mut follower = self.trading.queue.pop_front().unwrap();
+            // The engine now completes it; its own wait no longer applies.
+            if let Some(timer) = follower
+                .custody
+                .as_mut()
+                .and_then(|custody| custody.intent_timer.take())
+            {
+                cx.clear_timer(timer);
+            }
+            members.push((follower.command, rows));
+            orders.extend(batch_orders(follower.steps.pop_front()));
+        }
+        let job = self.trading.active.as_mut().unwrap();
+        job.steps = VecDeque::from([Step::Places(orders)]);
+        job.journal = write_plan::Journal::new(&job.steps);
+        job.batch = Some(Batch { members });
+    }
+    /// A job whose only remaining write is plain orders on one DEX, each one
+    /// valid `na` row: its DEX class and row count.
+    fn batchable(&self, cx: &Cx<'_, Pending>, job: &Job) -> Option<(u32, usize)> {
+        if job.custody.is_none()
+            || job.batch.is_some()
+            || job.effective
+            || job.amend_source.is_some()
+            || job.protection.is_some()
+            || job.replacement.is_some()
+            || job.replacing_stop.is_some()
+            || job.replacing_order.is_some()
+            || job.steps.len() != 1
+        {
+            return None;
+        }
+        let orders = match job.steps.front()? {
+            Step::Place(order) => std::slice::from_ref(order),
+            Step::Places(orders) => orders.as_slice(),
+            _ => return None,
+        };
+        let class = self.batch_class(orders.first()?)?;
+        // A row that cannot be built, or whose client ID is now held, would
+        // refuse the whole action (TEAL-48): it goes alone.
+        orders
+            .iter()
+            .all(|order| {
+                self.batch_class(order) == Some(class)
+                    && order
+                        .client_order_id
+                        .as_deref()
+                        .is_none_or(|id| !self.client_id_held(cx, id))
+                    && self
+                        .wires(cx, order)
+                        .is_ok_and(|(wires, grouping)| grouping == "na" && wires.len() == 1)
+            })
+            .then_some((class, orders.len()))
+    }
     pub(super) fn submit_trade(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -348,9 +487,11 @@ impl Hyperliquid {
                     Effect::Cancel(_) if job.amend_source.is_none() => {
                         safe_cex_engine::classify::Intent::Cancel
                     }
-                    Effect::Cancel(_) | Effect::Place(_) if job.amend_source.is_some() => {
+                    Effect::Cancel(_) | Effect::Modify { .. } => {
                         safe_cex_engine::classify::Intent::Amend
                     }
+                    // A cancel-replace amend's replacement (or put-back) is a placement:
+                    // HL's place refusals apply to it (TEALSTREET-NEXT-EKA).
                     _ => safe_cex_engine::classify::Intent::Place,
                 },
             )
@@ -359,7 +500,10 @@ impl Hyperliquid {
         custody.context = Some(context.clone());
         let committed_effect = effect.clone();
         let command = job.command;
-        let intent_deadline = (!job.effective).then_some(custody.intent_deadline);
+        let intent_deadline =
+            (!job.effective).then_some(job.amend_deadline.map_or(custody.intent_deadline, |at| {
+                at.min(custody.intent_deadline)
+            }));
         let cancel_deadline = if matches!(&effect, Effect::Cancel(_)) {
             job.amend_deadline
         } else {
@@ -404,15 +548,46 @@ impl Hyperliquid {
             .validate_plan_delivery(&request.plan, &request.context)
             .is_ok()
     }
+    pub(crate) fn present_linked_amend(&self, cx: &mut Cx<'_, Pending>) {
+        if let Some(job) = self
+            .trading
+            .active
+            .as_ref()
+            .filter(|job| job.effective || (job.steps.is_empty() && job.journal.pending()))
+            .filter(|job| {
+                (!job.linked_entry || job.journal.pending())
+                    && job
+                        .amend_source
+                        .as_ref()
+                        .is_some_and(|id| self.account.native_linked_orders.contains(id))
+            })
+            && let Some(plan) = job
+                .custody
+                .as_ref()
+                .and_then(|custody| custody.plan.as_ref())
+        {
+            let _ = cx.present_plan_failure(plan, LINKED_UNKNOWN_TEXT);
+        }
+    }
     pub(super) fn finish_trade_owner(
         &self,
         cx: &mut Cx<'_, Pending>,
         job: &Job,
         result: Result<String, VenueError>,
+        reporter: UnknownReporter,
     ) {
         let result = result.map_err(|error| {
-            let error = job.journal.failure(error);
-            job.journal.report_unknown(cx, job.command, &error.message);
+            let error = job.journal.failure(job.amend_error(error));
+            if matches!(reporter, UnknownReporter::Venue) {
+                match &job.batch {
+                    Some(batch) => {
+                        for (member, rows) in &batch.members {
+                            job.journal.report_unknown_rows(cx, *member, rows.clone());
+                        }
+                    }
+                    None => job.journal.report_unknown(cx, job.command),
+                }
+            }
             error
         });
         let custody = job.custody.as_ref().unwrap();
@@ -434,7 +609,10 @@ impl Hyperliquid {
                         let _ = cx.fail_plan(plan, error.venue_error());
                         return;
                     }
-                    let _ = cx.done_plan(plan, data);
+                    let _ = match &job.batch {
+                        Some(_) => cx.done_row_plan(plan, job.journal.row_outcomes()),
+                        None => cx.done_plan(plan, data),
+                    };
                 }
             }
         } else {
@@ -470,7 +648,7 @@ impl Hyperliquid {
         }) {
             let mut job = self.trading.queue.remove(index).unwrap();
             job.custody.as_mut().unwrap().intent_timer = None;
-            self.finish_trade_owner(cx, &job, Err(intent_expired()));
+            self.finish_trade_owner(cx, &job, Err(intent_expired()), UnknownReporter::Venue);
             return true;
         }
         let Some(job) = self.trading.active.as_mut().filter(|job| {
@@ -508,7 +686,11 @@ impl Hyperliquid {
             .active
             .as_ref()
             .and_then(|job| job.custody.as_ref())
-            .is_some_and(|c| retired.matches_preflight(&c.preflight))
+            .is_some_and(|c| {
+                retired.matches_preflight(&c.preflight)
+                    // A batch's Plan is execution-owned and retires on its own.
+                    || c.plan.as_ref().is_some_and(|plan| retired.matches_plan(plan))
+            })
         {
             if let Some(timer) = self
                 .trading
@@ -557,7 +739,8 @@ const NATIVE_ERROR: safe_cex_engine::classify::CodeTable = safe_cex_engine::clas
 };
 const WALLET_MISSING: &str = "User or API Wallet does not exist.";
 const SCHEDULE_VOLUME: &str = "Cannot set scheduled cancel time until enough volume traded";
-const POST_ONLY: &str = "Post only order would have immediately matched";
+pub(super) const POST_ONLY: &str = "Post only order would have immediately matched";
+const REDUCE_ONLY: &str = "Reduce only order would increase position.";
 const fn refusal(message: &'static str, kind: ErrorKind) -> safe_cex_engine::classify::Row {
     safe_cex_engine::classify::Row {
         key: safe_cex_engine::classify::Key::Message(message),
@@ -572,12 +755,26 @@ const fn place_refusal(message: &'static str) -> safe_cex_engine::classify::Row 
         only: Some(safe_cex_engine::classify::Intent::Place),
     }
 }
+/// The user's words for a row refusal. A reduce-only refusal reads as the engine's
+/// one text on every venue; Hyperliquid's own words stay the venue message. A post-only
+/// refusal keeps its words and ends with the engine's post-only reason.
+pub(super) fn refusal_text(error: &str) -> Cow<'_, str> {
+    match table_message(error) {
+        REDUCE_ONLY => Cow::Borrowed(safe_cex_engine::error::REDUCE_ONLY_REFUSED),
+        POST_ONLY => Cow::Owned(safe_cex_engine::error::post_only_refused_text(error)),
+        // Only a market order is sent IOC, at 5% from the current price (`wires`).
+        NO_MATCH => Cow::Borrowed(MARKET_UNFILLED),
+        _ => Cow::Borrowed(error),
+    }
+}
+pub(super) const NO_MATCH: &str = "Order could not immediately match against any resting orders.";
+pub(super) const MARKET_UNFILLED: &str = "Your market order was not filled because there were no orders to match within 5% of the current price. It was cancelled. Try a limit order.";
 /// The fixed text of a venue message: it appends " asset=N" and embeds live values.
-fn table_message(message: &str) -> &str {
+pub(super) fn table_message(message: &str) -> &str {
     let message = message
         .split_once(" asset=")
         .map_or(message, |(text, _)| text);
-    for fixed in [POST_ONLY, SCHEDULE_VOLUME] {
+    for fixed in [POST_ONLY, SCHEDULE_VOLUME, REDUCE_ONLY] {
         if message.starts_with(fixed) {
             return fixed;
         }
@@ -587,25 +784,69 @@ fn table_message(message: &str) -> &str {
     }
     message
 }
+pub(super) const TICK_SIZE: &str = "Price must be divisible by tick size.";
+pub(super) const NOT_MODIFIABLE: &str = "Cannot modify canceled or filled order";
+/// A modify refused in validation, before HL's cancel ran: the original rests as it was
+/// (live 2026-12-01, TEAL-29). Anything else is unproven.
+pub(super) const MODIFY: safe_cex_engine::classify::CodeTable =
+    safe_cex_engine::classify::CodeTable {
+        rows: &[
+            refusal(TICK_SIZE, ErrorKind::Rejected),
+            refusal(NOT_MODIFIABLE, ErrorKind::Rejected),
+        ],
+        success: &[],
+        unlisted: safe_cex_engine::classify::Verdict::Unknown(Some(ErrorKind::Rejected)),
+        status: &[],
+    };
 // Official Error responses / PerpMargin is a definite per-row rejection.
 // https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses
+const PLACE_REFUSALS: [safe_cex_engine::classify::Row; 11] = [
+    place_refusal("Insufficient margin to place order."),
+    // BadAloPx: the normalized native row message proves post-only would match.
+    // https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses
+    safe_cex_engine::classify::Row {
+        key: safe_cex_engine::classify::Key::Message(POST_ONLY),
+        verdict: safe_cex_engine::classify::Verdict::RefusedCause(
+            safe_cex_engine::ErrorCause::PostOnlyWouldTake,
+        ),
+        only: Some(safe_cex_engine::classify::Intent::Place),
+    },
+    place_refusal(REDUCE_ONLY),
+    place_refusal("Order must have minimum value of $10."),
+    place_refusal(NO_MATCH),
+    place_refusal("Order has invalid price."),
+    place_refusal("Order has invalid size."),
+    place_refusal("Order has zero size."),
+    place_refusal(super::BUILDER_UNAPPROVED),
+    place_refusal("Reduce-only is invalid for spot trading."),
+    // AGT-117: a spot bracket (limit or marketable entry) answers this as one row for the
+    // whole group, with nothing filled or resting (live 2026-11-21, HYPE/USDC).
+    place_refusal("Placing trigger orders is not enabled on spot trading yet."),
+];
 const BATCH: safe_cex_engine::classify::CodeTable = safe_cex_engine::classify::CodeTable {
-    rows: &[
-        place_refusal("Insufficient margin to place order."),
-        place_refusal("Post only order would have immediately matched"),
-        place_refusal("Reduce only order would increase position."),
-        place_refusal("Order must have minimum value of $10."),
-        place_refusal("Order could not immediately match against any resting orders."),
-        place_refusal("Order has invalid price."),
-        place_refusal("Order has invalid size."),
-        place_refusal("Order has zero size."),
-        place_refusal("Builder fee has not been approved."),
-        place_refusal("Reduce-only is invalid for spot trading."),
-    ],
+    rows: &PLACE_REFUSALS,
     success: &[],
     unlisted: safe_cex_engine::classify::Verdict::Unknown(Some(ErrorKind::Rejected)),
     status: &[],
 };
+/// "Error placing new order during modify: …" carries the new order's own placement
+/// refusal, after HL's cancel ran: the same rows, read under the modify's Amend intent.
+pub(super) const MODIFY_PLACEMENT: safe_cex_engine::classify::CodeTable =
+    safe_cex_engine::classify::CodeTable {
+        rows: &scoped(PLACE_REFUSALS, safe_cex_engine::classify::Intent::Amend),
+        ..BATCH
+    };
+const fn scoped<const N: usize>(
+    mut rows: [safe_cex_engine::classify::Row; N],
+    intent: safe_cex_engine::classify::Intent,
+) -> [safe_cex_engine::classify::Row; N] {
+    let mut index = 0;
+    while index < N {
+        rows[index].only = Some(intent);
+        index += 1;
+    }
+    rows
+}
 impl Request {
     pub(crate) fn reconciliation(
         &self,
@@ -622,6 +863,10 @@ impl Request {
                 .iter()
                 .map(|row| (row.symbol.clone(), Some(row.id.clone())))
                 .collect(),
+            Effect::Modify { source, record, .. } => vec![
+                (source.symbol.clone(), Some(source.id.clone())),
+                (source.symbol.clone(), record.order.client_order_id.clone()),
+            ],
             Effect::Leverage { symbol, .. } => vec![(symbol.clone(), None)],
             Effect::ScheduleCancel => vec![],
         };
@@ -654,13 +899,18 @@ impl Hyperliquid {
         {
             error.outcome = Some(Outcome::Unknown);
         }
+        if matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected)) {
+            self.release_client_ids(&request.effect, |_| true);
+        }
         if error.outcome == Some(Outcome::Unknown) {
             self.mark_settings_uncertain(cx, &request.effect);
             self.schedule_orders(cx);
         } else if let Effect::Leverage { symbol, .. } = &request.effect {
             self.settings_reconciled(symbol);
         }
-        self.finish_trade(cx, Err(error));
+        // Released transport failures are reported by the engine hook. Signing
+        // failures before release remain NotSent and produce no Unknown event.
+        self.finish_trade_with_reporter(cx, Err(error), UnknownReporter::Engine);
     }
     pub(crate) fn unproven_trade_evidence(
         &self,
@@ -692,19 +942,29 @@ impl Hyperliquid {
             code: safe_cex_engine::classify::NativeCode::None,
             message: table_message(native_message.unwrap_or(&error.message)),
         };
-        let fact = cx.classify_write(
+        let table = if !error.uncertain
+            && (self.protective_replacement_active() && known_protective_refusal(&error.message))
+        {
+            &PROTECTIVE_REFUSAL
+        } else {
+            &NATIVE_ERROR
+        };
+        let mut fact = cx.classify_write(
             &request.context,
-            if !error.uncertain
-                && (self.protective_replacement_active()
-                    && known_protective_refusal(&error.message))
-            {
-                &PROTECTIVE_REFUSAL
-            } else {
-                &NATIVE_ERROR
-            },
+            table,
             Some(&native),
             error.message.clone(),
         )?;
+        // HL refused the whole modify action, so its cancel never ran.
+        if let Effect::Modify { source, .. } = &request.effect
+            && matches!(
+                fact.error().outcome,
+                Some(Outcome::Rejected | Outcome::NotSent)
+            )
+        {
+            let told = super::modify::unchanged(&source.symbol, &error.message);
+            fact = cx.classify_write(&request.context, table, Some(&native), told)?;
+        }
         cx.http_write_fact(
             &request.context,
             safe_cex_engine::classify::WriteFact::Failed {
@@ -735,16 +995,15 @@ impl Hyperliquid {
         let idempotent_cancel = !self.spot;
         let intent = match &request.effect {
             Effect::Place(_) if request.order_reply == OrderReply::FullPosition => Intent::Setting,
-            Effect::Place(_) if job.amend_source.is_some() => Intent::Amend,
             Effect::Place(_) => Intent::Place,
             Effect::Cancel(_) if idempotent_cancel || job.protection.is_some() => Intent::Cancel,
-            Effect::Cancel(_) => Intent::Amend,
+            Effect::Cancel(_) | Effect::Modify { .. } => Intent::Amend,
             Effect::ScheduleCancel | Effect::Leverage { .. } => Intent::Setting,
         };
         let count = match &request.effect {
             Effect::Place(records) => records.len(),
             Effect::Cancel(orders) => orders.len(),
-            Effect::ScheduleCancel | Effect::Leverage { .. } => 1,
+            Effect::ScheduleCancel | Effect::Leverage { .. } | Effect::Modify { .. } => 1,
         };
         let Some(status) = status else {
             if let Some(job) = self.trading.active.as_mut() {
@@ -762,6 +1021,11 @@ impl Hyperliquid {
             target_order_id,
             position_key,
         };
+        let amending = self
+            .trading
+            .active
+            .as_ref()
+            .is_some_and(|job| job.amend_source.is_some());
         let mut results = Vec::new();
         for row in 0..count {
             let status = if let Effect::Place(_) = &request.effect
@@ -780,9 +1044,23 @@ impl Hyperliquid {
                     applied(AppliedEffect::Cancel, Some(orders[row].id.clone()), None)
                 }
                 (Effect::Cancel(orders), Some(Status::Error { error }))
-                    if idempotent_cancel && only_terminal_cancel(error) =>
+                    if idempotent_cancel && only_terminal_cancel(error) && !amending =>
                 {
                     applied(AppliedEffect::Cancel, Some(orders[row].id.clone()), None)
+                }
+                // An amend's original already ended, filled or cancelled; HL cannot say
+                // which, so its journal claims no cancel. Plain cancels keep `applied`.
+                (Effect::Cancel(_), Some(Status::Error { error }))
+                    if idempotent_cancel && only_terminal_cancel(error) =>
+                {
+                    ElementResult::NotSent {
+                        error: Some(Box::new(
+                            VenueError::new(error.as_str())
+                                .kind(ErrorKind::Rejected)
+                                .outcome(Outcome::Rejected)
+                                .venue_message(table_message(error)),
+                        )),
+                    }
                 }
                 (_, Some(Status::Error { error })) => {
                     let native = Native {
@@ -798,7 +1076,7 @@ impl Hyperliquid {
                         intent,
                         Released::Response(&response),
                         Some(&native),
-                        error.clone(),
+                        refusal_text(error),
                     ));
                     if matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected)) {
                         ElementResult::NotSent { error: Some(error) }
@@ -845,6 +1123,11 @@ impl Hyperliquid {
             };
             results.push(result);
         }
+        let refused: Vec<bool> = results
+            .iter()
+            .map(|result| matches!(result, ElementResult::NotSent { .. }))
+            .collect();
+        self.release_client_ids(&request.effect, |row| refused[row]);
         if let Some(job) = self.trading.active.as_mut() {
             job.journal.settle(results);
         }
@@ -963,6 +1246,7 @@ impl Hyperliquid {
                         .map(|index| Element {
                             index,
                             client_order_id: None,
+                            role: None,
                         })
                         .collect(),
                 );
@@ -1065,7 +1349,11 @@ impl Hyperliquid {
                 &request.context,
                 &BATCH,
                 Some(&native),
-                if message.is_empty() { error } else { message },
+                if message.is_empty() {
+                    refusal_text(error)
+                } else {
+                    Cow::Borrowed(message)
+                },
             )?;
             let unknown = matches!(fact.verdict(), Verdict::Unknown(_));
             if failure.is_none() || unknown {
@@ -1107,4 +1395,19 @@ pub(super) fn known_protective_refusal(message: &str) -> bool {
     ) || BATCH.rows.iter().any(
         |row| matches!(row.key, safe_cex_engine::classify::Key::Message(text) if text == message),
     )
+}
+
+fn batch_rows(job: &Job) -> usize {
+    match job.steps.front() {
+        Some(Step::Places(orders)) => orders.len(),
+        _ => 1,
+    }
+}
+
+fn batch_orders(step: Option<Step>) -> Vec<PlaceOrderOpts> {
+    match step {
+        Some(Step::Place(order)) => vec![order],
+        Some(Step::Places(orders)) => orders,
+        _ => unreachable!("batchable jobs hold one placement step"),
+    }
 }

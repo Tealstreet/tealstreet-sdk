@@ -90,46 +90,55 @@ fn positional_zero_protection_remains_explicit() {
     let request = h.take("order-tpsl");
     let payload: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
     assert_eq!(payload["size"], "-1");
-    h.respond(
-        request,
-        r#"{"code":"0","data":[{"tpslId":"100","code":"0"}]}"#,
-    );
+    h.accept_tpsl(request, "100");
     assert!(h.failures.is_empty());
     assert_eq!(h.pending.len(), 0);
 }
 #[test]
 fn legacy_split_preserves_attachments_and_distinct_ids() {
-    let mut h = harness(4.0, 5.0, 1.0);
-    let mut intent = order(12.0);
-    intent["takeProfit"] = json!(65000.04);
-    intent["stopLoss"] = json!(55000.04);
-    intent["reduceOnly"] = json!(true);
-    place(&mut h, json!([intent]));
-    let rows = accept_batch(&mut h, 100);
-    // KNOWN-ISSUE: legacy TS under-allocates (sum 11 of requested 12); kept for exact TS parity per Sam's decision
-    // TS:2199-2220 rounds each of three lots to 3, then appends remainder 2.
-    assert_eq!(rows.len(), 4);
-    let allocated = rows
-        .iter()
-        .map(|row| row["size"].as_str().unwrap().parse::<u64>().unwrap())
-        .sum::<u64>();
-    assert_eq!(allocated, 11);
-    let mut ids = std::collections::HashSet::new();
-    for (row, size) in rows.into_iter().zip(["3", "3", "3", "2"]) {
-        assert_eq!(row["size"], size);
-        assert_eq!(row["reduceOnly"], true);
-        assert_eq!(row["attachAlgoOrders"][0]["tpTriggerPrice"], "65000");
-        assert_eq!(row["attachAlgoOrders"][0]["slTriggerPrice"], "55000");
-        assert!(ids.insert(row["clientOrderId"].clone().to_string()));
-    }
-    assert!(h.failures.is_empty());
-    assert_eq!(h.pending.len(), 0);
-    assert_eq!(h.requests.len(), 1);
-    assert!(
-        h.actions
+    // AGT-120: a reduce-only order may not carry legs, so the split's attachments are checked
+    // on an opening order and its reduce-only flag on a legless one.
+    for reduce in [false, true] {
+        let mut h = harness(4.0, 5.0, 1.0);
+        let mut intent = order(12.0);
+        if reduce {
+            intent["reduceOnly"] = json!(true);
+        } else {
+            intent["takeProfit"] = json!(65000.04);
+            intent["stopLoss"] = json!(55000.04);
+        }
+        place(&mut h, json!([intent]));
+        let rows = accept_batch(&mut h, 100);
+        // KNOWN-ISSUE: legacy TS under-allocates (sum 11 of requested 12); kept for exact TS parity per Sam's decision
+        // TS:2199-2220 rounds each of three lots to 3, then appends remainder 2.
+        assert_eq!(rows.len(), 4);
+        let allocated = rows
             .iter()
-            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 7, .. })))
-    );
+            .map(|row| row["size"].as_str().unwrap().parse::<u64>().unwrap())
+            .sum::<u64>();
+        assert_eq!(allocated, 11);
+        let mut ids = std::collections::HashSet::new();
+        for (row, size) in rows.into_iter().zip(["3", "3", "3", "2"]) {
+            assert_eq!(row["size"], size);
+            if reduce {
+                assert_eq!(row["reduceOnly"], true);
+                assert!(row.get("attachAlgoOrders").is_none(), "{row}");
+            } else {
+                assert_ne!(row["reduceOnly"], true);
+                assert_eq!(row["attachAlgoOrders"][0]["tpTriggerPrice"], "65000");
+                assert_eq!(row["attachAlgoOrders"][0]["slTriggerPrice"], "55000");
+            }
+            assert!(ids.insert(row["clientOrderId"].clone().to_string()));
+        }
+        assert!(h.failures.is_empty());
+        assert_eq!(h.pending.len(), 0);
+        assert_eq!(h.requests.len(), 1);
+        assert!(
+            h.actions
+                .iter()
+                .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 7, .. })))
+        );
+    }
 }
 #[test]
 fn valid_grouped_chunks_preserve_each_caller_id_exactly_once() {
@@ -244,8 +253,7 @@ fn assert_outcomes(h: &Harness, ambiguous: bool) {
 #[test]
 fn runtime_rejection_reports_placed_failed_and_unsent_elements() {
     let mut h = three_write_plan();
-    h.reply(
-        "batch-orders",
+    h.reply_batch(
         r#"{"code":"1","data":[{"orderId":"0","code":"103003","msg":"Insufficient balance"}]}"#,
     );
     assert_outcomes(&h, false);
@@ -290,8 +298,7 @@ fn mixed_batch_preserves_each_classified_row_and_stops_the_next_write() {
                 "symbol":"BTCUSDT", "type":"stop_market", "side":"sell", "amount":4, "price":55000
             }]),
         );
-        h.reply(
-            "batch-orders",
+        h.reply_batch(
             &json!({"code":"2", "data":[
                 {"orderId":"100", "code":"0"},
                 {"orderId":"0", "code":code, "msg":"row refused"},
@@ -490,36 +497,41 @@ fn forty_one_rows_keep_global_outcomes_after_partial_or_ambiguous_second_batch()
     }
 }
 
+/// BloFin's minSize counts contracts (4 here, 0.004 BTC at contractValue 0.001).
+const BELOW_MINIMUM: &str =
+    "Order size 3 contracts is below BloFin's minimum of 4 contracts (0.004 BTC).";
+
+fn refused_below_minimum(h: &Harness) {
+    not_sent(h);
+    assert_eq!(h.failures[0].message, BELOW_MINIMUM);
+    assert_eq!(
+        h.failures[0].kind,
+        Some(safe_cex_engine::ErrorKind::InvalidInput)
+    );
+}
+
 #[test]
-fn legacy_native_bounds_are_left_to_the_venue() {
-    // TS:2188-2220/2240 sends without a minimum gate (amount 3 is unchanged).
+fn an_order_below_the_minimum_is_refused_but_a_split_tail_is_left_to_the_venue() {
+    // TS:2188-2220/2240 sent 3 and BloFin refused it (102014); the engine's
+    // minimum-quantity gate now refuses it before any request.
+    let mut h = harness(4.0, 5.0, 1.0);
+    place(&mut h, json!([order(3.0)]));
+    refused_below_minimum(&h);
     // KNOWN-ISSUE: legacy TS under-allocates (sum 10 of requested 11); kept for exact TS parity per Sam's decision
-    for amount in [3.0, 11.0] {
-        let mut h = harness(4.0, 5.0, 1.0);
-        place(&mut h, json!([order(amount)]));
-        let rows = accept_batch(&mut h, 100);
-        let sizes: Vec<_> = rows.iter().map(|row| row["size"].clone()).collect();
-        assert_eq!(
-            sizes,
-            if amount == 3.0 {
-                vec![json!("3")]
-            } else {
-                vec![json!("3"), json!("3"), json!("3"), json!("1")]
-            }
-        );
-        let allocated = rows
-            .iter()
-            .map(|row| row["size"].as_str().unwrap().parse::<u64>().unwrap())
-            .sum::<u64>();
-        assert_eq!(allocated, if amount == 3.0 { 3 } else { 10 });
-        assert_eq!(h.requests.len(), 1);
-        assert!(h.failures.is_empty());
-    }
+    let mut h = harness(4.0, 5.0, 1.0);
+    place(&mut h, json!([order(11.0)]));
+    let rows = accept_batch(&mut h, 100);
+    let sizes: Vec<_> = rows.iter().map(|row| row["size"].clone()).collect();
+    assert_eq!(sizes, vec![json!("3"), json!("3"), json!("3"), json!("1")]);
+    assert_eq!(h.requests.len(), 1);
+    assert!(h.failures.is_empty());
 }
 
 #[test]
 fn legacy_grouped_late_native_refusal_keeps_the_accepted_prefix() {
-    // TS:2240-2250 sends the first chunk before a later native refusal.
+    // TS:2240-2250 sends the first chunk before a later native refusal. The engine's
+    // minimum gate refuses only a command whose every row is below it, so BloFin
+    // reports this row's own refusal after the valid rows.
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: blofin | trading.rs:890 grouped-batch-chunking
     let mut h = harness(4.0, 5.0, 1.0);
     let mut rows = vec![order(4.0); 20];
@@ -527,10 +539,7 @@ fn legacy_grouped_late_native_refusal_keeps_the_accepted_prefix() {
     place(&mut h, json!(rows));
     accept_batch(&mut h, 100);
     next_batch(&mut h);
-    h.reply(
-        "batch-orders",
-        r#"{"code":"1","data":[{"orderId":"0","code":"102014","msg":"below minSize"}]}"#,
-    );
+    h.reply_batch(r#"{"code":"1","data":[{"orderId":"0","code":"102014","msg":"below minSize"}]}"#);
     let error = h.failures.last().expect("venue refusal");
     let elements = error.elements.as_ref().expect("reporting only");
     assert_eq!(elements.len(), 21);
@@ -625,45 +634,150 @@ fn legacy_unknown_protection_reference_normalizes_to_last() {
 }
 
 #[test]
-fn legacy_replacement_native_refusal_occurs_after_the_cancel() {
-    // TS:1355-1361 cancels before replacement and does not restore after refusal.
-    // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: blofin | trading.rs:1449 cancel-replace ordinary/protective
-    use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
-    let mut h = harness(4.0, 5.0, 1.0);
-    seed_entry(&mut h);
-    amend(&mut h, 3.0);
+fn a_frame_omitting_an_unchanged_legs_source_keeps_its_reported_mark() {
+    // TEAL-755: a later stream row that keeps the stop's price but omits its source must
+    // not reset a reported mark to BloFin's default last on the next move.
+    let mut h = harness(1.0, 20.0, 1.0);
+    let frame = |protection: Value| {
+        json!({"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","algoId":"500","orderType":"trigger","side":"buy","marginMode":"cross","positionSide":"net","size":"4","orderPrice":"-1","triggerPrice":"61000","triggerPriceType":"last","state":"live","attachAlgoOrders":[protection]}]}).to_string()
+    };
+    h.ws(&frame(
+        json!({"slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark"}),
+    ));
+    h.ws(&frame(
+        json!({"slTriggerPrice":"55000","slOrderPrice":"-1"}),
+    ));
+    assert_eq!(
+        h.e.store()
+            .order("500")
+            .unwrap()
+            .extra
+            .as_ref()
+            .unwrap()
+            .sl_trigger_type,
+        Some(safe_cex_engine::model::StopTriggerType::MarkPrice)
+    );
+    h.e.store_mut().update_ticker("BTCUSDT", |ticker| {
+        ticker.mark = 60000.0;
+        ticker.index = 60000.0;
+        ticker.last = 60000.0;
+    });
+    h.requests.clear();
+    h.handle(
+        1.0,
+        Event::Command(Command::AmendOrder {
+            command: 7,
+            id: "500".into(),
+            price: Some(62000.0),
+            amount: None,
+        }),
+    );
+    h.collect();
     h.reply(
-        "cancel-batch-orders",
-        r#"{"code":"0","data":[{"orderId":"12","code":"0"}]}"#,
+        "cancel-algo",
+        r#"{"code":"0","data":[{"algoId":"500","code":"0"}]}"#,
     );
     next_batch(&mut h);
-    h.reply("order-detail",r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"canceled","filledSize":"0"}}"#);
-    let request = h.take("batch-orders");
+    let request = h.take("order-algo");
     let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-    assert_eq!(body[0]["size"], "3");
-    h.respond(
-        request,
-        r#"{"code":"1","data":[{"orderId":"0","code":"102014","msg":"below minSize"}]}"#,
+    assert_eq!(
+        body["attachAlgoOrders"][0]["slTriggerPriceType"], "mark",
+        "{body}"
     );
-    let error = h
-        .failures
-        .last()
-        .expect("native refusal after cancellation");
-    let elements = error.elements.as_ref().expect("reported effects");
-    assert_eq!(elements.len(), 2);
+}
+
+#[test]
+fn a_rest_refresh_omitting_an_unchanged_legs_source_keeps_its_reported_mark() {
+    // TEAL-755: the stream's own order refresh reads the stop at the same price with no
+    // source; the next move must still send the reported mark, as a stream row would.
+    let mut h = harness(1.0, 20.0, 1.0);
+    let row = |protection: Value| json!({"instId":"BTC-USDT","algoId":"500","orderType":"trigger","side":"buy","marginMode":"cross","positionSide":"net","size":"4","orderPrice":"-1","triggerPrice":"61000","triggerPriceType":"last","state":"live","attachAlgoOrders":[protection]});
+    h.ws(&json!({"arg":{"channel":"orders-algo"},"data":[row(
+        json!({"slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark"}),
+    )]})
+    .to_string());
+    let (timer, at) = h
+        .actions
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            safe_cex_engine::Action::SetTimer { timer, at_ms } if *at_ms > h.now => {
+                Some((*timer, *at_ms))
+            }
+            _ => None,
+        })
+        .expect("the stream schedules its own refresh");
+    h.handle(at, Event::TimerFired { timer });
+    h.collect();
+    let untyped =
+        json!({"code":"0","data":[row(json!({"slTriggerPrice":"55000","slOrderPrice":"-1"}))]});
+    for path in ["orders-pending", "orders-tpsl-pending"] {
+        if h.pending.iter().any(|r| r.url.contains(path)) {
+            h.reply(path, r#"{"code":"0","data":[]}"#);
+        }
+    }
+    h.reply("orders-algo-pending", &untyped.to_string());
+    for path in [
+        "orders-pending",
+        "orders-tpsl-pending",
+        "orders-algo-pending",
+    ] {
+        if h.pending.iter().any(|r| r.url.contains(path)) {
+            h.reply(path, r#"{"code":"0","data":[]}"#);
+        }
+    }
     assert!(
-        matches!(&elements[0].result,ElementResult::Applied { effect: AppliedEffect::Cancel,target_order_id:Some(id),.. } if id=="12")
-    );
-    assert!(
-        matches!(&elements[1].result,ElementResult::NotSent { error: Some(error) } if error.outcome==Some(Outcome::Rejected))
+        !h.pending.iter().any(|r| r.url.contains("pending")),
+        "{:?}",
+        h.pending.iter().map(|r| &r.url).collect::<Vec<_>>()
     );
     assert_eq!(
-        h.requests
-            .iter()
-            .filter(|(method, _)| *method == safe_cex_engine::Method::Post)
-            .count(),
-        2
+        h.e.store()
+            .order("500")
+            .and_then(|o| o.extra.clone())
+            .unwrap()
+            .sl_trigger_type,
+        Some(safe_cex_engine::model::StopTriggerType::MarkPrice)
     );
+    h.e.store_mut().update_ticker("BTCUSDT", |ticker| {
+        ticker.mark = 60000.0;
+        ticker.index = 60000.0;
+        ticker.last = 60000.0;
+    });
+    h.requests.clear();
+    h.handle(
+        at + 1.0,
+        Event::Command(Command::AmendOrder {
+            command: 7,
+            id: "500".into(),
+            price: Some(62000.0),
+            amount: None,
+        }),
+    );
+    h.collect();
+    h.reply(
+        "cancel-algo",
+        r#"{"code":"0","data":[{"algoId":"500","code":"0"}]}"#,
+    );
+    next_batch(&mut h);
+    let request = h.take("order-algo");
+    let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        body["attachAlgoOrders"][0]["slTriggerPriceType"], "mark",
+        "{body}"
+    );
+}
+
+#[test]
+fn an_amend_below_the_minimum_is_refused_before_the_cancel() {
+    // TS:1355-1361 cancelled the order, then BloFin refused the size-3 replacement
+    // (102014), leaving nothing; the engine now refuses the amend before the cancel.
+    let mut h = harness(4.0, 5.0, 1.0);
+    seed_entry(&mut h);
+    h.requests.clear();
+    amend(&mut h, 3.0);
+    refused_below_minimum(&h);
+    assert!(h.e.store().order("12").is_some(), "the order is untouched");
 }
 
 #[test]

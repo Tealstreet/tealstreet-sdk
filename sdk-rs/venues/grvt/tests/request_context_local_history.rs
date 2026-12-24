@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Native local history decisions publish only with genuine Read custody.
 use safe_cex_engine::book::Book;
 use safe_cex_engine::model::{Limits, Market, MinMax, Precision};
@@ -144,6 +145,8 @@ fn engine(branch: Local, testnet: bool) -> Engine<Probe> {
         is_spot: None,
         is_perpetual: None,
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     }]);
@@ -312,7 +315,7 @@ fn capacity(branch: Local) {
             &ask(&mut e, NOW, 700, branch),
             700,
             ErrorKind::Internal,
-            "Engine request capacity reached",
+            "The account’s request queue is full. Try again shortly.",
         );
         assert_eq!(
             one(&retire(&mut e, NOW + 1.), 1).unwrap_err().message,
@@ -330,7 +333,7 @@ fn clock(branch: Local) {
             &ask(&mut e, invalid, 701, branch),
             701,
             ErrorKind::InvalidInput,
-            "Invalid request context",
+            "This request couldn’t be prepared",
         );
         native(&ask(&mut e, NOW, 701, branch), 701, branch);
         assert!(e.take_frame(NOW).is_none());
@@ -561,7 +564,7 @@ fn saturated_remote_public_trades_keeps_native_bytes_and_no_unused_root() {
             &actions,
             801,
             ErrorKind::Internal,
-            "Engine request capacity reached",
+            "The account’s request queue is full. Try again shortly.",
         );
     }
 }

@@ -3944,9 +3944,10 @@ setup: its TS combination never completes the private handshake. Hyro RemoteSign
 is supported with its existing streaming handshake; no REST-only readiness is
 invented for it. Existing external WS signers receive the legacy labels and
 metadata: `bybit` plus `{expires}` for all five Bybit aliases; Binance Spot keeps
-its alias, fixed subscription id and `{apiKey, recvWindow, timestamp}`. These
+its alias and `{apiKey, recvWindow, timestamp}`, under a fresh id like every other
+request, because one socket carries every account's requests (TEAL-1098). These
 values come from exact prepared work, owned public identity and its receipt;
-HTTP does not inherit WS metadata or fixed ids even when query bytes coincide.
+HTTP does not inherit WS metadata even when query bytes coincide.
 Production routing never imports a TS venue class. Wire-comparison tests retain
 the legacy WS methods only as independent test references.
 
@@ -5945,7 +5946,7 @@ Request bodies are unchanged.
 | Refusals before any request | Typed `NotSent`: `invalidInput` for "Options are not enabled" and an invalid chain query; `authInvalid` for Greeks without an API key (was untyped text) | Branch on `kind`; text unchanged. |
 | A native refusal of the option read | The classified kind and `venueCode`, with the message prefixed `Bybit options:` | Branch on `kind`. |
 | Greeks after a signature/timestamp refusal | Re-read once, re-signed, only on a native `10002`/`10004`; a text-only match never re-reads | None. |
-| `fetchOptionExpiries` | Needs command admission; a full command table refuses it once with the shared `internal` capacity error; otherwise unchanged | None. |
+| `fetchOptionChains` | Needs command admission; a full command table refuses it once with the shared `internal` capacity error; otherwise unchanged | None. |
 | Option ticker seeds at startup | Managed discovery reads with the same retry, pause and degradation rules | None. |
 
 ## Exact background read delivery
@@ -6929,7 +6930,7 @@ codex-uufub4's reviewed #1954 source is adopted and its native controls are kept
 
 - **Ordered writes stream.** PlaceOrders (split lots and protection legs), AmendOrder, CancelSymbolOrders, SetLeverage, SetMarginType and SetPositionMode run on one streamed serial Plan behind a WriteAfterReads Preflight. Each next call is admitted from the previous call's accepted DATA (`continue_serial_plan`), so native `split()`'s 10,000-lot maximum is no longer refused for request capacity. Each call keeps its native 20 s bound. A parsed numeric 100001 still permits one fresh-signature resend, with the same client order ID.
 - **Independent cancels stay complete.** CancelOrders, the only native `continue_on_error` job, keeps #1954's complete Plan with `independent_calls`. A sibling continues past any failure, Unknown included, with no retry.
-- **cancelReplace refusal is outcome None.** Under STOP_ON_FAILURE the cancel may already have taken effect, so a refused `/trade/cancelReplace` is recorded with known effects. It projects outcome None, keeps its kind, grants no resend (100001 included) and makes no further call. The original order stays until a read proves otherwise.
+- **cancelReplace refusal is outcome None.** Superseded by TEAL-32 for backend refusals, which may follow the cancel and are now Unknown with a re-read; only gateway (100xxx), stale-timestamp and missing-order refusals keep this. Under STOP_ON_FAILURE the cancel may already have taken effect, so a refused `/trade/cancelReplace` is recorded with known effects. It projects outcome None, keeps its kind, grants no resend (100001 included) and makes no further call. The original order stays until a read proves otherwise.
 - **Unchanged from #1954:**
   - 80016 is absence, not cancellation. It is satisfied only for a plain Cancel leg.
   - The symbol stays fenced until `orders_reconciled`. An older snapshot can neither clear the fence nor overwrite a newer read.
@@ -8521,10 +8522,13 @@ Before, it reported "Order amendment or cancellation is already in flight"
 with no outcome. Placements take a scope only where `guard_pending_placements`
 is set: AsterDEX, Bitget, Bitrue, BloFin, BreakoutProp, OKX and Phemex at this
 base. Native queues have no such cap, so the 65th concurrent order command is a
-disclosed difference. Genuine conflicts are unchanged: an amend or cancel
+disclosed difference. Genuine conflicts keep their text: an amend or cancel
 behind an in-flight command on the same order, or a placement behind an
 in-flight cancel-all, still report "Order amendment or cancellation is already
-in flight" with no outcome, and the uncertain cancel-all refusal is unchanged.
+in flight", and the uncertain cancel-all refusal is unchanged. Since
+TEALSTREET-NEXT-EKT that conflict refusal carries `outcome: NotSent` (no kind),
+like the uncertain-fence refusals: nothing was sent, so callers can show it
+calmly and branch on the outcome rather than the text.
 
 
 ## Orderly unsigned startup seed custody

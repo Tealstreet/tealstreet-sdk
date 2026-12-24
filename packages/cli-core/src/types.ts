@@ -14,6 +14,7 @@ import type {
   OrderBook,
   PositionSide,
   NukeResult,
+  FetchedLeverage,
 } from '@tealstreet/safe-cex/src/types';
 
 // Re-export types from safe-cex
@@ -45,6 +46,7 @@ export interface WebSocketLike {
  */
 export interface ExchangeLike {
   name: string;
+  readonly bitgetAccountMode?: 'classic' | 'uta';
   /** Synchronize native private state before making a store-based decision. */
   syncAccountState?: () => void;
   store?: {
@@ -53,6 +55,8 @@ export interface ExchangeLike {
     positions?: Position[];
     tickers?: Ticker[];
     balance?: Balance;
+    /** Per-symbol settings the venue reported, including flat symbols. */
+    fetchedLeverage?: Record<string, FetchedLeverage | undefined>;
     loaded?: StoreDataLoaded;
     lastReceivedMessage?: LastReceivedMessage;
     latency?: number | null;
@@ -78,6 +82,14 @@ export interface ExchangeLike {
     emit: (event: string, ...args: unknown[]) => void;
   };
   // Order management methods (optional, for trading commands)
+  isDisposed?: boolean;
+  stopAcceptingNewOrders?: () => void | Promise<void>;
+  /** The amount step and smallest order the venue takes now, in order units; `contracts` when
+   * those units are contracts rather than coin. */
+  sliceMinimum?: (
+    symbol: string,
+    order?: { market?: boolean; reduceOnly?: boolean; slices?: number },
+  ) => { step: number; minimum: number; contracts: boolean } | undefined;
   placeOrder?: (opts: PlaceOrderOpts) => Promise<string[]>;
   placeOrders?: (opts: PlaceOrderOpts[]) => Promise<string[]>;
   updateOrder?: (opts: UpdateOrderOpts) => Promise<string[]>;
@@ -92,6 +104,9 @@ export interface ExchangeLike {
    *  it and ignores it where the venue has no per-side leverage. */
   setLeverage?: (symbol: string, leverage: number, side?: PositionSide) => Promise<void>;
   setAllLeverage?: (leverage: number) => Promise<void>;
+  fetchLeverageForSymbol?: (symbol: string) => Promise<FetchedLeverage | null>;
+  // Margin mode — `(isolated, symbol)`, the order safe-cex declares.
+  changeMarginType?: (isolated: boolean, symbol?: string) => Promise<void>;
   // OHLCV data
   fetchOHLCV?: (opts: OHLCVOptions) => Promise<Candle[]>;
   // Public orderbook stream

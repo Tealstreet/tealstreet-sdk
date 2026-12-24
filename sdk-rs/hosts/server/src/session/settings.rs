@@ -38,7 +38,7 @@ impl Session {
         }
         let joined = self.joined.remove(&name).expect("admitted account");
         self.handovers.forget(&name);
-        self.drop_early(&name, "settings changed");
+        self.drop_early(&name);
         self.refused.remove(&name);
         // Stop notices keep the old output; normal init retires its generation.
         joined.out.send(envelope::msg(

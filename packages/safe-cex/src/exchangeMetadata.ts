@@ -47,6 +47,8 @@ export type ExchangeMetadata = {
   enabledInDev: boolean;
   /** Whether this exchange is enabled in preview/staging environment */
   enableInPreview?: boolean;
+  /** Override the production flag for the CLI account inventory. */
+  enabledInCli?: boolean;
   /**
    * Hide this exchange from the "add API key" picker while keeping it fully
    * runnable for accounts already saved against it.
@@ -436,10 +438,10 @@ const HyrotraderMetadata: ExchangeMetadata = {
   darkLogo: '/static/exchanges/logos/HYROTRADER/logo.svg',
   refLink: undefined,
   refImage: '/static/exchanges/logos/HYROTRADER/full-white.svg',
-  enabled: false,
+  // On in production and preview (Sam, AGT-240, 2026-11-25). Hyro fronts the
+  // production simulator at a TLS hostname with Tealstreet browser CORS.
+  enabled: true,
   enabledInDev: true,
-  // Hyro now fronts the production simulator at a TLS hostname with Tealstreet
-  // browser CORS, so preview can run direct while production stays explicitly dark.
   enableInPreview: true,
   forbidCors: false,
   enforceWsTunnel: false,
@@ -447,6 +449,44 @@ const HyrotraderMetadata: ExchangeMetadata = {
   privateProxyIps: [],
   privateProxyRegions: {},
   latencyDomain: 'sim-tealstreet.hyro.site',
+};
+
+// Tealstreet's own paper venue (TEAL-553): a Bybit V5 linear subset served by
+// llt/paper-exchange. The web app mints its demo key, so it never appears in
+// the add-account picker. Only what the paper service implements is offered.
+const PaperMetadata: ExchangeMetadata = {
+  ...BybitMetadata,
+  exchangeName: 'paper' as ExchangeName,
+  prettyName: 'Tealstreet Demo',
+  logo: '/static/images/tealstreet-logo-only.svg',
+  lightLogo: '/static/images/tealstreet-logo-only.svg',
+  darkLogo: '/static/images/tealstreet-logo-only.svg',
+  refLink: undefined,
+  refImage: '/static/images/tealstreet-logo-full.svg',
+  hiddenFromNewAccountPicker: true,
+  enabled: true,
+  enabledInDev: true,
+  enableInPreview: true,
+  supportedOnMobile: false,
+  supportsPublicOnly: false,
+  supportsOptionsToggle: false,
+  supportsInverseToggle: false,
+  supportsTestnet: false,
+  positionModes: [PositionMode.OneWay],
+  hidePositionModeSelector: true,
+  marginTypes: [MarginType.Cross],
+  hideMarginTypeSelector: true,
+  supportsTrailingStopLoss: false,
+  supportsPositionMargin: false,
+  supportsClosedPnLEndpoint: false,
+  // On since TEAL-593: place, amend, fill and cancel were chased end to end on the demo service.
+  supportsChaser: true,
+  forbidCors: false,
+  enforceWsTunnel: false,
+  supportsTunnel: false,
+  privateProxyIps: [],
+  privateProxyRegions: {},
+  latencyDomain: 'paper-tyo.tealstreet.io',
 };
 
 const BybitSpotMetadata: ExchangeMetadata = {
@@ -497,6 +537,9 @@ const BinanceMetadata: ExchangeMetadata = {
   ...defaultMetaData,
   supportsPublicOnly: true,
   exchangeName: 'binance' as ExchangeName,
+  // The engine serves `1s` on Spot only; the default's `true` let the chart offer it here
+  // and every subscription was refused (TEALSTREET-NEXT-E3Z). Inverse/options inherit this.
+  supportsKlineSeconds: false,
   logo: '/static/exchanges/logos/BINANCE/logo.svg',
   lightLogo: '/static/exchanges/logos/BINANCE/light.png',
   darkLogo: '/static/exchanges/logos/BINANCE/dark.png',
@@ -555,6 +598,8 @@ const BinancePMMetadata: ExchangeMetadata = {
   ...defaultMetaData,
   supportsPublicOnly: true,
   exchangeName: 'binancepm' as ExchangeName,
+  // `1s` is Spot-only in the engine (TEALSTREET-NEXT-E3Z).
+  supportsKlineSeconds: false,
   logo: '/static/exchanges/logos/BINANCE/logo.svg',
   lightLogo: '/static/exchanges/logos/BINANCE/light.png',
   darkLogo: '/static/exchanges/logos/BINANCE/dark.png',
@@ -1186,6 +1231,9 @@ const BlofinMetadata: ExchangeMetadata = {
   darkLogo: '/static/exchanges/logos/BLOFIN/dark.png',
   refLink: 'https://teal.link/blofin',
   refImage: '/static/exchanges/reflinks/blofin/ref.svg',
+  supportedTPSLTriggerTypes: [OrderStopTriggerType.LastPrice, OrderStopTriggerType.MarkPrice],
+  defaultTPTriggerType: OrderStopTriggerType.LastPrice,
+  defaultSLTriggerType: OrderStopTriggerType.MarkPrice,
   requiresPassphrase: true,
   requiresApplicationId: false,
   enabled: true,
@@ -1674,6 +1722,36 @@ const GrvtMetadata: ExchangeMetadata = {
     orders: true,
     positions: true,
     balance: true,
+  },
+};
+
+const DeriveMetadata: ExchangeMetadata = {
+  ...defaultMetaData,
+  exchangeName: 'derive' as ExchangeName,
+  prettyName: 'Derive',
+  logo: '/static/exchanges/logos/DERIVE/logo.svg',
+  lightLogo: '/static/exchanges/logos/DERIVE/light.png',
+  darkLogo: '/static/exchanges/logos/DERIVE/dark.png',
+  refImage: '',
+  // Owner wallet; the key pair is a registered Derive session key.
+  requiresApplicationId: true,
+  supportsSubaccount: true,
+  enabled: false,
+  enabledInCli: true,
+  enabledInDev: true,
+  enableInPreview: false,
+  supportsTestnet: true,
+  defaultQuote: 'USDC',
+  marginTypes: [MarginType.Cross],
+  positionModes: [PositionMode.OneWay],
+  supportsPartialStops: false,
+  supportsInfinityStops: false,
+  features: {
+    kline: false,
+    orderbook: false,
+    orders: false,
+    positions: false,
+    balance: false,
   },
 };
 
@@ -2258,7 +2336,8 @@ const LighterRobinhoodMetadata: ExchangeMetadata = {
   refLink: 'https://lighter.xyz',
   prettyName: 'Lighter Robinhood',
   defaultQuote: 'USDG',
-  enabled: false,
+  // On in production and preview (Sam, AGT-240, 2026-11-25).
+  enabled: true,
   enabledInDev: true,
   enableInPreview: true,
   supportedOnMobile: false,
@@ -2274,6 +2353,7 @@ export const exchangeMetadata: {
   bybit: BybitMetadata,
   bybitdemo: BybitDemoMetadata,
   hyrotrader: HyrotraderMetadata,
+  paper: PaperMetadata,
   bybitspot: BybitSpotMetadata,
   bybitinverse: BybitInverseMetadata,
   binance: BinanceMetadata,
@@ -2289,6 +2369,7 @@ export const exchangeMetadata: {
   mexc: MexcMetadata,
   coinbase: CoinbaseMetadata,
   cryptocom: CryptocomMetadata,
+  derive: DeriveMetadata,
   grvt: GrvtMetadata,
   phemex: PhemexMetadata,
   bingx: BingxMetadata,
@@ -2352,6 +2433,18 @@ export const getExchangeMetadata = (exchange: ExchangeName, opts: Record<string,
     }
   }
   return metadata;
+};
+
+/** Choose the trigger for a protective stop managed by enforced risk. */
+export const resolveEnforcedRiskStopTrigger = (
+  metadata: Pick<ExchangeMetadata, 'supportedTPSLTriggerTypes' | 'defaultSLTriggerType'>,
+  configuredType?: OrderStopTriggerType,
+): OrderStopTriggerType | undefined => {
+  const { supportedTPSLTriggerTypes: supported, defaultSLTriggerType } = metadata;
+  if (supported.includes(OrderStopTriggerType.MarkPrice)) return OrderStopTriggerType.MarkPrice;
+  if (defaultSLTriggerType && supported.includes(defaultSLTriggerType)) return defaultSLTriggerType;
+  if (configuredType && supported.includes(configuredType)) return configuredType;
+  return supported[0];
 };
 
 export const isExchangeSupportedOnMobile = (exchange: string): boolean => {

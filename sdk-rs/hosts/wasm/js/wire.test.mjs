@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
-import { Frame, NONE, ORDER_COLUMNS, ORDER_TRIGGER_WORD, SECTION, TICKER_FIELDS, TickerState, marketQuantityUnits, orderEnums, positionEnums } from './wire.mjs';
+import { Frame, GREEK_CONVENTIONS, NONE, ORDER_COLUMNS, ORDER_TRIGGER_WORD, SECTION, TICKER_FIELDS, TickerState, marketQuantityUnits, orderEnums, positionEnums } from './wire.mjs';
 
 test('account read markers survive transfer and do not change legacy frames', () => {
   const buffer = new ArrayBuffer(24);
@@ -752,6 +752,25 @@ test('optional NONE references remain absent independently of required identitie
   assert.throws(() => legacy.positions(), /unsupported POSITIONS revision/);
 });
 
+test('derivative products read the appended option chain columns, absent from an older producer', () => {
+  const legacy = withStrings(numericFrame([{ kind: SECTION.DERIVATIVE_PRODUCTS, length: 48, write(view, offset) {
+    view.setUint32(offset, 1, true);
+  } }]), ['BTC']).derivativeProducts();
+  assert.equal(legacy.settlementPrice, undefined);
+  assert.equal(legacy.chain(0), undefined);
+  assert.equal(legacy.index(0), undefined);
+  const products = withStrings(numericFrame([{ kind: SECTION.DERIVATIVE_PRODUCTS, length: 64, write(view, offset) {
+    view.setUint32(offset, 1, true);
+    view.setFloat64(offset + 48, 101250.5, true);
+    view.setUint32(offset + 56, 1, true);
+    view.setUint32(offset + 60, NONE, true);
+  } }]), ['BTC', 'BTCUSDT']).derivativeProducts();
+  assert.equal(products.underlying(0), 'BTC');
+  assert.deepEqual([...products.settlementPrice], [101250.5]);
+  assert.equal(products.chain(0), 'BTCUSDT');
+  assert.equal(products.index(0), undefined);
+});
+
 test('revision one preserves pretty symbols, independent order fields and orphan symbols', () => {
   const frame = withStrings(numericFrame([SECTION.MARKETS, SECTION.TICKERS, SECTION.ORDERS, SECTION.POSITIONS, SECTION.SETTINGS, SECTION.FILLS].map((kind) => revisedTable(kind))));
   assert.equal(frame.markets().prettySymbol(0), 'BTC-USD');
@@ -783,6 +802,37 @@ test('the Rust-only native_algo bit in the ORDERS trigger word leaves both trigg
   }
   assert.deepEqual(triggers(), before);
   assert.deepEqual(before[0], ['mark_price', 'index_price']);
+});
+
+test('stop scope is additive and unknown encodings stay unknown', () => {
+  const frame = withStrings(numericFrame([revisedTable(SECTION.ORDERS)]));
+  const count = 2;
+  const data = Math.ceil((frame.first(SECTION.ORDERS).offset + 4 + count * 20) / 8) * 8;
+  const words = data + count * ORDER_COLUMNS.length * 8 + count * 32;
+  const view = new DataView(frame.buffer);
+  const original = view.getUint32(words, true);
+  for (const [bits, scope] of [[0, undefined], [1, 'position'], [2, 'standalone'], [3, undefined]]) {
+    view.setUint32(words, original | (bits << ORDER_TRIGGER_WORD.STOP_SCOPE_SHIFT), true);
+    assert.equal(frame.orders().stopScope(0), scope);
+    assert.equal(frame.orders().tpTriggerType(0), 'mark_price');
+    assert.equal(frame.orders().slTriggerType(0), 'index_price');
+  }
+});
+
+test("the venue's no-stop-loss bit (TEAL-963) is additive to triggers and scope", () => {
+  const frame = withStrings(numericFrame([revisedTable(SECTION.ORDERS)]));
+  const count = 2;
+  const data = Math.ceil((frame.first(SECTION.ORDERS).offset + 4 + count * 20) / 8) * 8;
+  const words = data + count * ORDER_COLUMNS.length * 8 + count * 32;
+  const view = new DataView(frame.buffer);
+  const original = view.getUint32(words, true);
+  assert.equal(frame.orders().stopLossAbsent(0), false);
+  view.setUint32(words, original | ORDER_TRIGGER_WORD.STOP_LOSS_ABSENT | (1 << ORDER_TRIGGER_WORD.STOP_SCOPE_SHIFT), true);
+  assert.equal(frame.orders().stopLossAbsent(0), true);
+  assert.equal(frame.orders().stopLossAbsent(1), false);
+  assert.equal(frame.orders().stopScope(0), 'position');
+  assert.equal(frame.orders().tpTriggerType(0), 'mark_price');
+  assert.equal(frame.orders().slTriggerType(0), 'index_price');
 });
 
 test('revised table extensions cannot borrow bytes from a later section', () => {
@@ -886,12 +936,12 @@ test('owned ticker tables copy one numeric buffer and retain lazy identities aft
     assert.equal(decodes, 0);
     assert.deepEqual(owned.identity(0), { symbol: 'é', id: 'é' });
     assert.deepEqual(owned.identity(1), { symbol: '', id: '' });
-    assert.equal(decodes, 2);
+    assert.equal(decodes, 1);
     assert.deepEqual(owned.identity(1), { symbol: '', id: '' });
-    assert.equal(decodes, 2);
+    assert.equal(decodes, 1);
     assert.deepEqual(state.identity(0), { symbol: 'é', id: 'é' });
     assert.deepEqual(state.identity(1), { symbol: '', id: '' });
-    assert.equal(decodes, 4);
+    assert.equal(decodes, 2);
   } finally {
     TextDecoder.prototype.decode = decode;
   }
@@ -1129,6 +1179,8 @@ test('capabilities decode the words engine/src/capabilities.rs pins', () => {
     nukeAccountCancel: false,
     symbolCancelMissesUnseen: false,
     orderReadCovers: false,
+    enforcesReduceOnly: false,
+    reduceOnlyMarket: false,
     account: 'afterLoad',
     cancelAll: 'eachPlacedSymbol',
     leverageQuery: 'onMetadata',
@@ -1148,6 +1200,10 @@ test('capabilities decode the words engine/src/capabilities.rs pins', () => {
   // only Rust ingest acts on it.
   assert.equal(capabilities(1 << 30, 0).orderReadCovers, true);
   assert.equal(capabilities(0, 0).orderReadCovers, false);
+  // Bit 31, the flag word's last: unknown or unverified venues read false.
+  assert.equal(capabilities(2 ** 31, 0).enforcesReduceOnly, true);
+  assert.equal(capabilities(0, 0).enforcesReduceOnly, false);
+  assert.equal(capabilities(2 ** 31, 0).orderReadCovers, false);
   assert.equal(capabilities(1 << 27, 0).freshPositions, true);
   assert.equal(capabilities(0, 0).freshPositions, false);
   assert.equal(capabilities(1 << 28, 0).nukeAccountCancel, true);
@@ -1170,6 +1226,35 @@ test('capabilities decode the words engine/src/capabilities.rs pins', () => {
   assert.throws(() => capabilities(0, 4 << 8), /unknown capability leverageQuery/);
   assert.throws(() => capabilities(0, 9), /unknown capability account/);
   assert.equal(numericFrame([]).capabilities(), undefined);
+});
+
+test('the option record decodes from the third capabilities word', () => {
+  const capabilities = (flags, options, length = 16) =>
+    numericFrame([{ kind: SECTION.CAPABILITIES, length, write: (view, at) => {
+      view.setUint32(at, flags, true);
+      view.setUint32(at + 4, 0, true);
+      if (length >= 12) view.setUint32(at + 8, options, true);
+    } }]).capabilities();
+  // Matches `the_option_word_packs_flags_tif_then_greek_source_and_rfq` in capabilities.rs.
+  const word = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 8) | (1 << 11) | (2 << 12) | (1 << 16);
+  assert.deepEqual(capabilities(1 << 10, word).optionCapabilities, {
+    chain: false,
+    ivOrders: true,
+    marketOrders: true,
+    triggerOrders: true,
+    restingReduceOnly: false,
+    nativeAmend: true,
+    timeInForce: ['GoodTillCancel', 'PostOnly'],
+    accountGreeks: 'derived',
+    rfq: 'taker',
+  });
+  assert.equal(capabilities(1 << 10, word).options, true);
+  // Without options the word is zero and the record is null.
+  assert.equal(capabilities(0, 0).optionCapabilities, null);
+  // An engine that predates the record writes two words: the record is absent, not null.
+  assert.equal(Object.hasOwn(capabilities(1 << 10, 0, 8), 'optionCapabilities'), false);
+  assert.throws(() => capabilities(1 << 10, 3 << 12), /optionCapabilities.accountGreeks/);
+  assert.throws(() => capabilities(1 << 10, 2 << 16), /optionCapabilities.rfq/);
 });
 
 test('market flags carry quantity units in bits 8..12', () => {
@@ -1240,9 +1325,9 @@ test('revision two rejects invalid identity refs, truncated columns and unsuppor
   }
 });
 
-// Read covers (docs/plans/RUST_FRAME_FED_READ_COVER.md §4.2): a decoder that
-// predates ORDERS_READ (23) reads the orders beside it and ignores it.
-test('an ORDERS_READ section beside ORDERS is ignored by this decoder', () => {
+// Read covers (docs/plans/RUST_FRAME_FED_READ_COVER.md §4.2): ORDERS beside an
+// ORDERS_READ (23) section still reads, and the covers decode on the source clock.
+test('an ORDERS_READ section beside ORDERS decodes without changing the orders', () => {
   const buffer = new ArrayBuffer(16 + 8 + 8 + 8 + 16);
   const view = new DataView(buffer);
   view.setUint32(0, 0x46584353, true);
@@ -1251,13 +1336,70 @@ test('an ORDERS_READ section beside ORDERS is ignored by this decoder', () => {
   view.setUint16(16, SECTION.ORDERS, true);
   view.setUint16(18, 1, true);
   view.setUint32(20, 8, true);
-  view.setUint16(32, 23, true);
+  view.setUint16(32, SECTION.ORDERS_READ, true);
   view.setUint16(34, 1, true);
   view.setUint32(36, 16, true);
   view.setFloat64(48, 1_000, true);
   const frame = new Frame(buffer);
   assert.equal(frame.orders().count, 0);
   assert.equal(frame.accountRead(), false);
+  assert.deepEqual(frame.ordersRead(), { account: 1_000, symbols: new Map() });
+});
+
+const stringsSection = (texts) => {
+  const strings = new Uint8Array(stringFrame(texts).buffer).slice(24);
+  return { kind: SECTION.STRINGS, length: Math.ceil(strings.length / 8) * 8,
+    write(view, offset) { new Uint8Array(view.buffer, offset, strings.length).set(strings); } };
+};
+// Revision 1 (`Store::write_orders_read`): u32 count, pad, f64 account, refs, pad, covers.
+const ordersReadSection = ({ revision = 1, count, account, refs = [], covers = [], length } = {}) => {
+  const coversAt = 16 + Math.ceil((refs.length * 4) / 8) * 8;
+  return { kind: SECTION.ORDERS_READ, revision, length: length ?? coversAt + covers.length * 8,
+    write(view, offset) {
+      if (length !== undefined && length < 16) return;
+      view.setUint32(offset, count ?? refs.length, true);
+      view.setFloat64(offset + 8, account, true);
+      refs.forEach((ref, i) => view.setUint32(offset + 16 + i * 4, ref, true));
+      covers.forEach((sent, i) => view.setFloat64(offset + coversAt + i * 8, sent, true));
+    } };
+};
+
+test('ORDERS_READ covers decode per symbol, and an account cover alone is optional', () => {
+  const symbols = stringsSection(['BTCUSDT', 'ETHUSDT']);
+  const read = numericFrame([symbols, ordersReadSection({ account: 5, refs: [0, 1], covers: [9, 3] })]).ordersRead();
+  assert.equal(read.account, 5);
+  assert.deepEqual([...read.symbols], [['BTCUSDT', 9], ['ETHUSDT', 3]]);
+  const perSymbol = numericFrame([symbols, ordersReadSection({ account: NaN, refs: [1], covers: [7] })]).ordersRead();
+  assert.equal(perSymbol.account, undefined, 'NaN: no complete account read yet');
+  assert.deepEqual([...perSymbol.symbols], [['ETHUSDT', 7]]);
+  assert.equal(numericFrame([symbols]).ordersRead(), undefined, 'absent');
+});
+
+// Like the Rust ingest, a bad or unknown ORDERS_READ withholds every cover and never
+// fails the frame: the orders beside it, and every other section, still apply.
+test('a malformed or other-revision ORDERS_READ reads as absent and never throws', () => {
+  const symbols = stringsSection(['BTCUSDT', '']);
+  const valid = { account: 5, refs: [0], covers: [6] };
+  assert.notEqual(numericFrame([symbols, ordersReadSection(valid)]).ordersRead(), undefined);
+  for (const [label, section] of [
+    ['revision 0', ordersReadSection({ ...valid, revision: 0 })],
+    ['revision 2', ordersReadSection({ ...valid, revision: 2 })],
+    ['a count the section cannot hold', ordersReadSection({ ...valid, count: 1_000 })],
+    ['an infinite account cover', ordersReadSection({ ...valid, account: Infinity })],
+    ['a NaN symbol cover', ordersReadSection({ ...valid, covers: [NaN] })],
+    ['an infinite symbol cover', ordersReadSection({ ...valid, covers: [-Infinity] })],
+    ['a reference outside the strings', ordersReadSection({ ...valid, refs: [77] })],
+    ['an absent reference', ordersReadSection({ ...valid, refs: [NONE] })],
+    ['an empty symbol', ordersReadSection({ ...valid, refs: [1] })],
+    ['truncated', ordersReadSection({ ...valid, length: 8 })],
+    ['trailing bytes', ordersReadSection({ ...valid, length: 40 })],
+  ]) {
+    const frame = numericFrame([symbols, { kind: SECTION.ORDERS, revision: 1, length: 8, write() {} }, section]);
+    assert.equal(frame.ordersRead(), undefined, label);
+    assert.equal(frame.orders().count, 0, label);
+  }
+  const noStrings = numericFrame([ordersReadSection(valid)]);
+  assert.equal(noStrings.ordersRead(), undefined, 'a reference with no STRINGS section');
 });
 
 test('STATUS distinguishes unmeasured latency from a measured zero and legacy samples', () => {
@@ -1373,7 +1515,7 @@ test('native store sections reject malformed lengths, tags, counts, padding and 
   invalid((v) => v.setUint32(24, 1, true), /invalid native store section length/);
   invalid((v) => v.setUint8(39, 1), /padding/);
   assert.throws(() => numericFrame([nativeSection(kind, []), nativeSection(kind, [])]).activeChasers(), /duplicate native store section/);
-  const badRevision = nativeSection(kind, []); badRevision.revision = 2;
+  const badRevision = nativeSection(kind, []); badRevision.revision = 3;
   assert.throws(() => numericFrame([badRevision]), /unsupported section/);
   const section = nativeSection(SECTION.BALANCE_INFO, 'x');
   const frame = numericFrame([section]); frame.view.setUint32(29, 100, true);
@@ -1426,4 +1568,119 @@ test('native UTF-8 revision decodes scalar text and rejects invalid bytes', () =
   assert.equal(frame.balanceInfo(), '账户🌊');
   frame.view.setUint8(33, 0xff);
   assert.throws(() => frame.balanceInfo(), /encoded data|encoding|UTF-8/);
+});
+
+test('short ASCII identities bypass text decoding while preserving byte-identical input', () => {
+  const values = ['', 'BTCUSDT', 'order-123', 'a\0b', 'a'.repeat(128), 'a'.repeat(129), 'café', '🦀', '\ud800'];
+  const frame = stringFrame(values);
+  const before = new Uint8Array(frame.buffer).slice();
+  const decode = TextDecoder.prototype.decode;
+  let calls = 0;
+  TextDecoder.prototype.decode = function (...args) {
+    calls++;
+    return decode.apply(this, args);
+  };
+  try {
+    for (let i = 0; i < values.length; i++) {
+      const expected = decode.call(new TextDecoder(), new TextEncoder().encode(values[i]));
+      assert.equal(frame.string(i), expected);
+    }
+    assert.equal(calls, 4, 'only long or non-ASCII identities use TextDecoder');
+    for (let i = 0; i < values.length; i++) frame.string(i);
+    assert.equal(calls, 4, 'decoded identities remain cached');
+    assert.deepEqual(new Uint8Array(frame.buffer), before);
+  } finally {
+    TextDecoder.prototype.decode = decode;
+  }
+});
+
+test('native account values preserve Unicode, own properties and bytes at every text length', () => {
+  const risk = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [
+    `order-${i}`, [{ orderPnl: i / 10, positionSize: 0.01, fee: 0.1, isLookingLikeAFullStop: false }],
+  ]));
+  const value = {
+    risk,
+    empty: '',
+    short: 'BTCUSDT',
+    unicode: 'café 🦀',
+    loneSurrogate: '\ud800',
+    boundary: 'x'.repeat(128),
+    long: '𐐀'.repeat(5000),
+    missing: undefined,
+    nullValue: null,
+    constructor: 'own constructor',
+    toString: 'own toString',
+  };
+  Object.defineProperty(value, '__proto__', { value: { safe: true }, enumerable: true });
+  const frame = numericFrame([nativeSection(SECTION.ORDERS_RISK, value)]);
+  const before = new Uint8Array(frame.buffer).slice();
+  const decoded = frame.nativeStoreSection(SECTION.ORDERS_RISK);
+  assert.deepEqual(decoded, value);
+  assert.equal(Object.getPrototypeOf(decoded), Object.prototype);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(decoded, '__proto__'), {
+    value: { safe: true }, enumerable: true, writable: true, configurable: true,
+  });
+  assert.deepEqual(new Uint8Array(frame.buffer), before);
+  assert.equal({}.safe, undefined);
+});
+
+
+test('native keys shadow inherited setters without invoking them', () => {
+  let writes = 0;
+  Object.defineProperty(Object.prototype, 'wireTestInheritedSetter', {
+    set() { writes++; }, configurable: true,
+  });
+  try {
+    const value = { wireTestInheritedSetter: 42 };
+    const frame = numericFrame([nativeSection(SECTION.ORDERS_RISK, value)]);
+    assert.deepEqual(frame.ordersRisk(), value);
+    assert.equal(writes, 0);
+  } finally {
+    delete Object.prototype.wireTestInheritedSetter;
+  }
+});
+
+// Store::write_position_greeks: rho and convention codes trail the original four columns.
+test('position greeks read trailing rho and convention, and an older section reads unmeasured', () => {
+  const greeks = (extended) => ({
+    kind: SECTION.POSITION_GREEKS,
+    length: extended ? 16 + 40 + 8 : 16 + 32,
+    write(view, offset) {
+      view.setUint32(offset, 1, true);
+      view.setUint32(offset + 4, 0, true);
+      view.setUint32(offset + 8, 1, true);
+      [0.5, NaN, 2, -3].forEach((value, i) => view.setFloat64(offset + 16 + i * 8, value, true));
+      if (extended) {
+        view.setFloat64(offset + 48, NaN, true);
+        view.setUint32(offset + 56, 1, true);
+      }
+    },
+  });
+  const current = withStrings(numericFrame([greeks(true)]), ['pos', 'units']).positionGreeks();
+  assert.equal(current.delta[0], 0.5);
+  assert.ok(Number.isNaN(current.gamma[0]), 'unpublished stays NaN, never zero');
+  assert.ok(Number.isNaN(current.rho[0]));
+  assert.equal(current.convention(0), 'bsQuote');
+  assert.deepEqual(GREEK_CONVENTIONS, ['unmeasured', 'bsQuote', 'paPremium']);
+  const older = withStrings(numericFrame([greeks(false)]), ['pos', 'units']).positionGreeks();
+  assert.ok(Number.isNaN(older.rho[0]));
+  assert.equal(older.convention(0), 'unmeasured');
+  assert.equal(older.units(0), 'units');
+});
+
+test('reduce-only MARKET capability uses the fourth word and defaults false on older frames', () => {
+  for (const length of [8, 12, 16]) {
+    for (const enabled of [false, true]) {
+      const frame = numericFrame([
+        {
+          kind: SECTION.CAPABILITIES,
+          length,
+          write: (view, at) => {
+            if (length >= 16) view.setUint32(at + 12, enabled ? 1 : 0, true);
+          },
+        },
+      ]);
+      assert.equal(frame.capabilities().reduceOnlyMarket, length >= 16 && enabled);
+    }
+  }
 });

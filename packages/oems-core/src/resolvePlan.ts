@@ -61,6 +61,20 @@ const nativeAmountProblem = (
  * REFUSAL legible before the user confirms, never to replace that check.
  */
 
+/**
+ * Why every option order is refused (TEAL-426, Sam 2026-12-09). Until the
+ * confirm card can show premium, maximum loss and breakeven, the Agent places,
+ * amends, cancels, closes and re-levers no option, and bulk requests skip them.
+ */
+export const OEMS_OPTION_REFUSAL =
+  "Option orders aren't available to the Agent yet: the confirm card can't show the premium, maximum loss and breakeven.";
+
+/** One row naming the option positions a bulk reduce or close left out. */
+const bulkOptionSkip = (positions: readonly OemsPositionRef[]): string =>
+  `Option positions are left out of bulk requests: ${positions
+    .map((position) => `${position.symbol} ${position.side} on ${position.account}`)
+    .join(', ')}.`;
+
 /** Several venues cancel one round-trip per order, so a batch is chunked
  *  rather than sent whole — cancelling forty orders arrives as two calls. */
 const MAX_CANCEL_BATCH = 25;
@@ -87,9 +101,8 @@ const DEFAULT_MAX_CONTEXT_AGE_MS = 30_000;
  * The obvious shape is to resolve normally and then patch `command.args`. It
  * does not survive contact with this file. `args[0]` is an options bag only
  * for `placeOrder` — `cancelOrders` and `updateOrder` put an order ID there
- * and `setLeverage` a symbol, so a blind patch corrupts them — and the linear
- * `closePosition` fast path deliberately carries NO amount so the host can
- * read a size newer than this snapshot.
+ * and `setLeverage` a symbol, so a blind patch corrupts them. Close commands
+ * retain their native amount and position address through `closePosition`.
  *
  * The deeper problem is that every check that makes a size safe lives in this
  * module: `minAmount` / `maxAmount`, the `Math.min(…, full)` clamp that stops
@@ -240,6 +253,8 @@ const trim = (value: number): string => {
 interface Lookups {
   readonly marketFor: (account: string, symbol: string) => OemsMarketRef | undefined;
   readonly accountProblem: (account: string) => string | undefined;
+  /** Any market, position or order ref on this account and symbol says option. */
+  readonly isOption: (account: string, symbol: string) => boolean;
 }
 
 const buildLookups = (context: OemsContext): Lookups => {
@@ -248,8 +263,14 @@ const buildLookups = (context: OemsContext): Lookups => {
 
   const accounts = new Map(context.accounts.map((account) => [account.name, account]));
 
+  const options = new Set<string>();
+  for (const row of [...context.markets, ...context.positions, ...context.orders]) {
+    if (row.isOption === true) options.add(`${row.account} ${upper(row.symbol)}`);
+  }
+
   return {
     marketFor: (account, symbol) => markets.get(`${account} ${upper(symbol)}`),
+    isOption: (account, symbol) => options.has(`${account} ${upper(symbol)}`),
     accountProblem: (name) => {
       const account = accounts.get(name);
       if (!account) return `no account named "${name}"`;
@@ -276,6 +297,23 @@ const matchOrders = (context: OemsContext, scope: OemsOrderScope): OemsOrderRef[
       (scope.side === undefined || scope.side === order.side) &&
       (scope.reduceOnly === undefined || scope.reduceOnly === order.reduceOnly),
   );
+
+/**
+ * The positions a reduce or close acts on, after options are taken out. A bulk
+ * scope (no symbols named) skips them in one row; naming one is a refusal.
+ */
+const withoutOptionPositions = (
+  lookups: Lookups,
+  scope: OemsPositionScope,
+  positions: readonly OemsPositionRef[],
+  out: StepOutput,
+): OemsPositionRef[] => {
+  const options = positions.filter((position) => lookups.isOption(position.account, position.symbol));
+  if (options.length > 0) {
+    out.reasons.push(scope.symbols && scope.symbols.length > 0 ? OEMS_OPTION_REFUSAL : bulkOptionSkip(options));
+  }
+  return positions.filter((position) => !options.includes(position));
+};
 
 /** A step resolver does not know its own index, so it emits commands WITHOUT
  *  `step` and `resolveOemsPlan` stamps it on the way out. */
@@ -313,30 +351,9 @@ const limitsComparable = (market: OemsMarketRef): boolean => (market.contractSiz
 /**
  * Sizing a close, in the venue's OWN units.
  *
- * ## Why not `closePosition` with a `contracts` field
- *
- * That is the obvious shape and it is wrong on two whole venue classes.
- * `createMarketOrder`'s `amount` is NATIVE; `ModuleAPI.closePosition` passes
- * `Math.abs(position.contracts)`, which is base. The mismatch is
- * `contractSize`, and it goes BOTH ways — over-sending above 1 (where
- * reduce-only clamps and hides it) and under-sending below 1, where OKX's
- * `contractSize 0.01` markets would close a hundredth of the position and
- * report success. The card would say "close 0.05 BTC" and the position would
- * still be open.
- *
- * So a size is derived from `position.nativeContracts` — the number the
- * producer computed the way `getPositionNativeContracts` does — and sent as
- * `placeOrder({ type: 'market', amount, reduceOnly: true }, account)`, which is
- * exactly what
- * `closePosition` does internally, minus the unit confusion. `amountStep` is
- * native too, so the rounding finally lines up with it — `minAmount` is not,
- * which is what `limitsComparable` is about.
- *
- * The size is an UPPER bound rather than a promise: with
- * `metadata.autoDownSizeReduceOrders` set, `downSizeReduceOrder` shrinks a
- * reduce-only order further against resting ones. And `reduceOnly` is what
- * makes a stale snapshot safe — the venue can only close less than asked,
- * never open or flip.
+ * Base contracts differ from native order amounts on inverse and contract-sized
+ * markets. Both reduce orders and id-targeted closePosition commands use this
+ * native quantity; overrides rerun the same rounding, clamp and minimum checks.
  */
 const sizeClose = (
   context: OemsContext,
@@ -390,10 +407,8 @@ const closeCommand = (position: OemsPositionRef, amount: number, preview: string
   // No `price`: a close is a market order, and the resolver refuses a price
   // typed onto one — so it must not advertise the field either.
   //
-  // And nothing at all on a HEDGED position. A bare reduce-only order cannot
-  // name a leg, which is why the linear fast path refuses an edit; an inverse
-  // or contract-sized hedge reaches here instead, with the same hazard and no
-  // guard in front of it. Offering no pencil is the consistent answer.
+  // Reductions still send a bare reduce-only order, so hedged reductions
+  // cannot advertise an edit that would lose the position leg address.
   ...(position.positionMode === 'hedged'
     ? {}
     : {
@@ -431,11 +446,12 @@ const resolveReduce = (
     return out;
   }
 
-  const positions = matchPositions(context, step.scope);
-  if (positions.length === 0) {
+  const matched = matchPositions(context, step.scope);
+  if (matched.length === 0) {
     out.reasons.push('no open positions match that description');
     return out;
   }
+  const positions = withoutOptionPositions(lookups, step.scope, matched, out);
 
   for (const position of positions) {
     const problem = lookups.accountProblem(position.account);
@@ -490,11 +506,12 @@ const resolveClose = (
   overrides?: readonly OemsOverride[],
 ): StepOutput => {
   const out = empty();
-  const positions = matchPositions(context, step.scope);
-  if (positions.length === 0) {
+  const matched = matchPositions(context, step.scope);
+  if (matched.length === 0) {
     out.reasons.push('no open positions match that description');
     return out;
   }
+  const positions = withoutOptionPositions(lookups, step.scope, matched, out);
 
   for (const position of positions) {
     const problem = lookups.accountProblem(position.account);
@@ -503,86 +520,42 @@ const resolveClose = (
       continue;
     }
     const market = lookups.marketFor(position.account, position.symbol);
-    /**
-     * A plain linear market is the one case where `closePosition` is both
-     * correct and BETTER: `contracts` and native agree, and naming the address
-     * lets the host read a size newer than this snapshot. Everywhere else the
-     * base/native mismatch makes it wrong in one direction or the other, so the
-     * size is computed here instead.
-     */
     const edit = overrideFor(overrides, {
       step: stepIndex,
       symbol: position.symbol,
       account: position.account,
       side: closeSideOf(position),
     });
-    const fastPathFits = Boolean(market && !market.isInverse && (market.contractSize || 1) === 1);
-    /**
-     * The fast path names the position and lets the host size it. That is
-     * incompatible with an edited size — there is nowhere to put the number —
-     * so an override drops through to the explicit path below, which sends an
-     * amount and therefore honours it.
-     *
-     * **Except on a hedged position**, where the fast path is doing a second
-     * job: `closePosition({ symbol, side })` names the LEG, and the shared
-     * `PlaceOrderOptions` has no field that can. Silently dropping to a bare
-     * reduce-only order there could reduce the wrong leg, so an edit is
-     * refused rather than guessed at. Hedged positions on inverse or
-     * contract-sized markets already take the sized path, so this narrows to
-     * exactly the case the fast path was protecting.
-     */
     if (edit?.price !== undefined) {
       // A close is a market order. Silently dropping a typed price would leave
       // the user believing they had set one.
       out.reasons.push(`a ${position.symbol} close on ${position.account} is a market order — it takes no price`);
       continue;
     }
-    if (edit?.amount !== undefined && fastPathFits && position.positionMode === 'hedged') {
-      out.reasons.push(
-        `the size of a hedged ${position.symbol} close on ${position.account} cannot be edited — ` +
-          'ask again with the size you want',
-      );
-      continue;
-    }
-    if (position.nativeContracts === null || !Number.isFinite(position.nativeContracts)) {
-      out.reasons.push(`native size is unknown for ${position.symbol} on ${position.account}; refresh the position`);
-      continue;
-    }
-    if (edit?.amount === undefined && fastPathFits) {
-      out.commands.push({
-        method: 'closePosition',
-        args: [{ symbol: position.symbol, side: position.side }, position.account],
-        preview: `Close ${trim(position.contracts)} ${position.symbol} ${position.side} on ${position.account}`,
-        // A one-way linear close IS editable — the edit drops it to the sized
-        // path below. A HEDGED one is refused there, because `closePosition`
-        // names the leg and `PlaceOrderOptions` cannot, so it must not offer
-        // a pencil whose only outcome is that rejection.
-        ...(position.positionMode === 'hedged'
-          ? {}
-          : {
-              editable: {
-                symbol: position.symbol,
-                account: position.account,
-                side: closeSideOf(position),
-                amount: Math.abs(position.nativeContracts),
-              },
-            }),
-      });
-      continue;
-    }
-
     const sized = sizeClose(context, position, 1, market, edit?.amount);
     if ('reason' in sized) {
       out.reasons.push(sized.reason);
       continue;
     }
-    out.commands.push(
-      closeCommand(
-        position,
-        sized.amount,
-        `Close ${trim(sized.amount)} ${position.symbol} ${position.side} on ${position.account}`,
-      ),
-    );
+    out.commands.push({
+      method: 'closePosition',
+      args: [
+        {
+          ...(position.id !== undefined ? { id: position.id } : {}),
+          symbol: position.symbol,
+          side: position.side,
+          amount: sized.amount,
+        },
+        position.account,
+      ],
+      preview: `Close ${trim(sized.amount)} ${position.symbol} ${position.side} on ${position.account}`,
+      editable: {
+        symbol: position.symbol,
+        account: position.account,
+        side: closeSideOf(position),
+        amount: sized.amount,
+      },
+    });
   }
   return out;
 };
@@ -593,11 +566,14 @@ const resolveCancel = (
   step: Extract<OemsIntent, { kind: 'cancel_orders' }>,
 ): StepOutput => {
   const out = empty();
-  const orders = matchOrders(context, step.scope);
-  if (orders.length === 0) {
+  const matched = matchOrders(context, step.scope);
+  if (matched.length === 0) {
     out.reasons.push('no open orders match that description');
     return out;
   }
+  // Option orders are left out of the cancel and reported, bulk or named alike.
+  const orders = matched.filter((order) => !lookups.isOption(order.account, order.symbol));
+  if (orders.length < matched.length) out.reasons.push(OEMS_OPTION_REFUSAL);
 
   const byAccount = new Map<string, OemsOrderRef[]>();
   for (const order of orders) {
@@ -668,6 +644,10 @@ const resolvePlace = (
           ...(edit.price !== undefined && rawStep.orderType !== 'market' ? { price: edit.price } : {}),
         };
   const out = empty();
+  if (lookups.isOption(step.account, step.symbol)) {
+    out.reasons.push(OEMS_OPTION_REFUSAL);
+    return out;
+  }
   const problem = lookups.accountProblem(step.account);
   if (problem) {
     out.reasons.push(problem);
@@ -796,6 +776,10 @@ const resolveStop = (
           ...(edit.price !== undefined ? { price: edit.price } : {}),
         };
   const out = empty();
+  if (lookups.isOption(step.account, step.symbol)) {
+    out.reasons.push(OEMS_OPTION_REFUSAL);
+    return out;
+  }
   const problem = lookups.accountProblem(step.account);
   if (problem) {
     out.reasons.push(problem);
@@ -904,6 +888,10 @@ const resolveAmend = (
     out.reasons.push(`no open order ${step.orderId} on ${step.account}`);
     return out;
   }
+  if (lookups.isOption(order.account, order.symbol)) {
+    out.reasons.push(OEMS_OPTION_REFUSAL);
+    return out;
+  }
 
   const hasPrice = step.price !== undefined;
   const hasAmount = step.amount !== undefined;
@@ -965,6 +953,10 @@ const resolveLeverage = (
   step: Extract<OemsIntent, { kind: 'set_leverage' }>,
 ): StepOutput => {
   const out = empty();
+  if (lookups.isOption(step.account, step.symbol)) {
+    out.reasons.push(OEMS_OPTION_REFUSAL);
+    return out;
+  }
   const problem = lookups.accountProblem(step.account);
   if (problem) {
     out.reasons.push(problem);

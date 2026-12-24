@@ -26,8 +26,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Each call's own bound; the streamed Plan has no whole-job deadline.
 const CALL_MS: u32 = 20_000;
-const CENSUS_UNCERTAIN: &str =
-    "Bitrue protective placement outcome is uncertain; complete fresh order census is required";
+const CENSUS_UNCERTAIN: &str = "A Bitrue protection order hasn’t been confirmed. Check your open orders before adding protection.";
 /// Native's Network/Timeout retries on a read, chained per call (D3).
 const READ_RETRIES: u8 = 3;
 /// An amend's cancel is re-read this long for a terminal status, then unproven.
@@ -176,6 +175,8 @@ struct Work {
     symbols: Vec<String>,
     creating: Vec<Order>,
     affected: Vec<String>,
+    /// Rows and kept copies this job's accepted cancels ended, kept legs included.
+    ended: Vec<String>,
     guard: Option<Target>,
     refresh_result: bool,
     protections: Vec<String>,
@@ -444,6 +445,7 @@ impl Work {
             symbols: vec![],
             creating: vec![],
             affected: vec![],
+            ended: vec![],
             guard: None,
             refresh_result: false,
             protections: vec![],
@@ -624,12 +626,7 @@ impl Bitrue {
             .parse::<usize>()
             .map_err(|_| "Bitrue lot count exceeds addressable storage")?;
         if let Some(id) = &opts.client_order_id
-            && (!caller_id(id)
-                || protective
-                || parts != 1
-                || rest != 0.0
-                || opts.take_profit.is_some()
-                || opts.stop_loss.is_some())
+            && (!caller_id(id) || parts != 1 || rest != 0.0)
         {
             return Err("Bitrue cannot honor caller clientOrderId on this order".into());
         }
@@ -708,7 +705,12 @@ impl Bitrue {
             };
             // Each split is an independent parent, including its protection identities.
             for child in &mut payload.trigger_order_create_params {
-                child.client_order_id = minted(cx)?;
+                child.client_order_id = safe_cex_engine::client_order_id::inherit_prefix(
+                    opts.client_order_id.as_deref(),
+                    minted(cx)?,
+                    8,
+                    child.trigger_type == 2,
+                );
             }
             if opts.kind == OrderType::Market && !reduce {
                 let ticker = cx
@@ -828,6 +830,7 @@ impl Bitrue {
                 bybit_bbo: None,
                 bybit_slippage_tolerance_ticks: None,
                 implied_volatility: None,
+                attached_stop_scope: None,
             };
             let rows = self.placement(cx, &put_back)?;
             // Current precision/limits may differ from the original venue order.
@@ -879,13 +882,7 @@ impl Bitrue {
             conditional: matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit),
             filled: order.filled,
             amount: order.amount,
-            store_ids: cx
-                .store
-                .orders()
-                .iter()
-                .filter(|o| o.id == order.id || o.parent_id.as_ref() == Some(&order.id))
-                .map(|o| o.id.clone())
-                .collect(),
+            store_ids: covered_ids(cx.store, &order.id),
         })
     }
     fn trade_plan(&self, cx: &Cx<'_, Pending>, command: Command) -> Result<Work, String> {
@@ -961,7 +958,9 @@ impl Bitrue {
                     if !seen.insert(id.clone()) {
                         continue;
                     }
-                    let Some(order) = cx.store.order(id) else {
+                    // A row a snapshot dropped may still rest: its kept copy names its
+                    // contract and route (AGT-394, TEAL-289).
+                    let Some(order) = cx.store.order(id).or_else(|| cx.store.lost_order(id)) else {
                         if let Some(target) = self.trading.acknowledged.get(id) {
                             if let Some(market) = cx.store.market_by_id(&target.contract) {
                                 work.symbol(&market.symbol);
@@ -971,8 +970,7 @@ impl Bitrue {
                         }
                         work.cancel_errors.push(CancelFailure {
                             id: id.clone(),
-                            error: "Order not found; cancellation requires a reconciled order"
-                                .into(),
+                            error: unreconciled_cancel(cx.store, id),
                         });
                         continue;
                     };
@@ -996,7 +994,7 @@ impl Bitrue {
             }
             Command::CancelSymbolOrders { symbol, .. } => {
                 if self.trading.unresolved_protection.contains_key(&symbol) {
-                    return Err("Bitrue protective placement outcome is uncertain; reconcile before cancel-all".into());
+                    return Err("A Bitrue protection order hasn’t been confirmed. Check your open orders before cancelling all orders.".into());
                 }
                 work.cancel_batch = true;
                 let orders = cx
@@ -1287,11 +1285,20 @@ impl Bitrue {
                 let error = VenueError::new("Bitrue cancellation batch lost its schedule");
                 return self.end(cx, active, None, error);
             };
-            if let Effect::Cancel(target) = &step.effect
-                && let Some(order) = cx.store.order(&target.id)
-                && terminal(order.status)
-            {
-                if order.status == OrderStatus::Canceled {
+            let retired = match &step.effect {
+                Effect::Cancel(target) => match cx.store.order(&target.id) {
+                    Some(order) => terminal(order.status).then_some(order.status),
+                    // A kept leg its parent's accepted cancel already ended.
+                    None => active
+                        .work
+                        .ended
+                        .contains(&target.id)
+                        .then_some(OrderStatus::Canceled),
+                },
+                _ => None,
+            };
+            if let (Effect::Cancel(target), Some(status)) = (&step.effect, retired) {
+                if status == OrderStatus::Canceled {
                     active.work.ids.push(target.id.clone());
                 }
                 if cx.retire_unissued_plan_call(&plan, &slot).is_err() {
@@ -1427,7 +1434,7 @@ impl Bitrue {
         {
             let order = &stop.guard.order;
             let words = format!(
-                "Your {} {}'s replacement was refused and its put-back's outcome is unknown. Check Open Orders",
+                "Your {} replacement {} was declined, and restoring the original wasn’t confirmed. Check your open orders before adding protection.",
                 order.symbol,
                 what(order.kind)
             );
@@ -1525,7 +1532,7 @@ impl Bitrue {
         let read = check(response).and_then(|()| {
             let Reply { data } =
                 serde_json::from_str::<Reply<OneOrMany<Detail<'_>>>>(response.body)
-                    .map_err(|e| format!("Malformed Bitrue order detail: {e}"))?;
+                    .map_err(|e| format!("Bitrue’s order details couldn’t be read: {e}"))?;
             let detail = data.one()?;
             let quantities = target.quantities(&detail)?;
             Ok((detail.status.to_string(), quantities))
@@ -1605,7 +1612,7 @@ impl Bitrue {
         let symbol = active.work.symbols.first().cloned().unwrap_or_default();
         let what = active.work.amend.map_or("order", |(_, kind)| what(kind));
         let mut error = VenueError::new(format!(
-            "Your {symbol} {what} was not replaced: its cancel was sent but could not be confirmed, so whether it still stands is unknown. Check Open Orders"
+            "Your {symbol} {what} wasn’t replaced because its cancellation wasn’t confirmed. Check your open orders before trying again."
         ));
         error.presents = true;
         self.end(cx, active, current, error)
@@ -1668,7 +1675,7 @@ impl Bitrue {
             ),
             (true, false, false) => (
                 format!(
-                    "Your {symbol} {what}'s replacement was refused and its put-back's outcome is unknown. Check Open Orders"
+                    "Your {symbol} replacement {what} was declined, and restoring the original wasn’t confirmed. Check your open orders before adding protection."
                 ),
                 None,
             ),
@@ -2212,8 +2219,10 @@ impl Bitrue {
                 data: Option<&'a serde_json::value::RawValue>,
             }
             let parsed = serde_json::from_str::<Rejected<'_>>(response.body).ok();
-            let guarded =
-                work.stop.is_some() && matches!(request.step.effect, Effect::Place { .. });
+            // Every amend's replacement and put-back: a documented refusal with
+            // no order data proves nothing rests (TEAL-240).
+            let replacement =
+                work.amend.is_some() && matches!(request.step.effect, Effect::Place { .. });
             let no_order_data = parsed
                 .as_ref()
                 .is_some_and(|reply| reply.data.is_none_or(|data| data.get() == "null"));
@@ -2231,7 +2240,7 @@ impl Bitrue {
                 .as_ref()
                 .and_then(|reply| decode_int(&reply.code))
                 .filter(|_| {
-                    if guarded {
+                    if replacement {
                         // A rate status cannot become a refusal through its body.
                         !matches!(response.status, 418 | 429)
                     } else {
@@ -2243,20 +2252,20 @@ impl Bitrue {
                 message: "",
             });
             let mut error = answer_failure(response, message, rejected);
-            let table = if guarded {
-                &codes::GUARDED_REPLACEMENT
+            let table = if replacement {
+                &codes::REPLACEMENT
             } else {
                 &codes::BITRUE
             };
             let answer =
                 match cx.classify_write(context, table, native.as_ref(), error.message.clone()) {
                     Ok(fact) => {
-                        let fact = if guarded && !no_order_data {
+                        let fact = if replacement && !no_order_data {
                             fact.unproven()
                         } else {
                             fact
                         };
-                        if guarded {
+                        if replacement {
                             rejected = matches!(
                                 fact.verdict(),
                                 safe_cex_engine::classify::Verdict::Refused(_)
@@ -2318,24 +2327,34 @@ impl Bitrue {
                     Ok(vec![id])
                 }
                 Ok(_) => Err("Bitrue placement returned no order identity".to_owned()),
-                Err(error) => Err(format!("Malformed Bitrue placement: {error}")),
+                Err(error) => Err(format!("Bitrue’s order reply couldn’t be read: {error}")),
             },
             Effect::Cancel(target) => {
                 let reply = serde_json::from_str::<Reply<Identity<'_>>>(response.body);
                 if reply.is_ok_and(|r| r.data.order_id.to_string() == target.id) {
                     self.trading.acknowledged.remove(&target.id);
+                    // Rows a frame restored, or legs listed or kept since planning, end too;
+                    // a kept copy has no row to end, so the accepted cancel ends the copy.
+                    let mut ended = target.store_ids.clone();
+                    for id in covered_ids(cx.store, &target.id) {
+                        if !ended.contains(&id) {
+                            ended.push(id);
+                        }
+                    }
+                    cx.store
+                        .forget_lost_orders(&ended.iter().map(String::as_str).collect::<Vec<_>>());
                     self.account.orders_revision += 1;
-                    for id in &target.store_ids {
+                    for id in &ended {
                         self.remember_terminal(id);
-                        if !cx
+                        if cx
                             .store
                             .order(id)
-                            .is_some_and(|o| o.status == OrderStatus::Closed)
+                            .is_some_and(|o| o.status != OrderStatus::Closed)
                         {
                             cx.store.set_order_status(id, OrderStatus::Canceled);
                         }
                     }
-                    self.remember_terminal(&target.id);
+                    work.ended.extend(ended);
                     if work.cancel_batch {
                         work.ids.push(target.id.clone());
                     }
@@ -2409,7 +2428,7 @@ impl Bitrue {
         body: &str,
     ) -> Result<(), String> {
         let Reply { data } = serde_json::from_str::<Reply<OneOrMany<Detail<'_>>>>(body)
-            .map_err(|e| format!("Malformed Bitrue order detail: {e}"))?;
+            .map_err(|e| format!("Bitrue’s order details couldn’t be read: {e}"))?;
         let detail = data.one()?;
         match &step.effect {
             Effect::Verify(target) => {
@@ -2481,6 +2500,7 @@ impl Bitrue {
                     bybit_bbo: None,
                     bybit_slippage_tolerance_ticks: None,
                     implied_volatility: None,
+                    attached_stop_scope: None,
                 };
                 let mut source = None;
                 if protective {
@@ -2492,7 +2512,7 @@ impl Bitrue {
                         })
                     {
                         return Err(
-                            "Bitrue protective replacement has incomplete trigger provenance"
+                            "The Bitrue stop’s trigger details aren’t complete enough to replace it"
                                 .into(),
                         );
                     }
@@ -2602,6 +2622,29 @@ fn what(kind: OrderType) -> &'static str {
         _ => "order",
     }
 }
+/// Every row and kept copy the native cancel of `id` ends: its own, and the attached
+/// legs whose parent identity (native `childOrders`) names it.
+fn covered_ids(store: &safe_cex_engine::Store, id: &str) -> Vec<String> {
+    let mut ids = vec![id.to_owned()];
+    for order in store.orders().iter().chain(store.lost_orders()) {
+        if order.parent_id.as_deref() == Some(id) && !ids.contains(&order.id) {
+            ids.push(order.id.clone());
+        }
+    }
+    ids
+}
+/// Why a cancel of `id` with no row, kept copy or acknowledged placement is refused unsent.
+fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
+    if store.loaded().orders {
+        format!(
+            "Order {id} isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
+        )
+    } else {
+        format!(
+            "Open orders are still loading, so order {id} wasn’t cancelled. Try again in a moment."
+        )
+    }
+}
 /// Refused before any request was sent.
 fn not_sent(message: impl Into<String>) -> VenueError {
     VenueError::new(message).outcome(Outcome::NotSent)
@@ -2694,6 +2737,7 @@ pub(crate) fn trade_reconciliation(
     ReconciliationData::new(request.step.path.clone())
 }
 
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #[cfg(test)]
 mod serial_auth_tests {
     use super::*;

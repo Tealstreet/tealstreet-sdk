@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { readWasmCaps } from './artifact-census.mjs';
+import { readWasmCaps, readWasmCapsShape } from './artifact-census.mjs';
 import { collectMeasurements, formatCapsTable, planWasmCaps, serializeWasmCaps } from './update-wasm-caps.mjs';
 import { WASM_CAPS_PATH } from './wasm-budget.mjs';
 
@@ -55,6 +55,19 @@ test('raises already proposed on the bot branch are kept, never lowered', () => 
   assert.equal(plan.caps.families.okx, caps.families.okx);
   assert.equal(plan.caps.combined, caps.combined + KiB);
   assert.equal(plan.caps.families.bybit, caps.families.bybit + 10 * KiB);
+});
+
+test('a bot lease from an older census still merges its shared families', () => {
+  const caps = current();
+  const [dropped, ...kept] = Object.keys(caps.families);
+  const families = Object.fromEntries(kept.map((name) => [name, caps.families[name]]));
+  const lease = readWasmCapsShape(serializeWasmCaps({ ...caps, families: { ...families, [kept[0]]: families[kept[0]] + KiB, retired: 64 * KiB } }));
+  assert.throws(() => readWasmCaps(serializeWasmCaps(lease)), /missing budget venues/);
+  const plan = planWasmCaps(caps, [], [lease]);
+  assert.equal(plan.caps.families[kept[0]], caps.families[kept[0]] + KiB);
+  assert.equal(plan.caps.families[dropped], caps.families[dropped]);
+  assert.equal(Object.hasOwn(plan.caps.families, 'retired'), false);
+  assert.throws(() => readWasmCapsShape(serializeWasmCaps({ ...lease, reserveBytes: 0 })), /rule 17/);
 });
 
 test('serialization is canonical and round-trips through the census reader', () => {
@@ -125,7 +138,7 @@ test('stray directories and combined-only downloads refuse', (t) => {
   assert.throws(() => collectMeasurements({ artifacts: artifactTree(t, {}), root: '.', validate: seal() }), /no sealed family artifacts/);
 });
 
-test('the bot workflow measures master Rust runs and only opens a reviewed PR', () => {
+test('the bot workflow measures master Rust runs, pushes only changed caps and dispatches their checks', () => {
   const workflow = readFileSync(new URL('../../.github/workflows/wasm-caps.yml', import.meta.url), 'utf8');
   const rust = readFileSync(new URL('../../.github/workflows/rust.yml', import.meta.url), 'utf8');
   assert.match(rust, /^name: Rust SDK$/m);
@@ -147,8 +160,22 @@ test('the bot workflow measures master Rust runs and only opens a reviewed PR', 
   const pushes = [...workflow.matchAll(/^\s*git push\b.*$/gm)].map(([line]) => line.trim());
   assert.deepEqual(pushes, ['git push --force-with-lease="refs/heads/$BOT_BRANCH:${BOT_LEASE:-}" origin "HEAD:refs/heads/$BOT_BRANCH"']);
   assert.match(workflow, />> "\$GITHUB_STEP_SUMMARY"/);
-  assert.doesNotMatch(workflow, /\bgh\s|GH_TOKEN|pulls|pull-requests:/, 'no PR API and no PR permission');
-  assert.match(workflow, /permissions:\n\s+contents: write\n\s+actions: read\n\n/);
+  assert.doesNotMatch(workflow, /\bgh\s+pr\b|pulls|pull-requests:/, 'no PR API and no PR permission');
+  // A bot push queues the PR's runs as action_required; they shadow dispatched checks, so the job approves them (#3690 at 16b8c590).
+  const ghCalls = [...workflow.matchAll(/\bgh\s+(?:run|api|workflow)\b[^\n]*/g)].map(([call]) => call.trim());
+  assert.deepEqual(ghCalls, [
+    'gh run list --branch "$BOT_BRANCH" --commit "$head" --event pull_request \\',
+    'gh run list --branch "$BOT_BRANCH" --commit "$head" --event pull_request \\',
+    'gh api --method POST "repos/$GITHUB_REPOSITORY/actions/runs/$run/approve"',
+  ]);
+  assert.doesNotMatch(workflow, /gh workflow run/, 'dispatched runs are shadowed by the queued PR runs');
+  assert.match(workflow, /if: env\.PUSHED == 'true'/);
+  // Only a bot head equal to current master plus these caps skips the push, so an open PR's
+  // head stays put; matching caps on a stale master base still repush (#3737 conflicted).
+  assert.match(workflow, /BOT_TREE=\$\(git rev-parse 'FETCH_HEAD\^\{tree\}'\)/);
+  assert.match(workflow, /git commit [\s\S]*\[ "\$\(git rev-parse 'HEAD\^\{tree\}'\)" = "\$\{BOT_TREE:-\}" \][\s\S]*exit 0[\s\S]*git push/);
+  assert.doesNotMatch(workflow, /cmp -s/);
+  assert.match(workflow, /permissions:\n\s+contents: write\n(\s+#[^\n]*\n)?\s+actions: write\n\n/);
   assert.doesNotMatch(workflow, /secrets\./, 'GITHUB_TOKEN only');
   for (const [, action] of workflow.matchAll(/uses: ([^@\s]+)@/g)) assert.match(action, /^actions\//, 'GitHub-owned actions only');
 });

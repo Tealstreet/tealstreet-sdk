@@ -15,6 +15,10 @@ use std::collections::VecDeque;
 
 const CAPACITY: usize = 256;
 
+#[path = "independent_write_plan.rs"]
+mod independent;
+use independent::IndependentWrites;
+
 #[path = "local_setting.rs"]
 mod local_setting;
 
@@ -57,6 +61,8 @@ mod execution;
 mod background_delivery_tests;
 
 struct CommandOwner {
+    #[cfg(not(target_arch = "wasm32"))]
+    budget_read_only: bool,
     request_class: crate::request_budget::RequestClass,
     generation: u64,
     /// Exact logical completion authority survives expired-handle cleanup.
@@ -65,6 +71,7 @@ struct CommandOwner {
     last_deadline: f64,
     writes: Option<CommandWrites>,
     engine_unknown: Option<super::unknown_outcome::UnknownOutcomeSource>,
+    independent: Option<Box<IndependentWrites>>,
     mutation_declared: bool,
     pending: usize,
     deliveries: usize,
@@ -236,6 +243,67 @@ pub(super) enum Seal {
     Failure(VenueError, Vec<String>),
 }
 
+pub(super) enum CancelAuthority {
+    Context(Context),
+    #[cfg(feature = "http-plans")]
+    Preflight(Preflight),
+    #[cfg(feature = "http-plans")]
+    Plan(Plan),
+}
+
+/// A host send authority and the command entry generation it bound to (None: not yet).
+#[cfg(not(target_arch = "wasm32"))]
+struct BoundAuthority {
+    authority: super::CommandAuthority,
+    generation: Option<u64>,
+}
+
+/// The authorities map, allocated only once a host binds one: one pointer in the engine, since
+/// debug builds hold many engines in one venue-dispatch stack frame, and no allocation for an
+/// engine whose host never fences a command (the managed-socket allocation budget).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+#[expect(
+    clippy::box_collection,
+    reason = "one pointer in the engine; see above"
+)]
+struct Authorities(Option<Box<std::collections::HashMap<CommandId, BoundAuthority>>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Authorities {
+    fn get(&self, command: &CommandId) -> Option<&BoundAuthority> {
+        self.0.as_ref()?.get(command)
+    }
+
+    fn get_mut(&mut self, command: &CommandId) -> Option<&mut BoundAuthority> {
+        self.0.as_mut()?.get_mut(command)
+    }
+
+    fn contains_key(&self, command: &CommandId) -> bool {
+        self.get(command).is_some()
+    }
+
+    fn insert(&mut self, command: CommandId, bound: BoundAuthority) {
+        self.0.get_or_insert_default().insert(command, bound);
+    }
+
+    fn remove(&mut self, command: &CommandId) {
+        if let Some(map) = &mut self.0 {
+            map.remove(command);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
+/// The host authority guards a send holds (TEAL-872); nothing on wasm.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) type SendGuards = Vec<super::AuthorityGuard>;
+#[cfg(target_arch = "wasm32")]
+pub(super) type SendGuards = ();
+
 #[derive(Default)]
 pub(super) struct ContextRegistry {
     issuer: std::sync::Arc<()>,
@@ -249,6 +317,10 @@ pub(super) struct ContextRegistry {
     keyless_scan_visits: std::cell::Cell<usize>,
     contexts: crate::IdMap<u64, Context>,
     commands: std::collections::HashMap<CommandId, CommandOwner>,
+    /// Host send authorities by command (`Engine::set_command_authority`), each bound to the
+    /// generation of the command entry its command created (TEAL-872).
+    #[cfg(not(target_arch = "wasm32"))]
+    authorities: Authorities,
     sessions: session::Sessions,
     /// (leg, Session generation) for each Bearer-bound leg; same-leg retries
     /// and resends inherit it. Leg identities are never reused. Bounded by
@@ -257,6 +329,8 @@ pub(super) struct ContextRegistry {
     bearer_legs: Vec<(u64, u64)>,
     /// The command being dispatched to the venue and its intent.
     pub(super) dispatch: Option<(CommandId, crate::classify::Intent)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) budget_read_only_dispatch: bool,
     pub(super) dispatch_class: crate::request_budget::RequestClass,
     executions: execution::Executions,
     #[cfg(feature = "http-plans")]
@@ -388,6 +462,8 @@ impl ContextRegistry {
                 || old.deliveries > 0
                 || old.waits > 0
         });
+        // an authority outlives its pruned entry: the host command is the same until the host
+        // clears it, and its next entry rebinds it (`bind_authority`)
         #[cfg(feature = "order-locks")]
         self.forget_dead_read_marks();
     }
@@ -396,6 +472,11 @@ impl ContextRegistry {
     }
 
     pub(super) fn prepare_command_entry(&mut self, command: CommandId, now: f64) -> bool {
+        // a bound authority is still its command's, whether that entry is pruned or stale: a
+        // fresh command reusing the id never takes it over, nor retires it (Claude r4 1)
+        if self.holds_bound_authority(command) {
+            return false;
+        }
         let Some(owner) = self.commands.get(&command) else {
             return true;
         };
@@ -409,11 +490,14 @@ impl ContextRegistry {
         {
             return false;
         }
+        let generation = owner.generation;
         let old = Owner::Command {
             id: command,
-            generation: owner.generation,
+            generation,
         };
         self.commands.remove(&command);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.retire_authority(command, generation);
         self.contexts.retain(|_, context| context.owner() != old);
         self.forget_read_mark(old);
         true
@@ -454,15 +538,37 @@ impl ContextRegistry {
     }
 
     /// Retain the first engine-owned failure until this owner generation seals.
-    pub(super) fn remember_engine_unknown(&mut self, delivery: &Delivery, status: Option<u16>) {
+    pub(super) fn remember_engine_unknown(
+        &mut self,
+        delivery: &Delivery,
+        status: Option<u16>,
+        cause: Option<crate::ErrorCause>,
+    ) {
         if let Some(owner) = self.owner_entry_mut(delivery.context.owner()) {
             owner
                 .engine_unknown
                 .get_or_insert(super::unknown_outcome::UnknownOutcomeSource {
                     request: delivery.attempt.request,
                     status,
+                    journal: false,
+                    cause,
+                    projected: false,
                 });
         }
+    }
+
+    /// Retain a released mutation's complete reply status for telemetry only.
+    pub(super) fn note_response_status(&mut self, delivery: &Delivery, status: u16) {
+        if delivery.context.operation() == Operation::Mutation
+            && let Ok(owner) = self.command_mut(&delivery.context)
+            && let Some(writes) = owner.writes.as_mut()
+        {
+            writes.note_status(delivery.attempt.request, status);
+        }
+    }
+
+    pub(super) fn owns_command(&self, command: CommandId) -> bool {
+        self.commands.contains_key(&command)
     }
 
     pub(super) fn engine_unknown(
@@ -654,6 +760,9 @@ impl ContextRegistry {
         );
         let deadline = until.unwrap_or(now + f64::from(policy.timeout_ms));
         let deadline = parent.map_or(deadline, |parent| parent.deadline().min(deadline));
+        let deadline = self
+            .independent_deadline(owner)
+            .map_or(deadline, |bound| deadline.min(bound));
         if let Owner::Command { id, .. } = owner
             && let Some(root) = self.commands.get(&id).and_then(|owner| match &owner.phase {
                 CommandPhase::Context {
@@ -712,6 +821,8 @@ impl ContextRegistry {
                     owner.credentialed |= context.credential().is_some();
                 })
                 .or_insert(CommandOwner {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    budget_read_only: self.budget_read_only_dispatch,
                     request_class: context.request_class(),
                     generation,
                     phase: CommandPhase::Context {
@@ -723,6 +834,7 @@ impl ContextRegistry {
                     last_deadline,
                     writes: None,
                     engine_unknown: None,
+                    independent: None,
                     mutation_declared: context.operation() == Operation::Mutation,
                     pending: 0,
                     deliveries: 0,
@@ -735,6 +847,8 @@ impl ContextRegistry {
                     credentialed: context.credential().is_some(),
                     inherited_uncertain: false,
                 });
+            #[cfg(not(target_arch = "wasm32"))]
+            self.bind_authority(id, generation);
         }
         self.contexts.insert(identity, context.clone());
         Ok(context)
@@ -897,8 +1011,141 @@ impl ContextRegistry {
     /// physical send only. Delivery, streaming and write facts of an attempt
     /// sent earlier use plain `validate`, so its outcome stays recordable.
     pub(super) fn validate_send(&self, context: &Context, now: f64) -> Result<(), Error> {
+        self.validate_send_guarded(context, now).map(|_| ())
+    }
+
+    /// `validate_send`, keeping the host's authority guards (TEAL-872): the caller holds them
+    /// across the commitment it checks for, so no revocation lands between check and use.
+    pub(super) fn validate_send_guarded(
+        &self,
+        context: &Context,
+        now: f64,
+    ) -> Result<SendGuards, Error> {
         self.validate(context, now)?;
-        self.egress_live(context)
+        self.validate_independent_deadline(context.owner(), now)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let guards = self.authorize(context.owner())?;
+        #[cfg(target_arch = "wasm32")]
+        let guards = ();
+        self.egress_live(context)?;
+        Ok(guards)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_authority(
+        &mut self,
+        command: CommandId,
+        authority: super::CommandAuthority,
+        now: f64,
+    ) -> bool {
+        if self.authorities.contains_key(&command) || self.command_live(command, now) {
+            return false;
+        }
+        self.authorities.insert(
+            command,
+            BoundAuthority {
+                authority,
+                generation: None,
+            },
+        );
+        true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn clear_authority(&mut self, command: CommandId) {
+        self.authorities.remove(&command);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn clear_authorities(&mut self) {
+        self.authorities.clear();
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
+    pub(super) fn has_authority(&self, command: CommandId) -> bool {
+        self.authorities.contains_key(&command)
+    }
+
+    /// `command`'s authority, bound to the entry `generation` its handling created, or rebound
+    /// to it when the entry it was bound to was pruned: an expired entry's command is still the
+    /// host's same pending command, and still fenced by it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn bind_authority(&mut self, command: CommandId, generation: u64) {
+        let commands = &self.commands;
+        if let Some(bound) = self.authorities.get_mut(&command)
+            && bound.generation.is_none_or(|old| {
+                commands
+                    .get(&command)
+                    .is_none_or(|live| live.generation != old)
+            })
+        {
+            bound.generation = Some(generation);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn holds_bound_authority(&self, _: CommandId) -> bool {
+        false
+    }
+
+    /// Whether `command`'s authority is bound to an entry already: a fresh command under that id
+    /// would take over the authority of one its host has not cleared (a pruned entry keeps it).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn holds_bound_authority(&self, command: CommandId) -> bool {
+        self.authorities
+            .get(&command)
+            .is_some_and(|bound| bound.generation.is_some())
+    }
+
+    /// Drops `command`'s authority if it is bound to the entry `generation` that retired or was
+    /// replaced by a new command under the same id. Only that command's: another command's
+    /// pruned entry keeps its own (see `bind_authority`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn retire_authority(&mut self, command: CommandId, generation: u64) {
+        if self
+            .authorities
+            .get(&command)
+            .is_some_and(|bound| bound.generation == Some(generation))
+        {
+            self.authorities.remove(&command);
+        }
+    }
+
+    /// The authority a command joining an execution keeps there until it retires.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn command_authority(&self, command: CommandId) -> Option<super::CommandAuthority> {
+        self.authorities
+            .get(&command)
+            .map(|bound| bound.authority.clone())
+    }
+
+    /// One guard of the host's send authority for `owner`: its command's, or for a physical
+    /// execution every constituent command's, since each one's write rides in the shared request.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn authorize(&self, owner: Owner) -> Result<SendGuards, Error> {
+        let mut guards = Vec::new();
+        let mut take = |authority: &super::CommandAuthority| {
+            authority()
+                .map(|guard| guards.push(guard))
+                .ok_or(Error::Revoked)
+        };
+        match owner {
+            Owner::Command { id, generation } => {
+                if let Some(bound) = self.authorities.get(&id) {
+                    if bound.generation.is_some_and(|bound| bound != generation) {
+                        return Err(Error::Revoked);
+                    }
+                    take(&bound.authority)?;
+                }
+            }
+            Owner::Execution { .. } => {
+                for authority in self.execution_authorities(owner) {
+                    take(&authority)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(guards)
     }
 
     /// The session-egress retirement fence alone.
@@ -945,6 +1192,16 @@ impl ContextRegistry {
             Owner::Repair { generation } => self.repairs.get(&generation),
             _ => None,
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn write_owned(&self, owner: Owner) -> bool {
+        self.owner_entry(owner).is_some_and(|owner| {
+            !owner.budget_read_only
+                && owner
+                    .intent
+                    .is_some_and(|intent| intent != crate::classify::Intent::Read)
+        })
     }
 
     fn owner_entry_mut(&mut self, owner: Owner) -> Option<&mut CommandOwner> {
@@ -1018,6 +1275,7 @@ impl ContextRegistry {
         {
             return self.execution_leg_issued(context);
         }
+        self.validate_independent_credit(context, now)?;
         let owner = self.command_mut(context)?;
         let pending = owner.pending.checked_add(1).ok_or(Error::Capacity)?;
         if context.operation() == Operation::Mutation {
@@ -1049,6 +1307,7 @@ impl ContextRegistry {
             }
         }
         owner.pending = pending;
+        self.spend_independent(context);
         Ok(())
     }
 
@@ -1169,6 +1428,25 @@ impl ContextRegistry {
         if context.operation() == Operation::Mutation {
             self.sessions.released(context, request);
         }
+    }
+
+    /// Undo a release the host proved never left it. An error leaves the release standing.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn withdraw_release(
+        &mut self,
+        context: &Context,
+        request: RequestId,
+    ) -> Result<(), Error> {
+        if matches!(context.owner(), Owner::Session { .. }) {
+            return self.sessions.withdraw_release(context, request);
+        }
+        self.command_mut(context)?
+            .writes
+            .as_mut()
+            .ok_or(Error::State)?
+            .withdraw_release(request)?;
+        self.execution_leg_withdrawn(context);
+        Ok(())
     }
 
     pub(super) fn result(&mut self, delivery: &Delivery, result: WriteResult) -> Result<(), Error> {
@@ -1399,6 +1677,16 @@ impl ContextRegistry {
         {
             return Seal::Stale;
         }
+        // Native cleanup leases own timing and retirement, not a second journal.
+        // Their existing native projection remains the completion evidence.
+        if self.commands.get(&command).is_some_and(|owner| {
+            owner
+                .independent
+                .as_ref()
+                .is_some_and(|plan| plan.native_requests.is_some())
+        }) {
+            return Seal::Legacy(error);
+        }
         let (declared, inherited) = self.commands.get(&command).map_or((false, false), |owner| {
             (owner.mutation_declared, owner.inherited_uncertain)
         });
@@ -1416,10 +1704,23 @@ impl ContextRegistry {
         if error.is_none() && writes.succeed().is_ok() {
             return Seal::Success;
         }
+        let venue_unknown = error
+            .as_ref()
+            .is_some_and(|error| error.outcome == Some(crate::Outcome::Unknown));
         let error = error
             .unwrap_or_else(|| VenueError::new("Command writes are not all confirmed accepted"));
         match writes.fail(error) {
-            Ok(error) => Seal::Failure(error, writes.reports().map(str::to_owned).collect()),
+            Ok(error) => {
+                if let Some(owner) = self.commands.get_mut(&command) {
+                    super::unknown_outcome::UnknownOutcomeSource::retain_journal(
+                        &mut owner.engine_unknown,
+                        &writes,
+                        &error,
+                        venue_unknown,
+                    );
+                }
+                Seal::Failure(error, writes.reports().map(str::to_owned).collect())
+            }
             Err(_) => Seal::Stale,
         }
     }
@@ -1554,6 +1855,23 @@ impl ContextRegistry {
         *tracked = true;
     }
 
+    /// Engine-owned interruption of an extra cancel, outside any venue callback.
+    pub(super) fn cancel_authority(&self, command: CommandId) -> Option<CancelAuthority> {
+        let owner = self.commands.get(&command)?;
+        match &owner.phase {
+            CommandPhase::Context { root, .. } => Some(CancelAuthority::Context(root.clone())),
+            #[cfg(feature = "http-plans")]
+            CommandPhase::Preflight(_) => Some(CancelAuthority::Preflight(Preflight::new(
+                &self.issuer,
+                command,
+                owner.generation,
+            ))),
+            #[cfg(feature = "http-plans")]
+            CommandPhase::Planned(state) => Some(CancelAuthority::Plan(state.handle())),
+            _ => None,
+        }
+    }
+
     /// Mark this exact tracked root expired; `false` when it is already gone.
     pub(super) fn expire_read_root(&mut self, command: CommandId, generation: u64) -> bool {
         let Some(owner) = self.commands.get_mut(&command) else {
@@ -1635,7 +1953,10 @@ impl ContextRegistry {
             }
         }
         self.forget_observer(command);
-        if let Some(owner) = self.commands.remove(&command) {
+        let removed = self.commands.remove(&command);
+        if let Some(owner) = removed {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.retire_authority(command, owner.generation);
             let retired = Owner::Command {
                 id: command,
                 generation: owner.generation,
@@ -2077,15 +2398,48 @@ impl<P> Cx<'_, P> {
     }
 
     /// Record a strictly executed placement ACK whose protocol returns native IDs
-    /// later. Missing/expired proof remains Unknown; this never supplies a fake ID.
+    /// later, or an amend ACK whose effect a later read proves (AGT-77).
+    /// Missing/expired proof remains Unknown; this never supplies a fake ID.
     /// The codec must validate the execution envelope before calling this method.
     pub fn http_pending_placement(
         &mut self,
         context: &Context,
     ) -> Result<crate::request_context::PendingPlacement, Error> {
+        let attempt = self.pending_write(
+            context,
+            &[
+                crate::classify::Intent::Place,
+                crate::classify::Intent::Amend,
+            ],
+        )?;
+        Ok(crate::request_context::PendingPlacement {
+            context: context.clone(),
+            attempt,
+        })
+    }
+
+    /// Record a strictly executed cancellation ACK that does not prove the
+    /// cancel itself; only a later authoritative read confirms it (TEAL-919).
+    /// Unconfirmed, it stays Unknown. The codec validates the envelope first.
+    pub fn http_pending_cancel(
+        &mut self,
+        context: &Context,
+    ) -> Result<crate::request_context::PendingCancel, Error> {
+        let attempt = self.pending_write(context, &[crate::classify::Intent::Cancel])?;
+        Ok(crate::request_context::PendingCancel {
+            context: context.clone(),
+            attempt,
+        })
+    }
+
+    fn pending_write(
+        &mut self,
+        context: &Context,
+        allowed: &[crate::classify::Intent],
+    ) -> Result<RequestId, Error> {
         let core = self.core();
         let delivery = core.current_write_delivery(context)?;
-        if core.write_intent(context)? != crate::classify::Intent::Place {
+        if !allowed.contains(&core.write_intent(context)?) {
             return Err(Error::Invalid);
         }
         let request = delivery.attempt.request;
@@ -2097,10 +2451,26 @@ impl<P> Cx<'_, P> {
             .as_mut()
             .ok_or(Error::State)?
             .pending_placement(request)?;
-        Ok(crate::request_context::PendingPlacement {
-            context: context.clone(),
-            attempt: request,
-        })
+        Ok(request)
+    }
+
+    /// Confirm only this engine's still-live cancellation receipt after the
+    /// codec proves, from an authoritative read, that the exact order was cancelled.
+    pub fn confirm_pending_cancel(
+        &mut self,
+        receipt: crate::request_context::PendingCancel,
+    ) -> Result<(), Error> {
+        let registry = &mut self.io.core.request_contexts;
+        if registry.latest_write(&receipt.context)? != Some(receipt.attempt) {
+            return Err(Error::Revoked);
+        }
+        registry
+            .owner_entry_mut(receipt.context.owner())
+            .ok_or(Error::Revoked)?
+            .writes
+            .as_mut()
+            .ok_or(Error::State)?
+            .confirm_cancel(receipt.attempt)
     }
 
     /// Resolve only this engine's still-live receipt after the codec validates
@@ -4183,6 +4553,147 @@ mod write_tests {
                 .unwrap_err(),
             Error::State
         );
+    }
+
+    #[test]
+    fn an_acknowledged_amend_can_wait_for_proof_but_a_cancel_cannot() {
+        use crate::classify::Intent;
+        let released = |intent: Intent| {
+            let mut io = super::super::Io::<()>::default();
+            io.core.request_contexts.dispatch = Some((7, intent));
+            let context = io
+                .core
+                .request_contexts
+                .issue(1, Scope::Command(7), policy(), 0.)
+                .unwrap();
+            io.core.request_contexts.dispatch = None;
+            let _ = io
+                .core
+                .request_contexts
+                .register_attempt(&context, RequestId(11), 0.);
+            *io.core
+                .request_contexts
+                .release_flag(&context, RequestId(11))
+                .unwrap()
+                .unwrap() = true;
+            io.core.http_delivery = Some(delivery(&context, 11));
+            io.core.http_write_reply = Some((200, String::new()));
+            (io, context)
+        };
+        let (mut io, context) = released(Intent::Cancel);
+        let mut store = Store::default();
+        let mut cx = Cx {
+            now: 1.,
+            store: &mut store,
+            io: &mut io,
+        };
+        assert!(matches!(
+            cx.http_pending_placement(&context),
+            Err(Error::Invalid)
+        ));
+
+        // AGT-77: an amend ACK whose tx later fails is a definite refusal.
+        let (mut io, context) = released(Intent::Amend);
+        let mut store = Store::default();
+        let mut cx = Cx {
+            now: 1.,
+            store: &mut store,
+            io: &mut io,
+        };
+        let Ok(receipt) = cx.http_pending_placement(&context) else {
+            panic!("an amend ACK can wait for proof");
+        };
+        let refusal = VenueError::new("not changed")
+            .kind(crate::ErrorKind::Rejected)
+            .outcome(Outcome::Rejected);
+        cx.reject_pending_placement(receipt, refusal).unwrap();
+        let Seal::Failure(error, _) = cx.io.core.request_contexts.seal(
+            7,
+            Some(&delivery(&context, 11)),
+            Some(&context),
+            Some(VenueError::new("fallback")),
+        ) else {
+            panic!("a refused amend cannot seal success");
+        };
+        assert_eq!(error.outcome, Some(Outcome::Rejected));
+    }
+
+    #[test]
+    fn only_a_cancel_ack_can_wait_for_cancel_proof() {
+        use crate::classify::Intent;
+        let released = |intent: Intent| {
+            let mut io = super::super::Io::<()>::default();
+            io.core.request_contexts.dispatch = Some((7, intent));
+            let context = io
+                .core
+                .request_contexts
+                .issue(1, Scope::Command(7), policy(), 0.)
+                .unwrap();
+            io.core.request_contexts.dispatch = None;
+            let _ = io
+                .core
+                .request_contexts
+                .register_attempt(&context, RequestId(11), 0.);
+            *io.core
+                .request_contexts
+                .release_flag(&context, RequestId(11))
+                .unwrap()
+                .unwrap() = true;
+            io.core.http_delivery = Some(delivery(&context, 11));
+            io.core.http_write_reply = Some((200, String::new()));
+            (io, context)
+        };
+        for intent in [Intent::Place, Intent::Amend] {
+            let (mut io, context) = released(intent);
+            let mut store = Store::default();
+            let mut cx = Cx {
+                now: 1.,
+                store: &mut store,
+                io: &mut io,
+            };
+            assert!(matches!(
+                cx.http_pending_cancel(&context),
+                Err(Error::Invalid)
+            ));
+        }
+
+        // TEAL-919: an unconfirmed cancel ACK stays Unknown.
+        let (mut io, context) = released(Intent::Cancel);
+        let mut store = Store::default();
+        let mut cx = Cx {
+            now: 1.,
+            store: &mut store,
+            io: &mut io,
+        };
+        cx.http_pending_cancel(&context).unwrap();
+        let Seal::Failure(error, _) = cx.io.core.request_contexts.seal(
+            7,
+            Some(&delivery(&context, 11)),
+            Some(&context),
+            Some(VenueError::new("unconfirmed")),
+        ) else {
+            panic!("an unconfirmed cancel cannot seal success");
+        };
+        assert_eq!(error.outcome, Some(Outcome::Unknown));
+
+        let (mut io, context) = released(Intent::Cancel);
+        let mut store = Store::default();
+        let mut cx = Cx {
+            now: 1.,
+            store: &mut store,
+            io: &mut io,
+        };
+        let receipt = cx.http_pending_cancel(&context).unwrap();
+        cx.confirm_pending_cancel(receipt).unwrap();
+        assert!(matches!(
+            cx.io.core.request_contexts.seal(
+                7,
+                Some(&delivery(&context, 11)),
+                Some(&context),
+                None,
+            ),
+            Seal::Success
+        ));
     }
 
     #[test]

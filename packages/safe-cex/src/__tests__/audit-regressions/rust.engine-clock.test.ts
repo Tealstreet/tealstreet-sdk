@@ -334,6 +334,25 @@ it('restores the synchronized production clock after an explicit host override',
   expect(f.seen).toContainEqual(['start', EPOCH]);
 });
 
+it('logs a refused host clock sync instead of throwing out of the shared clock listeners', async () => {
+  // TEALSTREET-NEXT-DYX: a throw here skipped every later account's listener and
+  // surfaced as an unhandled rejection.
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(EPOCH);
+  setRustEngineTransport();
+  const f = fixture('binance', () => EPOCH);
+  await f.exchange.start();
+  f.engine.syncHostTime = () => false;
+  const later = vi.fn();
+  const stop = virtualClock.subscribeToTimeSync(later);
+  const logs: string[] = [];
+  f.exchange.emitter.on('log', (message: string) => logs.push(message));
+  expect(() => virtualClock.syncFromServerTime(EPOCH + 5_000)).not.toThrow();
+  stop();
+  expect(later).toHaveBeenCalledOnce();
+  expect(logs).toContainEqual(expect.stringContaining('Host clock sync was not applied: Engine refused host protocol time'));
+});
+
 it.each([
   { jump: 600_000, worker: false },
   { jump: -600_000, worker: false },
@@ -410,7 +429,9 @@ it.each([
   { jump: 600_000, worker: true },
   { jump: -600_000, worker: true },
 ])('recovers a second $jump ms wall step at the cooldown boundary (worker=$worker)', async ({ jump, worker }) => {
-  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  // The engine's store-flush intervals read the transport clock. Left real, one can
+  // fire inside an async tick's native yield and resync before the boundary tick.
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
   vi.setSystemTime(EPOCH - 600_000);
   const source = vi.fn(async () => EPOCH + monotonic);
   virtualClock.setServerTimeSource(source);
@@ -429,7 +450,9 @@ it.each([
     if (JSON.parse(json).command !== undefined) signingTimes.push(protocolUtc + now - protocolRaw);
     return command(json, now);
   };
-  await f.exchange.start();
+  const started = f.exchange.start();
+  await vi.advanceTimersByTimeAsync(250); // Startup completes on the first store flush.
+  await started;
   const transport: Transport = (f.exchange as any).host.transport;
   if (worker) vi.stubGlobal('window', undefined);
 
@@ -454,11 +477,9 @@ it.each([
   monotonic = 15_000;
   await vi.advanceTimersByTimeAsync(1);
   expect(source).toHaveBeenCalledTimes(3);
-  // Fake Date can advance one timer tick after the async server sample.
-  const syncedTime = virtualClock.getCurrentTimeMs();
-  expect(Math.abs(syncedTime - (EPOCH + monotonic))).toBeLessThanOrEqual(1);
+  expect(virtualClock.getCurrentTimeMs()).toBe(EPOCH + monotonic);
   await f.exchange.setLeverage('BTCUSDT', 2);
-  expect(signingTimes.at(-1)).toBe(syncedTime);
+  expect(signingTimes.at(-1)).toBe(EPOCH + monotonic);
   expect(transport.now()).toBe(EPOCH + monotonic);
 });
 

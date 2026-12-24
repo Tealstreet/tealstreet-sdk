@@ -1,10 +1,11 @@
+// Rule 5: update display pins only; typed refusal, ownership and no-send assertions stay intact.
 import type { SignRequest, WasmEngineLike } from '@tealstreet/safe-cex-wasm/host';
 import type { ExchangeName, ExchangeOptions, PayloadSigner, RemoteSigner } from '../../types';
 
 import { expect, it, vi } from 'vitest';
 
 import { exchangeMetadata } from '../../exchangeMetadata';
-import { BETA_VENUES } from '../../exchanges/rust/betaVenues';
+import { assertBetaAccount, BETA_VENUES, remoteSignerPending } from '../../exchanges/rust/betaVenues';
 import { deriveRemoteSigningPolicy } from '../../exchanges/rust/construction';
 import rules from '../../exchanges/rust/construction-rules.json';
 import { DelegatedSignerSetup } from '../../exchanges/rust/delegatedSignerSetup';
@@ -69,7 +70,7 @@ it('private AsterDEX V3 PayloadSigner with a wallet key retains its typed custod
     expect.objectContaining({
       kind: 'unsupported',
       outcome: 'notSent',
-      message: 'AsterDEX V3 requires RemoteSigner API-wallet custody; PayloadSigner supports V1 HMAC only',
+      message: 'This signing connection supports AsterDEX V1 but not V3 account keys',
     }),
   );
   expect(payloadSigner).not.toHaveBeenCalled();
@@ -269,19 +270,22 @@ const privateRefusal = ({ name, version }: VenueCase, kind: 'remote' | 'payload'
   const policy = deriveRemoteSigningPolicy(name);
   if (policy?.enabled !== true)
     return kind === 'remote'
-      ? `${exchangeMetadata[name].prettyName} isn't available on the Hosted Server yet; turn Hosted Server off to trade it with your API key in this browser`
-      : `${exchangeMetadata[name].prettyName} delegated signing is unsupported in this build`;
+      ? `${exchangeMetadata[name].prettyName} isn’t available for server trading yet. Use browser trading for this exchange.`
+      : `Server trading for ${exchangeMetadata[name].prettyName} isn’t available in this version`;
+  // Derive enables server signing, but its TS remote-signer adapter cannot sign yet, so
+  // admission refuses a private RemoteSigner (TEAL-492; betaVenues.ts REMOTE_SIGNER_PENDING).
+  if (kind === 'remote' && remoteSignerPending(name))
+    return `${exchangeMetadata[name].prettyName} isn’t available for server trading yet. Use browser trading for this exchange.`;
   if (kind === 'remote') return undefined;
   if (name === 'asterdex' && version === 'v3')
-    return 'AsterDEX V3 requires RemoteSigner API-wallet custody; PayloadSigner supports V1 HMAC only';
+    return 'This signing connection supports AsterDEX V1 but not V3 account keys';
   if (policy.payloadSupported === true) return undefined;
-  if (name === 'apexomni') return 'ApeX Omni requires RemoteSigner HMAC and zkLink contract custody';
-  if (name === 'kraken')
-    return 'Kraken Futures requires RemoteSigner SHA256/HMAC-SHA512 custody; PayloadSigner is unsupported';
+  if (name === 'apexomni') return 'This signing connection doesn’t support ApeX Omni’s account keys';
+  if (name === 'kraken') return 'This signing connection doesn’t support Kraken Futures account keys';
   if (name === 'grvt') return 'GRVT PayloadSigner is unsupported';
   if (name === 'kucoin' || name === 'kucoinspot')
-    return 'KuCoin requires RemoteSigner batch custody for request, passphrase and optional broker MACs';
-  if (name === 'backpack') return 'Backpack requires RemoteSigner Ed25519 custody';
+    return 'This signing connection doesn’t support KuCoin’s key and passphrase checks';
+  if (name === 'backpack') return 'This signing connection doesn’t support Backpack account keys';
   return 'This Rust account has no REST-only PayloadSigner lifecycle';
 };
 
@@ -411,6 +415,7 @@ it('enumerates every declared venue outside the beta roster', () => {
   // restored by #3502; #3317 dropped a live venue without a product decision.
   expect(venues).toContain('bitrue');
   // restored by #3502; #3317 dropped a live venue without a product decision.
+  // derive left this list when it joined the beta roster (TEAL-229).
   expect(outsideBeta.sort()).toEqual(['bingxspot', 'polymarket', 'txflow', 'weex']);
   expect(rules.venues.hyperliquidspot).toMatchObject({ canSign: [['secret', 'remoteSigner']] });
   expect(rules.venues.hyperliquidspot).not.toHaveProperty('privateEligible');
@@ -678,7 +683,9 @@ it('covers every disabled-delegation beta venue', () => {
   expect(venues).toContain('asterdex');
   expect(venues).toContain('mexc');
   expect(disabledDelegation.map(({ label }) => label).sort()).toEqual(
-    ['kodiakfi', 'krakenspot', 'mode', 'what', 'woofi'].sort(),
+    // derive left when its hosted statement signing enabled remote signing (TEAL-229).
+    // paper is LOCAL only: its construction rule declares no remote signing (TEAL-590).
+    ['kodiakfi', 'krakenspot', 'mode', 'paper', 'what', 'woofi'].sort(),
   );
 });
 
@@ -732,7 +739,7 @@ it('keeps the review controls for configured callbacks', () => {
     expect.objectContaining({
       kind: 'unsupported',
       outcome: 'notSent',
-      message: `${exchangeMetadata.krakenspot.prettyName} isn't available on the Hosted Server yet; turn Hosted Server off to trade it with your API key in this browser`,
+      message: `${exchangeMetadata.krakenspot.prettyName} isn’t available for server trading yet. Use browser trading for this exchange.`,
     }),
   );
   const privateKraken = new RustEngineExchange(
@@ -902,4 +909,20 @@ it.each<ExchangeName>(['apexomni'])('%s disposed public-only setup cannot constr
     setup.construct(Engine as unknown as new (venue: string, json: string) => WasmEngineLike, name, '{}'),
   ).toThrow('disposed');
   expect(Engine).not.toHaveBeenCalled();
+});
+
+it('refuses a private Derive RemoteSigner until its adapter can sign (TEAL-492)', () => {
+  const { remoteSigner } = unusedSigners();
+  const keyed: Partial<ExchangeOptions> = {
+    applicationId: '0x2222222222222222222222222222222222222222',
+    key: '0x1111111111111111111111111111111111111111',
+    secret: '',
+    remoteSigner,
+  };
+  expect(() => assertBetaAccount('derive', keyed)).toThrow(
+    `${exchangeMetadata.derive.prettyName} isn’t available for server trading yet. Use browser trading for this exchange.`,
+  );
+  // An unused callback on a public account is not custody, so it stays admitted.
+  expect(() => assertBetaAccount('derive', { ...keyed, publicDataOnly: true })).not.toThrow();
+  expect(remoteSigner.sign).not.toHaveBeenCalled();
 });

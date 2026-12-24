@@ -1,4 +1,5 @@
 //! Borrowed BloFin payloads; unknown fields never enter the store.
+use crate::trading::{http_failure_text, venue_reason};
 use serde::{Deserialize, Deserializer};
 use std::borrow::Cow;
 pub type Str<'a> = Cow<'a, str>;
@@ -123,16 +124,45 @@ pub struct Envelope<'a> {
     #[serde(borrow, default)]
     pub msg: Str<'a>,
 }
+/// BloFin's pre-processing refusal of an `ACCESS-TIMESTAMP` more than 60 s
+/// behind its clock: a request held after signing, such as across device sleep.
+pub const STALE_TIMESTAMP_CODE: &str = "152405";
+const STALE_TIMESTAMP_TEXT: &str = "BloFin refused a request that arrived more than 60 seconds after it was signed (152405). If this keeps happening, check that your device clock is set automatically.";
+
+/// The typed refusal for a 152405 body; nothing was processed.
+pub fn stale_timestamp(body: &str) -> Option<safe_cex_engine::VenueError> {
+    let envelope = serde_json::from_str::<Envelope<'_>>(body).ok()?;
+    (envelope.code == STALE_TIMESTAMP_CODE).then(|| {
+        let error = safe_cex_engine::VenueError::new(STALE_TIMESTAMP_TEXT)
+            .kind(safe_cex_engine::ErrorKind::Rejected)
+            .venue_code(STALE_TIMESTAMP_CODE);
+        if envelope.msg.is_empty() {
+            error
+        } else {
+            error.venue_message(envelope.msg.as_ref())
+        }
+    })
+}
+
 pub fn check(response: &safe_cex_engine::Response<'_>) -> Result<(), String> {
     if !(200..300).contains(&response.status) {
-        return Err(format!(
-            "BloFin HTTP {}: {}",
-            response.status, response.body
-        ));
+        let envelope = serde_json::from_str::<Envelope<'_>>(response.body).ok();
+        let detail = envelope
+            .as_ref()
+            .filter(|envelope| envelope.code != "0" && !envelope.code.is_empty())
+            .map(|envelope| (&*envelope.code, &*envelope.msg));
+        return Err(http_failure_text(response.status, detail, response.body));
     }
     let envelope: Envelope<'_> = serde_json::from_str(response.body).map_err(|e| e.to_string())?;
+    if envelope.code == STALE_TIMESTAMP_CODE {
+        return Err(STALE_TIMESTAMP_TEXT.into());
+    }
     if envelope.code != "0" {
-        return Err(format!("BloFin {}: {}", envelope.code, envelope.msg));
+        return Err(format!(
+            "BloFin {}: {}",
+            envelope.code,
+            venue_reason(&envelope.msg, &envelope.code)
+        ));
     }
     Ok(())
 }
@@ -241,6 +271,9 @@ pub struct OrderRow<'a> {
     pub order_type: Str<'a>,
     #[serde(borrow, default)]
     pub state: Str<'a>,
+    /// `user_canceled` for a user's cancel (BloFin documents no other values).
+    #[serde(borrow, default, deserialize_with = "nullable_text")]
+    pub cancel_source: Str<'a>,
     #[serde(borrow, default)]
     pub side: Str<'a>,
     #[serde(borrow, default)]
@@ -293,7 +326,7 @@ pub struct PositionRow<'a> {
     pub margin_mode: Str<'a>,
     #[serde(borrow, default, deserialize_with = "nullable_text")]
     pub liquidation_price: Str<'a>,
-    #[serde(default)]
+    #[serde(deserialize_with = "position_size")]
     pub positions: Number,
     #[serde(default)]
     pub average_price: Number,
@@ -305,6 +338,10 @@ pub struct PositionRow<'a> {
     pub leverage: Number,
     #[serde(default)]
     pub maintenance_margin: Number,
+}
+
+fn position_size<'de, D: Deserializer<'de>>(d: D) -> Result<Number, D::Error> {
+    safe_cex_engine::de::number(d).map(Number)
 }
 
 #[derive(Deserialize, Default)]

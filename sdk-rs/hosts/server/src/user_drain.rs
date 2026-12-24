@@ -1,6 +1,6 @@
 //! Per-user admission fences. Actor dispatch and the release proof share this lock.
 use crate::{accounts::Account, algos::Running};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,12 +17,18 @@ pub const MAX_CAP_MS: u64 = 86_400_000;
 pub fn starts_job(op: &str) -> bool {
     matches!(
         op,
-        "chaser:start" | "twap:start" | "twap:resume" | "twap:state" | "exec"
+        "chaser:start"
+            | "chaser:amend"
+            | "twap:start"
+            | "twap:amend"
+            | "twap:resume"
+            | "twap:state"
+            | "exec"
     )
 }
 
 pub fn refusal() -> Value {
-    json!({"name":"ServerDraining", "kind":"venueUnavailable", "message":"The server is draining; new algo jobs are not accepted", "outcome":"notSent"})
+    json!({"name":"ServerDraining", "kind":"venueUnavailable", "message":"The server is preparing to restart and isn’t starting new automated orders", "outcome":"notSent"})
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -47,10 +53,35 @@ struct Drain {
     ready: bool,
     forcing: bool,
     forced: bool,
+    protect_residents: bool,
+    rebalance_intent: Option<RebalanceIntent>,
     idle: Option<IdleRelease>,
 }
 
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RebalanceAttempt {
+    pub boot_id: String,
+    pub start_token: String,
+    pub attempt_id: String,
+}
+
+#[derive(PartialEq, Eq)]
+struct RebalanceIntent {
+    attempt: RebalanceAttempt,
+    protect_residents: bool,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum IdleReleasePurpose {
+    #[default]
+    Recovery,
+    ReturnHome,
+}
+
 struct IdleRelease {
+    purpose: IdleReleasePurpose,
     request_id: String,
     checked_at: u64,
     expires_at: u64,
@@ -106,6 +137,7 @@ pub(crate) struct Activity {
     sockets: usize,
     tracked: Vec<Tracked>,
     spent_requests: VecDeque<SpentRequest>,
+    rebalance_start_token: Option<String>,
 }
 
 pub struct User {
@@ -175,6 +207,10 @@ impl User {
     fn snapshot(&self) -> Value {
         let mut state = self.state.lock().unwrap();
         expire_idle(&mut state);
+        Self::snapshot_state(&mut state)
+    }
+
+    fn snapshot_state(state: &mut Activity) -> Value {
         let mut jobs = Vec::new();
         let mut pending = 0;
         state
@@ -312,7 +348,11 @@ impl Users {
         {
             let mut state = entry.state.lock().unwrap();
             expire_idle(&mut state);
-            if state.drain.as_ref().is_some_and(|drain| drain.ready) {
+            if state
+                .drain
+                .as_ref()
+                .is_some_and(|drain| drain.ready || drain.protect_residents)
+            {
                 return Err(());
             }
             state.sockets += 1;
@@ -327,6 +367,17 @@ impl Users {
         request: &str,
         ttl: Duration,
     ) -> Result<Value, IdleReleaseError> {
+        self.idle_release_guarded(user, request, ttl, IdleReleasePurpose::Recovery, || false)
+    }
+
+    pub(crate) fn idle_release_guarded(
+        &self,
+        user: &str,
+        request: &str,
+        ttl: Duration,
+        purpose: IdleReleasePurpose,
+        has_retained_resident: impl FnOnce() -> bool,
+    ) -> Result<Value, IdleReleaseError> {
         let entry = self.get(user);
         let mut state = entry.state.lock().unwrap();
         expire_idle(&mut state);
@@ -334,13 +385,17 @@ impl Users {
         if let Some(drain) = &state.drain
             && let Some(idle) = &drain.idle
             && idle.request_id == request
+            && idle.purpose == purpose
         {
             return Ok(idle_proof(user, drain, idle));
         }
-        let reason = if state.spent_requests.iter().any(|spent| spent.id == request) {
+        let active_request = state.drain.as_ref().and_then(|drain| drain.idle.as_ref());
+        let reason = if active_request.is_some_and(|idle| idle.request_id == request)
+            || state.spent_requests.iter().any(|spent| spent.id == request)
+        {
             Some("request-spent")
         } else {
-            idle_refusal(&state)
+            idle_refusal(&state).or_else(|| has_retained_resident().then_some("delegated-resident"))
         };
         if let Some(reason) = reason {
             return Err(IdleReleaseError::Refused(
@@ -360,7 +415,10 @@ impl Users {
             ready: true,
             forcing: false,
             forced: false,
+            protect_residents: false,
+            rebalance_intent: None,
             idle: Some(IdleRelease {
+                purpose,
                 request_id: request.into(),
                 checked_at,
                 expires_at: checked_at
@@ -371,6 +429,7 @@ impl Users {
         };
         let proof = idle_proof(user, &drain, drain.idle.as_ref().unwrap());
         let id = drain.id.clone();
+        state.rebalance_start_token = None;
         state.drain = Some(drain);
         drop(state);
         let entry = Arc::downgrade(&entry);
@@ -387,13 +446,43 @@ impl Users {
     }
 
     pub fn start(&self, user: &str, cap_ms: u64) -> Value {
+        self.start_inner(user, cap_ms, None::<fn() -> bool>)
+            .expect("an unprotected operator drain cannot refuse a resident")
+    }
+
+    pub(crate) fn start_guarded(
+        &self,
+        user: &str,
+        cap_ms: u64,
+        has_retained_resident: impl FnOnce() -> bool,
+    ) -> Result<Value, &'static str> {
+        self.start_inner(user, cap_ms, Some(has_retained_resident))
+    }
+
+    fn start_inner(
+        &self,
+        user: &str,
+        cap_ms: u64,
+        has_retained_resident: Option<impl FnOnce() -> bool>,
+    ) -> Result<Value, &'static str> {
         let entry = self.get(user);
         {
             let mut state = entry.state.lock().unwrap();
             expire_idle(&mut state);
+            let protect_residents = has_retained_resident.is_some();
+            if let Some(has_retained_resident) = has_retained_resident {
+                if has_retained_resident() {
+                    return Err("delegated-resident");
+                }
+                // The socket reservation outlives close(), including retention publication.
+                if state.sockets > 0 {
+                    return Err("live-socket");
+                }
+            }
             // Explicit operator takeover retains the request history but never expires.
             retire_idle(&mut state);
-            state.drain.get_or_insert_with(|| Drain {
+            state.rebalance_start_token = None;
+            let drain = state.drain.get_or_insert_with(|| Drain {
                 id: crate::accounts::resume_id(),
                 started: Instant::now(),
                 cap_ms,
@@ -401,10 +490,70 @@ impl Users {
                 ready: false,
                 forcing: false,
                 forced: false,
+                protect_residents,
+                rebalance_intent: None,
+                idle: None,
+            });
+            drain.protect_residents |= protect_residents;
+        }
+        Ok(self.status(user))
+    }
+
+    pub(crate) fn start_rebalance(
+        &self,
+        user: &str,
+        cap_ms: u64,
+        protect_residents: bool,
+        attempt: RebalanceAttempt,
+        has_retained_resident: impl FnOnce() -> bool,
+    ) -> Result<Value, &'static str> {
+        let entry = self.get(user);
+        let mut state = entry.state.lock().unwrap();
+        expire_idle(&mut state);
+        let intent = RebalanceIntent {
+            attempt,
+            protect_residents,
+        };
+        if let Some(drain) = &state.drain {
+            let Some(original) = &drain.rebalance_intent else {
+                return Err("already-draining");
+            };
+            if original.attempt != intent.attempt {
+                return Err("already-draining");
+            }
+            if original != &intent || drain.cap_ms != cap_ms {
+                return Err("attempt-mismatch");
+            }
+        } else {
+            if state.rebalance_start_token.as_deref() != Some(intent.attempt.start_token.as_str()) {
+                return Err("stale-start-token");
+            }
+            // A delayed delivery must not create a latch after this refusal.
+            state.rebalance_start_token = None;
+            if protect_residents {
+                if has_retained_resident() {
+                    return Err("delegated-resident");
+                }
+                if state.sockets > 0 {
+                    return Err("live-socket");
+                }
+            }
+            state.drain = Some(Drain {
+                id: crate::accounts::resume_id(),
+                started: Instant::now(),
+                cap_ms,
+                capped: false,
+                ready: false,
+                forcing: false,
+                forced: false,
+                protect_residents,
+                rebalance_intent: Some(intent),
                 idle: None,
             });
         }
-        self.status(user)
+        let mut status = User::snapshot_state(&mut state);
+        status["userTag"] = crate::accounts::user_tag(user).into();
+        Ok(status)
     }
 
     pub fn status(&self, user: &str) -> Value {
@@ -502,22 +651,30 @@ impl Users {
         }
         let mut users = Vec::new();
         for (id, entry) in entries {
-            let summary = entry.snapshot();
-            if summary["liveSockets"] == 0
-                && summary["drainId"].is_null()
-                && !entry
-                    .state
-                    .lock()
-                    .unwrap()
-                    .tracked
-                    .iter()
-                    .any(|a| a.running.strong_count() > 0)
-            {
+            let mut state = entry.state.lock().unwrap();
+            expire_idle(&mut state);
+            let mut summary = User::snapshot_state(&mut state);
+            if state.sockets == 0 && state.drain.is_none() && state.tracked.is_empty() {
                 continue;
             }
-            users.push(json!({"userId":id,"userTag":crate::accounts::user_tag(&id),"liveSockets":summary["liveSockets"],
+            let user_tag = crate::accounts::user_tag(&id);
+            summary["userTag"] = user_tag.clone().into();
+            let token = if state.drain.is_none() {
+                Some(
+                    state
+                        .rebalance_start_token
+                        .get_or_insert_with(crate::accounts::resume_id)
+                        .clone(),
+                )
+            } else {
+                None
+            };
+            users.push(
+                json!({"userId":id,"userTag":user_tag,"liveSockets":summary["liveSockets"],
                 "hasRunningAlgo":summary["hasRunningAlgo"],"runningJobs":summary["runningJobs"],
-                "drain":if summary["drainId"].is_null() {Value::Null} else {self.status(&id)}}));
+                "rebalanceStartToken":token,
+                "drain":if state.drain.is_none() {Value::Null} else {summary}}),
+            );
         }
         users.sort_by(|a, b| {
             a["userTag"]
@@ -595,6 +752,7 @@ impl Drop for Socket {
 
 pub const FORCE_DEADLINE: Duration = Duration::from_secs(25);
 
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -694,6 +852,27 @@ mod tests {
         drop(live);
         drop(pending_socket);
         assert!(users.idle_release("pending-socket", REQUEST, TTL).is_ok());
+    }
+
+    #[tokio::test]
+    async fn protected_drain_closes_socket_admission_while_waiting_on_jobs() {
+        let users = Users::default();
+        let running = tracked(&users, "u");
+        running.refresh(&[], &[json!({"id":"active-job","status":"running"})], 0);
+        let socket = users.reserve_socket("u").unwrap();
+        assert_eq!(
+            users.start_guarded("u", DEFAULT_CAP_MS, || false),
+            Err("live-socket")
+        );
+        assert!(users.status("u")["drainId"].is_null());
+        drop(socket);
+
+        let drain = users.start_guarded("u", DEFAULT_CAP_MS, || false).unwrap();
+        assert_eq!(drain["released"], false);
+        assert_eq!(drain["hasRunningAlgo"], true);
+        assert!(users.reserve_socket("u").is_err());
+        assert!(users.cancel("u", drain["drainId"].as_str().unwrap()));
+        assert!(users.reserve_socket("u").is_ok());
     }
 
     #[tokio::test]
@@ -945,6 +1124,82 @@ mod tests {
             assert_eq!(placed.load(Ordering::Relaxed), 0);
             assert_eq!(registry.user_drains.status("u")["drainId"], proof["drainId"]);
         }).await;
+    }
+
+    #[tokio::test]
+    async fn a_typed_amendment_refused_while_draining_settles_not_sent() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for op in ["chaser:amend", "twap:amend"] {
+                    let registry = crate::accounts::tests::registry();
+                    let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
+                    let (account, placed) =
+                        crate::accounts::tests::held_load_account(link, Some(0.));
+                    crate::accounts::testing::register(&registry, &account);
+                    let (sent, _frames) = tokio::sync::mpsc::unbounded_channel();
+                    crate::accounts::tests::hold_live(
+                        &account,
+                        7,
+                        Arc::new(move |frame| sent.send(frame).is_ok()),
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    registry
+                        .user_drains
+                        .idle_release("u", REQUEST, TTL)
+                        .unwrap();
+                    let (out, mut receipts, _) = crate::out::Out::channel(4);
+                    let hex = format!("{:012x}", crate::accounts::now_ms());
+                    let intent = format!("{}-{}-7101-8101-010101010101", &hex[..8], &hex[8..]);
+                    let deadline = crate::order_actions::ActionDeadline::new(
+                        &intent,
+                        0.0,
+                        std::time::Instant::now(),
+                    )
+                    .unwrap();
+                    let receipt = crate::order_actions::NukeReceipt::new(
+                        out,
+                        "main".into(),
+                        json!(intent),
+                        1,
+                        deadline,
+                        None,
+                    )
+                    .with_kind("algo");
+                    account
+                        .algos
+                        .as_ref()
+                        .unwrap()
+                        .send(crate::algos::AlgoInput::Op {
+                            op: op.into(),
+                            data: r#"{"id":"job","update":{"maxAttempts":5}}"#.into(),
+                            origin: "test".into(),
+                            twap_owner: account.twap_owner.snapshot(),
+                            action: Some(Box::new(receipt)),
+                        })
+                        .unwrap();
+                    let frame: Value = tokio::time::timeout(Duration::from_secs(2), async {
+                        loop {
+                            let frame: Value =
+                                serde_json::from_str(&receipts.recv().await.unwrap()).unwrap();
+                            if frame["t"] == "order.actionOutcome" {
+                                break frame;
+                            }
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    assert_eq!(frame["d"]["outcome"], "refused", "{op}: {frame}");
+                    assert_eq!(frame["d"]["error"]["outcome"], "notSent", "{op}: {frame}");
+                    assert_eq!(
+                        frame["d"]["error"]["message"],
+                        crate::user_drain::refusal()["message"],
+                        "{op}: {frame}"
+                    );
+                    assert!(!account.running.any());
+                    assert_eq!(placed.load(Ordering::Relaxed), 0);
+                }
+            })
+            .await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -1227,7 +1482,9 @@ mod tests {
         assert!(users.get("u").admit().is_err());
         for op in [
             "chaser:start",
+            "chaser:amend",
             "twap:start",
+            "twap:amend",
             "twap:state",
             "twap:resume",
             "exec",
@@ -1390,5 +1647,293 @@ mod tests {
                 assert_eq!(placed.load(Ordering::Relaxed), 0);
             })
             .await;
+    }
+}
+
+#[cfg(test)]
+mod resident_movement_guard_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rebalance_start_protected_refusals_spend_the_token() {
+        for retained in [false, true] {
+            let users = Users::default();
+            let socket = users.reserve_socket("fixture").unwrap();
+            let list = users.list().unwrap();
+            let token = list["users"][0]["rebalanceStartToken"].as_str().unwrap();
+            let start = |has_retained| {
+                users.start_rebalance(
+                    "fixture",
+                    DEFAULT_CAP_MS,
+                    true,
+                    RebalanceAttempt {
+                        boot_id: "boot".into(),
+                        start_token: token.into(),
+                        attempt_id: "attempt".into(),
+                    },
+                    || has_retained,
+                )
+            };
+            let reason = if retained {
+                "delegated-resident"
+            } else {
+                "live-socket"
+            };
+            assert_eq!(start(retained), Err(reason));
+            let next = users.list().unwrap();
+            assert_ne!(next["users"][0]["rebalanceStartToken"], token);
+            drop(socket);
+            assert_eq!(start(false), Err("stale-start-token"));
+            assert!(users.status("fixture")["drainId"].is_null());
+        }
+    }
+
+    #[tokio::test]
+    async fn rebalance_start_replays_original_intent_after_legacy_protection() {
+        let users = Users::default();
+        let socket = users.reserve_socket("fixture").unwrap();
+        let list = users.list().unwrap();
+        let token = list["users"][0]["rebalanceStartToken"].as_str().unwrap();
+        drop(socket);
+        let start = |protect| {
+            users.start_rebalance(
+                "fixture",
+                DEFAULT_CAP_MS,
+                protect,
+                RebalanceAttempt {
+                    boot_id: "boot".into(),
+                    start_token: token.into(),
+                    attempt_id: "attempt".into(),
+                },
+                || false,
+            )
+        };
+        let id = start(false).unwrap()["drainId"].clone();
+        assert_eq!(
+            users
+                .start_guarded("fixture", DEFAULT_CAP_MS, || false)
+                .unwrap()["drainId"],
+            id
+        );
+        assert_eq!(start(false).unwrap()["drainId"], id);
+        assert_eq!(start(true), Err("attempt-mismatch"));
+    }
+
+    #[tokio::test]
+    async fn rebalance_start_refuses_foreign_and_idle_latches_after_inventory() {
+        for idle in [false, true] {
+            let users = Users::default();
+            let socket = users.reserve_socket("fixture").unwrap();
+            let list = users.list().unwrap();
+            let token = list["users"][0]["rebalanceStartToken"].as_str().unwrap();
+            drop(socket);
+            let foreign = if idle {
+                users
+                    .idle_release("fixture", "foreign", Duration::from_secs(20))
+                    .unwrap()
+            } else {
+                users.start("fixture", DEFAULT_CAP_MS)
+            };
+            let attempt = RebalanceAttempt {
+                boot_id: "boot".into(),
+                start_token: token.into(),
+                attempt_id: "attempt".into(),
+            };
+            assert_eq!(
+                users.start_rebalance("fixture", DEFAULT_CAP_MS, false, attempt, || false),
+                Err("already-draining")
+            );
+            assert_eq!(users.status("fixture")["drainId"], foreign["drainId"]);
+            if idle {
+                assert_eq!(
+                    users
+                        .idle_release("fixture", "foreign", Duration::from_secs(20))
+                        .unwrap(),
+                    foreign
+                );
+            }
+        }
+    }
+
+    fn inventory_token(users: &Users, user: &str) -> String {
+        let list = users.list().unwrap();
+        let row = list["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["userId"] == user)
+            .unwrap();
+        row["rebalanceStartToken"].as_str().unwrap().to_owned()
+    }
+
+    fn rebalance_attempt(token: &str) -> RebalanceAttempt {
+        RebalanceAttempt {
+            boot_id: "boot".into(),
+            start_token: token.into(),
+            attempt_id: "attempt".into(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_foreign_or_idle_latch_that_came_and_went_invalidates_an_earlier_inventory_token() {
+        let ttl = Duration::from_secs(20);
+        for foreign in ["operator", "idle-cancelled", "idle-expired"] {
+            let users = Users::default();
+            let socket = users.reserve_socket("fixture").unwrap();
+            let token = inventory_token(&users, "fixture");
+            drop(socket);
+            let drain = match foreign {
+                "operator" => users.start("fixture", DEFAULT_CAP_MS),
+                _ => users.idle_release("fixture", "foreign", ttl).unwrap(),
+            };
+            let latched = users.list().unwrap();
+            assert!(latched["users"][0]["rebalanceStartToken"].is_null());
+            assert_eq!(latched["users"][0]["drain"]["drainId"], drain["drainId"]);
+            if foreign == "idle-expired" {
+                tokio::time::advance(ttl).await;
+                tokio::task::yield_now().await;
+            } else {
+                assert!(users.cancel("fixture", drain["drainId"].as_str().unwrap()));
+            }
+            assert!(users.status("fixture")["drainId"].is_null());
+            assert_eq!(
+                users.start_rebalance(
+                    "fixture",
+                    DEFAULT_CAP_MS,
+                    false,
+                    rebalance_attempt(&token),
+                    || false
+                ),
+                Err("stale-start-token"),
+                "{foreign}"
+            );
+            assert!(users.status("fixture")["drainId"].is_null());
+            // An idle user with no socket is not in the inventory, so it gets no new token.
+            let _socket = users.reserve_socket("fixture").unwrap();
+            let fresh = inventory_token(&users, "fixture");
+            assert_ne!(fresh, token);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_protected_refusal_requires_a_fresh_token_for_a_later_start() {
+        for refusal in ["live-socket", "delegated-resident"] {
+            let users = Users::default();
+            let mut socket = Some(users.reserve_socket("fixture").unwrap());
+            let token = inventory_token(&users, "fixture");
+            let resident = refusal == "delegated-resident";
+            if resident {
+                socket = None;
+            }
+            let start = |token: &str, resident| {
+                users.start_rebalance(
+                    "fixture",
+                    DEFAULT_CAP_MS,
+                    true,
+                    rebalance_attempt(token),
+                    move || resident,
+                )
+            };
+            assert_eq!(start(&token, resident), Err(refusal));
+            assert!(users.status("fixture")["drainId"].is_null());
+            let socket = socket.unwrap_or_else(|| users.reserve_socket("fixture").unwrap());
+            let fresh = inventory_token(&users, "fixture");
+            assert_ne!(fresh, token);
+            drop(socket);
+            assert_eq!(start(&token, false), Err("stale-start-token"));
+            assert!(
+                start(&fresh, false).is_ok(),
+                "{refusal}: a fresh token succeeds once clear"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rebalance_start_replays_only_the_same_intent_and_cannot_recreate_after_cancel() {
+        let users = Users::default();
+        let socket = users.reserve_socket("fixture").unwrap();
+        let list = users.list().unwrap();
+        let token = list["users"][0]["rebalanceStartToken"].as_str().unwrap();
+        drop(socket);
+        let start = |id: &str, cap, protect| {
+            users.start_rebalance(
+                "fixture",
+                cap,
+                protect,
+                RebalanceAttempt {
+                    boot_id: "boot".into(),
+                    start_token: token.into(),
+                    attempt_id: id.into(),
+                },
+                || false,
+            )
+        };
+        let started = start("attempt", DEFAULT_CAP_MS, true).unwrap();
+        assert_eq!(
+            start("attempt", DEFAULT_CAP_MS, true).unwrap()["drainId"],
+            started["drainId"]
+        );
+        assert_eq!(
+            start("another-attempt", DEFAULT_CAP_MS, true),
+            Err("already-draining")
+        );
+        assert_eq!(
+            start("attempt", DEFAULT_CAP_MS, false),
+            Err("attempt-mismatch")
+        );
+        assert_eq!(
+            start("attempt", DEFAULT_CAP_MS + 1, true),
+            Err("attempt-mismatch")
+        );
+        assert!(users.cancel("fixture", started["drainId"].as_str().unwrap()));
+        assert_eq!(
+            start("attempt", DEFAULT_CAP_MS, true),
+            Err("stale-start-token")
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_release_proof_replays_only_for_its_original_purpose() {
+        let ttl = Duration::from_secs(20);
+        for purpose in [IdleReleasePurpose::Recovery, IdleReleasePurpose::ReturnHome] {
+            let users = Users::default();
+            let issue =
+                |purpose| users.idle_release_guarded("fixture", "request", ttl, purpose, || false);
+            let proof = issue(purpose).unwrap();
+            let other = match purpose {
+                IdleReleasePurpose::Recovery => IdleReleasePurpose::ReturnHome,
+                IdleReleasePurpose::ReturnHome => IdleReleasePurpose::Recovery,
+            };
+            assert!(matches!(issue(other), Err(IdleReleaseError::Refused(body))
+                if body["reason"] == "request-spent"));
+            assert_eq!(issue(purpose).unwrap(), proof);
+        }
+    }
+
+    #[tokio::test]
+    async fn resident_checks_hold_the_same_user_lock_as_socket_and_job_admission() {
+        let users = Users::default();
+        let entry = users.get("fixture");
+        let refusal = users.start_guarded("fixture", 1_000, || {
+            assert!(entry.state.try_lock().is_err());
+            true
+        });
+        assert_eq!(refusal, Err("delegated-resident"));
+        assert!(users.status("fixture")["drainId"].is_null());
+        let refusal = users.idle_release_guarded(
+            "fixture",
+            "request",
+            Duration::from_secs(20),
+            IdleReleasePurpose::ReturnHome,
+            || {
+                assert!(entry.state.try_lock().is_err());
+                true
+            },
+        );
+        assert!(
+            matches!(refusal, Err(IdleReleaseError::Refused(body)) if body["reason"] == "delegated-resident")
+        );
+        assert!(users.status("fixture")["drainId"].is_null());
+        assert!(users.reserve_socket("fixture").is_ok());
     }
 }

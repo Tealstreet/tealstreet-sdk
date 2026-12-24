@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Original controls for the trading write funnel
 //! (`docs/plans/RUST_BLOFIN_WRITE_FUNNEL.md`, W1): every trading command owns a
 //! Preflight root and one streamed serial Plan; writes are Primary managed
@@ -6,7 +7,7 @@ mod support;
 use safe_cex_engine::model::PlaceOrderOpts;
 use safe_cex_engine::request_context::{Claim, HttpAction, Prepared, RoutingIntent};
 use safe_cex_engine::{
-    Action, Command, Event, HttpRequest, Notice, Outcome, RequestId, TimerId, VenueError,
+    Action, Command, ErrorKind, Event, HttpRequest, Notice, Outcome, RequestId, TimerId, VenueError,
 };
 use std::collections::HashMap;
 use support::*;
@@ -14,7 +15,7 @@ use support::*;
 const ACCEPTED_CANCEL: &str = r#"{"code":"0","data":[{"orderId":"12","code":"0"}]}"#;
 const GONE_CANCEL: &str =
     r#"{"code":"0","data":[{"orderId":"12","code":"1000","msg":"The order has been canceled"}]}"#;
-const CANCELED_DETAIL: &str = r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"canceled","filledSize":"0"}}"#;
+const CANCELED_DETAIL: &str = r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"canceled","filledSize":"1"}}"#;
 const LEVERAGE_OK: &str = r#"{"code":"0","data":{"leverage":"30"}}"#;
 const LEVERAGE_REFUSED: &str = r#"{"code":"110006","msg":"Leverage cannot be adjusted"}"#;
 
@@ -87,6 +88,12 @@ fn reply(
 ) -> HashMap<RequestId, RoutingIntent> {
     let request = h.take(path);
     answer(h, &request, status, body)
+}
+
+fn reply_batch(h: &mut Harness, body: &str) -> HashMap<RequestId, RoutingIntent> {
+    let request = h.take("batch-orders");
+    let body = batch_placement_ack(&request, body);
+    answer(h, &request, 200, &body)
 }
 
 fn answer(
@@ -211,11 +218,23 @@ fn cancel(id: u32) -> Command {
     }
 }
 
-fn amend(id: u32) -> Command {
+/// A plain limit's move and resize, which BloFin edits in place.
+fn plain_amend(id: u32) -> Command {
     Command::AmendOrder {
         command: id,
         id: "12".into(),
         price: Some(61000.0),
+        amount: Some(12.0),
+    }
+}
+
+/// A stop edit on the partly filled entry `seed_entry` rests: BloFin cannot make it
+/// in place, so the entry is cancelled, read back and re-placed.
+fn amend(id: u32) -> Command {
+    Command::AmendOrder {
+        command: id,
+        id: "12__stop_loss".into(),
+        price: Some(54000.0),
         amount: None,
     }
 }
@@ -250,6 +269,30 @@ fn seeded() -> Harness {
     h.open_private();
     h.seed();
     h
+}
+
+/// In place of `Harness::seed`: a census holding buy limit 12, 1/10 filled, with an
+/// attached stop at 55000 (attached legs come from the census, not a frame).
+fn seed_entry(h: &mut Harness) {
+    h.modes();
+    h.reply("account/positions", r#"{"code":"0","data":[]}"#);
+    h.reply(
+        "balances",
+        r#"{"code":"0","data":[{"balance":"1000","available":"1000","frozen":"0"}]}"#,
+    );
+    h.reply("orders-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"1","price":"60000","slTriggerPrice":"55000","state":"partially_filled"}]}"#);
+    for path in [
+        "orders-pending",
+        "orders-tpsl-pending",
+        "orders-algo-pending",
+    ] {
+        h.reply(path, r#"{"code":"0","data":[]}"#);
+    }
+    h.e.store_mut().update_ticker("BTCUSDT", |ticker| {
+        ticker.mark = 60000.0;
+        ticker.last = 60000.0;
+        ticker.index = 60000.0;
+    });
 }
 
 fn seed_order(h: &mut Harness, id: &str, extra: &str) {
@@ -324,10 +367,8 @@ fn a_placement_batch_is_a_primary_managed_mutation() {
     let rows: serde_json::Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
     assert_eq!(rows[0]["instId"], "BTC-USDT");
     assert_eq!(rows[0]["size"], "1");
-    reply(
+    reply_batch(
         &mut h,
-        "batch-orders",
-        200,
         r#"{"code":"0","data":[{"orderId":"1","code":"0","msg":"success"}]}"#,
     );
     assert_eq!(succeeded(&h, 7), r#"["1"]"#);
@@ -369,8 +410,7 @@ fn cancels_and_settings_are_primary_managed_mutations() {
 fn verify_is_a_secondary_managed_read_after_one_native_pause() {
     let mut h = Harness::with_secondary();
     h.open_private();
-    h.seed();
-    seed_order(&mut h, "12", "");
+    seed_entry(&mut h);
     let intents = command(&mut h, amend(7));
     assert_eq!(
         managed(&h, &intents, "cancel-batch-orders").1,
@@ -421,10 +461,8 @@ fn queued_commands_wait_without_io_and_run_in_fifo_order() {
     command(&mut h, cancel(8));
     command(&mut h, margin(9, true));
     assert_eq!(h.pending.len(), 1, "only the active job sends");
-    let intents = reply(
+    let intents = reply_batch(
         &mut h,
-        "batch-orders",
-        200,
         r#"{"code":"0","data":[{"orderId":"1","code":"0","msg":"success"}]}"#,
     );
     managed(&h, &intents, "cancel-batch-orders");
@@ -438,14 +476,12 @@ fn a_dequeue_replan_refusal_is_not_sent_and_wakes_the_next() {
     let mut h = seeded();
     seed_order(&mut h, "12", "");
     command(&mut h, place(7, 1.0));
-    command(&mut h, amend(8));
+    command(&mut h, plain_amend(8));
     command(&mut h, margin(9, true));
     // The amend target is gone by the time the amend is planned.
     h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","price":"60000","state":"canceled"}]}"#);
-    let intents = reply(
+    let intents = reply_batch(
         &mut h,
-        "batch-orders",
-        200,
         r#"{"code":"0","data":[{"orderId":"1","code":"0","msg":"success"}]}"#,
     );
     assert_eq!(failure(&h, 8).outcome, Some(Outcome::NotSent));
@@ -464,10 +500,8 @@ fn an_expired_parked_command_fails_once_and_never_sends() {
     command(&mut h, margin(9, true));
     // The caller's wait lapses while the command is parked behind job 7.
     fire_until(&mut h, 200.0);
-    let intents = reply(
+    let intents = reply_batch(
         &mut h,
-        "batch-orders",
-        200,
         r#"{"code":"0","data":[{"orderId":"1","code":"0","msg":"success"}]}"#,
     );
     assert_eq!(
@@ -489,10 +523,8 @@ fn an_expired_parked_command_fails_once_and_never_sends() {
 fn a_documented_row_refusal_is_rejected_with_its_code() {
     let mut h = seeded();
     command(&mut h, place(7, 1.0));
-    reply(
+    reply_batch(
         &mut h,
-        "batch-orders",
-        200,
         r#"{"code":"0","data":[{"orderId":"","code":"102015","msg":"Order price is not within the price limit"}]}"#,
     );
     let error = failure(&h, 7);
@@ -518,10 +550,8 @@ fn a_documented_setting_refusal_is_rejected() {
 fn an_unlisted_row_code_is_unknown() {
     let mut h = seeded();
     command(&mut h, place(7, 1.0));
-    reply(
+    reply_batch(
         &mut h,
-        "batch-orders",
-        200,
         r#"{"code":"0","data":[{"orderId":"","code":"999999","msg":"new"}]}"#,
     );
     assert_eq!(failure(&h, 7).outcome, Some(Outcome::Unknown));
@@ -531,10 +561,8 @@ fn an_unlisted_row_code_is_unknown() {
 fn a_cancel_scoped_gone_code_on_a_placement_is_unknown() {
     let mut h = seeded();
     command(&mut h, place(7, 1.0));
-    reply(
+    reply_batch(
         &mut h,
-        "batch-orders",
-        200,
         r#"{"code":"0","data":[{"orderId":"","code":"1000","msg":"The order has been canceled"}]}"#,
     );
     assert_eq!(failure(&h, 7).outcome, Some(Outcome::Unknown));
@@ -553,8 +581,9 @@ fn a_row_count_mismatch_is_unknown() {
 
 #[test]
 fn a_failed_verify_after_an_accepted_cancel_is_never_not_sent() {
-    let mut h = seeded();
-    seed_order(&mut h, "12", "");
+    let mut h = Harness::new();
+    h.open_private();
+    seed_entry(&mut h);
     let intents = command(&mut h, amend(7));
     managed(&h, &intents, "cancel-batch-orders");
     reply(&mut h, "cancel-batch-orders", 200, ACCEPTED_CANCEL);
@@ -598,7 +627,7 @@ fn a_plain_cancel_gone_is_satisfied_fences_and_reconciles() {
     );
     assert_eq!(
         failure(&h, 9).message,
-        "Placement outcome is uncertain; reconcile before cancel-all"
+        "An earlier order hasn’t been confirmed. Check your open orders before cancelling all orders."
     );
     assert_eq!(
         count(&h, "cancel-batch-orders"),
@@ -633,8 +662,9 @@ fn a_plain_cancel_gone_is_satisfied_fences_and_reconciles() {
 
 #[test]
 fn a_replacement_cancel_gone_stops_without_a_replacement_prepare() {
-    let mut h = seeded();
-    seed_order(&mut h, "12", "");
+    let mut h = Harness::new();
+    h.open_private();
+    seed_entry(&mut h);
     let intents = command(&mut h, amend(7));
     managed(&h, &intents, "cancel-batch-orders");
     reply(&mut h, "cancel-batch-orders", 200, GONE_CANCEL);
@@ -649,8 +679,9 @@ fn a_replacement_cancel_gone_stops_without_a_replacement_prepare() {
 
 #[test]
 fn progress_between_steps_aborts_before_the_next_call() {
-    let mut h = seeded();
-    seed_order(&mut h, "12", "");
+    let mut h = Harness::new();
+    h.open_private();
+    seed_entry(&mut h);
     let intents = command(&mut h, amend(7));
     managed(&h, &intents, "cancel-batch-orders");
     // The order fills while its cancel is in flight.
@@ -687,17 +718,15 @@ fn a_refusal_mid_split_keeps_the_earlier_accepted_ids() {
         .map(|id| serde_json::json!({"orderId": id, "code": "0", "msg": "success"}))
         .collect();
     let body = serde_json::json!({"code": "0", "data": rows}).to_string();
-    reply(&mut h, "batch-orders", 200, &body);
+    reply_batch(&mut h, &body);
     let at = h.now + 350.0;
     let intents = fire_until(&mut h, at);
     let (request, _) = managed(&h, &intents, "batch-orders");
     let sent: Vec<serde_json::Value> =
         serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
     assert_eq!(sent.len(), 1);
-    reply(
+    reply_batch(
         &mut h,
-        "batch-orders",
-        200,
         r#"{"code":"0","data":[{"orderId":"","code":"103003","msg":"Insufficient balance"}]}"#,
     );
     let error = failure(&h, 7);
@@ -728,7 +757,7 @@ fn a_maximum_split_streams_fifty_calls_through_one_plan() {
             .collect();
         all.extend(ids);
         let body = serde_json::json!({"code": "0", "data": rows}).to_string();
-        reply(&mut h, "batch-orders", 200, &body);
+        reply_batch(&mut h, &body);
         let at = h.now + 350.0;
         intents = fire_until(&mut h, at);
     }
@@ -765,7 +794,7 @@ fn an_unknown_placement_stays_fenced_until_a_fresh_complete_order_read() {
         assert_eq!(count(h, "batch-orders"), 0, "no retry POST while uncertain");
         let error = failure(h, id);
         assert_eq!(error.outcome, Some(Outcome::NotSent));
-        assert!(error.message.contains("uncertain"));
+        assert!(error.message.contains("confirm"));
     };
     refused(&mut h, 701);
 
@@ -901,12 +930,12 @@ fn a_new_uncertain_amend_requires_a_census_started_after_its_mark() {
             command: 781,
             id: "22".into(),
             price: Some(61000.),
-            amount: None,
+            amount: Some(12.),
         },
     );
-    assert_eq!(count(&h, "cancel-batch-orders"), 1);
+    assert_eq!(count(&h, "amend-order"), 1);
     reply(&mut h, "orders-pending?", 200, r#"{"code":"0","data":[]}"#);
-    reply(&mut h, "cancel-batch-orders", 503, "Service Unavailable");
+    reply(&mut h, "amend-order", 503, "Service Unavailable");
     assert_eq!(failure(&h, 781).outcome, Some(Outcome::Unknown));
     for path in ["orders-tpsl-pending", "orders-algo-pending"] {
         reply(&mut h, path, 200, r#"{"code":"0","data":[]}"#);
@@ -926,7 +955,7 @@ fn a_new_uncertain_amend_requires_a_census_started_after_its_mark() {
         "a post-mark last family cannot make a pre-mark first page fresh"
     );
     assert_eq!(failure(&h, 782).outcome, Some(Outcome::NotSent));
-    assert!(failure(&h, 782).message.contains("uncertain"));
+    assert!(failure(&h, 782).message.contains("confirm"));
     let reask_at = h.now + 1_000.;
     fire_until(&mut h, reask_at);
     for path in [
@@ -1052,10 +1081,8 @@ fn a_queued_leverage_is_planned_against_the_state_at_its_wake() {
     command(&mut h, mode(9, true));
     // Planned at entry this would be one net leg; at its wake it is the join.
     command(&mut h, leverage(10));
-    reply(
+    reply_batch(
         &mut h,
-        "batch-orders",
-        200,
         r#"{"code":"0","data":[{"orderId":"1","code":"0","msg":"success"}]}"#,
     );
     reply(
@@ -1113,7 +1140,11 @@ fn a_text_only_gone_row_is_classified_by_its_code_and_stops() {
     let error = failure(&h, 7);
     assert_eq!(error.outcome, Some(Outcome::Unknown));
     assert!(
-        error.message.contains("unknown") && error.message.contains("Check Open Orders"),
+        error.message.contains("confirm")
+            && error
+                .message
+                .replace("Check your open orders", "Check Open Orders")
+                .contains("Check Open Orders"),
         "{}",
         error.message
     );
@@ -1183,18 +1214,26 @@ fn the_journal_owns_a_non_2xx_outcome() {
 
 #[test]
 fn a_verify_detail_in_the_wrong_state_is_never_not_sent() {
-    let mut h = seeded();
-    seed_order(&mut h, "12", "");
+    let mut h = Harness::new();
+    h.open_private();
+    seed_entry(&mut h);
     command(&mut h, amend(7));
     reply(&mut h, "cancel-batch-orders", 200, ACCEPTED_CANCEL);
     let at = h.now + 350.0;
     fire_until(&mut h, at);
-    reply(
-        &mut h,
-        "order-detail",
-        200,
-        r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"live","filledSize":"0"}}"#,
-    );
+    // A cancel that has not landed yet is read twice more, half a second apart.
+    for read in 0..3 {
+        if read > 0 {
+            let at = h.now + 500.0;
+            fire_until(&mut h, at);
+        }
+        reply(
+            &mut h,
+            "order-detail",
+            200,
+            r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"live","filledSize":"1"}}"#,
+        );
+    }
     let error = failure(&h, 7);
     assert!(!matches!(
         error.outcome,
@@ -1248,8 +1287,11 @@ fn a_malformed_row_with_a_stored_copy_does_not_hold_the_uncertain_fence() {
     assert_eq!(count(&h, "batch-orders"), 1, "the row predates the write");
 }
 
+// TEAL-488: these two pinned "closes are never fenced". The fence now admits a
+// reduce-only close only where `enforcesReduceOnly` is proven, and BloFin's is not,
+// so the close waits for the reconcile read like any order.
 #[test]
-fn a_new_malformed_row_keeps_openings_fenced_but_a_reduce_only_close_is_sent() {
+fn a_new_malformed_row_keeps_openings_and_unproven_closes_fenced() {
     let mut h = seeded();
     command(&mut h, place(810, 1.0));
     reply(&mut h, "batch-orders", 503, "Service Unavailable");
@@ -1263,23 +1305,40 @@ fn a_new_malformed_row_keeps_openings_fenced_but_a_reduce_only_close_is_sent() {
     );
     assert_eq!(failure(&h, 811).outcome, Some(Outcome::NotSent));
     command(&mut h, reduce_only_close(812));
-    assert_eq!(count(&h, "batch-orders"), 1, "closes are never fenced");
+    assert_eq!(count(&h, "batch-orders"), 0);
+    assert_eq!(failure(&h, 812).outcome, Some(Outcome::NotSent));
 }
 
 #[test]
-fn a_reduce_only_close_is_sent_while_the_reconcile_read_is_still_out() {
+fn a_reduce_only_close_waits_for_the_reconcile_read() {
     let mut h = seeded();
     command(&mut h, place(820, 1.0));
     reply(&mut h, "batch-orders", 503, "Service Unavailable");
     assert_eq!(failure(&h, 820).outcome, Some(Outcome::Unknown));
     command(&mut h, reduce_only_close(821));
-    assert_eq!(count(&h, "batch-orders"), 1);
+    assert_eq!(count(&h, "batch-orders"), 0);
+    assert_eq!(failure(&h, 821).outcome, Some(Outcome::NotSent));
+    answer_census(&mut h, "");
+    command(&mut h, reduce_only_close(822));
+    assert_eq!(
+        count(&h, "batch-orders"),
+        1,
+        "the clean read lifts the fence"
+    );
 }
 
 #[test]
 fn a_captured_refusal_with_order_id_zero_is_not_an_unknown_outcome() {
     let mut h = seeded();
-    command(&mut h, place(830, 1.0));
+    let mut order = limit(1.0);
+    order.client_order_id = Some("x".into());
+    command(
+        &mut h,
+        Command::PlaceOrders {
+            command: 830,
+            orders: vec![order],
+        },
+    );
     reply(
         &mut h,
         "batch-orders",
@@ -1296,16 +1355,51 @@ fn a_captured_refusal_with_order_id_zero_is_not_an_unknown_outcome() {
     assert_eq!(count(&h, "batch-orders"), 1, "a refusal leaves no fence");
 }
 
+// Captured 2026-12-01 on a reduce-only sell typed at ten times the market
+// (TEALSTREET-MOBILE-3D); it was reported as an unconfirmed change.
+#[test]
+fn a_price_above_the_sell_band_is_rejected_with_the_venue_limit() {
+    let mut h = seeded();
+    let mut order = limit(1.0);
+    order.client_order_id = Some("probe102125a".into());
+    command(
+        &mut h,
+        Command::PlaceOrders {
+            command: 832,
+            orders: vec![order],
+        },
+    );
+    reply(
+        &mut h,
+        "batch-orders",
+        200,
+        r#"{"code":"1","msg":"All operations failed","data":[{"orderId":"0","clientOrderId":"probe102125a","msg":"Order maximum sell price is 302,471 USDT","code":"102125","positionId":""}]}"#,
+    );
+    let error = failure(&h, 832);
+    assert_ne!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+    assert_eq!(error.kind, Some(ErrorKind::Rejected), "{error:?}");
+    assert!(
+        error
+            .message
+            .contains("Order maximum sell price is 302,471 USDT"),
+        "{error:?}"
+    );
+    assert!(
+        !error.message.contains("Check your open orders"),
+        "{error:?}"
+    );
+    command(&mut h, place(833, 1.0));
+    assert_eq!(count(&h, "batch-orders"), 1, "a refusal leaves no fence");
+}
+
 // 102016's body is not captured; the row is built from the code only.
 #[test]
 fn listed_refusal_codes_in_a_successful_envelope_are_not_unknown() {
-    for code in ["102123", "102016"] {
+    for code in ["102122", "102123", "102124", "102125", "102016"] {
         let mut h = seeded();
         command(&mut h, place(840, 1.0));
-        reply(
+        reply_batch(
             &mut h,
-            "batch-orders",
-            200,
             &format!(
                 r#"{{"code":"0","msg":"","data":[{{"orderId":"","code":"{code}","msg":"refused"}}]}}"#
             ),
@@ -1450,10 +1544,8 @@ fn mixed_cancel_outcomes_reference_targets_without_placing_them() {
 fn a_code_zero_row_retains_acceptance_when_legacy_message_policy_stops() {
     let mut h = seeded();
     command(&mut h, place(860, 1.0));
-    reply(
+    reply_batch(
         &mut h,
-        "batch-orders",
-        200,
         r#"{"code":"0","msg":"","data":[{"orderId":"9","code":"0","msg":"Order placed successfully"}]}"#,
     );
     // TS:2254 stops on this message; code 0 still proves the order was placed.
@@ -1468,8 +1560,7 @@ fn a_code_zero_row_retains_acceptance_when_legacy_message_policy_stops() {
 fn a_partly_filled_amend_still_replaces_after_partially_canceled() {
     let mut h = Harness::with_secondary();
     h.open_private();
-    h.seed();
-    seed_order(&mut h, "12", "");
+    seed_entry(&mut h);
     command(&mut h, amend(7));
     reply(&mut h, "cancel-batch-orders", 200, ACCEPTED_CANCEL);
     let at = h.now + 350.0;

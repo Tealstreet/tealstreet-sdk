@@ -7,6 +7,9 @@ import { chmodSync, copyFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { archiveCiWasm, assertBuildEnvironment, buildInputFingerprint, validateCiWasm, validatePairedCiWasm, validateSameRunCiWasm } from './ci-wasm.mjs';
+import { isolateGitEnvironment } from './git-fixture-isolation.mjs';
+
+isolateGitEnvironment();
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const fixture = (t) => {

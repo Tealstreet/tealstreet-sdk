@@ -40,10 +40,9 @@ export const buildAsterTape = ({ v3 = false, native = false, secondary = false }
   const http = (method, endpoint, query, payload, extras = {}) => {
     const path = endpoint === 'account' && !v3 ? '/fapi/v4/account' : `/fapi/${version}/${endpoint}`;
     const signed = !['time', 'exchangeInfo', 'ticker/24hr', 'openInterest', 'trades', 'klines', 'depth'].includes(endpoint);
-    const code = v3 && method === 'POST' && endpoint === 'order';
     const credentials =
       v3 && signed
-        ? `${code ? 'asterChain=Mainnet&' : ''}user=${ASTER_USER}&signer=${secondary && method === 'GET' ? ASTER_READ_SIGNER : ASTER_SIGNER}`
+        ? `asterChain=Mainnet&user=${ASTER_USER}&signer=${secondary && method === 'GET' ? ASTER_READ_SIGNER : ASTER_SIGNER}`
         : '';
     const fullQuery = [query, credentials].filter(Boolean).join('&');
     records.push({
@@ -56,8 +55,8 @@ export const buildAsterTape = ({ v3 = false, native = false, secondary = false }
       ...extras,
     });
   };
-  const ws = (t, url, data) => records.push({ t, type: 'ws', url, text: JSON.stringify(data) });
-  const command = (t, op, args = {}) => records.push({ t, type: 'command', op, ...args });
+  const ws = (t, url, data, extras = {}) => records.push({ t, type: 'ws', url, text: JSON.stringify(data), ...extras });
+  const command = (t, op, args = {}, extras = {}) => records.push({ t, type: 'command', op, ...args, ...extras });
   const order = (id, overrides = {}) => ({
     symbol: 'BTCUSDT',
     orderId: id,
@@ -223,28 +222,61 @@ export const buildAsterTape = ({ v3 = false, native = false, secondary = false }
   );
   ws(1000, PRIVATE, event(1002, { q: '0.003', p: '91' }));
   command(1400, 'amendOrder', { id: '1002', price: 92 });
+  // Rust amends a V3 limit in place with PUT /fapi/v3/order (Sentry TEALSTREET-NEXT-ENF) and
+  // refuses a V1 limit amend before any write, since Aster retired the V1 order routes
+  // (TEAL-245); the legacy TS reference cancels and replaces. Each sees its own writes and frames.
+  const ts = { impl: 'ts' };
   http(
     'DELETE',
     'order',
     'symbol=BTCUSDT&orderId=1002',
     order(1002, { origQty: '0.003', price: '91', status: 'CANCELED' }),
+    ts,
   );
   http(
     'POST',
     'order',
     `symbol=BTCUSDT&side=BUY&type=LIMIT${v3 ? `&builder=${ASTER_BUILDER}&feeRate=0.00005` : ''}&quantity=0.003&timeInForce=GTC&price=92`,
     order(1003, { origQty: '0.003', price: '92' }),
+    ts,
   );
-  ws(1800, PRIVATE, event(1002, { q: '0.003', p: '91', X: 'CANCELED', x: 'CANCELED' }));
-  ws(2200, PRIVATE, event(1003, { q: '0.003', p: '92' }));
-  command(2600, 'cancelOrders', { ids: ['1003'] });
+  const rust = { impl: 'rust' };
+  const rustPrice = v3 ? '92' : '91';
+  if (v3)
+    http(
+      'PUT',
+      'order',
+      'symbol=BTCUSDT&orderId=1002&side=BUY&quantity=0.003&price=92',
+      order(1002, { origQty: '0.003', price: '92' }),
+      rust,
+    );
+  // A refused V1 amend has no frames; its waits keep both replays on the same checkpoints.
+  const amended = (t) =>
+    v3
+      ? ws(t, PRIVATE, event(1002, { q: '0.003', p: '92', x: 'AMENDMENT' }), rust)
+      : records.push({ t, type: 'wait', ...rust });
+  ws(1800, PRIVATE, event(1002, { q: '0.003', p: '91', X: 'CANCELED', x: 'CANCELED' }), ts);
+  amended(1800);
+  ws(2200, PRIVATE, event(1003, { q: '0.003', p: '92' }), ts);
+  amended(2200);
+  command(2600, 'cancelOrders', { ids: ['1003'] }, ts);
+  command(2600, 'cancelOrders', { ids: ['1002'] }, rust);
   http(
     'DELETE',
     'order',
     'symbol=BTCUSDT&orderId=1003',
     order(1003, { origQty: '0.003', price: '92', status: 'CANCELED' }),
+    ts,
   );
-  ws(3000, PRIVATE, event(1003, { q: '0.003', p: '92', X: 'CANCELED', x: 'CANCELED' }));
+  http(
+    'DELETE',
+    'order',
+    'symbol=BTCUSDT&orderId=1002',
+    order(1002, { origQty: '0.003', price: rustPrice, status: 'CANCELED' }),
+    rust,
+  );
+  ws(3000, PRIVATE, event(1003, { q: '0.003', p: '92', X: 'CANCELED', x: 'CANCELED' }), ts);
+  ws(3000, PRIVATE, event(1002, { q: '0.003', p: rustPrice, X: 'CANCELED', x: 'CANCELED' }), rust);
   const fills = [
     {
       symbol: 'BTCUSDT',

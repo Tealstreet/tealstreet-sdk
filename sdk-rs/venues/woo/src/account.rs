@@ -11,7 +11,7 @@ use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
     Balance, MarginType, Order, OrderExtra, OrderSide, OrderStatus, OrderType, Position,
-    PositionMode, PositionSide, StopTriggerType, TimeInForce,
+    PositionMode, PositionSide, StopScope, StopTriggerType, TimeInForce,
 };
 use safe_cex_engine::text::JoinWith;
 use safe_cex_engine::{
@@ -82,6 +82,10 @@ pub enum Request {
         command: Option<CommandId>,
         revision: u64,
     },
+}
+/// Tells an omitted field from a present one, null included.
+fn present_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<f64>>, D::Error> {
+    optional_number(d).map(Some)
 }
 /// Rows a snapshot could not map; known ids keep their stored copy, and a row
 /// without an id keeps every stored row of the list.
@@ -183,6 +187,8 @@ struct OrdersJoin {
 pub struct Account {
     /// An algo STOP was skipped because no price existed to classify it.
     stop_awaiting_price: bool,
+    /// An auth refusal no closed reason covers was reported this session (TEAL-192).
+    pub(super) unclassified_auth_reported: bool,
     pub(super) connection: Connection,
     started: bool,
     ready: bool,
@@ -296,8 +302,9 @@ struct OrderRow<'a> {
     trigger_price_type: Str<'a>,
     #[serde(alias = "reduceOnly")]
     reduce_only: Option<bool>,
-    #[serde(deserialize_with = "optional_number", alias = "clientOrderId")]
-    client_order_id: Option<f64>,
+    /// `None` when the row omits the field; a plain order reports null or 0.
+    #[serde(deserialize_with = "present_number", alias = "clientOrderId")]
+    client_order_id: Option<Option<f64>>,
     #[serde(deserialize_with = "optional_number", rename = "executedPrice")]
     executed_price: Option<f64>,
     #[serde(deserialize_with = "optional_number", rename = "averageExecutedPrice")]
@@ -514,6 +521,7 @@ impl Woo {
             self.account
                 .terminal
                 .insert(row.id.clone(), (row.status, cx.now));
+            self.trading.forget_link(&row.id);
         }
         self.account_stamp(&row.id);
         cx.store.upsert_order(row);
@@ -872,18 +880,17 @@ impl Woo {
         if quantity < 0.0 || filled < 0.0 {
             return None;
         }
+        // A root's own id is no parent: clients read any parent as "attached to another order" (TEAL-936).
         let parent_id = if algo {
-            Some(
-                parent
-                    .map(|p| p.root_algo_order_id.as_str())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        (!r.root_algo_order_id.is_empty()).then_some(r.root_algo_order_id.as_str())
-                    })
-                    .or_else(|| old.and_then(|o| o.parent_id.as_deref()))
-                    .unwrap_or(id)
-                    .into(),
-            )
+            parent
+                .map(|p| p.root_algo_order_id.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    (!r.root_algo_order_id.is_empty()).then_some(r.root_algo_order_id.as_str())
+                })
+                .or_else(|| old.and_then(|o| o.parent_id.as_deref()))
+                .filter(|root| *root != id)
+                .map(Into::into)
         } else {
             None
         };
@@ -905,11 +912,18 @@ impl Woo {
         }
         .or_else(|| old.map(|o| o.price))
         .unwrap_or(0.0);
-        let extra = source.map(|s| OrderExtra {
+        let mut extra = source.map(|s| OrderExtra {
             tp_trigger_type: (kind == OrderType::TakeProfit).then_some(s),
             sl_trigger_type: (kind != OrderType::TakeProfit).then_some(s),
             ..Default::default()
         });
+        // A positional TP/SL is the position's own, never an entry's leg, though it names its pair as parent.
+        // The scope is how clients tell the two apart (TEAL-939).
+        if algo && self.account_classification(id, r, parent) {
+            extra
+                .get_or_insert_with(|| old.and_then(|o| o.extra.clone()).unwrap_or_default())
+                .stop_scope = Some(StopScope::Standalone);
+        }
         Some(Order {
             id: id.into(),
             parent_id,
@@ -926,6 +940,7 @@ impl Woo {
             close: None,
             client_order_id: r
                 .client_order_id
+                .flatten()
                 .filter(|n| *n > 0.0)
                 .map(num::format)
                 .or_else(|| old.and_then(|o| o.client_order_id.clone())),
@@ -947,6 +962,9 @@ impl Woo {
         })
     }
     pub(crate) fn account_item(&mut self, cx: &mut Cx<'_, Pending>, req: &mut Request, item: &str) {
+        if matches!(req, Request::Positions { .. }) {
+            cx.store.invalidate_positions();
+        }
         match req {
             Request::Positions {
                 rows, skipped, bad, ..
@@ -960,6 +978,7 @@ impl Woo {
                                 return;
                             }
                             if cx.store.market(&symbol).is_none() {
+                                skipped.add(Some(&symbol));
                                 if self.catalogue_may_list(&ids.symbol) {
                                     *bad = true;
                                 }
@@ -981,6 +1000,7 @@ impl Woo {
                     return;
                 }
                 if cx.store.market(&symbol).is_none() {
+                    skipped.add(Some(&symbol));
                     // Only exposure that may sit on a skipped catalogue row is ambiguous.
                     if self.catalogue_may_list(&r.symbol) {
                         *bad = true;
@@ -1155,6 +1175,12 @@ impl Woo {
                         continue;
                     }
                     let order = self.account_map_order(cx, leaf, *algo, parent);
+                    if let Some(order) = &order
+                        && !*algo
+                        && leaf.client_order_id.is_some()
+                    {
+                        self.trading.identified(&order.id);
+                    }
                     if order.is_none()
                         && *algo
                         && leaf.algo_type == "STOP"
@@ -1369,6 +1395,13 @@ impl Woo {
                     }
                 }
                 cx.store.set_positions(rows);
+                // A retained optimistic fill is not a venue-confirmed population.
+                cx.store.reconcile_positions(
+                    !skipped.anonymous()
+                        && skipped.ids().is_empty()
+                        && current
+                        && retry_symbols.is_empty(),
+                );
                 self.account_balance_pnl(cx);
                 self.account_metadata(cx);
                 if !retry_symbols.is_empty() {
@@ -1644,7 +1677,11 @@ impl Woo {
         let error = error.into();
         match req {
             Request::Info { .. } => self.account.info_pending = false,
-            Request::Positions { .. } => self.account.positions_pending = false,
+            Request::Positions { .. } => {
+                // A failed read cannot keep proving absence.
+                cx.store.invalidate_positions();
+                self.account.positions_pending = false;
+            }
             Request::Orders { generation, .. } => {
                 if self
                     .account
@@ -1765,7 +1802,14 @@ impl Woo {
         parent: Option<&OrderRow<'_>>,
     ) {
         let status = leaf_status(r, algo, parent);
-        let Some(mut order) = self.account_map_order(cx, r, algo, parent) else {
+        let mapped = self.account_map_order(cx, r, algo, parent);
+        if let Some(order) = &mapped
+            && !algo
+            && r.client_order_id.is_some()
+        {
+            self.trading.identified(&order.id);
+        }
+        let Some(mut order) = mapped else {
             if let Some(status) = terminal(status) {
                 let regular_id = if r.order_id.is_empty() {
                     &r.order_id_camel
@@ -1774,14 +1818,22 @@ impl Woo {
                 };
                 let id = if algo { &r.algo_order_id } else { regular_id };
                 let id = if id.is_empty() { &r.id } else { id };
+                // A fill stands: a late cancel too sparse to read does not turn it into a cancel.
+                let filled = cx
+                    .store
+                    .order(id)
+                    .is_some_and(|o| o.status == OrderStatus::Closed);
                 if !id.is_empty() {
-                    self.account.terminal.insert(id.clone(), (status, cx.now));
-                    self.account_stamp(id);
+                    if !filled {
+                        self.account.terminal.insert(id.clone(), (status, cx.now));
+                        self.account_stamp(id);
+                    }
                     let children: Vec<_> = cx
                         .store
                         .orders()
                         .iter()
-                        .filter(|o| o.parent_id.as_deref() == Some(id.as_str()))
+                        .filter(|o| o.id == *id || o.parent_id.as_deref() == Some(id.as_str()))
+                        .filter(|o| o.status != OrderStatus::Closed)
                         .map(|o| o.id.clone())
                         .collect();
                     for child in children {
@@ -1867,7 +1919,10 @@ impl Woo {
                 .execution_cumulative
                 .insert(order.id.clone(), delivery.next().quantity());
             let fill = Fill {
-                id: None,
+                // Without `executedQuantity` the delivery is a cumulative delta that can span
+                // several executions, so it has no single execution identity.
+                id: (!r.trade_id.is_empty() && r.executed_quantity.is_some())
+                    .then(|| r.trade_id.clone()),
                 order_id: order.id,
                 symbol: order.symbol,
                 side: order.side,

@@ -162,3 +162,23 @@ it('drops malformed failure metadata and never attaches failure facts without th
     }),
   ).not.toHaveProperty('historyFailure');
 });
+
+it('keeps typed request-budget refusal metadata with accepted history rows', () => {
+  for (const reason of ['laterPageFailed', 'coverageGap']) {
+    const completeness = {
+      incomplete: true,
+      reason,
+      failure: { operation: 'requestBudget', kind: 'rateLimited', outcome: 'notSent' },
+    };
+    const rows = withHistoryCompleteness([{ id: 'accepted' }], completeness);
+    expect(
+      historyCompletenessOf(
+        copyHistoryCompleteness(
+          rows,
+          rows.map((row) => ({ ...row })),
+        ),
+      ),
+    ).toEqual(completeness);
+    expect(rows).toEqual([{ id: 'accepted' }]);
+  }
+});

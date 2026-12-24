@@ -5,8 +5,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { RustEngineExchange, setWasmEngineLoader } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
+import { createCancelTelemetry, setTelemetrySink } from '../../telemetry';
 import { OrderSide, OrderType } from '../../types';
 import { consumerFrame } from '../cutover/consumerFrame';
+import { applyReferenceFixture } from '../cutover/referenceFixture';
 import { engineCapabilities } from '../fixtures/engineCapabilities';
 
 const order = { symbol: 'BTCUSDT', type: OrderType.Limit, side: OrderSide.Buy, amount: 1, price: 2 };
@@ -18,6 +20,7 @@ type Fake = {
   constructed: number;
   refuseNext?: boolean;
   commandError?: string;
+  cancelError?: string;
   callerReports?: boolean;
   /** The next placement leaves an uncertain write, held as its engine names it. */
   holdOrders?: { symbols: string; liftAfterMs: number };
@@ -61,6 +64,8 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
       if (command.command === undefined) return '[]';
       if (command.op === 'placeOrders' && fake.commandError)
         return JSON.stringify([{ op: 'done', command: command.command, error: fake.commandError }]);
+      if (command.op === 'cancelOrders' && fake.cancelError)
+        return JSON.stringify([{ op: 'done', command: command.command, error: fake.cancelError }]);
       const done = { op: 'done', command: command.command, result: JSON.stringify(result) };
       // A confirmed settings write holds it over the source, as a frame-fed venue does.
       const held = {
@@ -169,6 +174,45 @@ describe('manual page writes never fall back to the hosted RPC', () => {
     exchange = undefined;
     vi.useRealTimers();
     vi.restoreAllMocks();
+    setTelemetrySink({});
+  });
+
+  it.each(['direct', 'worker-helper'])('retains cancel correlation across page readiness through %s', async (entry) => {
+    vi.useFakeTimers();
+    const fake = fakeEngine();
+    fake.cancelError = 'cancel refused';
+    const module = lastModule!;
+    let release = () => {};
+    const startup = new Promise<WasmEngineModule>((resolve) => {
+      release = () => resolve(module);
+    });
+    setWasmEngineLoader(() => startup);
+    const mirror = mirrorWith(fake);
+    exchange = mirror.exchange;
+    const telemetry = createCancelTelemetry();
+    const captureException = vi.fn();
+    setTelemetrySink({ captureException });
+    const pending = (
+      entry === 'direct'
+        ? exchange.cancelOrders([], telemetry)
+        : exchange.callMethodInWorker('cancelOrders', [], telemetry)
+    ).catch((error: unknown) => error);
+    await flush();
+    expect(captureException).not.toHaveBeenCalled();
+    release();
+    await flush();
+    await expect(exchange.frameFedReady).resolves.toBe(true);
+    // This fixture has no source orders frame, so cancel keeps its existing bounded wait.
+    await vi.advanceTimersByTimeAsync(10_000);
+    await expect(pending).resolves.toMatchObject({ message: 'cancel refused' });
+    const command = fake.commands.find(({ op }) => op === 'cancelOrders');
+    expect(command).toBeDefined();
+    expect(captureException.mock.calls[0][1].engine).toEqual({
+      instanceId: exchange.engineInstanceId,
+      commandId: command!.command,
+      requestId: telemetry.requestId,
+    });
+    expect(mirror.calls).toEqual([]);
   });
 
   it.each(['direct', 'worker-helper'])('waits for page readiness for leverage through %s', async (entry) => {
@@ -367,6 +411,13 @@ describe('manual page writes never fall back to the hosted RPC', () => {
     exchange = mirror.exchange;
     exchange.setWorkerOwner(() => ({ ownerId: 'fake-owner-A', generation: 1 }));
     await exchange.frameFedReady;
+    // The worker's mirrored source frames prove its positions census complete.
+    applyReferenceFixture(exchange.store, {
+      orders: [],
+      positions: [],
+      balance: { free: 0, used: 0, total: 0, upnl: 0 },
+      loaded: { orders: true, balance: true, positions: true, positionsComplete: true },
+    });
     await exchange.setAllLeverage(5);
     expect(
       fake.commands.filter(({ op }) => op === 'setLeverage').map(({ command: _command, ...payload }) => payload),

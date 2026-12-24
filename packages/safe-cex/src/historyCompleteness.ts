@@ -30,7 +30,8 @@ const isIncomplete = (value: unknown): value is HistoryCompleteness =>
 
 const failureOf = (value: object, field: 'failure' | 'historyFailure', reason: string | undefined) => {
   try {
-    return reason === 'laterPageFailed' ? historyFailureOf(Reflect.get(value, field)) : undefined;
+    const failure = historyFailureOf(Reflect.get(value, field));
+    return reason && (reason === 'laterPageFailed' || failure?.operation === 'requestBudget') ? failure : undefined;
   } catch {
     return undefined;
   }

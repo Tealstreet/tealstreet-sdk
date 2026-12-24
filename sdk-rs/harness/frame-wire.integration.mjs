@@ -112,6 +112,8 @@ test('Rust revised sections preserve native fields and identity through the SDK'
         assert.equal(JSON.parse(JSON.stringify(worker.data)).positions[0].liquidationPrice, expected);
       } else {
         assert.equal(row.extra.contractsNative, fixture.expectedNative);
+        // TEAL-146: value the native coin at mark, independently of sizing and last.
+        assert.equal(row.unrealizedPnl, fixture.expectedPnl);
       }
       const expectedSettings = Object.fromEntries(worker.positions.map((position) => [position.id, {
         id: position.id, symbol: position.symbol, side: position.side, leverage: position.leverage,

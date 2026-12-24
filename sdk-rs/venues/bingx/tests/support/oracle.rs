@@ -124,7 +124,6 @@ impl Params {
             });
             (url, headers, body)
         } else {
-            headers.push(("Content-Type", "application/json; charset=utf-8".into()));
             let mut query = self.query();
             if let Some(signature) = &signed {
                 query = format!("{query}&signature={signature}");

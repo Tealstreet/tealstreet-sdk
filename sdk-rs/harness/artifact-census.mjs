@@ -54,6 +54,14 @@ export function readConstructionPolicy(source) {
 // The generated cap file: exact fields, one entry per census family, KiB-aligned
 // positive integers. Raw duplicates refuse before JSON.parse can pick a winner.
 export function readWasmCaps(source) {
+  const caps = readWasmCapsShape(source);
+  exactNames(Object.keys(caps.families), census.budgetVenues, 'budget venues');
+  return caps;
+}
+
+// A caps file proposed from an older tree (the bot lease) may predate or outlive a
+// census venue; the caller merges only the families the current census still has.
+export function readWasmCapsShape(source) {
   const caps = parseUniqueJson(source);
   if (!caps || typeof caps !== 'object' || Array.isArray(caps)) throw new Error('invalid wasm caps file');
   exactNames(Object.keys(caps), ['schema', 'reserveBytes', 'combined', 'families'], 'wasm caps field');
@@ -61,7 +69,6 @@ export function readWasmCaps(source) {
   if (caps.reserveBytes !== 10_240) throw new Error('wasm caps reserve must stay 10 KiB (rule 17)');
   if (!caps.families || typeof caps.families !== 'object' || Array.isArray(caps.families))
     throw new Error('missing wasm caps families');
-  exactNames(Object.keys(caps.families), census.budgetVenues, 'budget venues');
   for (const [name, cap] of [['combined', caps.combined], ...Object.entries(caps.families)]) {
     if (!Number.isSafeInteger(cap) || cap <= 0 || cap % 1024) throw new Error(`invalid wasm cap: ${name}`);
   }

@@ -34,7 +34,7 @@ const BRANDED_STUBS = [
   'orderHistory',
   'closedPnl',
   'optionChain',
-  'optionExpiries',
+  'optionChains',
   'accountGreeks',
 ] as const;
 
@@ -151,7 +151,7 @@ describe('exchange.capabilities answers the history axes without brand checks', 
       incomeRange: false,
       closedPnl: false,
       optionChain: false,
-      optionExpiries: false,
+      optionChains: false,
       accountGreeks: false,
     });
   });
@@ -169,7 +169,7 @@ describe('exchange.capabilities answers the history axes without brand checks', 
       incomeRange: true,
       closedPnl: true,
       optionChain: true,
-      optionExpiries: true,
+      optionChains: true,
       accountGreeks: true,
     });
   });

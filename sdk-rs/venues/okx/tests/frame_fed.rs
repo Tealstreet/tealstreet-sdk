@@ -131,7 +131,7 @@ fn exactly_one_write(
     path: &str,
     body: &str,
     now: f64,
-) {
+) -> Vec<Action> {
     let requests = http(actions);
     assert_eq!(requests.len(), 1, "one venue request: {requests:?}");
     assert_eq!(method(requests[0]), Method::Post, "{requests:?}");
@@ -140,6 +140,7 @@ fn exactly_one_write(
     let after = prepared(engine, now);
     assert!(http(&after).is_empty(), "no follow-up read: {after:?}");
     fire_timers(engine, &after, now);
+    after
 }
 
 /// Fires every timer `actions` armed; none may lead to a venue request.
@@ -274,13 +275,22 @@ fn cancel_amend_and_leverage_are_each_one_request_from_the_ingested_store() {
         },
         4.0,
     );
-    exactly_one_write(
+    let amended = exactly_one_write(
         &mut engine,
         &amend,
         "/api/v5/trade/amend-order",
         &envelope(r#"{"ordId":"102","clOrdId":"","reqId":"","sCode":"0","sMsg":""}"#),
         4.1,
     );
+    // TEAL-215: a DELEGATED receipt settles applied only on the amended order's id.
+    let results: Vec<_> = amended
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::CommandDone { command: 6, result }) => Some(result.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, [r#"["102"]"#], "{amended:?}");
     let leverage = command(
         &mut engine,
         Command::SetLeverage {

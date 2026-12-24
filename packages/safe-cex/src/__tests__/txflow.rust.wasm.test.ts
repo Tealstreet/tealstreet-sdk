@@ -137,8 +137,16 @@ describe('TxFlow production registry through real Wasm', () => {
       expect(tape.sockets).toHaveLength(2);
       expect(tape.sockets.every(({ sent }) => sent.length > 0)).toBe(true);
     });
-    expect(store.loaded).toEqual({ markets: true, tickers: true, balance: true, orders: true, positions: true });
+    expect(store.loaded).toEqual({
+      markets: true,
+      tickers: true,
+      balance: true,
+      orders: true,
+      positions: true,
+      positionsComplete: true,
+    });
     expect(store.marketsBySymbol['BTC-USDC']).toMatchObject({
+      reduceOnlyMarket: false,
       id: '1',
       symbol: 'BTC-USDC',
       base: 'BTC',

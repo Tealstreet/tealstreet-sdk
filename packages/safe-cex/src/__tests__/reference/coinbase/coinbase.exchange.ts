@@ -6,7 +6,7 @@ import rateLimit from 'axios-rate-limit';
 import BigNumber from 'bignumber.js';
 import dayjs from 'dayjs';
 import chunk from 'lodash/chunk';
-import { forEachSeries } from 'p-iteration';
+import { forEachSeries, mapSeries } from 'p-iteration';
 
 import { BaseExchange } from '../../../exchanges/base';
 import { patternClientOrderIdRule } from '../../../exchanges/clientOrderId';
@@ -42,6 +42,7 @@ import { adjust, multiply, round } from '../../../utils/safe-math';
 import { uuid } from '../../../utils/uuid';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs, replacing } from '../stopEntryLegs';
 import { createAPI } from './coinbase.api';
 import { mapCoinbaseRestOrder } from './coinbase.orders';
 import {
@@ -901,6 +902,7 @@ export class CoinbaseExchange extends BaseExchange {
         const base = m.future_product_details?.contract_root_unit || m.base_currency_id || m.product_id.split('-')[0];
 
         const market: Market = {
+          reduceOnlyMarket: false,
           id: m.product_id,
           symbol: m.product_id,
           base,
@@ -955,6 +957,7 @@ export class CoinbaseExchange extends BaseExchange {
       return data
         .filter((m) => m.trading_state === 'TRADING' && m.type === 'PERP')
         .map((m) => ({
+          reduceOnlyMarket: false,
           id: `${m.symbol}-INTX`,
           symbol: `${m.symbol}-INTX`,
           base: m.base_asset_name,
@@ -1560,7 +1563,7 @@ export class CoinbaseExchange extends BaseExchange {
       if ('amount' in update) newOrder.amount = update.amount;
 
       await this.cancelOrders([order]);
-      return await this.placeOrder(newOrder);
+      return await replacing(this, () => this.placeOrder(newOrder));
     }
 
     const rejectPreflight = (message: string): never => {
@@ -1710,7 +1713,17 @@ export class CoinbaseExchange extends BaseExchange {
     }
   };
 
+  // AGT-120: the inherited batch places one by one, so refuse a reduce-only order with legs first.
+  placeOrders = async (orders: PlaceOrderOpts[]) => {
+    if (orders.some((order) => refusesReduceOnlyLegs(this, order))) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
+    this.assertCallerClientOrderIds(orders);
+    const orderIds = await mapSeries(orders, (order) => this.placeOrder(order));
+    return orderIds.flat();
+  };
+
   placeOrder = async (opts: PlaceOrderOpts) => {
+    // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
+    if (refusesReduceOnlyLegs(this, opts)) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     this.resolveCallerClientOrderId(opts);
     const payload = this.formatCreateOrder(opts);
     try {

@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! P1: an Unknown placement fences its symbol until a fresh order read proves
 //! what happened. Crypto.com has no placement scope, so this fence engages only
 //! with the engine's Phase B uncertainty marker (see RUST_CUTOVER_CALLERS.md).
@@ -44,7 +45,7 @@ fn sent(h: &Harness, path: &str) -> bool {
 fn refused_uncertain(h: &Harness) -> bool {
     h.failures
         .iter()
-        .any(|e| e.message.contains("Placement outcome is uncertain"))
+        .any(|e| e.message.contains("An earlier order hasn’t been confirmed"))
 }
 
 /// Answer one account cycle up to its orders read, leaving that read in flight.
@@ -53,7 +54,7 @@ fn poll_until_orders_read(h: &mut Harness) {
         advance(h, 11_000.0);
         h.reply("get-positions", EMPTY);
         h.reply("user-balance", BALANCE);
-        if sent(h, "private/get-open-orders") {
+        if sent(h, "advanced/get-open-orders") {
             return;
         }
     }
@@ -66,7 +67,7 @@ fn an_unknown_placement_fences_its_symbol_until_a_fresh_order_read() {
     h.load();
     // An orders read dispatched before the placement: it cannot prove the outcome.
     poll_until_orders_read(&mut h);
-    let stale = h.http("private/get-open-orders");
+    let stale = h.http("advanced/get-open-orders");
 
     place(&mut h, 1, "first");
     advance(&mut h, 50.0);
@@ -99,7 +100,7 @@ fn an_unknown_placement_fences_its_symbol_until_a_fresh_order_read() {
 
     // The stale read completes cleanly; its regular leg predates the mark.
     h.respond(&stale, EMPTY);
-    h.reply("advanced/get-open-orders", EMPTY);
+    h.reply("private/get-open-orders", EMPTY);
     h.failures.clear();
     place(&mut h, 3, "retry-after-stale");
     advance(&mut h, 50.0);
@@ -112,8 +113,8 @@ fn an_unknown_placement_fences_its_symbol_until_a_fresh_order_read() {
     // The owed fresh read follows at once and releases it.
     h.reply("get-positions", EMPTY);
     h.reply("user-balance", BALANCE);
-    h.reply("private/get-open-orders", EMPTY);
     h.reply("advanced/get-open-orders", EMPTY);
+    h.reply("private/get-open-orders", EMPTY);
     h.failures.clear();
     place(&mut h, 4, "retry-after-fresh");
     advance(&mut h, 50.0);
@@ -147,11 +148,11 @@ fn a_rejected_row_on_another_market_releases_the_fence() {
     advance(&mut h, 50.0);
     h.reply("get-positions", EMPTY);
     h.reply("user-balance", BALANCE);
+    h.reply("advanced/get-open-orders", EMPTY);
     h.reply(
         "private/get-open-orders",
         r#"{"code":0,"result":{"data":[{"order_id":"77","instrument_name":"ETHUSD-PERP"}]}}"#,
     );
-    h.reply("advanced/get-open-orders", EMPTY);
     h.failures.clear();
     place(&mut h, 2, "retry");
     advance(&mut h, 50.0);
@@ -176,7 +177,7 @@ fn engine_re_asks_join_the_fresh_read_in_flight_and_its_clean_answer_releases() 
     // The seal's ask starts one fresh account cycle; its orders read stays unanswered.
     h.reply("get-positions", EMPTY);
     h.reply("user-balance", BALANCE);
-    let fresh = h.http("private/get-open-orders");
+    let fresh = h.http("advanced/get-open-orders");
 
     // The engine re-asks at +1, +2 and +4 s: each joins the read in flight.
     for (i, wait) in [1_100.0, 2_100.0, 4_100.0].into_iter().enumerate() {
@@ -186,7 +187,7 @@ fn engine_re_asks_join_the_fresh_read_in_flight_and_its_clean_answer_releases() 
             "re-ask {i} must not start another account read"
         );
         assert!(
-            !sent(&h, "private/get-open-orders"),
+            !sent(&h, "advanced/get-open-orders"),
             "re-ask {i} must not replace the fresh read"
         );
         place(&mut h, 10 + i as u32, "held-retry");
@@ -201,7 +202,7 @@ fn engine_re_asks_join_the_fresh_read_in_flight_and_its_clean_answer_releases() 
 
     // The original fresh read answers clean: it releases, and the retry places.
     h.respond(&fresh, EMPTY);
-    h.reply("advanced/get-open-orders", EMPTY);
+    h.reply("private/get-open-orders", EMPTY);
     place(&mut h, 20, "released-retry");
     advance(&mut h, 50.0);
     assert!(
@@ -224,7 +225,7 @@ fn cancel_all(h: &mut Harness, command: u32) {
 fn refused_cancel_all(h: &Harness) -> bool {
     h.failures
         .iter()
-        .any(|e| e.message.contains("reconcile before cancel-all"))
+        .any(|e| e.message.contains("before cancelling all orders"))
 }
 
 #[test]
@@ -247,7 +248,7 @@ fn an_unknown_placement_fences_cancel_all_until_the_fresh_order_read_releases() 
     assert!(
         h.failures
             .iter()
-            .any(|e| e.message.contains("reconcile before cancel-all")
+            .any(|e| e.message.contains("before cancelling all orders")
                 && e.outcome == Some(safe_cex_engine::Outcome::NotSent)),
         "cancel-all is refused NotSent while the placement is uncertain"
     );
@@ -259,8 +260,8 @@ fn an_unknown_placement_fences_cancel_all_until_the_fresh_order_read_releases() 
     // The fresh account cycle answers clean and releases the fence.
     h.reply("get-positions", EMPTY);
     h.reply("user-balance", BALANCE);
-    h.reply("private/get-open-orders", EMPTY);
     h.reply("advanced/get-open-orders", EMPTY);
+    h.reply("private/get-open-orders", EMPTY);
     h.failures.clear();
     cancel_all(&mut h, 3);
     advance(&mut h, 50.0);
@@ -283,8 +284,8 @@ fn place_on(h: &mut Harness, command: u32, symbol: &str, client: &str) {
     }));
 }
 
-/// P1 (#2282 review): a census is two reads with their own tokens. One whose Orders
-/// leg went out before a lost write must not release on its later AdvancedOrders
+/// P1 (#2282 review): a census is two reads with their own tokens. One whose first
+/// leg went out before a lost write must not release on its later
 /// leg's token; it re-censuses wholly after the write instead.
 #[test]
 fn a_census_whose_orders_leg_predates_a_lost_write_never_releases() {
@@ -313,10 +314,10 @@ fn a_census_whose_orders_leg_predates_a_lost_write_never_releases() {
     // A first lost write owes a fresh census.
     place(&mut h, 1, "first");
     lose(&mut h);
-    // That census's first page, the Orders leg, goes out and is held.
+    // That census's first page, the advanced leg, goes out and is held.
     h.reply("get-positions", EMPTY);
     h.reply("user-balance", BALANCE);
-    let first_page = h.http("private/get-open-orders");
+    let first_page = h.http("advanced/get-open-orders");
 
     // A write on another symbol leaves after that page was read, and is lost.
     place_on(&mut h, 2, "ETHUSD-PERP", "second");
@@ -324,7 +325,7 @@ fn a_census_whose_orders_leg_predates_a_lost_write_never_releases() {
 
     // The first page (pre-mark) and the last page (post-mark) both answer clean.
     h.respond(&first_page, EMPTY);
-    h.reply("advanced/get-open-orders", EMPTY);
+    h.reply("private/get-open-orders", EMPTY);
     place_on(&mut h, 3, "ETHUSD-PERP", "held-retry");
     advance(&mut h, 50.0);
     assert!(
@@ -339,8 +340,8 @@ fn a_census_whose_orders_leg_predates_a_lost_write_never_releases() {
     // The owed re-census, wholly after the write, releases it.
     h.reply("get-positions", EMPTY);
     h.reply("user-balance", BALANCE);
-    h.reply("private/get-open-orders", EMPTY);
     h.reply("advanced/get-open-orders", EMPTY);
+    h.reply("private/get-open-orders", EMPTY);
     h.failures.clear();
     place_on(&mut h, 4, "ETHUSD-PERP", "released-retry");
     advance(&mut h, 50.0);

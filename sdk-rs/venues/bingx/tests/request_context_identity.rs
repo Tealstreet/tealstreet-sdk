@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Original identity entry and typed-failure assertions on unchanged BingX.
 #[path = "../../../engine/tests/support/account_snapshot.rs"]
 mod account_snapshot;
@@ -281,10 +282,7 @@ fn cleanup(
     }
 }
 fn unsigned_headers() -> Vec<(&'static str, String)> {
-    vec![
-        ("X-SOURCE-KEY", "Tealstreet".into()),
-        ("Content-Type", "application/json; charset=utf-8".into()),
-    ]
+    vec![("X-SOURCE-KEY", "Tealstreet".into())]
 }
 fn release(
     e: &mut Engine<Probe>,
@@ -399,13 +397,13 @@ fn capacity(branch: Branch) {
         &control,
         900,
         ErrorKind::Internal,
-        "Engine request capacity reached",
+        "The account’s request queue is full. Try again shortly.",
     );
     denied(
         &ask(&mut e, NOW, 800),
         800,
         ErrorKind::Internal,
-        "Engine request capacity reached",
+        "The account’s request queue is full. Try again shortly.",
     );
     // Recovery/refill is reached only after the original admission assertion turns green.
     retire(&mut e, 1);
@@ -441,7 +439,7 @@ fn capacity(branch: Branch) {
         &ask(&mut e, NOW, 801),
         801,
         ErrorKind::Internal,
-        "Engine request capacity reached",
+        "The account’s request queue is full. Try again shortly.",
     );
     for owner in 2..=256 {
         retire(&mut e, owner);
@@ -482,7 +480,7 @@ fn invalid_clock_denies_before_native_local_or_remote_work() {
                 &ask(&mut e, now, 810),
                 810,
                 ErrorKind::InvalidInput,
-                "Invalid request context",
+                "This request couldn’t be prepared",
             );
         }
     }
@@ -587,7 +585,6 @@ fn real_local_provider_preserves_primary_secondary_wire_and_exact_codec() {
             vec![
                 ("X-SOURCE-KEY", "Tealstreet".into()),
                 ("X-BX-APIKEY", key.into()),
-                ("Content-Type", "application/json; charset=utf-8".into())
             ]
         );
         assert_eq!((request.body.as_ref(), request.route), (None, None));

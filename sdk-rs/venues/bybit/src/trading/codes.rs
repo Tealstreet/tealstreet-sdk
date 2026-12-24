@@ -121,11 +121,16 @@ pub(crate) const BYBIT: CodeTable = CodeTable {
             Key::Int(170131),
             Verdict::Refused(ErrorKind::InsufficientBalance),
         ),
+        // A reduce-only order with no position to reduce is the account's state,
+        // not the order's input: the engine's one reduce-only refusal.
+        row(
+            Key::Int(super::REDUCE_ONLY_REFUSED_CODE),
+            Verdict::Refused(ErrorKind::Rejected),
+        ),
         // Order rules the order itself broke: price limits, quantity truncated
         // to zero, notional below the minimum, a trigger on the wrong side,
         // invalid symbols, and spot size and precision limits.
         row(Key::Int(110003), Verdict::Refused(ErrorKind::InvalidInput)),
-        row(Key::Int(110017), Verdict::Refused(ErrorKind::InvalidInput)),
         row(
             Key::Range(110092, 110094),
             Verdict::Refused(ErrorKind::InvalidInput),
@@ -308,17 +313,17 @@ fn balance_and_order_rule_codes_take_their_documented_kinds() {
             "{code}"
         );
     }
-    for code in [
-        110003, 110017, 110093, 110094, 110121, 10029, 170136, 170140,
-    ] {
+    for code in [110003, 110093, 110094, 110121, 10029, 170136, 170140] {
         assert_eq!(
             kind(code),
             Verdict::Refused(ErrorKind::InvalidInput),
             "{code}"
         );
     }
-    // A contract-state refusal stays a plain rejection.
+    // A contract-state refusal stays a plain rejection, as does a reduce-only
+    // order with nothing to reduce.
     assert_eq!(kind(110023), Verdict::Refused(ErrorKind::Rejected));
+    assert_eq!(kind(110017), Verdict::Refused(ErrorKind::Rejected));
     assert!(
         BYBIT
             .status

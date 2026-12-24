@@ -34,6 +34,8 @@ struct Job {
     waiting: Vec<(String, Option<String>)>,
     /// A write took effect, so a later failure cannot mean nothing happened.
     effective: bool,
+    telemetry_request: Option<safe_cex_engine::RequestId>,
+    telemetry_status: Option<u16>,
 }
 struct Step {
     action: Action,
@@ -167,8 +169,28 @@ impl TxFlow {
                     .collect::<Result<Vec<_>, _>>();
                 (command, refs.and_then(|refs| self.cancel_steps(cx, &refs)))
             }
-            Command::CancelOrdersWithSymbols { command, orders } => {
-                (command, self.cancel_steps(cx, &orders))
+            // Only an algo naming its own lost order may supply a rowless asset (TEAL-25).
+            // A listed row always supplies its own asset, whoever names it.
+            Command::CancelOrdersWithSymbols {
+                command,
+                orders,
+                own_orders,
+            } => {
+                let refs = orders
+                    .into_iter()
+                    .map(|named| match cx.store.order(&named.id) {
+                        Some(order) => Ok(CancelOrderRef {
+                            id: named.id,
+                            symbol: order.symbol.clone(),
+                        }),
+                        None if own_orders => Ok(named),
+                        None => Err(format!(
+                            "Order {} not found; cancellation requires its row",
+                            named.id
+                        )),
+                    })
+                    .collect::<Result<Vec<_>, String>>();
+                (command, refs.and_then(|refs| self.cancel_steps(cx, &refs)))
             }
             Command::CancelSymbolOrders { command, symbol } => {
                 let refs = cx
@@ -371,6 +393,8 @@ impl TxFlow {
                     ids: vec![],
                     waiting: vec![],
                     effective: false,
+                    telemetry_request: None,
+                    telemetry_status: None,
                 });
                 self.pump_trades(cx);
             }
@@ -781,6 +805,8 @@ impl TxFlow {
         }
         self.trading.inflight = false;
         // A transport or HTTP failure may follow execution.
+        let job = self.trading.active.as_mut().unwrap();
+        job.telemetry_status = response.as_ref().ok().map(|response| response.status);
         if let Err(mut error) = response
             .map_err(|error| unknown(error).kind(ErrorKind::Network))
             .and_then(|r| parse_reply(r, request.response_type))
@@ -1001,6 +1027,18 @@ impl TxFlow {
                     {
                         error.outcome = None;
                     }
+                    // Engine-sealed managed failures fail the plan before a response
+                    // reaches the venue; the engine hook reports those.
+                    if error.outcome == Some(Outcome::Unknown) {
+                        let event = crate::unknown_outcome::unknown_event(
+                            job.command,
+                            job.telemetry_request,
+                            job.telemetry_status,
+                            job.ids.iter().map(String::as_str),
+                            std::iter::empty(),
+                        );
+                        cx.event(event.level, event.code, event.message, event.fields);
+                    }
                     self.finish_trade_owner(cx, &job, Err(error));
                 }
                 Ok(()) => self.finish_trade_owner(
@@ -1062,7 +1100,7 @@ enum Status {
 fn parse_reply(response: Response<'_>, expected: &str) -> Result<(), VenueError> {
     if response.status != 200 {
         return Err(unknown(format!(
-            "TxFlow HTTP {} execution outcome is uncertain",
+            "TxFlow didn’t confirm this change (HTTP {}). Check your open orders before trying again.",
             response.status
         )));
     }
@@ -1077,7 +1115,9 @@ fn parse_reply(response: Response<'_>, expected: &str) -> Result<(), VenueError>
     }
     if reply.status != "ok" || reply.code != Some(0) || reply.confirm.as_deref() != Some("executed")
     {
-        return Err(unknown("TxFlow execution outcome is uncertain"));
+        return Err(unknown(
+            "TxFlow didn’t confirm this change. Check your open orders before trying again.",
+        ));
     }
     let data = reply
         .data
@@ -1109,6 +1149,7 @@ fn unknown(message: impl Into<String>) -> VenueError {
     VenueError::new(message).outcome(Outcome::Unknown)
 }
 
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #[cfg(test)]
 mod tests {
     use super::*;

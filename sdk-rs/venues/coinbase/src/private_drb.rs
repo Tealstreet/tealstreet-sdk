@@ -342,6 +342,13 @@ impl Coinbase {
             Err(e) => warn(cx, e),
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn drb_authentication_request(&self, request: &Request) -> bool {
+        self.private_drb
+            .pending
+            .get(&request.ticket)
+            .is_some_and(|pending| matches!(pending.kind, Kind::Auth))
+    }
     fn drb_read(&mut self, cx: &mut Cx<'_, Pending>, kind: Kind, method: &str, params: Value) {
         self.private_drb.now = cx.now;
         let authentication = if matches!(kind, Kind::Auth) {
@@ -685,6 +692,7 @@ impl Coinbase {
                 cx.store.set_balance(balance);
             }
             Kind::Positions => {
+                cx.store.invalidate_positions();
                 let mut ids = HashSet::new();
                 let mut positions = rows(value)?
                     .into_iter()
@@ -725,6 +733,7 @@ impl Coinbase {
                     Self::drb_setting(cx, p);
                 }
                 cx.store.set_positions(positions);
+                cx.store.reconcile_positions(true);
             }
             Kind::Orders => {
                 let Some(token) = orders_token else {
@@ -1025,6 +1034,7 @@ impl Coinbase {
         true
     }
     fn drb_changes(&mut self, cx: &mut Cx<'_, Pending>, value: Value) -> Result<(), String> {
+        cx.store.invalidate_positions();
         #[derive(Deserialize)]
         struct Changes {
             #[serde(default)]

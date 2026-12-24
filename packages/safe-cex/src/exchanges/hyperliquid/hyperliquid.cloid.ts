@@ -50,7 +50,7 @@ export const readHyperliquidCloid = (value: unknown): string | undefined =>
 /**
  * What we know about an order at the moment we sign it, keyed by its cloid.
  * `price` is what the order row shows: the trigger price for TP/SL, the limit
- * price otherwise (a market order is a Gtc limit at the slippage cap).
+ * price otherwise (a market order is an Ioc limit at the slippage cap).
  */
 export type HyperliquidPlacementRecord = {
   readonly type: OrderType;

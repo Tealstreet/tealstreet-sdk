@@ -601,7 +601,21 @@ impl BitgetFutures {
         })
     }
 
-    fn public_message(&mut self, cx: &mut Cx<'_, Pending>, text: &str) {
+    /// Bitget's planned-maintenance notice: retire the socket and redial it
+    /// under the supervisor's backoff. A reconnect that fails still reports.
+    pub(crate) fn planned_reconnect(&mut self, cx: &mut Cx<'_, Pending>, index: usize) {
+        cx.notice(
+            Level::Info,
+            code::WS_DISCONNECTED,
+            "Bitget is upgrading its service; reconnecting",
+        );
+        if let Some(socket) = self.sockets[index].socket {
+            cx.close(socket);
+        }
+        self.disconnected(cx, index);
+    }
+
+    fn public_message(&mut self, cx: &mut Cx<'_, Pending>, index: usize, text: &str) {
         let message = match serde_json::from_str::<PublicMessage<'_>>(text) {
             Ok(message) => message,
             Err(error) => {
@@ -632,6 +646,9 @@ impl BitgetFutures {
             }
         };
         if message.event == "error" {
+            if wire::planned_reconnect(&message.msg) {
+                return self.planned_reconnect(cx, index);
+            }
             let topic = (
                 message.arg.channel.to_string(),
                 message.arg.inst_id.to_string(),
@@ -845,6 +862,8 @@ fn market(row: &Contract<'_>) -> Market {
         is_spot: None,
         is_perpetual: None,
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: true,
         taker_fee: None,
         maker_fee: None,
     }
@@ -891,6 +910,42 @@ fn candle(row: &CandleRow) -> Candle {
 }
 
 impl Venue for BitgetFutures {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
+    /// `minTradeUSDT`. Coin-margined sizes are not dollar contracts, so it is not applied there.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum {
+            value: if self.inverse() {
+                0.0
+            } else {
+                self.trading
+                    .min_order_value
+                    .get(&market.symbol)
+                    .copied()
+                    .unwrap_or(0.0)
+            },
+            ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        }
+    }
+
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(telemetry::engine_unknown_outcome)
+    }
+
+    fn display_name(&self) -> Option<&str> {
+        Some("Bitget")
+    }
+    /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
+    fn answers_cancel_with_symbols(&self) -> bool {
+        true
+    }
     fn http_release_veto(
         &self,
         store: &safe_cex_engine::Store,
@@ -901,6 +956,7 @@ impl Venue for BitgetFutures {
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             position_history: safe_cex_engine::PositionHistory::FillsAccount,
             cancel_all: safe_cex_engine::CancelAll::EachPlacedSymbol,
             quantity_units: if self.inverse() {
@@ -984,9 +1040,6 @@ impl Venue for BitgetFutures {
     // reconcile_uncertain reads the orders at once; the engine re-asks until a
     // fresh read clears the fence.
     fn fence_uncertain_placements(&self) -> bool {
-        true
-    }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
         true
     }
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
@@ -1135,7 +1188,7 @@ impl Venue for BitgetFutures {
             self.private_message(cx, text);
             self.account_mode_event(cx);
         } else {
-            self.public_message(cx, text);
+            self.public_message(cx, index, text);
         }
     }
     #[inline]
@@ -1191,6 +1244,13 @@ impl Venue for BitgetFutures {
                                 self.trading
                                     .min_order_value
                                     .insert(row.symbol.to_string(), row.min_trade_usdt.get());
+                                self.trading.price_limits.insert(
+                                    row.symbol.to_string(),
+                                    (
+                                        row.buy_limit_price_ratio.get(),
+                                        row.sell_limit_price_ratio.get(),
+                                    ),
+                                );
                                 let mut mapped = market(&row);
                                 if self.inverse() {
                                     if row.min_lever.get() == 0.0 {
@@ -1254,6 +1314,11 @@ impl Venue for BitgetFutures {
     fn on_response(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, response: Response<'_>) {
         if let Pending::AuthClock(context) = pending {
             return self.settle_auth_clock(cx, context, Some(response));
+        }
+        // Only a WS 30014 used to sample Bitget's clock, so REST kept signing on a drifted one
+        // for minutes and the next login expired too (TEALSTREET-NEXT-F6P).
+        if account::expired_request_clock(&response) {
+            self.read_auth_clock(cx);
         }
         if let Pending::Identity(root) = pending {
             self.identity_response(cx, &root, response);
@@ -1465,7 +1530,7 @@ impl Venue for BitgetFutures {
             } => {
                 let _ = cx.finish_http_context(&context);
                 if generation == self.account.generation {
-                    self.account_sign_failed(cx, request, &error.message);
+                    self.account_sign_failed(cx, request, error);
                     self.wake_trading(cx);
                 }
             }
@@ -1488,7 +1553,7 @@ impl Venue for BitgetFutures {
             Pending::Identity(root) if deadline => self.identity_failed(cx, &root, error),
             Pending::Leverage(read) => self.leverage_failed(cx, read, error),
             Pending::History(request) => self.query_http_failed(cx, *request, error),
-            Pending::Trade(request) => self.trade_call_failed(cx, *request, error, true),
+            Pending::Trade(request) => self.trade_http_failed(cx, *request, error),
             pending @ Pending::Discovery { .. } => self.discovery_failed(cx, &pending, error),
             pending => self.on_request_failed(cx, pending, &error.message),
         }

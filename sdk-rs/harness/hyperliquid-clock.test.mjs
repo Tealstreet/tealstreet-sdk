@@ -11,8 +11,8 @@ import { venueOf } from './venues.mjs';
 import { signHyperliquidFrame } from './hyperliquid-test-utils.mjs';
 
 const originalHashes = [
-  'a44f3bf62cb55f571d3fa6eb7f617a5499137d2e24b37ad49d29e038c9a4daa4',
-  '4d735e68ad388c615fcdb85fc0fabeec9eecbfccc573077b62a25d61419902e2',
+  '772f22cbda9a23fb714f9d8d0ee70ff1d20e0c00d4b88c9f4b1798def04f5dea',
+  '77390ec6d1cc8f5d8d76a711417392c663f45e16a4d7fb6b3c65f432ee9635a0',
 ];
 const generate = (spot) => {
   const directory = mkdtempSync(join(tmpdir(), 'hyperliquid-clock-'));

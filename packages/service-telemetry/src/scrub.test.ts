@@ -20,7 +20,9 @@ describe('scrubString', () => {
   it('scrubs proof-shaped paths while retaining short ordinary frame text', () => {
     // Long proof-shaped paths no longer get a service-specific exemption.
     const frame = '/app/services/exchange-server/src/remote-signer.ts:62:20';
-    expect(scrubString(frame)).toBe('[REDACTED]');
+    // `remote-signer` reads as a credential role, so its tail is scrubbed rather than the whole text.
+    expect(scrubString(frame)).not.toMatch(/app|services|remote|62:20/);
+    expect(scrubString(frame)).toContain('[REDACTED]');
     const shortFrame = 'at handler (worker.ts:62:20)';
     expect(scrubString(shortFrame)).toBe(shortFrame);
   });
@@ -35,7 +37,8 @@ describe('scrubString', () => {
 
   it('redacts base64 that contains a slash, which the main rule walks past', () => {
     const secret = 'aB3/dEf5GhI7jKl9MnO1pQr3StU5vWx7Yz9AbC1dEf3G';
-    expect(scrubString(`key=${secret}`)).toBe('[REDACTED]');
+    // Only the value span goes; the label stays as context (TEALSTREET-NEXT-E48).
+    expect(scrubString(`key=${secret}`)).toBe('key=[REDACTED]');
   });
 
   it('leaves ordinary prose alone', () => {

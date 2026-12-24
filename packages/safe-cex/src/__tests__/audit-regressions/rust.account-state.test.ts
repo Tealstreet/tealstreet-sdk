@@ -1,3 +1,5 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
+import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
 import type { WasmEngineLike } from '@tealstreet/safe-cex-wasm/host';
 import type { WasmEngineModule } from '../../exchanges/rust/rust.exchange';
 import type { ExchangeName, Market, Order, PlaceOrderOpts, Position, StoreData } from '../../types';
@@ -24,8 +26,10 @@ vi.mock('../../exchanges/rust/betaVenues', async (importOriginal) => {
 });
 
 const accounts: BaseExchange[] = [];
-const loaded = { markets: true, tickers: true, orders: true, positions: true, balance: true };
+// The mocked engine publishes a whole account: its positions table proves absence.
+const loaded = { markets: true, tickers: true, orders: true, positions: true, balance: true, positionsComplete: true };
 const markets: Market[] = ['BTCUSDT', 'ETHUSDT'].map((symbol) => ({
+  reduceOnlyMarket: false,
   id: symbol,
   symbol,
   base: symbol.slice(0, 3),
@@ -428,7 +432,7 @@ describe('Rust native current-account reads', () => {
       { loaded },
       r.store.markets.map((row) => row.symbol),
     );
-    expect(() => r.exchange.syncAccountState()).toThrow('not started');
+    expect(() => r.exchange.syncAccountState()).toThrow('The account is still loading');
     const starting = r.exchange.start().catch(() => {});
     await vi.advanceTimersByTimeAsync(250);
     expect(() => r.exchange.syncAccountState()).toThrow('catalog is not ready');
@@ -540,6 +544,22 @@ describe('Rust native current-account reads', () => {
       { op: 'setLeverage', symbol: 'BTCUSDT', leverage: 9, side: PositionSide.Long },
       { op: 'setLeverage', symbol: 'ETHUSDT', leverage: 9 },
     ]);
+  });
+
+  it('sends no leverage change and confirms no nuke from an incomplete positions table', async () => {
+    const r = fixture('bybit', { ...loaded, positionsComplete: false });
+    await r.start();
+    r.update({ positions: [position()] });
+    await expect(r.exchange.setAllLeverage(9)).rejects.toThrow(
+      'Positions are incomplete; no leverage changes were sent',
+    );
+    expect(r.commands.filter((c) => c.op === 'setLeverage')).toEqual([]);
+    // Without a fresh read, an empty table after the close is not proof of flat.
+    const read = fixture('mexc', { ...loaded, positionsComplete: false });
+    await read.start();
+    read.update({ positions: [position()] });
+    await expect(read.exchange.nukePositions()).rejects.toThrow('Nuke couldn’t confirm all positions were closed');
+    expect(read.commands.filter((c) => c.op === 'placeOrders')).toHaveLength(1);
   });
 
   it.each(['woo', 'grvt', 'kucoin', 'kucoinspot', 'polymarket'] as ExchangeName[])(
@@ -678,7 +698,7 @@ describe('Rust native current-account reads', () => {
     exchange.command = (c) => (c.op === 'cancelAccountOrders' ? Promise.reject(new Error('refused')) : command(c));
     const nuking = r.exchange.nukeOrders().catch((error: Error) => error);
     await vi.advanceTimersByTimeAsync(600);
-    expect(((await nuking) as Error).message).toContain('including triggers and TP/SL, may remain on this venue');
+    expect(((await nuking) as Error).message).toContain('including triggers and TP/SL. Check your open orders.');
   });
 
   it('sends no account-wide cancel from a plain cancel-all, nor on a venue without one', async () => {
@@ -698,7 +718,7 @@ describe('Rust native current-account reads', () => {
   it.each(['nuke', 'nukeOrders'] as const)(
     '%s says unseen orders may rest where no cancel reaches them, in success and in failure',
     async (method) => {
-      const unseen = /Orders placed in the last few seconds may not be cancelled on this venue: check open orders/;
+      const unseen = /Cancellation doesn’t cover every newly placed order on this exchange. Check your open orders./;
       const r = fixture('hyperliquid');
       await r.start();
       r.update({ positions: [position()] });
@@ -748,7 +768,7 @@ describe('Rust native current-account reads', () => {
     const nuking = r.exchange.nukePositions().catch((error: unknown) => error);
     await vi.advanceTimersByTimeAsync(5_000);
     expect(await nuking).toMatchObject({
-      message: 'Nuke could not confirm the account is flat: positions snapshot unavailable',
+      message: 'Nuke couldn’t confirm all positions were closed: positions snapshot unavailable',
       cause,
     });
     expect(read).toHaveBeenCalledOnce();
@@ -777,7 +797,7 @@ describe('Rust native current-account reads', () => {
     r.exchange.readPositions = () => Promise.resolve(body as never);
     const nuking = r.exchange.nukePositions().catch((thrown: Error) => thrown.message);
     await vi.advanceTimersByTimeAsync(5_000);
-    expect(await nuking).toMatch(/could not confirm the account is flat/);
+    expect(await nuking).toMatch(/Nuke couldn’t confirm all positions were closed/);
     expect(r.commands.filter((c) => c.op === 'placeOrders')).toHaveLength(1);
   });
 
@@ -829,6 +849,38 @@ describe('Rust native current-account reads', () => {
     expect(error).toHaveBeenCalledTimes(reports);
   });
 
+  it('leaves a placement blocked until orders are re-read to its caller', async () => {
+    const r = fixture();
+    await r.start();
+    const message = 'An earlier order hasn’t been confirmed.';
+    const blocked = new ExchangeError(message, { message, outcome: 'notSent', causeCode: 'ORDER_FENCED' });
+    (r.exchange as any).host.command = vi.fn().mockRejectedValue(blocked);
+    const error = vi.fn();
+    r.exchange.on('error', error);
+    const opts = { symbol: 'BTCUSDT', side: OrderSide.Buy, type: OrderType.Market, amount: 1 };
+    await expect(r.exchange.placeOrders([opts])).rejects.toBe(blocked);
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it('warns once and rejects a placement refused by the Phemex trading cap', async () => {
+    const r = fixture('phemex', loaded, false);
+    await r.start();
+    const message = 'Too many requests are in progress for Phemex trading. Your request was not sent. Try again shortly.';
+    const detail = { message, kind: 'rateLimited', outcome: 'notSent', causeCode: 'PHEMEX_TRADING_CAPACITY' };
+    const command = vi.spyOn(r.native, 'command').mockImplementation((json) =>
+      JSON.stringify([{ op: 'done', command: JSON.parse(json).command, error: message, detail }]),
+    );
+    const error = vi.fn();
+    const warning = vi.fn();
+    r.exchange.on('error', error);
+    r.exchange.on('warning', warning);
+    const opts = { symbol: 'BTCUSDT', side: OrderSide.Buy, type: OrderType.Market, amount: 1 };
+    await expect(r.exchange.placeOrders([opts])).rejects.toMatchObject(detail);
+    expect(command).toHaveBeenCalledTimes(1);
+    expect(error).not.toHaveBeenCalled();
+    expect(warning).toHaveBeenCalledExactlyOnceWith(message);
+  });
+
   it('forces an algo error past the gates that drop errors on a down stream', async () => {
     const r = fixture();
     await r.start();
@@ -851,7 +903,7 @@ describe('Rust native current-account reads', () => {
     await r.start();
     r.exchange.readPositions = () => Promise.resolve({ skipped: ['DOGEUSD_PERP'], open: [] });
     await expect(r.exchange.nukePositions()).rejects.toThrow(
-      'Nuke could not confirm the account is flat: DOGEUSD_PERP on no listed market',
+      'Nuke couldn’t confirm all positions were closed: DOGEUSD_PERP on no listed market',
     );
   });
 

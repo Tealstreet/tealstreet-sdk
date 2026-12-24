@@ -60,6 +60,8 @@ pub enum Reply {
     Intent {
         client_order_id: Option<String>,
         seq: u64,
+        /// Separately placed bracket legs listed after the entry (AGT-111).
+        protective_legs: usize,
     },
     Action {
         kind: &'static str,
@@ -404,7 +406,7 @@ pub fn translate_delegated(
     if public_only || !crate::delegated::enabled(venue) {
         return Err(refused(
             "UnsupportedMethod",
-            "DELEGATED methods are not enabled for this account",
+            "Server trading isn’t enabled for this account",
         ));
     }
     if matches!(
@@ -424,7 +426,7 @@ pub fn translate_delegated(
         return Err(refused(
             "DelegatedActionUnavailable",
             format!(
-                "DELEGATED {method} is unavailable; only place and reduce-only close are enabled"
+                "{method} isn’t available here; only placing orders and reduce-only closing are supported"
             ),
         ));
     }
@@ -444,7 +446,7 @@ pub fn translate_delegated_action(
     if public_only || !crate::delegated::enabled(venue) {
         return Err(refused(
             "UnsupportedMethod",
-            "DELEGATED methods are not enabled for this account",
+            "Server trading isn’t enabled for this account",
         ));
     }
     crate::full_writes::placement_capabilities(method, args, capabilities)?;
@@ -684,6 +686,9 @@ pub fn translate(
                     .map(|symbol| text(symbol, "symbol"))
                     .collect::<Result<Vec<_>, _>>()?;
                 out.insert("symbols".into(), symbols.into());
+            }
+            if let Some(token) = args.get(2).filter(|token| !token.is_null()) {
+                out.insert("readToken".into(), text(token, "readToken")?.into());
             }
             one(command("refreshOrders", out, true))
         }
@@ -957,6 +962,7 @@ pub fn translate(
     }
 }
 
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1545,6 +1551,13 @@ mod tests {
         );
     }
 
+    #[test]
+    fn web_refresh_account_orders_forwards_the_page_read_token() {
+        let token = "01234567-89ab-4def-8123-456789abcdef-000000000002";
+        let (wire, _) = web("refreshAccountOrders", json!([null, null, token]), &caps());
+        assert_eq!(wire["readToken"], token);
+    }
+
     // A frame-fed page engine holding uncertain writes (`orders.held`): the source
     // reads its orders, bounded (docs/plans/RUST_FRAME_FED_READ_COVER.md §5).
     #[test]
@@ -1680,13 +1693,23 @@ mod tests {
     #[test]
     fn options_stp_writes_and_rails_max_leverage_stay_unsupported_hosted() {
         let all = Capabilities {
-            options: true,
+            options: Some(safe_cex_engine::OptionCapabilities {
+                chain: true,
+                account_greeks: safe_cex_engine::OptionGreeksSource::Venue,
+                iv_orders: true,
+                market_orders: true,
+                trigger_orders: true,
+                resting_reduce_only: true,
+                native_amend: true,
+                time_in_force: &safe_cex_engine::OptionCapabilities::EVERY_TIME_IN_FORCE,
+                rfq: safe_cex_engine::OptionRfq::None,
+            }),
             stp_controls: true,
             ..caps()
         };
         for method in [
             "fetchOptionChain",
-            "fetchOptionExpiries",
+            "fetchOptionChains",
             "fetchAccountGreeks",
             "changeStpMode",
             "fetchSymbolMaxLeverage",

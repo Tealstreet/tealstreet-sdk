@@ -73,6 +73,13 @@ import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { compareClosedPnlTimes } from '../closed-pnl-sort';
+import {
+  REDUCE_ONLY_LEGS_REFUSAL,
+  refusesReduceOnlyLegs,
+  replacing,
+  stopEntryLegsRefusal,
+  stopEntryWithAttachedLegs,
+} from '../stopEntryLegs';
 import { parseAccountEquity } from './okx.account-equity';
 import { createAPI } from './okx.api';
 import { mapOkxClosedPosition } from './okx.closed-pnl';
@@ -130,7 +137,8 @@ export class OKXExchange extends BaseExchange {
     mint: () => `${BROKER_ID}${uuid()}`.slice(0, 32),
   });
 
-  // Order details see filled and cancelled orders too, so OKX can say an ID was never placed.
+  // Order details see filled and cancelled orders too, but 51603 is still only a miss: OKX bounds
+  // when an accepted order reaches this read only by an `expTime` we don't send (TEAL-43).
   findOrderByClientOrderId = async (symbol: string, clientOrderId: string): Promise<ClientOrderLookup> => {
     const inStore = this.store.orders.find(
       (order) => order.symbol === symbol && orderCarriesClientOrderId(order, clientOrderId),
@@ -152,7 +160,7 @@ export class OKXExchange extends BaseExchange {
       if (!order) return { found: false, definitive: false };
       return { found: true, order: { ...order, status: OKX_LOOKUP_STATUS[row.state] ?? order.status } };
     } catch (error: any) {
-      if (error?.response?.data?.code === OKX_ORDER_DOES_NOT_EXIST) return { found: false, definitive: true };
+      if (error?.response?.data?.code === OKX_ORDER_DOES_NOT_EXIST) return { found: false, definitive: false };
       throw error;
     }
   };
@@ -428,6 +436,7 @@ export class OKXExchange extends BaseExchange {
           const prettySymbol = this.formatMarketPrettySymbol(m, base, quote);
 
           return {
+            reduceOnlyMarket: true,
             id: m.instId,
             symbol: this.formatMarketSymbol(m),
             ...(prettySymbol ? { prettySymbol } : {}),
@@ -1588,7 +1597,7 @@ export class OKXExchange extends BaseExchange {
     };
 
     await this.cancelAlgoOrders(orders);
-    return await this.placeOrder(newOrder);
+    return await replacing(this, () => this.placeOrder(newOrder));
   };
 
   private updateTriggerAlgoOrder = async ({ order, update }: UpdateOrderOpts) => {
@@ -1806,11 +1815,17 @@ export class OKXExchange extends BaseExchange {
   };
 
   placeOrder = async (opts: PlaceOrderOpts) => {
+    // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
+    if (refusesReduceOnlyLegs(this, opts)) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     return await this.placeOrders([opts]);
   };
 
   placeOrders = async (opts: PlaceOrderOpts[]) => {
+    // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
+    if (opts.some((order) => refusesReduceOnlyLegs(this, order))) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     this.assertCallerClientOrderIds(opts);
+    // AGT-115: legs derive only from limit/market entries; an algo entry would drop them.
+    if (opts.some(stopEntryWithAttachedLegs)) this.rejectPreflight(stopEntryLegsRefusal('OKX'));
     // need to ensure position mode is loaded
     await this.getOrFetchPositionMode();
     const [algoOrders, normalOrders] = partition(opts, (o) => this.isAlgoOrder(o.type));

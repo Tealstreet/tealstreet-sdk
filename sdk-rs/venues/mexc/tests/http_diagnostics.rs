@@ -216,3 +216,30 @@ fn ordinary_http_failures_keep_their_existing_text_and_success_still_commits() {
     assert!(healthy.store().loaded().orders);
     assert!(healthy.store().loaded().positions);
 }
+
+// Any non-200 read whose body is not a refusal envelope but carries a code keeps its family and numeric code, never its text
+// (TEALSTREET-NEXT-E4W); bodies without a valid code keep the existing text.
+#[test]
+fn account_http_400_retains_the_family_and_numeric_venue_code() {
+    for (body, expected) in [
+        (
+            r#"{"code":1002,"message":"PRIVATE-CANARY"}"#,
+            "MEXC HTTP 400 requestClass=accountAssets venueCode=1002",
+        ),
+        ("<html>PRIVATE-CANARY</html>", "MEXC HTTP 400"),
+    ] {
+        let (mut e, _, reads, _) = support::private_started();
+        let request = reads
+            .iter()
+            .find(|r| r.url.contains("account/assets"))
+            .unwrap();
+        let actions = reply(&mut e, request, 400, body);
+        let logs = messages(&actions);
+        assert!(logs.contains(&expected), "{logs:?}");
+        assert!(
+            logs.iter()
+                .all(|message| !message.contains("PRIVATE-CANARY")),
+            "{logs:?}"
+        );
+    }
+}

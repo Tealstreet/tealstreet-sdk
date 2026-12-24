@@ -1,0 +1,13 @@
+{
+  "captured": "2026-12-01: WOO X mainnet, team test account with no PERP_XRP_USDT position (TEAL-42); signature headers not recorded",
+  "request": {
+    "method": "POST",
+    "url": "https://api.woox.io/v1/order",
+    "form": "broker_id=ab82cb09-cfec-4473-80a3-b740779d0644&order_price=0.6192&order_quantity=10&order_type=LIMIT&reduce_only=true&side=BUY&symbol=PERP_XRP_USDT"
+  },
+  "response": {
+    "status": 400,
+    "body": "{\"success\":false,\"code\":-1012,\"errorCode\":302138,\"message\":\"Insufficient position for reduce only order.\"}"
+  },
+  "openOrdersAfter": "{\"success\":true,\"meta\":{\"total\":0,\"records_per_page\":100,\"current_page\":1},\"rows\":[]}"
+}

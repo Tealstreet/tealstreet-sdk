@@ -102,8 +102,9 @@ completed successfully; it does not promise a venue fill or an empty future stor
 
 refused: result is null; error is {message:<bounded text>,outcome:"notSent"}.
 This requires proof that the ENTIRE action was not sent. Pre-dispatch validation,
-unadmitted account, unsupported capability, expired key and explicit native
-notSent are examples. ACK(false) is permitted only with that proof.
+unadmitted account, unsupported capability, expired key, explicit native
+notSent and a whole-action venue rejection (engine `rejected` with no partial
+effects or non-notSent element) are examples. ACK(false) is permitted only with that proof.
 
 unknown: result is null; error is {message:<bounded text>,outcome:"unknown"}.
 Any uncertain/partial action, post-dispatch interruption, malformed completion,
@@ -208,7 +209,7 @@ placement records and is not a WS API version.
 A bounded, authenticated v1 action whose operation or fields are not supported
 fails closed before any dispatch, returning `order.actionOutcome` with
 `version:1`, `outcome:"unsupported"`, `result:null`, and
-`error:{message:"Unsupported v1 action schema",outcome:"unsupported"}`.
+`error:{message:"This action isn’t supported by this version",outcome:"unsupported"}` (callers branch on `outcome`, never the text).
 This includes unknown envelope/request/action fields, nested order/target/update
 fields, unknown algo operations, and unknown nested algo fields. Invalid action
 shapes also receive this schema rejection. The server validates registration,
@@ -372,7 +373,7 @@ dispatch, and an authoritative ID-less completion of that amend returns
 `{kind:"amend",orderIds:[],protectionApplied:true}`. An ordinary amend that
 completes without an ID, or any protective amend lost after handoff, stays unknown.
 
-## Existing algo lifecycle and deferred parameter changes
+## Existing algo lifecycle and conservative parameter amendments
 
 The typed v1 vocabulary already carries chaser start/terminate/terminateAll and
 TWAP start/pause/resume/stop/cleanup/state through the resident hosted factories.
@@ -380,10 +381,44 @@ Pause/resume keeps the TWAP job ID and its remaining schedule; it does not repla
 parameters, create a new job, or imply that any venue write completed. Algo
 action outcomes remain `unknown`, reconciled through the existing account events.
 
-Parameter amendment is deferred. `chaser:amend` and `twap:amend` are unknown
-operations and return the existing typed `unsupported` outcome before dispatch.
-Do not emulate amendment with automatic stop-and-replace or change the wire
-version. Client controls can expose the existing lifecycle only.
+AGT-97 adds `chaser:amend` and `twap:amend` once in the shared Rust crates;
+LOCAL and hosted use the same implementation. Typed v1 carries
+`{kind:"algo",op,data:{id,update}}`, without a wire-version change.
+
+- Chaser `update` accepts only `limitPrice`, `offset`, and `maxAttempts`.
+  `limitPrice` is an absolute buy ceiling or sell floor; `offset` is a
+  nonnegative price-unit distance away from the passive touch. Constraints round
+  outward to the market tick; a constrained quote already on the tick is kept. Values merge with the job's prior amendments;
+  `offset:0` resets the offset, while nulls/empty patches are invalid. The usual
+  market-driven re-quote trigger is unchanged: no immediate cancel, replace, or
+  job restart. The next placement uses the amended constraints/attempt bound,
+  and a resting order already at the constrained quote is not replaced. A TWAP
+  slice's chase is not amendable on its own; amend its TWAP.
+- TWAP `update` accepts only positive `intervalMs` and `remainingSlices` (1–1000).
+  The issued-plus-remaining count remains bounded by 1000. Repartition only the
+  sum of unplaced slice quantities; preserve issued/pending children, fill
+  ownership and every issued outcome-journal row. Only a changed interval
+  re-anchors the schedule (a slice-count-only edit keeps the next slice's time):
+  it schedules the next slice from amendment time, or from the pending child's answer when
+  one is in flight. Paused jobs stay paused. Persisted duration/count encode the
+  amended interval, so restore retains the same remaining schedule.
+
+Side, symbol, size/total quantity, routing and every other field are immutable.
+Unsupported fields return a named `unsupported amend field` error before
+forwarding; finished, stopping, unknown or missing jobs refuse visibly with
+`not amendable`. Job IDs are scoped to the resident account. Typed amendment
+admission retains the original registration, owner, deadline, IO and drain
+fences. Shared factory refusals and drain refusals settle `refused/notSent`
+because these operations validate synchronously before changing future
+settings. On LOCAL, an amendment the worker cannot dispatch (stopped,
+recovering, owner change, dead engine) is reported as an error, never dropped. A successful dispatch
+retains the existing conservative `unknown` algo receipt; it never claims a
+completed venue write or permits resend. Reconcile through `chaser:amended`
+(`{id,update}`), `activeChasers`, and existing TWAP state/store updates.
+
+Mobile must enable `chaser:amend` and `twap:amend` with these payloads after the
+compatible server/SDK ship. Never emulate amendment with stop/start. Shared
+Rust changes move WASM inputs and require the matching pin at the next cut.
 
 ## Recursive JSON validation
 
@@ -394,3 +429,50 @@ field before the closed schema is checked. The admitted,
 fingerprint-bound request receives typed `unsupported` before positive ACK, job
 admission or native IO. Other admission, age and fingerprint refusals still take
 precedence. LOCAL/COSIGNED method forwarding is unchanged.
+
+## Mode release and claim
+
+Two optional init booleans carry an explicit mode choice; neither is a frame of its own.
+
+- **`releaseDelegated: true`** on a COSIGNED init: the user just chose Cosigned. After
+  this socket's own possession proof the box erases the account's DELEGATED key and bars
+  the account from DELEGATED for 48 hours. An account the box first built as COSIGNED
+  (upgraded to DELEGATED later) returns to Cosigned in place: its chases and TWAPs keep
+  running, now signed by this socket's browser (AGT-383). If a signature is in flight at
+  that moment the init is refused with transient `mode_transition_busy` and nothing
+  changes; as for a `Busy` claim, the flag is not resent and the user chooses again. An account
+  the box built as DELEGATED is still stopped ("Cosigned was selected"; resting orders
+  stay) and rebuilt as COSIGNED for this socket. A Delegated `account-signing-mode`
+  confirmation tells the two apart before the choice: `returnsInPlace: true` for the
+  in-place kind, `false` for the released kind; an older box omits it (treat as false).
+  A page that told the user the algos keep running adds **`releaseInPlaceOnly: true`**.
+  If the resident it then meets is the released kind (replaced since the confirmation), the
+  init is refused with transient `mode_transition_changed` (`residentMode: "delegated"`) and
+  nothing changes; as for `Busy`, the flag is not resent and the user chooses again. An older
+  box ignores the field.
+- **`claimDelegated: true`** on a DELEGATED init: the user just chose Delegated. It is
+  the only init that may lift that bar, and only the bar present when the init arrived.
+
+Every other confirmed DELEGATED registration of the account receives
+`{op:'error', data:[text, {forceToast:true, initRefused:true, kind:'admission', reason:'mode_released',
+transient:false, requestedMode:'delegated', residentMode:'cosigned', attached:false}]}`,
+tagged with that registration's `instanceId`. A barred DELEGATED init gets the same
+refusal as its handover answer. Clients treat `mode_released` as permanent:
+stop re-asking, and tell the user to choose Delegated again.
+
+**The bar is only as strong as this rule: a client sets either flag only on the first
+init the user's explicit choice in that client produces.** Never on a reconnect, a resume
+fallback, a key recheck, an automatic re-init, or a mode restored from settings. A choice
+that rebuilds the client's connection may carry it on that new connection's first init,
+but only while the choice is fresh (the web allows 30 s); a choice that misses it does
+not apply. A refused or `Busy` claim is not retried with the flag: the automatic retry
+meets the bar and is told `mode_released`, and the user chooses again. A DELEGATED-only
+client (mobile) that never sends `claimDelegated` stays barred for 48 hours after a
+Cosigned choice elsewhere. A restored TWAP the release stopped is answered with
+`twap:complete` (`end: "stopped"`); the client should forget its saved copy. That
+record, like the bar, lives only in the box's memory: after a box restart, a move to
+another box or 48 hours, a saved copy restores as running (paused only if a router
+interruption marker covers it), so a client must not rely on the box to forget it. The
+bar has gaps (restart, box move, the 48 h lapse, no resident to release): see
+`sdk-rs/hosts/server/DELEGATED_RETENTION.md`.
+

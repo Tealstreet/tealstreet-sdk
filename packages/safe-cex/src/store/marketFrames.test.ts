@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 
 import { Frame } from '@tealstreet/safe-cex-wasm/wire';
 import { nativeFixture } from '../__tests__/cutover/nativeFixture';
+import { reduceOnlyMarket } from '../exchanges/base';
 import { classifyMarket } from '../instrument-class/resolve';
 import { FrameStore } from './frameStore';
 import { readMarketFrame } from './marketFrames';
@@ -22,6 +23,22 @@ const readRows = (frame: Frame): Market[] => {
 };
 
 describe('native Market output through the real packed decoder', () => {
+  it('publishes the per-market reduce-only capability and defaults unknown metadata to false', () => {
+    const row = readRows(fixture())[0];
+    expect(row.reduceOnlyMarket).toBe(false);
+    const frame = nativeFixture({
+      markets: [
+        { ...row, reduceOnlyMarket: true },
+        { ...row, id: 'other', symbol: 'OTHER', reduceOnlyMarket: false },
+      ],
+    });
+    expect(readRows(frame).map((market) => market.reduceOnlyMarket)).toEqual([true, false]);
+    expect(reduceOnlyMarket(undefined)).toBe(false);
+    expect(reduceOnlyMarket({})).toBe(false);
+    expect(reduceOnlyMarket({ reduceOnlyMarket: false })).toBe(false);
+    expect(reduceOnlyMarket({ reduceOnlyMarket: true })).toBe(true);
+  });
+
   it('retains native identity, zero limits, precision and optional metadata through FrameStore serialization', () => {
     const rows = readRows(fixture());
     const store = new FrameStore();
@@ -40,7 +57,13 @@ describe('native Market output through the real packed decoder', () => {
       makerFee: 0,
     });
     expect(serialized[0]).not.toHaveProperty('option');
-    expect(serialized[1]).toMatchObject({ id: 'dated-native', prettySymbol: 'BTC/USDT XPERP', isExpiring: true });
+    expect(serialized[0]).not.toHaveProperty('isolatedOnly');
+    expect(serialized[1]).toMatchObject({
+      id: 'dated-native',
+      prettySymbol: 'BTC/USDT XPERP',
+      isExpiring: true,
+      isolatedOnly: true,
+    });
     expect(serialized[1]).not.toHaveProperty('contractSize');
     expect(serialized[1]).not.toHaveProperty('takerFee');
     expect(serialized[1].limits).not.toHaveProperty('price');
@@ -59,9 +82,14 @@ describe('native Market output through the real packed decoder', () => {
       settlement: 'cash',
       premiumAsset: 'USDT',
       settleAsset: 'USDT',
+      chain: 'BTCUSDT',
+      index: 'BTCUSDT',
+      settlementPrice: 0,
     });
     expect(rows[3].info.instrumentKind).toBe('PUT');
     expect(rows[3]).not.toHaveProperty('option');
+    // Every option reports isInverse false, even one whose terms are incomplete; a future is untouched.
+    expect([rows[1].isInverse, rows[2].isInverse, rows[3].isInverse]).toEqual([undefined, false, false]);
     expect(JSON.parse(JSON.stringify(rows[3].info))).not.toHaveProperty('strike');
   });
 

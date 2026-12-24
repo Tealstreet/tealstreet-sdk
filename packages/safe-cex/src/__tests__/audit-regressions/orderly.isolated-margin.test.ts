@@ -19,6 +19,7 @@ import { OrderlyExchange } from '../reference/orderly/orderly.exchange';
 import { ENDPOINTS } from '../reference/orderly/orderly.types';
 
 const MARKET: Market = {
+  reduceOnlyMarket: true,
   id: 'BTC/USDC:USDC',
   symbol: 'BTCUSDC',
   base: 'BTC',

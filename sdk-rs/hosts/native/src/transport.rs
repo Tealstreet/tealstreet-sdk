@@ -17,9 +17,11 @@ use tokio_tungstenite::tungstenite::{
     http::{HeaderName, HeaderValue},
 };
 
+mod egress_bans;
 mod http;
 mod websocket;
-pub use http::{BoundHttp, HttpPrepareError, HttpPrepareFuture, PreparedHttp};
+pub(crate) use http::SendFailure;
+pub use http::{BoundHttp, HttpPrepareError, HttpPrepareFuture, PreparedHttp, SendRefusal};
 
 /// Run admission unlocked, then revalidate the socket and commit around start_send.
 /// Refused handoffs stay NotSent; accepted frames never enter an async staging queue.
@@ -38,6 +40,7 @@ pub trait WebSocketWriter: Send + Sync {
 #[derive(Debug)]
 pub enum WebSocketWriteError {
     NotReady,
+    BudgetRefused,
     Send(String),
 }
 
@@ -84,6 +87,17 @@ pub trait Transport {
         _class: safe_cex_engine::request_budget::RequestClass,
     ) -> HttpPrepareFuture {
         self.prepare_http(request, intent)
+    }
+    /// Account startup uses its own host allowance; custom transports retain their policy.
+    fn prepare_http_account(
+        &self,
+        request: HttpRequest,
+        intent: safe_cex_engine::request_context::RoutingIntent,
+        class: safe_cex_engine::request_budget::RequestClass,
+        _startup: bool,
+        _write_owned: bool,
+    ) -> HttpPrepareFuture {
+        self.prepare_http_classified(request, intent, class)
     }
     /// Open a socket; report it on `events` and return where to send text.
     /// Dropping the returned sender closes the socket.
@@ -170,6 +184,34 @@ pub trait Transport {
     /// Run a request, reporting its start, body chunks and end on `events`.
     /// Bound its lifetime and report `HttpFailed` on timeout, including the body.
     fn request(&self, request: HttpRequest, events: Events);
+    /// Native command ancestry classifies legacy reads independently of HTTP method.
+    /// Check `fence` at the last controllable send; a refusal is `HttpNotSent`.
+    fn request_account(
+        &self,
+        request: HttpRequest,
+        deadline_ms: Option<f64>,
+        _class: safe_cex_engine::request_budget::RequestClass,
+        _startup: bool,
+        fence: Option<crate::CommandFence>,
+        events: Events,
+    ) {
+        if let Some(Err(message)) = fence.map(|check| check()) {
+            let refusal = SendRefusal::Authority(message);
+            let _ = events.send(HostEvent::HttpNotSent(request.id, refusal));
+            return;
+        }
+        match deadline_ms {
+            Some(deadline) => self.request_bounded(request, deadline, events),
+            None => self.request(request, events),
+        }
+    }
+    /// Opt in only when preparation and the final send enforce the absolute deadline.
+    fn request_bounded(&self, request: HttpRequest, _deadline_ms: f64, events: Events) {
+        let _ = events.send(HostEvent::HttpFailed(
+            request.id,
+            "Bounded HTTP is unsupported".into(),
+        ));
+    }
 }
 
 /// Real sockets (tungstenite over rustls) and HTTP (reqwest), body streamed.
@@ -178,9 +220,17 @@ pub struct NetworkTransport {
     http: reqwest::Client,
     routing: Option<Arc<RoutingState>>,
     io_guard: Option<IoGuard>,
+    request_budget: Option<RequestBudget>,
     venue: Option<Arc<str>>,
     report_user: Option<crate::report::ReportUser>,
+    bans: &'static egress_bans::Table,
 }
+
+/// Host policy only: no wait, route selection, credential or replay authority.
+pub type RequestBudget =
+    Arc<dyn Fn(safe_cex_engine::request_budget::RequestClass, bool) -> bool + Send + Sync>;
+pub const REQUEST_BUDGET_MESSAGE: &str =
+    "Your requests to this venue have reached their allowance. Try again shortly.";
 
 pub(crate) type IoGuard = Arc<dyn Fn() -> bool + Send + Sync>;
 fn io_allowed(guard: &Option<IoGuard>) -> bool {
@@ -198,9 +248,18 @@ impl NetworkTransport {
                 .expect("an HTTP client with the default configuration"),
             routing: None,
             io_guard: None,
+            request_budget: None,
             venue: None,
             report_user: None,
+            bans: egress_bans::Table::process(),
         }
+    }
+
+    /// A test's own ban table, in place of the process's.
+    #[cfg(test)]
+    pub(crate) fn with_bans(mut self, bans: &'static egress_bans::Table) -> Self {
+        self.bans = bans;
+        self
     }
 
     /// Attributes this transport's failure reports to `venue`.
@@ -213,6 +272,21 @@ impl NetworkTransport {
     pub fn with_report_user(mut self, user: crate::report::ReportUser) -> Self {
         self.report_user = Some(user);
         self
+    }
+
+    pub fn with_request_budget(mut self, budget: RequestBudget) -> Self {
+        self.request_budget = Some(budget);
+        self
+    }
+
+    pub fn admit_request(
+        &self,
+        class: safe_cex_engine::request_budget::RequestClass,
+        startup: bool,
+    ) -> bool {
+        self.request_budget
+            .as_ref()
+            .is_none_or(|budget| budget(class, startup))
     }
 
     /// A host-owned, generation-bound authority checked at each final IO handoff.
@@ -392,7 +466,7 @@ impl OpenFailures {
             serde_json::json!({
                 "level": "warn",
                 "source": "safe-cex-native",
-                "msg": format!("{what}: {error} ({failures} failures since the last line)"),
+                "msg": safe_cex_engine::diagnostic::scrub(&format!("{what}: {error} ({failures} failures since the last line)")),
             })
             .to_string(),
         )
@@ -416,23 +490,71 @@ fn log_failure(note: impl FnOnce(&mut OpenFailures) -> Option<String>) -> bool {
 }
 
 /// A transport failure the journal just logged, for the host's error sink.
-fn report_failure(
+struct Failure<'a> {
     kind: crate::report::ErrorKind,
-    target: &str,
+    target: &'a str,
+    route: Option<&'static str>,
+    endpoint_class: Option<&'static str>,
+    cause: &'static str,
+}
+
+fn report_failure(
+    failure: Failure<'_>,
     venue: Option<&str>,
     user: Option<&crate::report::ReportUser>,
 ) {
     crate::report::report(&crate::report::ErrorReport {
-        kind,
+        kind: failure.kind,
         user,
         label: None,
-        target: Some(target),
+        target: Some(failure.target),
         error_kind: None,
         venue_code: None,
         venue,
         startup_unloaded: None,
         startup_refused: None,
+        route: failure.route,
+        endpoint_class: failure.endpoint_class,
+        cause: Some(failure.cause),
     });
+}
+
+/// A failed request's cause as a closed class, from the transport's own
+/// error wording. Order matters: a tunnel's upstream error quotes reqwest's.
+pub(crate) fn request_cause(error: &str) -> &'static str {
+    [
+        ("Tealstreet proxy refused", "proxy_auth"),
+        ("account IO authority expired", "io_expired"),
+        ("tunnel request failed", "tunnel_upstream"),
+        ("HTTP tunnel handoff failed", "tunnel_handoff"),
+        ("HTTP tunnel connection failed", "tunnel_open"),
+        ("tunnel closed", "tunnel_closed"),
+        ("timed out", "timeout"),
+        ("error sending request", "send_failed"),
+        ("body", "body_read"),
+    ]
+    .into_iter()
+    .find_map(|(needle, cause)| error.contains(needle).then_some(cause))
+    .unwrap_or("other")
+}
+
+/// A failed socket open's cause as a closed class.
+pub(crate) fn open_cause(error: &str) -> &'static str {
+    if let Some(status) = error.split("HTTP error: ").nth(1) {
+        return match status.as_bytes().first() {
+            Some(b'5') => "http_5xx",
+            Some(b'4') => "http_4xx",
+            _ => "http_other",
+        };
+    }
+    [
+        ("relay refused", "relay_refused"),
+        ("timed out", "timeout"),
+        ("IO error", "io"),
+    ]
+    .into_iter()
+    .find_map(|(needle, cause)| error.contains(needle).then_some(cause))
+    .unwrap_or("other")
 }
 
 /// A URL's host alone: a relay URL's query names its upstream and may carry a token.
@@ -451,17 +573,25 @@ pub(crate) fn log_open_failure(
 ) {
     if log_failure(|failures| failures.note(url, error, std::time::Instant::now())) {
         report_failure(
-            crate::report::ErrorKind::SocketOpenFailed,
-            &host_of(url),
+            Failure {
+                kind: crate::report::ErrorKind::SocketOpenFailed,
+                target: &host_of(url),
+                route: None,
+                endpoint_class: None,
+                cause: open_cause(error),
+            },
             venue,
             user,
         );
     }
 }
 
-/// A venue request that failed in transport (a timeout, a refused connection), by route.
+/// A venue request that failed in transport (a timeout, a refused connection),
+/// by route label, route mode (`direct`, `proxy`, `tunnel`) and request class.
 pub(crate) fn log_request_failure(
     route: &str,
+    mode: &'static str,
+    endpoint_class: &'static str,
     error: &str,
     elapsed: Duration,
     venue: Option<&str>,
@@ -470,7 +600,17 @@ pub(crate) fn log_request_failure(
     if log_failure(|failures| {
         failures.note_request(route, error, elapsed, std::time::Instant::now())
     }) {
-        report_failure(crate::report::ErrorKind::RequestFailed, route, venue, user);
+        report_failure(
+            Failure {
+                kind: crate::report::ErrorKind::RequestFailed,
+                target: route,
+                route: Some(mode),
+                endpoint_class: Some(endpoint_class),
+                cause: request_cause(error),
+            },
+            venue,
+            user,
+        );
     }
 }
 
@@ -496,6 +636,25 @@ fn decode_message(bytes: &[u8]) -> std::io::Result<String> {
 }
 
 impl Transport for NetworkTransport {
+    fn prepare_http_account(
+        &self,
+        request: HttpRequest,
+        intent: safe_cex_engine::request_context::RoutingIntent,
+        class: safe_cex_engine::request_budget::RequestClass,
+        startup: bool,
+        write_owned: bool,
+    ) -> HttpPrepareFuture {
+        http::prepare_account(
+            self,
+            request,
+            Some(intent),
+            Some(class),
+            None,
+            startup,
+            write_owned,
+        )
+    }
+
     fn connect(
         &self,
         socket: SocketId,
@@ -562,6 +721,13 @@ impl Transport for NetworkTransport {
         context: Option<safe_cex_engine::SocketContext>,
         events: Events,
     ) -> SocketConnection {
+        if !self.admit_request(safe_cex_engine::request_budget::RequestClass::Read, true) {
+            let _ = events.send(HostEvent::WsClosed(socket, 1013));
+            return SocketConnection {
+                outgoing: mpsc::unbounded_channel().0,
+                writer: None,
+            };
+        }
         let (outgoing, mut pending) = mpsc::unbounded_channel::<String>();
         let routing = self.routing.clone();
         let guard = self.io_guard.clone();
@@ -580,6 +746,7 @@ impl Transport for NetworkTransport {
             (None, headers)
         };
         let writer = websocket::NetworkWriter::new(socket, events.clone(), guard.clone());
+        let writer = writer.with_request_budget(self.request_budget.clone());
         let driver_writer = writer.clone();
         tokio::spawn(async move {
             let writer = driver_writer;
@@ -728,11 +895,40 @@ impl Transport for NetworkTransport {
     }
 
     fn request(&self, request: HttpRequest, events: Events) {
+        self.request_legacy(request, events, None, None, true, None);
+    }
+    fn request_bounded(&self, request: HttpRequest, deadline_ms: f64, events: Events) {
+        self.request_legacy(request, events, Some(deadline_ms), None, true, None);
+    }
+    fn request_account(
+        &self,
+        request: HttpRequest,
+        deadline: Option<f64>,
+        class: safe_cex_engine::request_budget::RequestClass,
+        startup: bool,
+        fence: Option<crate::CommandFence>,
+        events: Events,
+    ) {
+        self.request_legacy(request, events, deadline, Some(class), startup, fence);
+    }
+}
+
+impl NetworkTransport {
+    fn request_legacy(
+        &self,
+        request: HttpRequest,
+        events: Events,
+        deadline_ms: Option<f64>,
+        class: Option<safe_cex_engine::request_budget::RequestClass>,
+        startup: bool,
+        fence: Option<crate::CommandFence>,
+    ) {
         // The transitional path uses the same prepared executor. Only its route
         // classification remains legacy until its venue declares context.
         let id = request.id;
         let packet = request.clone();
-        let preparation = http::prepare(self, request, None, None);
+        let preparation =
+            http::prepare_account(self, request, None, class, deadline_ms, startup, false);
         tokio::spawn(async move {
             let result = tokio::select! {
                 biased;
@@ -741,7 +937,12 @@ impl Transport for NetworkTransport {
             };
             match result.and_then(|prepared| prepared.bind(packet)) {
                 Ok(bound) => {
-                    bound.dispatch(events);
+                    if let Err(refusal) = bound.dispatch_with_fence(events.clone(), fence) {
+                        let _ = events.send(HostEvent::HttpNotSent(id, refusal));
+                    }
+                }
+                Err(HttpPrepareError::BudgetRefused) => {
+                    let _ = events.send(HostEvent::HttpBudgetRefused(id));
                 }
                 Err(error) => {
                     let _ = events.send(HostEvent::HttpFailed(id, error.message().into()));
@@ -1008,7 +1209,13 @@ mod security_tests {
         assert_eq!(decode_message(b"valid text").unwrap(), "valid text");
     }
 
-    type Reported = (&'static str, String, Option<String>, Option<String>);
+    type Reported = (
+        &'static str,
+        String,
+        Option<String>,
+        Option<String>,
+        [Option<&'static str>; 3],
+    );
     static REPORTED: std::sync::Mutex<Vec<Reported>> = std::sync::Mutex::new(Vec::new());
 
     fn record(report: &crate::report::ErrorReport<'_>) {
@@ -1017,6 +1224,7 @@ mod security_tests {
             report.target.unwrap_or_default().to_owned(),
             report.venue.map(str::to_owned),
             report.user.map(|user| user.as_str().to_owned()),
+            [report.route, report.endpoint_class, report.cause],
         ));
     }
 
@@ -1027,11 +1235,13 @@ mod security_tests {
     async fn a_logged_failure_reaches_the_error_sink_once_per_window_with_its_venue() {
         assert!(crate::report::set_error_sink(record));
         let url = "wss://sink-test.example/tunnel?ts-relay=wss%3A%2F%2Fvenue&token=t";
-        log_open_failure(url, "refused", Some("bybitdemo"), None);
-        log_open_failure(url, "refused", Some("bybitdemo"), None);
+        log_open_failure(url, "tunnel relay refused", Some("bybitdemo"), None);
+        log_open_failure(url, "tunnel relay refused", Some("bybitdemo"), None);
         log_request_failure(
             "sink-test.example via HTTP tunnel",
-            "reset",
+            "tunnel",
+            "orderRead",
+            "HTTP tunnel closed: IO error: Connection reset by peer (os error 104)",
             Duration::ZERO,
             None,
             None,
@@ -1064,7 +1274,7 @@ mod security_tests {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, target, _, _)| {
+            .filter(|(_, target, ..)| {
                 target.starts_with("sink-test.example") || target.starts_with("localhost")
             })
             .cloned()
@@ -1076,22 +1286,75 @@ mod security_tests {
                     "transport.socket_open_failed",
                     "sink-test.example".to_owned(),
                     Some("bybitdemo".to_owned()),
-                    None
+                    None,
+                    [None, None, Some("relay_refused")]
                 ),
                 (
                     "transport.request_failed",
                     "sink-test.example via HTTP tunnel".to_owned(),
                     None,
-                    None
+                    None,
+                    [Some("tunnel"), Some("orderRead"), Some("tunnel_closed")]
                 ),
                 (
                     "transport.request_failed",
                     "localhost direct".to_owned(),
                     Some("okx".to_owned()),
-                    Some("auth0|captured-owner".to_owned())
+                    Some("auth0|captured-owner".to_owned()),
+                    [Some("direct"), Some("orderRead"), Some("send_failed")]
                 ),
             ]
         );
+    }
+
+    /// Every wording the boxes' journals logged in 14 days maps to one closed
+    /// class, so a Sentry fingerprint never carries error text.
+    #[test]
+    fn transport_failures_map_to_closed_cause_classes() {
+        for (error, cause) in [
+            (
+                "HTTP tunnel closed: WebSocket protocol error: Connection reset without closing handshake (class=orderRead budget=20000ms elapsed=3ms)",
+                "tunnel_closed",
+            ),
+            (
+                "HTTP tunnel closed: IO error: Connection reset by peer (os error 104)",
+                "tunnel_closed",
+            ),
+            ("HTTP tunnel closed: tunnel closed", "tunnel_closed"),
+            (
+                "HTTP tunnel handoff failed (class=history)",
+                "tunnel_handoff",
+            ),
+            ("HTTP tunnel connection failed: timed out", "tunnel_open"),
+            (
+                "tunnel request failed: HTTP request error: error sending request for url (https://proxies.tyo.tealstreet.io/api/exchange_proxy/https://open-api.bingx.com/x?signature=82",
+                "tunnel_upstream",
+            ),
+            (
+                "HTTP request timed out (class=read budget=20000ms elapsed=20000ms)",
+                "timeout",
+            ),
+            ("error sending request (class=orderRead)", "send_failed"),
+            ("error decoding response body", "body_read"),
+            (
+                "Tealstreet proxy refused our proxy authorization (HTTP 401: Invalid JWT)",
+                "proxy_auth",
+            ),
+            ("account IO authority expired", "io_expired"),
+            ("something new", "other"),
+        ] {
+            assert_eq!(request_cause(error), cause, "{error}");
+        }
+        for (error, cause) in [
+            ("HTTP error: 502 Bad Gateway", "http_5xx"),
+            ("HTTP error: 403 Forbidden", "http_4xx"),
+            ("tunnel relay refused", "relay_refused"),
+            ("timed out after 15s", "timeout"),
+            ("IO error: Network is unreachable (os error 101)", "io"),
+            ("something new", "other"),
+        ] {
+            assert_eq!(open_cause(error), cause, "{error}");
+        }
     }
 
     #[test]

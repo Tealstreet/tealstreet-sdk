@@ -43,6 +43,12 @@ const resolveWs = (strategy: WsStrategy | undefined, o: RoutingOptions, egress: 
   if (strategy.initialSilentConnects !== undefined) out.initialSilentConnects = strategy.initialSilentConnects;
   if (strategy.ignoredMessages) out.ignoredMessages = strategy.ignoredMessages;
   if (strategy.directUrls) out.directUrls = strategy.directUrls;
+  // These passthroughs and relays reach only the mainnet venue, while testnet dials its
+  // own host: walking to one would stream production data, so testnet keeps retrying.
+  if (o.testnet && strategy.mainnetOnly) {
+    delete out.fallback;
+    return out;
+  }
   if (strategy.fallback && !out.fallback) out.fallback = strategy.fallback;
   if (strategy.relayUpstream) out.relay = buildRelayUrl(egress, strategy.relayUpstream);
   return out;

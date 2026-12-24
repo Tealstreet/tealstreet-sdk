@@ -40,8 +40,9 @@ account require a passphrase or fail private-mode validation.
 
 Native fixture signing compares local and device operations/signatures across
 REST reads, ordinary/protective orders, cancellation, cancel-all, leverage,
-cancel/proof/replacement amendments, signature-rejection re-signing and private
-socket login. Tests retain the independent npm zkLink golden signatures.
+cancel/proof/replacement amendments, write signature-rejection re-signing and private
+socket login. Signed reads never re-sign after a refusal: ApeX verifies the primary
+canonical text and refuses the whole-second legacy text wherever they differ (AGT-75). Tests retain the independent npm zkLink golden signatures.
 Malformed/canceled delegate results cannot publish partial signing batches or
 send a write; dispatched Unknown outcomes retain the existing reconciliation
 and no-replay behavior. Details: `docs/plans/callers/apexomni-hosted-signing.md`.
@@ -64,9 +65,30 @@ uses `PENDING`, `OPEN` (including partial fills), `UNTRIGGERED`, `FILLED`,
 `EXPIRED` and `CANCELED`. The mapper accepts those exact values in REST snapshots
 and private stream rows. Cancellation uses one `L`; no documented `CANCELLED`
 alias is assumed. Canceled and expired rows retain their reported fill quantities.
+
+`CANCELING` is undocumented but observed: the bounded diagnostic above captured
+`unknown order status: "CANCELING"` from apexomni-t on 2026-11-19 (exchange-01,
+11:16:55Z and 11:36:49Z) while a cancel was in flight. It maps to the
+non-terminal `Canceling`, so the order stays listed with its fills and cannot be
+amended; only a later `CANCELED` removes it.
 Unknown statuses produce `row.skipped` and preserve the existing live order;
 they cannot establish cancellation or another terminal outcome. A new mapping
 requires the actual venue value and evidence of its meaning.
+
+## Limit amends (TEAL-29)
+
+ApeX documents no order modify, so an amend cancels, proves the cancel, then places a
+replacement. ApeX also publishes and enforces no limit-price band. Live on 2026-12-02
+(team row 29, DOGE-USDT at 0.0591), post-only buys at 0.1× and sells at 10× rested, and a GTC
+buy at 1.10× filled at the book. `maxMarketPriceRange` (0.045 there) does not bound limits, so
+no band check is made before the cancel; inventing one would refuse valid orders.
+
+What still ends an amended order is a replacement ApeX refuses after the cancel landed. Live:
+moving a resting sell to 10.0 cancelled it, then the replacement drew code 3
+`ORDER_THERE_IS_NOT_ENOUGH_MARGIN_TO_OPEN_POSITION`. Code 3 is shared, so only its exact captured
+keys are refusals: that margin key (`InsufficientBalance`) and the reduce-only key. Either one
+reports "Your … order was cancelled and its replacement was declined", with no
+`order.outcome_unknown` and no reconciliation read. Any other code 3 key stays Unknown.
 
 ## Socket supervision
 
@@ -89,3 +111,28 @@ An unrelated subscription rejection does not retire an authenticated socket.
 The existing public socket policy remains separate. Deterministic lifecycle
 regressions are in `tests/socket_liveness.rs`; private replay tapes provide
 scripted evidence, not live account connectivity evidence.
+
+## Unknown outcome telemetry
+
+ApeX Omni opts into the engine's sealed-Unknown hook. Native-decoded Unknowns
+emit on the existing terminal path; engine-sealed write failures use only the
+hook. Request dispatch, refusal retries and protective put-back are unchanged.
+
+`order.outcome_unknown` emits only `command` (`apexomniWrite.<command ID>`), literal
+`unknown` outcome, decimal `request`, `placedOrderIds`, `unknownIndices` and an
+optional HTTP `status` in 100–599. Both lists stop at 16 entries. Native IDs are
+1–32 decimal digits and stay whole under the 512-byte log field limit; indices
+are 0–65535. URLs, query strings, bodies and signed payloads never enter the
+projection. NX FIELD_RULES #9262 must be merged and shipped before publication.
+
+## Causal open-orders read (TEAL-1006)
+
+`refreshes_orders` is true: every published `/v3/open-orders` read commits an account cover.
+[Its documentation](https://api-docs.pro.apex.exchange/) lists `STOP_*` and `TAKE_PROFIT_*`
+types and the `UNTRIGGERED` status under open orders, with an optional symbol filter and no
+paging. The cover dates from the orders reply's own release, also when the positions reply
+publishes the snapshot later. An order accepted, or left unconfirmed, while the read was out
+leaves it without a cover, because its row arrives after the acknowledgement.
+
+The cover speaks only for markets the client carries: an order on any other market neither blocks
+it nor is claimed absent. A row naming no market leaves the read without one.

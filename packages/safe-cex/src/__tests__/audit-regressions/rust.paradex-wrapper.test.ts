@@ -19,6 +19,7 @@ vi.mock('../../exchanges/rust/betaVenues', async (importOriginal) => {
 
 const credentials = { key: `0x${'1'.padStart(64, '0')}`, paradexAddress: '0x123', subkeyAddress: '0x456' };
 const market: Market = {
+  reduceOnlyMarket: false,
   id: 'BTC-USD-PERP',
   symbol: 'BTC-USD-PERP',
   base: 'BTC',

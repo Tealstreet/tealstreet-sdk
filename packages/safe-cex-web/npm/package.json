@@ -1,0 +1,25 @@
+{
+  "name": "@tealstreet/cosigned-client",
+  "version": "0.0.0-development",
+  "private": true,
+  "description": "Trade from a web page while a hosted server runs the account: the page keeps the key and signs",
+  "keywords": [
+    "crypto",
+    "trading",
+    "exchange",
+    "hyperliquid",
+    "wasm"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Tealstreet/tealstreet-sdk.git",
+    "directory": "packages/safe-cex-web/npm"
+  },
+  "homepage": "https://github.com/Tealstreet/tealstreet-sdk/tree/master/packages/safe-cex-web/npm#readme",
+  "type": "module",
+  "sideEffects": false,
+  "publishConfig": {
+    "access": "public"
+  },
+  "license": "MIT"
+}

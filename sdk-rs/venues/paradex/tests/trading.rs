@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display pins move; outcome and no-resend assertions stay.
 //! Trading contracts against documented request/response wire shapes.
 mod support;
 use safe_cex_engine::model::{OrderSide, OrderType, PlaceOrderOpts, TimeInForce};
@@ -50,20 +51,34 @@ const AMBIGUOUS_WRITES: &[(u16, &str)] = &[
     (504, "gateway timeout"),
 ];
 
-fn assert_dispatched_unknown(h: &Harness) {
-    let error = failed(h, 91);
+fn assert_dispatched_unknown(h: &Harness, setting: bool) {
+    // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+    let error = if setting {
+        failure(h, 91)
+    } else {
+        failed(h, 91)
+    };
     assert_eq!(
         error.outcome,
         Some(safe_cex_engine::Outcome::Unknown),
         "{error:?}"
     );
     let text = error.legacy_text().to_ascii_lowercase();
+    let guidance = if setting {
+        text.contains("check the setting before trying again") && !text.contains("open orders")
+    } else {
+        text.replace("check your open orders", "check open orders")
+            .contains("check open orders")
+    };
+    assert!(text.contains("confirm") && guidance, "{text}");
     assert!(
-        text.contains("unknown") && text.contains("check open orders"),
-        "{text}"
-    );
-    assert!(
-        !text.contains("refused") && !text.replace("may have no stop", "").contains("no stop"),
+        !text.contains("refused")
+            && !text
+                .replace(
+                    "stop was cancelled, but its replacement wasn’t confirmed",
+                    ""
+                )
+                .contains("no stop"),
         "{text}"
     );
     assert_eq!(error.protection, None);
@@ -107,7 +122,18 @@ fn dispatched_ambiguous_ordinary_writes_are_unknown_without_resend() {
             assert_eq!(writes.len(), 1, "{operation}: {:?}", h.pending);
             let request = h.take(&writes[0].url);
             h.respond(request, status, body);
-            assert_dispatched_unknown(&h);
+            assert_dispatched_unknown(&h, operation == "leverage");
+            assert_eq!(
+                h.actions
+                    .iter()
+                    .filter(|action| matches!(action,
+                        Action::Notice(safe_cex_engine::Notice::Event(event))
+                            if event.code == "order.outcome_unknown"
+                    ))
+                    .count(),
+                1,
+                "one native {operation} Unknown diagnostic"
+            );
         }
     }
 }
@@ -165,7 +191,7 @@ fn dispatched_ambiguous_protective_writes_are_unknown_without_put_back() {
             assert_eq!(writes.len(), 1, "{leg}: {:?}", h.pending);
             let request = h.take(&writes[0].url);
             h.respond(request, status, body);
-            assert_dispatched_unknown(&h);
+            assert_dispatched_unknown(&h, false);
         }
     }
 }
@@ -582,9 +608,8 @@ fn reconcile_read_only(h: &mut Harness) {
     assert!(h.pending.is_empty(), "{:?}", h.pending);
 }
 
-fn failed(h: &Harness, id: u32) -> safe_cex_engine::VenueError {
-    let error = h
-        .actions
+fn failure(h: &Harness, id: u32) -> safe_cex_engine::VenueError {
+    h.actions
         .iter()
         .rev()
         .find_map(|a| match a {
@@ -595,9 +620,25 @@ fn failed(h: &Harness, id: u32) -> safe_cex_engine::VenueError {
             }
             _ => None,
         })
-        .expect("command failed");
+        .expect("command failed")
+}
+
+fn failed(h: &Harness, id: u32) -> safe_cex_engine::VenueError {
+    let error = failure(h, id);
     if error.outcome == Some(safe_cex_engine::Outcome::Unknown) {
-        assert!(error.message.contains(ENGINE_UNKNOWN_TEXT), "{error:?}");
+        assert!(
+            safe_cex_engine::error::carries_guidance(&error.message, ENGINE_UNKNOWN_TEXT)
+                || (error.message.contains("confirm")
+                    && error
+                        .message
+                        .to_lowercase()
+                        .matches("check your open orders")
+                        .count()
+                        == 1
+                    && !error.message.contains(".;")
+                    && !error.message.contains(".:")),
+            "{error:?}"
+        );
     }
     error
 }
@@ -896,8 +937,9 @@ fn a_refused_restore_is_visibly_unprotected_and_never_retried() {
 /// The ambiguous leg may have placed protection; an earlier refusal remains true.
 fn assert_unknown_stop(h: &Harness, command: u32) {
     let error = h.result(command).unwrap_err();
+    // Native detail sits between what happened and the single action (#3726).
     assert!(
-        error.contains("outcome is unknown. Check Open Orders"),
+        error.contains("wasn’t confirmed") && error.matches("Check your open orders").count() == 1,
         "{error}"
     );
     let words = error.to_ascii_lowercase();
@@ -916,7 +958,8 @@ fn assert_unknown_put_back(h: &Harness, command: u32) {
     let error = h.result(command).unwrap_err();
     let words = error.to_ascii_lowercase();
     assert!(
-        !words.contains("no stop") || words.contains("may have no stop"),
+        !words.contains("no stop")
+            || words.contains("stop was cancelled, but its replacement wasn’t confirmed"),
         "{error}"
     );
 }
@@ -1222,7 +1265,7 @@ fn a_crossed_reference_at_planning_or_an_already_gone_stop_never_restores() {
     assert!(
         h.result(14)
             .unwrap_err()
-            .contains("outcome of your BTC-USD-PERP protection update is unknown")
+            .contains("Your BTC-USD-PERP protection update wasn’t confirmed")
     );
 }
 
@@ -1857,6 +1900,7 @@ fn unsupported_aster_commands_complete_with_an_error_instead_of_waiting_forever(
         Command::CancelOrdersWithSymbols {
             command: 191,
             orders: vec![],
+            own_orders: false,
         },
     ] {
         let mut h = private();
@@ -1952,7 +1996,10 @@ fn write_failures_preserve_definitive_text_and_separate_ambiguous_diagnostics() 
         let request = h.take("/orders");
         h.respond(request, status, body);
         if matches!(status, 408 | 429 | 500..) {
-            assert!(h.result(8).unwrap_err().contains(ENGINE_UNKNOWN_TEXT));
+            assert!(safe_cex_engine::error::carries_guidance(
+                h.result(8).unwrap_err(),
+                ENGINE_UNKNOWN_TEXT
+            ));
             assert_eq!(h.failures[0].venue_message.as_deref(), Some(text));
         } else {
             assert_eq!(h.result(8), Err(text), "{status} {body}");
@@ -1966,7 +2013,10 @@ fn write_failures_preserve_definitive_text_and_separate_ambiguous_diagnostics() 
     let request = h.take("/orders");
     h.respond(request, 200, "{}");
     assert_eq!(h.failures[0].outcome, Some(Outcome::Unknown));
-    assert!(h.result(8).unwrap_err().contains(ENGINE_UNKNOWN_TEXT));
+    assert!(safe_cex_engine::error::carries_guidance(
+        h.result(8).unwrap_err(),
+        ENGINE_UNKNOWN_TEXT
+    ));
     assert!(h.failures[0].venue_message.is_some());
     // Transport loss on a write is Unknown.
     let mut h = private();
@@ -1984,7 +2034,10 @@ fn write_failures_preserve_definitive_text_and_separate_ambiguous_diagnostics() 
         (h.failures[0].kind, h.failures[0].outcome),
         (Some(ErrorKind::Network), Some(Outcome::Unknown))
     );
-    assert!(h.result(8).unwrap_err().contains(ENGINE_UNKNOWN_TEXT));
+    assert!(safe_cex_engine::error::carries_guidance(
+        h.result(8).unwrap_err(),
+        ENGINE_UNKNOWN_TEXT
+    ));
     assert_eq!(h.failures[0].venue_message.as_deref(), Some("reset"));
     // Unsupported controls were never sent.
     for command in [
@@ -2092,7 +2145,11 @@ fn assert_aggregated_unknown_diagnostic(unknown_first: bool, malformed: bool) {
     assert_eq!(error.kind, kind);
     let text = error.legacy_text().to_ascii_lowercase();
     assert!(
-        text.contains("unknown") && text.contains("check open orders"),
+        text.contains("confirm")
+            && text
+                .to_ascii_lowercase()
+                .replace("check your open orders", "check open orders")
+                .contains("check open orders"),
         "{error:?}"
     );
     assert_eq!(
@@ -2142,7 +2199,13 @@ fn the_first_unknown_diagnostic_is_retained_and_the_next_leg_is_withheld() {
         };
         assert_eq!(error.kind, Some(kind));
         assert_eq!(error.venue_message.as_deref(), Some(diagnostic));
-        assert!(error.message.contains("unknown") && error.message.contains("Check Open Orders"));
+        assert!(
+            error.message.contains("confirm")
+                && error
+                    .message
+                    .replace("Check your open orders", "Check Open Orders")
+                    .contains("Check Open Orders")
+        );
         assert!(!h.pending.iter().any(|r| r.method != Method::Get));
     }
 }
@@ -2182,7 +2245,11 @@ fn aggregation_normalizes_transport_unknown_warning() {
         assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
         let text = error.legacy_text().to_ascii_lowercase();
         assert!(
-            text.contains("unknown") && text.contains("check open orders"),
+            text.contains("confirm")
+                && text
+                    .to_ascii_lowercase()
+                    .replace("check your open orders", "check open orders")
+                    .contains("check open orders"),
             "{error:?}"
         );
         assert_eq!(text.contains("definitive refusal"), !lost_first, "{text}");
@@ -2223,7 +2290,11 @@ fn aggregation_keeps_unknown_warning_beside_a_definitive_refusal() {
             assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
             let text = error.legacy_text().to_ascii_lowercase();
             assert!(
-                text.contains("unknown") && text.contains("check open orders"),
+                text.contains("confirm")
+                    && text
+                        .to_ascii_lowercase()
+                        .replace("check your open orders", "check open orders")
+                        .contains("check open orders"),
                 "{error:?}"
             );
             assert_eq!(
@@ -2340,7 +2411,7 @@ fn an_unknown_placement_refuses_a_retry_until_a_fresh_order_read_reconciles_it()
         !h.pending.iter().any(|r| r.method == Method::Post),
         "the retry was written while the first placement is uncertain"
     );
-    assert!(h.result(9).unwrap_err().contains("uncertain"));
+    assert!(h.result(9).unwrap_err().contains("confirm"));
     assert_eq!(
         h.failures.last().and_then(|e| e.outcome),
         Some(safe_cex_engine::Outcome::NotSent)
@@ -2349,7 +2420,7 @@ fn an_unknown_placement_refuses_a_retry_until_a_fresh_order_read_reconciles_it()
     // 2. The read in flight before the write completes; the fence holds.
     h.respond(stale, 200, r#"{"results":[]}"#);
     place(&mut h, 10, vec![opts(OrderType::Limit)]);
-    assert!(h.result(10).unwrap_err().contains("uncertain"));
+    assert!(h.result(10).unwrap_err().contains("confirm"));
     assert!(!h.pending.iter().any(|r| r.method == Method::Post));
 
     // 3. The hook's owed read, dispatched after the write, releases it.
@@ -2417,7 +2488,7 @@ fn engine_reasks_join_a_slow_post_write_read_that_then_releases_the_fence() {
         // Each re-ask joins the slow read: no restart, no second read.
         assert!(h.pending.is_empty(), "{:?}", h.pending);
         place(&mut h, 9, vec![opts(OrderType::Limit)]);
-        assert!(h.result(9).unwrap_err().contains("uncertain"));
+        assert!(h.result(9).unwrap_err().contains("confirm"));
     }
     assert_eq!(reasks, vec![1_000., 3_000., 7_000.]);
     h.respond(slow, 200, r#"{"results":[]}"#);
@@ -2451,7 +2522,7 @@ fn cancel_all_waits_for_reconciliation_after_an_unknown_placement_but_cancel_by_
         !h.pending.iter().any(|r| r.method == Method::Delete),
         "cancel-all was sent while the placement is uncertain"
     );
-    assert!(h.result(9).unwrap_err().contains("uncertain"));
+    assert!(h.result(9).unwrap_err().contains("confirm"));
     assert_eq!(
         h.failures.last().and_then(|e| e.outcome),
         Some(safe_cex_engine::Outcome::NotSent)
@@ -2463,7 +2534,7 @@ fn cancel_all_waits_for_reconciliation_after_an_unknown_placement_but_cancel_by_
     });
     let cancel = take_method(&mut h, Method::Delete, "/orders/resting");
     h.respond(cancel, 200, "{}");
-    assert!(!h.result(10).is_err_and(|e| e.contains("uncertain")));
+    assert!(!h.result(10).is_err_and(|e| e.contains("confirm")));
     // The cancel changed the order store after that read began, so its
     // snapshot cannot commit and cannot release the fence.
     h.respond(fresh, 200, r#"{"results":[]}"#);
@@ -2471,7 +2542,7 @@ fn cancel_all_waits_for_reconciliation_after_an_unknown_placement_but_cancel_by_
         command: 11,
         symbol: "BTC-USD-PERP".into(),
     });
-    assert!(h.result(11).unwrap_err().contains("uncertain"));
+    assert!(h.result(11).unwrap_err().contains("confirm"));
     // The engine's re-ask starts a new read, whose clean snapshot releases it.
     let (timer, at) = h
         .actions
@@ -2561,6 +2632,37 @@ fn a_refused_bracket_leg_is_reported_with_the_entry_as_partial() {
     assert!(h.result(9).is_err());
 }
 
+#[test]
+fn a_reduce_only_refusal_reads_as_the_engine_reason() {
+    use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+    let mut h = private();
+    let mut order = opts(OrderType::Limit);
+    order.reduce_only = Some(true);
+    place(&mut h, 90, vec![order]);
+    let r = h.take("/orders");
+    h.respond(
+        r,
+        400,
+        r#"{"error":"REDUCE_ONLY_NO_POSITION","message":"no position"}"#,
+    );
+    let error = failed(&h, 90);
+    assert_eq!(error.message, REDUCE_ONLY_REFUSED);
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Rejected));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert_eq!(error.venue_code.as_deref(), Some("REDUCE_ONLY_NO_POSITION"));
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition)
+    );
+    assert!(
+        error
+            .venue_message
+            .as_deref()
+            .is_some_and(|m| m.contains("REDUCE_ONLY_NO_POSITION")),
+        "{error:?}"
+    );
+}
+
 fn with_untriggered_stop() -> Harness {
     let mut h = private();
     let private = h
@@ -2610,8 +2712,16 @@ fn a_stop_replacement_with_unknown_outcome_says_the_stop_may_be_gone() {
         "an unknown replacement is never doubled"
     );
     let error = h.result(13).unwrap_err();
-    assert!(error.contains("may have no stop"), "{error}");
-    assert!(error.contains("Check Open Orders"), "{error}");
+    assert!(
+        error.contains("stop was cancelled, but its replacement wasn’t confirmed"),
+        "{error}"
+    );
+    assert!(
+        error
+            .replace("Check your open orders", "Check Open Orders")
+            .contains("Check Open Orders"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -2663,8 +2773,258 @@ fn expire_cancel_proof(h: &mut Harness) {
             .last()
             .unwrap()
             .message
-            .contains("Check Open Orders and your position before replacing protection")
+            .contains("Check your open orders and position before adding protection")
     );
+}
+
+fn assert_protection_unknown_event(
+    h: &Harness,
+    id: safe_cex_engine::RequestId,
+    status: Option<u16>,
+) {
+    use safe_cex_engine::{Level, Notice, Value};
+    assert_eq!(h.failures.len(), 1);
+    assert_eq!(
+        h.failures[0].outcome,
+        Some(safe_cex_engine::Outcome::Unknown)
+    );
+    assert_eq!(order_posts(h), 0, "no replacement, put-back or retry");
+    let events: Vec<_> = h
+        .actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::Event(e)) if e.code == "order.outcome_unknown" => Some(e),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events.len(), 1, "one independent protection diagnostic");
+    let event = events[0];
+    assert_eq!(event.level, Level::Warn);
+    assert_eq!(event.message, safe_cex_engine::UNKNOWN_OUTCOME_TEXT);
+    let mut fields = vec![
+        ("command", Value::from("paradex.13")),
+        ("outcome", "unknown".into()),
+        ("request", id.0.to_string().into()),
+        ("placedOrderIds", "".into()),
+        ("unknownIndices", "".into()),
+    ];
+    if let Some(status) = status {
+        fields.push(("status", status.into()));
+    }
+    assert_eq!(event.fields, fields, "exact NX #9262 projection");
+    let decimal = id.0.to_string();
+    assert!((1..=20).contains(&decimal.len()) && decimal.bytes().all(|b| b.is_ascii_digit()));
+    for (_, value) in &event.fields {
+        if let Some(value) = value.as_str() {
+            for forbidden in [
+                "http",
+                "://",
+                "/",
+                "?",
+                "=",
+                "&",
+                "{",
+                "}",
+                "signature",
+                "payload",
+                "SYNTHETIC",
+                "body",
+            ] {
+                assert!(!value.contains(forbidden), "unsafe field: {value}");
+            }
+        }
+    }
+}
+
+fn assert_cancel_sweep_unknown(first_status: u16, sweep_status: u16) {
+    let mut h = with_untriggered_stop();
+    h.command(Command::CancelSymbolOrders {
+        command: 13,
+        symbol: "BTC-USD-PERP".into(),
+    });
+    let stop = take_method(&mut h, Method::Delete, "/orders/123");
+    h.respond(stop.clone(), first_status, "");
+    let sweep = take_method(&mut h, Method::Delete, "/orders?market=");
+    h.respond(sweep.clone(), sweep_status, "");
+    let (id, status) = if first_status == 503 {
+        (stop.id, first_status)
+    } else {
+        (sweep.id, sweep_status)
+    };
+    assert_protection_unknown_event(&h, id, Some(status));
+    assert!(
+        !h.actions.iter().any(|a| matches!(
+            a,
+            Action::Notice(safe_cex_engine::Notice::CommandDone { command: 13, .. })
+        )),
+        "an Unknown leg cannot resolve as success"
+    );
+    assert!(!h.pending.iter().any(|r| r.method != Method::Get));
+    for request in [stop, sweep] {
+        h.respond(request.clone(), 503, "late duplicate");
+        h.e.handle(
+            h.now,
+            Event::HttpFailed {
+                request: request.id,
+                error: "late duplicate",
+            },
+        );
+        h.collect();
+    }
+    assert_protection_unknown_event(&h, id, Some(status));
+    assert!(!h.pending.iter().any(|r| r.method != Method::Get));
+}
+
+#[test]
+fn cancel_sweep_two_unknowns_share_one_diagnostic() {
+    assert_cancel_sweep_unknown(503, 503);
+}
+
+#[test]
+fn cancel_sweep_one_unknown_and_one_success_share_one_diagnostic() {
+    assert_cancel_sweep_unknown(503, 204);
+    assert_cancel_sweep_unknown(204, 503);
+}
+
+#[test]
+fn cancel_sweep_definite_refusals_emit_no_unknown_diagnostic() {
+    let mut h = with_untriggered_stop();
+    h.command(Command::CancelSymbolOrders {
+        command: 13,
+        symbol: "BTC-USD-PERP".into(),
+    });
+    let stop = take_method(&mut h, Method::Delete, "/orders/123");
+    h.respond(stop.clone(), 400, r#"{"error":"INVALID_PRICE"}"#);
+    let sweep = take_method(&mut h, Method::Delete, "/orders?market=");
+    h.respond(sweep.clone(), 400, r#"{"error":"INVALID_PRICE"}"#);
+    for request in [stop, sweep] {
+        h.respond(request, 503, "late duplicate");
+    }
+    assert_eq!(h.failures.len(), 1);
+    assert_eq!(
+        h.failures[0].outcome,
+        Some(safe_cex_engine::Outcome::Rejected)
+    );
+    assert_eq!(order_posts(&h), 0);
+    assert!(!h.pending.iter().any(|r| r.method != Method::Get));
+    assert!(!h.actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::Event(e)) if e.code == "order.outcome_unknown")));
+}
+
+#[test]
+fn guarded_cancel_unknown_has_one_diagnostic_and_never_starts_proof() {
+    for status in [408, 429, 503] {
+        let mut h = with_untriggered_stop();
+        amend_stop(&mut h, 13);
+        let cancel = take_method(&mut h, Method::Delete, "/orders/123");
+        let id = cancel.id;
+        h.respond(
+            cancel.clone(),
+            status,
+            "https://venue.test/orders?signature=SYNTHETIC",
+        );
+        assert_protection_unknown_event(&h, id, Some(status));
+        assert!(!h.pending.iter().any(|r| r.url.contains("/orders-history")));
+        h.respond(cancel, 204, "");
+        assert_protection_unknown_event(&h, id, Some(status));
+    }
+}
+
+#[test]
+fn cancellation_proof_unknown_has_one_correlated_diagnostic() {
+    for failure in [
+        "http",
+        "http-refusal",
+        "transport",
+        "integrity",
+        "inflight-timeout",
+        "unproven-timeout",
+    ] {
+        let mut h = with_untriggered_stop();
+        amend_stop(&mut h, 13);
+        let cancel = take_method(&mut h, Method::Delete, "/orders/123");
+        h.respond(cancel, 204, "");
+        let read = take_method(&mut h, Method::Get, "/orders-history?");
+        let id = read.id;
+        let expires = h.timer_at(h.now + 5_000.);
+        let status = match failure {
+            "http" | "http-refusal" => {
+                let status = if failure == "http" { 503 } else { 400 };
+                h.respond(read.clone(), status, r#"{"error":"https://venue.test/orders?signature=SYNTHETIC","body":"signed-payload"}"#);
+                Some(status)
+            }
+            "transport" => {
+                h.e.handle(
+                    h.now,
+                    Event::HttpFailed {
+                        request: id,
+                        error: "https://venue.test/orders?signature=SYNTHETIC",
+                    },
+                );
+                h.collect();
+                None
+            }
+            "integrity" => {
+                h.e.handle(
+                    h.now,
+                    Event::HttpStart {
+                        request: id,
+                        status: 200,
+                        headers: "",
+                    },
+                );
+                h.e.handle(
+                    h.now,
+                    Event::HttpChunk {
+                        request: id,
+                        data: &[0xff],
+                    },
+                );
+                h.e.handle(h.now, Event::HttpEnd { request: id });
+                h.collect();
+                None
+            }
+            _ => {
+                if failure == "unproven-timeout" {
+                    h.respond(read.clone(), 200, r#"{"results":[]}"#);
+                }
+                h.now += 5_000.;
+                h.e.handle(h.now, Event::TimerFired { timer: expires });
+                h.collect();
+                (failure == "unproven-timeout").then_some(200)
+            }
+        };
+        assert_protection_unknown_event(&h, id, status);
+        h.respond(
+            read,
+            200,
+            &format!(r#"{{"results":[{}]}}"#, canceled_stop_row()),
+        );
+        h.e.handle(
+            h.now,
+            Event::HttpFailed {
+                request: id,
+                error: "late duplicate",
+            },
+        );
+        h.e.handle(h.now, Event::TimerFired { timer: expires });
+        h.collect();
+        assert_protection_unknown_event(&h, id, status);
+    }
+}
+
+#[test]
+fn guarded_cancel_definite_refusal_emits_no_unknown_or_replacement() {
+    let mut h = with_untriggered_stop();
+    amend_stop(&mut h, 13);
+    let cancel = take_method(&mut h, Method::Delete, "/orders/123");
+    h.respond(cancel.clone(), 400, r#"{"error":"INVALID_PRICE"}"#);
+    assert_eq!(
+        h.failures[0].outcome,
+        Some(safe_cex_engine::Outcome::Rejected)
+    );
+    assert_eq!(order_posts(&h), 0);
+    h.respond(cancel, 503, "late");
+    assert!(!h.actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::Event(e)) if e.code == "order.outcome_unknown")));
 }
 #[test]
 fn guarded_cancel_not_found_never_authorizes_a_replacement_or_put_back() {
@@ -2727,6 +3087,13 @@ fn a_targeted_unfilled_cancel_proof_releases_exactly_one_replacement_even_after_
         );
         assert!(h.result(13).is_ok());
         assert_eq!(order_posts(&h), 0);
+        assert!(
+            !h.actions.iter().any(|action| matches!(action,
+                Action::Notice(safe_cex_engine::Notice::Event(event))
+                    if event.code == "order.outcome_unknown"
+            )),
+            "confirmed cancellation and replacement emit no Unknown diagnostic"
+        );
     }
 }
 
@@ -2994,8 +3361,12 @@ fn cancel_proof_polls_are_bounded_and_share_one_nonrenewing_deadline() {
     h.respond(cancel, 204, "");
     for n in 0..3 {
         let read = take_method(&mut h, Method::Get, "/orders-history?");
+        let id = read.id;
         h.respond(read, 200, r#"{"results":[],"next":"more"}"#);
         assert_eq!(order_posts(&h), 0);
+        if n == 2 {
+            assert_protection_unknown_event(&h, id, Some(200));
+        }
         if n < 2 {
             let timer = h.timer_at(h.now + 1_000.);
             h.now += 1_000.;
@@ -3006,7 +3377,7 @@ fn cancel_proof_polls_are_bounded_and_share_one_nonrenewing_deadline() {
     assert!(
         h.result(13)
             .unwrap_err()
-            .contains("outcome of your BTC-USD-PERP protection update is unknown")
+            .contains("Your BTC-USD-PERP protection update wasn’t confirmed")
     );
     assert!(!h.pending.iter().any(|r| r.url.contains("/orders-history")));
 }
@@ -3124,7 +3495,7 @@ fn a_failed_cancel_proof_read_never_restores_or_retries_a_write() {
         assert!(
             h.failures[0]
                 .message
-                .contains("Check Open Orders and your position before replacing protection")
+                .contains("Check your open orders and position before adding protection")
         );
         assert!(
             !h.pending
@@ -3646,7 +4017,19 @@ fn unknown_exception_serial_entry_halts_the_action_with_accepted_ids() {
         let error = failed(&h, 91);
         assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
         assert_eq!(error.partial.as_ref().unwrap().order_ids, ["accepted-id"]);
-        assert!(error.message.contains(ENGINE_UNKNOWN_TEXT), "{error:?}");
+        assert!(
+            safe_cex_engine::error::carries_guidance(&error.message, ENGINE_UNKNOWN_TEXT)
+                || (error.message.contains("confirm")
+                    && error
+                        .message
+                        .to_lowercase()
+                        .matches("check your open orders")
+                        .count()
+                        == 1
+                    && !error.message.contains(".;")
+                    && !error.message.contains(".:")),
+            "{error:?}"
+        );
         unknown_exception_journal_and_telemetry(&h);
     }
 }
@@ -3670,14 +4053,38 @@ fn unknown_exception_child_halts_later_children_and_independent_entries() {
         let error = failed(&h, 91);
         assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
         assert_eq!(error.partial.as_ref().unwrap().order_ids, ["entry"]);
-        assert!(error.message.contains(ENGINE_UNKNOWN_TEXT), "{error:?}");
+        assert!(
+            safe_cex_engine::error::carries_guidance(&error.message, ENGINE_UNKNOWN_TEXT)
+                || (error.message.contains("confirm")
+                    && error
+                        .message
+                        .to_lowercase()
+                        .matches("check your open orders")
+                        .count()
+                        == 1
+                    && !error.message.contains(".;")
+                    && !error.message.contains(".:")),
+            "{error:?}"
+        );
         unknown_exception_journal_and_telemetry(&h);
     }
 }
 
 fn unknown_exception_journal_and_telemetry(h: &Harness) {
     let error = failed(h, 91);
-    assert!(error.message.contains(ENGINE_UNKNOWN_TEXT), "{error:?}");
+    assert!(
+        safe_cex_engine::error::carries_guidance(&error.message, ENGINE_UNKNOWN_TEXT)
+            || (error.message.contains("confirm")
+                && error
+                    .message
+                    .to_lowercase()
+                    .matches("check your open orders")
+                    .count()
+                    == 1
+                && !error.message.contains(".;")
+                && !error.message.contains(".:")),
+        "{error:?}"
+    );
     let event = h
         .actions
         .iter()
@@ -3690,25 +4097,86 @@ fn unknown_exception_journal_and_telemetry(h: &Harness) {
             _ => None,
         })
         .expect("Unknown journal telemetry");
-    assert!(event.message.contains(ENGINE_UNKNOWN_TEXT));
+    assert!(safe_cex_engine::error::carries_guidance(
+        &event.message,
+        ENGINE_UNKNOWN_TEXT
+    ));
     assert!(
         event
             .fields
             .iter()
             .any(|(key, value)| *key == "outcome" && value.as_str() == Some("unknown"))
     );
-    let report = event
+    let placed = event
         .fields
         .iter()
-        .find_map(|(key, value)| (*key == "journal").then(|| value.as_str()).flatten())
-        .expect("journal snapshot");
-    let report: serde_json::Value = serde_json::from_str(report).unwrap();
+        .find_map(|(key, value)| (*key == "placedOrderIds").then(|| value.as_str()).flatten())
+        .expect("NX-approved placed identities");
+    let expected: Vec<_> = error
+        .partial
+        .as_ref()
+        .unwrap()
+        .order_ids
+        .iter()
+        .filter(|id| id.bytes().all(|byte| byte.is_ascii_digit()))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(placed, expected.join(","));
     assert_eq!(
-        report["placed"],
-        serde_json::json!(error.partial.as_ref().unwrap().order_ids)
+        event
+            .fields
+            .iter()
+            .find_map(|(key, value)| (*key == "unknownIndices").then(|| value.as_str()).flatten()),
+        Some("1")
     );
-    let unknown = report["unknown"].as_array().unwrap();
-    assert_eq!(unknown.len(), 1);
-    assert!(error.message.contains(unknown[0].as_str().unwrap()));
-    assert!(!report["notSent"].as_array().unwrap().is_empty());
+    assert!(error.message.contains("placed order IDs:"));
+    assert!(error.message.contains("unknown placements:"));
+    assert!(!event.fields.iter().any(|(key, _)| *key == "journal"));
+    assert_eq!(h.actions.iter().filter(|action| matches!(action,
+        Action::Notice(safe_cex_engine::Notice::Event(event)) if event.code == "order.outcome_unknown"
+    )).count(), 1);
+}
+
+#[test]
+fn review_unknown_telemetry_carries_decimal_accepted_ids() {
+    let mut h = private();
+    let orders = ["accepted", "uncertain"].map(|id| {
+        let mut o = opts(OrderType::Market);
+        o.client_order_id = Some(id.into());
+        o
+    });
+    place(&mut h, 91, orders.into());
+    h.reply(
+        "/orders",
+        r#"{"id":"1681462770114201709","client_id":"accepted"}"#,
+    );
+    let second = take_method(&mut h, Method::Post, "/orders");
+    h.respond(second, 200, "{}");
+    let error = failed(&h, 91);
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    let events: Vec<_> = h
+        .actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(safe_cex_engine::Notice::Event(e))
+                if e.code == "order.outcome_unknown" =>
+            {
+                Some(e)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert!(
+        events[0]
+            .fields
+            .contains(&("placedOrderIds", "1681462770114201709".into())),
+        "{:?}",
+        events[0]
+    );
+    assert!(
+        events[0].fields.contains(&("unknownIndices", "1".into())),
+        "{:?}",
+        events[0]
+    );
 }

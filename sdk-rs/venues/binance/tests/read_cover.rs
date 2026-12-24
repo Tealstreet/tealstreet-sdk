@@ -219,8 +219,7 @@ fn advertises_covers(variant: safe_cex_venue_binance::Variant, portfolio_margin:
     flags & 1 << safe_cex_engine::Capabilities::ORDER_READ_COVERS_BIT != 0
 }
 
-/// Every frame-fed alias (USD-M, PM, COIN-M, spot) advertises read covers;
-/// options, whose orders read commits no cover, does not.
+/// Every alias advertises read covers: each one's open-orders read commits them.
 #[test]
 fn binance_advertises_read_covers() {
     use safe_cex_venue_binance::Variant;
@@ -229,10 +228,10 @@ fn binance_advertises_read_covers() {
         (Variant::UsdM, true),
         (Variant::CoinM, false),
         (Variant::Spot, false),
+        (Variant::Options, false),
     ] {
         assert!(advertises_covers(variant, pm), "{variant:?} pm {pm}");
     }
-    assert!(!advertises_covers(Variant::Options, false));
 }
 
 /// A loaded USD-M source, its startup orders read answered and nothing out.
@@ -360,6 +359,7 @@ fn loaded_variant(variant: &str) -> (Harness, &'static [&'static str]) {
                 r#"{"dualSidePosition":false}"#,
             ),
             ("/papi/v1/um/positionRisk", "[]"),
+            ("/papi/v1/um/symbolConfig", "[]"),
             ("/papi/v1/balance", "[]"),
         ],
         "coinm" => &[

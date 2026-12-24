@@ -4,6 +4,7 @@ mod account;
 mod history;
 mod public_read;
 pub mod sign;
+mod telemetry;
 mod trading;
 mod wire;
 
@@ -765,10 +766,43 @@ fn valid_level(price: f64, size: f64) -> bool {
     (0.0..=1.0).contains(&price) && size >= 0.0
 }
 impl Venue for Polymarket {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
+        Some(matches!(pending, Pending::Trade(_)))
+    }
+    fn display_name(&self) -> Option<&str> {
+        Some("Polymarket")
+    }
+    // `precision.amount` counts decimal places (2, as in polymarket.exchange.ts:433), not a step.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum {
+            step: 10f64.powi(-(market.precision.amount.trunc() as i32)),
+            ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        }
+    }
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(telemetry::engine_unknown)
+    }
+
+    /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
+    fn answers_cancel_with_symbols(&self) -> bool {
+        true
+    }
     fn http_plans() -> bool {
         false
     }
     type Pending = Pending;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
+        match pending {
+            Pending::Trade(request) => Some(request.command()),
+            _ => None,
+        }
+    }
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
         use safe_cex_engine::startup::Sections as S;
         match pending {
@@ -1232,6 +1266,8 @@ impl Venue for Polymarket {
                         is_spot: None,
                         is_perpetual: None,
                         is_read_only: None,
+                        isolated_only: None,
+                        reduce_only_market: false,
                         taker_fee: None,
                         maker_fee: None,
                     });
@@ -1270,8 +1306,11 @@ impl Venue for Polymarket {
         _reason: safe_cex_engine::request_context::Error,
         error: VenueError,
     ) {
-        cx.with_startup_request_failure(pending, error, |cx, pending, error| {
-            self.on_http_failed(cx, pending, error);
+        cx.with_startup_request_failure(pending, error, |cx, pending, error| match pending {
+            Pending::Trade(request) if request.is_write() => {
+                self.trading_unsent(cx, request, error)
+            }
+            pending => self.on_http_failed(cx, pending, error),
         });
     }
     fn on_http_failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: VenueError) {
@@ -1388,7 +1427,7 @@ impl Venue for Polymarket {
             // The engine repairs subscriptions itself; it never forwards this.
             Command::RepairSubscription(_) => {}
             Command::FetchOptionChain { .. }
-            | Command::FetchOptionExpiries { .. }
+            | Command::FetchOptionChains { .. }
             | Command::FetchAccountGreeks { .. } => {
                 public_read::local(
                     cx,
@@ -1466,14 +1505,35 @@ impl Venue for Polymarket {
                     cx.clear_timer(t);
                 }
             }
-            Command::CancelOrdersWithSymbols { command, orders } => self.trading_command(
-                cx,
-                Command::CancelOrders {
-                    command,
-                    ids: orders.into_iter().map(|o| o.id).collect(),
-                },
-            ),
-            Command::AmendOrderWithSymbol { .. } => {
+            // Cancelling by id still requires a row unless an algo names its own
+            // lost order (TEAL-25). Validate the whole batch before starting it.
+            Command::CancelOrdersWithSymbols {
+                command,
+                orders,
+                own_orders,
+            } => {
+                if !own_orders
+                    && let Some(named) = orders.iter().find(|o| cx.store.order(&o.id).is_none())
+                {
+                    cx.refuse_command(
+                        Operation::Mutation,
+                        VenueError::new(format!(
+                            "Order {} not found; cancellation requires its row",
+                            named.id
+                        ))
+                        .outcome(safe_cex_engine::Outcome::NotSent),
+                    );
+                    return;
+                }
+                self.trading_command(
+                    cx,
+                    Command::CancelOrders {
+                        command,
+                        ids: orders.into_iter().map(|o| o.id).collect(),
+                    },
+                )
+            }
+            Command::AmendOrderWithSymbol { .. } | Command::CancelVisibleOrder { .. } => {
                 public_read::local(
                     cx,
                     safe_cex_engine::request_context::Operation::Mutation,

@@ -4,6 +4,7 @@ import {
   classifiedError,
   deserializeCommandError,
   exchangeErrorCategory,
+  engineEventClassified,
   exchangeErrorTags,
   isErrorReported,
   markErrorReported,
@@ -12,6 +13,43 @@ import {
 
 // The worker and normal CLI share this exact allowlist at their clone boundary.
 describe('command outcome serialization', () => {
+  it('carries an amend target across the worker clone into closed diagnostic tags', () => {
+    const amendTarget = { orderType: 'stop_market', reduceOnly: false, market: 'builderPerp' };
+    const source = { message: 'not sent', outcome: 'notSent', amendTarget: { ...amendTarget, symbol: 'X' } };
+    const restored = deserializeCommandError(structuredClone(serializeCommandError(source)));
+    expect(restored.amendTarget).toEqual(amendTarget);
+    expect(classifiedError(restored)?.amendTarget).toEqual(amendTarget);
+    expect(exchangeErrorTags(restored)).toMatchObject({
+      amend_order_type: 'stop_market',
+      amend_reduce_only: 'false',
+      amend_market: 'builderPerp',
+    });
+    expect(exchangeErrorTags({ amendTarget: { ...amendTarget, market: 'BTC-PERP' } })).not.toHaveProperty('amend_market');
+  });
+
+  it('preserves the terminal route cause through worker cloning and diagnostic tags', () => {
+    const detail = { kind: 'unsupported', causeCode: 'UNSUPPORTED_VENUE_ROUTE' };
+    const restored = deserializeCommandError(structuredClone(serializeCommandError({ message: 'route refused', ...detail })));
+    expect(classifiedError(restored)).toMatchObject(detail);
+    expect(engineEventClassified({ code: 'request.failed', fields: detail })).toMatchObject(detail);
+    expect(exchangeErrorTags(restored)).toMatchObject({ cause_code: 'UNSUPPORTED_VENUE_ROUTE' });
+  });
+
+  // TEALSTREET-NEXT-ERT: Bybit's code-less private auth refusals reach Sentry as a closed reading.
+  it('tags how the engine read a code-less auth refusal, and only its closed readings', () => {
+    const lapsed = { code: 'stream.unavailable', fields: { authRefusal: 'lapsed' } };
+    expect(engineEventClassified(lapsed)).toEqual({ authRefusal: 'lapsed' });
+    expect(exchangeErrorTags(engineEventClassified(lapsed))).toEqual({ auth_refusal: 'lapsed' });
+    const invalid = { code: 'auth.rejected', fields: { authRefusal: 'keyInvalid', kind: 'authInvalid' } };
+    expect(exchangeErrorTags(engineEventClassified(invalid))).toMatchObject({
+      auth_refusal: 'keyInvalid',
+      error_kind: 'authInvalid',
+    });
+    expect(exchangeErrorTags(classifiedError({ authRefusal: 'unrecognised' }))).toEqual({ auth_refusal: 'unrecognised' });
+    expect(classifiedError({ authRefusal: 'Params Error' })).toBeUndefined();
+    expect(exchangeErrorTags({ authRefusal: 'API key is invalid.' })).toEqual({});
+  });
+
   it('preserves reporting state through the shared worker and CLI allowlist', () => {
     const original = new Error('reported');
     markErrorReported(original);
@@ -279,6 +317,12 @@ it('keeps closed history row evidence through worker serialization without extra
 
 describe('closed history diagnostic tags', () => {
   it.each([
+    'ORDER_GONE',
+    'STALE_NONCE',
+    'ORDER_FENCED',
+    'PROTECTIVE_AMEND_REFUSED',
+    'REDUCE_ONLY_NO_POSITION',
+    'POST_ONLY_WOULD_TAKE',
     'HISTORY_RATE_LIMITED',
     'HISTORY_AUTH_INVALID',
     'HISTORY_AUTH_PERMISSION',
@@ -361,6 +405,24 @@ it('preserves a closed settled-write command through worker classification and S
   }
 });
 
+// TEALSTREET-NEXT-F3T: a read that hit the host's 120 s command wait reported no action at all.
+it('names a failed read command through worker classification and Sentry tags, apart from writes', () => {
+  const timeout = Object.assign(new Error('This action timed out after 120000 ms'), {
+    name: 'CommandTimeoutError', code: 'COMMAND_TIMEOUT', command: 'fetchOrderHistory', timeoutMs: 120000,
+  });
+  const restored = deserializeCommandError(structuredClone(serializeCommandError(timeout)));
+  const classified = classifiedError(restored);
+  expect(classified).toEqual({ readCommand: 'fetchOrderHistory' });
+  expect(exchangeErrorTags(classified)).toEqual({ error_read_command: 'fetchOrderHistory' });
+  expect(exchangeErrorTags(restored)).toEqual({ error_read_command: 'fetchOrderHistory' });
+  // A write keeps its own tag and never doubles as a read.
+  expect(exchangeErrorTags({ command: 'placeOrders' })).toEqual({ error_command: 'placeOrders' });
+  for (const command of ['fetchOHLCV', 'PRIVATE_COMMAND_CANARY', 'subscribeCandles', {}, 7]) {
+    expect(classifiedError({ command })).toBeUndefined();
+    expect(exchangeErrorTags({ readCommand: command })).not.toHaveProperty('error_read_command');
+  }
+});
+
 it('never copies arbitrary command text into classified error tags', () => {
   for (const command of ['apiKey=PRIVATE_COMMAND_CANARY', 'https://signed?secret=PRIVATE_COMMAND_CANARY',
     'fetchOHLCV', '__proto__', {}, 123]) {
@@ -368,4 +430,32 @@ it('never copies arbitrary command text into classified error tags', () => {
     expect(classifiedError(error)).not.toHaveProperty('command');
     expect(exchangeErrorTags(error)).not.toHaveProperty('error_command');
   }
+});
+
+it('keeps a protective edit refusal through worker and event classification', () => {
+  const error = {
+    message: 'Refresh and check your open orders',
+    kind: 'invalidInput',
+    outcome: 'notSent',
+    causeCode: 'PROTECTIVE_AMEND_REFUSED',
+  };
+  const serialized = serializeCommandError(error);
+  expect(classifiedError(deserializeCommandError(structuredClone(serialized)))).toMatchObject({
+    kind: 'invalidInput',
+    outcome: 'notSent',
+    causeCode: 'PROTECTIVE_AMEND_REFUSED',
+  });
+  expect(engineEventClassified({ code: 'order.rejected', fields: error })).toMatchObject({
+    kind: 'invalidInput',
+    outcome: 'notSent',
+    causeCode: 'PROTECTIVE_AMEND_REFUSED',
+  });
+});
+
+it.each(['REDUCE_ONLY_NO_POSITION', 'POST_ONLY_WOULD_TAKE'] as const)('keeps %s through the worker and public error event', (causeCode) => {
+  const error = { message: 'localized venue text', kind: 'rejected', outcome: 'rejected', causeCode };
+  const serialized = serializeCommandError(error);
+  expect(classifiedError(serialized)).toMatchObject({ kind: 'rejected', outcome: 'rejected', causeCode });
+  expect(engineEventClassified({ code: 'order.rejected', fields: { causeCode } })).toEqual({ causeCode });
+  expect(classifiedError({ causeCode: 'UNRECOGNIZED_CODE' })).toBeUndefined();
 });

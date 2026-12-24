@@ -491,6 +491,37 @@ describe('virtualClock', () => {
 
       (global as any).window = originalWindow;
     });
+
+    // A browser worker's scheduled tick fetches nothing, so a discard there loses
+    // the page-pushed offset until the next push.
+    it.each([
+      { name: 'an on-time tick', wallGapMs: 0, monotonicGapMs: 0, discards: false },
+      { name: 'a tick 90 s late', wallGapMs: 90_000, monotonicGapMs: 90_000, discards: false },
+      { name: 'a device sleep', wallGapMs: 120_000, monotonicGapMs: 0, discards: true },
+      { name: 'a frozen tab', wallGapMs: 120_000, monotonicGapMs: 120_000, discards: true },
+      { name: 'a freeze across a backward wall step', wallGapMs: -60_000, monotonicGapMs: 120_000, discards: true },
+    ])('discards the cached offset only after a real gap: $name', async ({ wallGapMs, monotonicGapMs, discards }) => {
+      const originalWindow = global.window;
+      (global as any).window = undefined;
+      let monotonicMs = 0;
+      vi.spyOn(performance, 'now').mockImplementation(() => monotonicMs);
+      try {
+        virtualClock.syncFromServerTime(Date.now() + 10_000);
+        await virtualClock.start();
+        expect((virtualClock as any).offsetMs).toBe(10_000);
+
+        // Time the timers never saw: the device was suspended or the thread frozen.
+        vi.setSystemTime(Date.now() + wallGapMs);
+        monotonicMs += monotonicGapMs;
+        monotonicMs += TIME_SYNC_INTERVAL_MS;
+        await vi.advanceTimersByTimeAsync(TIME_SYNC_INTERVAL_MS);
+
+        expect((virtualClock as any).offsetMs).toBe(discards ? 0 : 10_000);
+        expect(vi.getTimerCount()).toBe(1);
+      } finally {
+        (global as any).window = originalWindow;
+      }
+    });
   });
 
   it('publishes the existing Node OS-clock refresh to protocol-clock subscribers without venue I/O', async () => {

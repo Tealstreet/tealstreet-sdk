@@ -88,7 +88,7 @@ impl Trading {
         let Entry::Preflight(owner, _) = &entry else {
             return;
         };
-        let context = match cx.preflight_read_context(
+        let context = match cx.preflight_public_read_context(
             owner,
             Policy {
                 operation: Operation::Read,
@@ -181,7 +181,7 @@ impl Trading {
                 });
             self.observe_reference(&guard.order.symbol, read.source, value, at);
         }
-        if let Err(error) = guard.check(cx.store, &self.references, cx.now, false) {
+        if let Err(error) = guard.check(cx.store, &self.references, cx.now) {
             read.entry.reject(cx, error);
             return;
         }

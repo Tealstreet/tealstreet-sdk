@@ -8,6 +8,7 @@ use safe_cex_engine::fresh_positions::FreshPositions;
 use safe_cex_engine::json::{self, ArrayAt};
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
+use safe_cex_engine::order_read_cover::{OrderReadMark, OrderReadScope};
 use safe_cex_engine::request_context::RetryPolicy;
 use safe_cex_engine::selected_read::{AdmittedRead, ReadPolicy, ReadRequest, SelectedRead};
 use safe_cex_engine::{Cx, Fill, Method, OrderSnapshotToken, TimerId, VenueError, num};
@@ -17,6 +18,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// How soon `readPositions` tries again after a read a newer stream row held.
 const FRESH_POSITIONS_RETRY_MS: f64 = 500.0;
+const AMEND_CENSUS_MS: f64 = 250.0;
+const AMEND_CONFIRM_MS: f64 = 2_000.0;
 /// A skipped row is an error only when the store has no copy for it to keep.
 fn skip_level(stored: bool) -> Level {
     if stored { Level::Warn } else { Level::Error }
@@ -31,6 +34,13 @@ fn commit_split(
     let kept = rows.split_off(accepted);
     (rows, kept)
 }
+
+/// The advanced list and then the regular one are the whole account. Whether a waiting trigger is
+/// in both is undocumented, so the order matters: one that fires in between moves to the regular.
+const ORDERS_READ: OrderReadScope<'static> = OrderReadScope::Account {
+    key: "orders",
+    account: &["orders"],
+};
 
 #[derive(Clone, Copy)]
 pub enum Read {
@@ -81,6 +91,7 @@ pub struct Account {
     pub busy: bool,
     pub revision: u64,
     pub count: u32,
+    /// The advanced list, waiting for the regular one.
     pub order_rows: Option<SnapshotBuilder<String, Order>>,
     pub order_revision: u64,
     order_token: Option<OrderSnapshotToken>,
@@ -92,6 +103,8 @@ pub struct Account {
     /// Orders leg and its last leg may have read a page before a lost write: re-census.
     pub(crate) writes: u64,
     census_writes: u64,
+    /// The advanced list's release: the census is as old as its first leg.
+    order_mark: Option<OrderReadMark>,
     order_versions: HashMap<String, u64>,
     position_versions: HashMap<String, u64>,
     symbol_closures: HashMap<String, (u64, f64)>,
@@ -107,6 +120,10 @@ pub struct Account {
     order_skips: RowReports<String>,
     /// Stored order ids last seen in the advanced list or channel; the rest are regular.
     advanced_orders: HashSet<String>,
+    /// The census an amend burst asks for 250 ms after its last ack (TEAL-226).
+    pub(crate) amend_census: Option<TimerId>,
+    /// One confirming census 2 s after the burst's last ack, past a lagging replica.
+    pub(crate) amend_confirm: Option<TimerId>,
 }
 
 #[derive(Deserialize)]
@@ -227,7 +244,9 @@ impl OrderRow<'_> {
 #[derive(Deserialize)]
 struct PositionRow<'a> {
     instrument_name: &'a str,
+    #[serde(borrow, deserialize_with = "position_number")]
     quantity: &'a str,
+    #[serde(borrow, deserialize_with = "position_number")]
     cost: &'a str,
     #[serde(default)]
     open_position_pnl: Option<&'a str>,
@@ -241,6 +260,12 @@ struct PositionRow<'a> {
     liquidation_price: Option<&'a str>,
     #[serde(default)]
     update_timestamp_ms: Option<f64>,
+}
+fn position_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<&'de str, D::Error> {
+    let value = <&str>::deserialize(d)?;
+    num::parse_decimal(value)
+        .ok_or_else(|| serde::de::Error::custom("unreadable position number"))?;
+    Ok(value)
 }
 impl PositionRow<'_> {
     fn position(&self, now: f64) -> Position {
@@ -397,7 +422,7 @@ fn row_label(key: &RowKey<'_>) -> Option<String> {
 // Rows for instruments outside the loaded markets are ignored whether or not they map.
 fn foreign(cx: &Cx<'_, Pending>, key: Option<&RowKey<'_>>) -> bool {
     key.and_then(|k| k.instrument_name)
-        .is_some_and(|symbol| cx.store.market(symbol).is_none())
+        .is_some_and(|symbol| !symbol.is_empty() && cx.store.market(symbol).is_none())
 }
 
 /// Applies each mappable row of a pushed frame; bad rows are skipped with one summary per frame.
@@ -451,6 +476,26 @@ impl Cryptocom {
         } else if !self.account.busy {
             self.account.reconcile_owed = true;
         }
+        self.reconcile(cx);
+    }
+    /// An amend ack is "simply a confirmation of the request", so the burst it ends
+    /// gets a census and a confirming one; neither waits for the 10 s poll.
+    pub(crate) fn schedule_amend_census(&mut self, cx: &mut Cx<'_, Pending>) {
+        for timer in [
+            self.account.amend_census.take(),
+            self.account.amend_confirm.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            cx.clear_timer(timer);
+        }
+        self.account.amend_census = Some(cx.set_timer(AMEND_CENSUS_MS));
+        self.account.amend_confirm = Some(cx.set_timer(AMEND_CONFIRM_MS));
+    }
+    /// An owed census reads orders in the next cycle, or right after the running one.
+    pub(crate) fn amend_census_due(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.account.reconcile_owed = true;
         self.reconcile(cx);
     }
     pub(crate) fn reconcile(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -612,6 +657,7 @@ impl Cryptocom {
         }
         self.account.order_rows = None;
         self.account.order_token = None;
+        self.account.order_mark = None;
         cx.retried_failure("cryptocom.account:471", error);
         let leg = request.read;
         if matches!(leg, Read::Positions) {
@@ -623,7 +669,12 @@ impl Cryptocom {
             let read = self.account.positions_read;
             self.account.fresh_positions.failed(cx, 0, read, &fresh);
         }
+        self.owe_orders_while_stale(cx);
         self.schedule_reconcile(cx);
+    }
+    /// Until a list lands after a stream gap, every census reads orders, not each fourth.
+    fn owe_orders_while_stale(&mut self, cx: &Cx<'_, Pending>) {
+        self.account.reconcile_owed |= cx.store.loaded().orders_stale;
     }
     pub(crate) fn account_item(
         &mut self,
@@ -631,12 +682,16 @@ impl Cryptocom {
         request: &mut Request,
         item: &str,
     ) {
-        let result = match &mut request.rows {
+        if matches!(request.rows, Rows::Positions(_)) {
+            cx.store.invalidate_positions();
+        }
+        let mapped = match &mut request.rows {
             Rows::Positions(rows) => serde_json::from_str::<PositionRow>(item).map(|row| {
                 self.account.position_skips.forget(row.instrument_name);
                 if cx.store.market(row.instrument_name).is_some() {
                     rows.push(row.position(cx.now));
-                } else if num::parse(row.quantity) != 0.0 {
+                } else if num::parse(row.quantity) != 0.0 || num::parse(row.cost) != 0.0 {
+                    // Native cost beside a zero quantity is still unproven exposure.
                     if self.malformed_markets.contains(row.instrument_name) {
                         request.invalid = true;
                         cx.notice(Level::Warn, code::SNAPSHOT_DISCARDED, "Crypto.com owned position market unavailable; preserving previous snapshot");
@@ -649,8 +704,8 @@ impl Cryptocom {
                 } else if row.quantity.parse::<f64>().is_err() {
                     request.unlisted.push(row.instrument_name.to_owned());
                 }
-            }),
-            Rows::Orders(rows) => serde_json::from_str::<OrderRow>(item).map(|row| {
+            }).is_ok(),
+            Rows::Orders(rows) => serde_json::from_str::<OrderRow>(item).ok().filter(|row| !row.instrument_name.is_empty()).map(|row| {
                 self.account.order_skips.forget(&id(row.order_id));
                 if cx.store.market(row.instrument_name).is_some() {
                     rows.push(row.order(cx.now, cx.store.order(&id(row.order_id))));
@@ -664,14 +719,14 @@ impl Cryptocom {
                         );
                     }
                 }
-            }),
+            }).is_some(),
             Rows::Balance(balance) => serde_json::from_str::<BalanceRow>(item).map(|row| {
                 if balance.is_none() {
                     *balance = Some((row.balance(), row.currencies(cx)));
                 }
-            }),
+            }).is_ok(),
         };
-        if result.is_ok() {
+        if mapped {
             return;
         }
         let key = row_key(item);
@@ -841,8 +896,17 @@ impl Cryptocom {
                             .or_insert(time);
                     }
                 }
-                cx.store
-                    .set_positions(rows.into_iter().filter(|p| p.contracts > 0.0).collect());
+                cx.store.set_positions(
+                    rows.into_iter()
+                        .filter(|p| p.contracts != 0.0 || p.notional != 0.0)
+                        .collect(),
+                );
+                cx.store.reconcile_positions(
+                    !rejected
+                        && !held
+                        && request.unlisted.is_empty()
+                        && request.revision == self.account.revision,
+                );
                 let read = self.account.positions_read;
                 if rejected {
                     let error = VenueError::new("Crypto.com positions: a row could not be mapped");
@@ -885,24 +949,38 @@ impl Cryptocom {
                     self.account.order_read_fresh =
                         std::mem::take(&mut self.account.reconcile_owed);
                     self.account.census_writes = self.account.writes;
-                    self.read_account(cx, Read::Orders, 0);
+                    self.read_account(cx, Read::AdvancedOrders, 0);
                 } else {
                     self.account.count += 1;
                     self.schedule_reconcile(cx);
                 }
             }
             Rows::Orders(rows) => {
-                if let Read::Orders = request.read {
+                if let Read::AdvancedOrders = request.read {
+                    self.account.order_mark = cx.order_read_mark();
                     self.account.order_rows = Some(rows);
-                    self.read_account(cx, Read::AdvancedOrders, 0);
+                    self.read_account(cx, Read::Orders, 0);
                 } else {
-                    if let (Some(regular), Some(token)) = (
+                    let regular = rows;
+                    if let (Some(advanced), Some(token), Some(mark)) = (
                         self.account.order_rows.take(),
                         self.account.order_token.take(),
+                        self.account.order_mark.take(),
                     ) {
-                        let clean = regular.rejected() == 0 && rows.rejected() == 0;
-                        let unproven: Vec<String> = [regular.unproven(), rows.unproven()].concat();
-                        let committed = cx.store.commit_orders_snapshot([token], |current| {
+                        let clean = regular.rejected() == 0 && advanced.rejected() == 0;
+                        let unproven: Vec<String> =
+                            [regular.unproven(), advanced.unproven()].concat();
+                        // A write dispatched or ended while either leg was out may have added an
+                        // order neither lists, and a listed order this client holds as ended or
+                        // changed leaves its market's absences unproven.
+                        let mut cover_unproven = unproven.clone();
+                        if self.account.writes != self.account.census_writes {
+                            cover_unproven.push(String::new());
+                        }
+                        let committed = cx.store.orders_snapshot_current(&token);
+                        if committed {
+                            let current = cx.store.orders().to_vec();
+                            let current = &current;
                             if clean {
                                 self.account.order_skips.clear();
                             }
@@ -913,23 +991,28 @@ impl Cryptocom {
                                 .cloned()
                                 .partition(|o| self.account.advanced_orders.contains(&o.id));
                             let (mut regular, kept) = commit_split(regular, &regular_current);
-                            let (advanced, advanced_kept) = commit_split(rows, &advanced_current);
+                            let (advanced, advanced_kept) =
+                                commit_split(advanced, &advanced_current);
                             self.account.advanced_orders.extend(
                                 advanced.iter().chain(&advanced_kept).map(|o| o.id.clone()),
                             );
-                            regular.extend(advanced);
-                            for order in kept.into_iter().chain(advanced_kept) {
+                            // An order in both lists keeps its regular row, the later read.
+                            for order in advanced.into_iter().chain(kept).chain(advanced_kept) {
                                 if !regular.iter().any(|row| row.id == order.id) {
                                     regular.push(order);
                                 }
                             }
                             regular.retain(|o| {
-                                !self.account.terminal.contains(&o.id)
+                                let held = !self.account.terminal.contains(&o.id)
                                     && self
                                         .account
                                         .order_versions
                                         .get(&o.id)
-                                        .is_none_or(|v| *v <= self.account.order_revision)
+                                        .is_none_or(|v| *v <= self.account.order_revision);
+                                if !held {
+                                    cover_unproven.push(o.symbol.clone());
+                                }
+                                held
                             });
                             regular.extend(
                                 current
@@ -949,11 +1032,27 @@ impl Cryptocom {
                                     *row = live.clone();
                                 }
                             }
+                            let clean = cx
+                                .orders_read_refusals_from(mark, ORDERS_READ, |_| true, &regular)
+                                .is_some_and(|refused| refused.is_empty());
+                            // An order that moved while the lists were out is merged above, so
+                            // the rows still publish; the commit then only reports the read as
+                            // overtaken and proves nothing.
+                            if !clean {
+                                cx.store.set_orders(regular.clone());
+                            }
+                            let _ = cx.commit_orders_read_from(
+                                mark,
+                                ORDERS_READ,
+                                |_| true,
+                                regular,
+                                &cover_unproven,
+                            );
+                            cx.store.set_orders_loaded();
                             self.account
                                 .advanced_orders
-                                .retain(|id| regular.iter().any(|row| row.id == *id));
-                            regular
-                        });
+                                .retain(|id| cx.store.order(id).is_some());
+                        }
                         // Both lists published cleanly from a read started after the mark,
                         // with no write dispatched or ended while either leg was out.
                         if committed && std::mem::take(&mut self.account.order_read_fresh) {
@@ -969,6 +1068,7 @@ impl Cryptocom {
                     if self.account.reconcile_owed {
                         self.reconcile(cx);
                     }
+                    self.owe_orders_while_stale(cx);
                 }
             }
         }
@@ -1015,6 +1115,8 @@ impl Cryptocom {
                     cx.protocol_now() as u64
                 )),
             );
+            // Orders are otherwise read every fourth census; the stream just missed some.
+            self.account.reconcile_owed = true;
             self.reconcile(cx);
         }
     }
@@ -1060,6 +1162,8 @@ impl Cryptocom {
                 })?;
             }
             "user.positions" => {
+                cx.store.invalidate_positions();
+                self.account.revision += 1;
                 each_row(cx, "position", message.data, |cx, row: PositionRow| {
                     if cx.store.market(row.instrument_name).is_none() {
                         return;
@@ -1071,7 +1175,7 @@ impl Cryptocom {
                         .symbol_closures
                         .get(&position.symbol)
                         .map_or(f64::NEG_INFINITY, |(_, t)| *t);
-                    let last = if position.contracts == 0.0 {
+                    let last = if position.contracts == 0.0 && position.notional == 0.0 {
                         self.account
                             .position_times
                             .iter()
@@ -1098,7 +1202,7 @@ impl Cryptocom {
                         return;
                     }
                     self.account.revision += 1;
-                    if position.contracts == 0.0 {
+                    if position.contracts == 0.0 && position.notional == 0.0 {
                         self.account
                             .symbol_closures
                             .insert(position.symbol.clone(), (self.account.revision, time));
@@ -1116,10 +1220,11 @@ impl Cryptocom {
                             s.margin_type = position.margin_type;
                         });
                     }
-                    if position.contracts == 0.0 {
+                    if position.contracts == 0.0 && position.notional == 0.0 {
                         cx.store.update_positions(|p| {
                             if p.symbol == position.symbol {
                                 p.contracts = 0.0;
+                                p.notional = 0.0;
                             }
                         });
                     } else {
@@ -1150,14 +1255,14 @@ impl Cryptocom {
                     if !self.account.executions.insert(trade.clone()) {
                         return;
                     }
-                    self.account.execution_queue.push_back(trade);
+                    self.account.execution_queue.push_back(trade.clone());
                     if self.account.execution_queue.len() > 4096
                         && let Some(old) = self.account.execution_queue.pop_front()
                     {
                         self.account.executions.remove(&old);
                     }
                     cx.fill(Fill {
-                        id: None,
+                        id: (!trade.is_empty()).then_some(trade),
                         order_id: id(row.order_id),
                         symbol: row.instrument_name.into(),
                         side: side(row.side),

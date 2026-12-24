@@ -51,7 +51,7 @@ export const captureRustFill = (rows, i) => ({
 const tsExecutionId = (fill, venue) => {
   if (fill.id === undefined || fill.id === null || String(fill.id).trim() === '') return null;
   // These handlers emit the native transaction/trade id unconditionally.
-  if (['hyperliquid', 'hyperliquidspot', 'grvt'].includes(venue)) return fill.id;
+  if (['hyperliquid', 'hyperliquidspot', 'grvt', 'derive'].includes(venue)) return fill.id;
   // These handlers fall back to an order id (or a synthetic notification id)
   // when no trade id exists. Only a distinct id alongside an order id proves
   // native execution identity; unknown/ambiguous absence remains null.
@@ -138,7 +138,7 @@ export function normalizeAccount(account, venue, impl, venueName = venue.rust) {
     entryPrice: p.entryPrice ?? null,
     contracts: p.contracts ?? null,
     notional: p.notional ?? null,
-    ...((venue.inverseNativeAmounts || venue.coinNativeAmounts) ? { contractsNative: p.extra?.contractsNative ?? p.info?.contractsNative ?? null, unrealizedPnlNative: p.extra?.unrealizedPnlNative ?? (venue.coinNativeAmounts ? p.unrealizedPnl : null) ?? null } : {}),
+    ...((venue.inverseNativeAmounts || venue.coinNativeAmounts) ? { contractsNative: p.extra?.contractsNative ?? p.info?.contractsNative ?? null, unrealizedPnlNative: p.extra?.unrealizedPnlNative ?? null } : {}),
     leverage: p.leverage ?? null,
     unrealizedPnl: p.unrealizedPnl ?? null,
     realizedPnl: finiteOrNull(p.realizedPnl),

@@ -1,3 +1,4 @@
+// Rule 5: pin the calmer message while retaining native outcome and zero-send assertions.
 import type { Transport } from '@tealstreet/safe-cex-wasm/host';
 import type { StoreData } from '../generated/StoreData';
 import type { ExchangeOptions, OrderBook, UpdateOrderOpts } from '../types';
@@ -689,7 +690,7 @@ describe('RustEngineExchange', () => {
           { key: 'primary-key', secret: 'primary-secret', ...secondary },
           new FrameStore(),
         ),
-    ).toThrow('secondary signing keys require a nonempty key and secret');
+    ).toThrow('The extra API credentials need both a key and secret');
     expect(transports).toBe(0);
   });
 
@@ -972,7 +973,7 @@ describe('RustEngineExchange', () => {
       expect(writes).toHaveLength(1);
       expect(JSON.parse(writes[0].body!)[0].clOrdId).toBe('Caller123');
       const minted = exchange.mintClientOrderId(order)!;
-      expect(minted).toMatch(/^e847386590ce4dBC[A-Za-z0-9]{0,16}$/);
+      expect(minted).toMatch(/^4415b2ef965e42BC[A-Za-z0-9]{0,16}$/);
       await expect(exchange.findOrderByClientOrderId('BTCUSDT', 'Resting301')).resolves.toMatchObject({
         found: true,
         order: { id: '301' },

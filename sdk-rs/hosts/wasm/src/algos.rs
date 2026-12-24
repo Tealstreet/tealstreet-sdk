@@ -20,6 +20,7 @@ use safe_cex_algos::{
 use safe_cex_chaser::ChaserBook;
 use safe_cex_engine::engine::{Command, CommandId, Fill};
 use safe_cex_engine::error::VenueError;
+use safe_cex_engine::model::OrderType;
 use safe_cex_engine::{Action, Notice};
 use serde_json::Value;
 use wasm_bindgen::prelude::*;
@@ -36,6 +37,8 @@ fn is_algo_command(id: CommandId) -> bool {
 
 /// Bound on settling chaser cancels before the scope is disposed anyway.
 const SHUTDOWN_DEADLINE_MS: u64 = 10_000;
+// An unanswered TWAP cancel is reported, naming its slices, before disposal.
+const _: () = assert!(safe_cex_algo_twap::CANCEL_BOUND_MS < SHUTDOWN_DEADLINE_MS);
 
 /// Run-then-submit rounds per host call: each round's completions may queue
 /// more commands; past this the rest wait for the next call.
@@ -145,11 +148,11 @@ impl Port {
     /// One engine read applied to the algo store; subscribers hear of it when
     /// it carries fills or changed what they watch.
     /// Engines without a store (host test doubles) have nothing to project.
-    fn refresh(&self, store: Option<&safe_cex_engine::Store>, fills: Vec<Fill>) {
-        let Some(store) = store else { return };
+    fn refresh(&self, engine: &dyn AnyEngine, fills: Vec<Fill>) {
+        let Some(store) = engine.store() else { return };
         let change = projection::apply(
             &mut self.store.borrow_mut(),
-            projection::project(store),
+            projection::project(store, &|market, kind| engine.order_minimum(market, kind)),
             fills,
             false,
         );
@@ -158,7 +161,12 @@ impl Port {
             .borrow_mut()
             .retain(|symbol| algo_store.markets.contains_key(symbol));
         drop(algo_store);
-        if change.orders || change.positions || change.tickers || !change.fills.is_empty() {
+        if change.orders
+            || change.orders_read
+            || change.positions
+            || change.tickers
+            || !change.fills.is_empty()
+        {
             self.subscribers
                 .borrow_mut()
                 .retain(|tx| tx.send(change.clone()).is_ok());
@@ -174,11 +182,15 @@ impl Port {
 
 /// What the server's settle rebuilds from a done notice: the message (or the
 /// partial-batch JSON) and the outcome.
-/// The kind travels too: the chaser retries a cancel only on a transport kind.
+/// The kind travels too: the chaser retries a cancel only on a transport kind. So do
+/// the per-element results, from which a TWAP names only the slices left uncancelled.
 fn completion_error(error: &VenueError) -> VenueError {
     let mut settled = VenueError::new(error.legacy_text());
     settled.kind = error.kind;
     settled.outcome = error.outcome;
+    settled.cause_code = error.cause_code;
+    settled.partial = error.partial.clone();
+    settled.elements = error.elements.clone();
     settled
 }
 
@@ -246,7 +258,7 @@ impl Algos {
             store_inputs,
             placed: RefCell::default(),
         });
-        port.refresh(engine.store(), Vec::new());
+        port.refresh(engine, Vec::new());
         let scope = Scope::new();
         let cx = AlgoCx::new(port.clone(), scope.clone());
         if port.capabilities.balance_info || port.capabilities.account_tier {
@@ -409,7 +421,7 @@ impl Algos {
         let mut out = Vec::new();
         {
             let _installed = self.install();
-            self.port.refresh(engine.store(), Vec::new());
+            self.port.refresh(engine, Vec::new());
             self.executor.advance(now_ms, wall_ms);
             for _ in 0..MAX_ROUNDS {
                 let queued = std::mem::take(&mut *self.port.queued.borrow_mut());
@@ -427,7 +439,7 @@ impl Algos {
                     }
                 }
                 out.extend(Self::route(Some(self), engine.drain()));
-                self.port.refresh(engine.store(), Vec::new());
+                self.port.refresh(engine, Vec::new());
                 self.executor.run_until_stalled();
             }
         }
@@ -493,15 +505,21 @@ impl Algos {
             );
         }
         self.twap.terminate_all();
-        let (book, scope, port, finished) = (
+        let (book, twap, scope, port, finished) = (
             self.book.clone(),
+            self.twap.clone(),
             self.scope.clone(),
             self.port.clone(),
             self.finished.clone(),
         );
         // Outside the scope: this task is what disposes it.
         drop(executor::spawn(async move {
-            if executor::timeout(SHUTDOWN_DEADLINE_MS, book.shutdown(&reason))
+            // The TWAPs' last slice placements and their limit-slice cancels too.
+            let settling = async {
+                book.shutdown(&reason).await;
+                twap.placements_settled().await;
+            };
+            if executor::timeout(SHUTDOWN_DEADLINE_MS, settling)
                 .await
                 .is_err()
             {
@@ -541,9 +559,9 @@ impl AlgoHost {
     }
 
     /// A frame the host took: its fills and the store reach algo subscribers.
-    pub(crate) fn frame(&self, store: Option<&safe_cex_engine::Store>, fills: Vec<Fill>) {
+    pub(crate) fn frame(&self, engine: &dyn AnyEngine, fills: Vec<Fill>) {
         if let Some(algos) = &self.running {
-            algos.port.refresh(store, fills);
+            algos.port.refresh(engine, fills);
         }
     }
 
@@ -736,6 +754,34 @@ impl WasmEngine {
         algos.advance(now_ms, wall_ms);
         algos.stop_all(reason.unwrap_or_else(|| "Stopped by nuke".to_owned()));
         Ok(self.algos.run(&mut *self.inner, now_ms, wall_ms))
+    }
+
+    /// `[step, minimum, contracts]` for each of `slices` orders of `symbol` now, in order units, as a
+    /// TWAP start is gated on it (`OrderMinimum::required`); `contracts` is 1 where those units are
+    /// contracts, else 0; `undefined` for an unknown market. A
+    /// `frameFed` engine has no venue rows, so its minimum may be lower than the venue's.
+    #[wasm_bindgen(js_name = sliceMinimum)]
+    pub fn slice_minimum(
+        &self,
+        symbol: &str,
+        market_order: bool,
+        reduce_only: bool,
+        slices: u32,
+    ) -> Option<Vec<f64>> {
+        let store = self.inner.store()?;
+        let market = store.market(symbol)?;
+        let kind = if market_order {
+            OrderType::Market
+        } else {
+            OrderType::Limit
+        };
+        let minimum = self.inner.order_minimum(market, kind);
+        let price = store.ticker(symbol).map_or(0.0, |ticker| ticker.last);
+        Some(vec![
+            minimum.step,
+            minimum.required(market, price, reduce_only, slices),
+            f64::from(u8::from(minimum.contracts)),
+        ])
     }
 
     /// Algos are running or still shutting down.

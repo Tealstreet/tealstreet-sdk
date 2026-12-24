@@ -765,7 +765,7 @@ const okx = (name) => ({
   isWrite: (method) => method !== 'GET',
   // Caller IDs remain exact, even when the caller chooses a broker-prefixed ID.
   generatedBodyId: (key, value) =>
-    ['clOrdId', 'algoClOrdId'].includes(key) && typeof value === 'string' && value.startsWith('e847386590ce4dBC'),
+    ['clOrdId', 'algoClOrdId'].includes(key) && typeof value === 'string' && value.startsWith('4415b2ef965e42BC'),
   respondToPing: true,
   validateLogin: true,
   compareFillPrices: true,
@@ -875,6 +875,23 @@ function validBitunixSignature(key, nonce, timestamp, sign, query, body) {
 }
 
 export const VENUES = {
+  derive: {
+    rust: 'derive',
+    ts: { module: `${root}/derive/derive.exchange.ts`, className: 'DeriveExchange', name: 'derive' },
+    requestKey: typedRequest,
+    requestBodies: true,
+    matchRequestBody: true,
+    compareSubscriptions: true,
+    recordPublicCorsDirect: true,
+    tsBooksSubscribed: (exchange, count) => exchange.publicWebsocket.bookListeners.size >= count,
+    virtualPrivateClock: true,
+    // Every Derive call is a JSON-RPC POST; only order methods change state.
+    isWrite: (method, url) => method === 'POST' && /\/v3\/private\/(order|replace|cancel)/.test(new URL(url).pathname),
+    // The login frame carries a timestamped signature; the private tape's subaccount accepts it.
+    socketMessage: (message) => (message?.method === 'public/login' ? undefined : message),
+    socketReplies: (_url, message) =>
+      message?.method === 'public/login' ? [JSON.stringify({ id: 'login', result: [9] })] : [],
+  },
   txflow: {
     rust: 'txflow',
     // Agent actions use the fixed testnet domain; an explicit default is wire-equivalent.
@@ -1447,6 +1464,9 @@ export const VENUES = {
     ts: { module: `${root}/woo/woo.exchange.ts`, className: 'WOOXExchange', name: 'woo' },
     privateSocket: '/v2/ws/private/',
     matchRequestBody: true,
+    // TEAL-182: a single-lot bracket's entry carries a minted link ID in the reserved
+    // 16-digit range starting with 8; caller IDs stay exact.
+    generatedQueryId: (key, value) => key === 'client_order_id' && /^8\d{15}$/.test(value),
     tsBooksSubscribed: (exchange, count) =>
       Object.keys(exchange.publicWebsocket.messageHandlers).filter((key) => key.endsWith('@orderbookupdate')).length >=
       count,
@@ -1745,6 +1765,19 @@ export const VENUES = {
     isWrite: (method) => method !== 'GET',
     defaultBodyValues: { tpTriggerPriceType: 'last', slTriggerPriceType: 'last', triggerPriceType: 'last' },
     generatedId: (key, value) => key === 'clientOrderId' && value.startsWith('b3cdedc0a20880ba'),
+    // BloFin echoes each placement's clientOrderId; a taped `<sent>` takes the one this replay minted.
+    echoRequest(text, body) {
+      if (!text.includes('"<sent>"')) return text;
+      const sent = parseRequestJson(ArrayBuffer.isView(body) ? new TextDecoder().decode(body) : body);
+      const reply = JSON.parse(text);
+      const rows = Array.isArray(reply.data) ? reply.data : [reply.data];
+      const requests = Array.isArray(sent) ? sent : [sent];
+      if (rows.length !== requests.length) throw new Error('BloFin echo rows must pair with request rows');
+      rows.forEach((row, i) => {
+        if (row?.clientOrderId === '<sent>') row.clientOrderId = requests[i].clientOrderId;
+      });
+      return JSON.stringify(reply);
+    },
   },
   mexc: {
     rust: 'mexc',

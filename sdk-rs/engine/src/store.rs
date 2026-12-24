@@ -2,6 +2,8 @@
 //! the changes with [`Store::take_pending`] and writes them into the flush
 //! frame with [`Store::write`].
 use crate::fence::{Epoch, Stamp};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::model::FilledStopGroup;
 use crate::model::{
     Balance, CoinBalance, CurrencyBalance, Loaded, MarginType, Market, Order, OrderStatus,
     Position, StopTriggerType, Ticker,
@@ -14,7 +16,9 @@ use crate::order_read_cover::{Covers, OrderReadMark, OrderReadScope};
 #[cfg(test)]
 use crate::wire::market_flag;
 use crate::wire::{self, FrameWriter, loaded_flag, section};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
 
 /// Captured provider rows retain receive time, so snapshots do not freshen their age.
 type PublicMessageStats = std::collections::BTreeMap<(u8, String), (bool, bool, Option<f64>)>;
@@ -71,13 +75,28 @@ pub struct Store {
     ticker_revision: u64,
     ticker_by_symbol: HashMap<Box<str>, u32>,
     orders: Vec<Order>,
+    #[cfg(not(target_arch = "wasm32"))]
+    filled_stop_groups: Option<Arc<VecDeque<FilledStopGroup>>>,
     /// Broad late-ACK fence: every row change advances it. Kept separate from
     /// the snapshot fence by docs/plans/RUST_ORDER_FENCE_DOMAINS.md.
     orders_revision: u64,
+    /// Open rows a snapshot dropped and nothing has shown since, oldest first, with
+    /// when: the order may still rest, so a cancel by its id can still name its symbol.
+    lost_orders: VecDeque<(f64, Order)>,
+    /// Rows cleared by reset, pending an authoritative ORDERS section. Separate
+    /// from confirmed losses so an unreadable snapshot cannot evict their copies.
+    reset_orders: VecDeque<(f64, Order)>,
+    /// A missing copy may have been a native algo's sibling. Keep that uncertainty
+    /// through the copy retention window, without retaining unbounded evicted IDs.
+    lost_order_evicted_at: Option<f64>,
+    visible_cancel_orders: HashMap<crate::CommandId, Order>,
     /// Selective read fence: only `invalidate_order_snapshots` advances it.
     order_snapshot_epoch: Epoch,
     /// Which read the rows are as fresh as, and which reads may replace them.
     read_covers: Covers,
+    /// While `loaded.orders_stale`: when the stream closed or reopened, and the parts of the
+    /// account listed by reads sent since.
+    orders_gap: (f64, Vec<Box<str>>),
     #[cfg(feature = "repair-mutations")]
     snapshot_begins: u64,
     positions: Vec<Position>,
@@ -125,6 +144,10 @@ pub struct OrderSnapshotToken(
     #[cfg(feature = "repair-mutations")]
     pub(crate) u64,
 );
+
+/// How many dropped open rows [`Store::lost_order`] keeps, and for how long.
+const LOST_ORDERS_KEPT: usize = 64;
+const LOST_ORDER_KEPT_MS: f64 = 24. * 3600. * 1000.;
 
 /// Packed ticker delta field order; matches `TICKER_FIELDS` in
 /// `sdk-rs/hosts/wasm/js/wire.mjs`.
@@ -333,6 +356,23 @@ impl Store {
     #[cfg(any(test, feature = "product-semantics"))]
     pub fn derivative_products(&self) -> Option<&[DerivativeProduct]> {
         self.derivative_products.as_deref()
+    }
+
+    /// The symbol's derivative terms name a call or a put.
+    #[cfg(any(test, feature = "product-semantics"))]
+    pub fn is_option_market(&self, symbol: &str) -> bool {
+        let Some(&market) = self.market_by_symbol.get(symbol) else {
+            return false;
+        };
+        self.derivative_products.as_ref().is_some_and(|products| {
+            products.iter().any(|product| {
+                product.market == market
+                    && matches!(
+                        product.kind,
+                        crate::model::ProductKind::Call | crate::model::ProductKind::Put
+                    )
+            })
+        })
     }
 
     #[cfg(any(test, feature = "product-semantics"))]
@@ -684,12 +724,152 @@ impl Store {
         &self.orders
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn filled_stop_groups(&self) -> Option<Arc<VecDeque<FilledStopGroup>>> {
+        self.filled_stop_groups.clone()
+    }
+
+    /// Publish venue-validated stop closures to native algo hosts.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_filled_stop_groups(&mut self, groups: VecDeque<FilledStopGroup>) {
+        if self.filled_stop_groups.as_deref() == Some(&groups)
+            || (groups.is_empty() && self.filled_stop_groups.is_none())
+        {
+            return;
+        }
+        self.filled_stop_groups = (!groups.is_empty()).then(|| Arc::new(groups));
+        self.changes.orders = true;
+    }
+
     pub fn order(&self, id: &str) -> Option<&Order> {
         self.orders.iter().find(|order| order.id == id)
     }
 
-    /// Late-ACK reconciliation only; logical reads use `begin_orders_snapshot`.
-    pub(crate) fn orders_revision(&self) -> u64 {
+    /// Last open row: the latest 64 confirmed losses or pending reset candidates for at
+    /// most a day, else an active UI cancel's pinned row. A later native row or explicit
+    /// removal supersedes any copy.
+    pub fn lost_order(&self, id: &str) -> Option<&Order> {
+        if self.order(id).is_some() {
+            return None;
+        }
+        self.reset_orders
+            .iter()
+            .rev()
+            .chain(self.lost_orders.iter().rev())
+            .find(|(at, order)| order.id == id && self.clock - at < LOST_ORDER_KEPT_MS)
+            .map(|(_, order)| order)
+            .or_else(|| {
+                self.visible_cancel_orders
+                    .values()
+                    .find(|order| order.id == id)
+            })
+    }
+
+    /// Pin a UI-only row until its cancel settles without evicting native lost copies.
+    /// A snapshot may catch up after the bulk cancel planned: current native identity
+    /// wins, but that row still needs the extra cancel.
+    pub(crate) fn keep_visible_cancel_order(
+        &mut self,
+        command: crate::CommandId,
+        order: &Order,
+    ) -> bool {
+        let open = |row: &Order| !matches!(row.status, OrderStatus::Closed | OrderStatus::Canceled);
+        // A creating row's id is a placeholder, not the venue's order.
+        if order.id.is_empty()
+            || order.symbol.is_empty()
+            || !open(order)
+            || order.status == OrderStatus::Creating
+        {
+            return false;
+        }
+        if self
+            .visible_cancel_orders
+            .values()
+            .any(|known| known.id == order.id)
+        {
+            return false;
+        }
+        let kept = self
+            .order(&order.id)
+            .or_else(|| self.lost_order(&order.id))
+            .unwrap_or(order);
+        if kept.symbol != order.symbol || !open(kept) {
+            return false;
+        }
+        self.visible_cancel_orders.insert(command, kept.clone());
+        true
+    }
+
+    /// The UI row `command` pinned: its id names the native order, not a client index.
+    pub fn visible_cancel_order(&self, command: crate::CommandId) -> Option<&Order> {
+        self.visible_cancel_orders.get(&command)
+    }
+
+    pub(crate) fn retain_visible_cancels(&mut self, commands: &[crate::CommandId]) {
+        self.visible_cancel_orders
+            .retain(|command, _| commands.contains(command));
+    }
+
+    /// Capacity eviction makes absence of a lost copy inconclusive for a day.
+    pub fn lost_order_copies_evicted(&self) -> bool {
+        self.lost_order_evicted_at
+            .is_some_and(|at| self.clock - at < LOST_ORDER_KEPT_MS)
+    }
+
+    /// Every native kept copy [`Store::lost_order`] still answers, e.g. to find the
+    /// dropped legs a native parent cancel also ends. UI cancel pins are not native
+    /// evidence, so no parent cancel claims them; their own command settles them.
+    pub fn lost_orders(&self) -> impl Iterator<Item = &Order> {
+        self.lost_orders
+            .iter()
+            .chain(self.reset_orders.iter())
+            .filter(|(at, order)| {
+                self.clock - at < LOST_ORDER_KEPT_MS && self.order(&order.id).is_none()
+            })
+            .map(|(_, order)| order)
+    }
+
+    /// A venue reported these orders finished: their kept copies, if any, end.
+    pub fn forget_lost_orders(&mut self, ids: &[&str]) {
+        self.visible_cancel_orders
+            .retain(|_, order| !ids.contains(&order.id.as_str()));
+        self.reset_orders
+            .retain(|(_, order)| !ids.contains(&order.id.as_str()));
+        if !self.lost_orders.is_empty() {
+            self.lost_orders
+                .retain(|(_, order)| !ids.contains(&order.id.as_str()));
+        }
+    }
+
+    /// Remembers the open rows of `before` the list no longer has.
+    fn note_lost(&mut self, before: impl Iterator<Item = (f64, Order)>) {
+        let clock = self.clock;
+        let orders = &self.orders;
+        let listed = |id: &str| orders.iter().any(|order| order.id == id);
+        // A listed native row supersedes a UI pin for good, terminal or not.
+        self.visible_cancel_orders
+            .retain(|_, order| !listed(&order.id));
+        self.lost_orders
+            .retain(|(at, order)| clock - at < LOST_ORDER_KEPT_MS && !listed(&order.id));
+        self.reset_orders
+            .retain(|(at, order)| clock - at < LOST_ORDER_KEPT_MS && !listed(&order.id));
+        for (at, order) in before {
+            // Any row of it is newer evidence than a copy kept earlier.
+            self.lost_orders.retain(|(_, kept)| kept.id != order.id);
+            let open = !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled);
+            if open && !listed(&order.id) && clock - at < LOST_ORDER_KEPT_MS {
+                if self.lost_orders.len() == LOST_ORDERS_KEPT {
+                    self.lost_orders.pop_front();
+                    self.lost_order_evicted_at = Some(clock);
+                }
+                self.lost_orders.push_back((at, order));
+            }
+        }
+    }
+
+    /// Late-ACK reconciliation, and a native host's cheap "did any order row
+    /// change" check; logical reads use `begin_orders_snapshot`.
+    pub fn orders_revision(&self) -> u64 {
         self.orders_revision
     }
 
@@ -732,6 +912,20 @@ impl Store {
         I: IntoIterator<Item = OrderSnapshotToken>,
         F: FnOnce(&[Order]) -> Vec<Order>,
     {
+        self.commit_orders_snapshot_part(tokens, None, publish)
+    }
+
+    /// `commit_orders_snapshot` for a read of one part of the account (see `set_orders_part`).
+    pub fn commit_orders_snapshot_part<I, F>(
+        &mut self,
+        tokens: I,
+        part: Option<(&str, &[&str])>,
+        publish: F,
+    ) -> bool
+    where
+        I: IntoIterator<Item = OrderSnapshotToken>,
+        F: FnOnce(&[Order]) -> Vec<Order>,
+    {
         let mut any = false;
         for token in tokens {
             any = true;
@@ -743,18 +937,59 @@ impl Store {
             return false;
         }
         let orders = publish(&self.orders);
-        self.set_orders(orders);
+        match part {
+            Some(part) => self.set_orders_part(orders, Some(part)),
+            None => self.set_orders(orders),
+        }
         true
     }
 
-    #[cfg(all(test, feature = "order-locks"))]
-    pub(crate) fn account_read_cover(&self) -> Option<f64> {
+    /// Earliest request release time covered by the last complete account order read.
+    pub fn account_read_cover(&self) -> Option<f64> {
         self.read_covers.account()
     }
 
-    /// Every required order read has answered: orders are loaded, rows as they are.
+    /// Every required order read has answered: orders are loaded, rows as they are. Startup may
+    /// end on a failed read, so this never says that a stream gap has been read over.
     pub fn set_orders_loaded(&mut self) {
         self.set_loaded(|loaded| loaded.orders = true);
+    }
+
+    /// The private stream has a gap: a loaded order list may miss changes until every part of
+    /// the account has been listed again.
+    pub(crate) fn mark_orders_stale(&mut self, now: f64) {
+        self.orders_gap = (now, Vec::new());
+        self.set_loaded(|loaded| loaded.orders_stale = loaded.orders);
+    }
+
+    /// `part` of the account was listed whole since the gap; `account` names every part.
+    fn orders_relisted(&mut self, part: &str, account: &[&str]) {
+        if !self.loaded.orders_stale {
+            return;
+        }
+        let listed = &mut self.orders_gap.1;
+        if !listed.iter().any(|known| **known == *part) {
+            listed.push(part.into());
+        }
+        if account
+            .iter()
+            .all(|part| listed.iter().any(|known| **known == **part))
+        {
+            self.set_loaded(|loaded| loaded.orders_stale = false);
+        }
+    }
+
+    /// `set_orders` with rows that are not a whole new list: one `part` of the account (with
+    /// the names of all its parts), or `None` for rows kept after a failed or discarded read.
+    pub fn set_orders_part(&mut self, orders: Vec<Order>, part: Option<(&str, &[&str])>) {
+        let stale = self.loaded.orders_stale;
+        self.set_orders(orders);
+        if stale {
+            self.set_loaded(|loaded| loaded.orders_stale = true);
+            if let Some((part, account)) = part {
+                self.orders_relisted(part, account);
+            }
+        }
     }
 
     /// The row sequence a read released now records (`OrderReadMark::seq`).
@@ -814,6 +1049,25 @@ impl Store {
         (candidates, admission)
     }
 
+    #[cfg(feature = "order-locks")]
+    pub(crate) fn set_orders_read_token(
+        &mut self,
+        epoch: u64,
+        token: String,
+        symbols: Option<&[String]>,
+    ) -> bool {
+        self.read_covers
+            .set_token(epoch, token, symbols, self.clock)
+    }
+
+    #[cfg(feature = "order-locks")]
+    pub(crate) fn orders_coverage_revision(&self, symbol: Option<&str>) -> u64 {
+        symbol.map_or_else(
+            || self.read_covers.last_mutation(),
+            |symbol| self.read_covers.symbol_revision(symbol),
+        )
+    }
+
     /// Commit one read's rows for `scope`, atomically with the cover it proves.
     /// A symbol whose rows changed after the read was released keeps them, and
     /// the read proves nothing for it; an account scope committed after the
@@ -860,14 +1114,23 @@ impl Store {
         );
         if next != self.orders {
             self.orders_revision = self.orders_revision.saturating_add(1);
-            self.orders = next;
+            let before = std::mem::replace(&mut self.orders, next);
+            let clock = self.clock;
+            self.note_lost(before.into_iter().map(|order| (clock, order)));
             self.changes.orders = true;
         } else if self.read_covers.any() {
             // The cover moved: send it, beside the unchanged rows.
             self.changes.orders = true;
         }
         if complete {
-            self.set_loaded(|loaded| loaded.orders = true);
+            self.set_orders_loaded();
+        }
+        if let OrderReadScope::Account { key, account } = scope
+            && read.sent >= self.orders_gap.0
+            && refused.is_empty()
+            && unproven.is_empty()
+        {
+            self.orders_relisted(key, account);
         }
         Some(refused)
     }
@@ -881,7 +1144,31 @@ impl Store {
     /// Frame ingest: a data source's snapshot replaces every account section,
     /// so they start empty and unloaded (markets and tickers stay).
     pub fn reset_account(&mut self) {
-        self.orders.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.filled_stop_groups = None;
+        }
+        let before = std::mem::take(&mut self.orders);
+        // Failed snapshots may leave candidates from an earlier reset. Bound
+        // their combined list by the larger batch, never by the number of resets.
+        let limit = self.reset_orders.len().max(before.len());
+        let clock = self.clock;
+        let replaced: HashSet<_> = before.iter().map(|order| order.id.as_str()).collect();
+        self.reset_orders.retain(|(at, order)| {
+            clock - at < LOST_ORDER_KEPT_MS && !replaced.contains(order.id.as_str())
+        });
+        self.lost_orders.retain(|(at, order)| {
+            clock - at < LOST_ORDER_KEPT_MS && !replaced.contains(order.id.as_str())
+        });
+        for order in before {
+            if !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                if self.reset_orders.len() == limit {
+                    self.reset_orders.pop_front();
+                    self.lost_order_evicted_at = Some(clock);
+                }
+                self.reset_orders.push_back((clock, order));
+            }
+        }
         self.orders_revision = self.orders_revision.saturating_add(1);
         self.read_covers.reset();
         self.positions.clear();
@@ -893,7 +1180,9 @@ impl Store {
         self.hedged = false;
         self.loaded.balance = false;
         self.loaded.orders = false;
+        self.loaded.orders_stale = false;
         self.loaded.positions = false;
+        self.loaded.positions_complete = false;
         self.changes.orders = true;
         self.changes.positions = true;
         self.changes.balance = true;
@@ -904,14 +1193,25 @@ impl Store {
     pub fn set_orders(&mut self, orders: Vec<Order>) {
         self.orders_revision = self.orders_revision.saturating_add(1);
         self.read_covers.mutated_all();
-        self.orders = orders;
+        let before = std::mem::replace(&mut self.orders, orders);
+        let pending = std::mem::take(&mut self.reset_orders);
+        let clock = self.clock;
+        self.note_lost(
+            pending
+                .into_iter()
+                .chain(before.into_iter().map(|order| (clock, order))),
+        );
         self.changes.orders = true;
-        self.set_loaded(|loaded| loaded.orders = true);
+        self.set_loaded(|loaded| {
+            loaded.orders = true;
+            loaded.orders_stale = false;
+        });
     }
 
     /// Insert or replace by id. A closed or canceled row stays, with its
     /// status, until the next snapshot replaces the list.
     pub fn upsert_order(&mut self, order: Order) {
+        self.forget_lost_orders(&[order.id.as_str()]);
         self.orders_revision = self.orders_revision.saturating_add(1);
         self.read_covers.mutated(&order.symbol);
         match self
@@ -932,9 +1232,36 @@ impl Store {
 
     /// Mutate one order in place; returns whether it exists.
     pub fn update_order(&mut self, id: &str, update: impl FnOnce(&mut Order)) -> bool {
-        let Some(order) = self.orders.iter_mut().find(|order| order.id == id) else {
+        let Some(index) = self.orders.iter().position(|order| order.id == id) else {
+            // News of a lost order (its fill, a trigger, its end) forgets its copy, but for
+            // the engine's own Canceling mark, kept for a retry, and a partial fill, whose
+            // remainder still rests and stays cancellable with its new size. A size-0
+            // whole-position stop stays open unfilled (an Unknown or refused cancel's restore).
+            if let Some((_, kept)) = self
+                .reset_orders
+                .iter_mut()
+                .chain(self.lost_orders.iter_mut())
+                .find(|(_, order)| order.id == id)
+            {
+                let mut marked = kept.clone();
+                update(&mut marked);
+                let unfilled_position_stop = marked.amount == 0.0 && marked.filled == 0.0;
+                match marked.status {
+                    OrderStatus::Canceling => {}
+                    OrderStatus::Open
+                        if marked.filled < marked.amount || unfilled_position_stop =>
+                    {
+                        *kept = marked;
+                    }
+                    _ => {
+                        self.forget_lost_orders(&[id]);
+                    }
+                }
+            }
             return false;
         };
+        self.forget_lost_orders(&[id]);
+        let order = &mut self.orders[index];
         self.orders_revision = self.orders_revision.saturating_add(1);
         let before = order.symbol.clone();
         update(order);
@@ -952,6 +1279,7 @@ impl Store {
     }
 
     pub fn remove_orders(&mut self, ids: &[&str]) {
+        self.forget_lost_orders(ids);
         let before = self.orders.len();
         let covers = &mut self.read_covers;
         self.orders.retain(|order| {
@@ -989,7 +1317,37 @@ impl Store {
         &self.positions
     }
 
+    /// Absence is meaningful only after a clean account-wide reconciliation.
+    pub fn positions_complete(&self) -> bool {
+        self.loaded.positions && self.loaded.positions_complete
+    }
+
+    /// A rejected/dropped row invalidates absence until a clean account census.
+    pub fn invalidate_positions(&mut self) {
+        if self.loaded.positions_complete {
+            self.loaded.positions_complete = false;
+            self.changes.status = true;
+        }
+    }
+
+    /// Call only after reconciling every account scope without rejected rows.
+    /// Incremental updates and retained/recovery tables cannot establish this.
+    pub fn reconcile_positions(&mut self, complete: bool) {
+        let complete = complete
+            && self.loaded.positions
+            && self.positions.iter().all(|p| {
+                p.contracts.is_finite()
+                    && p.notional.is_finite()
+                    && (p.contracts != 0.0 || p.notional == 0.0)
+            });
+        if self.loaded.positions_complete != complete {
+            self.loaded.positions_complete = complete;
+            self.changes.status = true;
+        }
+    }
+
     pub fn set_positions(&mut self, positions: Vec<Position>) {
+        self.invalidate_positions();
         self.position_native_extras = vec![PositionNativeExtras::default(); positions.len()];
         self.positions = positions;
         #[cfg(any(test, feature = "product-semantics"))]
@@ -1008,7 +1366,9 @@ impl Store {
         native_extras: Vec<[Option<f64>; 2]>,
     ) {
         assert_eq!(positions.len(), native_extras.len());
+        let complete = self.positions_complete();
         self.set_positions(positions);
+        self.reconcile_positions(complete);
         self.position_native_extras = native_extras
             .into_iter()
             .map(|values| PositionNativeExtras {
@@ -1037,10 +1397,16 @@ impl Store {
         self.positions.iter().find(|p| p.id == id)
     }
 
-    /// Insert or replace by id; a position with zero contracts is removed.
+    /// Insert or replace by id; only zero contracts AND zero notional close it.
     pub fn upsert_position(&mut self, position: Position) {
         let index = self.positions.iter().position(|p| p.id == position.id);
-        match (index, position.contracts == 0.0) {
+        if !position.contracts.is_finite()
+            || !position.notional.is_finite()
+            || (position.contracts == 0.0 && position.notional != 0.0)
+        {
+            self.invalidate_positions();
+        }
+        match (index, position.contracts == 0.0 && position.notional == 0.0) {
             (Some(index), true) => {
                 self.positions.remove(index);
                 self.position_native_extras.remove(index);
@@ -1064,7 +1430,7 @@ impl Store {
         self.changes.positions = true;
     }
 
-    /// Change positions in place; rows left with zero contracts are removed.
+    /// Change positions in place; only proven zero-exposure rows are removed.
     pub fn update_positions(&mut self, mut update: impl FnMut(&mut Position)) {
         for (position, native) in self
             .positions
@@ -1075,9 +1441,19 @@ impl Store {
         }
         // Filter the sidecar using the same rows before compacting positions.
         let mut rows = self.positions.iter();
-        self.position_native_extras
-            .retain(|_| rows.next().is_some_and(|p| p.contracts != 0.0));
-        self.positions.retain(|p| p.contracts != 0.0);
+        self.position_native_extras.retain(|_| {
+            rows.next()
+                .is_some_and(|p| p.contracts != 0.0 || p.notional != 0.0)
+        });
+        self.positions
+            .retain(|p| p.contracts != 0.0 || p.notional != 0.0);
+        if self.positions.iter().any(|p| {
+            !p.contracts.is_finite()
+                || !p.notional.is_finite()
+                || (p.contracts == 0.0 && p.notional != 0.0)
+        }) {
+            self.invalidate_positions();
+        }
         #[cfg(any(test, feature = "product-semantics"))]
         self.prune_position_greeks();
         #[cfg(feature = "prediction")]
@@ -1450,7 +1826,25 @@ impl Store {
 
     /// Drain change tracking for one frame.
     pub fn take_pending(&mut self) -> Pending {
-        let changes = std::mem::take(&mut self.changes);
+        let mut changes = std::mem::take(&mut self.changes);
+        if !changes.positions && (changes.tickers_replaced || !self.dirty_tickers.is_empty()) {
+            // Refresh quote-valued position output when its conversion price changes.
+            const MARK_CHANGED: u16 = 1 << 3;
+            changes.positions = self.positions.iter().zip(&self.position_native_extras).any(
+                |(position, native)| {
+                    !native.imported[1]
+                        && crate::position_output::coin_pnl_uses_mark(
+                            position,
+                            self.market(&position.symbol),
+                            self.quantity_units,
+                        )
+                        && (changes.tickers_replaced
+                            || self.ticker_index(&position.symbol).is_some_and(|index| {
+                                self.ticker_masks[index as usize] & MARK_CHANGED != 0
+                            }))
+                },
+            );
+        }
         let mut ticker_deltas = std::mem::take(&mut self.ticker_deltas_spare);
         if !changes.tickers_replaced {
             ticker_deltas.reserve(self.dirty_tickers.len());
@@ -1599,6 +1993,18 @@ impl Store {
             if self.read_covers.any() {
                 self.write_orders_read(w);
             }
+            for (token, account, symbols) in self.read_covers.causal_covers(self.clock) {
+                w.begin(section::ORDERS_READ_TOKEN);
+                w.proof_string(token);
+                w.u32(u32::from(account));
+                let mut symbols: Vec<_> = symbols.collect();
+                symbols.sort_unstable();
+                w.u32(symbols.len() as u32);
+                for symbol in symbols {
+                    w.proof_string(symbol);
+                }
+                w.end();
+            }
         }
         if changes.positions {
             self.write_positions(w);
@@ -1618,7 +2024,9 @@ impl Store {
         if changes.settings {
             self.write_settings(w);
         }
-        if changes.status {
+        // Every positions table carries the STATUS that governs its completeness, so a
+        // receiver commits both together and revokes proof on a table that arrives alone.
+        if changes.status || changes.positions {
             let l = self.loaded;
             let loaded = [
                 (l.balance, loaded_flag::BALANCE),
@@ -1626,6 +2034,8 @@ impl Store {
                 (l.markets, loaded_flag::MARKETS),
                 (l.tickers, loaded_flag::TICKERS),
                 (l.positions, loaded_flag::POSITIONS),
+                (self.positions_complete(), loaded_flag::POSITIONS_COMPLETE),
+                (l.orders && l.orders_stale, loaded_flag::ORDERS_STALE),
             ]
             .iter()
             .filter(|(set, _)| *set)
@@ -1645,6 +2055,8 @@ impl Store {
             w.u32s([loaded, flags]);
             w.f64(self.latency.unwrap_or(0.0));
             w.end();
+        }
+        if changes.status {
             if let Some(stats) = &self.public_message_stats {
                 w.begin(section::PUBLIC_MESSAGE_HANDLER_STATS);
                 w.u32s([stats.len() as u32, 1]);
@@ -1749,6 +2161,18 @@ impl Store {
             rows.iter()
                 .map(|row| crate::market_output::optional(row.strike)),
         );
+        // Appended after the original columns, so older readers ignore them.
+        w.f64s(
+            rows.iter()
+                .map(|row| crate::market_output::optional(row.settlement_price)),
+        );
+        for row in rows {
+            let refs = [
+                w.optional_string(row.chain.as_deref()),
+                w.optional_string(row.index.as_deref()),
+            ];
+            w.u32s(refs);
+        }
         w.end();
     }
 
@@ -1764,14 +2188,26 @@ impl Store {
             w.u32s(refs);
         }
         w.pad();
-        for value in [0, 1, 2, 3] {
-            w.f64s(rows.iter().map(|row| match value {
-                0 => row.greeks.delta,
-                1 => row.greeks.gamma,
-                2 => row.greeks.vega,
-                _ => row.greeks.theta,
+        // Unpublished is NaN. Rho and the convention codes trail the original four
+        // columns, so a reader that predates them still finds its layout.
+        for value in [0, 1, 2, 3, 4] {
+            w.f64s(rows.iter().map(|row| {
+                match value {
+                    0 => row.greeks.delta,
+                    1 => row.greeks.gamma,
+                    2 => row.greeks.vega,
+                    3 => row.greeks.theta,
+                    _ => row.greeks.rho,
+                }
+                .unwrap_or(f64::NAN)
             }));
         }
+        w.u32s(rows.iter().map(|row| match row.greeks.convention {
+            crate::model::GreekConvention::Unmeasured => 0,
+            crate::model::GreekConvention::BsQuote => 1,
+            crate::model::GreekConvention::PaPremium => 2,
+        }));
+        w.pad();
         w.end();
     }
 
@@ -1926,8 +2362,42 @@ impl Store {
         }))
     }
 
+    /// The quote-valued PnL POSITIONS publishes (AGT-391). Venue rows keep their
+    /// native PnL internally; an imported row already holds the published value.
+    pub fn public_unrealized_pnl(&self, index: usize) -> Option<f64> {
+        let position = self.positions.get(index)?;
+        if self.position_native_extras.get(index)?.imported[1] {
+            return Some(position.unrealized_pnl);
+        }
+        let market = self
+            .market_by_symbol
+            .get(position.symbol.as_str())
+            .map(|i| &self.markets[*i as usize]);
+        let mark = self.ticker(&position.symbol).map(|t| t.mark);
+        Some(crate::position_output::unrealized_pnl(
+            position,
+            market,
+            self.quantity_units,
+            mark,
+        ))
+    }
+
+    /// Positions as published, for host projections that read rows directly.
+    pub fn public_positions(&self) -> Vec<Position> {
+        (0..self.positions.len())
+            .map(|i| {
+                let mut position = self.positions[i].clone();
+                position.unrealized_pnl = self.public_unrealized_pnl(i).expect("position index");
+                position
+            })
+            .collect()
+    }
+
     fn write_positions<'a>(&'a self, w: &mut FrameWriter<'a>) {
         let positions = &self.positions;
+        let pnl: Vec<_> = (0..positions.len())
+            .map(|i| self.public_unrealized_pnl(i).expect("position index"))
+            .collect();
         let extras: Vec<_> = (0..positions.len())
             .map(|i| self.position_output_extras(i).expect("position index"))
             .collect();
@@ -1940,18 +2410,23 @@ impl Store {
                 | (u32::from(extra[1].is_some()) << 25)
         }));
         w.pad();
-        let columns: [fn(&Position) -> f64; 9] = [
+        let sizing: [fn(&Position) -> f64; 3] = [
             |p| p.entry_price,
             |p| p.notional,
             |p| crate::position_output::display(p.leverage),
-            |p| crate::position_output::display(p.unrealized_pnl),
+        ];
+        let rest: [fn(&Position) -> f64; 5] = [
             |p| p.realized_pnl.filter(|v| v.is_finite()).unwrap_or(f64::NAN),
             |p| p.contracts,
             |p| crate::position_output::liquidation(p.liquidation_price).unwrap_or(f64::NAN),
             |p| p.margin_size.filter(|v| v.is_finite()).unwrap_or(f64::NAN),
             |p| p.last_update.filter(|v| v.is_finite()).unwrap_or(f64::NAN),
         ];
-        for column in columns {
+        for column in sizing {
+            w.f64s(positions.iter().map(column));
+        }
+        w.f64s(pnl.iter().map(|v| crate::position_output::display(*v)));
+        for column in rest {
             w.f64s(positions.iter().map(column));
         }
         w.f64s(extras.iter().map(|extra| extra[0].unwrap_or(f64::NAN)));
@@ -2056,6 +2531,322 @@ mod tests {
         }
     }
 
+    #[test]
+    fn lost_order_iteration_covers_pending_copies_and_respects_lifetime_and_cleanup() {
+        let mut store = Store::default();
+        store.set_orders(vec![snapshot_order("confirmed")]);
+        store.set_orders(vec![snapshot_order("pending"), snapshot_order("visible")]);
+        store.set_clock(10.);
+        store.reset_account();
+        let ids = |store: &Store| {
+            let mut ids: Vec<_> = store.lost_orders().map(|order| order.id.clone()).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(ids(&store), ["confirmed", "pending", "visible"]);
+        store.upsert_order(snapshot_order("visible"));
+        assert_eq!(ids(&store), ["confirmed", "pending"]);
+        store.set_clock(LOST_ORDER_KEPT_MS);
+        assert_eq!(ids(&store), ["pending"]);
+        assert!(store.lost_order("confirmed").is_none());
+        assert!(store.lost_order("pending").is_some());
+        store.forget_lost_orders(&["pending"]);
+        assert!(ids(&store).is_empty());
+        assert!(store.lost_order("pending").is_none());
+        assert!(store.order("visible").is_some());
+    }
+
+    #[test]
+    fn visible_cancel_pins_adopt_reset_copies_without_counting_as_native_evidence() {
+        let mut store = Store::default();
+        store.set_orders(vec![snapshot_order("reset")]);
+        store.reset_account();
+        let mut ui = snapshot_order("reset");
+        ui.price = 99.;
+        assert!(store.keep_visible_cancel_order(1, &ui));
+        assert_eq!(store.lost_order("reset").unwrap().price, 10.);
+        assert!(store.keep_visible_cancel_order(2, &snapshot_order("ui-only")));
+        assert!(store.lost_order("ui-only").is_some());
+        let mut native: Vec<_> = store.lost_orders().map(|o| o.id.as_str()).collect();
+        native.sort();
+        assert_eq!(native, ["reset"]);
+
+        store.forget_lost_orders(&["reset", "ui-only"]);
+        assert!(store.lost_order("reset").is_none());
+        assert!(store.lost_order("ui-only").is_none());
+        assert!(store.visible_cancel_orders.is_empty());
+    }
+
+    #[test]
+    fn capacity_eviction_leaves_bounded_evidence_for_a_day() {
+        for pending in [false, true] {
+            let mut store = Store::default();
+            store.set_orders(vec![snapshot_order("first")]);
+            store.reset_account();
+            assert!(!store.lost_order_copies_evicted());
+            store.set_clock(100.);
+            if pending {
+                store.upsert_order(snapshot_order("second"));
+                store.reset_account();
+            } else {
+                store.set_orders(vec![]);
+                store.set_orders(
+                    (0..LOST_ORDERS_KEPT)
+                        .map(|i| snapshot_order(&i.to_string()))
+                        .collect(),
+                );
+                store.set_orders(vec![]);
+            }
+            assert!(store.lost_order("first").is_none());
+            assert!(store.lost_order_copies_evicted());
+            store.set_clock(100. + LOST_ORDER_KEPT_MS - 1.);
+            assert!(store.lost_order_copies_evicted());
+            store.set_clock(100. + LOST_ORDER_KEPT_MS);
+            assert!(!store.lost_order_copies_evicted());
+        }
+    }
+
+    #[test]
+    fn account_reset_keeps_candidates_separate_until_orders_are_read() {
+        let mut store = Store::default();
+        store.set_orders(
+            (0..LOST_ORDERS_KEPT)
+                .map(|i| snapshot_order(&format!("lost-{i}")))
+                .collect(),
+        );
+        let open: Vec<_> = (0..=LOST_ORDERS_KEPT)
+            .map(|i| snapshot_order(&format!("open-{i}")))
+            .collect();
+        store.set_orders(open.clone());
+        store.reset_account();
+        assert_eq!(store.lost_orders.len(), LOST_ORDERS_KEPT);
+        assert_eq!(store.reset_orders.len(), open.len());
+        for i in 0..LOST_ORDERS_KEPT {
+            assert!(store.lost_order(&format!("lost-{i}")).is_some());
+        }
+        store.set_orders(open);
+        assert_eq!(store.lost_orders.len(), LOST_ORDERS_KEPT);
+        assert!(store.reset_orders.is_empty());
+        for i in 0..LOST_ORDERS_KEPT {
+            assert!(store.lost_order(&format!("lost-{i}")).is_some());
+        }
+
+        // Truly omitted rows still obey the ordinary oldest-first bound.
+        store.reset_account();
+        store.set_orders(vec![]);
+        assert_eq!(store.lost_orders.len(), LOST_ORDERS_KEPT);
+        assert!(store.lost_order("lost-63").is_none());
+        assert!(store.lost_order("open-0").is_none());
+        assert!(store.lost_order("open-1").is_some());
+        assert!(store.lost_order("open-64").is_some());
+    }
+
+    #[test]
+    fn reset_candidates_follow_partial_fills_and_terminal_evidence() {
+        let mut store = Store::default();
+        store.set_orders(vec![
+            snapshot_order("partial"),
+            snapshot_order("relisted"),
+            snapshot_order("removed"),
+        ]);
+        store.reset_account();
+        assert!(!store.update_order("partial", |order| {
+            order.filled = 1.;
+            order.remaining = 1.;
+        }));
+        assert_eq!(store.lost_order("partial").unwrap().remaining, 1.);
+        store.set_order_status("partial", OrderStatus::Canceling);
+        assert!(store.lost_order("partial").is_some());
+        store.set_order_status("partial", OrderStatus::Closed);
+        assert!(store.lost_order("partial").is_none());
+        store.upsert_order(snapshot_order("relisted"));
+        assert!(store.lost_order("relisted").is_none());
+        store.remove_orders(&["removed"]);
+        assert!(store.reset_orders.is_empty());
+        store.set_orders(vec![]);
+        assert!(store.lost_order("partial").is_none());
+        assert!(store.lost_order("removed").is_none());
+    }
+
+    #[test]
+    fn repeated_resets_bound_candidates_without_refreshing_their_expiry() {
+        let mut store = Store::default();
+        store.set_orders(vec![snapshot_order("confirmed")]);
+        store.set_orders(vec![]);
+        for i in 0..100 {
+            store.upsert_order(snapshot_order(&format!("pending-{i}")));
+            store.reset_account();
+            assert_eq!(store.reset_orders.len(), 1);
+            assert!(store.lost_order("confirmed").is_some());
+        }
+        store.set_clock(LOST_ORDER_KEPT_MS - 1.);
+        store.reset_account();
+        store.set_orders(vec![]);
+        assert!(store.lost_order("pending-99").is_some());
+        store.set_clock(LOST_ORDER_KEPT_MS);
+        assert!(store.lost_order("pending-99").is_none());
+        assert!(store.lost_order("confirmed").is_none());
+    }
+
+    #[test]
+    fn a_snapshot_dropping_an_open_row_keeps_it_as_lost_for_a_bounded_day() {
+        let mut store = Store::default();
+        let mut done = snapshot_order("done");
+        done.status = OrderStatus::Canceled;
+        store.set_orders(vec![snapshot_order("open"), done, snapshot_order("back")]);
+        assert!(
+            store.lost_order("open").is_none(),
+            "a listed row is not lost"
+        );
+        store.set_orders(vec![]);
+        assert_eq!(
+            store.lost_order("open").map(|o| o.symbol.as_str()),
+            Some("BTC/USDT")
+        );
+        assert!(
+            store.lost_order("done").is_none(),
+            "a finished row is not lost"
+        );
+        store.set_orders(vec![snapshot_order("back")]);
+        assert!(
+            store.lost_order("back").is_none(),
+            "a relisted row is not lost"
+        );
+        store.remove_orders(&["back"]);
+        assert!(
+            store.lost_order("back").is_none(),
+            "a removed row is gone, not lost"
+        );
+        store.set_orders(
+            (0..LOST_ORDERS_KEPT)
+                .map(|i| snapshot_order(&i.to_string()))
+                .collect(),
+        );
+        store.set_orders(vec![]);
+        assert!(
+            store.lost_order("open").is_none(),
+            "only the latest are kept"
+        );
+        assert!(store.lost_order("0").is_some());
+        store.set_clock(LOST_ORDER_KEPT_MS);
+        assert!(
+            store.lost_order("0").is_none(),
+            "a day later it is forgotten"
+        );
+    }
+
+    #[test]
+    fn review_b_a_lost_row_known_filled_after_relisting_is_not_kept() {
+        let mut store = Store::default();
+        store.set_orders(vec![snapshot_order("a")]);
+        store.set_orders(vec![]);
+        assert!(store.lost_order("a").is_some());
+        // The order is relisted by a stream update, then known filled.
+        let mut filled = snapshot_order("a");
+        filled.status = OrderStatus::Closed;
+        filled.filled = 2.0;
+        store.upsert_order(filled);
+        store.set_orders(vec![]);
+        assert!(
+            store.lost_order("a").is_none(),
+            "a row known filled resurfaces as an open lost row: {:?}",
+            store.lost_order("a").map(|o| o.status)
+        );
+    }
+
+    #[test]
+    fn review_b_a_relisted_row_removed_as_finished_is_not_kept() {
+        let mut store = Store::default();
+        store.set_orders(vec![snapshot_order("a")]);
+        store.set_orders(vec![]);
+        store.upsert_order(snapshot_order("a"));
+        store.remove_orders(&["a"]);
+        assert!(
+            store.lost_order("a").is_none(),
+            "remove_orders must not resurrect the stale open copy"
+        );
+    }
+
+    #[test]
+    fn review_a_a_kept_order_later_known_finished_or_removed_is_forgotten() {
+        let lost = |store: &mut Store| {
+            store.set_orders(vec![snapshot_order("x")]);
+            store.set_orders(vec![]);
+            assert!(store.lost_order("x").is_some());
+        };
+        let mut closed = snapshot_order("x");
+        closed.status = OrderStatus::Closed;
+        // Dropped, filled by a live update, dropped again.
+        let mut store = Store::default();
+        lost(&mut store);
+        store.upsert_order(closed.clone());
+        store.set_orders(vec![]);
+        assert!(store.lost_order("x").is_none());
+        // Dropped, filled, then removed as finished.
+        let mut store = Store::default();
+        lost(&mut store);
+        store.upsert_order(closed);
+        store.remove_orders(&["x"]);
+        assert!(store.lost_order("x").is_none());
+        // Dropped, then removed: the venue says it is gone.
+        let mut store = Store::default();
+        lost(&mut store);
+        store.remove_orders(&["x"]);
+        assert!(store.lost_order("x").is_none());
+        // The engine's own Canceling mark, with no row, keeps the copy for a retry.
+        let mut store = Store::default();
+        lost(&mut store);
+        assert!(!store.set_order_status("x", OrderStatus::Canceling));
+        assert!(store.lost_order("x").is_some());
+        // A partial fill with no row keeps the remainder cancellable, at its new size.
+        assert!(!store.update_order("x", |order| order.filled = 1.0));
+        assert_eq!(store.lost_order("x").map(|order| order.filled), Some(1.0));
+        // A full fill, or any end, forgets it.
+        assert!(!store.update_order("x", |order| order.filled = 2.0));
+        assert!(store.lost_order("x").is_none());
+        for status in [OrderStatus::Closed, OrderStatus::Canceled] {
+            let mut store = Store::default();
+            lost(&mut store);
+            assert!(!store.set_order_status("x", status));
+            assert!(store.lost_order("x").is_none(), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn review_b_a_no_row_terminal_status_forgets_the_kept_copy() {
+        for status in [OrderStatus::Closed, OrderStatus::Canceled] {
+            let mut store = Store::default();
+            store.set_orders(vec![snapshot_order("x")]);
+            store.set_orders(vec![]);
+            // A venue stream reports it finished while the store lists no row.
+            store.set_order_status("x", status);
+            assert!(
+                store.lost_order("x").is_none(),
+                "{status:?} left the open copy cancellable"
+            );
+        }
+    }
+
+    /// TEAL-289: a cancel's Unknown or refused answer restores a dropped size-0
+    /// whole-position stop to Open; its copy stays cancellable until it triggers or ends.
+    #[test]
+    fn a_restored_whole_position_stop_keeps_its_kept_copy() {
+        let mut stop = snapshot_order("x");
+        stop.amount = 0.0;
+        stop.remaining = 0.0;
+        let mut store = Store::default();
+        store.set_orders(vec![stop]);
+        store.set_orders(vec![]);
+        assert!(!store.set_order_status("x", OrderStatus::Canceling));
+        assert!(!store.set_order_status("x", OrderStatus::Open));
+        assert_eq!(
+            store.lost_order("x").map(|order| order.status),
+            Some(OrderStatus::Open)
+        );
+        assert!(!store.update_order("x", |order| order.filled = 1.0));
+        assert!(store.lost_order("x").is_none(), "a fill still ends it");
+    }
+
     /// Read covers (docs/plans/RUST_FRAME_FED_READ_COVER.md §2, H5 H8 H9 H10).
     mod read_covers {
         use super::*;
@@ -2081,6 +2872,154 @@ mod tests {
             }
         }
 
+        #[cfg(feature = "order-locks")]
+        #[test]
+        fn orders_read_token_requires_a_post_ask_commit() {
+            const TOKEN: &str = "01234567-89ab-4def-8123-456789abcdef-000000000002";
+            let mut store = Store::default();
+            let before_ask = release(&store, 2_999.);
+            store.set_orders_read_token(1, TOKEN.to_owned(), None);
+            assert_eq!(
+                store.commit_orders_read(before_ask, ACCOUNT, |_| true, vec![], &[]),
+                Some(vec![])
+            );
+            assert!(
+                store
+                    .read_covers
+                    .causal_covers(store.clock)
+                    .next()
+                    .is_none()
+            );
+
+            let after_ask = OrderReadMark {
+                epoch: 1,
+                ..release(&store, 3_000.)
+            };
+            let btc = OrderReadScope::Symbols(&["BTC"]);
+            assert_eq!(
+                store.commit_orders_read(after_ask, btc, |_| false, vec![], &[]),
+                Some(vec![])
+            );
+            let (token, account, symbols) =
+                store.read_covers.causal_covers(store.clock).next().unwrap();
+            assert_eq!(token, TOKEN);
+            assert!(!account);
+            assert_eq!(symbols.collect::<Vec<_>>(), ["BTC"]);
+        }
+
+        #[cfg(feature = "order-locks")]
+        #[test]
+        fn stream_removal_publishes_orders_without_the_read_token() {
+            let mut store = Store::default();
+            store.set_orders_read_token(
+                1,
+                "01234567-89ab-4def-8123-456789abcdef-000000000002".into(),
+                None,
+            );
+            let read = OrderReadMark {
+                epoch: 1,
+                ..release(&store, 1.)
+            };
+            store.commit_orders_read(read, ACCOUNT, |_| true, vec![row("stop", "BTC")], &[]);
+
+            let drained_sections = |store: &mut Store| {
+                let pending = store.take_pending();
+                let mut writer = FrameWriter::new(Vec::new(), 2.);
+                store.write(&pending, &mut writer);
+                crate::wire::sections(&writer.finish())
+                    .map(|(kind, _)| kind)
+                    .filter(|kind| *kind != section::STRINGS)
+                    .collect::<Vec<_>>()
+            };
+            assert!(drained_sections(&mut store).contains(&section::ORDERS_READ_TOKEN));
+            store.remove_orders(&["stop"]);
+            let delta = drained_sections(&mut store);
+            assert!(store.orders().is_empty());
+            assert!(delta.contains(&section::ORDERS));
+            assert!(delta.contains(&section::ORDERS_READ));
+            assert!(!delta.contains(&section::ORDERS_READ_TOKEN));
+
+            store.reset_account();
+            let read = OrderReadMark {
+                epoch: 2,
+                ..release(&store, 3.)
+            };
+            store.commit_orders_read(read, ACCOUNT, |_| true, vec![], &[]);
+            assert!(!drained_sections(&mut store).contains(&section::ORDERS_READ_TOKEN));
+        }
+
+        #[cfg(feature = "order-locks")]
+        #[test]
+        fn a_new_namespace_keeps_an_older_in_flight_symbols_proof() {
+            const BTC: &str = "01234567-89ab-4def-8123-456789abcdef-000000000001";
+            const ETH: &str = "11234567-89ab-4def-8123-456789abcdef-000000000001";
+            let mut store = Store::default();
+            assert!(store.set_orders_read_token(1, BTC.into(), Some(&["BTC".into()])));
+            let btc = OrderReadMark {
+                epoch: 1,
+                ..release(&store, 1.)
+            };
+            assert!(store.set_orders_read_token(2, ETH.into(), Some(&["ETH".into()])));
+            store.commit_orders_read(
+                btc,
+                OrderReadScope::Symbols(&["BTC"]),
+                |_| true,
+                vec![],
+                &[],
+            );
+            assert!(!store.set_orders_read_token(2, ETH.into(), None));
+            let later_btc = OrderReadMark {
+                epoch: 2,
+                ..release(&store, 2.)
+            };
+            store.commit_orders_read(
+                later_btc,
+                OrderReadScope::Symbols(&["BTC"]),
+                |_| true,
+                vec![],
+                &[],
+            );
+            assert_eq!(store.read_covers.causal_covers(store.clock).count(), 1);
+            let eth = OrderReadMark {
+                epoch: 2,
+                ..release(&store, 2.)
+            };
+            store.commit_orders_read(
+                eth,
+                OrderReadScope::Symbols(&["ETH"]),
+                |_| true,
+                vec![],
+                &[],
+            );
+            let covers: Vec<_> = store
+                .read_covers
+                .causal_covers(store.clock)
+                .map(|(token, _, symbols)| (token, symbols.collect::<Vec<_>>()))
+                .collect();
+            assert_eq!(covers.len(), 2);
+            assert_eq!(covers[0], (ETH, vec!["ETH"]));
+            assert_eq!(covers[1], (BTC, vec!["BTC"]));
+            drop(covers);
+
+            let account = OrderReadMark {
+                epoch: 2,
+                ..release(&store, 3.)
+            };
+            store.commit_orders_read(account, ACCOUNT, |_| true, vec![], &[]);
+            let (token, account, symbols) =
+                store.read_covers.causal_covers(store.clock).next().unwrap();
+            assert_eq!(token, ETH);
+            assert!(!account);
+            assert_eq!(symbols.collect::<Vec<_>>(), ["ETH"]);
+            assert!(
+                store
+                    .read_covers
+                    .causal_covers(4. * crate::engine::ORDERS_REFRESH_DEADLINE_MS)
+                    .next()
+                    .is_none()
+            );
+        }
+
         fn ids(store: &Store) -> Vec<&str> {
             store
                 .orders()
@@ -2097,6 +3036,39 @@ mod tests {
                 .map(|(kind, _)| kind)
                 .filter(|kind| *kind != section::STRINGS)
                 .collect()
+        }
+
+        #[test]
+        fn a_scoped_read_does_not_promote_unrelated_reset_candidates() {
+            let mut store = Store::default();
+            store.set_orders(vec![row("confirmed", "BTC")]);
+            store.set_orders(
+                (0..64)
+                    .map(|i| row(&format!("pending-{i}"), "BTC"))
+                    .collect(),
+            );
+            store.reset_account();
+            let read = release(&store, 1.);
+            assert_eq!(
+                store.commit_orders_read(
+                    read,
+                    OrderReadScope::Symbols(&["ETH"]),
+                    |_| false,
+                    vec![row("new", "ETH")],
+                    &[]
+                ),
+                Some(vec![])
+            );
+            assert!(store.lost_order("confirmed").is_some());
+            assert_eq!(store.lost_orders.len(), 1);
+            assert_eq!(store.reset_orders.len(), 64);
+            store.set_orders(
+                (0..64)
+                    .map(|i| row(&format!("pending-{i}"), "BTC"))
+                    .collect(),
+            );
+            assert!(store.lost_order("confirmed").is_some());
+            assert!(store.reset_orders.is_empty());
         }
 
         // H8: an old read (sent 0) misses the write; a fresh read (sent 5) finds
@@ -2648,6 +3620,8 @@ mod tests {
             is_spot: None,
             is_perpetual: None,
             is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         }
@@ -3114,6 +4088,60 @@ mod tests {
     }
 
     #[test]
+    fn market_flags_carry_reduce_only_market_independently_of_spot_and_quantity_units() {
+        let mut store = Store::default();
+        store.set_quantity_units(crate::QuantityUnits::ContractCount);
+        store.set_markets(vec![
+            market("unknown"),
+            Market {
+                reduce_only_market: true,
+                ..market("perp")
+            },
+        ]);
+        let frame = balance_frame(&mut store);
+        let (_, rows) = wire::sections(&frame)
+            .find(|(kind, _)| *kind == section::MARKETS)
+            .unwrap();
+        let flags: Vec<_> = rows[36..44]
+            .chunks(4)
+            .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        assert_eq!(flags[0] & market_flag::REDUCE_ONLY_MARKET, 0);
+        assert_eq!(
+            flags[1] & market_flag::REDUCE_ONLY_MARKET,
+            market_flag::REDUCE_ONLY_MARKET
+        );
+        assert!(
+            flags
+                .iter()
+                .all(|flags| flags >> market_flag::UNITS_SHIFT & 0xf == 3)
+        );
+    }
+
+    #[test]
+    fn market_flags_carry_isolated_only_only_when_set_true() {
+        let mut store = Store::default();
+        let rows: Vec<_> = [None, Some(false), Some(true)]
+            .into_iter()
+            .zip(["A", "B", "C"])
+            .map(|(isolated_only, symbol)| Market {
+                isolated_only,
+                ..market(symbol)
+            })
+            .collect();
+        store.set_markets(rows);
+        let frame = balance_frame(&mut store);
+        let (_, markets) = wire::sections(&frame)
+            .find(|(kind, _)| *kind == section::MARKETS)
+            .unwrap();
+        let flags: Vec<_> = markets[4 + 3 * 16..4 + 3 * 16 + 12]
+            .chunks(4)
+            .map(|flag| u32::from_le_bytes(flag.try_into().unwrap()) & market_flag::ISOLATED_ONLY)
+            .collect();
+        assert_eq!(flags, [0, 0, market_flag::ISOLATED_ONLY]);
+    }
+
+    #[test]
     fn first_validated_zero_balance_is_published_once_with_loaded_status() {
         let mut store = Store::default();
         assert!(!store.loaded().balance);
@@ -3356,6 +4384,8 @@ mod tests {
             is_spot: Some(true),
             is_perpetual: None,
             is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         }]);
@@ -3376,6 +4406,128 @@ mod tests {
             last_update: None,
         }]);
         store
+    }
+
+    /// TEAL-933: part of the account, a failed read or a read sent before the gap ends nothing.
+    #[test]
+    fn stale_orders_clear_only_once_every_part_is_listed_after_the_gap() {
+        const ACCOUNT: &[&str] = &["regular", "stop"];
+        let mut store = Store::default();
+        store.set_orders(Vec::new());
+        store.mark_orders_stale(10.);
+        store.set_orders_loaded();
+        store.set_orders_part(Vec::new(), None);
+        store.set_orders_part(Vec::new(), Some(("stop", ACCOUNT)));
+        store.set_orders_part(Vec::new(), Some(("stop", ACCOUNT)));
+        assert!(store.loaded().orders_stale);
+        store.mark_orders_stale(20.);
+        store.set_orders_part(Vec::new(), Some(("regular", ACCOUNT)));
+        assert!(
+            store.loaded().orders_stale,
+            "a new gap forgets earlier parts"
+        );
+        store.set_orders_part(Vec::new(), Some(("stop", ACCOUNT)));
+        assert!(!store.loaded().orders_stale);
+
+        store.mark_orders_stale(30.);
+        let mut read = |sent: f64, key: &str, unproven: &[String]| {
+            let mark = OrderReadMark {
+                seq: store.order_read_sequence(),
+                sent,
+                epoch: 0,
+            };
+            let scope = OrderReadScope::Account {
+                key,
+                account: ACCOUNT,
+            };
+            store.commit_orders_read(mark, scope, |_| true, Vec::new(), unproven);
+            store.loaded().orders_stale
+        };
+        assert!(read(30., "regular", &[]));
+        assert!(read(29., "stop", &[]), "sent before the gap");
+        assert!(read(31., "stop", &[String::new()]), "partly unreadable");
+        assert!(read(31., "stop", &["BTC".into()]), "an unreadable market");
+        assert!(!read(31., "stop", &[]));
+    }
+
+    /// A market that changed while the list was out keeps its old rows, so a stop only the list
+    /// showed is still missing.
+    #[test]
+    fn a_list_refused_for_one_market_leaves_orders_stale() {
+        const ACCOUNT: &[&str] = &["all"];
+        let mut store = Store::default();
+        store.set_orders(Vec::new());
+        store.mark_orders_stale(10.);
+        let read = |store: &mut Store, seq: u64| {
+            let mark = OrderReadMark {
+                seq,
+                sent: 11.,
+                epoch: 0,
+            };
+            let scope = OrderReadScope::Account {
+                key: "all",
+                account: ACCOUNT,
+            };
+            let rows = vec![snapshot_order("pushed"), snapshot_order("stop")];
+            store.commit_orders_read(mark, scope, |_| true, rows, &[])
+        };
+        let sent = store.order_read_sequence();
+        store.upsert_order(snapshot_order("pushed"));
+        assert_eq!(
+            read(&mut store, sent).as_deref(),
+            Some(&["BTC/USDT".to_owned()][..])
+        );
+        assert!(store.order("stop").is_none() && store.loaded().orders_stale);
+        let sent = store.order_read_sequence();
+        assert_eq!(read(&mut store, sent).as_deref(), Some(&[][..]));
+        assert!(store.order("stop").is_some() && !store.loaded().orders_stale);
+    }
+
+    #[test]
+    fn position_completeness_requires_a_clean_census_and_survives_only_sound_updates() {
+        let mut store = market_position_store();
+        assert!(!store.positions_complete());
+        store.reconcile_positions(true);
+        assert!(store.positions_complete());
+        let mut row = store.positions()[0].clone();
+        row.contracts = 0.0;
+        row.notional = 100.0;
+        store.upsert_position(row.clone());
+        assert_eq!(store.positions(), &[row.clone()]);
+        assert!(!store.positions_complete());
+        store.reconcile_positions(true);
+        assert!(
+            !store.positions_complete(),
+            "inconsistent quantities cannot prove completeness"
+        );
+        store.update_positions(|row| row.unrealized_pnl = 1.0);
+        assert_eq!(store.positions()[0].notional, 100.0);
+        store.update_positions(|row| {
+            row.contracts = 0.0;
+            row.notional = 0.0;
+        });
+        assert!(store.positions().is_empty());
+        assert!(
+            !store.positions_complete(),
+            "deltas cannot repair a missing census"
+        );
+        store.set_positions(vec![]);
+        assert!(store.loaded().positions);
+        assert!(!store.positions_complete());
+        store.reconcile_positions(true);
+        let frame = balance_frame(&mut store);
+        let (_, status) = wire::sections(&frame)
+            .find(|(kind, _)| *kind == section::STATUS)
+            .unwrap();
+        assert_ne!(
+            u32::from_le_bytes(status[..4].try_into().unwrap()) & loaded_flag::POSITIONS_COMPLETE,
+            0
+        );
+        store.invalidate_positions();
+        assert!(!store.positions_complete());
+        store.reconcile_positions(true);
+        store.reset_account();
+        assert!(!store.positions_complete());
     }
 
     #[test]
@@ -3469,21 +4621,34 @@ mod tests {
             premium_asset: None,
             style: None,
             settlement: None,
+            chain: None,
+            index: None,
+            settlement_price: None,
         }]);
         let metadata = PositionGreeks {
             position_id: store.positions[0].id.clone(),
             greeks: crate::model::OptionGreeks {
-                delta: 0.5,
-                gamma: 0.01,
-                vega: 2.0,
-                theta: -3.0,
+                delta: Some(0.5),
+                gamma: Some(0.01),
+                vega: Some(2.0),
+                theta: Some(-3.0),
+                rho: None,
+                convention: crate::model::GreekConvention::BsQuote,
                 units: "native".into(),
             },
         };
         store.set_position_greeks(vec![metadata.clone()]);
         let frame = balance_frame(&mut store);
         assert!(wire::sections(&frame).any(|(k, _)| k == section::DERIVATIVE_PRODUCTS));
-        assert!(wire::sections(&frame).any(|(k, _)| k == section::POSITION_GREEKS));
+        let (_, greeks) = wire::sections(&frame)
+            .find(|(k, _)| *k == section::POSITION_GREEKS)
+            .unwrap();
+        // count, two refs, pad; five f64 columns; one convention code, pad.
+        assert_eq!(greeks.len(), 64);
+        let column = |at: usize| f64::from_le_bytes(greeks[at..at + 8].try_into().unwrap());
+        assert_eq!(column(16), 0.5);
+        assert!(column(48).is_nan(), "unpublished rho is NaN, never zero");
+        assert_eq!(word(greeks, 56), 1, "bsQuote");
         let position = store.positions[0].clone();
         store.set_positions(vec![]);
         assert_eq!(store.position_greeks(), Some([].as_slice()));
@@ -3523,10 +4688,12 @@ mod tests {
             store.set_position_greeks(vec![PositionGreeks {
                 position_id: position.id.clone(),
                 greeks: crate::model::OptionGreeks {
-                    delta: 0.5,
-                    gamma: 0.01,
-                    vega: 2.0,
-                    theta: -3.0,
+                    delta: Some(0.5),
+                    gamma: Some(0.01),
+                    vega: Some(2.0),
+                    theta: Some(-3.0),
+                    rho: None,
+                    convention: crate::model::GreekConvention::BsQuote,
                     units: "native".into(),
                 },
             }]);
@@ -3538,9 +4705,13 @@ mod tests {
                 "upsert_position" => {
                     let mut closed = position.clone();
                     closed.contracts = 0.0;
+                    closed.notional = 0.0;
                     store.upsert_position(closed);
                 }
-                "update_positions" => store.update_positions(|row| row.contracts = 0.0),
+                "update_positions" => store.update_positions(|row| {
+                    row.contracts = 0.0;
+                    row.notional = 0.0;
+                }),
                 _ => unreachable!(),
             }
             assert!(store.positions().is_empty(), "{close}");
@@ -3659,13 +4830,17 @@ mod tests {
         let positions = store.positions.clone();
         store.set_positions(positions.clone());
         assert_eq!(store.prediction_holdings(), Some([holding].as_slice()));
-        store.update_positions(|position| position.contracts = 0.0);
+        store.update_positions(|position| {
+            position.contracts = 0.0;
+            position.notional = 0.0;
+        });
         assert_eq!(store.prediction_holdings(), Some([].as_slice()));
         store.set_positions(positions);
         assert_eq!(store.prediction_holdings(), Some([].as_slice()));
         store.set_prediction_holdings(vec![holding]);
         let mut closed = store.positions[0].clone();
         closed.contracts = 0.0;
+        closed.notional = 0.0;
         store.upsert_position(closed);
         assert_eq!(store.prediction_holdings(), Some([].as_slice()));
         store.set_prediction_markets(vec![]);

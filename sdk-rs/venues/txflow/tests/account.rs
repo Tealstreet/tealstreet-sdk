@@ -241,6 +241,35 @@ fn first_fill_response_keeps_executions_created_while_startup_read_was_inflight(
     }
     assert_eq!(e.take_frame(NOW + 100.0).map_or(0, fill_count), 1);
 }
+// AGT-83: the native tid is the fill identity; the order id is kept for attribution.
+#[test]
+fn tid_is_the_fill_identity_and_equal_partials_stay_distinct() {
+    let (mut e, _, reads, _) = bootstrap();
+    for r in reads {
+        if kind(&r) == "userFills" {
+            let (a, b) = (fill(98, 123.0, NOW + 50.0), fill(99, 123.0, NOW + 50.0));
+            reply(
+                &mut e,
+                &r,
+                &format!(
+                    r#"{{"success":true,"code":0,"data":{{"data":[{a},{b}],"hasMore":false}}}}"#
+                ),
+            );
+        } else {
+            answer(&mut e, vec![r]);
+        }
+    }
+    let mut identities: Vec<_> = safe_cex_engine::wire::fills(e.take_frame(NOW + 100.0).unwrap())
+        .unwrap()
+        .into_iter()
+        .map(|fill| (fill.id, fill.order_id, fill.amount))
+        .collect();
+    identities.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        identities,
+        ["98", "99"].map(|tid| (Some(tid.to_owned()), "42".to_owned(), 0.5))
+    );
+}
 #[test]
 fn flat_hedge_mode_is_confirmed_from_native_settings_without_placeholder_positions() {
     let (mut e, _, reads, _) = bootstrap();
@@ -1062,6 +1091,7 @@ fn reporter_zero_quantity_does_not_forget_and_once_does_not_upgrade_severity() {
     );
     let mut zero = valid.clone();
     zero["position"]["szi"] = "0".into();
+    zero["position"]["positionValue"] = "0".into();
     assert!(
         reporter_state_cycle(
             &mut e,
@@ -1074,4 +1104,38 @@ fn reporter_zero_quantity_does_not_forget_and_once_does_not_upgrade_severity() {
     );
     e.store_mut().set_positions(vec![]);
     assert!(reporter_state_cycle(&mut e, &mut timer, &mut now, rejected, false).is_empty());
+}
+
+#[test]
+fn malformed_state_population_revokes_completeness() {
+    let (mut e, socket, reads, _) = bootstrap();
+    answer(&mut e, reads);
+    assert!(e.store().positions_complete());
+    message(
+        &mut e,
+        socket,
+        NOW + 1.0,
+        r#"{"channel":"clearinghouseState","data":{"assetPositions":"bad"}}"#,
+    );
+    assert!(!e.store().positions_complete());
+}
+
+#[test]
+fn zero_contract_position_with_native_value_remains_incomplete() {
+    let (mut e, _, reads, mut timer) = bootstrap();
+    answer(&mut e, reads);
+    e.drain_actions().for_each(drop);
+    let mut now = NOW + 25.0;
+    let mut row = reporter_position();
+    row["position"]["szi"] = "0".into();
+    reporter_state_cycle(
+        &mut e,
+        &mut timer,
+        &mut now,
+        serde_json::json!([row]),
+        false,
+    );
+    assert_eq!(e.store().positions()[0].contracts, 0.0);
+    assert_eq!(e.store().positions()[0].notional, 200.0);
+    assert!(!e.store().positions_complete());
 }

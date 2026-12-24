@@ -1,6 +1,6 @@
 //! One retained-evidence budget, independent of native execution classification.
 use super::{Error, WriteResult};
-use crate::{ErrorKind, Outcome, Partial, VenueError};
+use crate::{ErrorCause, ErrorKind, Outcome, Partial, VenueError};
 use std::collections::HashSet;
 
 pub(super) const MAX_ATTEMPTS: usize = 256;
@@ -18,15 +18,18 @@ const ID_OVERFLOW: &str = " [truncated IDs: reconcile remaining identities throu
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ResponseProof {
     NativeCodec,
-    Unproven(ErrorKind),
+    Unproven(ErrorKind, Option<ErrorCause>),
 }
 
 impl ResponseProof {
     pub(crate) fn from_status(status: u16) -> Self {
         match status {
-            408 => Self::Unproven(ErrorKind::Timeout),
-            429 => Self::Unproven(ErrorKind::RateLimited),
-            500.. => Self::Unproven(ErrorKind::VenueUnavailable),
+            408 => Self::Unproven(ErrorKind::Timeout, Some(ErrorCause::WriteHttp4xx)),
+            429 => Self::Unproven(ErrorKind::RateLimited, Some(ErrorCause::WriteHttp4xx)),
+            500.. => Self::Unproven(
+                ErrorKind::VenueUnavailable,
+                ErrorCause::unproven_write_http(status),
+            ),
             _ => Self::NativeCodec,
         }
     }
@@ -34,11 +37,13 @@ impl ResponseProof {
     pub(crate) fn error(self) -> Option<VenueError> {
         match self {
             Self::NativeCodec => None,
-            Self::Unproven(kind) => Some(
-                VenueError::new(crate::UNKNOWN_HTTP_OUTCOME_TEXT)
+            Self::Unproven(kind, cause) => {
+                let mut error = VenueError::new(crate::UNKNOWN_HTTP_OUTCOME_TEXT)
                     .kind(kind)
-                    .outcome(Outcome::Unknown),
-            ),
+                    .outcome(Outcome::Unknown);
+                error.cause_code = cause;
+                Some(error)
+            }
         }
     }
 }
@@ -110,6 +115,14 @@ impl UnprovenEvidence {
         if self.error.venue_message.is_none() {
             self.error.venue_message = Some(self.budget.text(message).into());
         }
+    }
+
+    /// Venue context the sealed terminal must still carry, such as protective
+    /// orders a multi-step command leaves unresolved. Budgeted like other text.
+    pub fn note(&mut self, text: &str) {
+        let text = self.budget.text(text);
+        self.error.message = format!("{}. {text}", self.error.message);
+        self.error.presents = true;
     }
 
     /// Preserve the venue's recorded logical facts when the engine seals an
@@ -228,7 +241,10 @@ impl EvidenceBudget {
             return;
         }
         let note = self.text(note);
-        *message = format!("{message}; {note}").into_boxed_str().into_string();
+        // Display only: one action, last, and no part the message already carries.
+        *message = crate::error::join_note(message, &note)
+            .into_boxed_str()
+            .into_string();
     }
 
     fn admit_identity(&mut self, id: &str) -> bool {
@@ -324,12 +340,62 @@ mod write_plan_tests {
     use crate::write_plan::{Element, ElementResult, WritePlan};
 
     #[test]
+    fn unproven_http_status_has_a_closed_serialized_cause() {
+        for (status, cause) in [
+            (408, "WRITE_HTTP_4XX"),
+            (429, "WRITE_HTTP_4XX"),
+            (503, "WRITE_HTTP_5XX"),
+        ] {
+            let error = ResponseProof::from_status(status).error().unwrap();
+            let wire = serde_json::to_value(error).unwrap();
+            assert_eq!(wire["outcome"], "unknown");
+            assert_eq!(wire["causeCode"], cause);
+        }
+        let outside_http_range = ResponseProof::from_status(600).error().unwrap();
+        assert_eq!(outside_http_range.outcome, Some(Outcome::Unknown));
+        assert_eq!(outside_http_range.cause_code, None);
+        assert!(ResponseProof::from_status(400).error().is_none());
+    }
+
+    #[cfg(feature = "http-plans")]
+    #[test]
+    fn a_terminal_note_adds_only_parts_the_presented_message_lacks() {
+        const GUIDANCE: &str =
+            "We couldn’t confirm this change. Check your open orders before trying again.";
+        let note = |message: &str, note: &str| {
+            let mut error = VenueError::new(message);
+            note_unprojected(&mut error, note);
+            error.message
+        };
+        let cancel = format!("Cancel not acknowledged. {GUIDANCE}");
+        assert_eq!(note(&cancel, GUIDANCE), cancel);
+        assert_eq!(
+            note(&cancel, &format!("lost read; {GUIDANCE}")),
+            "Cancel not acknowledged. We couldn’t confirm this change; lost read. Check your open orders before trying again."
+        );
+        assert_eq!(
+            note("Refused by the venue", "lost read"),
+            "Refused by the venue; lost read"
+        );
+        assert_eq!(
+            note("Refused by the venue", &format!("lost read; {GUIDANCE}")),
+            "Refused by the venue; lost read; We couldn’t confirm this change. Check your open orders before trying again."
+        );
+        // A whole matching part is dropped; a substring of an unrelated part is not.
+        assert_eq!(
+            note("Refused order 123", "order 12"),
+            "Refused order 123; order 12"
+        );
+    }
+
+    #[test]
     fn unproven_http_seal_preserves_prefix_pending_and_unissued_rows() {
         let mut plan = WritePlan::new(
             (0..3)
                 .map(|index| Element {
                     index,
                     client_order_id: None,
+                    role: None,
                 })
                 .collect(),
         );

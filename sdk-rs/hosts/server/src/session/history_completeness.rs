@@ -19,6 +19,8 @@ struct HistoryFailure {
     kind: ErrorKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     venue_code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outcome: Option<safe_cex_engine::Outcome>,
 }
 
 impl HistoryCompleteness {
@@ -41,9 +43,10 @@ impl HistoryCompleteness {
                 .map(IncompleteReason::code)
                 .find(|known| *known == raw)
             });
-        let failure = (reason == Some(IncompleteReason::LaterPageFailed.code()))
-            .then(|| HistoryFailure::from_fields(fields))
-            .flatten();
+        let failure = (reason == Some(IncompleteReason::LaterPageFailed.code())
+            || fields.get("requestBudgetRefused").and_then(Value::as_bool) == Some(true))
+        .then(|| HistoryFailure::from_fields(fields))
+        .flatten();
         Self {
             incomplete: true,
             reason,
@@ -54,6 +57,14 @@ impl HistoryCompleteness {
 
 impl HistoryFailure {
     fn from_fields(fields: &Value) -> Option<Self> {
+        if fields.get("requestBudgetRefused").and_then(Value::as_bool) == Some(true) {
+            return Some(Self {
+                operation: "requestBudget",
+                kind: ErrorKind::RateLimited,
+                venue_code: None,
+                outcome: Some(safe_cex_engine::Outcome::NotSent),
+            });
+        }
         let operation = fields.get("historyOperation")?.as_str()?;
         let operation = [
             "bybitClosedPnl",
@@ -100,6 +111,7 @@ impl HistoryFailure {
             operation,
             kind,
             venue_code,
+            outcome: None,
         })
     }
 }

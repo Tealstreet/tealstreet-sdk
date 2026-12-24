@@ -330,6 +330,72 @@ fn documented_order_statuses_map_on_rest_snapshots_and_private_deltas() {
     }
 }
 
+// Box log 2026-11-19 (AGT-5 bug 60): `unknown order status: "CANCELING"` on a cancel in flight.
+#[test]
+fn canceling_keeps_the_order_listed_until_the_venue_reports_canceled() {
+    let (mut e, socket, http) = seeded();
+    let body = format!(
+        r#"{{"code":0,"data":[{}]}}"#,
+        order("rest", "CANCELING", "0.25")
+    );
+    for request in http {
+        response(
+            &mut e,
+            &request,
+            30.0,
+            if request.url.ends_with("/v3/account") {
+                ACCOUNT
+            } else {
+                &body
+            },
+        );
+    }
+    let rest = e.store().order("rest").expect("REST CANCELING row");
+    assert_eq!(rest.status, OrderStatus::Canceling);
+    assert_eq!(rest.filled, 0.25);
+    assert_eq!(rest.remaining, 1.75);
+
+    e.handle(40.0, Event::WsOpened { socket });
+    e.prepared(40.0).for_each(drop);
+    ws(&mut e, socket, 50.0, r#"{"op":"login","success":true}"#);
+    e.prepared(50.0).for_each(drop);
+    ws(
+        &mut e,
+        socket,
+        100.0,
+        &frame(
+            "delta",
+            &format!(r#"{{"orders":[{}]}}"#, order("stream", "OPEN", "0.5")),
+        ),
+    );
+    ws(
+        &mut e,
+        socket,
+        200.0,
+        &frame(
+            "delta",
+            &format!(r#"{{"orders":[{}]}}"#, order("stream", "CANCELING", "0.5")),
+        ),
+    );
+    let stream = e.store().order("stream").expect("WS CANCELING row");
+    assert_eq!(stream.status, OrderStatus::Canceling);
+    assert_eq!(stream.filled, 0.5);
+    assert!(!e.prepared(200.0).any(|action| matches!(action,
+        Action::Notice(Notice::Event(event)) if event.code == safe_cex_engine::log::code::ROW_SKIPPED
+    )), "CANCELING must not be skipped");
+
+    ws(
+        &mut e,
+        socket,
+        300.0,
+        &frame(
+            "delta",
+            &format!(r#"{{"orders":[{}]}}"#, order("stream", "CANCELED", "0.5")),
+        ),
+    );
+    assert!(e.store().order("stream").is_none());
+}
+
 #[test]
 fn unknown_order_status_is_visible_and_preserves_the_live_order() {
     // Neither spelling variants nor a future venue state establish terminality.
@@ -516,6 +582,31 @@ fn duplicate_fill_is_emitted_once_and_same_second_distinct_ids_are_not_collapsed
     );
     ws(&mut e, socket, 110.0, &text);
     assert!(fills(&mut e).is_empty());
+}
+
+// AGT-83: the fill id (else matchFillId) is the fill identity; an idless row keeps the order id.
+#[test]
+fn fill_id_is_the_fill_identity_and_equal_partials_stay_distinct() {
+    let (mut e, socket) = ready();
+    e.take_frame(99.0);
+    let first = fill("exec-1", "entry", "0.5");
+    let matched = fill("", "entry", "0.5").replace(r#""id":"""#, r#""matchFillId":"match-2""#);
+    let idless = fill("", "entry", "0.5").replace(r#""id":"","#, "");
+    let text = frame(
+        "delta",
+        &format!(r#"{{"fills":[{first},{matched},{idless}]}}"#),
+    );
+    ws(&mut e, socket, 100.0, &text);
+    let identities: Vec<_> = safe_cex_engine::wire::fills(e.take_frame(100.0).unwrap())
+        .unwrap()
+        .into_iter()
+        .map(|fill| (fill.id, fill.order_id, fill.amount))
+        .collect();
+    // The frame writes the order id where `Fill.id` is None (`fill_output::event_id`).
+    assert_eq!(
+        identities,
+        ["exec-1", "match-2", "entry"].map(|id| (Some(id.to_owned()), "entry".to_owned(), 0.5))
+    );
 }
 
 #[test]
@@ -1546,4 +1637,155 @@ fn a_documented_login_refusal_ends_the_socket_as_a_refused_key() {
             .any(|a| format!("{a:?}").contains("auth.rejected")),
         "{actions:?}"
     );
+}
+
+#[test]
+fn malformed_account_position_population_revokes_completeness() {
+    let (mut e, socket) = ready();
+    ws(&mut e, socket, 50.0, r#"{"op":"login","success":true}"#);
+    assert!(e.store().positions_complete());
+    ws(
+        &mut e,
+        socket,
+        100.0,
+        r#"{"topic":"ws_zk_accounts_v3","contents":{"positions":"bad"}}"#,
+    );
+    assert!(!e.store().positions_complete());
+}
+
+const READ_TOKEN: &str = "01234567-89ab-4def-8123-456789abcdef-000000000001";
+const COVER_STOP: &str = r#"{"id":"stop","symbol":"BTC-USDT","status":"UNTRIGGERED","type":"STOP_MARKET","side":"SELL","size":"1","price":"80","triggerPrice":"85","triggerPriceType":"MARKET"}"#;
+
+/// Asks for a causal read of BTCUSDT and returns the requests out afterwards.
+fn ask_for_cover(e: &mut TestEngine, now: f64) -> Vec<HttpRequest> {
+    e.handle(
+        now,
+        Event::Command(Command::Venue {
+            command: 900,
+            action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+                symbols: Some(vec!["BTCUSDT".into()]),
+                token: READ_TOKEN.into(),
+            },
+        }),
+    );
+    requests(e, now)
+}
+fn orders_request(requests: Vec<HttpRequest>) -> HttpRequest {
+    requests
+        .into_iter()
+        .find(|r| r.url.ends_with("/v3/open-orders"))
+        .expect("an open-orders read")
+}
+fn covered(e: &mut TestEngine, now: f64) -> bool {
+    use safe_cex_engine::wire::{section, sections};
+    sections(e.snapshot_frame(now)).any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+}
+
+/// One `/v3/open-orders` answer lists resting and `UNTRIGGERED` orders alike.
+#[test]
+fn a_complete_orders_read_with_its_stops_answers_a_causal_ask() {
+    let (mut e, _) = ready();
+    assert!(!covered(&mut e, 40.0));
+    let read = orders_request(ask_for_cover(&mut e, 50.0));
+    assert!(!covered(&mut e, 50.0), "nothing answered yet");
+    let body = ORDERS.replace("}]}", &format!("}},{COVER_STOP}]}}"));
+    response(&mut e, &read, 60.0, &body);
+    assert!(covered(&mut e, 60.0));
+    assert_eq!(e.store().order("stop").unwrap().kind, OrderType::StopLoss);
+    assert!(e.store().order("parent").is_some());
+}
+
+#[test]
+fn a_read_released_before_the_ask_does_not_answer_it() {
+    let (mut e, _, http) = seeded();
+    let asked = ask_for_cover(&mut e, 20.0);
+    assert!(!asked.iter().any(|r| r.url.ends_with("/v3/open-orders")));
+    for r in http {
+        let body = if r.url.ends_with("/v3/account") {
+            ACCOUNT
+        } else {
+            ORDERS
+        };
+        response(&mut e, &r, 30.0, body);
+    }
+    assert!(e.store().loaded().orders);
+    assert!(!covered(&mut e, 30.0));
+    let read = orders_request(requests(&mut e, 30.0));
+    response(&mut e, &read, 40.0, ORDERS);
+    assert!(covered(&mut e, 40.0));
+}
+
+#[test]
+fn a_failed_or_partly_unreadable_orders_read_never_covers() {
+    let unreadable = ORDERS.replace(
+        "}]}",
+        &format!(
+            "}},{}]}}",
+            COVER_STOP.replace("UNTRIGGERED", "NOT_A_STATUS")
+        ),
+    );
+    for body in [
+        r#"{"code":3,"msg":"unavailable"}"#,
+        r#"{"code":0,"data":{}}"#,
+        unreadable.as_str(),
+    ] {
+        let (mut e, _) = ready();
+        let read = orders_request(ask_for_cover(&mut e, 50.0));
+        response(&mut e, &read, 60.0, body);
+        assert!(!covered(&mut e, 60.0), "{body}");
+    }
+}
+
+#[test]
+fn an_order_placed_after_the_read_started_leaves_it_without_a_cover() {
+    let (mut e, socket) = ready();
+    let read = orders_request(ask_for_cover(&mut e, 50.0));
+    ws(
+        &mut e,
+        socket,
+        55.0,
+        &frame("delta", &format!(r#"{{"orders":[{COVER_STOP}]}}"#)),
+    );
+    assert!(e.store().order("stop").is_some());
+    response(&mut e, &read, 60.0, ORDERS);
+    assert!(!covered(&mut e, 60.0));
+    assert!(e.store().order("stop").is_some(), "the new stop stays");
+}
+
+/// The snapshot publishes on its last reply, but its orders are as old as their own release.
+#[test]
+fn a_snapshot_published_by_its_positions_covers_from_the_orders_release() {
+    let (mut e, socket, http) = seeded();
+    e.handle(20.0, Event::WsOpened { socket });
+    e.prepared(20.0).for_each(drop);
+    let (orders, account): (Vec<_>, Vec<_>) = http
+        .into_iter()
+        .partition(|r| r.url.ends_with("/v3/open-orders"));
+    response(&mut e, &orders[0], 30.0, ORDERS);
+    ws(
+        &mut e,
+        socket,
+        35.0,
+        &frame("delta", &format!(r#"{{"orders":[{COVER_STOP}]}}"#)),
+    );
+    response(&mut e, &account[0], 40.0, ACCOUNT);
+    assert!(e.store().loaded().orders);
+    assert!(
+        e.store().order("stop").is_some(),
+        "the stop the list could not hold stays"
+    );
+}
+
+/// The cover speaks only for carried markets; a row naming none might be on a carried one.
+#[test]
+fn an_uncarried_market_leaves_the_carried_ones_covered_and_an_unnamed_one_does_not() {
+    for (symbol, proves) in [("DOGE-USDT", true), ("", false)] {
+        let (mut e, _) = ready();
+        let read = orders_request(ask_for_cover(&mut e, 50.0));
+        let other = COVER_STOP.replace("BTC-USDT", symbol);
+        let body = ORDERS.replace("}]}", &format!("}},{other}]}}"));
+        response(&mut e, &read, 60.0, &body);
+        assert_eq!(covered(&mut e, 60.0), proves, "{symbol}");
+        assert!(e.store().order("stop").is_none(), "never claimed");
+    }
 }

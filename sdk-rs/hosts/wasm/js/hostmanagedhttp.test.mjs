@@ -34,6 +34,49 @@ function rig(prepareHttp) {
   return { host, events, timers, at(value) { now = value; }, wait(value) { until = value; } };
 }
 
+test('a write disconnected before claim is preparation failure; loss after handoff is httpFailed', async () => {
+  for (const beforeSend of [true, false]) {
+    let sent = 0;
+    const disconnect = Object.assign(new Error('TradeTunnel connection lost, reconnecting...'), {
+      name: 'TradeTunnelError', originalError: 'TradeTunnel connection lost, reconnecting...',
+    });
+    const r = rig(() => ({ bind: () => ({
+      ready() { if (beforeSend) throw new HttpPreparationError('stale'); return true; },
+      dispatch() { sent++; return Promise.reject(disconnect); },
+    }) }));
+    const losses = [];
+    r.host.engine.httpFailed = (_, message) => { losses.push(message); return ''; };
+    r.host.execute(prepare); await tick();
+    assert.equal(sent, beforeSend ? 0 : 1);
+    assert.equal(r.events.filter(([kind]) => kind === 'claim').length, beforeSend ? 0 : 1);
+    assert.deepEqual(r.events.filter(([kind]) => kind === 'failed'), beforeSend ? [['failed', token, 'stale']] : []);
+    assert.deepEqual(losses, beforeSend ? [] : ['HTTP transport request failed (cause: disconnect)']);
+    r.host.dispose();
+  }
+});
+
+test('a reconciliation event reaches the existing event handler after the Unknown command retired', async () => {
+  const r = rig(() => { assert.fail('no transport needed'); });
+  let command;
+  r.host.engine.command = (json) => {
+    command = JSON.parse(json).command;
+    return JSON.stringify([{ op: 'done', command, error: 'unconfirmed',
+      detail: { message: 'unconfirmed', outcome: 'unknown', kind: 'network' } }]);
+  };
+  const seen = [];
+  r.host.handlers.onEvent = (event) => seen.push(event);
+  const failure = await r.host.command({ op: 'amendOrder', id: '12', price: 101 }).catch((error) => error);
+  assert.equal(failure.outcome, 'unknown');
+  assert.equal(failure.commandId, command);
+  assert.equal(r.host.commands.has(command), false);
+  const event = { level: 'info', code: 'order.amend_reconciled', message: 'confirmed',
+    fields: { command, orderId: '12', symbol: 'BTCUSDT', phase: 'reconciliation', outcome: 'applied' } };
+  r.host.execute({ op: 'event', ...event });
+  assert.deepEqual(seen, [event]);
+  assert.equal(failure.outcome, 'unknown');
+  r.host.dispose();
+});
+
 test('command owner fence follows native ownership without timing attribution, including caller timeout', async () => {
   for (const expired of [false, true]) {
     let owner = 'A', command;
@@ -55,6 +98,8 @@ test('command owner fence follows native ownership without timing attribution, i
   }
 });
 
+// No command is pending here. Timeout evidence (#4023) asks the owner only while a timed
+// command is pending; hostcommandtimeout.test.mjs pins that an untimed one asks nothing.
 test('unguarded HTTP retains its existing path without an extra native owner query', async () => {
   const r = rig(() => ({ bind: () => ({ ready: () => true, dispatch: () => Promise.resolve({ status: 200, body: new Uint8Array() }) }) }));
   r.host.engine.httpCommandOwner = () => { assert.fail('unnecessary owner query'); };
@@ -249,6 +294,33 @@ test('unsupported custom transport and bind failures never call legacy request o
   }
 });
 
+test('a bind refusal reports its class and redacted message, still as an invalid preparation', async () => {
+  const sig = 'ab'.repeat(80);
+  const refusal = Object.assign(new Error(`[lighter] refused: signed request to the public proxy (/api/v1/nextNonce?account_index=281474976710655&auth=1700000000:281474976710655:3:${sig}) authorization: 1700000000:12345:3:${sig} nonce=987654321 key=0x${'cd'.repeat(20)}`), { name: 'SignedPublicProxyRefusal', code: 'HTTP_PREPARATION_INVALID' });
+  for (const [thrown, expected] of [
+    [refusal, /^SignedPublicProxyRefusal: \[lighter\] refused: signed request to the public proxy \(\/api\/v1\/nextNonce\?:query authorization: :redacted /],
+    [new TypeError("Failed to execute 'fetch': Invalid header value"), /^TypeError: Failed to execute 'fetch': Invalid header value$/],
+    [new HttpPreparationError('invalid'), undefined],
+  ]) {
+    const r = rig(() => ({ bind() { throw thrown; } }));
+    const calls = [];
+    r.host.engine.httpPreparationFailed = (...args) => { calls.push(args); return ''; };
+    r.host.execute(prepare); await tick();
+    assert.equal(calls.length, 1);
+    const [value, code, , detail] = calls[0];
+    assert.equal(value, token);
+    assert.equal(code, 'invalid');
+    if (expected === undefined) assert.equal(calls[0].length, 3);
+    else {
+      assert.match(detail, expected);
+      assert.ok(detail.length <= 230);
+      assert.doesNotMatch(detail, /abab|cdcd|281474976710655|12345|987654321|1700000000/);
+    }
+    assert.equal(r.events.filter(([kind]) => kind === 'claim').length, 0);
+    r.host.dispose();
+  }
+});
+
 test('cancelled preparation completion cannot replace live resources or call engine', async () => {
   let finish, closed = 0, signal;
   const r = rig((request) => { signal = request.signal; return new Promise((resolve) => { finish = resolve; }); });
@@ -310,13 +382,16 @@ test('a delayed sign action cannot restart a provider after engine retirement', 
 
 test('default fetch validates before handoff and invokes fetch synchronously exactly once', async () => {
   const calls = [];
-  const request = { ...packet, headers: {}, signal: new AbortController().signal };
+  let handedOff = 0;
+  const request = { ...packet, headers: {}, signal: new AbortController().signal, onHttpHandoff() { handedOff++; } };
   const prepared = prepareFetch(request, (value) => { calls.push(value); return Promise.resolve(new Response('ok')); });
   assert.throws(() => prepared.bind({ ...request, url: 'https://other.test/read' }), /mismatch/);
   assert.equal(calls.length, 0);
   const bound = prepared.bind(request);
   assert.equal(bound.ready(), true); assert.equal(calls.length, 0);
+  assert.equal(handedOff, 0);
   const response = bound.dispatch(); assert.equal(calls.length, 1); assert.equal(bound.ready(), false);
+  assert.equal(handedOff, 1);
   assert.throws(() => bound.dispatch());
   assert.equal((await response).status, 200);
   assert.equal(typeof nativeTransport().prepareHttp, 'function');
@@ -582,6 +657,47 @@ for (const phase of ['prepare', 'admission']) {
   });
 }
 
+// AGT-299: the refusal carries the queue and budget state, but only closed labels and bounded counts.
+test('an info admission refusal reports its closed admission state and drops anything else', async () => {
+  const error = new HttpPreparationError('timedOut', 'info_admission');
+  Object.defineProperty(error, 'admission', { value: {
+    info_weight: 26, info_read_class: 'bulk', info_admission_stage: 'dispatch', info_queue_depth: 39,
+    info_queue_ahead: 38, info_debt_ms: 47_999.6, info_pause_ms: 0, info_generation_changed: false,
+    info_spend_window_ms: 60_000, info_spend_truncated: false,
+    info_spend_1_owner: 'account-worker', info_spend_1_class: 'reconciliation', info_spend_1_ms: 30_000,
+    info_spend_1_count: 25, info_spend_1_weight: 500, info_spend_1_engines: 2,
+    info_spend_2_owner: 'SECRET', info_spend_2_class: 'PRIVATE', info_spend_2_ms: NaN,
+    info_spend_4_owner: 'public-only', info_spend_4_ms: 12,
+    info_storage: 'fallback', info_key: 'https://api.hyperliquid.xyz|PRIVATE', info_debt_label: 'SECRET',
+  } });
+  const r = rig(() => { throw error; });
+  const events = [];
+  r.host.handlers.onEvent = (event) => events.push(event);
+  r.host.execute(prepare); await tick();
+  const { fields } = events[0];
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(fields).filter(([name]) => name.startsWith('info_'))),
+    { info_weight: 26, info_read_class: 'bulk', info_admission_stage: 'dispatch', info_queue_depth: 39,
+      info_queue_ahead: 38, info_debt_ms: 47_999, info_pause_ms: 0, info_generation_changed: false,
+      info_storage: 'fallback', info_spend_window_ms: 60_000, info_spend_truncated: false,
+      info_spend_1_owner: 'account-worker', info_spend_1_class: 'reconciliation', info_spend_1_ms: 30_000,
+      info_spend_1_count: 25, info_spend_1_weight: 500, info_spend_1_engines: 2 },
+  );
+  assert.doesNotMatch(JSON.stringify(events), /PRIVATE|SECRET/);
+  r.host.dispose();
+});
+
+test('admission state on a generic timeout is never reported', async () => {
+  const error = new HttpPreparationError('timedOut');
+  Object.defineProperty(error, 'admission', { value: { info_weight: 26 } });
+  const r = rig(() => { throw error; });
+  const events = [];
+  r.host.handlers.onEvent = (event) => events.push(event);
+  r.host.execute(prepare); await tick();
+  assert.equal(events[0].fields.info_weight, undefined);
+  r.host.dispose();
+});
+
 test('generic readiness expiry and untrusted admission labels keep the transport diagnosis', async () => {
   for (const cause of [undefined, 'PRIVATE https://venue.invalid?signature=SECRET']) {
     const error = new HttpPreparationError('timedOut', cause);
@@ -704,4 +820,63 @@ test('error-name descriptor reentry cannot settle a retired preparation', async 
   assert.equal(r.host.managedHttp.resources.size, 0);
   assert.deepEqual(r.events, []);
   r.host.dispose();
+});
+
+
+test('bounded native HTTP refuses a drained packet and late preparation, but sends before expiry', async () => {
+  for (const stage of ['drained', 'preparing', 'ready']) {
+    let resolve, sent = 0, cancelled = 0;
+    const prepared = {
+      bind: () => ({ ready: () => true, dispatch() { sent++; return Promise.resolve({ status: 200, body: new Uint8Array() }); } }),
+      cancel() { cancelled++; },
+    };
+    const r = rig(() => stage === 'preparing' ? new Promise((done) => { resolve = done; }) : prepared);
+    r.at(stage === 'drained' ? 51 : 1);
+    r.host.execute({ op: 'http', ...packet, deadlineMs: 51 });
+    await tick();
+    if (stage === 'preparing') { r.at(51); resolve(prepared); await tick(); }
+    assert.equal(sent, stage === 'ready' ? 1 : 0);
+    assert.equal(r.events.some((event) => event[0] === 'httpFailed'), stage !== 'ready');
+    if (stage !== 'drained') assert.equal(cancelled, 1);
+    r.host.dispose();
+  }
+});
+
+test('bounded native proof reads preserve secondary preparation intent', async () => {
+  for (const route of [undefined, 'primary', 'secondary']) {
+    let sent = 0;
+    const r = rig((request) => {
+      assert.equal(request.route, route);
+      assert.equal(request.intent, route === 'secondary' ? 'secondary' : undefined);
+      if (request.route === 'secondary' && request.intent !== 'secondary') throw new Error('wrong read egress');
+      return { bind: () => ({ ready: () => true, dispatch() {
+        sent++; return Promise.resolve({ status: 200, body: new Uint8Array() });
+      } }) };
+    });
+    r.host.execute({ op: 'http', ...packet, method: 'GET', route, deadlineMs: 51 });
+    await tick();
+    assert.equal(sent, 1);
+    assert.equal(r.events.some(([kind]) => kind === 'httpFailed'), false);
+    r.host.dispose();
+  }
+});
+
+test('fetch validation failures never emit handoff observations and throwing observers cannot change fetch', async () => {
+  const fetcher = () => Promise.resolve(new Response('ok'));
+  let handoffs = 0;
+  const invalid = { ...packet, headers: { 'invalid header': 'fixture' }, onHttpHandoff() { handoffs++; } };
+  assert.throws(() => prepareFetch(invalid, fetcher).bind(invalid));
+  assert.equal(handoffs, 0);
+  const valid = { ...packet, headers: {}, onHttpHandoff() { throw new Error('observer'); } };
+  assert.equal((await prepareFetch(valid, fetcher).bind(valid).dispatch()).status, 200);
+});
+
+test('a rejected async handoff observer is isolated without delaying fetch', async () => {
+  let invoked = 0;
+  const request = { ...packet, headers: {}, onHttpHandoff: async () => { invoked++; throw new Error('observer rejected'); } };
+  const bound = prepareFetch(request, () => Promise.resolve(new Response('ok'))).bind(request);
+  const response = bound.dispatch();
+  assert.equal(invoked, 1);
+  assert.equal((await response).status, 200);
+  await new Promise(resolve => setImmediate(resolve));
 });

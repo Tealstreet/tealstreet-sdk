@@ -200,6 +200,42 @@ fn original_mismatch(row: &NativeStop, guard: &PartialStopGuard) -> Option<&'sta
         .find_map(|(field, matched)| (!matched).then_some(field))
 }
 
+/// Whether Bybit shows the original changed: a field it sent that differs. A missing or
+/// unreadable field is no evidence of a change (readiness then says "couldn't confirm").
+fn shows_original_changed(row: &NativeStop, guard: &PartialStopGuard) -> bool {
+    let order = &guard.original;
+    let limit = order
+        .extra
+        .as_ref()
+        .and_then(|extra| extra.conditional_order_price);
+    let number_differs = |raw: &str, expected: f64| {
+        raw.parse::<f64>()
+            .is_ok_and(|n| n.is_finite() && n != expected)
+    };
+    let text_differs = |raw: Option<&str>, matches: &dyn Fn(&str) -> bool| {
+        raw.is_some_and(|raw| !raw.is_empty() && !matches(raw))
+    };
+    number_differs(&row.qty, order.amount)
+        || number_differs(&row.trigger_price, order.price)
+        || number_differs(&row.price, limit.unwrap_or(0.0))
+        || row.position_idx != guard.position_idx
+        || text_differs(Some(&row.side), &|side| {
+            side == super::side_text(order.side)
+        })
+        || text_differs(Some(&row.order_type), &|kind| {
+            kind == if limit.is_some() { "Limit" } else { "Market" }
+        })
+        || order
+            .trigger_type
+            .is_some_and(|by| text_differs(row.trigger_by.as_deref(), &|raw| raw == reference(by)))
+        || text_differs(row.tpsl_mode.as_deref(), &|mode| mode == "Partial")
+        || text_differs(row.stop_order_type.as_deref(), &|stop| match order.kind {
+            OrderType::StopLoss => matches!(stop, "StopLoss" | "PartialStopLoss"),
+            OrderType::TakeProfit => matches!(stop, "TakeProfit" | "PartialTakeProfit"),
+            _ => false,
+        })
+}
+
 /// A venue enum value for the proof diagnostic; anything else is never echoed.
 fn enum_token(raw: &str) -> &str {
     if (1..=32).contains(&raw.len()) && raw.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
@@ -296,6 +332,9 @@ pub(super) struct Flow {
     lost_reads: u8,
     /// The failed check that sent the plan to its final orderId read.
     first_failure: Option<String>,
+    /// AGT-57: the old stop's row as stored when the proof retired it. Demo and HyroTrader
+    /// then remove it, which must not erase a fill or amount change it already showed.
+    retired: Option<Order>,
 }
 
 pub(super) enum Observation {
@@ -346,36 +385,26 @@ impl ProofFailure {
             outcome: Some(Outcome::Rejected),
             presents: true,
             ..VenueError::new(format!(
-                "Your {symbol} {what} was not edited: Bybit {shows}, so no replacement was placed; check Open Orders [proof: {}]",
-                self.reason
+                "Your {symbol} {what} was not edited: Bybit {shows}, so no replacement was placed. Check your open orders."
             ))
         }
     }
 
     /// Told to the user while the replacement still goes out.
-    pub(super) fn warning(&self, symbol: &str, earlier: Option<&str>) -> String {
+    pub(super) fn warning(&self, symbol: &str, _earlier: Option<&str>) -> String {
         format!(
-            "Bybit did not confirm that the old {symbol} order was cancelled, so its replacement is placed anyway; check Open Orders for a duplicate [proof: {}]",
-            self.reasons(earlier)
+            "Your {symbol} replacement was sent before the old order’s cancellation was confirmed. Check your open orders for a duplicate."
         )
-    }
-
-    fn reasons(&self, earlier: Option<&str>) -> String {
-        match earlier {
-            Some(earlier) => format!("{earlier}; {}", self.reason),
-            None => self.reason.clone(),
-        }
     }
 
     /// The command's own outcome when the edit went out on unconfirmed evidence: the
     /// old stop may still be live beside it, so this is presented, never a silent success.
-    pub(super) fn second_stop_may_exist(&self, symbol: &str, earlier: Option<&str>) -> VenueError {
+    pub(super) fn second_stop_may_exist(&self, symbol: &str, _earlier: Option<&str>) -> VenueError {
         VenueError {
             kind: Some(safe_cex_engine::ErrorKind::Rejected),
             presents: true,
             ..VenueError::new(format!(
-                "Your {symbol} edit was sent, but Bybit did not confirm that the old order was cancelled, so a second stop may exist; check Open Orders [proof: {}]",
-                self.reasons(earlier)
+                "Your {symbol} edit was sent before the old stop’s cancellation was confirmed. Check your open orders for a second stop."
             ))
         }
     }
@@ -469,6 +498,19 @@ impl Flow {
     pub(super) fn target_id(&self) -> &str {
         &self.guard.original.id
     }
+    /// Keeps the old stop's stored row before the proof retires it from the store.
+    pub(super) fn retire(&mut self, store: &Store) {
+        if let Some(row) = store.order(&self.guard.original.id) {
+            self.retired = Some(row.clone());
+        }
+    }
+    /// The post-cancel order check against the latest row, still stored or retired.
+    fn validate_order(&self, store: &Store) -> Result<(), VenueError> {
+        let current = store
+            .order(&self.guard.original.id)
+            .or(self.retired.as_ref());
+        self.guard.validate_order_row(current, store, true)
+    }
     pub(super) fn new(guard: PartialStopGuard) -> Self {
         Self {
             guard,
@@ -483,6 +525,7 @@ impl Flow {
             unproven: false,
             lost_reads: 0,
             first_failure: None,
+            retired: None,
         }
     }
 
@@ -619,47 +662,60 @@ impl Flow {
     }
 
     /// Why the replacement would be refused at release; checked before it is sent.
-    pub(super) fn replacement_refusal(&self, store: &Store, now: f64) -> Option<String> {
-        self.validate(store, now, false).err()?;
+    pub(super) fn replacement_refusal(&self, store: &Store) -> Option<String> {
+        self.validate(store, false).err()?;
         let raw = self
-            .guard
-            .validate_order(store, true)
-            .and_then(|()| self.guard.validate(store, now));
+            .validate_order(store)
+            .and_then(|()| self.guard.validate_after_cancel(store));
         Some(raw.err().map_or_else(
             || "the replacement could not be placed".to_owned(),
             |error| error.message,
         ))
     }
 
-    pub(super) fn validate(
-        &self,
-        store: &Store,
-        now: f64,
-        restoring: bool,
-    ) -> Result<(), VenueError> {
+    pub(super) fn validate(&self, store: &Store, restoring: bool) -> Result<(), VenueError> {
         // AGT-34: lineage no longer gates the put-back; a cancelled stop always goes back.
         if !self.unproven && (self.terminal.is_none() || !self.history_done) {
-            return Err(VenueError::new("Protection cannot be re-placed without native cancellation proof; check Open Orders").outcome(Outcome::NotSent));
+            return Err(VenueError::new("The old stop’s cancellation hasn’t been confirmed. Check your open orders before adding protection.").outcome(Outcome::NotSent));
         }
-        let validation = self.guard.validate_order(store, true).and_then(|()| {
+        // TEALSTREET-NEXT-EVZ: the put-back is the stop Bybit already held, so it is tried on
+        // a best-effort basis and Bybit judges its trigger; a local price, possibly stale,
+        // must not leave the position with no stop untried.
+        let validation = self.validate_order(store).and_then(|()| {
             if restoring {
-                let mut guard = self.guard.clone();
-                guard.kind = guard.original.kind;
-                guard.price = guard.original.price;
-                guard.reference = guard
-                    .original
-                    .trigger_type
-                    .expect("native proof required reference");
-                guard.validate(store, now)
+                Ok(())
             } else {
-                self.guard.validate(store, now)
+                self.guard.validate_after_cancel(store)
             }
         });
         validation.map_err(|mut error| {
             error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
             error.presents = true;
-            error.message = format!("{}: the reference, order, or protected position changed after cancellation; re-place protection on Bybit", safe_cex_engine::error::stop_gone_text(&self.guard.symbol, self.guard.side, self.guard.original.kind, false));
+            error.message = if self.guard.position_open(store) {
+                format!("{}: the reference, order, or protected position changed after cancellation; re-place protection on Bybit", safe_cex_engine::error::stop_gone_text(&self.guard.symbol, self.guard.side, self.guard.original.kind, false))
+            } else {
+                // ETD: with no position left, "has no stop" misreads what happened.
+                self.position_closed_text()
+            };
             error
         })
+    }
+
+    fn position_closed_text(&self) -> String {
+        let order = &self.guard.original;
+        let position = if order.side == super::OrderSide::Sell {
+            "long"
+        } else {
+            "short"
+        };
+        let what = if order.kind == OrderType::TakeProfit {
+            "take profit"
+        } else {
+            "stop"
+        };
+        format!(
+            "Your {} {position} position appears closed: its {what} was cancelled and no replacement was placed. Check your positions on Bybit.",
+            order.symbol
+        )
     }
 }

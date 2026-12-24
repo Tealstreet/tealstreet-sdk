@@ -1,12 +1,12 @@
-import type { Frame } from '@tealstreet/safe-cex-wasm/wire';
+import type { Frame, OrdersRead } from '@tealstreet/safe-cex-wasm/wire';
 import type { StoreData } from '../generated/StoreData';
-import type { MessageHandlerStatsType, OrderFillEvent } from '../types';
+import type { MessageHandlerStatsType, OrderFillEvent, Writable } from '../types';
 import type { FrameBook } from './bookFrames';
 import type { FrameCandle } from './candleFrames';
 
 import { dequal } from 'dequal';
 
-import { LOADED_FLAG, TICKER_FIELDS } from '@tealstreet/safe-cex-wasm/wire';
+import { LOADED_FLAG, NativeSectionState, SECTION, TICKER_FIELDS } from '@tealstreet/safe-cex-wasm/wire';
 import { initialStoreData } from '../generated/StoreData';
 import { readBalanceFrame } from './balanceFrames';
 import { BookFrames } from './bookFrames';
@@ -14,7 +14,7 @@ import { readCandleFrame } from './candleFrames';
 import { readFillFrame } from './fillFrames';
 import { readMarketFrame } from './marketFrames';
 import { readNativeDerivedSections } from './nativeDerivedFrames';
-import { readManagedOrderFrame, readOrderFrame } from './orderFrames';
+import { OrderFrameReader } from './orderFrames';
 import { readPositionFrame } from './positionFrames';
 import { readStoreSettings, readStoreStatus } from './storeFrames';
 import { readTickerDeltaFrame, readTickerFrame, readTickerObservationFrame } from './tickerFrames';
@@ -22,6 +22,30 @@ import { WorkerFrameRecoveryScopes } from './workerFrameRecoveryScopes';
 
 export type { FrameBook } from './bookFrames';
 export type { FrameCandle } from './candleFrames';
+
+/** Fresh symbol and ID indexes; a plain loop avoids one entry array per row. */
+function indexRows<T extends { symbol: string; id: string }>(
+  rows: readonly T[],
+): [Record<string, T>, Record<string, T>] {
+  const bySymbol: Record<string, T> = {};
+  const byId: Record<string, T> = {};
+  for (const row of rows) {
+    // Object.fromEntries defined `__proto__` as data; plain assignment would set the prototype.
+    if (row.symbol === '__proto__' || row.id === '__proto__')
+      return [
+        Object.fromEntries(rows.map((entry) => [entry.symbol, entry])),
+        Object.fromEntries(rows.map((entry) => [entry.id, entry])),
+      ];
+    bySymbol[row.symbol] = row;
+    byId[row.id] = row;
+  }
+  return [bySymbol, byId];
+}
+
+// Recent frame stamps estimate the source clock's offset from this realm's.
+const SOURCE_CLOCK_SAMPLES = 20;
+
+class FrameStoreObserverError extends AggregateError {}
 
 export class FrameApplyError extends Error {
   constructor(
@@ -136,14 +160,12 @@ export class FrameStore {
   private indexMarkets() {
     if (this.marketIndexRows === this.markets) return;
     this.marketIndexRows = this.markets;
-    this.marketSymbolIndex = Object.fromEntries(this.markets.map((row) => [row.symbol, row]));
-    this.marketIdIndex = Object.fromEntries(this.markets.map((row) => [row.id, row]));
+    [this.marketSymbolIndex, this.marketIdIndex] = indexRows(this.markets);
   }
   private indexTickers() {
     if (this.tickerIndexRows === this.tickers) return;
     this.tickerIndexRows = this.tickers;
-    this.tickerSymbolIndex = Object.fromEntries(this.tickers.map((row) => [row.symbol, row]));
-    this.tickerIdIndex = Object.fromEntries(this.tickers.map((row) => [row.id, row]));
+    [this.tickerSymbolIndex, this.tickerIdIndex] = indexRows(this.tickers);
   }
   getMarketsVersion() {
     return this.version('markets');
@@ -152,21 +174,29 @@ export class FrameStore {
     return this.version('tickers');
   }
 
-  private patchTickers(rows: StoreData['tickers'], deltas: readonly (readonly number[])[]): StoreData['tickers'] {
+  /** One copy per changed row (Hermes pays per allocation); `fresh` records rows this frame owns. */
+  private patchTickers(
+    rows: StoreData['tickers'],
+    deltas: readonly (readonly number[])[],
+    fresh: Set<StoreData['tickers'][number]>,
+  ): StoreData['tickers'] {
     const result = [...rows];
-    for (const [index, mask, ...values] of deltas) {
-      let row = { ...result[index] };
-      let offset = 0;
+    for (const delta of deltas) {
+      const index = delta[0];
+      const mask = delta[1];
+      let row: Writable<StoreData['tickers'][number]> = { ...result[index] };
+      let offset = 2;
       for (let field = 0; field < TICKER_FIELDS.length; field++) {
         if (!(mask & (1 << field))) continue;
         const key = TICKER_FIELDS[field];
-        const value = values[offset++];
+        const value = delta[offset++];
         if (key === 'midPrice' && Number.isNaN(value)) {
           const { midPrice: _, ...rest } = row;
           row = rest;
-        } else row = { ...row, [key]: value };
+        } else row[key] = value;
       }
       result[index] = row;
+      fresh.add(row);
     }
     return result;
   }
@@ -182,6 +212,75 @@ export class FrameStore {
   private appliedSections = 0;
   private statusLoaded = initialStoreData.loaded;
   private managedOrders: NonNullable<ReturnType<Frame['managedOrders']>> = {};
+  /** Decoded order rows kept across frames; unchanged rows keep their identity (TEAL-388). */
+  private readonly orderRows = new OrderFrameReader();
+  /** What revision-2 native-section patches apply to (TEAL-406); every snapshot resets it. */
+  private readonly nativeSections = new NativeSectionState();
+  /** The source's ORDERS_READ covers, committed with the ORDERS rows beside them. */
+  private ordersRead: OrdersRead | undefined;
+  private causalOrdersRead: ReturnType<Frame['ordersReadTokens']> | undefined;
+  private ordersProofNeedsSnapshot = false;
+  private ordersProofUpdates = 0;
+
+  /** Hold proof until all synchronous consumers have accepted the frame. */
+  withOrdersReadProof(update: () => boolean): boolean {
+    this.ordersProofUpdates++;
+    let accepted = false;
+    try {
+      accepted = update();
+      return accepted;
+    } catch (error) {
+      accepted = error instanceof FrameStoreObserverError;
+      throw error;
+    } finally {
+      this.ordersProofUpdates--;
+      if (!accepted) this.invalidateOrdersReadProof();
+    }
+  }
+
+  get needsOrdersProofSnapshot(): boolean {
+    return this.ordersProofNeedsSnapshot;
+  }
+
+  /** Withdraw causal proof when the source stream loses its baseline. */
+  invalidateOrdersReadProof(): void {
+    this.causalOrdersRead = undefined;
+    this.ordersProofNeedsSnapshot = true;
+  }
+
+  /** Token covering the accepted orders for this symbol (empty string for the account). */
+  ordersReadToken(symbol: string): string | undefined {
+    if (this.needsSnapshot || this.ordersProofUpdates > 0) return undefined;
+    return this.causalOrdersRead?.find((cover) => cover.account || cover.symbols.has(symbol))?.token;
+  }
+  /** Whether the requested token proves coverage for this symbol. */
+  hasOrdersReadCover(symbol: string, requested: string): boolean {
+    if (this.needsSnapshot || this.ordersProofUpdates > 0) return false;
+    return (
+      this.causalOrdersRead?.some(({ account, symbols, token }) =>
+        token === requested && (account || symbols.has(symbol)),
+      ) ?? false
+    );
+  }
+
+  /** (frame stamp - arrival) per frame: transit only delays, so the largest is closest. */
+  private readonly sourceClockSamples = new Float64Array(SOURCE_CLOCK_SAMPLES).fill(Number.NaN);
+  private sourceClockNext = 0;
+
+  /**
+   * When the source last sent an orders read that spoke for `symbol` (`''`: the whole account),
+   * on this realm's `Date.now()`, late by at most the fastest recent frame's transit. Undefined
+   * until a source advertising `orderReadCovers` has proven one beside the current orders.
+   */
+  ordersReadCover(symbol: string): number | undefined {
+    const covers = this.ordersRead;
+    let offset = Number.NEGATIVE_INFINITY;
+    for (const sample of this.sourceClockSamples) if (sample > offset) offset = sample;
+    if (!covers || offset === Number.NEGATIVE_INFINITY) return undefined;
+    const own = symbol ? covers.symbols.get(symbol) : undefined;
+    const sent = own === undefined ? covers.account : Math.max(own, covers.account ?? own);
+    return sent === undefined ? undefined : sent - offset;
+  }
 
   /** STATUS flags cannot prove that a section survived frame decoding. */
   get hasMarketIdentity(): boolean {
@@ -218,7 +317,7 @@ export class FrameStore {
         errors.push(error);
       }
     }
-    if (errors.length) throw new AggregateError(errors, 'FrameStore observation subscriber failed');
+    if (errors.length) throw new FrameStoreObserverError(errors, 'FrameStore observation subscriber failed');
   }
 
   private readonly sectionVersions: Partial<Record<FrameSection, number>> = {};
@@ -344,7 +443,7 @@ export class FrameStore {
       this.notifying = false;
     }
     if (errors.length)
-      throw new AggregateError(
+      throw new FrameStoreObserverError(
         observationError ? [observationError, ...errors] : errors,
         'FrameStore subscriber failed',
       );
@@ -354,8 +453,11 @@ export class FrameStore {
 
   /** A transport snapshot establishes a new sequence domain; gaps refuse deltas. */
   ingest(frame: Frame, { snapshot = false, seq }: { snapshot?: boolean; seq?: number } = {}): void {
-    if (seq !== undefined && (!Number.isSafeInteger(seq) || seq < 0))
+    if (seq !== undefined && (!Number.isSafeInteger(seq) || seq < 0)) {
+      this.needsSnapshot = true;
+      this.invalidateOrdersReadProof();
       throw new FrameApplyError('Invalid frame sequence');
+    }
     if (
       !snapshot &&
       (this.needsSnapshot || (seq !== undefined && this.sequence !== undefined && seq !== this.sequence + 1))
@@ -380,11 +482,17 @@ export class FrameStore {
   }
 
   reset(): void {
+    this.ordersRead = undefined;
+    this.causalOrdersRead = undefined;
+    this.ordersProofNeedsSnapshot = false;
+    this.nativeSections.reset();
+    this.sourceClockSamples.fill(Number.NaN);
     this.sequence = undefined;
     this.needsSnapshot = false;
     this.appliedSections = 0;
     this.statusLoaded = initialStoreData.loaded;
     this.managedOrders = {};
+    this.orderRows.clear();
     this.marketSymbols = [];
     this.marketIds = [];
     this.marketsNeedSnapshot = false;
@@ -451,7 +559,33 @@ export class FrameStore {
 
   /** Forwarding workers skip book reconstruction before transferring the frame. */
   apply(frame: Frame, applyBooks = true, snapshot = false): void {
-    if (this.needsSnapshot) throw new FrameApplyError('Frame sequence gap requires snapshot');
+    this.withOrdersReadProof(() => {
+      this.applyFrame(frame, applyBooks, snapshot);
+      return true;
+    });
+  }
+
+  private applyFrame(frame: Frame, applyBooks: boolean, snapshot: boolean): void {
+    if (this.needsSnapshot && !snapshot) throw new FrameApplyError('Frame sequence gap requires snapshot');
+    let accountRead: boolean | undefined;
+    try {
+      accountRead = frame.accountRead?.();
+    } catch (error) {
+      this.invalidateOrdersReadProof();
+      throw new FrameApplyError(String(error));
+    }
+    if (snapshot) {
+      this.needsSnapshot = false;
+      this.nativeSections.reset();
+    }
+    const clockSample = frame.time - Date.now();
+    if (frame.time > 0 && Number.isFinite(clockSample)) {
+      this.sourceClockSamples[this.sourceClockNext] = clockSample;
+      this.sourceClockNext = (this.sourceClockNext + 1) % SOURCE_CLOCK_SAMPLES;
+    }
+    // A writer with covers sends them beside every ORDERS; ORDERS without them clears.
+    let ordersRead = snapshot ? undefined : this.ordersRead;
+    let causalOrdersRead = snapshot || frame.first?.(SECTION.ORDERS) ? undefined : this.causalOrdersRead;
     const update: { -readonly [K in keyof StoreData]?: StoreData[K] } = snapshot
       ? { ...initialStoreData, positionSettings: this.positionSettings }
       : {};
@@ -498,7 +632,7 @@ export class FrameStore {
 
     this.marketsNeedSnapshot = marketsFailed;
     if (marketsFailed) {
-      this.invalidateMarketIdentity();
+      attempt(() => this.invalidateMarketIdentity());
       this.invalidMarketFrames.add(frame);
       // A rejected catalogue cannot replace the last accepted indexed sections.
       delete update.markets;
@@ -519,38 +653,56 @@ export class FrameStore {
       }
     }, LOADED_FLAG.TICKERS);
 
+    // Rows and the table copied by this frame are unpublished, so observations may fill them in place.
+    const freshTickerRows = new Set<StoreData['tickers'][number]>();
+    let freshTickers: StoreData['tickers'] | undefined;
     attempt(() => {
       if (marketsFailed) return;
       const deltas = readTickerDeltaFrame(frame, (update.tickers ?? this.tickers).length, Boolean(tickers));
-      if (deltas) update.tickers = this.patchTickers(update.tickers ?? this.tickers, deltas);
+      if (deltas)
+        update.tickers = freshTickers = this.patchTickers(update.tickers ?? this.tickers, deltas, freshTickerRows);
     }, LOADED_FLAG.TICKERS);
 
     attempt(() => {
       if (marketsFailed) return;
       const observations = readTickerObservationFrame(frame, update.tickers ?? this.tickers);
       if (observations) {
-        const rows = [...(update.tickers ?? this.tickers)];
-        for (const [index, observedAt] of observations) rows[index] = { ...rows[index], observedAt };
-        update.tickers = rows;
+        const current = update.tickers ?? this.tickers;
+        const rows: Writable<StoreData['tickers'][number]>[] = current === freshTickers ? current : [...current];
+        for (const [index, observedAt] of observations) {
+          const row = rows[index];
+          if (freshTickerRows.has(row)) row.observedAt = observedAt;
+          else {
+            rows[index] = { ...row, observedAt };
+            freshTickerRows.add(rows[index]);
+          }
+        }
+        update.tickers = freshTickers = rows;
       }
     }, LOADED_FLAG.TICKERS);
 
     attempt(() => {
+      // Read even when markets failed: a skipped patch would break the section's chain.
+      const ownership = frame.managedOrders?.(this.nativeSections);
+      if (ownership !== undefined) this.managedOrders = ownership;
       if (marketsFailed) return;
-      const ownership = frame.managedOrders?.();
-      const rows = readOrderFrame(frame, this.data, update.markets);
+      const rows = this.orderRows.read(frame, this.data, update.markets);
       if (rows || ownership !== undefined) {
-        const owners = ownership ?? this.managedOrders;
-        update.orders = readManagedOrderFrame(rows ?? this.orders, owners);
-        if (ownership !== undefined) this.managedOrders = ownership;
-        if (rows) accepted |= LOADED_FLAG.ORDERS;
+        update.orders = this.orderRows.tag(rows ?? this.orders, this.managedOrders);
+        if (rows) {
+          accepted |= LOADED_FLAG.ORDERS;
+          ordersRead = frame.ordersRead?.();
+          causalOrdersRead = frame.ordersReadTokens?.();
+        }
       }
     }, LOADED_FLAG.ORDERS);
 
+    let positionsRead = false;
     attempt(() => {
       if (marketsFailed) return;
       const positions = readPositionFrame(frame, this.data, update.markets);
       if (positions) {
+        positionsRead = true;
         update.positions = positions;
         // POSITIONS carries the native identity/settings independently of exposure.
         // Retain those generated settings by exact ID after authoritative closure.
@@ -578,10 +730,11 @@ export class FrameStore {
     }, LOADED_FLAG.BALANCE);
 
     attempt(() => {
-      const info = frame.balanceInfo?.();
+      const info = frame.balanceInfo?.(this.nativeSections);
       if (info !== undefined) update.balance = { ...(update.balance ?? this.balance), info };
     });
 
+    let statusRead = false;
     attempt(() => {
       const status = frame.status();
       if (status) {
@@ -589,8 +742,13 @@ export class FrameStore {
         this.statusLoaded = { ...this.statusLoaded, ...statusUpdate.loaded };
         update.latency = statusUpdate.latency;
         update.options = { ...this.options, ...statusUpdate.options };
+        statusRead = true;
       }
     });
+    // Producers send STATUS beside every positions table; a table that arrives
+    // alone (a split route) cannot inherit the previous table's completeness.
+    if (positionsRead && !statusRead && this.statusLoaded.positionsComplete)
+      this.statusLoaded = { ...this.statusLoaded, positionsComplete: false };
 
     attempt(() => {
       if (marketsFailed) return;
@@ -615,6 +773,7 @@ export class FrameStore {
 
     readNativeDerivedSections(
       frame,
+      this.nativeSections,
       (key, value) => {
         update[key] = value;
       },
@@ -640,6 +799,10 @@ export class FrameStore {
 
     this.marketSymbols = symbols;
     this.marketIds = ids;
+    this.ordersRead = ordersRead;
+    if (errors.length) this.invalidateOrdersReadProof();
+    else if (snapshot) this.ordersProofNeedsSnapshot = false;
+    this.causalOrdersRead = this.ordersProofNeedsSnapshot ? undefined : causalOrdersRead;
     // Install proof before notifying startup waiters. Empty validated tables
     // count; rejected sections leave independent accepted peers usable.
     if (accepted & LOADED_FLAG.MARKETS) this.recovery.acceptMarketSnapshot();
@@ -651,6 +814,13 @@ export class FrameStore {
       balance: this.statusLoaded.balance && this.hasAccountState,
       orders: this.statusLoaded.orders && this.hasAccountState,
       positions: this.statusLoaded.positions && this.hasAccountState,
+      // Omit absent proof to preserve the loaded-category shape for older callers.
+      ...(this.statusLoaded.positions && this.statusLoaded.positionsComplete === true && this.hasAccountState
+        ? { positionsComplete: true }
+        : {}),
+      ...(this.statusLoaded.orders && this.statusLoaded.ordersStale === true && this.hasAccountState
+        ? { ordersStale: true }
+        : {}),
     };
 
     let changed = false;
@@ -662,7 +832,7 @@ export class FrameStore {
     // pending stream frame still owns order/position freshness when it arrives.
     if (changed) {
       try {
-        this.publish(update, snapshot || frame.accountRead?.());
+        this.publish(update, snapshot || accountRead);
       } catch (error) {
         if (!errors.length) throw error;
         errors.push(error);
@@ -680,9 +850,15 @@ export class FrameStore {
   }
 
   invalidateMarketIdentity(): void {
+    this.invalidateOrdersReadProof();
     this.appliedSections &= ~(LOADED_FLAG.MARKETS | LOADED_FLAG.ORDERS | LOADED_FLAG.POSITIONS | LOADED_FLAG.TICKERS);
     this.marketsNeedSnapshot = true;
     this.bookFrames.clear();
+    if (this.loaded.positionsComplete) {
+      const loaded = { ...this.loaded };
+      delete loaded.positionsComplete;
+      this.publish({ loaded });
+    }
   }
 
   marketSymbolsFor(frame: Frame): readonly string[] {

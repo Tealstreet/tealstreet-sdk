@@ -166,7 +166,7 @@ describe('ExchangeWorker closed BingX write shape', () => {
     const shape: BingxWriteShapeDetail = {
       endpointFamily: 'order', method: 'DELETE', parameterNames: ['orderId', 'signature', 'symbol', 'timestamp'],
       hasOtherParameters: false, idClass: 'numeric', idDigits: 19, targetKind: 'takeProfit',
-      symbolFormat: 'hyphenated', replacement: 'observed',
+      symbolFormat: 'hyphenated', replacement: 'observed', unconfirmed: 'notApplicable',
     };
     const error = new ExchangeError('BingX cancellation rejected: apiKey=private-key-canary', {
       message: 'fixture refusal', kind: 'invalidInput', venueCode: '109400', bingxWriteShape: shape,
@@ -178,7 +178,7 @@ describe('ExchangeWorker closed BingX write shape', () => {
     expect(packet.data[1].sentryData.error.bingxWriteShape).toEqual(shape);
     expect(packet.data[1].sentryData.tags).toMatchObject({
       bingx_endpoint: 'order', bingx_id_class: 'numeric', bingx_id_digits: '19',
-      bingx_target_kind: 'takeProfit', bingx_replacement: 'observed',
+      bingx_target_kind: 'takeProfit', bingx_replacement: 'observed', bingx_unconfirmed: 'notApplicable',
     });
     expect(JSON.stringify(packet)).not.toMatch(/private-key-canary|private-order|private-signature/);
   });

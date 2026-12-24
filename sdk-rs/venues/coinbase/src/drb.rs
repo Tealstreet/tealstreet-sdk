@@ -167,7 +167,11 @@ pub(crate) const CODES: CodeTable = CodeTable {
         refusal(11044, ErrorKind::Rejected),
         // post_only_reject: a post-only order that would take liquidity is refused
         // whole, before it reaches the book (docs.deribit.com/articles/errors).
-        refusal(11054, ErrorKind::Rejected),
+        Row {
+            key: Key::Int(11054),
+            verdict: Verdict::RefusedCause(safe_cex_engine::ErrorCause::PostOnlyWouldTake),
+            only: None,
+        },
         refusal(13009, ErrorKind::AuthExpired),
     ],
     success: &[Key::Int(0)],
@@ -751,4 +755,64 @@ pub fn to_instrument(symbol: &str) -> Result<String, String> {
 }
 pub fn from_instrument(instrument: &str) -> Result<String, String> {
     map_symbol(instrument, "_USDC-PERPETUAL", "-PERP-INTX")
+}
+
+#[cfg(test)]
+mod typed_refusal_tests {
+    use super::*;
+    #[test]
+    fn typed_refusals_keep_unknown_statuses_and_codes_untyped() {
+        use safe_cex_engine::classify::{self, Intent, Native, NativeCode, Released};
+        for (code, cause) in [(11054, "POST_ONLY_WOULD_TAKE")] {
+            let native = Native {
+                code: NativeCode::Int(code),
+                message: "localized native text",
+            };
+            for status in [200, 400, 408, 429, 500, 503] {
+                let response = safe_cex_engine::Response {
+                    status,
+                    headers: "",
+                    body: "",
+                };
+                let fact = classify::fact(
+                    &CODES,
+                    Intent::Place,
+                    Released::Response(&response),
+                    Some(&native),
+                    "unchanged text",
+                );
+                let wire = serde_json::to_value(fact.error()).unwrap();
+                if matches!(status, 200 | 400) {
+                    assert_eq!(wire["causeCode"], cause, "code {code}");
+                    assert_eq!(wire["kind"], "rejected");
+                    assert_eq!(wire["outcome"], "rejected");
+                } else {
+                    assert!(wire.get("causeCode").is_none());
+                    assert_eq!(wire["outcome"], "unknown");
+                }
+                assert_eq!(wire["message"], "unchanged text");
+            }
+        }
+        let native = Native {
+            code: NativeCode::Int(99999999),
+            message: "No position Post Only",
+        };
+        let response = safe_cex_engine::Response {
+            status: 200,
+            headers: "",
+            body: "",
+        };
+        assert!(
+            classify::fact(
+                &CODES,
+                Intent::Place,
+                Released::Response(&response),
+                Some(&native),
+                "native"
+            )
+            .error()
+            .cause_code
+            .is_none()
+        );
+    }
 }

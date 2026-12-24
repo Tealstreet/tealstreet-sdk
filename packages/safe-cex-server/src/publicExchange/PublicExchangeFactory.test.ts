@@ -41,6 +41,7 @@ class MemoryRedis implements RedisLikeMarketCacheClient {
 }
 
 const market = (id: string): Market => ({
+  reduceOnlyMarket: false,
   id,
   symbol: id,
   base: '',
@@ -167,6 +168,9 @@ describe('PublicExchangeFactory', () => {
         settlement: 'cash',
         settleAsset: 'USDC',
         premiumAsset: 'USDC',
+        chain: 'BTCUSDC',
+        index: 'BTCUSDC',
+        settlementPrice: null,
       },
     } satisfies Market;
     mockExchange.fetchMarkets.mockResolvedValueOnce([linear]).mockResolvedValueOnce([linear, option]);

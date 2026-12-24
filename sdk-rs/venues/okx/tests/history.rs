@@ -792,19 +792,160 @@ fn history_incomplete(out: &[Action]) -> bool {
     })
 }
 
+/// Fills with bill ids `top`, `top - 1`, ... newest first, as OKX returns them.
+fn fill_page(top: u64, count: u64) -> String {
+    (0..count)
+        .map(|n| {
+            FILL.replace("\"200\"", &format!("\"{}\"", top - n))
+                .replace("\"900\"", &format!("\"{}\"", top - n))
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+fn paced_page(e: &mut Engine<Okx>, min_delay_ms: f64, now: f64) -> Action {
+    let out = actions(e);
+    let (timer, at) = out
+        .iter()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+            _ => None,
+        })
+        .expect("paced continuation");
+    assert!(!out.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(at >= now + min_delay_ms, "page paced {} ms", at - now);
+    e.handle(at, Event::TimerFired { timer });
+    prepared(e, at)
+        .into_iter()
+        .find(|a| matches!(a, Action::Http(_)))
+        .unwrap()
+}
+
 #[test]
-fn window_fills_with_no_limit_flag_a_full_page_and_keep_every_row() {
+fn window_fills_walk_every_page_of_both_endpoints_by_bill_cursor() {
+    let base = 1_710_000_000_000.0;
     let mut e = trading_engine();
     let a = query(&mut e, open_window_fills(Some("BTCUSDT")));
-    assert!(url(&a).ends_with("limit=100"));
-    let rows = (0..100)
-        .map(|n| FILL.replace("\"200\"", &format!("\"{}\"", 1000 + n)))
-        .collect::<Vec<_>>()
-        .join(",");
-    reply(&mut e, &a, &envelope(&rows), 10.0);
-    let out = prepared(&mut e, 10.0);
-    assert!(!out.iter().any(|a| matches!(a, Action::Http(_))));
-    assert!(history_incomplete(&out));
+    assert!(url(&a).ends_with("/trade/fills?instType=SWAP&instId=BTC-USDT-SWAP&begin=1709000000000&end=1711000000000&limit=100"));
+    support::reply(&mut e, &a, &envelope(&fill_page(5_000, 100)), base + 10.0);
+    let a = paced_page(&mut e, 100.0, base + 10.0);
+    assert!(url(&a).ends_with("/trade/fills?instType=SWAP&instId=BTC-USDT-SWAP&begin=1709000000000&end=1711000000000&limit=100&after=4901"));
+    support::reply(&mut e, &a, &envelope(&fill_page(4_900, 30)), base + 200.0);
+    // The recent endpoint is exhausted: the archive continues below its oldest bill.
+    let a = prepared(&mut e, base + 200.0)
+        .into_iter()
+        .find(|a| matches!(a, Action::Http(_)))
+        .unwrap();
+    assert!(url(&a).ends_with("/trade/fills-history?instType=SWAP&instId=BTC-USDT-SWAP&begin=1709000000000&end=1711000000000&limit=100&after=4871"));
+    support::reply(&mut e, &a, &envelope(&fill_page(4_870, 100)), base + 300.0);
+    // fills-history allows 10 requests per 2 s per user.
+    let a = paced_page(&mut e, 200.0, base + 300.0);
+    assert!(url(&a).ends_with("limit=100&after=4771"));
+    support::reply(&mut e, &a, &envelope(&fill_page(4_770, 7)), base + 600.0);
+    let out = actions(&mut e);
+    assert!(!history_incomplete(&out), "an exhausted window is complete");
+    let rows = out
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandDone {
+                command: 991,
+                result,
+            }) => Some(serde_json::from_str::<Vec<Execution>>(result).unwrap()),
+            _ => None,
+        })
+        .expect("window completes");
+    assert_eq!(rows.len(), 237);
+    let mut ids: Vec<u64> = rows.iter().map(|r| r.id.parse().unwrap()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids, (4_764..=5_000).collect::<Vec<_>>());
+}
+
+#[test]
+fn window_fills_page_budget_keeps_rows_and_reports_the_window_incomplete() {
+    let base = 1_710_000_000_000.0;
+    let mut e = trading_engine();
+    e.set_log_level(safe_cex_engine::Level::Error);
+    let mut request = query(&mut e, open_window_fills(Some("BTCUSDT")));
+    let mut top = 100_000;
+    let mut now = base;
+    for page in 0..50 {
+        now += 1_000.0;
+        support::reply(&mut e, &request, &envelope(&fill_page(top, 100)), now);
+        top -= 100;
+        if page < 49 {
+            request = paced_page(&mut e, 100.0, now);
+        }
+    }
+    let out = actions(&mut e);
+    owned_incomplete(&out);
+    assert!(out.iter().any(|a| matches!(a,
+        Action::Notice(Notice::Event(event))
+            if event.fields.contains(&("reason", safe_cex_engine::Value::Str("pageBudget".into())))
+    )));
+    assert!(!out.iter().any(|a| matches!(
+        a,
+        Action::Http(_) | Action::SetTimer { .. } | Action::Notice(Notice::CommandFailed { .. })
+    )));
+    let rows = out
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandDone {
+                command: 991,
+                result,
+            }) => Some(serde_json::from_str::<Vec<Execution>>(result).unwrap()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 5_000);
+}
+
+#[test]
+fn window_fills_repeating_bill_cursor_stops_as_cursor_stalled() {
+    let base = 1_710_000_000_000.0;
+    let mut e = trading_engine();
+    e.set_log_level(safe_cex_engine::Level::Error);
+    let a = query(&mut e, open_window_fills(Some("BTCUSDT")));
+    support::reply(&mut e, &a, &envelope(&fill_page(5_000, 100)), base + 10.0);
+    let a = paced_page(&mut e, 100.0, base + 10.0);
+    // The venue ignores the cursor and returns the same page again.
+    support::reply(&mut e, &a, &envelope(&fill_page(5_000, 100)), base + 200.0);
+    let out = prepared(&mut e, base + 200.0);
+    assert!(
+        !out.iter()
+            .any(|a| matches!(a, Action::Http(_) | Action::SetTimer { .. }))
+    );
+    owned_incomplete(&out);
+    assert!(out.iter().any(|a| matches!(a,
+        Action::Notice(Notice::Event(event))
+            if event.fields.contains(&("reason", safe_cex_engine::Value::Str("cursorStalled".into())))
+    )));
+    assert!(out.iter().any(|a| matches!(
+        a,
+        Action::Notice(Notice::CommandDone { result, .. })
+            if serde_json::from_str::<Vec<Execution>>(result).unwrap().len() == 100
+    )));
+}
+
+#[test]
+fn window_fills_failed_later_page_keeps_earlier_pages_as_incomplete() {
+    let base = 1_710_000_000_000.0;
+    let mut e = trading_engine();
+    e.set_log_level(safe_cex_engine::Level::Error);
+    let a = query(&mut e, open_window_fills(Some("BTCUSDT")));
+    support::reply(&mut e, &a, &envelope(&fill_page(5_000, 100)), base + 10.0);
+    let a = paced_page(&mut e, 100.0, base + 10.0);
+    support::reply(
+        &mut e,
+        &a,
+        r#"{"code":"50011","msg":"Too Many Requests","data":[]}"#,
+        base + 200.0,
+    );
+    let out = actions(&mut e);
+    owned_incomplete(&out);
+    assert!(out.iter().any(|a| matches!(a,
+        Action::Notice(Notice::Event(event))
+            if event.fields.contains(&("reason", safe_cex_engine::Value::Str("laterPageFailed".into())))
+    )));
     assert!(out.iter().any(|a| matches!(
         a,
         Action::Notice(Notice::CommandDone { result, .. })
@@ -858,4 +999,80 @@ fn historical_fills_preserve_milliseconds_without_changing_dedupe_keys() {
             }
         }
     }
+}
+
+#[test]
+fn review_a_slow_window_walk_keeps_accepted_rows_instead_of_timing_out() {
+    let base = 1_710_000_000_000.0;
+    let mut e = trading_engine();
+    e.set_log_level(safe_cex_engine::Level::Error);
+    let mut request = query(&mut e, open_window_fills(Some("BTCUSDT")));
+    let mut top = 200_000;
+    for page in 0..60 {
+        let now = base + 3_000.0 * (page as f64 + 1.0); // 3 s per OKX page
+        support::reply(&mut e, &request, &envelope(&fill_page(top, 100)), now);
+        top -= 100;
+        let out = actions(&mut e);
+        assert!(
+            !out.iter()
+                .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { .. }))),
+            "page {page}: the window failed and dropped its accepted rows"
+        );
+        if out
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { .. })))
+        {
+            assert!(history_incomplete(&out));
+            return;
+        }
+        let (timer, at) = out
+            .iter()
+            .find_map(|a| match a {
+                Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+                _ => None,
+            })
+            .expect("continuation");
+        e.handle(at, Event::TimerFired { timer });
+        request = prepared(&mut e, at)
+            .into_iter()
+            .find(|a| matches!(a, Action::Http(_)))
+            .unwrap();
+    }
+}
+
+#[test]
+fn review_a_archive_gets_its_own_page_budget_after_a_long_recent_walk() {
+    let base = 1_710_000_000_000.0;
+    let mut e = trading_engine();
+    e.set_log_level(safe_cex_engine::Level::Error);
+    let mut request = query(&mut e, open_window_fills(Some("BTCUSDT")));
+    let mut top = 200_000;
+    let mut now = base;
+    for _ in 0..40 {
+        now += 1_000.0;
+        support::reply(&mut e, &request, &envelope(&fill_page(top, 100)), now);
+        top -= 100;
+        request = paced_page(&mut e, 100.0, now);
+    }
+    now += 1_000.0;
+    support::reply(&mut e, &request, &envelope(&fill_page(top, 50)), now);
+    top -= 50;
+    request = prepared(&mut e, now)
+        .into_iter()
+        .find(|a| matches!(a, Action::Http(_)))
+        .expect("archive page");
+    assert!(url(&request).contains("/trade/fills-history?"));
+    for page in 0..50 {
+        now += 1_000.0;
+        support::reply(&mut e, &request, &envelope(&fill_page(top, 100)), now);
+        top -= 100;
+        if page < 49 {
+            request = paced_page(&mut e, 250.0, now);
+        }
+    }
+    let out = actions(&mut e);
+    assert!(out.iter().any(|a| matches!(a,
+        Action::Notice(Notice::Event(event))
+            if event.fields.contains(&("reason", safe_cex_engine::Value::Str("pageBudget".into())))
+    )));
 }

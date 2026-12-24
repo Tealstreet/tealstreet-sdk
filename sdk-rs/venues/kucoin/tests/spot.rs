@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #![cfg(feature = "spot")]
 //! KuCoin Spot documented HF/public payloads and current TS adapter contracts.
 mod support;
@@ -317,7 +318,8 @@ fn after_failure_middle_spot_row_refusal_or_loss_stops_last_row() {
         );
         assert!(h.done(996).is_err());
         if lost {
-            const ENGINE_UNKNOWN_TEXT: &str = "The outcome is unknown. Check Open Orders";
+            const ENGINE_UNKNOWN_TEXT: &str =
+                "We couldn’t confirm this change. Check your open orders before trying again.";
             let errors: Vec<_> = h
                 .failures
                 .iter()
@@ -678,9 +680,10 @@ fn hf_native_place_and_amend_keep_caller_identity_on_original() {
 #[test]
 fn whole_batch_preflight_rejects_duplicate_ids_and_unsupported_shapes() {
     assert!(
-        !KucoinSpot::new(safe_cex_venue_kucoin::Options::default())
+        KucoinSpot::new(safe_cex_venue_kucoin::Options::default())
             .capabilities()
             .options
+            .is_none()
     );
     for invalid in ["duplicate", "bracket", "type", "id", "iv"] {
         let mut h = H::new(true);
@@ -1117,6 +1120,7 @@ fn caller_symbol_cancels_an_order_before_any_snapshot_has_seen_it() {
             id: "uncached-order".into(),
             symbol: "ETH-USDT".into(),
         }],
+        own_orders: false,
     });
     let r = h.http("/hf/orders/uncached-order");
     assert_eq!(
@@ -1156,6 +1160,30 @@ fn caller_symbol_native_amend_works_before_the_order_is_cached() {
         assert_eq!(h.done(1).unwrap(), json!([expected]));
     }
 }
+// The engine checks a symbol-routed amend against the named market even before
+// the order is cached; its kind is unknown, so it is held only to one step.
+#[test]
+fn caller_symbol_amend_rounding_to_zero_is_refused_before_the_alter() {
+    let mut h = H::new(true);
+    h.command(Command::AmendOrderWithSymbol {
+        command: 1,
+        id: "uncached-order".into(),
+        symbol: "ETH-USDT".into(),
+        price: Some(12.345),
+        amount: Some(0.001),
+    });
+    let error = h.done(1).unwrap_err();
+    assert!(
+        error.contains("Order size 0.001 ETH is below KuCoin's smallest order step"),
+        "{error}"
+    );
+    assert!(
+        !h.requests.iter().any(|r| r.url.contains("/orders/alter")),
+        "{:?}",
+        h.requests
+    );
+}
+
 #[test]
 fn malformed_active_order_rows_keep_only_their_own_stored_copies() {
     for items in [
@@ -1621,6 +1649,7 @@ fn secondary_reads_preserve_primary_mutations_and_unsigned_public_gets() {
                 id: "uncached".into(),
                 symbol: "BTC-USDT".into(),
             }],
+            own_orders: false,
         });
         let cancel = h.http("/hf/orders/uncached");
         assert_eq!(cancel.method, Method::Delete);
@@ -1727,8 +1756,8 @@ fn failed_write_diagnostic_precedes_done_without_a_second_uncorrelated_log() {
         request: request.id,
         error: "failed write transport",
     });
-    let error=h.actions.iter().position(|a| matches!(a,Action::Notice(Notice::CommandError{command:91,message}) if message=="The outcome is unknown. Check Open Orders")).unwrap();
-    let done=h.actions.iter().position(|a| matches!(a,Action::Notice(Notice::CommandFailed { command: 91, error: message }) if message.legacy_text()=="The outcome is unknown. Check Open Orders")).unwrap();
+    let error=h.actions.iter().position(|a| matches!(a,Action::Notice(Notice::CommandError{command:91,message}) if message=="We couldn’t confirm this change. Check your open orders before trying again.")).unwrap();
+    let done=h.actions.iter().position(|a| matches!(a,Action::Notice(Notice::CommandFailed { command: 91, error: message }) if message.legacy_text()=="We couldn’t confirm this change. Check your open orders before trying again.")).unwrap();
     assert!(
         error < done,
         "owner mapping must still exist when diagnostic arrives"
@@ -2734,7 +2763,11 @@ fn dispatched_write_ambiguity_matrix() {
             );
             let text = error.legacy_text().to_lowercase();
             assert!(
-                text.contains("unknown") && text.contains("check open orders"),
+                text.contains("confirm")
+                    && text
+                        .to_ascii_lowercase()
+                        .replace("check your open orders", "check open orders")
+                        .contains("check open orders"),
                 "{case}"
             );
             assert!(
@@ -2799,7 +2832,10 @@ fn review_3259_spot_warning_is_normalized_before_the_terminal() {
         assert_eq!(warnings.len(), 1, "{operation}: {:?}", h.actions);
         let (warning_at, message) = warnings[0];
         assert!(
-            message.contains("unknown") && message.contains("Check Open Orders"),
+            message.contains("confirm")
+                && message
+                    .replace("Check your open orders", "Check Open Orders")
+                    .contains("Check Open Orders"),
             "{operation}: {message}"
         );
         assert!(!message.contains("refused"), "{operation}: {message}");
@@ -2868,9 +2904,14 @@ fn postmerge_spot_server_error_warning_is_actionable() {
             .collect();
         assert_eq!(warnings.len(), 1);
         assert!(
-            error.message.contains("unknown")
-                && error.message.contains("Check Open Orders")
-                && warnings[0].contains("Check Open Orders"),
+            error.message.contains("confirm")
+                && error
+                    .message
+                    .replace("Check your open orders", "Check Open Orders")
+                    .contains("Check Open Orders")
+                && warnings[0]
+                    .replace("Check your open orders", "Check Open Orders")
+                    .contains("Check Open Orders"),
             "terminal={error:?}; warnings={warnings:?}"
         );
     }
@@ -3012,4 +3053,43 @@ fn alloc_ts_oversized_fractional_thousandth_step() {
 #[test]
 fn alloc_ts_at_maximum_control() {
     assert_ts_oversized_write(5.0, 5.0, 1.0, "5");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_write_refused_before_the_host_sends_it_names_its_command_and_reports_not_sent() {
+    let mut h = H::new(true);
+    h.event(Event::Command(Command::PlaceOrders {
+        command: 71,
+        orders: vec![
+            serde_json::from_value(json!({
+                "symbol":"BTC-USDT","type":"limit","side":"buy","amount":1,"price":90
+            }))
+            .unwrap(),
+        ],
+    }));
+    let at = h
+        .requests
+        .iter()
+        .position(|r| r.url.contains("/hf/orders") && r.method == Method::Post)
+        .unwrap();
+    let write = h.requests.remove(at);
+    assert_eq!(h.e.http_write_commands(write.id), [71]);
+    h.e.legacy_http_not_sent(
+        h.now,
+        write.id,
+        safe_cex_engine::request_context::Error::Revoked,
+        safe_cex_engine::VenueError::new("The command ran out of time."),
+    );
+    h.collect();
+    assert_eq!(h.failures.len(), 1);
+    assert_eq!(
+        h.failures[0].outcome,
+        Some(safe_cex_engine::Outcome::NotSent)
+    );
+    assert!(
+        !h.requests
+            .iter()
+            .any(|r| r.url.contains("/hf/orders") && r.method == Method::Post)
+    );
 }

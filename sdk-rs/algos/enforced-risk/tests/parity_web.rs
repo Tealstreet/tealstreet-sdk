@@ -1,0 +1,1115 @@
+//! NX-tier parity: the web host's modules in the NX checkout at `ENFORCED_RISK_NX_ROOT` are the oracle for
+//! `host/`; `parity/web/oracle.ts` prints their answers to seeded cases and any divergence fails. The checks are
+//! `#[ignore]`d without an NX checkout; run them with `--include-ignored`, and one family by its test name.
+
+#[allow(dead_code)]
+mod parity {
+    pub mod book;
+    pub mod leaf;
+    pub mod wire;
+}
+
+use parity::book;
+use parity::wire::{Wire, diff};
+use safe_cex_enforced_risk::host::maintainer::{
+    Action, AmountLimits, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult,
+    SidePass, StoreView, opening_on_its_way,
+};
+use safe_cex_enforced_risk::host::messages::{self, RuntimeMessage};
+use safe_cex_enforced_risk::host::opening::{
+    AutoStopRefusalReason, OpeningDecision, OpeningOptions, auto_stop_worded, auto_stop_wording,
+    decide_enforced_risk_opening, past_max_loss_alone,
+};
+use safe_cex_enforced_risk::host::owned_record::{merge_auto_stop_owned, read_auto_stop_owned};
+use safe_cex_enforced_risk::host::state::{
+    AutoStopState, HostPosition, is_full_slot_stop, is_full_stop, is_loss_stop_for, stop_row_id,
+    stop_trigger_of,
+};
+use safe_cex_enforced_risk::host::telemetry::FailureFields;
+use safe_cex_enforced_risk::settings::with_enforced_risk_defaults;
+use safe_cex_enforced_risk::types::{
+    AutoStopOpening, BracketEntry, Candidate, GateMode, Market, Order, Position, PositionSide,
+    WorkingEntry,
+};
+use safe_cex_enforced_risk::venues::{attached_stop_held_by, attaches_stop_on_resting};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::rc::Rc;
+
+const ACCOUNT: &str = "main";
+const SYMBOL: &str = "SYM";
+const T0: f64 = 1_765_800_000_000.0;
+/// Every family the oracle prints; one printed by only one side fails.
+const FAMILIES: [&str; 14] = [
+    "web.ownedRecord",
+    "web.ownership",
+    "web.autoStopOptionsOf",
+    "web.coreBookOf",
+    "web.decideOpening",
+    "web.attachedStop",
+    "web.autoStopWorded",
+    "web.attachedStopVenues",
+    "web.pastMaxLossAlone",
+    "web.maintainer",
+    "web.restingEntryStop",
+    "web.maintainerBooks",
+    "web.blofinSlot",
+    "web.coinbaseEntryStop",
+];
+const MAX_REPORTED_PER_FAMILY: usize = 5;
+
+fn side_of(wire: &Wire) -> PositionSide {
+    wire.read()
+}
+
+fn orders_of(wire: &Wire) -> Vec<Rc<Order>> {
+    wire.read::<Vec<Order>>().into_iter().map(Rc::new).collect()
+}
+
+/// The store's position rows: the crate's `Position` and the `liquidationPrice` it does not carry.
+fn positions_of(wire: &Wire) -> Vec<HostPosition> {
+    wire.arr()
+        .iter()
+        .map(|row| HostPosition {
+            position: row.read::<Position>(),
+            liquidation_price: row.opt("liquidationPrice").and_then(Wire::maybe_number),
+        })
+        .collect()
+}
+
+/// The case's settings as the oracle's `settle` stores them.
+fn state_of(input: &Wire) -> AutoStopState {
+    let mode = input
+        .opt("mode")
+        .map_or(serde_json::Value::Null, Wire::to_json);
+    let mut settings = with_enforced_risk_defaults(&mode);
+    settings.min_stop_distance_percent = Some(book::LEGACY_STOP_DISTANCE_PERCENT);
+    let owned = input.opt("record").or(input.opt("owned"));
+    AutoStopState::new(
+        settings,
+        &owned.map_or(serde_json::Value::Null, Wire::to_json),
+        &serde_json::json!({}),
+        &serde_json::json!({}),
+    )
+}
+
+fn object(members: Vec<(&str, Wire)>) -> Wire {
+    Wire::Obj(
+        members
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect(),
+    )
+}
+
+fn id_or_null(order: Option<Rc<Order>>) -> Wire {
+    order.map_or(Wire::Null, |o| Wire::Str(o.id.clone()))
+}
+
+/// A runtime message as the oracle reads it back from the web's i18n calls: key, params, text.
+fn message_wire(message: &RuntimeMessage) -> Wire {
+    Wire::from_json(serde_json::to_value(message).expect("a runtime message serializes"))
+}
+
+fn worded_wire(message: Option<RuntimeMessage>) -> Wire {
+    message.as_ref().map_or(Wire::Null, message_wire)
+}
+
+fn reason_text(reason: AutoStopRefusalReason) -> &'static str {
+    match reason {
+        AutoStopRefusalReason::NotEnforced => "notEnforced",
+        AutoStopRefusalReason::Flat => "flat",
+        AutoStopRefusalReason::Unknown => "unknown",
+        AutoStopRefusalReason::PastMaxLoss => "pastMaxLoss",
+        AutoStopRefusalReason::NoFit => "noFit",
+        AutoStopRefusalReason::Liquidation => "liquidation",
+        AutoStopRefusalReason::StopLimit => "stopLimit",
+        AutoStopRefusalReason::AttachedStop => "attachedStop",
+        AutoStopRefusalReason::AttachedStopUnread => "attachedStopUnread",
+    }
+}
+
+fn run(family: &str, input: &Wire) -> Option<Wire> {
+    let now = || input.get("now").num();
+    let exchange = || input.get("exchangeName").str().to_string();
+    let book_orders = || orders_of(input.get("book").get("orders"));
+    let seeded_state = || {
+        let mut state = state_of(input);
+        if input.get("noteLegs").is_true() {
+            state.note_own_attached_legs(ACCOUNT, &exchange(), &book_orders(), now());
+        }
+        state
+    };
+    Some(match family {
+        "web.ownedRecord" => {
+            let a = read_auto_stop_owned(&input.get("a").to_json());
+            let b = read_auto_stop_owned(&input.get("b").to_json());
+            object(vec![
+                (
+                    "merged",
+                    merge_auto_stop_owned(&a, &b)
+                        .map_or(Wire::Null, |merged| Wire::from_json(merged.to_json())),
+                ),
+                ("read", Wire::from_json(a.to_json())),
+            ])
+        }
+        "web.ownership" => {
+            let state = seeded_state();
+            let orders = book_orders();
+            let name = exchange();
+            let rows = orders
+                .iter()
+                .map(|order| {
+                    object(vec![
+                        (
+                            "owns",
+                            Wire::Bool(state.owns_auto_stop(order, &orders, ACCOUNT, now())),
+                        ),
+                        (
+                            "lossLong",
+                            Wire::Bool(is_loss_stop_for(order, SYMBOL, PositionSide::Long)),
+                        ),
+                        (
+                            "lossShort",
+                            Wire::Bool(is_loss_stop_for(order, SYMBOL, PositionSide::Short)),
+                        ),
+                        (
+                            "trigger",
+                            stop_trigger_of(order).map_or(Wire::Null, Wire::Num),
+                        ),
+                        ("full", Wire::Bool(is_full_stop(order))),
+                        ("fullSlot", Wire::Bool(is_full_slot_stop(order, &name))),
+                    ])
+                })
+                .collect();
+            let side = |side| {
+                object(vec![
+                    (
+                        "whole",
+                        id_or_null(state.whole_stop_of(
+                            ACCOUNT,
+                            &orders,
+                            &orders,
+                            SYMBOL,
+                            side,
+                            now(),
+                        )),
+                    ),
+                    (
+                        "traderSlot",
+                        id_or_null(state.trader_full_slot_stop(
+                            ACCOUNT,
+                            &orders,
+                            SYMBOL,
+                            side,
+                            &name,
+                            now(),
+                        )),
+                    ),
+                    (
+                        "besideTakeProfit",
+                        id_or_null(state.own_stop_beside_new_take_profit(
+                            ACCOUNT,
+                            &name,
+                            &orders,
+                            SYMBOL,
+                            side,
+                            (0.0, false),
+                            now(),
+                        )),
+                    ),
+                ])
+            };
+            object(vec![
+                ("rows", Wire::Arr(rows)),
+                ("long", side(PositionSide::Long)),
+                ("short", side(PositionSide::Short)),
+            ])
+        }
+        "web.autoStopOptionsOf" => {
+            let state = seeded_state();
+            let orders = book_orders();
+            let positions = positions_of(input.get("book").get("positions"));
+            let entries: Vec<WorkingEntry> =
+                input.get("book").maybe("extraEntries").unwrap_or_default();
+            let side = side_of(input.get("side"));
+            let options =
+                state.auto_stop_options_of(ACCOUNT, &orders, &positions, SYMBOL, side, now());
+            let owns_stop = options
+                .owns_stop
+                .clone()
+                .expect("autoStopOptionsOf passes ownsStop");
+            let owns_entry = options
+                .owns_entry_bracket
+                .clone()
+                .expect("autoStopOptionsOf passes ownsEntryBracket");
+            let mut members = vec![
+                (
+                    "ownsStop",
+                    Wire::Arr(
+                        orders
+                            .iter()
+                            .map(|o| Wire::Bool((owns_stop.0)(o)))
+                            .collect(),
+                    ),
+                ),
+                (
+                    "ownsEntryBracket",
+                    Wire::Arr(
+                        orders
+                            .iter()
+                            .map(|o| Wire::Bool((owns_entry.0)(BracketEntry::Order(o))))
+                            .chain(
+                                entries
+                                    .iter()
+                                    .map(|e| Wire::Bool((owns_entry.0)(BracketEntry::Entry(e)))),
+                            )
+                            .collect(),
+                    ),
+                ),
+            ];
+            if let Some(id) = options.stop_order_id {
+                members.push(("stopOrderId", Wire::Str(id)));
+            }
+            if let Some(price) = options.liquidation_price {
+                members.push(("liquidationPrice", Wire::Num(price)));
+            }
+            object(members)
+        }
+        "web.coreBookOf" => {
+            let state = seeded_state();
+            let name = exchange();
+            let exchange_name = input.get("withExchange").is_true().then_some(name.as_str());
+            book::out(&state.core_book_of(
+                &book::build(input.get("book")),
+                ACCOUNT,
+                SYMBOL,
+                side_of(input.get("side")),
+                exchange_name,
+                now(),
+            ))
+        }
+        "web.decideOpening" | "web.attachedStop" => {
+            let mut state = seeded_state();
+            let name = exchange();
+            let candidate: Candidate = input.get("candidate").read();
+            let mode: GateMode = input.get("gateMode").read();
+            let options = OpeningOptions {
+                account: ACCOUNT,
+                exchange_name: input.get("withExchange").is_true().then_some(name.as_str()),
+            };
+            let positions = positions_of(input.get("book").get("positions"));
+            match decide_enforced_risk_opening(
+                &mut state,
+                &book::build_for_legacy_auto_stop(input.get("book")),
+                &candidate,
+                mode,
+                input.get("autoStopLoss").is_true(),
+                options,
+                &positions,
+                now(),
+            ) {
+                OpeningDecision::Refuse { reason, message } => object(vec![
+                    ("kind", Wire::Str("refuse".into())),
+                    ("reason", Wire::Str(reason_text(reason).into())),
+                    ("message", message_wire(&message)),
+                ]),
+                OpeningDecision::Decision {
+                    outcome,
+                    worded,
+                    candidate,
+                    auto_stop,
+                    auto_sized,
+                } => {
+                    let mut members = vec![
+                        ("kind", Wire::Str("decision".into())),
+                        ("outcome", Wire::of(&outcome)),
+                        ("worded", worded_wire(worded)),
+                        ("candidate", Wire::of(&candidate)),
+                        ("autoSized", Wire::Bool(auto_sized)),
+                    ];
+                    if let Some(at) = auto_stop {
+                        members.push(("autoStop", Wire::of(&AutoStopOpening::Price(at))));
+                    }
+                    object(members)
+                }
+            }
+        }
+        "web.autoStopWorded" => {
+            let candidate: Candidate = input.get("candidate").read();
+            let mode: GateMode = input.get("gateMode").read();
+            let outcome = safe_cex_enforced_risk::enforce_opening_risk(
+                &book::build(input.get("book")),
+                &candidate,
+                mode,
+            );
+            let worded = auto_stop_wording(&outcome);
+            object(vec![
+                ("outcome", Wire::of(&auto_stop_worded(outcome))),
+                ("worded", worded_wire(worded)),
+            ])
+        }
+        "web.attachedStopVenues" => {
+            let venue = input.get("venue").str();
+            object(vec![
+                (
+                    "attaches",
+                    Wire::Bool(attaches_stop_on_resting(
+                        venue,
+                        input.get("conditional").is_true(),
+                    )),
+                ),
+                ("heldBy", Wire::of(&attached_stop_held_by(venue))),
+            ])
+        }
+        "web.pastMaxLossAlone" => Wire::Bool(past_max_loss_alone(
+            &book::build(input.get("book")),
+            side_of(input.get("side")),
+        )),
+        "web.maintainer"
+        | "web.restingEntryStop"
+        | "web.maintainerBooks"
+        | "web.blofinSlot"
+        | "web.coinbaseEntryStop" => Replay::new(input).run(),
+        _ => return None,
+    })
+}
+
+/// Which of a pass's entry points a replay step calls.
+enum Step {
+    Plan,
+    Next,
+    Resolve(SendResult),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Timer {
+    Debounce,
+    Recheck(String),
+    Retry(String),
+}
+
+/// The oracle's `ownTag`: Hyperliquid's tag is hex, and marks a stop that may be a resting entry's.
+fn own_tag(venue: &str, id: &str) -> String {
+    if venue == "hyperliquid" {
+        let hex: String = id.bytes().map(|b| format!("{b:x}")).collect();
+        format!("0x74736173{hex:0<24}")
+    } else {
+        format!("tsasl{id:x<16}")
+    }
+}
+
+/// The web host's scheduling around `host/` as the oracle's fake clock runs it: a frame schedules the
+/// account's round 250 ms later (`DEBOUNCE_MS`), which runs both sides of every symbol it holds; a
+/// recheck schedules it again `delay + 100` ms after it is asked for, replacing an earlier one.
+struct Replay {
+    state: AutoStopState,
+    maintainer: MaintainerState,
+    exchange: String,
+    side: PositionSide,
+    market: Market,
+    amount_limits: AmountLimits,
+    spec: Wire,
+    orders: Vec<Rc<Order>>,
+    positions: Wire,
+    positions_complete: bool,
+    orders_read_at: Option<f64>,
+    echo: bool,
+    answers: VecDeque<Wire>,
+    owner: String,
+    lifetime: String,
+    events: Vec<Wire>,
+    end: f64,
+    now: f64,
+    timers: Vec<(f64, u64, Timer)>,
+    seq: u64,
+    sends: Vec<Wire>,
+    warnings: Vec<Wire>,
+}
+
+impl Replay {
+    fn new(input: &Wire) -> Self {
+        let mut state = state_of(input);
+        state.set_auto_stop_owned_reader(false);
+        let limits = input.get("market").get("limits").get("amount");
+        Replay {
+            state,
+            maintainer: MaintainerState::default(),
+            exchange: input.get("venue").str().to_string(),
+            side: side_of(input.get("side")),
+            market: input.get("market").read(),
+            amount_limits: AmountLimits {
+                min: limits.get("min").num(),
+                max: limits.get("max").num(),
+            },
+            spec: input.get("spec").clone(),
+            orders: Vec::new(),
+            positions: Wire::Arr(Vec::new()),
+            positions_complete: true,
+            orders_read_at: None,
+            echo: input.get("echo").is_true(),
+            answers: input.get("answers").arr().iter().cloned().collect(),
+            owner: input.get("owner").str().to_string(),
+            lifetime: input.get("lifetime").str().to_string(),
+            events: input.get("events").arr().to_vec(),
+            end: input.get("end").num(),
+            now: 0.0,
+            timers: Vec::new(),
+            seq: 0,
+            sends: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn run(mut self) -> Wire {
+        let mut beside_take_profit = Vec::new();
+        for event in std::mem::take(&mut self.events) {
+            self.fire_until(event.get("at").num());
+            // the gate's leg record for an own market entry, written as the oracle's event drew it
+            if let Some(leg) = event.opt("leg") {
+                self.state.remember_own_auto_stop_leg(
+                    ACCOUNT,
+                    &self.exchange,
+                    SYMBOL,
+                    self.side,
+                    leg.get("trigger").num(),
+                    leg.get("restless").is_true(),
+                    T0 + self.now,
+                );
+            }
+            // the group an own Orderly entry's send answered with, recorded as the gate records it
+            if let Some(entries) = event.opt("entries") {
+                let ids: Vec<String> = entries
+                    .arr()
+                    .iter()
+                    .map(|id| id.str().to_string())
+                    .collect();
+                self.state
+                    .remember_own_auto_stop_entries(&ids, ACCOUNT, T0 + self.now);
+            }
+            if let Some(sent) = event.opt("takeProfit") {
+                let own = self.take_profit_sent(sent);
+                beside_take_profit.push(own);
+            }
+            self.orders = orders_of(event.get("orders"));
+            self.positions = event.get("positions").clone();
+            self.positions_complete = !event.opt("incomplete").is_some_and(Wire::is_true);
+            self.orders_read_at = event.opt("ordersReadAt").map(Wire::num);
+            if let Wire::Obj(spec) = &mut self.spec {
+                for (from, to) in [("balance", "adjustedBalance"), ("pending", "extraEntries")] {
+                    if let Some(value) = event.opt(from) {
+                        spec.insert(to.into(), value.clone());
+                    }
+                }
+            }
+            self.schedule();
+        }
+        self.fire_until(self.end);
+        object(vec![
+            ("sends", Wire::Arr(self.sends)),
+            ("warnings", Wire::Arr(self.warnings)),
+            ("besideTakeProfit", Wire::Arr(beside_take_profit)),
+        ])
+    }
+
+    /// A whole take profit sent from Tealstreet, as the web's order entry notes it before and after.
+    fn take_profit_sent(&mut self, sent: &Wire) -> Wire {
+        let now = T0 + self.now;
+        let own = self.state.own_stop_beside_new_take_profit(
+            ACCOUNT,
+            &self.exchange,
+            &orders_of(sent.get("before")),
+            SYMBOL,
+            self.side,
+            (sent.get("amount").num(), sent.get("close").is_true()),
+            now,
+        );
+        if let (Some(own), Some(answered)) = (&own, sent.opt("answered")) {
+            let ids: Vec<String> = answered
+                .arr()
+                .iter()
+                .map(|id| id.str().to_owned())
+                .collect();
+            self.state
+                .note_own_stop_placed_again(ACCOUNT, &self.exchange, own, &ids, now);
+        }
+        id_or_null(own)
+    }
+
+    fn add_timer(&mut self, due: f64, timer: Timer) {
+        self.seq += 1;
+        self.timers.push((due, self.seq, timer));
+    }
+
+    /// TS: scheduleAutoStopMaintenance, with the account's round already scheduled or not.
+    fn schedule(&mut self) {
+        if !self
+            .timers
+            .iter()
+            .any(|(_, _, timer)| *timer == Timer::Debounce)
+        {
+            self.add_timer(self.now + 250.0, Timer::Debounce);
+        }
+    }
+
+    fn fire_until(&mut self, limit: f64) {
+        loop {
+            let next = self
+                .timers
+                .iter()
+                .enumerate()
+                .filter(|(_, (due, _, _))| *due <= limit)
+                .min_by(|(_, a), (_, b)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+                .map(|(index, _)| index);
+            let Some(index) = next else { break };
+            let (due, _, timer) = self.timers.remove(index);
+            self.now = due;
+            match timer {
+                Timer::Debounce => self.round(),
+                Timer::Recheck(_) | Timer::Retry(_) => self.schedule(),
+            }
+        }
+        self.now = limit;
+    }
+
+    fn view_book(&self) -> safe_cex_enforced_risk::types::Book {
+        let mut spec = self.spec.clone();
+        if let Wire::Obj(members) = &mut spec {
+            let orders: Vec<Order> = self.orders.iter().map(|o| (**o).clone()).collect();
+            members.insert("orders".into(), Wire::of(&orders));
+            members.insert("positions".into(), self.positions.clone());
+        }
+        book::build(&spec)
+    }
+
+    /// The account round, then every side's pass. TS starts them all at once and each awaits its imports before
+    /// its first send, so every side plans before any sends; after that they alternate at each send.
+    fn round(&mut self) {
+        let positions = positions_of(&self.positions);
+        let live = self.view_book();
+        let symbols = self.maintainer.begin_account_round(
+            &mut self.state,
+            ACCOUNT,
+            &self.exchange,
+            &self.orders,
+            &positions,
+            true,
+            self.positions_complete,
+            true,
+            false,
+            &|symbol, side| opening_on_its_way(&live, symbol, side),
+            T0 + self.now,
+        );
+        self.drain_events();
+        let mut applying = Vec::new();
+        for symbol in symbols {
+            for (side, name) in [(PositionSide::Long, "long"), (PositionSide::Short, "short")] {
+                let k = format!("{}\u{0}{ACCOUNT}\u{0}{symbol}\u{0}{name}", self.owner);
+                let m = format!("{}\u{0}{k}", self.lifetime);
+                let mut pass = SidePass::new(ACCOUNT, &symbol, side, &k, &m);
+                if self.step(&mut pass, Step::Plan).is_none() {
+                    applying.push(pass);
+                }
+            }
+        }
+        let mut pending = VecDeque::new();
+        for mut pass in applying {
+            if let Some(PassStep::Send(action)) = self.step(&mut pass, Step::Next) {
+                pending.push_back((pass, action));
+            }
+        }
+        while let Some((mut pass, action)) = pending.pop_front() {
+            let result = self.answer(&action);
+            if let Some(PassStep::Send(action)) = self.step(&mut pass, Step::Resolve(result)) {
+                pending.push_back((pass, action));
+            }
+        }
+    }
+
+    fn step(&mut self, pass: &mut SidePass, step: Step) -> Option<PassStep> {
+        let book = self.view_book();
+        let positions = positions_of(&self.positions);
+        let remaining_native = |_: &Order| None;
+        let mut ctx = PassContext {
+            pricing: &CorePricing,
+            maintainer: &mut self.maintainer,
+            state: &mut self.state,
+            view: StoreView {
+                exchange_name: &self.exchange,
+                orders: &self.orders,
+                positions: &positions,
+                positions_loaded: true,
+                balance_loaded: true,
+                positions_complete: self.positions_complete,
+                orders_loaded: true,
+                orders_stale: false,
+                account_orders_read_at: self.orders_read_at,
+                market: Some(&self.market),
+                amount_limits: self.amount_limits,
+                live_book: Some(&book),
+                remaining_native: &remaining_native,
+            },
+            settings_current: true,
+            now: T0 + self.now,
+        };
+        let step = match step {
+            Step::Plan => pass.plan(&mut ctx),
+            Step::Next => Some(pass.next(&mut ctx)),
+            Step::Resolve(result) => Some(pass.resolve(&mut ctx, result)),
+        };
+        self.drain_events();
+        step
+    }
+
+    fn drain_events(&mut self) {
+        for event in self.maintainer.take_events() {
+            match event {
+                Event::Warn { message, .. } => self.warnings.push(object(vec![
+                    ("at", Wire::Num(self.now)),
+                    ("message", message_wire(&message)),
+                ])),
+                Event::RecheckAfter { k, delay_ms } => {
+                    self.timers
+                        .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone()));
+                    self.add_timer(self.now + delay_ms + 100.0, Timer::Recheck(k));
+                }
+                Event::RetryAfter { k, delay_ms } => {
+                    let retry = Timer::Retry(k);
+                    if !self.timers.iter().any(|(_, _, timer)| *timer == retry) {
+                        self.add_timer(self.now + delay_ms + 100.0, retry);
+                    }
+                }
+                Event::CancelRetry { k } => self
+                    .timers
+                    .retain(|(_, _, timer)| *timer != Timer::Retry(k.clone())),
+                Event::CancelRecheck { k } => self
+                    .timers
+                    .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone())),
+                Event::ClearWarning { .. } | Event::NearLiquidation { .. } | Event::Record(_) => {}
+            }
+        }
+    }
+
+    /// The oracle's venue: the answers it drew, in order, and its echo of each landed write.
+    fn answer(&mut self, action: &Action) -> SendResult {
+        let (kind, ids, price, amount) = match action {
+            Action::Amend {
+                order,
+                price,
+                amount,
+            } => ("amend", vec![order.id.clone()], *price, *amount),
+            Action::PlaceStop { price, amount, .. } => {
+                ("place", Vec::new(), Some(*price), Some(*amount))
+            }
+            Action::Cancel { orders } => (
+                "cancel",
+                orders.iter().map(|o| o.id.clone()).collect(),
+                None,
+                None,
+            ),
+        };
+        let mut send = vec![
+            ("at", Wire::Num(self.now)),
+            ("kind", Wire::Str(kind.into())),
+            (
+                "ids",
+                Wire::Arr(ids.iter().cloned().map(Wire::Str).collect()),
+            ),
+        ];
+        if let Some(price) = price {
+            send.push(("price", Wire::Num(price)));
+        }
+        if let Some(amount) = amount {
+            send.push(("amount", Wire::Num(amount)));
+        }
+        self.sends.push(object(send));
+        let answer = self
+            .answers
+            .pop_front()
+            .unwrap_or(Wire::Obj(BTreeMap::new()));
+        if let Some(error) = answer.opt("error") {
+            return SendResult::Failed {
+                message: error.str().to_string(),
+                may_have_taken_effect: answer.get("outcome").str() == "unknown",
+                fields: FailureFields {
+                    venue_code: answer.opt("venueCode").map(|code| code.str().to_owned()),
+                    ..Default::default()
+                },
+            };
+        }
+        let placed: Vec<String> = answer
+            .opt("ids")
+            .map(|ids| ids.arr().iter().map(|id| id.str().to_string()).collect())
+            .unwrap_or_default();
+        if self.echo {
+            self.echoed(action, &placed);
+        }
+        SendResult::Done { ids: placed }
+    }
+
+    fn echoed(&mut self, action: &Action, placed: &[String]) {
+        match action {
+            Action::Amend {
+                order,
+                price,
+                amount,
+            } => {
+                for row in &mut self.orders {
+                    if row.id == order.id {
+                        let mut moved = (**row).clone();
+                        if let Some(price) = price {
+                            moved.price = *price;
+                        }
+                        if let Some(amount) = amount {
+                            moved.amount = *amount;
+                            moved.remaining = *amount;
+                        }
+                        *row = Rc::new(moved);
+                    }
+                }
+            }
+            Action::Cancel { orders } => self
+                .orders
+                .retain(|row| !orders.iter().any(|o| o.id == row.id)),
+            Action::PlaceStop {
+                side,
+                price,
+                amount,
+                ..
+            } => {
+                if let Some(id) = placed.first() {
+                    let mut stop: Order = Wire::from_json(serde_json::json!({
+                        "id": stop_row_id(&self.exchange, id), "status": "open", "symbol": SYMBOL, "type": "stop_market",
+                        "side": side, "price": price, "amount": amount, "filled": 0, "remaining": amount,
+                        "reduceOnly": true, "lastUpdate": 0,
+                    }))
+                    .read();
+                    stop.client_order_id = Some(own_tag(&self.exchange, id));
+                    self.orders.push(Rc::new(stop));
+                }
+            }
+        }
+    }
+}
+
+/// One oracle run's cases, checked through `host/`.
+struct Checked {
+    cases: BTreeMap<String, usize>,
+    failures: BTreeMap<String, Vec<(f64, String)>>,
+    unknown: Vec<String>,
+    /// What `web.attachedStop` answered and the resting-entry families warned, by venue.
+    reached: BTreeSet<String>,
+}
+
+/// The two sides' warnings of one instant in a fixed order: on Coinbase the web's flat side waits once more
+/// before it warns (`clearLeftoverStops`), so its long and short can swap.
+fn warnings_by_time(output: &Wire) -> Wire {
+    let Wire::Obj(fields) = output else {
+        return output.clone();
+    };
+    let mut fields = fields.clone();
+    if let Some(Wire::Arr(warnings)) = fields.get_mut("warnings") {
+        warnings.sort_by(|a, b| {
+            let (at, text) = (
+                |w: &Wire| w.get("at").num(),
+                |w: &Wire| w.to_json().to_string(),
+            );
+            at(a).total_cmp(&at(b)).then_with(|| text(a).cmp(&text(b)))
+        });
+    }
+    Wire::Obj(fields)
+}
+
+/// Runs the web oracle with `env` and every printed case through `run`. Its stderr goes to a file beside the
+/// report, never to the log: CI runs this in a public mirror's job and the oracle is private NX code.
+fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
+    let nx_root = std::env::var_os("ENFORCED_RISK_NX_ROOT").expect(
+        "ENFORCED_RISK_NX_ROOT must name an NX checkout with node_modules and apps/web: host/'s oracle is the web TS",
+    );
+    let web = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("parity/web");
+    let stderr = report_path(label, "oracle-stderr");
+    let mut oracle = Command::new("node");
+    oracle
+        .args(["--import", "tsx", "--import"])
+        .arg(web.join("loader.ts"))
+        .arg(web.join("oracle.ts"))
+        .current_dir(&nx_root)
+        .env("ENFORCED_RISK_NX_ROOT", &nx_root)
+        .stdout(Stdio::piped())
+        .stderr(std::fs::File::create(&stderr).expect("oracle stderr file"));
+    for (key, value) in env {
+        oracle.env(key, value);
+    }
+    let mut oracle = oracle
+        .spawn()
+        .expect("node runs the web oracle from the NX root (yarn install there first)");
+    let lines = BufReader::new(oracle.stdout.take().expect("oracle stdout"));
+
+    let mut checked = Checked {
+        cases: BTreeMap::new(),
+        failures: BTreeMap::new(),
+        unknown: Vec::new(),
+        reached: BTreeSet::new(),
+    };
+    for line in lines.lines() {
+        let line = line.expect("oracle line");
+        let case = Wire::from_json(serde_json::from_str(&line).expect("oracle JSON"));
+        let family = case.get("family").str().to_string();
+        let id = case.get("id").num();
+        let input = case.get("input");
+        let expected = case.get("output");
+        *checked.cases.entry(family.clone()).or_default() += 1;
+        if family == "web.attachedStop" && expected.opt("$error").is_none() {
+            let answer = expected.opt("reason").unwrap_or(expected.get("kind")).str();
+            let venue = input.get("exchangeName").str();
+            checked.reached.insert(format!("{venue} {answer}"));
+        }
+        if matches!(
+            family.as_str(),
+            "web.restingEntryStop" | "web.coinbaseEntryStop"
+        ) && expected.opt("$error").is_none()
+        {
+            let venue = input.get("venue").str();
+            let warnings = expected.get("warnings").to_json().to_string();
+            for (said, text) in [
+                (
+                    "left alone",
+                    messages::auto_attached_move_unsupported().text,
+                ),
+                ("refused", "amend refused".into()),
+            ] {
+                if warnings.contains(&text) {
+                    checked.reached.insert(format!("{venue} {said}"));
+                }
+            }
+        }
+        let found = if expected.opt("$error").is_some() {
+            Some(format!(
+                "the web oracle threw: {}",
+                expected.get("$error").to_json()
+            ))
+        } else {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&family, input))) {
+                Ok(None) => {
+                    if !checked.unknown.contains(&family) {
+                        checked.unknown.push(family.clone());
+                    }
+                    continue;
+                }
+                Ok(Some(actual)) if family == "web.coinbaseEntryStop" => {
+                    let actual = warnings_by_time(&actual);
+                    diff(&warnings_by_time(expected), &actual, "output")
+                        .map(|found| format!("{found}\n  rust: {}", actual.to_json()))
+                }
+                Ok(Some(actual)) => diff(expected, &actual, "output")
+                    .map(|found| format!("{found}\n  rust: {}", actual.to_json())),
+                Err(panic) => Some(format!("panicked: {}", panic_text(&panic))),
+            }
+        };
+        if let Some(found) = found {
+            let detail = format!("{family}#{id}: {found}\n  input: {}", input.to_json());
+            checked
+                .failures
+                .entry(family)
+                .or_default()
+                .push((id, detail));
+        }
+    }
+    let status = oracle.wait().expect("oracle exit");
+    assert!(
+        status.success(),
+        "{label}: the web oracle failed ({status}); its stderr is in {}",
+        stderr.display()
+    );
+    checked
+}
+
+fn report_path(label: &str, kind: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("enforced-risk-web-parity");
+    std::fs::create_dir_all(&dir).expect("report directory");
+    dir.join(format!("{label}.{kind}.txt"))
+}
+
+/// Fails on any divergence. The full cases go to a report file; the panic names only ids and the first diff.
+fn assert_agrees(label: &str, checked: &Checked) {
+    assert!(
+        checked.unknown.is_empty(),
+        "{label}: families the oracle prints but Rust does not run: {:?}",
+        checked.unknown
+    );
+    let path = report_path(label, "divergent");
+    if checked.failures.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    let report: Vec<&str> = checked
+        .failures
+        .values()
+        .flatten()
+        .map(|(_, detail)| detail.as_str())
+        .collect();
+    std::fs::write(&path, report.join("\n")).expect("divergence report");
+    let summary: Vec<String> = checked
+        .failures
+        .iter()
+        .map(|(family, list)| {
+            let ids: Vec<String> = list
+                .iter()
+                .take(MAX_REPORTED_PER_FAMILY)
+                .map(|(id, _)| format!("#{id}"))
+                .collect();
+            let first = list[0].1.lines().next().unwrap_or_default();
+            let first: String = first.chars().take(300).collect();
+            format!(
+                "{family}: {} of {} divergent ({}); first: {first}",
+                list.len(),
+                checked.cases[family],
+                ids.join(" ")
+            )
+        })
+        .collect();
+    panic!(
+        "{}\nevery divergent case is in {}",
+        summary.join("\n"),
+        path.display()
+    );
+}
+
+/// One family (or one shard of it) through `host/`. Ignored, not skipped: a run without the NX checkout
+/// reports it as not run rather than passing. nx-integration.yml runs them with `--include-ignored`.
+fn check_family(family: &str, shard: Option<(usize, usize)>) {
+    let label = match shard {
+        Some((k, n)) => format!("{family}-{k}of{n}"),
+        None => family.to_string(),
+    };
+    let shard = shard.map(|(k, n)| format!("{k}/{n}"));
+    let mut env = vec![("ENFORCED_RISK_PARITY_ONLY", family)];
+    if let Some(shard) = &shard {
+        env.push(("ENFORCED_RISK_PARITY_SHARD", shard));
+    }
+    let checked = check_oracle(&label, &env);
+    let printed: Vec<&String> = checked.cases.keys().collect();
+    assert_eq!(
+        printed,
+        [family],
+        "{label}: the oracle printed other families"
+    );
+    eprintln!(
+        "enforced-risk NX parity {label}: {} cases",
+        checked.cases[family]
+    );
+    if family == "web.attachedStop" {
+        // the stop named, another reason given, and a decision by the gate, on every venue (TEAL-1004)
+        for venue in [
+            "hyperliquid",
+            "bitrue",
+            "lighter",
+            "mexc",
+            "bitunix",
+            "blofin",
+            "kucoin",
+        ] {
+            let named = match venue {
+                "hyperliquid" | "bitrue" | "lighter" => "attachedStop",
+                _ => "attachedStopUnread",
+            };
+            for answer in [named, "pastMaxLoss", "decision"] {
+                let wanted = format!("{venue} {answer}");
+                assert!(
+                    checked.reached.contains(&wanted),
+                    "the draws no longer reach {wanted}: {:?}",
+                    checked.reached
+                );
+            }
+        }
+    }
+    if family == "web.restingEntryStop" {
+        for wanted in [
+            "hyperliquid left alone",
+            "kucoin left alone",
+            "bitrue left alone",
+            "bybit refused",
+            "blofin refused",
+        ] {
+            assert!(
+                checked.reached.contains(wanted),
+                "the draws no longer reach {wanted}: {:?}",
+                checked.reached
+            );
+        }
+    }
+    if family == "web.coinbaseEntryStop" {
+        assert!(checked.reached.contains("coinbase left alone"));
+    }
+    assert_agrees(&label, &checked);
+}
+
+macro_rules! web_family {
+    ($($name:ident => $family:literal $(, shard $k:literal of $n:literal)?;)*) => {$(
+        #[test]
+        #[ignore = "needs ENFORCED_RISK_NX_ROOT (an NX checkout); CI runs it in nx-integration.yml"]
+        fn $name() {
+            check_family($family, web_family!(@shard $($k, $n)?));
+        }
+    )*
+        /// Every family a test above checks, shards repeated.
+        const TESTED: &[&str] = &[$($family),*];
+    };
+    (@shard) => { None };
+    (@shard $k:literal, $n:literal) => { Some(($k, $n)) };
+}
+
+// The maintainer families run as shards so each test stays under CI's 120 s per-test cap (TEAL-544).
+web_family! {
+    web_owned_record => "web.ownedRecord";
+    web_ownership => "web.ownership";
+    web_auto_stop_options_of => "web.autoStopOptionsOf";
+    web_core_book_of => "web.coreBookOf";
+    web_decide_opening => "web.decideOpening";
+    web_attached_stop => "web.attachedStop";
+    web_auto_stop_worded => "web.autoStopWorded";
+    web_attached_stop_venues => "web.attachedStopVenues";
+    web_past_max_loss_alone => "web.pastMaxLossAlone";
+    web_maintainer_0 => "web.maintainer", shard 0 of 4;
+    web_maintainer_1 => "web.maintainer", shard 1 of 4;
+    web_maintainer_2 => "web.maintainer", shard 2 of 4;
+    web_maintainer_3 => "web.maintainer", shard 3 of 4;
+    web_resting_entry_stop => "web.restingEntryStop";
+    web_maintainer_books_0 => "web.maintainerBooks", shard 0 of 2;
+    web_maintainer_books_1 => "web.maintainerBooks", shard 1 of 2;
+    web_blofin_slot_0 => "web.blofinSlot", shard 0 of 2;
+    web_blofin_slot_1 => "web.blofinSlot", shard 1 of 2;
+    web_coinbase_entry_stop => "web.coinbaseEntryStop";
+}
+
+#[test]
+fn every_family_has_a_test() {
+    let mut tested = TESTED.to_vec();
+    tested.dedup();
+    assert_eq!(tested, FAMILIES, "web_family! must list FAMILIES, in order");
+}
+
+/// The oracle and this suite run the same families: one case each, both directions.
+#[test]
+#[ignore = "needs ENFORCED_RISK_NX_ROOT (an NX checkout); CI runs it in nx-integration.yml"]
+fn web_families_match() {
+    let checked = check_oracle("families", &[("ENFORCED_RISK_PARITY_SCALE", "0")]);
+    let printed: Vec<&str> = checked.cases.keys().map(String::as_str).collect();
+    let mut expected = FAMILIES.to_vec();
+    expected.sort_unstable();
+    assert_eq!(
+        printed, expected,
+        "the oracle's families differ from FAMILIES (and the web_family! tests)"
+    );
+    assert_agrees("families", &checked);
+}
+
+fn panic_text(panic: &Box<dyn std::any::Any + Send>) -> String {
+    panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()))
+        .unwrap_or_else(|| "non-text panic".to_string())
+}

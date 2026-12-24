@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 mod support;
 use safe_cex_engine::model::{OrderIdentityKind, OrderStatus};
 use safe_cex_engine::{Action, Command, Event, Method, Notice};
@@ -210,9 +211,9 @@ fn limit_bracket_waits_for_entry_and_halts_after_unknown_child()
     assert!(!out.iter().any(|action| matches!(action, Action::Http(_))));
     let error = failure(&out);
     assert!(
-        error
-            .message
-            .contains("The outcome is unknown. Check Open Orders")
+        error.message.contains(
+            "We couldn’t confirm this change. Check your open orders before trying again."
+        )
     );
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
     assert_eq!(
@@ -303,6 +304,199 @@ fn amend_validates_before_cancel_and_never_reuses_the_original_caller_id() {
         Some("42")
     );
 }
+#[test]
+fn native_attached_protection_refuses_amend_before_cancel() {
+    for (ws_field, rest_field, value) in [
+        ("a", "takeProfitTriggerPrice", "160"),
+        ("b", "stopLossTriggerPrice", "120"),
+        ("d", "takeProfitTriggerBy", "MarkPrice"),
+        ("g", "stopLossTriggerBy", "IndexPrice"),
+        ("j", "takeProfitLimitPrice", "159"),
+        ("k", "stopLossLimitPrice", "119"),
+        ("I", "relatedOrderId", "related"),
+    ] {
+        for rest in [false, true] {
+            for resize in [false, true] {
+                let mut row: serde_json::Value = serde_json::from_str(ORDER).unwrap();
+                row[rest_field] = value.into();
+                let (mut e, socket) = if rest {
+                    ready_orders(&format!("[{row}]"))
+                } else {
+                    ready()
+                };
+                e.handle(1000.0, Event::WsOpened { socket });
+                actions(&mut e);
+                if !rest {
+                    let mut event = serde_json::json!({"e":"orderAccepted","i":"123","E":2000000,"X":"New","s":"SOL_USDC_PERP","o":"Limit","S":"Bid","p":"140","q":"5","z":"0","f":"GTC"});
+                    event[ws_field] = value.into();
+                    ws(&mut e, socket, "account.orderUpdate", &event.to_string());
+                    actions(&mut e);
+                }
+                if matches!(ws_field, "a" | "b") {
+                    let order = e.store().order("123").unwrap();
+                    assert_eq!(
+                        if ws_field == "a" {
+                            order.take_profit
+                        } else {
+                            order.stop_loss
+                        },
+                        Some(value.parse().unwrap())
+                    );
+                }
+                // A later omission cannot erase observed native linkage.
+                ws(
+                    &mut e,
+                    socket,
+                    "account.orderUpdate",
+                    r#"{"e":"orderModified","i":"123","E":3000000,"X":"New","s":"SOL_USDC_PERP","o":"Limit","S":"Bid","p":"140","q":"5","z":"0","f":"GTC"}"#,
+                );
+                actions(&mut e);
+                e.handle(
+                    2000.0,
+                    Event::Command(Command::AmendOrder {
+                        command: 1,
+                        id: "123".into(),
+                        price: (!resize).then_some(142.0),
+                        amount: resize.then_some(3.0),
+                    }),
+                );
+                let output = actions(&mut e);
+                assert!(
+                    !output.iter().any(|a| matches!(a, Action::Http(_))),
+                    "{rest_field}, rest={rest}, resize={resize}: must leave native protection open"
+                );
+                assert!(output.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. }) if error.message.contains("attached") && error.outcome == Some(safe_cex_engine::Outcome::NotSent))));
+                assert_eq!(e.store().order("123").unwrap().status, OrderStatus::Open);
+            }
+        }
+    }
+}
+
+#[test]
+fn native_attachment_vetoes_cancel_at_final_claim() {
+    use safe_cex_engine::request_context::{Claim, HttpAction, Prepared};
+    let (mut e, socket) = ready_orders(&format!("[{ORDER}]"));
+    e.handle(1000.0, Event::WsOpened { socket });
+    actions(&mut e);
+    e.handle(
+        2000.0,
+        Event::Command(Command::AmendOrder {
+            command: 1,
+            id: "123".into(),
+            price: Some(142.0),
+            amount: None,
+        }),
+    );
+    e.prepare_dispatch(2000.0);
+    let mut queue = std::collections::VecDeque::from(e.drain_actions().collect::<Vec<_>>());
+    let mut held = None;
+    while let Some(action) = queue.pop_front() {
+        if let Action::ManagedHttp(action) = action {
+            match *action {
+                HttpAction::Prepare {
+                    preparation,
+                    request,
+                    ..
+                } => e.http_prepared(
+                    2000.0,
+                    preparation,
+                    Prepared {
+                        id: request.id.0,
+                        expires_at: None,
+                    },
+                ),
+                HttpAction::Bind { permit, .. } => {
+                    held = Some(permit);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        queue.extend(e.drain_actions().collect::<Vec<_>>());
+    }
+    let permit = held.expect("cancel held before Claim");
+    ws(
+        &mut e,
+        socket,
+        "account.orderUpdate",
+        r#"{"e":"orderAccepted","i":"123","E":3000000,"X":"New","s":"SOL_USDC_PERP","o":"Limit","S":"Bid","p":"140","q":"5","z":"0","f":"GTC","b":"120"}"#,
+    );
+    assert!(!matches!(
+        e.claim_http(2000.0, permit),
+        Ok(Claim::Released(_))
+    ));
+    let output = actions(&mut e);
+    assert!(!output.iter().any(|a| matches!(a, Action::Http(_))));
+    assert_eq!(e.store().order("123").unwrap().status, OrderStatus::Open);
+}
+
+#[test]
+fn delayed_native_attachment_still_fences_amend() {
+    let (mut e, socket) = ready();
+    e.handle(1000.0, Event::WsOpened { socket });
+    actions(&mut e);
+    for (time, attachment) in [(3000000, ""), (2000000, r#","a":"160""#)] {
+        let row = format!(
+            r#"{{"e":"orderAccepted","i":"123","E":{time},"X":"New","s":"SOL_USDC_PERP","o":"Limit","S":"Bid","p":"140","q":"5","z":"0","f":"GTC"{attachment}}}"#
+        );
+        ws(&mut e, socket, "account.orderUpdate", &row);
+        actions(&mut e);
+    }
+    e.handle(
+        2000.0,
+        Event::Command(Command::AmendOrder {
+            command: 1,
+            id: "123".into(),
+            price: Some(142.0),
+            amount: None,
+        }),
+    );
+    let output = actions(&mut e);
+    assert!(!output.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(output.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. }) if error.message.contains("attached"))));
+}
+
+#[test]
+fn late_native_attachment_withholds_amend_replacement() {
+    for field in ["a", "b", "d", "g", "j", "k", "I"] {
+        let (mut e, socket) = ready_orders(&format!("[{ORDER}]"));
+        e.handle(1000.0, Event::WsOpened { socket });
+        actions(&mut e);
+        e.handle(
+            2000.0,
+            Event::Command(Command::AmendOrder {
+                command: 1,
+                id: "123".into(),
+                price: Some(142.0),
+                amount: None,
+            }),
+        );
+        let cancel = requests(&mut e).pop().unwrap();
+        assert_eq!(cancel.method, Method::Delete);
+        let mut row = serde_json::json!({"e":"orderAccepted","i":"123","c":42,"E":3000000,"X":"New","s":"SOL_USDC_PERP","o":"Limit","S":"Bid","p":"140","q":"5","z":"0","f":"GTC"});
+        row[field] = if matches!(field, "d" | "g") {
+            "MarkPrice"
+        } else {
+            "160"
+        }
+        .into();
+        ws(&mut e, socket, "account.orderUpdate", &row.to_string());
+        actions(&mut e);
+        reply(
+            &mut e,
+            &cancel,
+            200,
+            r#"{"id":"123","status":"Cancelled","executedQuantity":"0"}"#,
+        );
+        let output = actions(&mut e);
+        assert!(
+            !output.iter().any(|a| matches!(a, Action::Http(_))),
+            "{field}: must withhold replacement"
+        );
+        assert!(output.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. }) if error.message.contains("replacement withheld"))));
+    }
+}
+
 #[test]
 fn no_write_retry_after_lost_response_and_leverage_is_global_patch() {
     let (mut e, _) = ready();
@@ -981,10 +1175,12 @@ fn an_unclassified_limit_replacement_failure_warns_its_outcome_is_unknown()
     assert_eq!(error.venue_code.as_deref(), Some("INVALID_ORDER"));
     assert_eq!(error.venue_message.as_deref(), Some("bad"));
     assert!(
-        error
+        error.message.contains(
+            "Your SOL_USDC_PERP order was cancelled, but its replacement wasn’t confirmed"
+        ) && error
             .message
-            .contains("Your SOL_USDC_PERP order may be gone")
-            && error.message.contains("Check Open Orders"),
+            .replace("Check your open orders", "Check Open Orders")
+            .contains("Check Open Orders"),
         "{}",
         error.message
     );
@@ -1083,7 +1279,12 @@ fn assert_failed_stop(out: &[Action]) -> Result<(), Box<dyn std::error::Error>> 
             .as_ref()
             .is_none_or(|partial| partial.order_ids.is_empty())
     );
-    assert!(error.message.contains("Check Open Orders"));
+    assert!(
+        error
+            .message
+            .replace("Check your open orders", "Check Open Orders")
+            .contains("Check Open Orders")
+    );
     assert!(!out.iter().any(|action| matches!(action, Action::Http(_))));
     Ok(())
 }
@@ -1169,8 +1370,13 @@ fn an_unknown_replacement_is_never_read_or_put_back() {
         let out = actions(&mut e);
         let error = failure(&out);
         assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
-        assert!(error.message.contains("outcome is unknown"));
-        assert!(error.message.contains("Check Open Orders"));
+        assert!(error.message.contains("confirm"));
+        assert!(
+            error
+                .message
+                .replace("Check your open orders", "Check Open Orders")
+                .contains("Check Open Orders")
+        );
         assert!(!error.message.to_ascii_lowercase().contains("rejected"));
         assert_eq!(error.protection, None, "{status}");
         assert!(
@@ -1309,7 +1515,10 @@ fn write_failures_keep_classification_and_unknown_guidance() {
             "{status} {body}: {}",
             error.message
         );
-        assert_eq!(error.message, "The outcome is unknown. Check Open Orders");
+        assert_eq!(
+            error.message,
+            "We couldn’t confirm this change. Check your open orders before trying again."
+        );
     }
 }
 
@@ -1412,11 +1621,9 @@ fn snapshot_pair_ack_fence(accepted: bool, stored: bool) {
         };
         assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
         assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Internal));
-        assert!(
-            error
-                .message
-                .contains("The outcome is unknown. Check Open Orders")
-        );
+        assert!(error.message.contains(
+            "We couldn’t confirm this change. Check your open orders before trying again."
+        ));
     }
     assert_eq!(e.store().order("123").is_some(), stored);
     let late = if stored {
@@ -1635,8 +1842,11 @@ fn a_refused_replacement_still_resting_is_never_put_back() {
     assert!(
         error
             .message
-            .contains("Your SOL_USDC_PERP long position may have no stop")
-            && error.message.contains("Check Open Orders"),
+            .contains("Your SOL_USDC_PERP long position’s stop was cancelled, but its replacement wasn’t confirmed")
+            && error
+                .message
+                .replace("Check your open orders", "Check Open Orders")
+                .contains("Check Open Orders"),
         "{}",
         error.message
     );
@@ -1733,8 +1943,11 @@ fn an_unknown_put_back_says_check_open_orders_never_re_place() {
         let error = failure(&out);
         assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
         assert!(
-            error.message.contains("put-back's outcome is unknown")
-                && error.message.contains("Check Open Orders")
+            error.message.contains("confirm")
+                && error
+                    .message
+                    .replace("Check your open orders", "Check Open Orders")
+                    .contains("Check Open Orders")
                 && !error.message.contains("re-place")
                 && !error.message.contains("INVALID_ORDER"),
             "{case}: {}",
@@ -1835,4 +2048,37 @@ fn rounded_original_quantity_does_not_gate_guarded_amend_or_put_back()
     );
     assert!(posts(&out).is_empty());
     Ok(())
+}
+
+#[test]
+fn lost_guarded_replacement_emits_once() {
+    let mut e = resting_stop();
+    amend_stop(&mut e, 125.0);
+    let cancel = requests(&mut e).pop().unwrap();
+    reply(
+        &mut e,
+        &cancel,
+        200,
+        r#"{"id":"123","status":"Cancelled","executedQuantity":"0"}"#,
+    );
+    let place = posts(&actions(&mut e)).pop().expect("the replacement");
+    e.handle(
+        1000.0,
+        Event::HttpFailed {
+            request: place.id,
+            error: "reset",
+        },
+    );
+    let out = actions(&mut e);
+    assert_eq!(
+        failure(&out).outcome,
+        Some(safe_cex_engine::Outcome::Unknown)
+    );
+    assert_eq!(
+        out.iter()
+            .filter(|a| matches!(a,
+        Action::Notice(Notice::Event(ev)) if ev.code == "order.outcome_unknown"))
+            .count(),
+        1
+    );
 }
