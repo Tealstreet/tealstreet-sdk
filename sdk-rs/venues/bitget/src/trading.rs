@@ -5481,7 +5481,7 @@ fn mint(cx: &Cx<'_, Pending>) -> Result<String, String> {
 /// How long an accepted whole-position TP/SL stands in for its unstreamed row.
 const WHOLE_ROW_WAIT_MS: f64 = 10_000.0;
 /// Bitget's rows never say whether a TP/SL is whole-position, so its client ID does.
-/// Mirrored by `mintClientOrderId` in rust.exchange.ts.
+/// Minted by `bitgetClientOrderIdRule` in clientOrderId.ts.
 const WHOLE_TAG: &str = "tsfullpos";
 pub(crate) fn is_whole_tag(client: &str) -> bool {
     client.starts_with(WHOLE_TAG)

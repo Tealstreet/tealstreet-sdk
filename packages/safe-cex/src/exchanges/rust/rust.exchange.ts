@@ -130,6 +130,7 @@ import {
 } from '../bybit/bybit.types';
 import {
   decodeWorkerOrderIds,
+  bitgetClientOrderIdRule,
   bitrueClientOrderIdRule,
   isRegularClientOrderShape,
   isStandaloneStopClientOrderShape,
@@ -218,15 +219,6 @@ const UNSYNCED_FENCE_GRACE_MS = 30_000;
 const BALANCE_INFO_SYNC_MS = 2_000;
 // ApeX and KuCoin Spot retain their existing getAccount command aliases below.
 const orderlyClientOrderIdRule = patternClientOrderIdRule('Orderly', /^(?!-)[\x00-\x09\x0b\x0c\x0e-\x7f]{1,36}$/);
-const bitgetClientOrderIdRule = patternClientOrderIdRule('Bitget', /^[.A-Z:/a-z0-9_-]{1,32}$/, {
-  // Bitget never says a resting stop covers the whole position; the engine reads it from this prefix
-  // (TEAL-1189). Auto SL's own tag overwrites it, so its stops keep a size.
-  mint: (opts) =>
-    isStopOrTakeProfit(opts.type) && opts.amount === 0
-      ? `tsfullpos${mintTsClientOrderId(25).slice(2)}`
-      : mintTsClientOrderId(32),
-  isHonorableShape: isStandaloneStopClientOrderShape,
-});
 // Coinbase stores no reduce-only flag, so the engine reads it back from this prefix (TEAL-955).
 // The engine refuses a caller ID on a close and mints its own.
 const coinbaseClientOrderIdRule = patternClientOrderIdRule('Coinbase', /^\S{1,128}$/u, {
