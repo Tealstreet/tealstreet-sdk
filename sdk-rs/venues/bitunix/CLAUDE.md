@@ -1,5 +1,10 @@
 # Bitunix agent notes
 
+When Bitunix refuses an attached TP/SL edit ("order does not support this operation"), the entry is cancelled,
+its fill read from `get_order_detail`, and only the unfilled part placed again (TEAL-1166). The cancel's answer
+cannot stand in for that read: it carries no fill, and cancelling a FILLED order also answers success (live
+2026-12-24). A detail read sent right after the cancel's answer already showed the final CANCELED row.
+
 Bitunix keeps one position TP/SL order per position, both legs under one id, and
 a placement without a leg replaces it. The REST pending list has no `type`, so
 `full_position_ids` remembers ids learned from `POSITION_TPSL` pushes, position

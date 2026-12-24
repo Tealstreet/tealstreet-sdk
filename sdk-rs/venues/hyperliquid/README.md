@@ -402,6 +402,8 @@ unprotected until it lands, and the original trigger was already accepted. It is
 re-placed as-is even when the mark has already crossed its trigger, and the venue
 fires it; it is never converted to a market close (AGT-47, Sam 2026-11-20). Only a
 closed position, newer protection or a fill since the cancel stops it.
+Its client ID is fresh but keeps the original's first eight hex digits, so an Auto SL
+stop goes back with its tag and a trader's own stop goes back without one (TEAL-1182).
 
 Rediscovering the market list (a HIP-3 catalogue retry) carries existing ticker
 rows without re-dating their marks (AGT-55), so it neither passes a stale mark nor

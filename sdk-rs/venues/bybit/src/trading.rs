@@ -1708,6 +1708,7 @@ impl BybitLinear {
                 bybit_bbo: None,
                 bybit_slippage_tolerance_ticks: None,
                 attached_stop_scope: None,
+                replaces_order_id: None,
             };
             return Ok(trading_stop_job(self.trailing_stop(cx, &opts)?));
         }
