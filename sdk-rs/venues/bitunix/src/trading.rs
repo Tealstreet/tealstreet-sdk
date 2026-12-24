@@ -59,6 +59,9 @@ fn unknown_inventory_row(
 struct Payload {
     #[serde(skip)]
     closing_side: Option<OrderSide>,
+    /// Its other leg comes from an order not proven to be the position's own.
+    #[serde(skip)]
+    copies_unproven: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     symbol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -971,27 +974,20 @@ impl BitunixFutures {
                 }
             }
             if full {
-                // Bitunix replaces the position's own TP/SL, so its other leg must be known.
-                if self
-                    .account
-                    .native
-                    .values()
-                    .any(|n| n.position_id == position_id && self.rivals_unproven(n))
-                {
-                    return Err(unproven_pair(&o.symbol));
-                }
+                let proven = self.account.native.values().any(|n| {
+                    n.full_position && n.untyped_size.is_none() && n.position_id == position_id
+                });
                 for row in cx.store.orders().iter().filter(|r| {
                     r.symbol == o.symbol && r.status == OrderStatus::Open && r.kind != o.kind
                 }) {
-                    if self
-                        .account
-                        .native
-                        .get(&row.id)
-                        // Only the position's own full leg pairs; a partial stop keeps its size.
-                        .is_some_and(|n| {
-                            !n.attached && n.full_position && n.position_id == position_id
-                        })
-                    {
+                    // Only the position's own full leg pairs; a partial stop keeps its size.
+                    if let Some(n) = self.account.native.get(&row.id).filter(|n| {
+                        !n.attached
+                            && n.full_position
+                            && n.position_id == position_id
+                            && (n.untyped_size.is_none() || !proven)
+                    }) {
+                        p.copies_unproven |= n.untyped_size.is_some();
                         if row.kind == OrderType::StopLoss {
                             p.sl_price = Some(num::format(row.price));
                             p.sl_stop_type = Some(stop(row.trigger_type));
@@ -1095,6 +1091,20 @@ impl BitunixFutures {
                     } else {
                         plan.push((path, p));
                     }
+                }
+            }
+            // A sized order's leg must not become whole; with both legs requested, none is copied.
+            for (_, p) in plan.iter().filter(|(_, p)| p.copies_unproven) {
+                let asked = |kind| {
+                    orders.iter().any(|o| {
+                        o.kind == kind
+                            && o.amount == 0.0
+                            && Some(o.side) == p.closing_side
+                            && Some(&o.symbol) == p.symbol.as_ref()
+                    })
+                };
+                if !asked(OrderType::StopLoss) || !asked(OrderType::TakeProfit) {
+                    return Err(unproven_whole(p.symbol.as_deref().unwrap_or_default()));
                 }
             }
             let mut job = Job::default();
@@ -4167,10 +4177,11 @@ fn kept_legs(store: &safe_cex_engine::Store, entry: &str) -> Vec<String> {
         .filter(|id| kept_leg_entry(store, id) == Some(entry))
         .collect()
 }
-/// Why a write that depends on which TP/SL is the position's own is refused unsent.
-fn unproven_pair(symbol: &str) -> String {
+/// Why a write that would place an unproven TP/SL's leg again is refused unsent. An edit's own
+/// push names the order's type, so moving a leg settles it.
+fn unproven_whole(symbol: &str) -> String {
     format!(
-        "Bitunix doesn’t say which of your {symbol} TP/SL orders covers the whole position, so nothing was changed. Edit one of them, or cancel both its legs, then try again."
+        "Bitunix doesn’t say whether your {symbol} TP/SL covers the whole position, so nothing was changed. Move its stop or take profit and try again, or cancel both."
     )
 }
 /// Why a cancel of `id` with no row or routable kept copy is refused unsent.

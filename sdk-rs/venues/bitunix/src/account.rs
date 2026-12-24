@@ -66,7 +66,7 @@ fn position_sizes(body: &str) -> Option<Vec<f64>> {
     let (mut held, mut opening) = (0.0, None);
     // Newest first, unless the times say otherwise.
     if let [first, .., last] = fills.as_slice()
-        && first.ctime >= last.ctime
+        && time_ms(&first.ctime) >= time_ms(&last.ctime)
     {
         fills.reverse();
     }
@@ -82,14 +82,15 @@ fn position_sizes(body: &str) -> Option<Vec<f64>> {
     Some(sizes)
 }
 /// A position holds only one position TP/SL. Of several unproven orders on one position,
-/// list the largest whole and the rest at their size, all still unproven.
+/// list the largest whole and the rest at their size, all still unproven. The list is newest
+/// first and IDs carry no time, so of equal sizes the last listed, the older, is the whole one.
 fn list_one_whole(native: &mut [(String, NativeOrder)], orders: &mut [Order]) {
     for index in 0..native.len() {
         let (id, n) = &native[index];
-        let rivalled = native.iter().any(|(_, other)| {
+        let rivalled = native.iter().enumerate().any(|(at, (_, other))| {
             n.shares_position(other)
                 && (other.untyped_size > n.untyped_size
-                    || other.untyped_size == n.untyped_size && other.raw_id > n.raw_id)
+                    || other.untyped_size == n.untyped_size && at > index)
         });
         if rivalled {
             for row in orders.iter_mut().filter(|row| row.id == *id) {

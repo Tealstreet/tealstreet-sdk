@@ -662,6 +662,20 @@ fn of_two_unproven_tpsls_on_a_position_one_is_whole_and_each_edit_names_its_orde
     }
 }
 
+/// At one size, the older order is the whole one, whatever the IDs: the list is newest first.
+#[test]
+fn of_two_unproven_tpsls_at_one_size_the_older_is_listed_whole() {
+    for (part, whole) in [("9", "1"), ("1", "9")] {
+        let two = two_unproven()
+            .replace(r#""0.4""#, r#""0.5""#)
+            .replace(r#""edited""#, &format!(r#""{part}""#))
+            .replace(r#""whole""#, &format!(r#""{whole}""#));
+        let ((e, _), _) = reloaded_with(&two, LIVE_POSITION, XRP_PAIRS, LIVE_FILLS);
+        assert_eq!(legs(&e, part).map(|leg| leg.0), [0.5, 0.5]);
+        assert_eq!(legs(&e, whole).map(|leg| leg.0), [0.0, 0.0]);
+    }
+}
+
 /// Cancelling one leg names its order too, so the other order keeps both its legs.
 #[test]
 fn one_leg_of_two_unproven_tpsls_is_removed_by_its_orders_id() {

@@ -34,19 +34,26 @@ something proves it sized:
   and its fills can both be one add behind the list.
 
 The fills prove nothing when they do not add up to the position now or the read fails (both backed
-off and retried), or when the position has over 100 of them. Bitunix ignores some filters without
-saying so; were `positionId` one of them, the fills would not add up either.
+off and retried), or when the position has over 100 of them. That `positionId`
+filters is confirmed on one account; unfiltered fills would rarely add up to the position.
 `NativeOrder.untyped_size` marks a row not yet proven either way, and it never enters
 `full_position_ids`. An edited sized TP/SL whose size the position once had stays unproven until a
 typed push.
 
 A position can list several unproven rows. At most one is its own TP/SL, so only the largest is
-listed whole. `/tpsl/position/modify_order` names no order: live on 2026-12-23, an edit meant for a
-partial TP/SL moved the trader's whole stop. So every unproven row is edited through
-`/tpsl/modify_order`, with its own ID and listed size. That changes exactly that order, its push
-then gives the type, and a whole one stays whole: triggered after an add, it closed the entire
-position. With two unproven rows on a position, a new whole TP/SL is refused NotSent, since it would
-copy a leg of one of them.
+listed whole; of equal sizes, the older, which the list gives last (both live captures were newest
+first). That is a guess: a partial TP/SL larger or older than the position's own is listed whole
+in its place until a typed push. No write relies on it.
+
+`/tpsl/position/modify_order` names no order: live on 2026-12-23, an edit meant for a partial TP/SL
+moved the trader's whole stop. So every unproven row is edited through `/tpsl/modify_order`, with
+its own ID and listed size. In the same capture that changed exactly the order named, and its push
+gave the type. A whole one placed at half the position's later size was edited that way and then
+triggered: it closed the entire position (one observation).
+
+A new whole stop or take profit placed alone would copy the other leg from an unproven order, so it
+is refused NotSent. Placing both legs together copies nothing and is sent. Moving one of the
+order's legs brings the typed push that settles it.
 
 ## TP/SL cancel confirmation (TEAL-919)
 
