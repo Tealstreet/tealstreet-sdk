@@ -14,7 +14,8 @@ Authentication.
 ## Builder-fee exemption
 
 `builderFeeExempt` comes only from the verified proxy-token claim, per building session,
-never from init fields or the fingerprint. Contract and shared-account semantics:
+never from init fields or the fingerprint. A changed policy rebuilds on attach
+and reports algo stops. The verified database revision orders conflicting policies. Contract and shared-account semantics:
 `DESIGN.md` Authentication.
 
 ## Diagnostic formatting
@@ -224,8 +225,16 @@ account all let a Delegated device that missed `mode_released` hand its key over
 (accepted by the lead as a limitation, 2026-11-28; `DELEGATED_RETENTION.md`). The caller contract is in
 `docs/plans/callers/delegated-action-frames.md` -> "Mode release and claim".
 **AGT-383 slice 1, in-place return:** an account built COSIGNED and later upgraded still
-has its browser signer, so its release does not stop or rebuild it. `return_delegated`
-runs instead, in one step under the `accounts`, holders and signer locks:
+has its browser signer. With the same builder-fee policy, it returns in place
+through `return_delegated` under the `accounts`, holders and signer locks.
+A confirmed fee change requires a rebuild. If the request requires an in-place
+return, the host refuses the transition. Otherwise the rebuild reports stopped
+algos and leaves resting orders at the venue.
+- Phase 1 accepts a gap in hosted control before the successor is ready because fee changes are rare. The fence stops new enqueues, notices reach holders, and resting orders stay at the venue.
+- Parked sessions' fee-stop claims are taken in `InitAttempt::publish` (or `release_delegated` for a Cosigned choice) before the successor is visible. Do not move the claim to stop time: a session back on the successor first, or a park expiring, would lose it. The session whose init or Cosigned choice caused the retirement is owed it when its socket closes before the report (`Registry::owe_closing_joiner_fee_stops`). `DESIGN.md` -> "Builder-fee stops owe each parked session separately".
+- A proved fee rebuild that keeps delegation retains the hosted signer. Later COSIGNED return uses the normal rebuild path because that successor has no browser signer link.
+
+On an in-place return:
 `AccountSigner::return_to_browser` (the reverse of `upgrade_proven`) reinstalls the
 original remote provider, drops the alias map, revokes the resident key and returns the
 link from server-owned to the joining socket (`SignerLink::return_to_browser`); the bar

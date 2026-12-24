@@ -369,3 +369,64 @@ async fn a_released_cosigned_resident_upgrades_in_place_only_for_its_claim() {
     assert!(!f.registry.delegated_barred("alice", &request));
     claim.close();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn proved_cosigned_attach_rebuilds_builder_fee_policy_without_releasing_delegation() {
+    let f = fixture_with_auth(true).await;
+    let mut device = Device::default();
+    let mut original = Resident::start(&f, &mut device).await;
+    let (mut delegated, _delegated_sent) = candidate(&f, "alice");
+    let request = payload(&mut delegated, Some("upgrade-for-fee"));
+    let mut done = delegated.take_verified();
+    delegated.init(request).await.unwrap();
+    let completion = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                completion = done.recv() => break completion.unwrap(),
+                Some(text) = original._sent.recv() => {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    if frame["t"] == "sign-req" {
+                        device.answer(original.session.as_mut().unwrap(), frame, Answer::Correct).await;
+                    }
+                }
+            }
+        }
+    }).await.unwrap();
+    Box::pin(delegated.verification_completed(completion))
+        .await
+        .unwrap();
+    let resident = original.account.delegated().expect("resident was upgraded");
+
+    let (mut attaching, mut sent) = candidate(&f, "alice");
+    let _policy = crate::accounts::BuilderFeeExemptSocket::mark(
+        &f.registry,
+        attaching.socket,
+        crate::auth::BuilderFeePolicy::new(true, 1),
+    );
+    let mut done = attaching.take_verified();
+    attaching.init(init(Some("fee-attach"))).await.unwrap();
+    let completion = complete(
+        &mut attaching,
+        &mut sent,
+        &mut done,
+        &mut device,
+        Answer::Correct,
+        Some("fee-attach"),
+    )
+    .await;
+    Box::pin(attaching.verification_completed(completion))
+        .await
+        .unwrap();
+    let successor = &attaching.joined["acct"].account;
+    assert!(!Arc::ptr_eq(successor, &original.account));
+    assert!(Arc::ptr_eq(&successor.delegated().unwrap(), &resident));
+    assert!(
+        f.registry
+            .matches_builder_fee_policy(successor, attaching.socket)
+    );
+    assert!(!f.registry.delegated_barred("alice", &init(None)));
+    assert_eq!(f.private_writes.load(Ordering::SeqCst), 0);
+    attaching.close();
+    delegated.close();
+}

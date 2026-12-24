@@ -1093,7 +1093,7 @@ async fn upgrade(
                 token: Some((token, verified.expires_at_ms)),
                 resume_from: query.resume,
                 resumable: query.resumable.as_deref() == Some("1"),
-                builder_fee_exempt: verified.builder_fee_exempt,
+                builder_fee_policy: verified.builder_fee_policy,
                 blofin_broker_id: verified.blofin_broker_id,
             }
         }
@@ -1103,7 +1103,7 @@ async fn upgrade(
             token: None,
             resume_from: None,
             resumable: false,
-            builder_fee_exempt: false,
+            builder_fee_policy: Default::default(),
             blofin_broker_id: None,
         },
     };

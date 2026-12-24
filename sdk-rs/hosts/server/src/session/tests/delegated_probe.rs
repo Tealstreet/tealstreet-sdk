@@ -26,6 +26,7 @@ struct Fixture {
     code: Arc<AtomicUsize>,
     private_reads: Arc<AtomicUsize>,
     orders: Arc<Mutex<Vec<Value>>>,
+    resting_order_reads: Arc<AtomicUsize>,
     private_writes: Arc<AtomicUsize>,
     gate: Arc<tokio::sync::Semaphore>,
     server: tokio::task::JoinHandle<()>,
@@ -40,11 +41,17 @@ async fn fixture() -> Fixture {
     fixture_with_auth(false).await
 }
 async fn fixture_with_auth(authenticate: bool) -> Fixture {
+    fixture_with_resting_orders(authenticate, false).await
+}
+async fn fixture_with_resting_orders(authenticate: bool, keep_orders: bool) -> Fixture {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let code = Arc::new(AtomicUsize::new(0));
     let private_reads = Arc::new(AtomicUsize::new(0));
     let orders = Arc::new(Mutex::new(Vec::new()));
+    let resting_order_reads = Arc::new(AtomicUsize::new(0));
+    let resting_reads = resting_order_reads.clone();
+    let socket_orders = orders.clone();
     let private_writes = Arc::new(AtomicUsize::new(0));
     let rejected = Arc::new(AtomicUsize::new(0));
     let gate = Arc::new(tokio::sync::Semaphore::new(1000));
@@ -52,22 +59,43 @@ async fn fixture_with_auth(authenticate: bool) -> Fixture {
     let writes = private_writes.clone();
     let proof_rejections = rejected.clone();
     let order_requests = orders.clone();
-    let app = axum::Router::new().route("/ws", axum::routing::get(|ws: axum::extract::WebSocketUpgrade| async {
-        ws.on_upgrade(|mut socket| async move {
+    let resting_order = || {
+        json!({
+            "orderId":"loopback-order","category":"linear","symbol":"BTCUSDT",
+            "orderType":"Limit","side":"Buy","positionIdx":0,"qty":"0.001","price":"59999",
+            "orderStatus":"New","cumExecQty":"0","leavesQty":"0.001"
+        })
+    };
+    let app = axum::Router::new().route("/ws", axum::routing::get(move |ws: axum::extract::WebSocketUpgrade| {
+        let orders = socket_orders.clone();
+        let reads = resting_reads.clone();
+        async move {
+        ws.on_upgrade(move |mut socket| async move {
             while let Some(Ok(frame)) = socket.recv().await {
                 if let axum::extract::ws::Message::Text(text) = frame {
                     let request: Value = serde_json::from_str(&text).unwrap();
                     let response = json!({"op":request["op"],"success":true,"ret_msg":"","conn_id":"synthetic-connection"});
                     if socket.send(axum::extract::ws::Message::Text(response.to_string().into())).await.is_err() { break; }
+                    if keep_orders && request["args"].as_array().is_some_and(|args| args.iter().any(|arg| arg == "order")) && !orders.lock().unwrap().is_empty() {
+                        reads.fetch_add(1, Ordering::SeqCst);
+                        let frame = json!({"topic":"order","data":[resting_order()]});
+                        if socket.send(axum::extract::ws::Message::Text(frame.to_string().into())).await.is_err() { break; }
+                    }
                 }
             }
         })
+        }
     })).fallback(move |method: axum::http::Method, uri: Uri, headers: HeaderMap, body: axum::body::Bytes| {
         let (codes, reads, wait) = (codes.clone(), reads.clone(), wait.clone());
         let writes = writes.clone();
         let rejected = proof_rejections.clone();
         let orders = order_requests.clone();
         async move {
+            if keep_orders && uri.path().contains("/v5/order/cancel") {
+                writes.fetch_add(1, Ordering::SeqCst);
+                orders.lock().unwrap().clear();
+                return axum::Json(json!({"retCode":0,"result":{"orderId":"loopback-order"}})).into_response();
+            }
             if uri.path().contains("/v5/order/create") {
                 writes.fetch_add(1, Ordering::SeqCst);
                 assert!(headers.contains_key("x-bapi-api-key"));
@@ -108,6 +136,12 @@ async fn fixture_with_auth(authenticate: bool) -> Fixture {
                 json!({"category":"linear","list":[{"symbol":"BTCUSDT","lastPrice":"60000","markPrice":"60000","indexPrice":"60000","bid1Price":"59999","ask1Price":"60001","fundingRate":"0.0001","nextFundingTime":"1760342400000"}]})
             } else if uri.path().contains("account/info") {
                 json!({"unifiedMarginStatus":4,"marginMode":"REGULAR_MARGIN"})
+            } else if keep_orders && uri.path().ends_with("/order/realtime") {
+                let query = uri.query().unwrap_or_default();
+                let owns_order = query.split('&').any(|part| part == "category=linear")
+                    && !query.split('&').any(|part| part.starts_with("settleCoin=") && part != "settleCoin=USDT");
+                let rows = if owns_order && !orders.lock().unwrap().is_empty() { vec![resting_order()] } else { Vec::new() };
+                json!({"category":"linear","list":rows,"nextPageCursor":""})
             } else if uri.path().contains("position/list") {
                 json!({"category":"linear","list":[{"symbol":"BTCUSDT","positionIdx":0,
                     "side":"Buy","size":"0.001","leverage":"10","avgPrice":"50000",
@@ -146,6 +180,7 @@ async fn fixture_with_auth(authenticate: bool) -> Fixture {
         code,
         private_reads,
         orders,
+        resting_order_reads,
         private_writes,
         gate,
         server,

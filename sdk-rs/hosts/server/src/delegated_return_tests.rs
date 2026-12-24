@@ -524,6 +524,172 @@ async fn a_cosigned_tab_already_on_the_resident_keeps_its_hold_through_the_switc
 
 #[tokio::test]
 async fn an_account_built_delegated_has_no_browser_signer_and_is_still_released() {
+    assert_rebuild_on_release(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn proved_delegated_release_applies_a_changed_builder_fee_policy() {
+    assert_rebuild_on_release(true).await;
+}
+
+#[tokio::test]
+async fn delegated_release_keeps_the_builder_fee_watermark_until_successor_publication() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let Upgraded { account, .. } = upgraded(&registry);
+            let key = account.registry_name();
+            *account.builder_fee_policy.lock().unwrap() = BuilderFeePolicy::new(false, 30);
+            let fingerprint = &account.fingerprint;
+            let older = registry
+                .begin_init_with_policy(
+                    "A",
+                    key,
+                    false,
+                    fingerprint,
+                    None,
+                    BuilderFeePolicy::new(false, 32),
+                )
+                .unwrap();
+            assert!(
+                registry
+                    .release_delegated(
+                        &account,
+                        9,
+                        Arc::new(|_| true),
+                        BuilderFeePolicy::new(false, 20),
+                    )
+                    .unwrap()
+            );
+            drop(older);
+            let stale = registry.begin_init_with_policy(
+                "A",
+                key,
+                false,
+                fingerprint,
+                None,
+                BuilderFeePolicy::new(true, 31),
+            );
+            assert_eq!(stale.err().as_deref(), Some(STALE_BUILDER_FEE_POLICY));
+            let newer = registry
+                .begin_init_with_policy(
+                    "A",
+                    key,
+                    false,
+                    fingerprint,
+                    None,
+                    BuilderFeePolicy::new(true, 40),
+                )
+                .unwrap();
+            drop(newer);
+            let stale = registry.begin_init_with_policy(
+                "A",
+                key,
+                false,
+                fingerprint,
+                None,
+                BuilderFeePolicy::new(false, 35),
+            );
+            assert_eq!(stale.err().as_deref(), Some(STALE_BUILDER_FEE_POLICY));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn in_place_cosigned_return_keeps_the_builder_fee_watermark_after_disposal() {
+    assert_in_place_fee_watermark(false).await;
+}
+
+#[tokio::test]
+async fn in_place_builder_fee_claim_transfers_the_release_watermark() {
+    assert_in_place_fee_watermark(true).await;
+}
+
+async fn assert_in_place_fee_watermark(claim: bool) {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let fixture = upgraded(&registry);
+            let account = &fixture.account;
+            let key = account.registry_name();
+            *account.builder_fee_policy.lock().unwrap() = BuilderFeePolicy::new(false, 30);
+            let _returning =
+                BuilderFeeExemptSocket::mark(&registry, 9, BuilderFeePolicy::new(false, 40));
+            let pending = registry
+                .begin_init_with_policy(
+                    "A",
+                    key,
+                    false,
+                    &account.fingerprint,
+                    None,
+                    BuilderFeePolicy::new(false, 45),
+                )
+                .unwrap();
+            let (returned, _) = cosigned_join(&registry, &init(true), 9).await;
+            assert!(Arc::ptr_eq(&returned.unwrap(), account));
+            drop(pending);
+            if claim {
+                let init = InitPayload {
+                    claim_delegated: Some(true),
+                    ..delegated_reinit("claim")
+                };
+                let _claiming =
+                    BuilderFeeExemptSocket::mark(&registry, 10, BuilderFeePolicy::new(false, 41));
+                let permit = registry
+                    .probe_permit("A", &init)
+                    .unwrap()
+                    .verified_fixture(10);
+                let claimed = registry
+                    .obtain_probed_join(
+                        "A",
+                        &init,
+                        10,
+                        Some(("synthetic-valid-token".into(), u64::MAX)),
+                        Arc::new(|_| true),
+                        Some(DelegatedPair::new(
+                            init.key.clone(),
+                            "synthetic-secret".into(),
+                            None,
+                        )),
+                        permit,
+                    )
+                    .await
+                    .unwrap();
+                assert!(Arc::ptr_eq(&claimed, account));
+                assert!(claimed.delegated().is_some());
+                assert!(registry.delegated_bar(&("A".into(), key.into())).is_none());
+                assert_eq!(
+                    *claimed.builder_fee_policy.lock().unwrap(),
+                    BuilderFeePolicy::new(false, 45)
+                );
+                let stale = registry.begin_init_with_policy(
+                    "A",
+                    key,
+                    false,
+                    &account.fingerprint,
+                    None,
+                    BuilderFeePolicy::new(true, 44),
+                );
+                assert_eq!(stale.err().as_deref(), Some(STALE_BUILDER_FEE_POLICY));
+                registry.dispose(account, Disposal::PageDisposed);
+                return;
+            }
+            registry.dispose(account, Disposal::PageDisposed);
+            assert_eq!(registry.account_count(), 0);
+            let stale = registry.begin_init_with_policy(
+                "A",
+                key,
+                false,
+                &account.fingerprint,
+                None,
+                BuilderFeePolicy::new(true, 44),
+            );
+            assert_eq!(stale.err().as_deref(), Some(STALE_BUILDER_FEE_POLICY));
+        })
+        .await;
+}
+
+async fn assert_rebuild_on_release(exempt: bool) {
     tokio::task::LocalSet::new()
         .run_until(async {
             let registry = tests::registry();
@@ -556,6 +722,8 @@ async fn an_account_built_delegated_has_no_browser_signer_and_is_still_released(
             let resident = account.delegated().unwrap().provider();
             let key = KeyRef("resident/signing".into());
 
+            let _fee_policy =
+                BuilderFeeExemptSocket::mark(&registry, 9, BuilderFeePolicy::new(exempt, 20));
             let (joined, _) = cosigned_join(&registry, &init(true), 9).await;
             let joined = joined.unwrap();
             assert!(
@@ -563,14 +731,23 @@ async fn an_account_built_delegated_has_no_browser_signer_and_is_still_released(
                 "the slice-2 shape is rebuilt, as before AGT-383"
             );
             assert!(joined.delegated().is_none());
+            assert_eq!(joined.builder_fee_policy.lock().unwrap().exempt, exempt);
             assert_eq!(
                 resident.can_sign(&key, Algorithm::HmacSha256),
                 Capability::Unsupported
             );
-            assert!(matches!(
-                inbox.try_recv(),
-                Ok(crate::algos::AlgoInput::Dispose { .. })
-            ));
+            let disposition = inbox.try_recv().unwrap();
+            if exempt {
+                assert!(matches!(
+                    disposition,
+                    crate::algos::AlgoInput::DisposeKeepingOrders { .. }
+                ));
+            } else {
+                assert!(matches!(
+                    disposition,
+                    crate::algos::AlgoInput::Dispose { .. }
+                ));
+            }
             registry.dispose(&joined, Disposal::PageDisposed);
         })
         .await;
@@ -998,7 +1175,7 @@ async fn a_barred_resume_carrying_claim_delegated_is_still_told_mode_released() 
                     token: Some(("synthetic-valid-token".into(), u64::MAX / 1000)),
                     resume_from: Some("phone-resume".into()),
                     resumable: true,
-                    builder_fee_exempt: false,
+                    builder_fee_policy: Default::default(),
                     blofin_broker_id: None,
                 },
                 out,
@@ -1048,7 +1225,7 @@ async fn a_delegated_resume_whose_token_expires_mid_join_releases_its_hold_and_a
                     token: Some(("synthetic-valid-token".into(), u64::MAX / 1000)),
                     resume_from: Some("phone-resume".into()),
                     resumable: true,
-                    builder_fee_exempt: false,
+                    builder_fee_policy: Default::default(),
                     blofin_broker_id: None,
                 },
                 out,
@@ -1120,7 +1297,7 @@ async fn a_refused_post_join_hold_releases_obtains_hold_and_the_stopped_account_
                     token: Some(("synthetic-valid-token".into(), u64::MAX / 1000)),
                     resume_from: None,
                     resumable: true,
-                    builder_fee_exempt: false,
+                    builder_fee_policy: Default::default(),
                     blofin_broker_id: None,
                 },
                 out,
@@ -1457,6 +1634,141 @@ async fn nothing_holds_the_resident_key_after_a_cosigned_return() {
             let joined = joined.unwrap();
             assert!(Arc::ptr_eq(&joined, &f.account), "returned in place");
             assert!(f.account.signing.hold_resident().is_none());
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+/// F1 at the Cosigned-choice site: the releasing session, resumed from the phone's park,
+/// is told through its own output, so only the laptop's park is owed the stop.
+#[tokio::test]
+async fn a_fee_release_claims_nothing_for_the_park_its_session_resumed_from() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let fixture = upgraded(&registry);
+            let account = fixture.account.clone();
+            account.hold(
+                8,
+                Live {
+                    outbox: Arc::new(|_| true),
+                    token: None,
+                },
+            );
+            registry.park("phone".into(), "A", vec![(account.clone(), 7)]);
+            registry.park("laptop".into(), "A", vec![(account.clone(), 8)]);
+            let _resumed = ResumedFromSocket::mark(&registry, 9, "phone".into());
+            assert!(
+                registry
+                    .release_delegated(
+                        &account,
+                        9,
+                        Arc::new(|_| true),
+                        BuilderFeePolicy::new(true, 40),
+                    )
+                    .unwrap()
+            );
+            let notices = registry.notices.lock().unwrap();
+            let record = notices.records.get(&account.fee_notice_key()).unwrap();
+            assert!(record.owed.contains_key("laptop"));
+            assert!(!record.owed.contains_key("phone"));
+            drop(notices);
+            drop(fixture);
+        })
+        .await;
+}
+
+/// Stop frames carrying `text` each capture received.
+fn stops(frames: &[&Arc<Mutex<Vec<String>>>], text: &str) -> usize {
+    frames
+        .iter()
+        .map(|frames| {
+            frames
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|frame| frame.contains(text))
+                .count()
+        })
+        .sum()
+}
+
+/// The retired account's fee stop, reported by its algo host once it settles.
+fn report_fee_stop(
+    account: &Account,
+    inbox: &mut mpsc::UnboundedReceiver<crate::algos::AlgoInput>,
+    text: &str,
+) {
+    assert!(
+        std::iter::from_fn(|| inbox.try_recv().ok())
+            .any(|input| matches!(input, crate::algos::AlgoInput::DisposeKeepingOrders { .. })),
+        "the fee retirement keeps resting orders"
+    );
+    account.running.test_publish_fee_stop(text.into());
+}
+
+/// The holders of `account` the fee-stop tests count: socket 8 with two labels and the
+/// acting socket 9 with one, each label on its own output.
+fn hold_two_sockets(account: &Account) -> [Arc<Mutex<Vec<String>>>; 3] {
+    let held = [capture(), capture(), capture()];
+    for ((socket, label), (outbox, _)) in [(8, "acct"), (8, "acct-copy"), (9, "acct")]
+        .into_iter()
+        .zip(&held)
+    {
+        let live = Live {
+            outbox: outbox.clone(),
+            token: None,
+        };
+        assert_eq!(
+            account.hold_requested(socket, live, label, None),
+            HoldOutcome::Held
+        );
+    }
+    held.map(|(_, frames)| frames)
+}
+
+/// The Cosigned-choice site tells each holding socket once, however many labels it holds,
+/// and the releasing socket once, though it also holds the account.
+#[tokio::test]
+async fn a_fee_release_tells_each_holding_socket_its_stop_once() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let mut fixture = upgraded(&registry);
+            let account = fixture.account.clone();
+            let [first, copy, releasing] = hold_two_sockets(&account);
+            let (outbox, joining) = capture();
+            assert!(
+                registry
+                    .release_delegated(&account, 9, outbox, BuilderFeePolicy::new(true, 40))
+                    .unwrap()
+            );
+            report_fee_stop(&account, &mut fixture.inbox, "fee-stop-probe");
+            assert_eq!(stops(&[&first, &copy], "fee-stop-probe"), 1);
+            assert_eq!(stops(&[&releasing, &joining], "fee-stop-probe"), 1);
+            assert_eq!(stops(&[&fixture.phone], "fee-stop-probe"), 1);
+        })
+        .await;
+}
+
+/// The publish site tells each holding socket once, however many labels it holds, and
+/// the joining socket once, though it resumed onto the retired account first.
+#[tokio::test]
+async fn a_fee_rebuild_tells_each_holding_socket_its_stop_once() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let mut fixture = upgraded(&registry);
+            let account = fixture.account.clone();
+            let [first, copy, resumed] = hold_two_sockets(&account);
+            let _exempt =
+                BuilderFeeExemptSocket::mark(&registry, 9, BuilderFeePolicy::new(true, 40));
+            let (joined, joining) = cosigned_join(&registry, &init(false), 9).await;
+            let joined = joined.unwrap();
+            assert!(!Arc::ptr_eq(&joined, &account), "a fee change rebuilds");
+            report_fee_stop(&account, &mut fixture.inbox, "fee-stop-probe");
+            assert_eq!(stops(&[&first, &copy], "fee-stop-probe"), 1);
+            assert_eq!(stops(&[&resumed, &joining], "fee-stop-probe"), 1);
             registry.dispose(&joined, Disposal::PageDisposed);
         })
         .await;

@@ -232,7 +232,7 @@ async fn cosigned_socket_receives_a_visible_mode_refusal_and_keeps_the_live_acco
                 token: None,
                 resume_from: None,
                 resumable: false,
-                builder_fee_exempt: false,
+                builder_fee_policy: Default::default(),
                 blofin_broker_id: None,
             };
             let mut session = crate::session::Session::new(
@@ -336,7 +336,7 @@ async fn a_public_reinit_cannot_replace_a_running_delegated_account() {
                 token: None,
                 resume_from: None,
                 resumable: false,
-                builder_fee_exempt: false,
+                builder_fee_policy: Default::default(),
                 blofin_broker_id: None,
             };
             let mut session = crate::session::Session::new(

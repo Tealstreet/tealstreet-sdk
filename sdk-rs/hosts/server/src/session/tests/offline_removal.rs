@@ -62,7 +62,7 @@ async fn connect(
         token: Some(("t".into(), u64::MAX)),
         resume_from: Some(from.into()),
         resumable: true,
-        builder_fee_exempt: false,
+        builder_fee_policy: Default::default(),
         blofin_broker_id: None,
     };
     let metrics = Arc::new(Metrics::default());

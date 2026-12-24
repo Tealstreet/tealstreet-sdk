@@ -77,7 +77,7 @@ fn connection(registry: Arc<Registry>) -> (Session, crate::out::Receiver) {
                 token: Some(("synthetic-proxy-token".into(), u64::MAX)),
                 resume_from: None,
                 resumable: false,
-                builder_fee_exempt: false,
+                builder_fee_policy: Default::default(),
                 blofin_broker_id: None,
             },
             out,
@@ -114,6 +114,14 @@ pub(super) async fn next(sent: &mut crate::out::Receiver, op: &str) -> Value {
 
 pub(super) async fn snapshot(session: &mut Session, sent: &mut crate::out::Receiver) -> Value {
     let mut loaded = session.take_loaded();
+    snapshot_with_loaded(session, sent, &mut loaded).await
+}
+
+async fn snapshot_with_loaded(
+    session: &mut Session,
+    sent: &mut crate::out::Receiver,
+    loaded: &mut mpsc::UnboundedReceiver<(String, u64)>,
+) -> Value {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             tokio::select! {
@@ -436,6 +444,84 @@ async fn delegated_e2e_bybit_declaration_off_refuses_valid_handover_without_io()
         .expect("enabled declaration admits the valid pair");
     assert!(account.delegated().is_some() && account.link.is_none());
     assert!(venue.observed.lock().unwrap().reads > 0);
+    session.close();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn delegated_hyperliquid_rebuild_changes_builder_on_next_order() {
+    let material = format!("0x{:064x}", 7);
+    let wallet = safe_cex_crypto::ethereum::private_key_address(&format!("0x{:064x}", 8)).unwrap();
+    let signer = safe_cex_crypto::ethereum::private_key_address(&material).unwrap();
+    let vector = json!({"input":{"key":signer}});
+    let venue = MockVenue::for_hyperliquid(wallet.clone(), material.clone());
+    let registry = crate::accounts::testing::e2e_registry(USER, venue.clone());
+    let (mut session, mut sent) = connection(registry.clone());
+    let mut results = session.take_verified();
+    let mut loaded = session.take_loaded();
+    let bytes = serde_json::to_vec(&json!({"key":signer,"secret":material})).unwrap();
+
+    for (index, answer) in [Some(false), Some(true), None, Some(false)]
+        .into_iter()
+        .enumerate()
+    {
+        let verified_policy = crate::accounts::BuilderFeeExemptSocket::mark(
+            &registry,
+            session.socket,
+            answer.map_or_else(Default::default, |exempt| {
+                crate::auth::BuilderFeePolicy::new(exempt, index as u64 + 1)
+            }),
+        );
+        let mut init = sealed_init_for_offer(
+            &mut session,
+            &mut sent,
+            &vector,
+            &bytes,
+            "hyperliquid",
+            "hyperliquid",
+        )
+        .await;
+        init["d"]["hyperliquidSignerAddress"] = json!(signer);
+        init["d"]["applicationId"] = json!(wallet);
+        init["d"]["hyperliquidBuilder"] = json!({"address":wallet,"feeTenthsBps":10});
+        wire(&mut session, init).await;
+        complete(&mut session, &mut results).await;
+        let account = registry
+            .held(USER, ACCOUNT, session.socket)
+            .expect("joined resident");
+        snapshot_with_loaded(&mut session, &mut sent, &mut loaded).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while account
+                .handle
+                .read(|s| s.loaded().markets && s.loaded().orders && s.loaded().positions)
+                .await
+                != Some(true)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("resident loaded before placement");
+        assert_eq!(
+            venue.observed.lock().unwrap().writes.len(),
+            index,
+            "attach must not resend orders"
+        );
+        wire(&mut session, json!({"t":"msg","d":{"op":"callMethod","accountName":ACCOUNT,"data":{
+            "requestId":format!("builder-policy-{index}"),"method":"placeOrders",
+            "args":[[{"symbol":"BTC-PERP","type":"limit","side":"buy","amount":0.001,"price":55000}]]
+        }}})).await;
+        let reply = next(&mut sent, "callMethod:done").await;
+        assert_eq!(reply["d"]["data"]["success"], true, "{reply}");
+        let observed = venue.observed.lock().unwrap();
+        assert_eq!(observed.writes.len(), index + 1);
+        assert_eq!(
+            observed.writes[index]["action"].get("builder").is_none(),
+            matches!(index, 1 | 2),
+            "the signed action must reflect the verified builder fee policy",
+        );
+        drop(verified_policy);
+    }
     session.close();
 }
 

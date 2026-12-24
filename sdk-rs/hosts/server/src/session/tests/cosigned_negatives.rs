@@ -874,3 +874,401 @@ async fn init_unverified_native_cosigned_classification_reaches_registration() {
         session.close();
     }
 }
+
+#[tokio::test]
+async fn cosigned_builder_fee_rebuild_leaves_resting_chaser_order_on_the_venue() {
+    assert_resting_chaser_survives_fee_rebuild(false, false).await;
+}
+
+#[tokio::test]
+async fn cosigned_builder_fee_cancelled_started_host_aborts_scope_and_keeps_resting_order() {
+    assert_resting_chaser_survives_fee_rebuild(true, false).await;
+}
+
+#[tokio::test]
+async fn cosigned_builder_fee_failed_successor_join_delivers_stop_notice() {
+    assert_resting_chaser_survives_fee_rebuild(false, true).await;
+}
+
+async fn start_fee_chase(f: &Fixture, old: &mut Resident, device: &mut Device) {
+    old.session.as_mut().unwrap().msg(AccountMsg {
+        op: "chaser:start".into(),
+        account_name: Some("acct".into()),
+        data: json!({"symbol":"BTCUSDT","size":0.001,"side":"buy","maxAttempts":10,"delay":0,"clientId":"fee-chase"}),
+    }).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.orders.lock().unwrap().is_empty() || old.account.running.counts().0 == 0 {
+            tokio::select! {
+                Some(text) = old._sent.recv() => {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    if frame["t"] == "sign-req" {
+                        device.answer(old.session.as_mut().unwrap(), frame, Answer::Correct).await;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+    })
+    .await
+    .expect("chaser placed its child at the venue");
+    assert_eq!(f.private_writes.load(Ordering::SeqCst), 1);
+}
+
+async fn assert_resting_chaser_survives_fee_rebuild(cancel_host: bool, fail_join: bool) {
+    let f = fixture_with_resting_orders(true, true).await;
+    let mut device = Device::default();
+    let mut old = Resident::start(&f, &mut device).await;
+    start_fee_chase(&f, &mut old, &mut device).await;
+
+    assert!(
+        !old.account
+            .running
+            .test_scope_child_dropped
+            .load(Ordering::Acquire)
+    );
+    if cancel_host {
+        old.account
+            .running
+            .test_abort_on_fee_disposal
+            .store(true, Ordering::Release);
+    }
+
+    let (mut joining, mut sent) = candidate(&f, "alice");
+    joining.test_fail_account_client = fail_join;
+    let _exempt = crate::accounts::BuilderFeeExemptSocket::mark(
+        &f.registry,
+        joining.socket,
+        crate::auth::BuilderFeePolicy::new(true, 1),
+    );
+    let mut done = joining.take_verified();
+    joining.init(init(Some("fee-rebuild"))).await.unwrap();
+    let result = complete(
+        &mut joining,
+        &mut sent,
+        &mut done,
+        &mut device,
+        Answer::Correct,
+        Some("fee-rebuild"),
+    )
+    .await;
+    Box::pin(joining.verification_completed(result))
+        .await
+        .unwrap();
+    if fail_join {
+        assert!(!joining.joined.contains_key("acct"));
+        let notice = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let frame: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
+                if frame["d"]["data"][1]["algo"]["kind"] == "chase" {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .expect("failed successor still receives the rendered stop notice");
+        assert_eq!(notice["d"]["instanceId"], "fee-rebuild");
+        assert_eq!(notice["d"]["accountName"], "acct");
+        assert!(
+            notice["d"]["data"][0]
+                .as_str()
+                .unwrap()
+                .contains("builder fee policy changed")
+        );
+        assert_eq!(f.private_writes.load(Ordering::SeqCst), 1);
+        joining.close();
+        return;
+    }
+    let successor = joining.joined["acct"].account.clone();
+    assert!(!Arc::ptr_eq(&successor, &old.account));
+    assert!(successor.delegated().is_none());
+    let mut stopped = false;
+    let mut open = false;
+    let loaded = tokio::time::timeout(ADMITTED_ACCOUNT_LOAD_TIMEOUT, async {
+        loop {
+            stopped = old.account.handle.read(|_| ()).await.is_none();
+            open = successor
+                .handle
+                .read(|store| {
+                    store.orders().iter().any(|order| {
+                        order.id == "loopback-order"
+                            && order.status == safe_cex_engine::model::OrderStatus::Open
+                    })
+                })
+                .await
+                == Some(true);
+            if stopped
+                && open
+                && old
+                    .account
+                    .running
+                    .test_scope_child_dropped
+                    .load(Ordering::Acquire)
+            {
+                break;
+            }
+            tokio::select! {
+                Some(text) = old._sent.recv() => {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    if frame["t"] == "sign-req" {
+                        device.answer(old.session.as_mut().unwrap(), frame, Answer::Correct).await;
+                    }
+                }
+                Some(text) = sent.recv() => {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    if frame["t"] == "sign-req" {
+                        device.answer(&mut joining, frame, Answer::Correct).await;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(
+        loaded.is_ok(),
+        "retired actor stopped: {stopped}; successor sees open child: {open}; writes: {}; open-order reads: {}",
+        f.private_writes.load(Ordering::SeqCst),
+        f.resting_order_reads.load(Ordering::SeqCst)
+    );
+    assert_eq!(
+        f.private_writes.load(Ordering::SeqCst),
+        1,
+        "no cancel or replacement reached the venue"
+    );
+    assert!(
+        old.account
+            .running
+            .test_fee_stop_observed_command_fence
+            .load(Ordering::Acquire),
+        "algo command admission was already closed when stop output was delivered"
+    );
+    joining.close();
+}
+
+/// Joins `acct` as a fresh COSIGNED session; `resume_from` names the session it resumes.
+async fn join_fee_session(
+    f: &Fixture,
+    device: &mut Device,
+    resume_from: Option<&str>,
+    exempt: Option<bool>,
+) -> (
+    Session,
+    crate::out::Receiver,
+    Option<crate::accounts::BuilderFeeExemptSocket>,
+) {
+    let (mut session, mut sent) = candidate(f, "alice");
+    let policy = exempt.map(|exempt| {
+        crate::accounts::BuilderFeeExemptSocket::mark(
+            &f.registry,
+            session.socket,
+            crate::auth::BuilderFeePolicy::new(exempt, 1),
+        )
+    });
+    if let Some(from) = resume_from {
+        session.identity.resume_from = Some(from.to_owned());
+        session.identity.resumable = true;
+        session.open().await;
+        while sent.try_recv().is_ok() {}
+    }
+    let mut done = session.take_verified();
+    session.init(init(Some("fee-owner"))).await.unwrap();
+    // A resumed park attaches its account again without a new proof.
+    if session.joined.contains_key("acct") {
+        return (session, sent, policy);
+    }
+    let result = complete(
+        &mut session,
+        &mut sent,
+        &mut done,
+        device,
+        Answer::Correct,
+        Some("fee-owner"),
+    )
+    .await;
+    Box::pin(session.verification_completed(result))
+        .await
+        .unwrap();
+    assert!(session.joined.contains_key("acct"));
+    (session, sent, policy)
+}
+
+/// Builder-fee stop notices this session receives within `wait`, answering its signatures.
+async fn chase_stops(
+    session: &mut Session,
+    sent: &mut crate::out::Receiver,
+    device: &mut Device,
+    wait: Duration,
+) -> usize {
+    let mut stops = 0;
+    let _ = tokio::time::timeout(wait, async {
+        while let Some(text) = sent.recv().await {
+            let frame: Value = serde_json::from_str(&text).unwrap();
+            if frame["t"] == "sign-req" {
+                device.answer(session, frame, Answer::Correct).await;
+            } else if text.contains("builder fee policy changed") {
+                stops += 1;
+            }
+        }
+    })
+    .await;
+    stops
+}
+
+#[tokio::test]
+async fn cosigned_builder_fee_rebuild_tells_the_parked_owner_its_chase_stop_once() {
+    let f = fixture_with_resting_orders(true, true).await;
+    let mut device = Device::default();
+    let mut old = Resident::start(&f, &mut device).await;
+    start_fee_chase(&f, &mut old, &mut device).await;
+    let mut parked = old.session.take().unwrap();
+    parked.identity.resumable = true;
+    let owner = parked.resume_id.clone();
+    parked.close();
+
+    let (mut rebuilt, mut rebuilt_sent, _exempt) =
+        join_fee_session(&f, &mut device, None, Some(true)).await;
+    assert!(!Arc::ptr_eq(&rebuilt.joined["acct"].account, &old.account));
+    tokio::time::timeout(ADMITTED_ACCOUNT_LOAD_TIMEOUT, async {
+        while old.account.handle.read(|_| ()).await.is_some() {
+            tokio::select! {
+                Some(text) = rebuilt_sent.recv() => {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    if frame["t"] == "sign-req" {
+                        device.answer(&mut rebuilt, frame, Answer::Correct).await;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+    })
+    .await
+    .expect("the retired account stopped");
+
+    // The parked owner returns on another socket and is told once; resuming it
+    // again, or another page load, is not told again.
+    let (mut back, mut back_sent, _) = join_fee_session(&f, &mut device, Some(&owner), None).await;
+    assert_eq!(
+        chase_stops(
+            &mut back,
+            &mut back_sent,
+            &mut device,
+            Duration::from_millis(500)
+        )
+        .await,
+        1
+    );
+    let next = back.resume_id.clone();
+    back.close();
+    for from in [Some(owner.as_str()), Some(next.as_str()), None] {
+        let (mut again, mut again_sent, _) = join_fee_session(&f, &mut device, from, None).await;
+        assert_eq!(
+            chase_stops(
+                &mut again,
+                &mut again_sent,
+                &mut device,
+                Duration::from_millis(200)
+            )
+            .await,
+            0,
+            "{from:?}"
+        );
+        again.close();
+    }
+    assert_eq!(f.private_writes.load(Ordering::SeqCst), 1);
+    rebuilt.close();
+}
+
+#[tokio::test]
+async fn cosigned_builder_fee_rebuild_by_the_parked_owner_itself_tells_it_once() {
+    let f = fixture_with_resting_orders(true, true).await;
+    let mut device = Device::default();
+    let mut old = Resident::start(&f, &mut device).await;
+    start_fee_chase(&f, &mut old, &mut device).await;
+    let mut parked = old.session.take().unwrap();
+    parked.identity.resumable = true;
+    let owner = parked.resume_id.clone();
+    parked.close();
+
+    // One device: the session that parked comes back with the changed policy and
+    // its own init retires the account. The joining output tells it; its park owes nothing.
+    let (mut rebuilt, mut sent, _exempt) =
+        join_fee_session(&f, &mut device, Some(&owner), Some(true)).await;
+    assert!(!Arc::ptr_eq(&rebuilt.joined["acct"].account, &old.account));
+    assert_eq!(
+        chase_stops(
+            &mut rebuilt,
+            &mut sent,
+            &mut device,
+            Duration::from_millis(500)
+        )
+        .await,
+        1
+    );
+    let next = rebuilt.resume_id.clone();
+    rebuilt.close();
+    for from in [owner.as_str(), next.as_str()] {
+        let (mut again, mut again_sent, _) =
+            join_fee_session(&f, &mut device, Some(from), Some(true)).await;
+        assert_eq!(
+            chase_stops(
+                &mut again,
+                &mut again_sent,
+                &mut device,
+                Duration::from_millis(200)
+            )
+            .await,
+            0,
+            "{from}"
+        );
+        again.close();
+    }
+}
+
+#[tokio::test]
+async fn a_write_queued_on_a_fee_retired_engine_never_reaches_the_venue() {
+    let f = fixture_with_resting_orders(true, true).await;
+    let mut device = Device::default();
+    let mut old = Resident::start(&f, &mut device).await;
+    let client = old.session.as_ref().unwrap().joined["acct"].client.id;
+    let order =
+        json!({"symbol":"BTCUSDT","side":"buy","type":"limit","amount":0.001,"price":50000});
+    let queue = |account: &Account, command: u64| {
+        let input = json!({"op":"placeOrders","orders":[order.clone()],"command":command});
+        assert!(matches!(
+            account.handle.input(client, &input.to_string()),
+            Ok(true)
+        ));
+    };
+    let drive = async |old: &mut Resident, device: &mut Device, until: &dyn Fn() -> bool| {
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while !until() {
+                tokio::select! {
+                    Some(text) = old._sent.recv() => {
+                        let frame: Value = serde_json::from_str(&text).unwrap();
+                        if frame["t"] == "sign-req" {
+                            device.answer(old.session.as_mut().unwrap(), frame, Answer::Correct).await;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+                }
+            }
+        })
+        .await;
+    };
+
+    // Control: a write queued on the live engine reaches the venue.
+    let before = f.private_writes.load(Ordering::SeqCst);
+    queue(&old.account, 1_000_000);
+    let writes = f.private_writes.clone();
+    drive(&mut old, &mut device, &|| {
+        writes.load(Ordering::SeqCst) > before
+    })
+    .await;
+    assert_eq!(f.private_writes.load(Ordering::SeqCst), before + 1);
+
+    // Queued just before a fee rebuild fenced it: the retired engine sends nothing.
+    old.account.running.fence_algo_commands();
+    queue(&old.account, 1_000_001);
+    drive(&mut old, &mut device, &|| false).await;
+    assert_eq!(f.private_writes.load(Ordering::SeqCst), before + 1);
+}

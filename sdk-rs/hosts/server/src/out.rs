@@ -168,6 +168,43 @@ impl Receiver {
     }
 }
 
+/// Stop notices can arrive before the joining account owns its new output.
+#[derive(Default)]
+pub(crate) struct JoinStopOut(Arc<Mutex<JoinStopState>>);
+
+#[derive(Default)]
+struct JoinStopState {
+    pending: Vec<String>,
+    out: Option<Out>,
+}
+
+impl JoinStopOut {
+    pub(crate) fn outbox(&self) -> safe_cex_remote_signer::Outbox {
+        let state = self.0.clone();
+        Arc::new(move |frame| {
+            let mut state = state.lock().unwrap();
+            if let Some(out) = &state.out {
+                return out.send(frame);
+            }
+            state.pending.push(frame);
+            true
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_buffered_frames(&self) -> bool {
+        !self.0.lock().unwrap().pending.is_empty()
+    }
+
+    pub(crate) fn bind(&self, out: &Out) {
+        let mut state = self.0.lock().unwrap();
+        for frame in state.pending.drain(..) {
+            out.send(frame);
+        }
+        state.out = Some(out.clone());
+    }
+}
+
 impl Out {
     pub(crate) fn isolated(&self) -> (Self, OutputLifetime) {
         let captured = Arc::new(());
@@ -471,6 +508,22 @@ impl Out {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builder_fee_stop_notices_use_the_new_account_generation() {
+        let (out, mut rx, _) = Out::channel(8);
+        let original = out.account("acct");
+        let pending = JoinStopOut::default();
+        let notices = pending.outbox();
+        assert!(notices("stopped before join".into()));
+        out.retire_account("acct");
+        assert!(!original.send("retired".into()));
+        let successor = out.account("acct");
+        pending.bind(&successor);
+        assert!(notices("stopped after join".into()));
+        assert_eq!(rx.try_recv().as_deref(), Ok("stopped before join"));
+        assert_eq!(rx.try_recv().as_deref(), Ok("stopped after join"));
+    }
 
     #[test]
     fn only_a_pong_echoing_a_ping_written_after_a_frame_proves_it() {
