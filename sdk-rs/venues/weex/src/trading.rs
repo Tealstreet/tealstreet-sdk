@@ -1518,6 +1518,11 @@ impl WeexFutures {
                     },
                 );
             }
+            // An unclear answer the engine seals itself must still name what stayed.
+            if !job.stayed.is_empty() {
+                let words = format!("{} {UNKNOWN_OUTCOME_TEXT}", job.stayed.join_with(" "));
+                let _ = cx.present_plan_failure(&plan, words);
+            }
             let pending = Pending {
                 task: Task::Trade(Request {
                     command,

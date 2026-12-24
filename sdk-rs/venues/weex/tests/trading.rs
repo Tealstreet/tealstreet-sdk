@@ -991,16 +991,30 @@ fn every_refused_cancel_is_named_and_an_unclear_one_still_stops() {
     }
     assert_eq!(e.store().order("88").unwrap().status, OrderStatus::Canceled);
 
-    let (mut e, next) = start();
-    let actions = response(&mut e, &next, json!({"orderId":"9"}));
-    assert!(writes(&actions).is_empty());
-    let error = failure(&actions);
-    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
-    assert!(
-        error.message.contains("Order 66 wasn’t cancelled"),
-        "{}",
-        error.message
-    );
+    for (status, body) in [(200, r#"{"orderId":"9"}"#), (502, "Bad Gateway")] {
+        let (mut e, next) = start();
+        e.handle(
+            1001.0,
+            Event::HttpResponse {
+                request: next.id,
+                response: Response {
+                    status,
+                    headers: "",
+                    body,
+                },
+            },
+        );
+        let actions = e.drain_actions().collect::<Vec<_>>();
+        assert!(writes(&actions).is_empty());
+        let error = failure(&actions);
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+        assert!(
+            error.message.contains("Order 66 wasn’t cancelled")
+                && error.message.contains("Check your open orders"),
+            "{status}: {}",
+            error.message
+        );
+    }
 }
 #[test]
 fn an_unclear_reply_to_cancelling_an_entry_and_its_legs_is_unknown_and_never_resent() {
