@@ -41,6 +41,15 @@ const sizeOf = (rows: readonly Row[], { symbol, side }: SentClose): number =>
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+/** The store as the engine has it now. It throws while an account loads, which proves nothing. */
+const syncStore = (exchange: Pick<ExchangeLike, 'syncAccountState'>) => {
+  try {
+    exchange.syncAccountState?.();
+  } catch {
+    // Left as it is: only a complete list counts.
+  }
+};
+
 /**
  * A complete current position list, or undefined: a resync empties the store without anything closing. As nuke's
  * `closeUntilFlat`, that is a read issued now, or the engine's own proof where the venue has no such read.
@@ -81,6 +90,7 @@ export const confirmClosed = async (
   const proven = new Map<SentClose, number>();
   let left = closes;
   while (left.length > 0) {
+    syncStore(exchange);
     const last = Date.now() - started >= CONFIRM_TIMEOUT_MS;
     // Until the store shows them gone, a read could only repeat that they are open.
     const looksClosed = left.every((close) => stored(close) === 0);
@@ -98,12 +108,15 @@ export const confirmClosed = async (
 
   const open = left.map((close) => {
     const name = `${close.symbol} ${close.side}`;
-    const size = proven.get(close) ?? (stored(close) || undefined);
-    if (size === undefined) return `We couldn’t confirm that your ${name} closed. It may still be open.`;
     const step = exchange.store?.markets?.find((m) => m.symbol === close.symbol)?.precision?.amount ?? 0;
     // What is left can be smaller than one step: never call it 0.
     const text = (amount: number) =>
       Number(formatAmount(amount, step)) > 0 ? formatAmount(amount, step) : `${amount}`;
+    const size = proven.get(close);
+    if (size === undefined) {
+      const shown = stored(close);
+      return `The close for ${name} was placed, but isn’t confirmed yet. ${shown > 0 ? text(shown) : 'It'} may still be open.`;
+    }
     if (size < close.before)
       return `Your ${name} is only partly closed: ${text(size)} of ${text(close.before)} is still open.`;
     return `The close for ${name} was accepted, but we haven’t seen it fill. ${text(size)} may still be open.`;

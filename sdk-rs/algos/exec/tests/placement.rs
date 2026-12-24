@@ -249,15 +249,21 @@ fn reduce_only_clamp_subtracts_resting_orders_and_preserves_other_venues() {
 fn a_full_market_close_is_not_cut_by_resting_orders_where_measured() {
     let mut p = port();
     p.store["orders"] = json!([{"symbol":"BTCUSDT","side":"sell","type":"limit","status":"open","amount":0.004,"price":49000,"reduceOnly":true}]);
-    for (venue, mode, command, amount) in [
-        ("bitget", "hedged", "close", 0.01),
-        ("bitgetusdc", "hedged", "close", 0.01),
-        ("bitunix", "hedged", "close", 0.01),
-        ("bitunix", "hedged", "close 80%", 0.004),
-        ("bitunix", "oneway", "close", 0.006),
-        ("weex", "hedged", "close", 0.006),
+    let (unified, classic, absent) = (json!(true), json!(false), Value::Null);
+    for (venue, account, mode, command, amount) in [
+        ("bitget", &unified, "hedged", "close", 0.01),
+        ("bitgetusdc", &unified, "hedged", "close", 0.01),
+        ("bitget", &unified, "hedged", "close 80%", 0.004),
+        ("bitget", &unified, "oneway", "close", 0.006),
+        ("bitget", &classic, "hedged", "close", 0.006),
+        ("bitget", &absent, "hedged", "close", 0.006),
+        ("bitunix", &classic, "hedged", "close", 0.01),
+        ("bitunix", &classic, "hedged", "close 80%", 0.004),
+        ("bitunix", &classic, "oneway", "close", 0.006),
+        ("weex", &unified, "hedged", "close", 0.006),
     ] {
         p.store["venue"] = json!(venue);
+        p.store["unifiedAccount"] = account.clone();
         p.store["positions"] =
             json!([{"symbol":"BTCUSDT","side":"long","contracts":0.01,"positionMode":mode}]);
         p.calls.clear();

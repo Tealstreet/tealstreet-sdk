@@ -763,12 +763,14 @@ semantics; the outer executor cannot recover metadata it has discarded.
 A full `close` succeeds only when the position is proven gone (`order/confirmClosed.ts`,
 TEAL-1174): acceptance is not a close, and neither is a row missing from the store, which a
 resync also empties. The proof is nuke's: `readPositions` where the venue has it, else the
-store with `loaded.positionsComplete`. It waits 5 s, up to 10 s for a
+store with `loaded.positionsComplete`, synchronized before each look, where a row held when the
+close was sent has since left. It waits 5 s, up to 10 s for a
 read still out (Bitget holds one for up to 5 s after a fill), then fails naming what is still
 open or could not be confirmed, always `unknown`: an accepted close never reads as having had
 no effect. Derive never sets `positionsComplete`, so its full closes end unconfirmed.
 A close of several positions also fails when any leg was refused, `notSent` only when nothing
-was accepted or in doubt. Hosted `close` does none of this yet (TEAL-1180).
+was accepted or in doubt. This is the CLI on the user's own
+machine only: the typed `close` that runs in Rust (web terminal, hosted) does none of it yet (TEAL-1180).
 Every `prepareCliOrder` caller passes `cutNotice`, so a reduced order is always printed.
 Swarm returns `errorDetails` for all its orders (`order/swarmOutcome.ts`, TEAL-1082),
 the twin of `swarm::settle` in `sdk-rs/algos/exec/src/swarm.rs`: `notSent` only when

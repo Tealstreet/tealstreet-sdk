@@ -189,7 +189,10 @@ export class CloseCommand extends TradingBaseCommand {
     }
     if (stillOpen) throw stillOpen;
 
-    this.printSuccess(ctx, sizeArg ? 'Partial close placed' : 'Positions closed');
+    this.printSuccess(
+      ctx,
+      !sizeArg || (placed > 0 && fullCloses.length === placed) ? 'Positions closed' : 'Partial close placed',
+    );
     return this.success();
   }
 
@@ -318,7 +321,9 @@ export class CloseCommand extends TradingBaseCommand {
     const label = head === 'longs' ? 'long' : head === 'shorts' ? 'short' : 'open';
     this.printSuccess(
       ctx,
-      sizeArg ? `Partial close placed on ${placed} ${label} position(s)` : `Closing ${placed} ${label} position(s)`,
+      fullCloses.length === placed
+        ? `Closed ${placed} ${label} position(s)`
+        : `Partial close placed on ${placed} ${label} position(s)`,
     );
     return this.success();
   }

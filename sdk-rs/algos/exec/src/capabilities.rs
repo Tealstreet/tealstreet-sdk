@@ -53,8 +53,13 @@ pub(crate) fn trailing(venue: &str) -> bool {
     )
 }
 /// Measured live in hedge mode: a full-size market close fills whatever is resting.
-pub(crate) fn full_close_ignores_resting(venue: &str) -> bool {
-    matches!(venue, "bitget" | "bitgetusdc" | "bitunix")
+/// Bitget only on a known unified account; Classic is unmeasured.
+pub(crate) fn full_close_ignores_resting(venue: &str, unified_account: bool) -> bool {
+    match venue {
+        "bitget" | "bitgetusdc" => unified_account,
+        "bitunix" => true,
+        _ => false,
+    }
 }
 pub(crate) fn clamp(venue: &str) -> bool {
     matches!(

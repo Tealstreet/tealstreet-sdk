@@ -198,10 +198,14 @@ Source: `TrailCommand.ts`.
 | `close 50%` / `close $100` | Partial close of focused             |
 | `close longs 50%`          | Partial close of every long globally |
 
-A full close reports success only once the exchange shows the position is gone. If
-part of it is still open, or that can't be confirmed, the command fails and says
-so. When your resting close orders reduce the size of a close, the command prints
-the reduced size.
+In the CLI on your own computer, a full close (`close 100%` included) reports
+success only once the exchange shows the position is gone. If part of it is still
+open, or that isn't confirmed yet, the command fails and says so. When your
+resting close orders reduce the size of a close, the command prints the reduced
+size.
+
+In the web terminal, `close` reports success when the exchange accepts the order.
+Check your positions to see that it filled.
 
 Global variants (`longs`, `shorts`, `all`, `allpos`) honor the
 [whitelist](./safety.md#whitelist). Source: `CloseCommand.ts`.

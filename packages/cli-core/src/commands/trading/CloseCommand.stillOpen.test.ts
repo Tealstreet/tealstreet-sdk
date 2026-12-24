@@ -48,6 +48,8 @@ const fixture = ({
   read = undefined as undefined | ((open: ReturnType<typeof long>[]) => unknown),
   /** The store loses its rows and its proof when the close is sent, as in a resync. */
   resync = false,
+  /** The store learns of a fill only when the command synchronizes it. */
+  lag = false,
 } = {}) => {
   const store = {
     markets: ['XLMUSDT', 'ADAUSDT'].map(market),
@@ -64,7 +66,7 @@ const fixture = ({
       open = open
         .map((p) => (p.symbol === order.symbol ? { ...p, contracts: p.contracts - fill(order.amount) } : p))
         .filter((p) => p.contracts > 0);
-      if (!resync) store.positions = open;
+      if (!resync && !lag) store.positions = open;
     }, 50);
     return [`${order.symbol}-id`];
   });
@@ -74,6 +76,9 @@ const fixture = ({
     bitgetAccountMode: mode,
     store,
     placeOrder,
+    syncAccountState: () => {
+      if (lag) store.positions = open;
+    },
     ...(read && { capabilities: { freshPositions: true }, readPositions }),
     emitter: { on: vi.fn(), off: vi.fn(), emit: vi.fn() },
   } as unknown as ExchangeLike;
@@ -109,12 +114,34 @@ describe('close claims success only when the position is gone', () => {
     expect(result.success).toBe(true);
   });
 
+  it.each([
+    ['close 100%', 'Positions closed'],
+    ['close 200%', 'Positions closed'],
+    ['close all 100%', 'Closed 1 open position(s)'],
+    ['close 70%', 'Partial close placed'],
+    ['close all 70%', 'Partial close placed on 1 open position(s)'],
+  ])('%s says "%s"', async (command, said) => {
+    const { result, printed } = await fixture().run(command);
+    expect(result.success).toBe(true);
+    expect(printed).toBe(said);
+  });
+
+  it('close 100% never says closed or partial while it is unconfirmed', async () => {
+    const { result, printed } = await fixture({ fill: () => 0, resync: true }).run('close 100%');
+    expect(result.success).toBe(false);
+    expect(printed).not.toMatch(/Positions closed|Partial close placed/);
+  });
+
+  it('synchronizes a store that lags before deciding from it', async () => {
+    expect((await fixture({ lag: true }).run('close')).result.success).toBe(true);
+  });
+
   it.each(['close', 'close all'])('%s fails, naming what is open, when a hold cuts the order', async (command) => {
     const { run, placeOrder } = fixture({ orders: [limit(50)], mode: 'classic' });
     const { result, printed } = await run(command);
     expect(placeOrder).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ amount: 50 }));
     expect(printed).toContain('Reduced from 100 to 50: 50 of your XLMUSDT position is reserved by 1 open close order');
-    expect(printed).not.toMatch(/Positions closed|Closing 1/);
+    expect(printed).not.toMatch(/Positions closed|Closed 1/);
     expect(result).toMatchObject({
       success: false,
       error: expect.stringContaining('only partly closed: 50 of 100 is still open'),
@@ -144,7 +171,9 @@ describe('close claims success only when the position is gone', () => {
   const answer = (open: unknown[]) => ({ skipped: [], open });
   const unconfirmed = {
     success: false,
-    error: expect.stringContaining('couldn’t confirm that your XLMUSDT long closed. It may still be open.'),
+    error: expect.stringContaining(
+      'The close for XLMUSDT long was placed, but isn’t confirmed yet. It may still be open.',
+    ),
     errorDetails: { outcome: 'unknown', partialOrderIds: ['XLMUSDT-id'] },
   };
 

@@ -183,9 +183,7 @@ describe('CloseCommand', () => {
     });
 
     it('returns error when both long and short are specified', async () => {
-      const exchange = createMockExchange([
-        { symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 1 },
-      ]);
+      const exchange = createMockExchange([{ symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 1 }]);
       const ctx = createMockContext(['close', 'long', 'short'], exchange);
       const result = await command.execute(ctx);
 
@@ -195,12 +193,16 @@ describe('CloseCommand', () => {
   });
 
   it('refuses a full close when native sizing is unknown', async () => {
-    const exchange = createMockExchange([{ symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 2, extra: { contractsNative: 1 } } as never]);
+    const exchange = createMockExchange([
+      { symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 2, extra: { contractsNative: 1 } } as never,
+    ]);
     await expect(command.execute(createMockContext(['close'], exchange))).rejects.toThrow(/unknown/i);
     expect(exchange.placeOrder).not.toHaveBeenCalled();
   });
   it('refuses a position-percentage close when native sizing is unknown', async () => {
-    const exchange = createMockExchange([{ symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 2, extra: { contractsNative: 1 } } as never]);
+    const exchange = createMockExchange([
+      { symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 2, extra: { contractsNative: 1 } } as never,
+    ]);
     const result = await command.execute(createMockContext(['close', '50%'], exchange));
     expect(result.success).toBe(false);
     expect(result.error).toMatch(/unknown/i);
@@ -209,9 +211,7 @@ describe('CloseCommand', () => {
 
   describe('closing positions', () => {
     it('closes long position with sell order', async () => {
-      const exchange = createMockExchange([
-        { symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 0.5 },
-      ]);
+      const exchange = createMockExchange([{ symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 0.5 }]);
       const ctx = createMockContext(['close'], exchange, 'BTCUSDT');
       const result = await command.execute(ctx);
 
@@ -229,9 +229,7 @@ describe('CloseCommand', () => {
     });
 
     it('closes short position with buy order', async () => {
-      const exchange = createMockExchange([
-        { symbol: 'BTCUSDT', side: PositionSide.Short, contracts: -0.5 },
-      ]);
+      const exchange = createMockExchange([{ symbol: 'BTCUSDT', side: PositionSide.Short, contracts: -0.5 }]);
       const ctx = createMockContext(['close'], exchange, 'BTCUSDT');
       const result = await command.execute(ctx);
 
@@ -333,9 +331,7 @@ describe('CloseCommand', () => {
     });
 
     it('does nothing when no matching positions', async () => {
-      const exchange = createMockExchange([
-        { symbol: 'ETHUSDT', side: PositionSide.Long, contracts: 1.0 },
-      ]);
+      const exchange = createMockExchange([{ symbol: 'ETHUSDT', side: PositionSide.Long, contracts: 1.0 }]);
       const ctx = createMockContext(['close'], exchange, 'BTCUSDT');
       const result = await command.execute(ctx);
 
@@ -344,9 +340,7 @@ describe('CloseCommand', () => {
     });
 
     it('skips positions with zero contracts', async () => {
-      const exchange = createMockExchange([
-        { symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 0 },
-      ]);
+      const exchange = createMockExchange([{ symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 0 }]);
       const ctx = createMockContext(['close'], exchange, 'BTCUSDT');
       const result = await command.execute(ctx);
 
@@ -357,9 +351,7 @@ describe('CloseCommand', () => {
 
   describe('partial close (Phase 3)', () => {
     it('closes the given USD notional', async () => {
-      const exchange = createMockExchange([
-        { symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 1 },
-      ]);
+      const exchange = createMockExchange([{ symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 1 }]);
       await command.execute(createMockContext(['close', '$1000'], exchange, 'BTCUSDT'));
       const order = (exchange.placeOrder as ReturnType<typeof vi.fn>).mock.calls[0][0];
       expect(order.reduceOnly).toBe(true);
@@ -370,18 +362,14 @@ describe('CloseCommand', () => {
     });
 
     it('accepts the suffix USD form too', async () => {
-      const exchange = createMockExchange([
-        { symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 1 },
-      ]);
+      const exchange = createMockExchange([{ symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 1 }]);
       await command.execute(createMockContext(['close', '1000$'], exchange, 'BTCUSDT'));
       const order = (exchange.placeOrder as ReturnType<typeof vi.fn>).mock.calls[0][0];
       expect(order.amount).toBeCloseTo(0.02);
     });
 
     it('closes the given percent of position', async () => {
-      const exchange = createMockExchange([
-        { symbol: 'BTCUSDT', side: PositionSide.Short, contracts: 0.6 },
-      ]);
+      const exchange = createMockExchange([{ symbol: 'BTCUSDT', side: PositionSide.Short, contracts: 0.6 }]);
       await command.execute(createMockContext(['close', '50%'], exchange, 'BTCUSDT'));
       const order = (exchange.placeOrder as ReturnType<typeof vi.fn>).mock.calls[0][0];
       expect(order.side).toBe(OrderSide.Buy); // Short → Buy
@@ -389,9 +377,7 @@ describe('CloseCommand', () => {
     });
 
     it('caps at the position size — 200% does not flip', async () => {
-      const exchange = createMockExchange([
-        { symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 1 },
-      ]);
+      const exchange = createMockExchange([{ symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 1 }]);
       await command.execute(createMockContext(['close', '200%'], exchange, 'BTCUSDT'));
       const order = (exchange.placeOrder as ReturnType<typeof vi.fn>).mock.calls[0][0];
       expect(order.amount).toBe(1);
@@ -412,9 +398,7 @@ describe('CloseCommand', () => {
       // market and not a size token, it falls through to the default
       // (full close) on focused symbol. The behavior we care about is
       // that we do NOT silently treat 100 as USD or coins.
-      const exchange = createMockExchange([
-        { symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 1 },
-      ]);
+      const exchange = createMockExchange([{ symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 1 }]);
       const result = await command.execute(createMockContext(['close', '100'], exchange));
       expect(result.success).toBe(false);
       expect(result.error).toMatch(/unknown argument/i);
@@ -425,17 +409,12 @@ describe('CloseCommand', () => {
       // The validateSymbols fix locks in: '1000$' is never absorbed
       // as a symbol, even when an exchange has a market whose base
       // prefix-matches '1000'.
-      const exchange = createMockExchange([
-        { symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 1 },
-      ]);
+      const exchange = createMockExchange([{ symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 1 }]);
       exchange.store!.markets = [
         ...exchange.store!.markets!,
         { symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
       ];
-      exchange.store!.tickers = [
-        ...exchange.store!.tickers!,
-        { symbol: '1000USDT', last: 0.5 } as never,
-      ];
+      exchange.store!.tickers = [...exchange.store!.tickers!, { symbol: '1000USDT', last: 0.5 } as never];
       await command.execute(createMockContext(['close', '1000$'], exchange, 'BTCUSDT'));
       const order = (exchange.placeOrder as ReturnType<typeof vi.fn>).mock.calls[0][0];
       expect(order.symbol).toBe('BTCUSDT');
@@ -465,9 +444,7 @@ describe('CloseCommand', () => {
       expect(calls.every((o) => o.side === OrderSide.Sell)).toBe(true);
       expect(calls.every((o) => o.reduceOnly === true)).toBe(true);
       expect(calls.map((o) => o.symbol).sort()).toEqual(['BTCUSDT', 'ETHUSDT']);
-      expect(ctx.adapter.printSuccess).toHaveBeenCalledWith(
-        'Closing 2 long position(s)',
-      );
+      expect(ctx.adapter.printSuccess).toHaveBeenCalledWith('Closed 2 long position(s)');
     });
 
     it('"close shorts" closes every short position with reduce-only buys', async () => {
@@ -489,9 +466,7 @@ describe('CloseCommand', () => {
         expect(r.success).toBe(true);
         const calls = (exchange.placeOrder as ReturnType<typeof vi.fn>).mock.calls;
         expect(calls).toHaveLength(4);
-        expect(ctx.adapter.printSuccess).toHaveBeenCalledWith(
-          'Closing 4 open position(s)',
-        );
+        expect(ctx.adapter.printSuccess).toHaveBeenCalledWith('Closed 4 open position(s)');
       }
     });
 
@@ -508,9 +483,7 @@ describe('CloseCommand', () => {
       const bySymbol = Object.fromEntries(calls.map((o) => [o.symbol, o]));
       expect(bySymbol.BTCUSDT.amount).toBeCloseTo(0.5);
       expect(bySymbol.ETHUSDT.amount).toBeCloseTo(5);
-      expect(ctx.adapter.printSuccess).toHaveBeenCalledWith(
-        'Partial close placed on 2 long position(s)',
-      );
+      expect(ctx.adapter.printSuccess).toHaveBeenCalledWith('Partial close placed on 2 long position(s)');
     });
 
     it('"close longs $1000" partial-closes by USD per leg', async () => {
@@ -527,16 +500,12 @@ describe('CloseCommand', () => {
     });
 
     it('reports the no-op case rather than firing zero orders', async () => {
-      const exchange = createMockExchange([
-        { symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 1 },
-      ]);
+      const exchange = createMockExchange([{ symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 1 }]);
       const ctx = createMockContext(['close', 'shorts'], exchange, 'BTCUSDT');
       const r = await command.execute(ctx);
       expect(r.success).toBe(true);
       expect(exchange.placeOrder).not.toHaveBeenCalled();
-      expect(ctx.adapter.printInfo).toHaveBeenCalledWith(
-        '(no shorts positions to close)',
-      );
+      expect(ctx.adapter.printInfo).toHaveBeenCalledWith('(no shorts positions to close)');
     });
 
     it('one symbol with no loaded market does not abort the sweep', async () => {
@@ -567,9 +536,7 @@ describe('CloseCommand', () => {
     });
 
     it('caps partial close at the position size on each leg', async () => {
-      const exchange = createMockExchange([
-        { symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 1 },
-      ]);
+      const exchange = createMockExchange([{ symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 1 }]);
       // 200% should not flip the position — capped at 100%.
       await command.execute(createMockContext(['close', 'longs', '200%'], exchange, 'BTCUSDT'));
       const order = (exchange.placeOrder as ReturnType<typeof vi.fn>).mock.calls[0][0];
@@ -592,9 +559,7 @@ describe('CloseCommand', () => {
       const calls = (exchange.placeOrder as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[0]);
       expect(calls).toHaveLength(2);
       expect(calls.map((o) => o.symbol).sort()).toEqual(['BTCUSDT', 'SOLUSDT']);
-      expect(ctx.adapter.printWarning).toHaveBeenCalledWith(
-        'Skipping whitelisted: ETHUSDT',
-      );
+      expect(ctx.adapter.printWarning).toHaveBeenCalledWith('Skipping whitelisted: ETHUSDT');
     });
 
     it('skips whitelisted on `close longs`', async () => {
@@ -612,9 +577,7 @@ describe('CloseCommand', () => {
     });
 
     it('reports the no-op-after-whitelist case with the skipped list', async () => {
-      const exchange = createMockExchange([
-        { symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 1 },
-      ]);
+      const exchange = createMockExchange([{ symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 1 }]);
       const store = new MemoryPreprocessStore();
       store.addToWhitelist('BTCUSDT');
       const ctx = createMockContext(['close', 'longs'], exchange, 'BTCUSDT', store);
@@ -627,9 +590,7 @@ describe('CloseCommand', () => {
     });
 
     it('symbol-scoped close still fires on a whitelisted symbol (whitelist only gates the global path)', async () => {
-      const exchange = createMockExchange([
-        { symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 1 },
-      ]);
+      const exchange = createMockExchange([{ symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 1 }]);
       const store = new MemoryPreprocessStore();
       store.addToWhitelist('BTCUSDT');
       // `close BTCUSDT` (not `close allpos`) — explicit symbol target,

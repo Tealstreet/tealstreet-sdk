@@ -363,7 +363,10 @@ fn clamp(order: &mut Value, store: &Value, market: &Value, ticker: &Value) {
     let ignores_resting = order["type"] == "market"
         && requested >= n(position, "contracts")
         && position["positionMode"] == "hedged"
-        && crate::capabilities::full_close_ignores_resting(store["venue"].as_str().unwrap_or(""));
+        && crate::capabilities::full_close_ignores_resting(
+            store["venue"].as_str().unwrap_or(""),
+            store["unifiedAccount"] == true,
+        );
     for o in rows(store, "orders").iter().filter(|o| {
         !ignores_resting
             && o["symbol"] == order["symbol"]
