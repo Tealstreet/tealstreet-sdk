@@ -494,8 +494,10 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         const clamped = clampReduceOnly(order, account, requireMarket(opts.symbol, account), cuts);
         const { admitted, refusal } = readAdmission(account, [clamped]);
         if (admitted?.beforeSend || refusal) {
+          // Clamped again as it is sent: from the size asked, or resting orders would be taken off twice.
+          cuts.length = 0;
           const { result, failure } = await acknowledged(
-            [clamped],
+            [order],
             account,
             exchange,
             cuts,
@@ -563,18 +565,15 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
           return cuts.length > 0 ? { ...result, cuts } : result;
         }
         const cache = new Map<string, Market>();
-        const payload = orders.map((order) =>
-          clampReduceOnly(
-            toSafeCexPlaceOrder(order, account, cache),
-            account,
-            requireMarket(order.symbol, account, cache),
-            cuts,
-          ),
+        const rounded = orders.map((order) => toSafeCexPlaceOrder(order, account, cache));
+        const payload = rounded.map((order) =>
+          clampReduceOnly(order, account, requireMarket(order.symbol, account, cache), cuts),
         );
         const { admitted, refusal } = readAdmission(account, payload);
         if (admitted?.beforeSend || refusal) {
+          cuts.length = 0; // As in placeOrder.
           const { result, failure } = await acknowledged(
-            payload,
+            rounded,
             account,
             exchange,
             cuts,

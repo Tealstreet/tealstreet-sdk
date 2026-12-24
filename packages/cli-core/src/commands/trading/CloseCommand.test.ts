@@ -436,8 +436,10 @@ describe('CloseCommand', () => {
       ])('close fails after one leg when %s is hedged', async (_, hedge) => {
         const exchange = incomplete([long('BTCUSDT')]);
         hedge(exchange);
-        const result = await command.execute(createMockContext(['close'], exchange));
+        const ctx = createMockContext(['close'], exchange);
+        const result = await command.execute(ctx);
         expect(closes(exchange)).toEqual(['BTCUSDT sell']);
+        expect(vi.mocked(ctx.adapter.printSuccess).mock.calls).toEqual([['Closed 1 listed position(s)']]);
         expect(result).toMatchObject({ success: false, errorDetails: { outcome: 'unknown' } });
         expect(result.error).toContain('Only one side is listed on BTCUSDT');
       });

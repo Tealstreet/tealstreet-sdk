@@ -192,7 +192,8 @@ export const downSizeReduceOrder = (
     );
   }
   const reserved = locked + ordersAhead.reduce((sum, o) => sum + o.amount, 0);
-  if (reserved > 0 && position.contracts - reserved < orderAmountBase && rounded < orderAmountBase) {
+  const unreserved = roundToNearestMultiple(Math.min(orderAmountBase, position.contracts), precision);
+  if (reserved > 0 && rounded < unreserved) {
     onLocked?.({
       symbol: order.symbol,
       requested: orderAmountBase,

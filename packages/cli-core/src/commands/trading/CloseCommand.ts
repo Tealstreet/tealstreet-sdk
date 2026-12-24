@@ -201,9 +201,10 @@ export class CloseCommand extends TradingBaseCommand {
       return this.success();
     }
     const partial = sizeArg && closes.full.length < closes.placed;
-    const failed = await this.settle(ctx, exchange, closes, notes.join('. '), () =>
-      partial ? 'Partial close placed' : 'Positions closed',
-    );
+    const failed = await this.settle(ctx, exchange, closes, notes.join('. '), () => {
+      if (partial) return 'Partial close placed';
+      return notes.length > 0 ? `Closed ${closes.placed} listed position(s)` : 'Positions closed';
+    });
     if (none) this.printWarning(ctx, none);
     return failed ?? this.success();
   }

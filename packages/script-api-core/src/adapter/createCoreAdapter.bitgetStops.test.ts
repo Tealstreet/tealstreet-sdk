@@ -102,4 +102,54 @@ describe('CoreAdapter reduce-only orders cut by a resting order', () => {
       expect.stringContaining(cut.reason),
     ]);
   });
+
+  // Hyperliquid holds no size, but a limit past the mark fills first.
+  describe('beside an order ahead', () => {
+    const adapterFor = (admitOpeningOrders?: unknown) => {
+      const { store } = fixture();
+      const exchange = {
+        name: 'hyperliquid',
+        placeOrder: vi.fn(async (_order: { amount: number }) => ['one']),
+        placeOrders: vi.fn(async (_orders: { amount: number }[]) => ['two']),
+        store: { ...store, orders: [{ ...limit, price: 0.04 }] },
+      };
+      const adapter = createCoreAdapter({
+        getExchange: () => exchange,
+        getStore: () => exchange.store,
+        ...(admitOpeningOrders ? { admitOpeningOrders } : {}),
+      } as never);
+      return { adapter, exchange };
+    };
+    const sell = (amount: number) =>
+      ({ symbol: 'ETHUSDT', side: OrderSide.Sell, type: OrderType.Market, amount, reduceOnly: true }) as never;
+
+    it.each([
+      ['no admission', undefined],
+      [
+        'an acknowledged admission',
+        (_: string, orders: unknown[]) => ({ orders, reserve: () => () => {}, beforeSend: async () => {} }),
+      ],
+      [
+        'a refused admission',
+        () => {
+          throw new Error('refused');
+        },
+      ],
+    ])('takes it off once, and reports what was sent: %s', async (_, admission) => {
+      const { adapter, exchange } = adapterFor(admission);
+      expect((await adapter.placeOrder(sell(10), 'hyperliquid')).cut).toMatchObject({ requestedSize: 10, sentSize: 6 });
+      expect(exchange.placeOrder.mock.calls[0][0].amount).toBe(6);
+      const { cuts } = await adapter.placeOrders([sell(10)], 'hyperliquid');
+      expect(cuts).toMatchObject([{ requestedSize: 10, sentSize: 6 }]);
+      expect(exchange.placeOrders.mock.calls[0][0][0].amount).toBe(6);
+    });
+
+    it('reports a cut partial close, and none when only the position caps it', async () => {
+      const { adapter, exchange } = adapterFor();
+      expect((await adapter.placeOrder(sell(5), 'hyperliquid')).cut).toMatchObject({ requestedSize: 5, sentSize: 1 });
+      exchange.store.orders = [];
+      expect((await adapter.placeOrder(sell(20), 'hyperliquid')).cut).toBeUndefined();
+      expect(exchange.placeOrder.mock.calls[1][0].amount).toBe(10);
+    });
+  });
 });
