@@ -1,4 +1,4 @@
-use super::{Action, Exec, Host, Pending, log, message_of, reply};
+use super::{Action, Exec, Host, Pending, call_outcome, log, message_of, reply};
 use serde_json::{Value, json};
 
 pub(super) struct ExpiredOutcome {
@@ -10,19 +10,15 @@ pub(super) struct ExpiredOutcome {
     pub nothing_sent: bool,
 }
 
-/// Whether this one reply proves its call had no effect at the exchange.
-fn proves_unsent(error: &Value) -> bool {
-    error["outcome"] == "notSent"
-        && !error["partialOrderIds"]
-            .as_array()
-            .is_some_and(|ids| !ids.is_empty())
-        && !error["protection"].is_string()
-        && !error["elements"]
-            .as_array()
-            .is_some_and(|rows| rows.iter().any(|row| row["status"] != "notSent"))
-}
-
 impl Exec {
+    /// A waited-for first step is the only one begun: an `@` step leaves no `last`.
+    pub(super) fn only_step_begun(&self, activity: (u64, usize), chain: Option<u64>) -> bool {
+        activity.1 == 0
+            && chain
+                .and_then(|id| self.chains.get(&id))
+                .is_some_and(|chain| chain.last.is_none())
+    }
+
     pub(super) fn complete_expired(
         &mut self,
         mut pending: Pending,
@@ -30,17 +26,15 @@ impl Exec {
         host: &mut impl Host,
     ) {
         let previous_successes = pending.succeeded;
-        // A waited-for first step is the only one begun: an `@` step leaves no `last`. A
-        // nuke sends many calls, and its error can drop an earlier unanswered one.
-        let nothing_sent = result.as_ref().err().is_some_and(proves_unsent)
+        // A nuke sends many calls, and its error can drop an earlier unanswered one.
+        let nothing_sent = result
+            .as_ref()
+            .err()
+            .is_some_and(|error| call_outcome(error) == "notSent")
             && previous_successes == 0
             && pending.failed == 0
             && !pending.native_summary
-            && pending.activity.1 == 0
-            && pending
-                .chain
-                .and_then(|id| self.chains.get(&id))
-                .is_some_and(|chain| chain.last.is_none());
+            && self.only_step_begun(pending.activity, pending.chain);
         let confirmed = result.is_ok();
         pending.succeeded += usize::from(confirmed);
         let mut error = result.as_ref().err().cloned();
@@ -180,9 +174,13 @@ impl Exec {
         if let Some(ids) = error
             .as_ref()
             .and_then(|error| error["partialOrderIds"].as_array())
+            && let ids = ids
+                .iter()
+                .filter(|id| !order_ids.contains(id))
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
             && !ids.is_empty()
         {
-            let ids = ids.iter().filter_map(Value::as_str).collect::<Vec<_>>();
             message.push_str(&format!(" Check the status of orders {}.", ids.join(", ")));
         }
         if let Some(elements) = error
@@ -205,6 +203,7 @@ impl Exec {
                 .filter(|row| row["status"] == "placed")
                 .filter_map(|row| row["orderIds"].as_array())
                 .flatten()
+                .filter(|id| !order_ids.contains(id))
                 .filter_map(Value::as_str)
                 .collect();
             if !placed.is_empty() {

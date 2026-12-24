@@ -611,6 +611,15 @@ fn stop_order(
     }
 }
 
+/// TEAL-1074: the Coinbase engine refuses every stop amend, and US futures do not enforce
+/// reduce-only. The maintainer resizes by amending, so there it would leave a grown position partly
+/// uncovered, or a stop that opens the opposite position. A client can place a first stop but its
+/// amends are refused too (TEAL-955, `venues/coinbase/CLAUDE.md`). Remove this once the maintainer
+/// can resize there without an amend.
+fn refuses_stop_amends(venue: &str) -> bool {
+    matches!(venue, "coinbase" | "coinbasespot")
+}
+
 /// The resident's Auto SL maintainer for one account, run on its algo host's thread.
 pub(crate) struct Resident {
     port: Rc<dyn AccountPort>,
@@ -664,6 +673,8 @@ pub(crate) struct Resident {
     maintaining_seen: Option<u64>,
     /// A socket joined since the writer was last sent: send it even if it did not change.
     readvertise: bool,
+    /// The venue refusal (`refuses_stop_amends`) was logged for this account.
+    venue_refusal_logged: bool,
     /// Read by `run`, and by `send` so a delivery queued during a round ends that round.
     inputs: Option<mpsc::UnboundedReceiver<Input>>,
     /// Deliveries taken during a round, applied before the next.
@@ -1200,6 +1211,7 @@ impl Resident {
             // from zero: a maintaining client that came and went before the first read still counts
             maintaining_seen: Some(0),
             readvertise: false,
+            venue_refusal_logged: false,
             inputs: None,
             queued: Vec::new(),
             unresolved,
@@ -1225,17 +1237,37 @@ impl Resident {
         }
     }
 
-    /// Who may write now. Read before every send, so a client that attaches mid-round stops it.
-    fn writer_now(&self) -> Writer {
-        if !self.stopped.get()
+    /// Whether the account leaves the writing to the resident, whatever its venue.
+    fn would_write(&self) -> bool {
+        !self.stopped.get()
             && self.delivered
             && (self.gate.may_write)()
             && !(self.held_live)().writing
-        {
+    }
+
+    /// Who may write now. Read before every send, so a client that attaches mid-round stops it.
+    fn writer_now(&self) -> Writer {
+        if self.would_write() && !refuses_stop_amends(&self.port.store().venue) {
             Writer::Resident
         } else {
             Writer::Client
         }
+    }
+
+    /// Logs, once per account host, that the resident would write but its venue is refused.
+    fn log_venue_refusal(&mut self) {
+        if self.venue_refusal_logged || !self.would_write() {
+            return;
+        }
+        let venue = self.port.store().venue.clone();
+        if !refuses_stop_amends(&venue) {
+            return;
+        }
+        self.venue_refusal_logged = true;
+        crate::state::Log::warn(&format!(
+            "{}: resident auto stop: {venue} refuses stop amends, so the resident writes nothing; an open client can place a first stop but not amend it (TEAL-955)",
+            self.account
+        ));
     }
 
     fn deliver(&mut self, delivery: &Delivery) {
@@ -1582,6 +1614,7 @@ impl Resident {
         if woken {
             self.note_shared_stops();
         }
+        self.log_venue_refusal();
         let writer = self.writer_now();
         let became = writer == Writer::Resident && self.acting != Writer::Resident;
         self.note_maintainers();
