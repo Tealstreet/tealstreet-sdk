@@ -557,14 +557,16 @@ fn position_closure_keeps_settings_and_blank_liquidation_preserves_display() {
 fn stale_balance_snapshot_cannot_overwrite_newer_account_push() {
     let mut h = Harness::new();
     h.open_private();
-    h.modes();
+    h.seed();
+    h.handle(POLL_MS, Event::TimerFired { timer: h.tick });
+    h.collect();
     h.reply("account/positions", r#"{"code":"0","data":[]}"#);
     h.ws(r#"{"arg":{"channel":"account"},"data":{"totalEquity":"1234"}}"#);
     h.reply(
         "balances",
         r#"{"code":"0","data":[{"balance":"10","available":"10","frozen":"0"}]}"#,
     );
-    assert_eq!(h.e.store().balance().total, 1234.0);
+    assert_eq!(h.e.store().balance().total, 1233.5);
 }
 
 #[test]
@@ -583,6 +585,40 @@ fn login_waits_for_valid_global_modes_before_initial_snapshot() {
     );
     assert!(!h.e.store().loaded().positions);
     assert!(h.pending.is_empty());
+}
+/// TEAL-1133: a push carries equity or exposure, never both, so neither loads the balance or
+/// makes the first read's answer stale.
+#[test]
+fn a_push_before_the_first_read_loads_no_balance() {
+    let positions = format!(r#"{{"arg":{{"channel":"positions"}},"data":[{POSITION}]}}"#);
+    let account = r#"{"arg":{"channel":"account"},"data":{"totalEquity":"1234"}}"#;
+    for pushes in [
+        vec![positions.as_str()],
+        vec![account],
+        vec![account, &positions],
+    ] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.modes();
+        h.reply(
+            "account/positions",
+            &format!(r#"{{"code":"0","data":[{POSITION}]}}"#),
+        );
+        for push in pushes {
+            h.ws(push);
+            let store = h.e.store();
+            assert!(!store.loaded().balance, "{push}: {:?}", store.balance());
+        }
+        h.reply(
+            "balances",
+            r#"{"code":"0","data":[{"currency":"USDT","balance":"1010","available":"1000","frozen":"10"}]}"#,
+        );
+        let b = h.e.store().balance();
+        assert!(h.e.store().loaded().balance);
+        assert_eq!((b.used, b.total, b.upnl), (0.72, 1010.0, 0.5));
+        h.ws(account);
+        assert_eq!(h.e.store().balance().total, 1233.5);
+    }
 }
 // Live body with a position open: available has dropped by its initial margin.
 #[test]

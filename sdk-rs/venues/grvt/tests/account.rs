@@ -2008,3 +2008,116 @@ fn completeness_review_zero_size_census_requires_native_notional() {
         assert_eq!(h.engine.store().positions_complete(), !value.is_empty());
     }
 }
+
+/// TEAL-1133: a failed first summary is no zero balance. It is reported and asked again in 5 s,
+/// and neither a position read nor a price loads the balance meanwhile.
+#[test]
+fn a_failed_first_summary_loads_no_balance_and_is_asked_again() {
+    for (status, body) in [
+        (400, "down"),
+        (403, "down"),
+        (200, r#"{"r":{"te":"oops"}}"#),
+    ] {
+        let mut h = Harness::new(false);
+        // The login names the account, so all but the balance goes on without a summary.
+        h.reply(
+            "login",
+            r#"{"status":"success","sub_account_id":"777"}"#,
+            "x-ts-grvt-session: fixture-session\nx-grvt-account-id: 0xaccount",
+        );
+        for attempt in 0..2 {
+            h.actions.clear();
+            let request = h.take("aggregated_account_summary");
+            h.engine.handle(
+                h.now,
+                Event::HttpResponse {
+                    request: request.id,
+                    response: Response {
+                        status,
+                        headers: "",
+                        body,
+                    },
+                },
+            );
+            h.collect();
+            assert!(!h.engine.store().loaded().balance, "{status} {attempt}");
+            let told = |a: &Action| {
+                format!("{a:?}").contains("GRVT private request failed")
+                    || format!("{a:?}").contains("Malformed GRVT account summary")
+            };
+            assert!(
+                h.actions.iter().any(told),
+                "{status}: the failure is reported"
+            );
+            let retry = h.now + 5_000.;
+            let timers: Vec<_> = h
+                .actions
+                .iter()
+                .filter_map(|a| match a {
+                    Action::SetTimer { timer, at_ms } if *at_ms == retry => Some(*timer),
+                    _ => None,
+                })
+                .collect();
+            if attempt == 0 {
+                if h.requests.iter().any(|r| r.url.ends_with("positions")) {
+                    h.reply("positions", r#"{"r":[]}"#, "");
+                    assert!(h.engine.store().loaded().positions);
+                }
+                assert!(!h.engine.store().loaded().balance, "{status}");
+            }
+            h.now = retry;
+            for timer in timers {
+                h.engine.handle(retry, Event::TimerFired { timer });
+                h.collect();
+            }
+        }
+        h.reply("aggregated_account_summary", SUMMARY, "");
+        assert!(h.engine.store().loaded().balance);
+        assert_eq!(h.engine.store().balance().total, 100.);
+    }
+}
+
+/// TEAL-1133: the summary comes due while the session is being renewed and cannot be asked.
+/// The new login asks it, or the balance would never load.
+#[test]
+fn a_summary_due_during_a_new_login_is_asked_after_it() {
+    let login = r#"{"status":"success","sub_account_id":"777"}"#;
+    let headers = "x-ts-grvt-session: fixture-session\nx-grvt-account-id: 0xaccount";
+    let mut h = Harness::new(false);
+    h.reply("login", login, headers);
+    h.reply("aggregated_account_summary", r#"{"r":{"te":"oops"}}"#, "");
+    let due = h.now + 5_000.;
+    h.socket = h.actions.iter().find_map(|a| match a {
+        Action::WsConnect {
+            socket,
+            channel: Some(SocketChannel::Private),
+            ..
+        } => Some(*socket),
+        _ => None,
+    });
+    let timers: Vec<_> = h
+        .actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms == due => Some(*timer),
+            _ => None,
+        })
+        .collect();
+    let socket = h.socket.unwrap();
+    h.engine.handle(h.now, Event::WsOpened { socket });
+    h.collect();
+    h.ws(r#"{"type":"error","code":"1000"}"#);
+    h.now = due;
+    for timer in timers {
+        h.engine.handle(due, Event::TimerFired { timer });
+        h.collect();
+    }
+    assert!(
+        !h.requests
+            .iter()
+            .any(|r| r.url.ends_with("account_summary"))
+    );
+    h.reply("login", login, headers);
+    h.reply("aggregated_account_summary", SUMMARY, "");
+    assert!(h.engine.store().loaded().balance);
+}

@@ -25,6 +25,7 @@ const AUTH: &str = "/auth/api_key/login";
 const SUMMARY: &str = "/lite/v1/aggregated_account_summary";
 const POSITIONS: &str = "/lite/v1/positions";
 const ORDERS: &str = "/lite/v1/open_orders";
+const FIRST_SUMMARY_RETRY_MS: f64 = 5_000.;
 /// The retry of a failed order list while `loaded.orders_stale`.
 const ORDERS_RELIST_MS: f64 = 5_000.0;
 const LEVERAGE: &str = "/lite/v1/get_all_initial_leverage";
@@ -1734,6 +1735,17 @@ impl Grvt {
         self.account.summary_pending = true;
         self.request(cx, SUMMARY, "{}".into(), Job::Account(Request::Summary));
     }
+    /// The first balance is not left to the slow poll: until it is read, nothing sized from it
+    /// can be judged (TEAL-1133).
+    fn schedule_summary(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.tick.is_none() {
+            self.account.tick = Some(if cx.store.loaded().balance {
+                cx.set_poll_timer(60_000.)
+            } else {
+                cx.set_timer(FIRST_SUMMARY_RETRY_MS)
+            });
+        }
+    }
     pub(crate) fn refresh_orders(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.account.orders_pending || self.account.session.is_none() {
             return;
@@ -2175,6 +2187,10 @@ impl Grvt {
                 }
                 if self.account.started {
                     self.connect_private(cx);
+                    // A poll that came due without a session asked nothing and left no timer.
+                    if self.account.tick.is_none() {
+                        self.summary(cx);
+                    }
                 } else {
                     self.summary(cx);
                 }
@@ -2214,16 +2230,13 @@ impl Grvt {
                             code::SNAPSHOT_DISCARDED,
                             "Malformed GRVT account summary; retaining previous balance",
                         );
-                        cx.store.set_balance(cx.store.balance().clone());
                     }
                 }
                 self.start_private_account(cx);
                 if cx.store.loaded().positions {
                     self.sync_balance_upnl(cx);
                 }
-                if self.account.tick.is_none() {
-                    self.account.tick = Some(cx.set_poll_timer(60_000.));
-                }
+                self.schedule_summary(cx);
             }
             Request::Positions {
                 revision,
@@ -2614,11 +2627,8 @@ impl Grvt {
             }
             Request::Summary => {
                 self.account.summary_pending = false;
-                cx.store.set_balance(cx.store.balance().clone());
                 self.start_private_account(cx);
-                if self.account.tick.is_none() {
-                    self.account.tick = Some(cx.set_poll_timer(60_000.));
-                }
+                self.schedule_summary(cx);
             }
             Request::Positions { .. } => {
                 self.account.positions_pending = false;
@@ -3175,6 +3185,10 @@ impl Grvt {
                     p.unrealized_pnl = *upnl;
                 }
             });
+        }
+        // Profit alone is no balance: an unread one stays unread (TEAL-1133).
+        if !cx.store.loaded().balance {
+            return;
         }
         let mut balance = cx.store.balance().clone();
         balance.upnl = cx.store.positions().iter().map(|p| p.unrealized_pnl).sum();
