@@ -861,6 +861,12 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
     };
     setTimeout(withdrawRead, 1);
   };
+  /** Bybit refuses to move a part-filled entry's stop until the entry changes (TEAL-1086). */
+  const ofPartFilledEntry = (id: string) => {
+    const orders = engine.store.orders;
+    const entry = orders.find((o) => o.id === orders.find((stop) => stop.id === id)?.parentId);
+    return venue === 'bybit' && entry !== undefined && entry.filled > 0;
+  };
   world.answer = (kind: Send['kind']) => {
     if (oneSlot && filler && kind === 'place' && world.sends[world.sends.length - 1].amount === 0) {
       const refused = { error: 'the slot is taken', outcome: 'rejected', venueCode: '102114' };
@@ -870,11 +876,13 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
     const roll = venue === 'coinbase' && kind === 'cancel' ? rng.next() / 6 : rng.next();
     if (proves && kind === 'cancel' && roll < 0.12) offerRead();
     const answer: Answer =
-      roll < 0.08
-        ? { error: `${kind} refused`, outcome: 'notSent' }
-        : roll < 0.12
-          ? { error: `${kind} timed out`, outcome: 'unknown' }
-          : { ids: kind === 'place' ? (rng.chance(0.7) ? [`p${++seq}`] : []) : [] };
+      kind === 'amend' && ofPartFilledEntry(world.sends[world.sends.length - 1].ids[0])
+        ? { error: 'you cannot modify StopLossX as this order in PartiallyFilled status', outcome: 'rejected' }
+        : roll < 0.08
+          ? { error: `${kind} refused`, outcome: 'notSent' }
+          : roll < 0.12
+            ? { error: `${kind} timed out`, outcome: 'unknown' }
+            : { ids: kind === 'place' ? (rng.chance(0.7) ? [`p${++seq}`] : []) : [] };
     answers.push(answer);
     if (echo && !('error' in answer)) echoed(kind, answer);
     return answer;

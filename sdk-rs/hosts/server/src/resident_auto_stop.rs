@@ -2166,7 +2166,9 @@ impl Resident {
     fn on_event(&mut self, event: Event, now: f64) {
         match event {
             Event::RecheckAfter { k, delay_ms } => {
-                self.rechecks.insert(k, now + delay_ms + 100.0);
+                let due = now + delay_ms + 100.0;
+                let at = self.rechecks.entry(k).or_insert(due);
+                *at = at.min(due);
             }
             Event::RetryAfter { k, delay_ms } => {
                 self.rechecks
@@ -2184,9 +2186,6 @@ impl Resident {
             }
             Event::PassAgain { .. } => {
                 self.rechecks.insert(REPLAN_RECHECK.to_owned(), now);
-            }
-            Event::CancelRecheck { k } => {
-                self.rechecks.remove(&k);
             }
             Event::Warn { message, .. } => crate::state::Log::warn(&format!(
                 "{}: resident auto stop: {}",
