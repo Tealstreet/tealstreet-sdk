@@ -29,8 +29,10 @@ export interface ScreenResult {
 
 export interface ScreenModuleInput {
   code: string;
-  name: string;
-  description: string;
+  /** Ignored: the answer depends on the code alone. Accepted until every host stops passing it. */
+  name?: string;
+  /** Ignored, like `name`. */
+  description?: string;
   capabilities?: string;
 }
 
@@ -104,7 +106,7 @@ export const screenModule = async (input: ScreenModuleInput, options: ScreenModu
   const staticTier = requiredTier(findings);
 
   const nonce = options.nonce ?? globalThis.crypto.randomUUID();
-  const prompt = buildScreenPrompt({ ...input, findings }, nonce);
+  const prompt = buildScreenPrompt({ code: input.code, capabilities: input.capabilities, findings }, nonce);
 
   const raw = (await options.client.complete({
     model: options.model,

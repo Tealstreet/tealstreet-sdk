@@ -79,6 +79,14 @@ COSIGNED and DELEGATED construction recheck registration under the captured
 authority; a DELEGATED provider must also match before publication.
 Account sharing, venue policy/metadata, beta gates and signing modes are unchanged.
 
+Paradex's COSIGNED proof is prepared but stays unavailable while its catalog
+record is excluded. It captures the public account/subkey pair before queueing;
+the public init key must be the account address. Hex spellings (prefix case,
+leading zeros, digit case) name one canonical account and attach the same
+resident. Malformed or mismatched facts get a typed refusal and never select a
+private-startup proof. Normal venue startup still handles subkey authorization
+and venue refusals. DELEGATED joins are unchanged.
+
 Only these exact names are admitted; the catalog never matches a family prefix.
 AsterDEX additionally checks the init shape: address-prefixed keys or nonempty
 main-wallet application IDs remain unavailable. Only its V1 API-key shape gets

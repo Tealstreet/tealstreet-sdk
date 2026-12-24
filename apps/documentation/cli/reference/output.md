@@ -124,8 +124,8 @@ code, goes to stderr instead, and the background update notice is skipped. See
 ## Status bar + footer {#status-bar--footer}
 
 Changing login clears the old status and watch messages, stops its redraws and
-loads the new user's footer settings. Late exchange events, command output and
-webhook replies from the previous session are discarded.
+loads the new user's footer settings. Late exchange events and command output
+from the previous session are discarded.
 
 Two pinned single-line surfaces sit at the bottom of the screen, under the
 scrolling output, both reserved via one shared ANSI scroll region (so they
@@ -276,7 +276,7 @@ terminal width; a one-row terminal uses the whole row for content and keeps
 the same scroll keys without a hint.
 
 Messages received during a watch stay in its scrollable view until you exit.
-That includes anything else the CLI prints meanwhile, such as a webhook
+That includes anything else the CLI prints meanwhile, such as a hook
 command's result or an order warning; it no longer flashes onto the watch
 screen and vanishes. Charts also show these messages while waiting for their
 first candle.

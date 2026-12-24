@@ -1,3 +1,5 @@
+// The protected signer store is Linux-only, so tests that need it are Linux-only too.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 use super::*;
 
 fn init(instance_id: Option<&str>) -> InitPayload {
@@ -274,13 +276,14 @@ async fn same_owner_resume_updates_the_connection_id() {
         .run_until(async {
             let (account, session, mut old_sent) = fixture(Some("before-resume")).await;
             let registry = session.registry.clone();
-            let resume = session.resume_id.clone();
+            let (resume, proof) = (session.resume_id.clone(), session.resume_proof.clone());
             session.close();
             while old_sent.try_recv().is_ok() {}
             drop(old_sent);
             let (mut next, mut sent) = user_session(registry, "u");
             next.identity.resume_from = Some(resume);
             next.open().await;
+            next.present_resume_proof(&proof).await;
             next.init(init(Some("after-resume"))).await.unwrap();
             assert!(Arc::ptr_eq(&account, &next.joined["acct"].account));
             let frame = envelope::msg("acct", "exec-result", json!({"reqId":"resumed"}));
@@ -426,11 +429,12 @@ async fn resumed_pending_sign_request_uses_the_new_registration() {
             let work = signing(&account);
             let before = sign_request(&mut first_sent).await;
             let registry = first.registry.clone();
-            let resume = first.resume_id.clone();
+            let (resume, proof) = (first.resume_id.clone(), first.resume_proof.clone());
             first.close();
             let (mut next, mut sent) = user_session(registry, "u");
             next.identity.resume_from = Some(resume);
             next.open().await;
+            next.present_resume_proof(&proof).await;
             next.init(init(Some("after-resume"))).await.unwrap();
             let after = sign_request(&mut sent).await;
             assert_eq!(
@@ -1271,6 +1275,7 @@ async fn delegated_mode_refusal_reply(
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn delegated_mode_refusal_uses_the_requested_registration_after_join() {
     delegated_mode_refusal_reply(
@@ -1281,26 +1286,31 @@ async fn delegated_mode_refusal_uses_the_requested_registration_after_join() {
     .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn delegated_mode_refusal_preserves_no_id_bytes_after_a_tagged_join() {
     delegated_mode_refusal_reply(true, Some("prior-registration"), None).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn delegated_mode_refusal_uses_a_fresh_registration() {
     delegated_mode_refusal_reply(false, None, Some("current-registration")).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn delegated_mode_refusal_preserves_legacy_bytes() {
     delegated_mode_refusal_reply(true, None, None).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn delegated_mode_refusal_preserves_empty_id_bytes_after_a_tagged_join() {
     delegated_mode_refusal_reply(true, Some("prior-registration"), Some("")).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn delegated_mode_refusal_preserves_fresh_legacy_bytes() {
     delegated_mode_refusal_reply(false, None, None).await;
@@ -1429,16 +1439,19 @@ async fn queued_mode_refusal_retired_queue(
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn queued_mode_refusal_retires_before_legacy_replacement() {
     queued_mode_refusal_retired_queue(None, None, false).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn queued_mode_refusal_retires_before_tagged_replacement() {
     queued_mode_refusal_retired_queue(Some("prior"), Some("refused-current"), false).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn queued_mode_refusal_retires_during_user_switch() {
     queued_mode_refusal_retired_queue(Some("prior"), Some("refused-current"), true).await;
