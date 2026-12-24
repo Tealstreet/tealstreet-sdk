@@ -93,8 +93,11 @@ Reduce-only stop loss or take-profit. Decided by trigger price vs mark.
 | `stop at 18400 trigger 18500`    | **Limit** stop — trigger ≠ limit price       |
 
 Bare negative offsets such as `stop -1%` are
-[refused for now](./sizing-and-prices.md#negative-offsets). On Bybit a limit stop
-currently rests as a market stop at the trigger.
+[refused for now](./sizing-and-prices.md#negative-offsets).
+
+A limit stop with no size covers the position's size when you place it and does
+not grow with the position. OKX, Phemex and Bitget hold limit stops; on other
+exchanges the command is refused and nothing is placed.
 
 Source: `StopCommand.ts`.
 

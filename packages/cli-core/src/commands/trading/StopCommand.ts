@@ -1,6 +1,6 @@
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
-import { prepareCliOrder } from '../../order/prepareCliOrder';
+import { nativeCloseSize, prepareCliOrder } from '../../order/prepareCliOrder';
 import { OrderSide, OrderTimeInForce, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 
 /**
@@ -151,9 +151,20 @@ export class StopCommand extends TradingBaseCommand {
       }
 
       const hasExplicitSize = sizePosition !== -1 && sizePosition < args.length;
-      const amount = hasExplicitSize
+      let amount = hasExplicitSize
         ? this.notionalToSize(exchange, targetSymbol, this.parseUsdAmount(args[sizePosition]), limitPrice)
         : 0;
+      // Exchanges run a whole-position stop at market only, so a limit stop is sized to the position (TEAL-1178).
+      if (!hasExplicitSize && triggerPrice !== limitPrice) {
+        const [{ side: held }] = positionSides;
+        const position = (exchange.store?.positions ?? []).find(
+          (candidate) => candidate.symbol === targetSymbol && candidate.side === held && candidate.contracts !== 0,
+        );
+        if (!position) {
+          return this.error(`No open ${held} on ${targetSymbol} to size the limit stop from. Nothing was placed.`);
+        }
+        amount = nativeCloseSize(exchange, position);
+      }
       // Zero is the Full/Infinity sentinel; an explicit sub-lot size must not
       // silently become a stop for the entire position.
       if (hasExplicitSize && (!Number.isFinite(amount) || amount <= 0)) {
