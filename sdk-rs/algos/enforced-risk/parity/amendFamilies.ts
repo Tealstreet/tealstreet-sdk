@@ -2,7 +2,14 @@ import type { Family } from './families';
 import type { Rng } from './generate';
 import type { BookSpec } from './book';
 
-import { OrderSide, OrderStatus, OrderType, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
+import {
+  OrderSide,
+  OrderStatus,
+  OrderStopScope,
+  OrderType,
+  PositionMode,
+  PositionSide,
+} from '@tealstreet/safe-cex/src/types';
 import { decideOpeningAmend, decideStopEdit } from '../../../../packages/script-api-core/src/order/enforcedRisk';
 import { buildBook } from './book';
 import { genBook } from './generate';
@@ -59,6 +66,12 @@ export const AMEND_FAMILIES: Record<string, Family> = {
   decideStopCloser: {
     cases: 1200,
     input: (rng) => stopCloserInput(rng),
+    run: ({ book, side, edit, mode }: { book: BookSpec; side: PositionSide; edit: never; mode: never }) =>
+      decideStopEdit(buildBook(book), side, edit, mode),
+  },
+  decideStopSmaller: {
+    cases: 1200,
+    input: (rng) => stopSmallerInput(rng),
     run: ({ book, side, edit, mode }: { book: BookSpec; side: PositionSide; edit: never; mode: never }) =>
       decideStopEdit(buildBook(book), side, edit, mode),
   },
@@ -127,6 +140,73 @@ const stopCloserInput = (rng: Rng) => {
       ],
       extraEntries: immediate ? [pending, ...(rng.chance(0.3) ? [{ ...pending, stop: at(70) }] : [])] : [resting],
       hooks: { nativeRemaining: {} },
+    },
+  };
+};
+
+/** A stop made smaller beside a farther stop a flat may cancel with the position, and stopless entries past it (TEAL-1089). */
+const stopSmallerInput = (rng: Rng) => {
+  const drawn = amendBook(rng);
+  const side = drawn.positions[0].side;
+  const at = (price: number) => (side === PositionSide.Long ? price : 200 - price);
+  const row = drawn.orders.find((order) => order.id === 'edit-stop')!;
+  const entry = drawn.orders.find((order) => order.id === 'edit-entry')!;
+  const from = rng.pick([75, 80, 85]);
+  const whole = rng.chance(0.6);
+  const size = whole ? 0 : 2;
+  const scoped = () => {
+    const stopScope = rng.pick([
+      OrderStopScope.Position,
+      OrderStopScope.Position,
+      OrderStopScope.Standalone,
+      undefined,
+    ]);
+    return stopScope === undefined ? {} : { stopScope };
+  };
+  return {
+    side,
+    mode: rng.pick(['snap', 'refuse']),
+    edit: {
+      orderId: 'edit-stop',
+      fromPrice: at(from),
+      toPrice: at(rng.pick([from, 80, 85, 90, 92])),
+      fromNativeSize: whole ? 'whole' : size,
+      toNativeSize: rng.pick([0.5, 1, 1.25, 1.5, 1.75]),
+      reduceOnly: true,
+    },
+    book: {
+      ...drawn,
+      policy: {
+        kind: 'enforced',
+        maxLoss: { kind: 'amount', value: rng.pick([20, 50, 100, 400]) },
+        bufferBps: rng.pick([0, 10]),
+      },
+      orders: [
+        {
+          ...row,
+          price: at(from),
+          amount: size,
+          remaining: size,
+          // on the wrong side of its trigger, the stop protects nothing until the edit crosses it
+          extra: { ...scoped(), ...(rng.chance(0.5) ? { conditionalOrderPrice: at(from + rng.pick([-5, 1])) } : {}) },
+        },
+        { ...row, id: 'far', price: at(60), amount: 0, remaining: 0, extra: scoped() },
+        { ...entry, id: 'bare-near', price: at(95), amount: 1, remaining: 1, stopLoss: undefined },
+        ...(rng.chance(0.8)
+          ? [
+              {
+                ...entry,
+                id: 'bare-far',
+                price: at(rng.pick([65, 70, 82])),
+                amount: 0.5,
+                remaining: 0.5,
+                stopLoss: undefined,
+              },
+            ]
+          : []),
+      ],
+      extraEntries: undefined,
+      hooks: { nativeRemaining: {}, bracketStopOf: { 'bare-near': null, 'bare-far': null } },
     },
   };
 };

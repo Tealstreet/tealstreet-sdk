@@ -13,6 +13,7 @@ fn hosted_replies(reads: &[(u32, &str, &str)], notices: &[Value]) -> Vec<Value> 
                 group: None,
                 incomplete: None,
                 audit: None,
+                whole_orders: None,
             },
         );
     }

@@ -880,7 +880,7 @@ fn trigger(value: Option<StopTriggerType>) -> &'static str {
 /// release) enters an error or the journal (TEAL-868): spaces and trailing stops trimmed,
 /// and its code when nothing is left. Policy checks (dispatch, classification) still read
 /// the text as BloFin sent it.
-fn venue_reason(message: &str, code: &str) -> String {
+pub(crate) fn venue_reason(message: &str, code: &str) -> String {
     let text = message.trim().trim_end_matches(|c: char| {
         c.is_whitespace() || matches!(c, '.' | ',' | ';' | ':' | '!' | '?')
     });
@@ -1181,6 +1181,20 @@ impl Job {
         if !self.owes() {
             return Vec::new();
         }
+        // A cancel command's only placements put back the other leg of an order it cancels.
+        let what = if self.intent == Intent::Cancel {
+            ("other TP/SL orders", "placed again")
+        } else {
+            ("orders", "sent")
+        };
+        let unplaced = |symbols: &[String]| {
+            format!(
+                "The {} for {} were not {}",
+                what.0,
+                symbols.join(", "),
+                what.1
+            )
+        };
         let mut parts: Vec<String> = self.refused.iter().cloned().collect();
         for failed in self.failures() {
             let reason = failed.reason.trim_end_matches('.');
@@ -1190,10 +1204,7 @@ impl Job {
                     "BloFin refused the orders for {}: {reason}",
                     failed.symbols.join(", ")
                 ),
-                (false, false) => format!(
-                    "The orders for {} were not sent: {reason}",
-                    failed.symbols.join(", ")
-                ),
+                (false, false) => format!("{}: {reason}", unplaced(&failed.symbols)),
             });
         }
         let mut unsent = self.owed.skipped.clone();
@@ -1203,10 +1214,7 @@ impl Job {
             }
         }
         if !unsent.is_empty() {
-            parts.push(format!(
-                "The orders for {} were not sent.",
-                unsent.join(", ")
-            ));
+            parts.push(format!("{}.", unplaced(&unsent)));
         }
         parts
     }
@@ -4399,7 +4407,7 @@ impl Blofin {
             let mut error = if let Effect::Setting = &request.step.effect {
                 setting_failure(request.step.path, response.status, detail, false)
             } else {
-                http_failure(response.status, response.body)
+                VenueError::new(http_failure_text(response.status, detail, response.body))
             };
             self.record_failed(cx, context, &CODES, native, &mut error);
             return Err(error);
@@ -4837,6 +4845,16 @@ impl Blofin {
                 {
                     error = Some(unknown(error.clone().unwrap_or_default()).message);
                 }
+                // A reply that misses, repeats or misnames a row proves no refusal in it either (TEAL-994).
+                if unproven {
+                    for result in &mut results {
+                        if matches!(result, ElementResult::NotSent { .. }) {
+                            *result = ElementResult::Unknown {
+                                error: Box::new(unknown("BloFin's cancel reply was incomplete")),
+                            };
+                        }
+                    }
+                }
                 job.settle_write(request.write_index, results);
                 for (target, message) in refused {
                     Self::skip_put_backs(job, target, &message);
@@ -4925,7 +4943,7 @@ impl Blofin {
                 let (code, msg) =
                     failed_detail(&reply.code, &reply.msg, &rows, request.step.intent())
                         .expect("failed TP/SL answer");
-                let message = format!("BloFin TP/SL amend {code}: {msg}");
+                let message = format!("BloFin TP/SL amend {code}: {}", venue_reason(msg, code));
                 let mut error = VenueError::new(message);
                 self.record_failed(cx, context, codes, Some(native(code, msg)), &mut error);
                 job.settle_write(
@@ -4968,6 +4986,7 @@ impl Blofin {
                         && msg
                             .to_ascii_lowercase()
                             .contains("filled, triggered, canceled or does not exist"));
+                let reason = venue_reason(msg, code);
                 let message = if gone {
                     format!(
                         "Your {symbol} was already filled, triggered or canceled; nothing was edited"
@@ -4975,10 +4994,12 @@ impl Blofin {
                 } else if code == "102060" {
                     // Post-only move that would match: the engine reason ends it (TEAL-209).
                     safe_cex_engine::error::post_only_refused_text(&format!(
-                        "Your {symbol} is unchanged: BloFin refused the edit ({code}: {msg})"
+                        "Your {symbol} is unchanged: BloFin refused the edit ({code}: {reason})"
                     ))
                 } else {
-                    format!("Your {symbol} is unchanged: BloFin refused the edit ({code}: {msg})")
+                    format!(
+                        "Your {symbol} is unchanged: BloFin refused the edit ({code}: {reason})"
+                    )
                 };
                 let mut error = VenueError::new(message.clone());
                 self.record_failed(cx, context, codes, Some(native(code, msg)), &mut error);
@@ -5254,7 +5275,8 @@ fn setting_failure(
                 .to_owned()
         }
         Some((code, message)) => format!(
-            "BloFin {setting} setting rejected (HTTP {status}, venue code {code}): {message}"
+            "BloFin {setting} setting rejected (HTTP {status}, venue code {code}): {}",
+            venue_reason(message, code)
         ),
         None => {
             format!("BloFin {setting} setting rejected (HTTP {status}): no BloFin error details")
@@ -5263,10 +5285,12 @@ fn setting_failure(
     VenueError::new(message)
 }
 
-/// A non-2xx answer's native text. Its outcome and kind are the journal's,
-/// from the recorded fact (`CODES`).
-fn http_failure(status: u16, body: &str) -> VenueError {
-    VenueError::new(format!("BloFin HTTP {status}: {body}"))
+/// A non-2xx answer's native text, for reads and writes. A write's outcome and kind are
+/// the journal's, from the recorded fact (`CODES`). A body without BloFin's envelope is its own text.
+pub(crate) fn http_failure_text(status: u16, detail: Option<(&str, &str)>, body: &str) -> String {
+    let http = status.to_string();
+    let (code, message) = detail.unwrap_or((&http, body));
+    format!("BloFin HTTP {status}: {}", venue_reason(message, code))
 }
 
 // PARITY-EXCEPTION wording follows the engine without changing its fence.
