@@ -156,9 +156,19 @@ Untested on a live account.
 the order list shows the new one, by its id, its client id, or its price and size. Not shown 10 s after the send on a current
 list, the old stop stays, one warning is shown, and nothing more is sent for that price and size; a changed target may send again,
 at most `MAX_UNSEEN_REPLACEMENTS` per old stop. A late one still settles it. A new stop farther than both the old one and the auto
-price, or covering less than the smaller of the old stop and the position, never takes its place, and a cancel still owed is
-dropped if the new stop is gone. A host with `arriving_by_id` follows the same path on Coinbase too, takes a row by its price only
-when it already knows it as its own, and cancels only on a current order list (`replacement_covers`).
+price, or covering less than the smaller of the old stop and the position, never takes its place. Shown late and farther it is
+`unneeded`: never moved, counted or kept as the side's stop, and cancelled only while other listed stops, at least as near, cover
+the whole position. One right by price that rests too small counts as missed and keeps its record, or it would be sent again without
+end. No such cancel goes out on an out-of-date list; a refused one waits 2 s, doubling to 60 s, says so and
+holds up nothing else; the wait ends when the position or the side's own stops change (`side_now`, never a status). The old stop's
+own refused cancel follows the same rule (`cancel_not_taken`). One the venue answers with "no such order" warns nobody; that one, and
+one of unknown outcome, is not sent again before an account order list asked for later shows the stop (`awaits_order_list`). The
+resident's engine proves no orders read, so there only the next such list ends that wait. A cancel still owed is dropped if the new stop is gone: an open position keeps its old stop as any other, and
+a closed trade's goes through `clear_leftovers` with its guards (`owed_cancel`). Over the max lot Bitrue's engine makes several stops
+of one: all must show, their sum is compared, and they count as one when the side is sized (`engine_splits_stop`). A host with
+`arriving_by_id` follows the same path on Coinbase too, takes a row by its price only when it already knows it as its own, and
+cancels only on a current order list (`replacement_covers`). `web.lateReplacement` draws all of this: rows that land late, in parts,
+too small or never, and cancels often refused.
 
 A move the venue accepted and that never shows is told as well (TEAL-1080): 15 s after the side's stop is first seen past the auto
 price with nothing left to send (`Event::CheckPastLossAfter`), it warns `auto_stop_past` and retries like a failed move.
