@@ -1010,3 +1010,47 @@ it('a throwing log listener still gets the host diagnostic out on its own event'
   expect(diagnostics.mock.calls[0][0]).toMatchObject({ code: 'host.observer_failed', handler: 'onEvent', eventCode: 'orders.refresh' });
   expect(JSON.stringify(r.errors.mock.calls)).not.toMatch(/Engine observer/);
 });
+
+const lateRefusal = (orderId: string): Action => ({
+  op: 'event',
+  code: 'order.rejected',
+  level: 'error',
+  message: 'not enough margin',
+  fields: { orderId, orderType: 'limit', kind: 'rejected', outcome: 'rejected' },
+});
+const placed =
+  (...after: Action[]) =>
+  ({ command, op }: NativeCommand): Action[] =>
+    op === 'placeOrders' ? [{ op: 'done', command, result: '["a"]' }, ...after] : [];
+
+it.each([
+  ['paradex', true],
+  ['paradex', false],
+  ['bybit', true],
+] as const)('%s with confirmPlacements=%s holds the result only when both apply', async (name, confirmPlacements) => {
+  const r = await fixture(name, { confirmPlacements });
+  r.onCommand(placed());
+  const result = r.exchange.placeOrders([{ ...order, clientOrderId: undefined }]).catch((error: unknown) => error);
+  const waits = name === 'paradex' && confirmPlacements;
+  let settled = false;
+  void result.then(() => (settled = true));
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(settled).toBe(!waits);
+  r.deliver([lateRefusal('a')]);
+  if (waits) expect(serializeCommandError(await result)).toMatchObject({ outcome: 'rejected' });
+  else expect(await result).toEqual(['a']);
+});
+
+it('confirms a placement whose decision arrives with the answer, and reports no decision as unknown', async () => {
+  const r = await fixture('paradex', { confirmPlacements: true });
+  const plain = { ...order, clientOrderId: undefined };
+  r.onCommand(
+    placed({ op: 'event', code: 'order.accepted', level: 'info', message: 'accepted', fields: { orderId: 'a' } }),
+  );
+  await expect(r.exchange.placeOrders([plain])).resolves.toEqual(['a']);
+  r.onCommand(placed());
+  const undecided = r.exchange.placeOrders([plain]).catch((error: unknown) => error);
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(serializeCommandError(await undecided)).toMatchObject({ outcome: 'unknown', partialOrderIds: ['a'] });
+  expect(r.commands.filter(({ op }) => op === 'placeOrders')).toHaveLength(2);
+});

@@ -235,6 +235,20 @@ pub enum OrderType {
     TrailingStopLoss,
 }
 
+impl OrderType {
+    /// Its serialized name, which hosts read as their own `OrderType`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Market => "market",
+            Self::Limit => "limit",
+            Self::Conditional => "conditional",
+            Self::StopLoss => "stop_market",
+            Self::TakeProfit => "take_profit_market",
+            Self::TrailingStopLoss => "trailing_stop_market",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TimeInForce {
     GoodTillCancel,

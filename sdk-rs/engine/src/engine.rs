@@ -3558,7 +3558,29 @@ impl<P> Cx<'_, P> {
     /// does for an auth-kind read refusal) counts an auth failure.
     #[inline]
     pub fn notice_error(&mut self, level: Level, code: &'static str, error: &VenueError) {
-        self.core().notice_error(level, code, error)
+        self.core().notice_error(level, code, error, Vec::new())
+    }
+
+    /// The venue took this acknowledged order. A venue that decides after its placement
+    /// answer reports each order's decision here or through [`Self::order_rejected`], so a
+    /// host can wait for it; an undecided row is reported through neither.
+    pub fn order_accepted(&mut self, id: &str) {
+        self.event(
+            Level::Info,
+            log_code::ORDER_ACCEPTED,
+            "Order accepted",
+            vec![("orderId", id.into())],
+        );
+    }
+
+    /// The venue refused this acknowledged order after its placement answer.
+    pub fn order_rejected(&mut self, order: &crate::model::Order, error: &VenueError) {
+        let fields = vec![
+            ("orderId", order.id.as_str().into()),
+            ("orderType", order.kind.as_str().into()),
+        ];
+        self.core()
+            .notice_error(Level::Error, log_code::ORDER_REJECTED, error, fields)
     }
 
     #[inline]
@@ -4236,7 +4258,13 @@ impl crate::engine::CoreCx<'_> {
 
     // Shared across venue pending types; no diagnostic work needs typed custody.
     #[inline(never)]
-    fn notice_error(&mut self, level: Level, code: &'static str, error: &VenueError) {
+    fn notice_error(
+        &mut self,
+        level: Level,
+        code: &'static str,
+        error: &VenueError,
+        mut fields: Vec<(&'static str, Value)>,
+    ) {
         let protective_refusal = error.cause_code
             == Some(crate::ErrorCause::ProtectiveAmendRefused)
             && error.unsent_without_effects();
@@ -4245,7 +4273,6 @@ impl crate::engine::CoreCx<'_> {
         } else {
             level
         };
-        let mut fields = Vec::new();
         let cause = match error.cause_code {
             Some(crate::ErrorCause::UnsupportedVenueRoute) => Some("UNSUPPORTED_VENUE_ROUTE"),
             Some(crate::ErrorCause::ProtectiveAmendRefused) if protective_refusal => {

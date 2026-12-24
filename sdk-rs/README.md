@@ -516,6 +516,20 @@ buffered continuations, suppresses recovery on missing lists, and emits ordered
 untagged; generic HTTP or business success is not credential evidence.
 
 
+## Orders decided after the placement answer (TEAL-1172)
+
+Some venues answer a placement before they accept or refuse the order. Such a venue
+reports each decision from its account stream: `Cx::order_accepted` emits an Info
+`order.accepted` event and `Cx::order_rejected` the Error `order.rejected`, both with
+`fields.orderId`, the latter also with `orderType`. A row that is still undecided emits
+neither. Emission does not depend on any host option.
+
+A host that sets `ExchangeOptions.confirmPlacements` has `RustEngineExchange` hold the
+placement's result for those decisions (`placementConfirmation.ts`), up to 5 seconds.
+It applies only to venues in that file's list. Add one only after a live check that the
+stream decides every order: elsewhere a good placement would read as unknown. Paradex is
+the only one today.
+
 ## Expected order refusal causes (TEAL-208)
 
 `VenueError.causeCode` adds two closed values without changing `kind`, `outcome`,

@@ -93,6 +93,7 @@ import { ensureCommandsRegistered } from '../../../packages/cli-core/src/command
 import { getAuthState, markTokenExpiryWarned } from './auth';
 import { emitJson, emitJsonAndExit } from './jsonMode';
 import {
+  collectExchangeLines,
   connectFailureCode,
   findKeyRejection,
   stripAnsi,
@@ -2749,11 +2750,14 @@ export async function runSingleCommand(
 
   const twapsBeforeCommand = new Set(twapManager.runningTwaps.keys());
   const settleChases = watchOneShotChases(session.currentExchange);
+  const exchange = collectExchangeLines();
+  setConsoleTap(exchange.tap);
   const chainSucceeded = await processCommandSucceeded(commandString, { drainFinalInFlight: true });
   await waitForTwapsStartedByCommand(twapsBeforeCommand);
   const chaseProblem = await settleChases();
   if (chaseProblem) adapter.printError(chaseProblem.error);
-  await teardownOneShot(session.currentExchange, chaseProblem || !chainSucceeded ? 1 : 0);
+  const { ok } = summarizeOneShot([], undefined, exchange.lines, chainSucceeded);
+  await teardownOneShot(session.currentExchange, chaseProblem || !ok ? 1 : 0);
 }
 
 /**
@@ -2774,12 +2778,8 @@ async function runSingleCommandJson(commandString: string, accountName?: string,
     output,
   });
   const fail = (code: OneShotCode, error: string) => emitJsonAndExit(result(false, code, error), 1);
-  // Exchange code reports through console, not the adapter: a venue that rejects
-  // an order logs it and returns no order, so these lines are part of the result.
-  const exchangeLines: OneShotLine[] = [];
-  setConsoleTap((kind, message) => {
-    if (kind !== 'info' || /warning|error/i.test(message)) exchangeLines.push({ kind, text: stripAnsi(message) });
-  });
+  const { lines: exchangeLines, tap } = collectExchangeLines();
+  setConsoleTap(tap);
 
   try {
     await runWithAdapterContext(

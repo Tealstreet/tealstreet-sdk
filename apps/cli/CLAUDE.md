@@ -399,7 +399,9 @@ console, not the adapter) through `setConsoleTap`. That tap is load-bearing:
 Bybit answers a rejected key with HTTP 200 and only LOGS it, so without it the
 run printed a zeroed balance and reported `OK`. `connectToAccount` reports a
 failed connect by printing, never throwing, so its code comes from the captured
-line (`connectFailureCode`). Codes live in `oneShotResult.ts`; the docs table in
+line (`connectFailureCode`). Text mode uses the same tap and `summarizeOneShot` for its exit code
+(TEAL-1172). `createExchange` sets `confirmPlacements`, so a venue that decides after its answer
+(Paradex) is waited for. Codes live in `oneShotResult.ts`; the docs table in
 `reference/commands.md#json` must list every one.
 
 ## Startup checkin (web mount gate)
