@@ -201,11 +201,11 @@ const AUTO_FLAT: Entry = (
 );
 const AUTO_NO_STOP_YET: Entry = (
     "trade.enforced-risk-runtime-auto-no-stop-yet",
-    "Not sent. Auto stop loss hasn’t placed this trade’s stop yet. Try again in a moment.",
+    "Not sent. Auto stop loss hasn’t placed this trade’s stop yet. Try again once it’s placed.",
 );
 const AUTO_COVERING_REST: Entry = (
     "trade.enforced-risk-runtime-auto-covering-rest",
-    "Not sent. Auto stop loss is still covering the rest of the position. Try again in a moment.",
+    "Not sent. Auto stop loss is still covering the rest of the position. Try again once it’s covered.",
 );
 const AUTO_RESTING_UNSUPPORTED: Entry = (
     "trade.enforced-risk-runtime-auto-resting-unsupported",

@@ -8001,6 +8001,8 @@ impl<V: Venue> Engine<V> {
         {
             self.io.core.order_response_token = None;
             self.io.core.order_response_read = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            self.store.note_read_landing(None);
         }
         self.io.core.auth_failure_counted = false;
     }
@@ -8310,6 +8312,9 @@ impl<V: Venue> Engine<V> {
             let read = self.io.core.order_read_tokens.remove(&request);
             self.io.core.order_response_token = read.map(|(epoch, _)| epoch);
             self.io.core.order_response_read = read;
+            #[cfg(not(target_arch = "wasm32"))]
+            self.store
+                .note_read_landing(read.map(|(_, read)| read.sent));
         }
         let (Some(incoming), Some(pending)) = (
             self.io.core.incoming.remove(&request),
