@@ -688,6 +688,9 @@ explicit user action; no speculative restore or automatic cross-box replay runs.
   - A newer confirmed change rebuilds a private resident through normal admission
     and reports stopped algos. Resting venue orders stay at the venue. COSIGNED
     and DELEGATED resume skip residents with a changed confirmed policy.
+  - Every fee rebuild, including a Cosigned choice releasing a DELEGATED resident
+    (TEAL-831), builds the successor before the old account is fenced. Publication
+    swaps them under the accounts lock; a failed build leaves the old one running.
   - An omitted or malformed answer keeps a resident's current policy and defaults
     to fees on when there is no resident, and is logged. `iat` is never compared
     with this host's clock: a box running behind NX would silently charge an
