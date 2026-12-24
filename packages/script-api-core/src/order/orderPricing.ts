@@ -200,6 +200,6 @@ export const assertCloseLikeOrderAmount = (
 export const venueAutoDownsizesReduceOrders = (exchangeName: ExchangeName): boolean =>
   Boolean(exchangeMetadata[exchangeName]?.autoDownSizeReduceOrders);
 
-/** Resting close orders hold position size on this venue (Bitget family): only the free part closes. */
+/** Resting reduce-only limits hold position size on this venue (Bitget family): only the free part closes. */
 export const venueReduceOrdersLockPositionSize = (exchangeName: ExchangeName): boolean =>
   Boolean(exchangeMetadata[exchangeName]?.reduceOrdersLockPositionSize);

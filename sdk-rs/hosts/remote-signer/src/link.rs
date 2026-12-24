@@ -55,6 +55,14 @@ pub enum EchoSize {
     Large,
 }
 
+/// The guard a host attaches to an algo's cancel of its own order. After `begin_stop` the
+/// link signs only work whose command holds one.
+pub struct StopCancel;
+
+tokio::task_local! {
+    pub(crate) static STOP_CANCEL: bool;
+}
+
 enum Reply {
     Signing(Value),
     JoinProof(SocketId, String),
@@ -66,6 +74,7 @@ struct PendingWork {
     frame: String,
     waiter: Waiter,
     pinned: bool,
+    stop_cancel: bool,
 }
 
 struct State {
@@ -75,6 +84,8 @@ struct State {
     available: bool,
     suspended: bool,
     server_owned: bool,
+    /// The page released the account: only its algos' stop cancels are signed, until then.
+    stop_until: Option<tokio::time::Instant>,
     unavailable_since: Option<Instant>,
     /// A request timed out on this socket while it was heard: the worker is there
     /// but its page signs nothing. Reads then go one at a time until it answers.
@@ -88,6 +99,18 @@ struct State {
     last_sign_req_bytes: usize,
     echo: Option<(u64, Instant, EchoSize)>,
     echo_seq: u64,
+}
+
+impl State {
+    fn refuses_after_release(&self, stop_cancel: bool) -> bool {
+        self.stop_until
+            .is_some_and(|until| !stop_cancel || tokio::time::Instant::now() >= until)
+    }
+}
+
+/// `sign-req` marked as a stop's cancel, the only kind a released page answers.
+fn stop_cancel_frame(frame: &str) -> String {
+    frame.replacen(r#""d":{"#, r#""d":{"stopCancel":true,"#, 1)
 }
 
 /// Sockets `heard_by` remembers; more than a few only on a link flapping for minutes.
@@ -111,6 +134,7 @@ impl SignerLink {
                 available: true,
                 suspended: false,
                 server_owned: false,
+                stop_until: None,
                 unavailable_since: None,
                 silent: false,
                 heard_at: Instant::now(),
@@ -199,6 +223,52 @@ impl SignerLink {
         state.unavailable_since = None;
         state.echo = None;
         true
+    }
+
+    /// The page on `socket` released the account while its algos stop. Every other request is
+    /// aborted now and refused from here on; the stop's cancels are signed until `window` ends.
+    pub fn begin_stop(&self, socket: SocketId, out: Outbox, window: Duration) -> bool {
+        let mut state = self.state();
+        if !state.available || state.server_owned || state.socket != socket {
+            return false;
+        }
+        state.stop_until = Some(tokio::time::Instant::now() + window);
+        state.out = out;
+        state.suspended = false;
+        state.silent = false;
+        let ended: Vec<_> = state
+            .pending
+            .iter()
+            .filter(|(_, pending)| !pending.stop_cancel)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ended {
+            if let Some(pending) = state.pending.remove(&id) {
+                let _ = pending.waiter.send(Err(Failure::Aborted));
+            }
+        }
+        // A cancel already asked for goes again, marked, or the released page would ignore it.
+        let mut marked = Vec::new();
+        for pending in state.pending.values_mut() {
+            pending.frame = stop_cancel_frame(&pending.frame);
+            marked.push(pending.frame.clone());
+        }
+        let out = state.out.clone();
+        drop(state);
+        for frame in marked {
+            out(frame);
+        }
+        self.wake.notify_waiters();
+        true
+    }
+
+    /// Whether a released account's stop may still be signed for.
+    pub fn stop_open(&self) -> bool {
+        let state = self.state();
+        state.available
+            && state
+                .stop_until
+                .is_some_and(|until| tokio::time::Instant::now() < until)
     }
 
     /// Undo `promote_to_server_owned`: browser signing resumes on `socket`. Nothing can be
@@ -315,12 +385,17 @@ impl SignerLink {
     ) -> Result<Reply, Failure> {
         let started = tokio::time::Instant::now();
         let deadline = started + SIGN_TIMEOUT;
+        let stop_cancel = STOP_CANCEL.try_with(|cancel| *cancel).unwrap_or(false);
         let (sender, receiver) = oneshot::channel();
         let mut sender = Some(sender);
         let (out, frame, token, sent_socket) = loop {
             let wake = self.wake.notified();
             let waiting = {
                 let mut state = self.state();
+                // Suspended, not Unavailable: a refusal here is no signer failure.
+                if state.refuses_after_release(stop_cancel) {
+                    return Err(Failure::Suspended);
+                }
                 if state.available && state.suspended {
                     if pinned {
                         return Err(Failure::Suspended);
@@ -344,7 +419,10 @@ impl SignerLink {
                     let token = state.next_token;
                     let socket = state.socket;
                     // `t` first: the browser recognises frames by prefix.
-                    let frame = format!(r#"{{"t":"sign-req","d":{request}}}"#);
+                    let mut frame = format!(r#"{{"t":"sign-req","d":{request}}}"#);
+                    if state.stop_until.is_some() {
+                        frame = stop_cancel_frame(&frame);
+                    }
                     state.last_sign_req_bytes = frame.len();
                     state.pending.insert(
                         id.to_owned(),
@@ -354,6 +432,7 @@ impl SignerLink {
                             frame: frame.clone(),
                             waiter: sender.take().expect("one request is queued once"),
                             pinned,
+                            stop_cancel,
                         },
                     );
                     break (state.out.clone(), frame, token, socket);
@@ -418,11 +497,11 @@ impl SignerLink {
         let sender = {
             let mut state = self.state();
             self.answered_by(&mut state, socket);
-            if !state
-                .pending
-                .get(&id)
-                .is_some_and(|pending| !pending.pinned && pending.socket == socket)
-            {
+            if !state.pending.get(&id).is_some_and(|pending| {
+                !pending.pinned
+                    && pending.socket == socket
+                    && !state.refuses_after_release(pending.stop_cancel)
+            }) {
                 return false;
             }
             state.pending.remove(&id).map(|pending| pending.waiter)
@@ -497,7 +576,7 @@ impl SignerLink {
     /// answers them; one that cannot be re-sent aborts.
     pub fn attach(&self, socket: SocketId, out: Outbox) {
         let mut state = self.state();
-        if !state.available {
+        if !state.available || state.stop_until.is_some() {
             return;
         }
         abort_join_proofs(&mut state);

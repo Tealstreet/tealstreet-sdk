@@ -7,6 +7,18 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-24 — #4567 raises the Bitunix ceiling
+
+Telling a whole-position TP/SL from a sized one after a reload (TEAL-972) adds a fills read and its
+proofs, on top of the 4.7 to 4.8 KB #4568 added to every family. CI measured `d714e2fef5` at the size
+below. The review fixes after it add 122 B (2350797 to 2350919 B, both built with one local toolchain),
+so about 2349519 B in CI. The cap is rule 17 on that: plus the 10240 B reserve, rounded up to a KiB.
+The combined cap is unchanged.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitunix | [2349397](https://github.com/Tealstreet/tealstreet-sdk/commit/d714e2fef55c9b2680d33067dba68116a4fa5fe4) | 2343936 | 2360320 |
+
 ## 2026-12-24 — one-off combined ceiling for six named PRs
 
 Master `dd09eaa6e2` measures 19951785 B in [its run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136198750),
@@ -5819,12 +5831,45 @@ Other families are unchanged.
 | --- | ---: | ---: | ---: | ---: | --- |
 | bybit | 3033815 | 3033088 | 3044352 | 10537 | `b0a32747cd99289f211b404690c4df859ac5c5c18a77aed70694a34ab5475a5e` |
 
-## 2026-12-24 — TEAL-1189 Bitget whole-position stops (#4652)
+## 2026-12-24 — Hyperliquid edits of partly filled orders (#4655)
 
-Commit `557bfcdbd03` sends a full stop as Bitget's whole-position TP/SL and keeps its other leg. Measured by CI in
-Rust SDK run 51618442471, job 159549006785 (`Rust / wasm family (bitget)`), 4,736 B over the cap; the replay jobs
-measured the same size. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other families are unchanged.
+A limit edit now reads what is left of the order before sizing it, and cuts the new order for a fill that
+lands during the edit (TEAL-1185). That puts the family 6,046 B over its cap. Measured by CI at
+`719907d7528` merged into `b2f2826cf05`: Rust SDK run 51620671163, job 159556597085
+(`Rust / wasm family (hyperliquid)`); the web, Node and replay outputs are identical. Rule 17 adds the
+10,240 B reserve and rounds up to a KiB. Other families are unchanged.
 
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| bitget | 3191424 | 3186688 | 3202048 | 10624 | `b043661b63c4ac9dd87d4f62be58cffed754f7df28c4337c644be4799a3b3e7d` |
+| hyperliquid | 2691998 | 2685952 | 2702336 | 10338 | `f70254eab5de11de5df9b9c65f823af0291ec72b814bbcdceb008fd85728e52a` |
+
+## 2026-12-24 — TEAL-1158 Bitget kept-size read-back (#4628)
+
+Commit `8438863a959` reads a stop back after an edit of both its price and size. Measured by CI in Rust SDK run
+51592636803, job 159462476484 (`Rust / wasm family (bitget)`), 2,251 B over the cap; the web, Node and replay
+outputs are identical. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3188939 | 3186688 | 3200000 | 11061 | `c34fcd6c235d5b6f49b74f8913070e796d9ea67cc62ac37120b2c775a8cf7761` |
+
+## 2026-12-24 — Bitget after #4507, #4639 and the rest of #4628
+
+Measured by CI on head `355b9dbfbbe` merged with master `6b6237106ff`, in Rust SDK run 51620194085, job 159555322456
+(`Rust / wasm family (bitget)`), 3,357 B over the cap; the web, Node and both replay jobs give the same size. Rule 17
+adds the 10,240 B reserve and rounds up to a KiB. Other families are unchanged.
+
+This raise includes, from master `e0567c26253` at 3,178,415 B:
+
+| change | growth B |
+| --- | ---: |
+| #4507 (Bybit ticker interest; shared code), merged | +2029 |
+| #4639 (cancel the rest when one named order has to stay), merged | +4155 |
+| #4628 (read a stop back after an edit of its price and size, and accept wrapped lists) | +18758 |
+
+#4556, merged since, adds nothing. #4615, #4649 and #4652 are not included; their own CI shows +27 B, +47 B and
++13,152 B, so #4652 needs its own raise on top of this one.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3203357 | 3200000 | 3214336 | 10979 | `83f1f85455fbbb67b896a01903d353f1a32d4e8330e475d23607412f7e43029c` |

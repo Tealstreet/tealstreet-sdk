@@ -220,17 +220,37 @@ placement selections remain `invalidInput` / `notSent` (the caller's order-rejec
 warning category) with a short action rather than internal account-mode wording.
 See [Classic modify contract](https://www.bitget.com/docs/catalog/classic-contract-trade/classic-contract-trade#modify-order).
 
-A whole-position TP/SL (`pos_loss`/`pos_profit`, or UTA `tpslMode: full`) is
+A whole-position TP/SL (`pos_loss`/`pos_profit`, or a row marked `tpslMode: full`) is
 stored with amount 0 even when its row reports the current position size: it
 closes whatever is open when it triggers and holds no size. The close
 reservation (`reduceOrdersLockPositionSize`) therefore never counts it against a
 manual partial close (AGT-70); sized `loss_plan`/`profit_plan` rows keep their size.
 
+A unified account never says which kind a resting TP/SL is. Checked live 2026-12-24 in hedge
+mode: `unfilled-strategy-orders` and the `strategy-order` topic both leave `tpslMode` out, and a
+whole-position row carries the position's current size, updated as the position changes. Only
+`history-strategy-orders` names the mode, once the order has ended. So on UTA such a stop is
+stored with a size, unless its `clientOid` carries our mark (below). What follows, all checked live:
+
+- A price move is safe. `modify-strategy-order` keeps a whole-position stop whole, whatever `qty` is sent.
+- A size cannot be set on it. With a new price Bitget answers success and keeps its own size, so an
+  edit of both re-reads the row before it reports success. Only a row at the new price with the
+  requested size confirms it; the new price with another size reports the kept size. Every other
+  answer ends Unknown, sends nothing again and never stores the requested size. A size alone answers `25600`.
+- TP/SL orders of either kind hold no position size on UTA (`available` stays full and a partial
+  close is accepted). `reduceOrdersLockPositionSize` was established on Classic; hosts that apply it to a
+  UTA account refuse closes Bitget would accept.
+
+Not checked: whether Bitget ever lists a fixed-size stop with a `qty` other than its own, for
+example capped to a smaller position. Such an edit would be reported as a kept size.
+
 ### Full stops on unified accounts (TEAL-1189)
 
 A stop or take profit with amount 0 is sent as `tpslMode: full` with no `qty`. Checked live 2026-12-24
 on XRPUSDT in hedge mode, long and short: it follows the position both ways, closes go through while it
-rests, and it ends with the position. One-way mode was not checked.
+rests, and it ends with the position. In one-way mode a long's stop was placed, moved and ended with
+its position; following a size change was not checked there. A one-way row for a long reads
+`posSide: short`, `side: sell`, so one-way goes by `side`.
 
 - **Telling it apart.** Bitget's REST and stream rows leave `tpslMode` out and show the position's
   current size. So its `clientOid` starts `tsfullpos`, minted by the engine and by `mintClientOrderId`,
