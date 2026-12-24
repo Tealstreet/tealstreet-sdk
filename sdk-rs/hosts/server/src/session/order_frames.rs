@@ -372,6 +372,16 @@ pub(super) fn settle_intent(
     settle(receipt, protective_legs, answer, DELEGATED_LEG_ROLES)
 }
 
+/// The automation route's placement receipt, with the socket's own leg-role choice.
+pub(crate) fn delegated_intent_receipt(
+    id: &Value,
+    client_id: Option<&str>,
+    protective_legs: usize,
+    answer: Result<Value, Value>,
+) -> Value {
+    intent_receipt(id, client_id, protective_legs, answer, DELEGATED_LEG_ROLES)
+}
+
 /// Whether the box sends each leg's `role` to the router (AGT-214). On since the router
 /// accepting it (tealstreet-next `legResultsOf`, deployed from `65e67dc9f6`) went live
 /// (AGT-252); an older router drops a whole leg list carrying an unknown key.
@@ -386,18 +396,32 @@ struct Receipt<'a> {
 }
 
 fn settle(
-    Receipt {
-        out,
-        name,
-        id,
-        client_id,
-        seq,
-    }: Receipt<'_>,
+    receipt: Receipt<'_>,
     protective_legs: usize,
     answer: Result<Value, Value>,
     leg_roles: bool,
 ) -> bool {
-    let mut data = json!({"intentId":id,"seq":seq,"outcome":"unknown","venueOrderId":null,"clientOrderId":client_id,"error":null});
+    let mut data = intent_receipt(
+        receipt.id,
+        receipt.client_id,
+        protective_legs,
+        answer,
+        leg_roles,
+    );
+    data["seq"] = receipt.seq.into();
+    receipt.out.order_outcome(receipt.name, data)
+}
+
+/// A placement's receipt without its socket `seq`: the socket send above and the
+/// automation dispatch route (TEAL-656, which has no socket) both build it here.
+pub(crate) fn intent_receipt(
+    id: &Value,
+    client_id: Option<&str>,
+    protective_legs: usize,
+    answer: Result<Value, Value>,
+    leg_roles: bool,
+) -> Value {
+    let mut data = json!({"intentId":id,"outcome":"unknown","venueOrderId":null,"clientOrderId":client_id,"error":null});
     match answer {
         Ok(value) => {
             // One native order, or one entry followed by exactly its separately placed
@@ -450,7 +474,7 @@ fn settle(
             }
         }
     }
-    out.order_outcome(name, data)
+    data
 }
 
 /// The engine's `write_plan::LegRole` wire names.
@@ -585,6 +609,30 @@ mod tests {
         settle_intent(&out, "a", &id, None, 1, protective_legs, Ok(ids));
         let frame: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
         frame["d"].clone()
+    }
+
+    /// The automation route (TEAL-656) has no socket: the receipt is built without one,
+    /// and the socket send adds only `seq`, `outcomeSeq` and the frame's `accountName`.
+    #[tokio::test]
+    async fn the_intent_receipt_is_built_without_a_socket() {
+        let id = Value::String("018bcfe5-6800-7101-8101-010101010101".into());
+        for answer in [
+            Ok(json!(["venue-1"])),
+            Err(json!({"message":"no","outcome":"notSent"})),
+            Err(json!({"message":"maybe","outcome":"unknown","partialOrderIds":["x"]})),
+        ] {
+            let built = intent_receipt(&id, Some("cid"), 0, answer.clone(), true);
+            assert_eq!(built.get("seq"), None);
+            let (out, mut sent, _) = Out::channel(1);
+            settle_intent(&out, "a", &id, Some("cid"), 7, 0, answer);
+            let mut frame: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
+            assert_eq!(frame["d"]["seq"], 7);
+            let data = frame["d"].as_object_mut().unwrap();
+            for socket_field in ["seq", "outcomeSeq", "accountName"] {
+                data.remove(socket_field);
+            }
+            assert_eq!(frame["d"], built);
+        }
     }
 
     // AGT-111 live, okx-t: a limit with an attached stopLoss completed with

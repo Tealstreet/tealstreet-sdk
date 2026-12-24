@@ -427,7 +427,12 @@ impl BybitLinear {
             Err((_, error)) => self.fail_refresh(cx, error.venue_error()),
         }
     }
-    pub(crate) fn refresh_item(&mut self, page: &mut Page, item: &str) {
+    pub(crate) fn refresh_item(
+        &mut self,
+        store: &mut safe_cex_engine::Store,
+        page: &mut Page,
+        item: &str,
+    ) {
         if self
             .market_refresh
             .active
@@ -475,8 +480,11 @@ impl BybitLinear {
         }
         page.classifications
             .insert(market.symbol.clone(), classification_from_wire(&row));
-        self.min_order_value
-            .insert(market.symbol.clone(), min_order_value(&row));
+        let value = min_order_value(&row);
+        // The commit skips `set_markets` for equal rows, which do not hold this value.
+        if self.min_order_value.insert(market.symbol.clone(), value) != Some(value) {
+            store.order_minimums_changed();
+        }
         if !self.variant.is_spot()
             && let Some(caps) = OrderCaps::from_wire(&row)
         {

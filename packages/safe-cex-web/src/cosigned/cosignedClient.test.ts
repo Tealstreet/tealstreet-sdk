@@ -51,7 +51,7 @@ function fakeEngine() {
     emitter,
     on: emitter.on.bind(emitter),
     off: emitter.off.bind(emitter),
-    store: { invalidateOrdersReadProof: vi.fn() },
+    store: { invalidateOrdersReadProof: vi.fn() } as Record<string, unknown>,
     isFrameFed: true,
     frameFedReady: Promise.resolve(true),
     ingestSourceFrame: vi.fn(() => true),
@@ -75,6 +75,7 @@ const frameData = btoa(
 let client: CosignedClient;
 let engine: ReturnType<typeof fakeEngine>;
 const onSignIssue = vi.fn();
+const onRemovedAlgos = vi.fn();
 
 const add = (over: object = {}) =>
   client.addAccount({
@@ -86,6 +87,18 @@ const add = (over: object = {}) =>
 const instanceId = () => latest().of('init')[0].instanceId as string;
 const snapshot = (over: object = {}) =>
   latest().receive('msg', { op: 'frame', accountName: 'Main', seq: 1, snapshot: true, data: frameData, ...over });
+
+/** The retry delay is random, and a dial left unopened for 10 s is given up: wait for the socket, not a fixed time. */
+async function nextDial() {
+  const dialed = FakeSocket.all.length;
+  for (let waited = 0; FakeSocket.all.length === dialed && waited < 15_000; waited += 100)
+    await vi.advanceTimersByTimeAsync(100);
+  expect(FakeSocket.all.length).toBe(dialed + 1);
+}
+async function redial() {
+  await nextDial();
+  latest().open();
+}
 
 async function connected() {
   await flush();
@@ -100,11 +113,17 @@ beforeEach(async () => {
   vi.spyOn(console, 'info').mockImplementation(() => undefined);
   FakeSocket.all = [];
   onSignIssue.mockClear();
+  onRemovedAlgos.mockClear();
   engine = fakeEngine();
   vi.mocked(createExchange)
     .mockReset()
     .mockResolvedValue(engine as never);
-  client = createCosignedClient({ url: 'wss://host/account', getToken: async () => 'token', onSignIssue });
+  client = createCosignedClient({
+    url: 'wss://host/account',
+    getToken: async () => 'token',
+    onSignIssue,
+    onRemovedAlgos,
+  });
 });
 afterEach(() => {
   client.close();
@@ -249,13 +268,223 @@ describe('answering the server', () => {
   });
 });
 
+describe('removing an account while an algo runs', () => {
+  const chase = { symbol: 'BTCUSDT', side: 'buy' };
+  const ask = (id: string, over: object = {}) =>
+    latest().receive('sign-req', { id, type: 'http', accountName: 'Main', instanceId: removed, ...over });
+  const stopped = (data: object, over: object = {}) =>
+    latest().receive('msg', { op: 'account:stopped', accountName: 'Main', instanceId: removed, data, ...over });
+  const signed = () =>
+    latest()
+      .of('sign-res')
+      .map(({ id }) => id);
+  let removed: string;
+
+  async function remove(store: object = { activeChasers: [chase] }) {
+    const account = await connected();
+    Object.assign(engine.store, store);
+    removed = instanceId();
+    account.dispose();
+  }
+
+  it('signs only the marked cancels, then wipes the signer when the server is done', async () => {
+    await remove();
+    expect(latest().of('dispose')).toEqual([{ accountName: 'Main', signStop: true }]);
+    expect(engine.dispose).not.toHaveBeenCalled();
+
+    ask('order');
+    ask('other-registration', { stopCancel: true, instanceId: 'other' });
+    ask('proof', { stopCancel: true, type: 'join-proof' });
+    ask('unknown-kind', { stopCancel: true, type: 'future-kind' });
+    await flush();
+    expect(engine.signHttpRequest).not.toHaveBeenCalled();
+    expect(engine.signJoinProof).not.toHaveBeenCalled();
+
+    ask('cancel', { stopCancel: true });
+    await flush();
+    expect(engine.signHttpRequest).toHaveBeenCalledExactlyOnceWith({
+      id: 'cancel',
+      type: 'http',
+      accountName: 'Main',
+      instanceId: removed,
+    });
+    expect(signed().at(-1)).toBe('cancel');
+
+    const open = [{ symbol: 'BTCUSDT', side: 'buy', orderId: 'o1' }];
+    stopped({ outcome: 'stopped', open });
+    expect(engine.dispose).toHaveBeenCalledOnce();
+    expect(onRemovedAlgos).toHaveBeenCalledExactlyOnceWith({
+      accountName: 'Main',
+      exchangeName: 'bybit',
+      outcome: 'stopped',
+      open,
+    });
+    ask('late', { stopCancel: true });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(engine.signHttpRequest).toHaveBeenCalledOnce();
+    expect(onRemovedAlgos).toHaveBeenCalledOnce();
+  });
+
+  it('wipes at once when another tab or device keeps the algos running', async () => {
+    await remove();
+    stopped({ outcome: 'held', open: [] });
+    expect(engine.dispose).toHaveBeenCalledOnce();
+    expect(onRemovedAlgos).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ outcome: 'held', open: [] }));
+  });
+
+  it.each([
+    ['nothing runs', {}],
+    ['a TWAP is only paused', { activeTWAPs: [{ ...chase, status: 'paused' }] }],
+  ])('wipes at once and asks for nothing when %s', async (_, store) => {
+    await remove(store);
+    expect(latest().of('dispose')).toEqual([{ accountName: 'Main' }]);
+    expect(engine.dispose).toHaveBeenCalledOnce();
+    ask('cancel', { stopCancel: true });
+    await flush();
+    expect(engine.signHttpRequest).not.toHaveBeenCalled();
+    expect(onRemovedAlgos).not.toHaveBeenCalled();
+  });
+
+  it('wipes after 10 s, and names what it saw running when no answer comes from an older server', async () => {
+    await remove({
+      activeChasers: [chase, chase],
+      activeTWAPs: [{ symbol: 'ETHUSDT', side: 'sell', status: 'running' }],
+    });
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(engine.dispose).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(engine.dispose).toHaveBeenCalledOnce();
+    ask('cancel', { stopCancel: true });
+    await flush();
+    expect(engine.signHttpRequest).not.toHaveBeenCalled();
+    expect(onRemovedAlgos).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(onRemovedAlgos).toHaveBeenCalledExactlyOnceWith({
+      accountName: 'Main',
+      exchangeName: 'bybit',
+      outcome: 'unknown',
+      open: [chase, { symbol: 'ETHUSDT', side: 'sell' }],
+    });
+  });
+
+  it('ends unconfirmed when the connection drops, and the repeated removal opens no new window', async () => {
+    const account = await connected();
+    latest().receive('session', { resumeId: 'r1', resumeProof: 'p1' });
+    engine.store.activeChasers = [chase];
+    account.dispose();
+    latest().close(1006);
+    expect(engine.dispose).toHaveBeenCalledOnce();
+    expect(onRemovedAlgos).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ outcome: 'unknown', open: [chase] }),
+    );
+    await redial();
+    expect(latest().of('dispose')).toEqual([{ accountName: 'Main' }]);
+  });
+
+  it('warns at once for an account removed while disconnected', async () => {
+    const account = await connected();
+    engine.store.activeChasers = [chase];
+    latest().close(1006);
+    account.dispose();
+    expect(engine.dispose).toHaveBeenCalledOnce();
+    expect(onRemovedAlgos).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ outcome: 'unknown', open: [chase] }),
+    );
+  });
+
+  it.each([
+    ['chaser:start', chase],
+    ['twap:start', { activeMarket: { symbol: 'BTCUSDT' }, side: 'buy', size: 1 }],
+    ['twap:resume', 't1'],
+  ])('keeps the signer for a %s the server does not list yet', async (op, data) => {
+    const account = await connected();
+    snapshot();
+    engine.store.activeTWAPs = [{ ...chase, id: 't1', status: 'paused' }];
+    engine.emitter.emit(op, data);
+    account.dispose();
+    expect(latest().of('dispose')).toEqual([{ accountName: 'Main', signStop: true }]);
+    expect(engine.dispose).not.toHaveBeenCalled();
+    latest().close(1006);
+    expect(onRemovedAlgos).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ outcome: 'unknown', open: [chase] }),
+    );
+  });
+
+  it('forgets a start that was never sent', async () => {
+    const account = await connected();
+    engine.emitter.on('error', () => undefined);
+    engine.emitter.emit('chaser:start', chase);
+    account.dispose();
+    expect(latest().of('dispose')).toEqual([{ accountName: 'Main' }]);
+    expect(onRemovedAlgos).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['keeps', 'no account frame has arrived since', 9_999, true],
+    ['forgets', 'a later account frame does not list it', 10_000, false],
+  ])('%s a start when %s', async (_, __, frameAt, kept) => {
+    const account = await connected();
+    snapshot();
+    engine.emitter.emit('chaser:start', chase);
+    await vi.advanceTimersByTimeAsync(frameAt);
+    snapshot({ seq: 2 });
+    await vi.advanceTimersByTimeAsync(5_000);
+    account.dispose();
+    expect(latest().of('dispose')).toEqual([{ accountName: 'Main', ...(kept ? { signStop: true } : {}) }]);
+  });
+
+  it('finishes the removal and the close when the host handler throws', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    onRemovedAlgos.mockImplementationOnce(() => {
+      throw new Error('host bug');
+    });
+    await connected();
+    engine.store.activeChasers = [chase];
+    removed = instanceId();
+    client.close();
+    stopped({ outcome: 'stopped', open: [] });
+    expect(engine.dispose).toHaveBeenCalledOnce();
+    expect(latest().readyState).toBe(FakeSocket.CLOSED);
+    expect(logged).toHaveBeenCalledOnce();
+  });
+
+  it('never lets the stop touch the same account added again', async () => {
+    await remove();
+    const old = engine;
+    engine = fakeEngine();
+    vi.mocked(createExchange).mockResolvedValue(engine as never);
+    await add();
+    const again = latest().of('init')[1].instanceId as string;
+    ask('cancel', { stopCancel: true });
+    ask('order', { instanceId: again });
+    await flush();
+    expect(old.signHttpRequest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: 'cancel' }));
+    expect(engine.signHttpRequest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: 'order' }));
+    stopped({ outcome: 'stopped', open: [] });
+    expect(old.dispose).toHaveBeenCalledOnce();
+    expect(engine.dispose).not.toHaveBeenCalled();
+    ask('order2', { instanceId: again });
+    await flush();
+    expect(engine.signHttpRequest).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the socket of a closed client only until the algos have stopped', async () => {
+    await connected();
+    engine.store.activeChasers = [chase];
+    removed = instanceId();
+    client.close();
+    expect(latest().readyState).toBe(FakeSocket.OPEN);
+    ask('cancel', { stopCancel: true });
+    await flush();
+    expect(signed()).toEqual(['cancel']);
+    stopped({ outcome: 'stopped', open: [] });
+    expect(latest().readyState).toBe(FakeSocket.CLOSED);
+    await expect(add()).rejects.toThrow('closed');
+  });
+});
+
 describe('reconnecting', () => {
   const session = (n: number) => latest().receive('session', { resumeId: `r${n}`, resumeProof: `p${n}` });
-  const redial = async () => {
-    await vi.advanceTimersByTimeAsync(11_000);
-    expect(FakeSocket.all.length).toBeGreaterThan(1);
-    latest().open();
-  };
 
   it('resumes its parked session: proof first, then the same registration', async () => {
     await connected();
@@ -310,6 +539,19 @@ describe('reconnecting', () => {
       latest().close(1006);
       await redial();
       expect(wire()).toEqual(['resume', 'init:Main']);
+    });
+
+    it('is stopped, and its re-added registration started, by the dial after one that timed out', async () => {
+      const account = await connected();
+      session(1);
+      latest().close(1006);
+      account.dispose();
+      await add();
+      await nextDial();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(latest().readyState).toBe(FakeSocket.CLOSED);
+      await redial();
+      expect(wire()).toEqual(['resume', 'dispose:Main', 'init:Main']);
     });
 
     it('stays removed until a ping sent after it is answered', async () => {

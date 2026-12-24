@@ -15,6 +15,7 @@ mod paths;
 mod policy;
 mod refresh;
 mod sign;
+mod ticker_interest;
 mod trading;
 mod venue_state;
 
@@ -172,6 +173,10 @@ pub enum Then {
     /// Bybit's public clock, read once after a private auth refusal.
     AuthClock,
     Tickers(Vec<Ticker>),
+    /// Tickers that do not stream, read again (`ticker_interest.rs`).
+    TickerRefresh(Vec<Ticker>),
+    /// One price an algo is about to trade on (`ticker_interest.rs`).
+    TickerRead(ticker_interest::Read),
     OptionSeed {
         base_coin: String,
         tickers: Vec<Ticker>,
@@ -188,6 +193,18 @@ pub enum Then {
 }
 
 impl Then {
+    /// Public list reads: they share the discovery rate-limit pause, and a retired one
+    /// still fails through so its in-flight flag clears.
+    fn is_discovery(&self) -> bool {
+        matches!(
+            self,
+            Self::Markets { .. }
+                | Self::Tickers(_)
+                | Self::TickerRefresh(_)
+                | Self::OptionSeed { .. }
+        )
+    }
+
     fn reads_account_snapshot(&self) -> bool {
         matches!(self, Self::Account(request) if request.is_snapshot_read())
     }
@@ -236,6 +253,13 @@ struct Connection {
     tickers_capped: bool,
     /// Reference values established by this socket's ticker snapshot lineage.
     ticker_references: HashMap<String, [Option<f64>; 3]>,
+    /// Subscribed tickers whose snapshot this socket has delivered.
+    heard_tickers: HashSet<String>,
+    /// This feed's busiest market. It streams beside any other, because a feed that
+    /// hears nothing for a minute is redialled, and one quiet market alone would be.
+    ticker_anchor: Option<String>,
+    /// When the `Then::TickerRefresh` read still in flight was sent.
+    refreshing_tickers: Option<f64>,
     /// Topics Bybit refused as unknown ("handler not found", e.g. an expired
     /// dated contract): not replayed on this feed's reconnects while the
     /// catalogue keeps their market.
@@ -250,6 +274,9 @@ impl Connection {
             feed: None,
             tickers_capped: false,
             ticker_references: HashMap::new(),
+            heard_tickers: HashSet::new(),
+            ticker_anchor: None,
+            refreshing_tickers: None,
             refused_topics: HashSet::new(),
         }
     }
@@ -408,6 +435,8 @@ pub struct BybitLinear {
     option_requests: Vec<String>,
     /// The option ticker topics the option feed was last synced with (`sync_public_interests`).
     option_streams: Vec<String>,
+    /// Which linear, inverse and spot tickers stream (`ticker_interest.rs`).
+    ticker_interest: ticker_interest::State,
     /// Opening order of public books and klines, so a feed capped at Hyro's
     /// per-connection limit keeps the newest rather than HashMap order.
     public_opened: u64,
@@ -682,6 +711,7 @@ impl BybitLinear {
             trade_subscribers: HashMap::new(),
             option_requests: Vec::new(),
             option_streams: Vec::new(),
+            ticker_interest: Default::default(),
             public_opened: 0,
             startup: Startup {
                 prelaunch: options.variant.is_spot().then(Vec::new),
@@ -958,7 +988,7 @@ impl BybitLinear {
         };
         let issue = if matches!(
             &then,
-            Then::Tickers(_) | Then::OptionSeed { .. } | Then::Candles(_)
+            Then::Tickers(_) | Then::TickerRefresh(_) | Then::OptionSeed { .. } | Then::Candles(_)
         ) {
             Cx::http_live_context
         } else {
@@ -1167,6 +1197,7 @@ impl BybitLinear {
                         .outcome(safe_cex_engine::Outcome::NotSent);
                     self.leverage_response(cx, read, Err(error));
                 }
+                Then::TickerRead(read) => self.on_ticker_read(cx, read, None),
                 // A page refused before any send keeps the engine's typed error.
                 Then::History(request) => {
                     let error = error
@@ -1408,6 +1439,7 @@ impl BybitLinear {
         let connection = self.connection(channel);
         connection.socket = None;
         connection.open = false;
+        connection.heard_tickers.clear();
         if channel == Channel::Private {
             let category = self.category;
             for other in self.categories() {
@@ -1463,10 +1495,11 @@ impl BybitLinear {
     /// reads their ticker.
     fn ticker_topics(&self, cx: &Cx<'_, Pending>) -> Vec<String> {
         // An expired option keeps its row for the positions on it, but no stream.
-        let markets =
-            cx.store.markets().iter().filter(|m| {
-                self.owns_symbol(&m.symbol) && (m.active || !self.is_option(&m.symbol))
-            });
+        let markets = cx.store.markets().iter().filter(|m| {
+            self.owns_symbol(&m.symbol)
+                && (m.active || !self.is_option(&m.symbol))
+                && self.ticker_streams(&m.symbol)
+        });
         if !self.variant.is_hyro() {
             return markets.map(|m| format!("tickers.{}", m.symbol)).collect();
         }
@@ -1729,6 +1762,7 @@ impl BybitLinear {
     /// Topic changes reach the venue as one desired set; the engine encodes
     /// and paces the subscribe/unsubscribe deltas.
     fn subscribe(&mut self, cx: &mut Cx<'_, Pending>, _op: &str, _topics: &[String]) {
+        self.sync_ticker_streams(cx);
         self.sync_public_interests(cx);
     }
 
@@ -2195,22 +2229,21 @@ impl BybitLinear {
         self.startup.backoff.succeeded(cx, &());
         let tickers: Vec<Ticker> = rows
             .into_iter()
-            .filter_map(|mut ticker| {
-                let market = cx.store.market(&ticker.symbol)?;
-                if market.is_expiring == Some(true) {
-                    ticker.funding_rate = 0.0;
-                    ticker.funding_time = 0.0;
-                }
-                if self.variant.is_spot() {
-                    ticker.funding_rate = 0.0;
-                    ticker.funding_time = 0.0;
-                }
-                ticker.id = market.id.clone();
-                Some(ticker)
-            })
+            .filter_map(|ticker| self.listed_ticker(cx.store, ticker))
             .collect();
         self.ticker_seeds.insert(self.category, tickers);
         self.try_publish_tickers(cx);
+    }
+
+    /// A REST ticker row as its catalogue market publishes it; `None` when unlisted.
+    fn listed_ticker(&self, store: &safe_cex_engine::Store, mut ticker: Ticker) -> Option<Ticker> {
+        let market = store.market(&ticker.symbol)?;
+        if market.is_expiring == Some(true) || self.variant.is_spot() {
+            ticker.funding_rate = 0.0;
+            ticker.funding_time = 0.0;
+        }
+        ticker.id = market.id.clone();
+        Some(ticker)
     }
 
     fn try_publish_tickers(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -2256,7 +2289,7 @@ impl BybitLinear {
         }
         cx.store.set_tickers(tickers);
         self.tickers_ready = true;
-        self.reclassify_unpriced_tpsl(cx);
+        self.reclassify_unpriced_tpsl(cx, None);
         let category = self.category;
         for other in self.categories() {
             // A category without seeded data waits; a connected one is already live.
@@ -2364,6 +2397,9 @@ impl BybitLinear {
                 on_ticker(cx, &event.data, self.variant);
                 cx.store
                     .observe_ticker_fields(&event.data.symbol, inherited);
+                if event.kind.as_deref() == Some("snapshot") {
+                    self.note_ticker_heard(cx, symbol);
+                }
                 if event.data.mark_price.value.is_some() {
                     self.on_mark(cx, symbol);
                 }
@@ -2710,6 +2746,7 @@ fn on_item_public(
     category: Category,
 ) {
     {
+        let refresh = matches!(then, Then::TickerRefresh(_));
         match then {
             Then::Markets {
                 markets, rejected, ..
@@ -2740,17 +2777,22 @@ fn on_item_public(
                     );
                 }
             }
-            Then::Tickers(tickers) | Then::OptionSeed { tickers, .. } => {
+            Then::Tickers(tickers)
+            | Then::TickerRefresh(tickers)
+            | Then::OptionSeed { tickers, .. } => {
                 let Ok(t) = serde_json::from_str::<TickerRow>(item) else {
-                    safe_cex_engine::startup::skipped_row(cx);
+                    // A malformed row keeps its last price until the next refresh.
+                    if !refresh {
+                        safe_cex_engine::startup::skipped_row(cx);
+                    }
                     return;
                 };
-                {
-                    tickers.push(ticker_from_rest(
-                        &t,
-                        variant == Variant::Linear && category == Category::Inverse,
-                    ));
-                }
+                let inverse = variant == Variant::Linear && category == Category::Inverse;
+                tickers.push(if refresh {
+                    ticker_as_streamed(&t, inverse)
+                } else {
+                    ticker_from_rest(&t, inverse)
+                });
             }
             _ => {}
         }
@@ -2775,10 +2817,7 @@ impl BybitLinear {
             Err(error) => Some((*error).to_owned()),
         };
         if let Ok(response) = &response
-            && matches!(
-                then,
-                Then::Markets { .. } | Then::Tickers(_) | Then::OptionSeed { .. }
-            )
+            && then.is_discovery()
         {
             let pause = venue_rate_limit_pause_ms(response, cx.protocol_now());
             // One window per streak: a repeat refusal while it runs does not extend it.
@@ -2853,6 +2892,8 @@ impl BybitLinear {
                     }
                 }
             }
+            Then::TickerRefresh(tickers) => self.on_ticker_refresh(cx, tickers, failure),
+            Then::TickerRead(read) => self.on_ticker_read(cx, read, response.as_ref().ok()),
             Then::OptionSeed { base_coin, tickers } => {
                 self.startup.option_tickers_pending.remove(&base_coin);
                 if let Some(error) = failure {
@@ -2982,6 +3023,15 @@ fn ticker_from_rest(t: &TickerRow<'_>, inverse: bool) -> Ticker {
             volume * last
         },
     }
+}
+
+/// A row read after startup, with the quote volume the stream reports.
+fn ticker_as_streamed(t: &TickerRow<'_>, inverse: bool) -> Ticker {
+    let mut ticker = ticker_from_rest(t, inverse);
+    if !inverse {
+        ticker.quote_volume = float_of(&t.turnover24h);
+    }
+    ticker
 }
 
 // Startup and explicit refresh use one decoder without sharing their admission policy.
@@ -3287,10 +3337,7 @@ impl BybitLinear {
             // delivers an answer for a retired attempt. A discovery read still
             // fails through, so its in-flight flag clears and it is retried.
             if cx.validate_http_context(&read).is_err() {
-                if matches!(
-                    pending.then,
-                    Then::Markets { .. } | Then::Tickers(_) | Then::OptionSeed { .. }
-                ) {
+                if pending.then.is_discovery() {
                     self.on_public_response(cx, pending.then, Err("discovery read retired"));
                 }
                 return;
@@ -3441,6 +3488,7 @@ impl Venue for BybitLinear {
             Then::Candles(read) => Self::candles_failed(cx, read, error),
             Then::Identity(context) => self.identity_response(cx, context, Err(error)),
             Then::Leverage(read) => self.leverage_response(cx, read, Err(error)),
+            Then::TickerRead(read) => self.on_ticker_read(cx, read, None),
             Then::Options(request) => self.on_options_response(cx, request, Err(error)),
             Then::History(request) => self.on_history_failed(cx, request, error),
             Then::Closed(request) => self.on_closed_failed(cx, *request, error),
@@ -3722,6 +3770,7 @@ impl Venue for BybitLinear {
                     }
                 }
                 self.sync_option_streams(cx);
+                self.sync_ticker_streams(cx);
             }
         }
     }
@@ -3759,6 +3808,7 @@ impl Venue for BybitLinear {
             }
             LifecycleEvent::Ready { .. } if channel == Channel::Public => {
                 self.public.ticker_references.clear();
+                self.public.heard_tickers.clear();
                 let category = self.category;
                 let spot = self.variant.is_spot();
                 for (symbol, state) in &mut self.books {
@@ -3838,8 +3888,9 @@ impl Venue for BybitLinear {
 
     fn on_response(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, response: Response<'_>) {
         self.respond(cx, pending, response);
-        // A read or write answer can open or close an option position or order.
+        // A read or write answer can open or close a position or order.
         self.sync_option_streams(cx);
+        self.sync_ticker_streams(cx);
     }
 
     fn on_stream_error(
@@ -3903,10 +3954,7 @@ impl Venue for BybitLinear {
         // Preserve typed limit evidence and headers; successful discovery still
         // requires its streamed list.
         if matches!(pending.then, Then::Fees(_) | Then::RefreshMarkets(_))
-            || (matches!(
-                pending.then,
-                Then::Markets { .. } | Then::Tickers(_) | Then::OptionSeed { .. }
-            ) && matches!(venue_error(&response), Some((10006, _))))
+            || (pending.then.is_discovery() && matches!(venue_error(&response), Some((10006, _))))
         {
             return self.on_response(cx, pending, response);
         }
@@ -3932,7 +3980,7 @@ impl Venue for BybitLinear {
         }
         match &mut pending.then {
             Then::Candles(read) => Self::candles_item(cx, read, item),
-            Then::RefreshMarkets(page) => self.refresh_item(page, item),
+            Then::RefreshMarkets(page) => self.refresh_item(cx.store, page, item),
             Then::Account(request) => self.on_account_item(cx, request, item),
             Then::Options(request) => {
                 let context = request.context().clone();
@@ -3984,6 +4032,10 @@ impl Venue for BybitLinear {
             }
             if let Then::Leverage(read) = pending.then {
                 self.leverage_response(cx, read, Err(error));
+                return;
+            }
+            if let Then::TickerRead(read) = pending.then {
+                self.on_ticker_read(cx, read, None);
                 return;
             }
             // A page or its re-read keeps the signer's typed error.
@@ -4053,7 +4105,10 @@ impl Venue for BybitLinear {
     }
 
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
-        if self.on_unlisted_timer(cx, timer) || self.on_option_timer(cx, timer) {
+        if self.on_unlisted_timer(cx, timer)
+            || self.on_option_timer(cx, timer)
+            || self.on_ticker_interest_timer(cx, timer)
+        {
             return;
         }
         if self.fresh_positions_timer == Some(timer) {
@@ -4088,6 +4143,7 @@ impl Venue for BybitLinear {
                 to_ms,
             } => self.start_closed_positions(cx, command, symbol, from_ms, to_ms),
             safe_cex_engine::VenueAction::ReadPositions => self.read_positions(cx),
+            safe_cex_engine::VenueAction::ReadTicker { symbol } => self.read_ticker(cx, symbol),
             safe_cex_engine::VenueAction::FetchBalanceInfo => {
                 // A cached answer still needs this command's own authority.
                 let Ok(context) = cx.admit_http_command(policy::read_policy()) else {
@@ -4098,6 +4154,18 @@ impl Venue for BybitLinear {
             }
             _ => safe_cex_engine::unsupported_venue_action(cx, command),
         }
+    }
+
+    fn stale_tickers(&self, store: &safe_cex_engine::Store, now: f64) -> Vec<String> {
+        self.stale_tickers(store, now)
+    }
+
+    fn on_ticker_interest(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        interest: safe_cex_engine::ticker_interest::TickerInterest,
+    ) {
+        self.set_ticker_interest(cx, interest);
     }
 
     fn on_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {

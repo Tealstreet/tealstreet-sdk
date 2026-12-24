@@ -1132,6 +1132,10 @@ pub struct TriggerRefusedT0 {
     /// `tooLarge`, or the first refused action's reason (§6.3).
     pub reason: ReasonCode,
     pub actions: Vec<TriggerActionT0>,
+    /// How many refusals for this reason the event stands for; absent means 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub count: Option<u32>,
 }
 
 /// A market price is not T1: the fired price and the user's own threshold are T0 (§6.5).
@@ -1687,6 +1691,7 @@ impl AccountBody {
             Self::TriggerExecuted { t0 } => validate_actions(&t0.automation_id, &t0.actions),
             Self::TriggerRefused { t0 } => {
                 reason(&t0.reason)?;
+                check(t0.count != Some(0), Invalid::Bounds)?;
                 validate_actions(&t0.automation_id, &t0.actions)
             }
             Self::AlertFired { t0 } => {
@@ -2225,6 +2230,34 @@ mod tests {
             },
             push: None,
         }
+    }
+
+    #[test]
+    fn a_refusal_without_a_count_reads_and_writes_as_before() {
+        let refused = |t0: Value| {
+            let mut event = serde_json::to_value(fill()).unwrap();
+            event["kind"] = json!("trigger.refused");
+            event["t0"] = t0;
+            event.as_object_mut().unwrap().remove("t1");
+            serde_json::from_value::<AccountEventV1>(event)
+        };
+        let old = json!({"automationId": "hook", "reason": "paused", "actions": []});
+        let event = refused(old.clone()).unwrap();
+        event.body.validate().unwrap();
+        assert_eq!(serde_json::to_value(&event).unwrap()["t0"], old);
+
+        let mut counted = old;
+        counted["count"] = json!(12);
+        let event = refused(counted.clone()).unwrap();
+        event.body.validate().unwrap();
+        let stored = serde_json::to_value(event.stored().unwrap()).unwrap();
+        assert_eq!(stored["t0"], counted);
+
+        counted["count"] = json!(0);
+        assert_eq!(
+            refused(counted).unwrap().body.validate(),
+            Err(Invalid::Bounds)
+        );
     }
 
     fn positions(t1: T1<PositionsT1>) -> AccountEventV1 {

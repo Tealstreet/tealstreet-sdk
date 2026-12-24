@@ -1435,7 +1435,7 @@ impl Venue for Polymarket {
                     Err("Options are not enabled on this account".into()),
                 );
             }
-            Command::SetTickerSymbols { .. } => {}
+            Command::SetTickerSymbols { .. } | Command::SetTickerInterest { .. } => {}
             Command::Venue { command, .. } => {
                 safe_cex_engine::unsupported_venue_action(cx, command)
             }

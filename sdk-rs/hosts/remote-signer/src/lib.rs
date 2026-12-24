@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 
 pub use link::{
     ECHO_PAD_CAP, EchoSize, Failure, MAX_RESPONSE_FIELD, Outbox, SIGN_TIMEOUT, SignerLink,
-    SocketId, TimeoutDiagnostic, TimeoutObserver,
+    SocketId, StopCancel, TimeoutDiagnostic, TimeoutObserver,
 };
 pub use policy::supports_remote_signing;
 pub use provider::{
@@ -406,3 +406,5 @@ mod tests;
 
 #[cfg(test)]
 mod join_proof_tests;
+#[cfg(test)]
+mod stop_tests;
