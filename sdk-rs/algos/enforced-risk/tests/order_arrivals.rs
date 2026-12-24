@@ -77,9 +77,13 @@ impl Host {
     }
 
     fn send(&mut self, order: usize, size: f64) {
+        self.send_as(order, size, true);
+    }
+
+    fn send_as(&mut self, order: usize, size: f64, market: bool) {
         let at = self.tick();
         let send = self.trade(json!({
-            "sendId": format!("s{order}"), "clientIds": [], "nativeSize": size, "marketFilled": true
+            "sendId": format!("s{order}"), "clientIds": [], "nativeSize": size, "marketFilled": market
         }));
         let reserved = reserve_send(&self.state, &of(send)).unwrap();
         let start = self.trade(json!({ "position": self.position, "at": at }));
@@ -312,5 +316,36 @@ fn a_fill_under_another_id_is_never_claimed() {
         assert!((host.counted() - (HELD + 2.0)).abs() < 1e-9);
         host.frame(1.0);
         assert!(host.counted() >= HELD + 2.0 - 1e-9);
+    }
+}
+
+/// An order that rests unfilled is judged from its first fill: another order's move before it is not its own, alone
+/// or beside an add still in flight, which keeps its own start.
+#[test]
+fn an_order_that_rests_is_not_hidden_by_a_move_before_its_first_fill() {
+    for direction in DIRECTIONS {
+        for beside_an_add in [false, true] {
+            let mut host = Host::new(direction, 0.0);
+            host.send_as(0, 0.05, false);
+            let mut whole = 0.05 + 0.05;
+            if beside_an_add {
+                host.send(1, 0.3);
+                whole += 0.3;
+            }
+            host.answer(0);
+            assert_eq!(host.state.journals.is_empty(), !beside_an_add);
+            host.frame(0.05); // another device's, its fill unheard
+            host.fill(0, 0.05);
+            assert!((host.counted() - whole).abs() < 1e-9, "{}", host.counted());
+            if beside_an_add {
+                host.frame(0.3);
+                host.fill(1, 0.3);
+                host.answer(1);
+                assert!(host.counted() >= whole - 1e-9);
+            }
+            host.frame(0.05);
+            assert!((host.counted() - whole).abs() < 1e-9, "{}", host.counted());
+            assert!(host.is_empty());
+        }
     }
 }

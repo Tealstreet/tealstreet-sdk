@@ -1724,13 +1724,10 @@ fn certainly_absorbed_in_full(
             }
         }
     }
-    // TS adds to a `Set` and reads it in fill order
-    absorbed.sort_unstable();
     absorbed
 }
 
-/// TS: certainlyAbsorbed. Indices of fills in every explanation of the move (TS `Set<number>`,
-/// ascending).
+/// TS: certainlyAbsorbed. Indices of fills in every explanation of the move, in the TS `Set`'s order.
 pub(crate) fn certainly_absorbed(
     fills: &[ReservationFill],
     moved: f64,
