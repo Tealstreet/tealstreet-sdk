@@ -1870,3 +1870,17 @@ fn a_snapshot_published_by_its_positions_covers_from_the_orders_release() {
         "the stop the list could not hold stays"
     );
 }
+
+/// The cover speaks only for carried markets; a row naming none might be on a carried one.
+#[test]
+fn an_uncarried_market_leaves_the_carried_ones_covered_and_an_unnamed_one_does_not() {
+    for (symbol, proves) in [("DOGE-USDT", true), ("", false)] {
+        let (mut e, _) = ready();
+        let read = orders_request(ask_for_cover(&mut e, 50.0));
+        let other = COVER_STOP.replace("BTC-USDT", symbol);
+        let body = ORDERS.replace("}]}", &format!("}},{other}]}}"));
+        response(&mut e, &read, 60.0, &body);
+        assert_eq!(covered(&mut e, 60.0), proves, "{symbol}");
+        assert!(e.store().order("stop").is_none(), "never claimed");
+    }
+}

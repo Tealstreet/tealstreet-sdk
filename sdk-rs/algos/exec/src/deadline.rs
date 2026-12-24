@@ -1,4 +1,4 @@
-use super::{Action, Exec, Host, Pending, log, message_of, reply};
+use super::{Action, Exec, Host, Pending, call_outcome, log, message_of, reply};
 use serde_json::{Value, json};
 
 pub(super) struct ExpiredOutcome {
@@ -6,9 +6,19 @@ pub(super) struct ExpiredOutcome {
     pub order_ids: Vec<Value>,
     pub error: Option<Value>,
     pub completed: bool,
+    /// Proven for the whole command, not only for the reply `error` describes.
+    pub nothing_sent: bool,
 }
 
 impl Exec {
+    /// A waited-for first step is the only one begun: an `@` step leaves no `last`.
+    pub(super) fn only_step_begun(&self, activity: (u64, usize), chain: Option<u64>) -> bool {
+        activity.1 == 0
+            && chain
+                .and_then(|id| self.chains.get(&id))
+                .is_some_and(|chain| chain.last.is_none())
+    }
+
     pub(super) fn complete_expired(
         &mut self,
         mut pending: Pending,
@@ -16,6 +26,15 @@ impl Exec {
         host: &mut impl Host,
     ) {
         let previous_successes = pending.succeeded;
+        // A nuke sends many calls, and its error can drop an earlier unanswered one.
+        let nothing_sent = result
+            .as_ref()
+            .err()
+            .is_some_and(|error| call_outcome(error) == "notSent")
+            && previous_successes == 0
+            && pending.failed == 0
+            && !pending.native_summary
+            && self.only_step_begun(pending.activity, pending.chain);
         let confirmed = result.is_ok();
         pending.succeeded += usize::from(confirmed);
         let mut error = result.as_ref().err().cloned();
@@ -111,6 +130,7 @@ impl Exec {
                 order_ids,
                 error,
                 completed: confirmed && pending.failed == 0 && pending.actions.is_empty(),
+                nothing_sent,
             },
             host,
         );
@@ -129,6 +149,7 @@ impl Exec {
             order_ids,
             error,
             completed,
+            nothing_sent,
         } = outcome;
         let skipped_steps = chain
             .and_then(|id| self.chains.remove(&id))
@@ -153,9 +174,13 @@ impl Exec {
         if let Some(ids) = error
             .as_ref()
             .and_then(|error| error["partialOrderIds"].as_array())
+            && let ids = ids
+                .iter()
+                .filter(|id| !order_ids.contains(id))
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
             && !ids.is_empty()
         {
-            let ids = ids.iter().filter_map(Value::as_str).collect::<Vec<_>>();
             message.push_str(&format!(" Check the status of orders {}.", ids.join(", ")));
         }
         if let Some(elements) = error
@@ -178,6 +203,7 @@ impl Exec {
                 .filter(|row| row["status"] == "placed")
                 .filter_map(|row| row["orderIds"].as_array())
                 .flatten()
+                .filter(|id| !order_ids.contains(id))
                 .filter_map(Value::as_str)
                 .collect();
             if !placed.is_empty() {
@@ -197,9 +223,9 @@ impl Exec {
                 result["error"] = json!(message);
                 result["errorReported"] = json!(true);
                 if let Some(mut error) = error {
-                    // This error describes one reply. It cannot prove the
-                    // whole expired command is safe to retry.
-                    if let Some(fields) = error.as_object_mut() {
+                    // This error describes one reply. Alone it cannot prove
+                    // the whole expired command is safe to retry.
+                    if !nothing_sent && let Some(fields) = error.as_object_mut() {
                         fields.insert("outcome".into(), json!("unknown"));
                     }
                     result["errorDetails"] = error;

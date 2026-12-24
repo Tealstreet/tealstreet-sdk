@@ -1591,3 +1591,22 @@ fn public_only_enqueue_refusals_keep_amend_targets_and_leave_placements_untagged
         );
     }
 }
+
+/// As the web TWAP preflight asks it: $10 at the source's price (TEAL-121).
+#[test]
+fn a_page_engine_prices_the_minimum_order_value_from_the_source_ticker() {
+    use safe_cex_engine::model::OrderType;
+    let (mut source, _) = ready("disabled");
+    let frame = source.snapshot_frame(1500.0).to_vec();
+    let (mut page, _) = page_engine();
+    page.apply_frame(1500.0, &frame, true).unwrap();
+    let store = page.store();
+    let market = store.market("BTC-PERP").unwrap();
+    let price = store.ticker("BTC-PERP").unwrap().last;
+    assert!(price > 0.0);
+    let minimum = page.order_minimum(market, OrderType::Market);
+    assert_eq!(
+        minimum.required(market, price, false, 2),
+        (10.0 / price).max(minimum.step)
+    );
+}

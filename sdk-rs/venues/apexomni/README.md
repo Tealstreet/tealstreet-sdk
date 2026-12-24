@@ -150,3 +150,6 @@ types and the `UNTRIGGERED` status under open orders, with an optional symbol fi
 paging. The cover dates from the orders reply's own release, also when the positions reply
 publishes the snapshot later. An order accepted, or left unconfirmed, while the read was out
 leaves it without a cover, because its row arrives after the acknowledgement.
+
+The cover speaks only for markets the client carries: an order on any other market neither blocks
+it nor is claimed absent. A row naming no market leaves the read without one.

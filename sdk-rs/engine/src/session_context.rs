@@ -123,6 +123,25 @@ impl Sessions {
         }
     }
 
+    /// The released write provably never left the host: it is registered again, not unknown.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn withdraw_release(
+        &mut self,
+        context: &Context,
+        request: RequestId,
+    ) -> Result<(), Error> {
+        let write = self
+            .state(context)?
+            .writes
+            .get_mut(&context.leg())
+            .ok_or(Error::State)?;
+        if *write != Write::Released(request) {
+            return Err(Error::State);
+        }
+        *write = Write::Registered(request);
+        Ok(())
+    }
+
     /// One fact per attempt, as in the command journal. Accepted and
     /// definitive refusal resolve a released write; an engine or codec failure
     /// makes it terminally unknown. Unreleased writes take only failure.
