@@ -878,9 +878,14 @@ impl Replay {
                     ("message", message_wire(&message)),
                 ])),
                 Event::RecheckAfter { k, delay_ms } => {
-                    self.timers
-                        .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone()));
-                    self.add_timer(self.now + delay_ms + 100.0, Timer::Recheck(k));
+                    let due = self.now + delay_ms + 100.0;
+                    let recheck = Timer::Recheck(k);
+                    let sooner =
+                        |(at, _, timer): &(f64, u64, Timer)| *timer == recheck && *at <= due;
+                    if !self.timers.iter().any(sooner) {
+                        self.timers.retain(|(_, _, timer)| *timer != recheck);
+                        self.add_timer(due, recheck);
+                    }
                 }
                 Event::RetryAfter { k, delay_ms } => {
                     let retry = Timer::Retry(k);
@@ -900,9 +905,6 @@ impl Replay {
                 Event::PassAgain { k } => {
                     self.rerun.insert(k);
                 }
-                Event::CancelRecheck { k } => self
-                    .timers
-                    .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone())),
                 Event::ClearWarning { .. } | Event::NearLiquidation { .. } | Event::Record(_) => {}
             }
         }
