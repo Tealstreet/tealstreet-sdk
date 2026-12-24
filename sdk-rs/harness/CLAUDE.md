@@ -5,6 +5,9 @@ Fresh optimized family/combined artifacts and executed native/SDK consumers
 must cover future-only edits, immutable quantities and retained issued outcomes.
 No profile, byte ceiling or replay policy is relaxed by this change.
 
+Incremental algo-store reads (TEAL-1021) change the shared Store, algo projection and WASM
+algo host, so every family needs fresh artifacts. Existing profiles and caps are unchanged.
+
 BloFin whole-position trigger projection recognizes native `size: -1` without
 negative display quantities. Its hedge closing-side controls preserve wire behavior;
 native changes require fresh BloFin/combined artifacts with existing caps and flags.

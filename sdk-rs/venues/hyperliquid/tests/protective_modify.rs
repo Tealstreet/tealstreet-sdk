@@ -323,6 +323,40 @@ fn definitive_fallback_refusal_restores_exact_original_once() {
     }
 }
 
+/// TEAL-1182: Auto SL knows its own stop after a reload by its cloid's tag alone, so a put-back
+/// keeps that tag, gives a trader's stop none, and never repeats the cancelled cloid.
+#[test]
+fn a_put_back_stop_keeps_the_ownership_its_client_id_carried() {
+    const TAG: &str = "0x74736173";
+    for (cloid, tagged) in [
+        (json!("0x74736173aaaaaaaaaaaaaaaaaaaaaaaa"), true),
+        (json!("0x11111111111111111111111111111111"), false),
+        (Value::Null, false),
+    ] {
+        let mut row = order("Stop Market", "80", "0");
+        row["cloid"] = cloid.clone();
+        let (mut e, _) = setup(&row);
+        let replacement = fallback_place(&mut e, &row);
+        reply(
+            &mut e,
+            &replacement,
+            200,
+            r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Invalid TP/SL price."}]}}}"#,
+        );
+        let actions = prepared_now(&mut e);
+        let actions = advance_packet_timers(&mut e, actions, 2668.);
+        let restored = action(write(&actions))["orders"][0].clone();
+        assert_eq!(restored["t"]["trigger"]["triggerPx"], "80");
+        let put_back = restored["c"].as_str().unwrap();
+        assert_eq!(put_back.starts_with(TAG), tagged, "{cloid}: {put_back}");
+        assert_eq!(put_back.len(), 34);
+        let lower_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        assert!(put_back[2..].bytes().all(lower_hex), "{put_back}");
+        assert_ne!(restored["c"], cloid);
+        assert_ne!(restored["c"], action(&replacement)["orders"][0]["c"]);
+    }
+}
+
 fn check_restore_failure(case: &str, retry_after_seconds: Option<f64>) {
     let row = order("Take Profit Market", "120", "0");
     let (mut e, _) = setup(&row);

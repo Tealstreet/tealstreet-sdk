@@ -44,6 +44,7 @@ import { clampReduceOnlyOrder, prepareOrder } from '../order/prepareOrder';
 import {
   assertCloseLikeOrderAmount,
   assertMinimumPrice,
+  assertSendableOrderSize,
   roundMarketCloseSize,
   roundPercentageCloseSize,
   roundOrderPrice,
@@ -153,6 +154,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       // correct — just less current.
       restingOrders: host.readRestingOrders?.(account) ?? host.getStore(account)?.orders ?? EMPTY,
       ticker: findTicker(order.symbol, account),
+      bitgetAccountMode: exchange?.bitgetAccountMode,
     });
   };
 
@@ -318,9 +320,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       if ('amount' in update && update.amount !== undefined) {
         assertCloseLikeOrderAmount(update.amount, order, market, exchange.name);
         const amount = roundOrderSizeToNearest(update.amount, market, exchange.name);
-        if (!Number.isFinite(amount) || amount < 0) {
-          throw new ScriptValidationError(`updateOrder: invalid amount for '${order.symbol}': ${update.amount}`);
-        }
+        assertSendableOrderSize(update.amount, amount, order);
         rounded.amount = amount;
       }
       const options = { ...patch, update: rounded, order } as UpdateOrderOpts;

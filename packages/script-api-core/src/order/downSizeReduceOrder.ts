@@ -84,11 +84,14 @@ export const downSizeReduceOrder = (
   {
     exchangeName,
     locksPositionSize = false,
+    bitgetAccountMode,
     onLocked,
   }: {
     exchangeName?: string;
-    /** `reduceOrdersLockPositionSize`: resting close orders hold position size at the venue. */
+    /** `reduceOrdersLockPositionSize`: resting reduce-only limits hold position size at the venue. */
     locksPositionSize?: boolean;
+    /** The exchange's detected mode. Only `'uta'` frees stops and take profits; undetected counts them. */
+    bitgetAccountMode?: 'classic' | 'uta';
     /** Told when held size, not the position, cut the order. */
     onLocked?: (lock: ReduceOrderLock) => void;
   } = {},
@@ -122,8 +125,12 @@ export const downSizeReduceOrder = (
     o.side === order.side &&
     (o.status === OrderStatus.Open || o.status === OrderStatus.Creating);
 
-  // Close orders the venue holds size for, at any price: reduce-only limits and sized plans.
-  const holding = locksPositionSize ? orders.filter((o) => resting(o) && o.reduceOnly && unfilled(o) > 0) : [];
+  // Close orders the venue holds size for, at any price. A unified Bitget account freezes nothing for stops and take
+  // profits (TEAL-1090). Trailing stops there are unproven and Classic partly fills an oversized close, so both count.
+  const frees = (o: Order) =>
+    bitgetAccountMode === 'uta' && (o.type === OrderType.StopLoss || o.type === OrderType.TakeProfit);
+  const holds = (o: Order) => o.reduceOnly && unfilled(o) > 0 && !frees(o);
+  const holding = locksPositionSize ? orders.filter((o) => resting(o) && holds(o)) : [];
   const locked = heldSize(holding);
   const free = position.contracts - locked;
   if (holding.length > 0 && roundToNearestMultiple(Math.max(0, free), precision) <= 0) {

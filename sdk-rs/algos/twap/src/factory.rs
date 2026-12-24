@@ -505,18 +505,44 @@ impl Inner {
         if Self::refresh_owner(inner, cx) {
             return;
         }
-        let effects = {
-            let mut env = inner.env.borrow_mut();
-            env.now = cx.now_ms().max(due_at);
-            let view = CxView {
-                cx,
-                chasers: &*inner.chasers,
-                client_ids: &inner.client_ids,
-                chaser_dispatched: Cell::new(false),
-            };
-            inner.book.borrow_mut().wake(&mut *env, &view)
-        };
+        let now = cx.now_ms().max(due_at);
+        let effects = Self::drive(inner, cx, now, |book, host, view| book.wake(host, view));
         Self::run(inner, cx, effects);
+    }
+
+    fn drive(
+        inner: &Rc<Self>,
+        cx: &AlgoCx,
+        now: f64,
+        step: impl FnOnce(&mut TwapBook, &mut CxEnv, &CxView<'_>) -> Vec<TwapEffect>,
+    ) -> Vec<TwapEffect> {
+        let mut host = inner.env.borrow_mut();
+        host.now = now;
+        let view = CxView {
+            cx,
+            chasers: &*inner.chasers,
+            client_ids: &inner.client_ids,
+            chaser_dispatched: Cell::new(false),
+        };
+        step(&mut inner.book.borrow_mut(), &mut host, &view)
+    }
+
+    #[cfg(feature = "ticker-interest")]
+    fn read_price(inner: &Rc<Self>, cx: &AlgoCx, twap_id: String, read: u64, symbol: String) {
+        let owner = inner.owner_snapshot();
+        let (inner, cx) = (inner.clone(), cx.clone());
+        cx.clone().spawn(async move {
+            let outcome = cx.fresh_price(&symbol).await;
+            let outcome = outcome.map_err(|error| error.message);
+            if Self::refresh_owner(&inner, &cx) | (inner.owner_snapshot() != owner) {
+                return;
+            }
+            let effects = Self::drive(&inner, &cx, cx.now_ms(), |book, host, view| {
+                book.price_read(&twap_id, read, outcome, host, view)
+            });
+            Self::run(&inner, &cx, effects);
+            inner.rescheduled.notify_one();
+        });
     }
 
     fn run(inner: &Rc<Self>, cx: &AlgoCx, effects: Vec<TwapEffect>) -> bool {
@@ -586,6 +612,15 @@ impl Inner {
                         &request,
                         &mut refused,
                     );
+                }
+                #[cfg(feature = "ticker-interest")]
+                TwapEffect::ReadPrice {
+                    twap_id,
+                    read,
+                    symbol,
+                } => {
+                    Self::read_price(inner, cx, twap_id, read, symbol);
+                    dispatched = true;
                 }
                 TwapEffect::RemoveChaser { chaser_id, .. } => inner.chasers.remove(cx, &chaser_id),
                 TwapEffect::CancelSlices {
@@ -989,6 +1024,11 @@ impl TwapMarketView for CxView<'_> {
                 ask: Some(ticker.ask),
                 last: Some(ticker.last),
             })
+    }
+
+    #[cfg(feature = "ticker-interest")]
+    fn is_stale(&self, symbol: &str) -> bool {
+        self.cx.port.store().is_stale(symbol)
     }
 
     fn chaser(&self, chaser_id: &str) -> Option<ChaserProgress> {

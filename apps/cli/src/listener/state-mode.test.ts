@@ -28,7 +28,7 @@ it.skipIf(process.platform === 'win32')('writes a new listener id owner-only', a
 
 const legacyId = '0f8b3c4e-6a1d-4b2f-9e7a-5c3d2b1a0f9e';
 
-// NX #10710: the listener id stays put (webhook claims route by it); a first pairing is
+// NX #10710: the listener id stays put (web clients pin it); a first pairing is
 // checked against a separate secret that never crosses the socket and is only ever 0600.
 it('keeps a pre-upgrade listener id, and keeps the pairing secret apart from it', async () => {
   writeFileSync(join(dir, 'listener.json'), JSON.stringify({ listenerId: legacyId }), { mode: 0o600 });

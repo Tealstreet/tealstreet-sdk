@@ -2666,6 +2666,7 @@ fn empty_order() -> PlaceOrderOpts {
         bybit_slippage_tolerance_ticks: None,
         implied_volatility: None,
         attached_stop_scope: None,
+        replaces_order_id: None,
     }
 }
 /// One native step: a Mutation with its one classified V1 -1022 resend.

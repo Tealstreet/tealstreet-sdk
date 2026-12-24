@@ -680,6 +680,35 @@ impl Account {
         self.signing.resident()
     }
 
+    /// An automation dispatch's send gates (TEAL-656): whether a leg may still start (its
+    /// deadline not reached, the resident key still signing), and, on a venue that fences its
+    /// writes, the same as each command's send authority, so a leg queued past either is not sent.
+    pub(crate) fn automation_gates(
+        &self,
+        deadline_ms: u64,
+    ) -> (
+        Arc<dyn Fn() -> bool + Send + Sync>,
+        Option<safe_cex_engine::CommandAuthority>,
+    ) {
+        let signing = Arc::downgrade(&self.signing);
+        let may_start: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            now_ms() < deadline_ms
+                && signing
+                    .upgrade()
+                    .is_some_and(|signing| signing.resident_available())
+        });
+        let authority = self.handle.fences_command_writes().then(|| {
+            let lease = self.signing.resident_authority();
+            Arc::new(move || {
+                if now_ms() >= deadline_ms {
+                    return None;
+                }
+                lease.as_ref()?()
+            }) as safe_cex_engine::CommandAuthority
+        });
+        (may_start, authority)
+    }
+
     pub(crate) fn actual_signing_mode(&self) -> crate::envelope::AccountSigningMode {
         if self.delegated().is_some() {
             crate::envelope::AccountSigningMode::Delegated
@@ -965,6 +994,25 @@ impl Account {
         }
         let holders = self.holders.lock().unwrap();
         holders.has_label(name)
+    }
+
+    /// Every label the box knows for this account, the set `has_label` tests: its name, its
+    /// holders' labels and those kept after they left and through retention. The resident folds
+    /// its farthest-bracket record under each (REALTIME_EVENTS_v1 §14).
+    pub(crate) fn known_labels(&self) -> std::collections::BTreeSet<String> {
+        let holders = self.holders.lock().unwrap();
+        let mut labels = std::collections::BTreeSet::from([self.name.clone()]);
+        labels.extend(holders.departed_labels.iter().cloned());
+        labels.extend(
+            holders
+                .labels
+                .values()
+                .flat_map(|held| held.keys().cloned()),
+        );
+        if let Some(retention) = &holders.retention {
+            labels.extend(retention.labels.iter().cloned());
+        }
+        labels
     }
 
     /// Labels a park holder keeps; an unlabeled park holder holds the account name.
@@ -1352,6 +1400,8 @@ struct Parked {
     /// The socket that parked these accounts.
     socket: u64,
     accounts: Vec<(Arc<Account>, u64)>,
+    /// The grace window's end. Checked by every claim, so a late expiry timer never extends it.
+    expires_at: tokio::time::Instant,
     alias_until: Option<u64>,
     /// The one socket whose resume consumed this id; only it may claim DELEGATED labels.
     resumed_by: Option<u64>,
@@ -1545,6 +1595,8 @@ pub struct Registry {
     /// TEAL-835: each account's resident Auto SL held placements, by `(user, registry_name)`,
     /// so a rebuilt account's resident inherits them; memory only, never past this box.
     resident_holds: Mutex<HashMap<(String, String), crate::resident_auto_stop::Holds>>,
+    /// TEAL-656: one automation dispatch at a time per account, across account rebuilds.
+    pub(crate) automation_lanes: Arc<crate::automation_lanes::Lanes>,
     /// Resumable sessions still open, by resume id: a resume of one whose drop
     /// the server has not seen yet (no close frame) takes it over.
     open: Mutex<HashMap<String, OpenSession>>,
@@ -1652,6 +1704,8 @@ pub enum Drain {
 /// A still-open resumable session, as a resume of its id reaches it.
 struct OpenSession {
     user: String,
+    /// The in-band proof issued to this session; a takeover must present it.
+    proof: String,
     socket: u64,
     /// Tells its socket loop to close now, as though the drop had been seen.
     close: Arc<tokio::sync::Notify>,
@@ -2136,6 +2190,7 @@ impl Registry {
             delegated_bars: Mutex::default(),
             released_twaps: ReleasedTwaps::default(),
             resident_holds: Mutex::default(),
+            automation_lanes: Arc::default(),
             open: Mutex::default(),
             threads,
             ids: AtomicU64::new(1),
@@ -3416,7 +3471,7 @@ impl Registry {
 
     /// Releases a holder; DELEGATED disconnects start their separate retention clock.
     pub fn release(self: &Arc<Self>, account: &Arc<Account>, holder: u64, disposal: Disposal) {
-        self.release_with_labels(account, holder, disposal, Vec::new(), Vec::new());
+        self.release_with_labels(account, holder, disposal, Vec::new(), Vec::new(), None);
     }
 
     fn release_with_labels(
@@ -3426,6 +3481,7 @@ impl Registry {
         disposal: Disposal,
         mut labels: Vec<String>,
         mut leaving: Vec<Arc<str>>,
+        page: Option<crate::algos::LeavingPage>,
     ) {
         let page_dispose = matches!(disposal, Disposal::PageDisposed | Disposal::Orphaned);
         let (last, stopped, delegated_live, delegated) = {
@@ -3481,7 +3537,12 @@ impl Registry {
         if last && delegated {
             self.dispose_departed_delegated(account, disposal);
         } else if last {
+            if let Some(page) = page {
+                account.running.page_leaves(page);
+            }
             self.dispose_for(account, disposal, "account disposed", None);
+        } else if let Some(page) = page {
+            page.still_held();
         }
     }
 
@@ -3491,6 +3552,18 @@ impl Registry {
         holder: u64,
         label: &str,
         disposal: Disposal,
+    ) {
+        self.release_page(account, holder, label, disposal, None);
+    }
+
+    /// `release_label` for a page that stays to sign its algos' stop cancels.
+    pub(crate) fn release_page(
+        self: &Arc<Self>,
+        account: &Arc<Account>,
+        holder: u64,
+        label: &str,
+        disposal: Disposal,
+        page: Option<crate::algos::LeavingPage>,
     ) {
         let page_dispose = matches!(disposal, Disposal::PageDisposed | Disposal::Orphaned)
             && account.delegated().is_some();
@@ -3532,7 +3605,16 @@ impl Registry {
         if stop {
             self.dispose_departed_delegated(account, disposal);
         } else if !still_held {
-            self.release_with_labels(account, holder, disposal, vec![label.to_owned()], leaving);
+            self.release_with_labels(
+                account,
+                holder,
+                disposal,
+                vec![label.to_owned()],
+                leaving,
+                page,
+            );
+        } else if let Some(page) = page {
+            page.still_held();
         }
     }
 
@@ -3704,6 +3786,9 @@ impl Registry {
             }
             return;
         }
+        if let Some(link) = &account.link {
+            account.running.sign_stop_through(link);
+        }
         let handed = account.algos.as_ref().is_some_and(|algos| {
             algos
                 .send(crate::algos::AlgoInput::Dispose {
@@ -3718,6 +3803,12 @@ impl Registry {
                 link.mark_unavailable();
             }
             account.handle.dispose();
+            // Dropped instead when an algo host died: its orders are unknown.
+            if let Some(page) = account.running.take_leaving()
+                && account.algos.is_none()
+            {
+                page.stopped(Vec::new());
+            }
         }
     }
 
@@ -3996,6 +4087,7 @@ impl Registry {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn release_twaps_for_test(&self, user: &str, init: &InitPayload, twaps: &[&str]) {
         let name = identity::registry_name(user, init).unwrap();
         let until = tokio::time::Instant::now() + retention::DELEGATED_RETENTION;
@@ -4650,6 +4742,7 @@ impl Registry {
                 user: user.to_owned(),
                 socket,
                 accounts: parked,
+                expires_at: tokio::time::Instant::now() + self.resume_grace,
                 alias_until: None,
                 resumed_by: None,
                 proof: None,
@@ -4705,6 +4798,7 @@ impl Registry {
         &self,
         resume_id: &str,
         user: &str,
+        proof: &str,
         socket: u64,
     ) -> Arc<tokio::sync::Notify> {
         let close = Arc::new(tokio::sync::Notify::new());
@@ -4712,6 +4806,7 @@ impl Registry {
             resume_id.to_owned(),
             OpenSession {
                 user: user.to_owned(),
+                proof: proof.to_owned(),
                 socket,
                 close: close.clone(),
                 parked: Vec::new(),
@@ -4731,15 +4826,17 @@ impl Registry {
 
     /// A resume naming a session still open for the same user: the old socket
     /// dropped without a close frame. Tells it to close; resolves once parked.
+    /// Only that session's in-band proof closes it, never the URL id alone (TEAL-376).
     pub fn take_over(
         &self,
         resume_id: &str,
         user: &str,
+        proof: Option<&str>,
     ) -> Option<tokio::sync::oneshot::Receiver<()>> {
         let mut open = self.open.lock().unwrap();
         let session = open
             .get_mut(resume_id)
-            .filter(|session| session.user == user)?;
+            .filter(|session| session.user == user && proof_matches(Some(&session.proof), proof))?;
         let (parked, wait) = tokio::sync::oneshot::channel();
         session.parked.push(parked);
         session.close.notify_one();
@@ -4751,6 +4848,7 @@ impl Registry {
     /// socket already resumed it and dropped before the page learned its new id (TEAL-1098).
     /// Only that session's hold goes; any other holder keeps the account. The release is
     /// immediate, since the page's `init` for a re-added account may follow at once.
+    /// The caller has checked that session's in-band proof with `resume_proven`.
     pub(crate) fn release_unresumed_label(
         self: &Arc<Self>,
         resume_id: &str,
@@ -4867,6 +4965,7 @@ impl Registry {
         };
         if entry.user != user
             || entry.alias_until.is_some()
+            || tokio::time::Instant::now() >= entry.expires_at
             || crate::auth::Verifier::check_expiry(Some(token.1), now_ms()).is_err()
         {
             return Vec::new();
@@ -4922,6 +5021,27 @@ impl Registry {
 }
 
 impl Registry {
+    /// Whether `proof` is the in-band proof issued to the session `resume_id` names, parked or
+    /// still open. The URL's resume id alone never authorizes a resume or a takeover (TEAL-376).
+    pub fn resume_proven(&self, resume_id: &str, user: &str, proof: Option<&str>) -> bool {
+        // The open entry first: `close` binds the parked proof before it drops the open entry, so
+        // once the open entry is gone the parked proof is already bound. No window refuses it.
+        if let Some(open) = self
+            .open
+            .lock()
+            .unwrap()
+            .get(resume_id)
+            .map(|session| (session.user.clone(), session.proof.clone()))
+        {
+            return open.0 == user && proof_matches(Some(&open.1), proof);
+        }
+        self.parked
+            .lock()
+            .unwrap()
+            .get(resume_id)
+            .is_some_and(|entry| entry.user == user && proof_matches(entry.proof.as_deref(), proof))
+    }
+
     /// Binds the parking socket's in-band proof; called before `session_closed`.
     pub fn bind_resume_proof(&self, resume_id: &str, proof: &str) {
         if let Some(entry) = self.parked.lock().unwrap().get_mut(resume_id) {
@@ -4932,10 +5052,11 @@ impl Registry {
     /// DELEGATED labels still parked under `resume_id` that `socket` may claim.
     pub fn delegated_resumable(&self, resume_id: &str, user: &str, socket: u64) -> Vec<String> {
         let parked = self.parked.lock().unwrap();
-        let Some(entry) = parked
-            .get(resume_id)
-            .filter(|entry| entry.user == user && entry.resumed_by == Some(socket))
-        else {
+        let Some(entry) = parked.get(resume_id).filter(|entry| {
+            entry.user == user
+                && entry.resumed_by == Some(socket)
+                && tokio::time::Instant::now() < entry.expires_at
+        }) else {
             return Vec::new();
         };
         let mut labels: Vec<String> = entry
@@ -4971,6 +5092,7 @@ impl Registry {
             let entry = parked.get_mut(resume_id).filter(|entry| {
                 entry.user == user
                     && entry.resumed_by == Some(socket)
+                    && tokio::time::Instant::now() < entry.expires_at
                     && proof_matches(entry.proof.as_deref(), init.resume_proof.as_deref())
             })?;
             let index = entry.accounts.iter().position(|(account, park_holder)| {
@@ -5668,6 +5790,7 @@ pub mod testing {
     /// Whether a signature or resident write in flight holds the account's signer, which refuses
     /// a return to the browser `Busy`.
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn signer_busy(account: &Account) -> bool {
         matches!(
             account.signing.return_to_browser(0, Arc::new(|_| true)),
@@ -5677,6 +5800,7 @@ pub mod testing {
 
     /// The resident Auto SL gate the flag on gives `account`, published in `registry` (TEAL-835).
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn resident_auto_stop_gate_on(
         registry: &Registry,
         account: &Arc<Account>,
@@ -7299,13 +7423,61 @@ pub(crate) mod tests {
             .await;
     }
 
+    #[tokio::test]
+    async fn a_claim_after_the_window_is_refused_before_its_expiry_timer_runs() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut registry = registry();
+                Arc::get_mut(&mut registry).unwrap().resume_grace = Duration::from_millis(5);
+                let (account, _algos) = held_account();
+                registry.park("r1".into(), "u", vec![(account, 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
+                // Blocks the runtime, so the window's expiry task cannot run first (TEAL-376).
+                std::thread::sleep(Duration::from_millis(30));
+                let outbox: Outbox = Arc::new(|_| true);
+                assert!(
+                    registry
+                        .resume("r1", "u", 8, ("t".into(), u64::MAX), &|_| outbox.clone())
+                        .is_empty(),
+                    "the 60 s window is a deadline, not only a timer"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn only_the_sessions_in_band_proof_authorizes_its_resume_or_takeover() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = registry();
+                let _close = registry.open_session("r1", "u", "proof-r1", 7);
+                assert!(!registry.resume_proven("r1", "u", None), "the URL id alone");
+                assert!(!registry.resume_proven("r1", "u", Some("proof-r2")));
+                assert!(!registry.resume_proven("r1", "other", Some("proof-r1")));
+                assert!(!registry.resume_proven("r2", "u", Some("proof-r1")));
+                assert!(registry.resume_proven("r1", "u", Some("proof-r1")));
+                let (account, _algos) = held_account();
+                registry.park("r1".into(), "u", vec![(account, 7)]);
+                assert!(
+                    registry.resume_proven("r1", "u", Some("proof-r1")),
+                    "parked before its proof is bound: the open session still answers"
+                );
+                registry.bind_resume_proof("r1", "proof-r1");
+                registry.session_closed("r1");
+                assert!(registry.resume_proven("r1", "u", Some("proof-r1")));
+                assert!(!registry.resume_proven("r1", "u", Some("proof-r2")));
+                assert!(!registry.resume_proven("r1", "u", None));
+            })
+            .await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_abrupt_drop_resumed_at_8s_takes_over_the_open_session() {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let registry = registry();
                 let (account, mut algos) = held_account();
-                let taken_over = registry.open_session("r1", "u", 7);
+                let taken_over = registry.open_session("r1", "u", "proof-r1", 7);
                 // The old socket loop as http.rs runs it: it never saw the drop,
                 // and closes and parks only when the resume tells it to.
                 let old = {
@@ -7326,11 +7498,19 @@ pub(crate) mod tests {
                     "nothing is parked while the old socket looks open"
                 );
                 assert!(
-                    registry.take_over("r1", "other").is_none(),
+                    registry
+                        .take_over("r1", "other", Some("proof-r1"))
+                        .is_none(),
                     "never another user's"
                 );
+                for presented in [None, Some("proof-r2")] {
+                    assert!(
+                        registry.take_over("r1", "u", presented).is_none(),
+                        "never the URL id alone (TEAL-376)"
+                    );
+                }
                 registry
-                    .take_over("r1", "u")
+                    .take_over("r1", "u", Some("proof-r1"))
                     .expect("the open session")
                     .await
                     .unwrap();

@@ -234,7 +234,7 @@ describe('order tools', () => {
     expect(updateOrder).toHaveBeenCalledWith(expect.objectContaining({ update: { amount: 0.012 } }));
 
     await expect(run('amend_order', exchange, { orderId: '1', amount: 0.0002 })).rejects.toThrow(
-      'below the venue lot size',
+      'below the venue lot step',
     );
     expect(updateOrder).toHaveBeenCalledTimes(1);
   });

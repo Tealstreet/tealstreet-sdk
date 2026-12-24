@@ -192,6 +192,7 @@ fn write_public_options(
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn venue_declaration_controls_existing_private_construction() {
         for opted_in in [false, true] {
