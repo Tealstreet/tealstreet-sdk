@@ -578,3 +578,117 @@ fn a_queued_placement_whose_client_id_went_live_never_joins_its_neighbours_batch
         );
     }
 }
+
+fn stop_row(oid: u64, cloid: &str) -> String {
+    json!({"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":oid,"cloid":cloid,
+        "side":"A","limitPx":"76","triggerPx":"80","origSz":"0","sz":"0","reduceOnly":true,
+        "orderType":"Stop Market","isTrigger":true,"isPositionTpsl":true},"status":"open"}]})
+    .to_string()
+}
+fn cancel(e: &mut Engine<Hyperliquid>, command: u32, id: &str, named: Option<bool>) {
+    e.handle(
+        safe_cex_engine::test_support::dispatch_now(e).max(2001.0),
+        Event::Command(match named {
+            None => Command::CancelOrders {
+                command,
+                ids: vec![id.into()],
+            },
+            Some(own_orders) => Command::CancelOrdersWithSymbols {
+                command,
+                orders: vec![safe_cex_engine::model::CancelOrderRef {
+                    id: id.into(),
+                    symbol: "BTC-PERP".into(),
+                }],
+                own_orders,
+            },
+        }),
+    );
+}
+
+fn accepted_stop() -> (Engine<Hyperliquid>, safe_cex_engine::SocketId) {
+    let (mut e, socket) = ready("disabled");
+    place(&mut e, 7, vec![full_position_stop(CLOID)]);
+    let first = writes(&fire_timers(&mut e));
+    reply(&mut e, &first[0], 200, WAITING);
+    fire_timers(&mut e);
+    (e, socket)
+}
+fn assert_cancels_oid_50(actions: &[Action], command: CommandId) {
+    assert!(failed(actions, command).is_none(), "{actions:?}");
+    let sent = writes(actions);
+    assert_eq!(sent.len(), 1, "{actions:?}");
+    let body: serde_json::Value = serde_json::from_str(sent[0].body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        body["action"],
+        json!({"type":"cancel","cancels":[{"a":0,"o":50}]})
+    );
+}
+
+/// TEAL-1121: an accepted full-position stop answers with no oid, so its cloid is the ID
+/// the caller holds. It cancels the listed row by that row's oid.
+#[test]
+fn a_full_position_stop_is_cancelled_by_the_client_id_its_placement_returned() {
+    for named in [None, Some(false), Some(true)] {
+        let (mut e, socket) = accepted_stop();
+        message(&mut e, socket, 2001.0, &stop_row(50, CLOID));
+        cancel(&mut e, 9, CLOID, named);
+        assert_cancels_oid_50(&fire_timers(&mut e), 9);
+    }
+}
+
+/// A cancel sent before the row is listed waits for it, then goes out at once.
+#[test]
+fn a_cancel_by_client_id_goes_out_as_soon_as_its_stop_is_listed() {
+    let (mut e, socket) = accepted_stop();
+    cancel(&mut e, 9, CLOID, None);
+    let actions = fire_timers(&mut e);
+    assert!(writes(&actions).is_empty(), "{actions:?}");
+    assert!(failed(&actions, 9).is_none(), "{actions:?}");
+    let now = safe_cex_engine::test_support::dispatch_now(&e);
+    message(&mut e, socket, now, &stop_row(50, CLOID));
+    assert_cancels_oid_50(&fire_timers(&mut e), 9);
+}
+
+/// Never listed: the refusal says that, never that the order is not open.
+#[test]
+fn a_stop_never_listed_refuses_its_cancel_as_not_listed_yet() {
+    for named in [None, Some(false), Some(true)] {
+        let (mut e, _) = accepted_stop();
+        cancel(&mut e, 9, CLOID, named);
+        let actions = e.drain_plain().collect();
+        let until = safe_cex_engine::test_support::dispatch_now(&e) + 10_001.0;
+        let actions = advance_packet_timers(&mut e, actions, until);
+        assert!(writes(&actions).is_empty(), "{named:?}: {actions:?}");
+        let error = failed(&actions, 9).expect("refused");
+        assert_eq!(error.outcome, Some(Outcome::NotSent), "{named:?}");
+        assert!(error.message.contains("hasn’t listed order"), "{error:?}");
+    }
+}
+
+#[test]
+fn a_client_id_two_open_orders_share_cancels_neither() {
+    let (mut e, socket) = ready("disabled");
+    message(&mut e, socket, 1900.0, &stop_row(50, CLOID));
+    message(&mut e, socket, 1901.0, &stop_row(51, CLOID));
+    cancel(&mut e, 8, CLOID, None);
+    let actions = fire_timers(&mut e);
+    assert!(writes(&actions).is_empty(), "{actions:?}");
+    let error = failed(&actions, 8).expect("ambiguous");
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert!(
+        error.message.contains("More than one open order"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_client_id_never_sent_or_listed_is_not_among_the_open_orders() {
+    let (mut e, _) = ready("disabled");
+    cancel(&mut e, 8, OTHER, None);
+    let actions = fire_timers(&mut e);
+    let error = failed(&actions, 8).expect("unknown");
+    assert!(
+        error.message.contains("isn’t among your open orders"),
+        "{error:?}"
+    );
+}
