@@ -231,9 +231,13 @@ Source: `TrailCommand.ts`.
 it closes the ones that are open and names the rest. The global variants still exit 0
 when there is nothing to close.
 
-**If the exchange's position list isn't complete, a position it leaves out may still be
-open.** `close` then says so and exits 1, the global variants too. On Derive the list never
-counts as complete, so closing when nothing is open always ends this way.
+**If a position might be missing from the list, `close` checks before it calls anything
+closed.** That is when the one you name isn't listed, when only one side is listed in hedge
+mode, and always for the global variants. It closes what is listed first (a partial close checks
+first), asks the exchange again where it can, and closes what that shows too. If the list
+can't be confirmed, `close` says a position may still be open and exits 1, even when it closed
+others. On Derive the list never counts as complete, so `close all`, and any close with nothing
+listed, always end this way.
 
 Plain `close` closes both legs in hedge mode. In `close long; close short`, a missing long
 stops the chain and **leaves the short open**: use plain `close`, or start the line with

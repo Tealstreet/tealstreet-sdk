@@ -1,11 +1,22 @@
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { nativeCloseSize, prepareCliOrder } from '../../order/prepareCliOrder';
-import { OrderSide, OrderType, PlaceOrderOpts, PositionSide } from '@tealstreet/safe-cex/src/types';
+import {
+  OrderSide,
+  OrderType,
+  type PlaceOrderOpts,
+  type Position,
+  PositionMode,
+  PositionSide,
+} from '@tealstreet/safe-cex/src/types';
 import { assertCloseLikeOrderAmount } from '@tealstreet/script-api-core/src/order/orderPricing';
 import { closeSelectorOf, isSizeToken } from '../../order/orderTokens';
+import { provePositions } from '../../order/positionProof';
 
-const MAY_BE_OPEN = "but the position list isn't complete, so one may still be open";
+type Exchange = NonNullable<CommandContext['exchange']>;
+
+const UNCONFIRMED = "but the position list couldn't be confirmed, so";
+const legOf = ({ symbol, side }: Pick<Position, 'symbol' | 'side'>): string => `${symbol}:${side}`;
 
 /**
  * Close command - closes positions, optionally partial.
@@ -110,78 +121,100 @@ export class CloseCommand extends TradingBaseCommand {
       possibleSymbols.push(ctx.symbol);
     }
 
-    const positions = exchange.store?.positions ?? [];
-    const held = onlyLongs ? 'long position' : onlyShorts ? 'short position' : 'position';
-    const unmatched: string[] = [];
+    const side = onlyLongs ? PositionSide.Long : onlyShorts ? PositionSide.Short : undefined;
+    const held = side ? `${side} position` : 'position';
+    const openOn = (symbol: string) => this.openPositions(exchange, side).filter((p) => p.symbol === symbol);
+    const sent = new Set<string>();
+    const sentOn = (symbol: string) =>
+      [PositionSide.Long, PositionSide.Short].filter((leg) => sent.has(legOf({ symbol, side: leg }))).length;
 
-    for (const symbol of possibleSymbols) {
-      const symbolPositions = positions.filter(
-        (position) =>
-          position.symbol === symbol &&
-          position.contracts !== 0 &&
-          (!onlyShorts && !onlyLongs
-            ? true
-            : onlyShorts
-              ? position.side === PositionSide.Short
-              : onlyLongs
-                ? position.side === PositionSide.Long
-                : false),
-      );
+    // Symbols whose listed rows may not be the whole answer: none, or one leg where the account can hold two.
+    const hedged = (p: Position) => exchange.store?.options?.isHedged || p.positionMode === PositionMode.Hedged;
+    const unsure = possibleSymbols.filter((symbol) => {
+      const rows = openOn(symbol);
+      return rows.length === 0 || (!side && rows.some(hedged) && new Set(rows.map((p) => p.side)).size === 1);
+    });
 
-      if (symbolPositions.length === 0) unmatched.push(symbol);
-
-      if (sizeArg && symbolPositions.length > 1) {
-        return this.error(
-          `Multiple positions on ${symbol} — use 'close long <size>' or 'close short <size>' to disambiguate`,
-        );
-      }
-
-      for (const position of symbolPositions) {
-        let amount: number;
-        if (sizeArg) {
-          try {
-            amount = this.parseSizeAndConvertIfUsd(exchange, symbol, sizeArg, true, position.side, 'position');
-          } catch (e) {
-            return this.error((e as Error).message);
-          }
-          // Cap at the position size — `close 200%` should not flip the
-          // position. Both sides must be NATIVE for the comparison to mean
-          // anything; `position.contracts` is base.
-          amount = this.capCloseAmount(exchange, symbol, amount, nativeCloseSize(exchange, position));
-        } else {
-          amount = nativeCloseSize(exchange, position);
+    const closeListed = async (symbols: readonly string[]): Promise<CommandResult | undefined> => {
+      // Filtered before the first send: one leg can be two rows, such as cross and isolated.
+      for (const position of symbols.flatMap(openOn).filter((p) => !sent.has(legOf(p)))) {
+        let order: PlaceOrderOpts;
+        try {
+          order = this.closeOrder(exchange, position, sizeArg);
+        } catch (e) {
+          if (sizeArg) return this.error((e as Error).message);
+          throw e;
         }
-
-        const order: PlaceOrderOpts = {
-          symbol,
-          side: position.side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy,
-          type: OrderType.Market,
-          amount,
-          reduceOnly: true,
-        };
-
-        await exchange.placeOrder(prepareCliOrder(exchange, order));
+        await exchange.placeOrder!(prepareCliOrder(exchange, order));
+        sent.add(legOf(position));
       }
+      return undefined;
+    };
+
+    const prove = provePositions(exchange);
+    // A second leg makes a partial close ambiguous, so that one looks first. A full close sends what it sees at once.
+    let leftOut = sizeArg && unsure.length > 0 ? await prove() : undefined;
+    const ambiguous = sizeArg && possibleSymbols.find((symbol) => openOn(symbol).length > 1);
+    if (ambiguous) {
+      return this.error(
+        `Multiple positions on ${ambiguous} — use 'close long <size>' or 'close short <size>' to disambiguate`,
+      );
+    }
+    const refused = await closeListed(possibleSymbols);
+    if (refused) return refused;
+    if (!sizeArg && unsure.length > 0) {
+      leftOut = await prove();
+      await closeListed(unsure);
     }
 
-    const proven = this.positionsProven(exchange);
-    const on = unmatched.join(', ');
-    const missing = proven ? `No ${held} open on ${on}` : `No ${held} is listed on ${on}, ${MAY_BE_OPEN}`;
-    if (unmatched.length === possibleSymbols.length) {
-      return this.error(`${missing}. Nothing was closed.${proven ? '' : ' Check your positions.'}`);
-    }
-    this.printSuccess(ctx, sizeArg ? 'Partial close placed' : 'Positions closed');
-    if (unmatched.length > 0 && !proven) {
-      const message = `${missing}. Check your positions.`;
-      return { ...this.error(message), errorDetails: { message, outcome: 'unknown' } };
-    }
-    if (unmatched.length > 0) this.printWarning(ctx, missing);
+    const proven = (symbol: string) => leftOut !== undefined && !leftOut.includes(symbol);
+    const flat = unsure.filter((symbol) => sentOn(symbol) === 0 && proven(symbol));
+    const unlisted = unsure.filter((symbol) => sentOn(symbol) === 0 && !proven(symbol));
+    const oneLeg = unsure.filter((symbol) => sentOn(symbol) === 1 && !side && !proven(symbol));
+    const notes: string[] = [];
+    if (flat.length > 0) notes.push(`No ${held} open on ${flat.join(', ')}`);
+    if (unlisted.length > 0)
+      notes.push(`No ${held} is listed on ${unlisted.join(', ')}, ${UNCONFIRMED} one may still be open`);
+    if (oneLeg.length > 0)
+      notes.push(`Only one side is listed on ${oneLeg.join(', ')}, ${UNCONFIRMED} the other may still be open`);
+
+    if (sent.size > 0) this.printSuccess(ctx, sizeArg ? 'Partial close placed' : 'Positions closed');
+    else notes.push('Nothing was closed');
+    if (unlisted.length + oneLeg.length > 0) return this.mayBeOpen(notes.join('. '));
+    if (sent.size === 0) return this.error(`${notes.join('. ')}.`);
+    if (flat.length > 0) this.printWarning(ctx, notes.join('. '));
     return this.success();
   }
 
-  /** A row can drop out of a loaded list for a moment; only the engine's complete list shows there is no position. */
-  private positionsProven(exchange: NonNullable<CommandContext['exchange']>): boolean {
-    return exchange.store?.loaded?.positionsComplete === true;
+  private mayBeOpen(says: string): CommandResult {
+    const message = `${says}. Check your positions.`;
+    return { ...this.error(message), errorDetails: { message, outcome: 'unknown' } };
+  }
+
+  private openPositions(exchange: Exchange, side?: PositionSide): Position[] {
+    return (exchange.store?.positions ?? []).filter((p) => p.contracts !== 0 && (!side || p.side === side));
+  }
+
+  /** The reduce-only market order that closes `position`, or `sizeArg` of it. */
+  private closeOrder(exchange: Exchange, position: Position, sizeArg: string | null): PlaceOrderOpts {
+    const { symbol, side } = position;
+    // Cap at the position size — `close 200%` should not flip the position. Both
+    // must be NATIVE for the comparison to mean anything; `contracts` is base.
+    const full = nativeCloseSize(exchange, position);
+    return {
+      symbol,
+      side: side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy,
+      type: OrderType.Market,
+      amount: sizeArg
+        ? this.capCloseAmount(
+            exchange,
+            symbol,
+            this.parseSizeAndConvertIfUsd(exchange, symbol, sizeArg, true, side, 'position'),
+            full,
+          )
+        : full,
+      reduceOnly: true,
+    };
   }
 
   /** Returns the first arg that looks like a USD size or percent. */
@@ -194,12 +227,7 @@ export class CloseCommand extends TradingBaseCommand {
     return null;
   }
 
-  private capCloseAmount(
-    exchange: NonNullable<CommandContext['exchange']>,
-    symbol: string,
-    requested: number,
-    full: number,
-  ): number {
+  private capCloseAmount(exchange: Exchange, symbol: string, requested: number, full: number): number {
     const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
     if (!market) throw new Error(`Market data not found for symbol ${symbol}`);
     // A position cap must not hide an invalid explicit native quantity.
@@ -209,7 +237,7 @@ export class CloseCommand extends TradingBaseCommand {
 
   private async executeGlobalClose(
     ctx: CommandContext,
-    exchange: NonNullable<CommandContext['exchange']>,
+    exchange: Exchange,
     args: string[],
     head: 'longs' | 'shorts' | 'allpos' | 'all' | string,
   ): Promise<CommandResult> {
@@ -220,89 +248,61 @@ export class CloseCommand extends TradingBaseCommand {
       return this.error('Exchange does not support placing orders');
     }
     const sizeArg = this.findSizeToken(args);
-    const allOpen = (exchange.store?.positions ?? []).filter((p) => p.contracts !== 0);
-
-    let targets = allOpen;
-    if (head === 'longs') {
-      targets = allOpen.filter((p) => p.side === PositionSide.Long);
-    } else if (head === 'shorts') {
-      targets = allOpen.filter((p) => p.side === PositionSide.Short);
-    }
-    // 'allpos' / 'all' → every open position, no filter.
+    const side = head === 'longs' ? PositionSide.Long : head === 'shorts' ? PositionSide.Short : undefined;
+    const label = side ?? 'open';
+    const held = side ? `${side} position` : 'position';
 
     // Drop whitelisted symbols before counting / firing. Whitelist is
     // a soft safety net for "I never want this auto-touched" — most
     // useful for long-term holds that share an exchange with active
     // trading positions.
-    const store = ctx.preprocessStore;
-    const skipped: string[] = [];
-    if (store) {
-      const before = targets;
-      targets = before.filter((p) => {
-        if (store.isWhitelisted(p.symbol)) {
-          skipped.push(p.symbol);
-          return false;
+    const whitelisted = (symbol: string) => ctx.preprocessStore?.isWhitelisted(symbol) ?? false;
+    const attempted = new Set<string>();
+    const skipped = new Set<string>();
+
+    const closeListed = async (): Promise<void> => {
+      const rows = this.openPositions(exchange, side).filter((p) => !attempted.has(legOf(p)));
+      const kept = new Set(rows.map((p) => p.symbol).filter((symbol) => whitelisted(symbol) && !skipped.has(symbol)));
+      kept.forEach((symbol) => skipped.add(symbol));
+      const targets = rows.filter((p) => !whitelisted(p.symbol));
+      if (kept.size > 0 && targets.length + attempted.size > 0)
+        this.printWarning(ctx, `Skipping whitelisted: ${[...kept].sort().join(', ')}`);
+      if (targets.length === 0) return;
+
+      let placed = 0;
+      for (const position of targets) {
+        attempted.add(legOf(position));
+        // Per-position: a global close walks every open position, and one symbol
+        // whose market has not loaded must not abort the rest of the sweep. Sizing
+        // is inside the try too, because `nativeCloseSize` refuses a missing market.
+        try {
+          await placeOrder(prepareCliOrder(exchange, this.closeOrder(exchange, position, sizeArg)));
+          placed++;
+        } catch (e) {
+          this.printError(ctx, `${position.symbol}: ${(e as Error).message}`);
         }
-        return true;
-      });
-    }
-
-    if (targets.length === 0) {
-      const skippedNote =
-        skipped.length > 0 ? ` (skipped whitelisted: ${[...new Set(skipped)].sort().join(', ')})` : '';
-      const kind = head === 'allpos' || head === 'all' ? 'open' : head === 'longs' ? 'long' : 'short';
-      if (!this.positionsProven(exchange)) {
-        return this.error(
-          `No ${kind} positions are listed, ${MAY_BE_OPEN}. Nothing was closed. Check your positions.${skippedNote}`,
-        );
       }
-      this.printInfo(ctx, `(no ${kind === 'open' ? kind : head} positions to close)${skippedNote}`);
-      return this.success();
+      this.printSuccess(
+        ctx,
+        sizeArg ? `Partial close placed on ${placed} ${label} position(s)` : `Closing ${placed} ${label} position(s)`,
+      );
+    };
+
+    const prove = provePositions(exchange);
+    await closeListed();
+    // The listed ones never wait for this read. It may show positions the store didn't have yet.
+    const leftOut = await prove();
+    await closeListed();
+
+    const skippedNote = skipped.size > 0 ? ` (skipped whitelisted: ${[...skipped].sort().join(', ')})` : '';
+    if (!leftOut || leftOut.some((symbol) => !whitelisted(symbol))) {
+      return this.mayBeOpen(
+        attempted.size > 0
+          ? `This covers only the listed positions. The position list couldn't be confirmed, so another ${held} may still be open`
+          : `No ${label} positions are listed, ${UNCONFIRMED} one may still be open. Nothing was closed${skippedNote}`,
+      );
     }
-    if (skipped.length > 0) {
-      this.printWarning(ctx, `Skipping whitelisted: ${[...new Set(skipped)].sort().join(', ')}`);
-    }
-
-    let placed = 0;
-    for (const position of targets) {
-      // Per-position: a global close walks every open position, and one symbol
-      // whose market has not loaded must not abort the rest of the sweep.
-      //
-      // SIZING is inside the try, not just the placement. `nativeCloseSize`
-      // refuses a missing market, and it used to sit outside this block — so
-      // one unloaded symbol would have thrown past the catch and killed the
-      // sweep, which is the regression this comment was written about.
-      try {
-        const full = nativeCloseSize(exchange, position);
-        const amount = sizeArg
-          ? this.capCloseAmount(
-              exchange,
-              position.symbol,
-              this.parseSizeAndConvertIfUsd(exchange, position.symbol, sizeArg, true, position.side, 'position'),
-              full,
-            )
-          : full;
-
-        const order: PlaceOrderOpts = {
-          symbol: position.symbol,
-          side: position.side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy,
-          type: OrderType.Market,
-          amount,
-          reduceOnly: true,
-        };
-
-        await placeOrder(prepareCliOrder(exchange, order));
-        placed++;
-      } catch (e) {
-        this.printError(ctx, `${position.symbol}: ${(e as Error).message}`);
-      }
-    }
-
-    const label = head === 'longs' ? 'long' : head === 'shorts' ? 'short' : 'open';
-    this.printSuccess(
-      ctx,
-      sizeArg ? `Partial close placed on ${placed} ${label} position(s)` : `Closing ${placed} ${label} position(s)`,
-    );
+    if (attempted.size === 0) this.printInfo(ctx, `(no ${side ? head : label} positions to close)${skippedNote}`);
     return this.success();
   }
 }

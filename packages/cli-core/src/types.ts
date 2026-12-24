@@ -59,6 +59,7 @@ export interface ExchangeLike {
     orders?: Order[];
     hasOrdersReadCover?: (symbol: string, token: string) => boolean;
     positions?: Position[];
+    options?: { isHedged?: boolean };
     tickers?: Ticker[];
     balance?: Balance;
     /** Per-symbol settings the venue reported, including flat symbols. */

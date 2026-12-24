@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { CloseCommand } from './CloseCommand';
 import type { CommandContext } from '../Command';
-import { OrderSide, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderType, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
 import type { ExchangeLike } from '../../types';
 import { MemoryPreprocessStore } from '../../preprocess/memoryStore';
 
@@ -352,6 +352,9 @@ describe('CloseCommand', () => {
   // TEAL-1175: `close long` while short said "Positions closed" and exited 0.
   describe('when a named position is not open', () => {
     const short = [{ symbol: 'BTCUSDT', side: PositionSide.Short, contracts: 1 }];
+    const long = (symbol: string) => ({ symbol, side: PositionSide.Long, contracts: 1 });
+    const closes = (exchange: ExchangeLike) =>
+      vi.mocked(exchange.placeOrder!).mock.calls.map(([order]) => `${order.symbol} ${order.side}`);
 
     it.each([
       [['close', 'long'], short, 'No long position open on BTCUSDT. Nothing was closed.'],
@@ -391,7 +394,7 @@ describe('CloseCommand', () => {
         const exchange = incomplete(positions);
         const ctx = createMockContext(args, exchange, 'BTCUSDT');
         const result = await command.execute(ctx);
-        expect(result.success).toBe(false);
+        expect(result).toMatchObject({ success: false, errorDetails: { outcome: 'unknown' } });
         expect(result.error).toContain(says);
         expect(result.error).toContain('may still be open. Nothing was closed. Check your positions.');
         expect(exchange.placeOrder).not.toHaveBeenCalled();
@@ -406,6 +409,154 @@ describe('CloseCommand', () => {
         expect(result).toMatchObject({ success: false, errorDetails: { outcome: 'unknown' } });
         expect(result.error).toContain('No position is listed on BTCUSDT');
       });
+
+      it.each(['all', 'longs'])('close %s closes what is listed, then fails for the rest', async (head) => {
+        const exchange = incomplete([long('BTCUSDT')]);
+        const ctx = createMockContext(['close', head], exchange);
+        const result = await command.execute(ctx);
+        expect(closes(exchange)).toEqual(['BTCUSDT sell']);
+        expect(ctx.adapter.printSuccess).toHaveBeenCalledTimes(1);
+        expect(result).toMatchObject({ success: false, errorDetails: { outcome: 'unknown' } });
+        expect(result.error).toContain('may still be open. Check your positions.');
+      });
+
+      it.each([
+        ['the account', (exchange: ExchangeLike) => (exchange.store!.options = { isHedged: true })],
+        [
+          'the position',
+          (exchange: ExchangeLike) => (exchange.store!.positions![0].positionMode = PositionMode.Hedged),
+        ],
+      ])('close fails after one leg when %s is hedged', async (_, hedge) => {
+        const exchange = incomplete([long('BTCUSDT')]);
+        hedge(exchange);
+        const result = await command.execute(createMockContext(['close'], exchange));
+        expect(closes(exchange)).toEqual(['BTCUSDT sell']);
+        expect(result).toMatchObject({ success: false, errorDetails: { outcome: 'unknown' } });
+        expect(result.error).toContain('Only one side is listed on BTCUSDT');
+      });
+
+      it.each([
+        ['one-way', ['close'], [long('BTCUSDT')], false],
+        ['both legs listed', ['close'], [long('BTCUSDT'), ...short], true],
+        ['side named', ['close', 'long'], [long('BTCUSDT')], true],
+      ])('close succeeds when nothing can be missing: %s', async (_, args, positions, isHedged) => {
+        const exchange = incomplete(positions);
+        exchange.store!.options = { isHedged };
+        expect((await command.execute(createMockContext(args, exchange))).success).toBe(true);
+        expect(exchange.placeOrder).toHaveBeenCalledTimes(positions.length);
+      });
+    });
+
+    // `buy 1; close`: the engine's flag is still true from its last full read, before the fill.
+    describe('where the exchange has a fresh positions read', () => {
+      const fresh = (
+        before: Parameters<typeof createMockExchange>[0],
+        read: () => { after?: typeof before; skipped?: string[] },
+      ) => {
+        const exchange = createMockExchange(before);
+        exchange.capabilities = { freshPositions: true };
+        exchange.readPositions = vi.fn(async () => {
+          const { after, skipped = [] } = read();
+          if (after) exchange.store!.positions = after as never;
+          return { skipped };
+        });
+        return exchange;
+      };
+
+      it.each([
+        [['close'], [], [long('BTCUSDT')], ['BTCUSDT sell']],
+        [['close', '50%'], [], [long('BTCUSDT')], ['BTCUSDT sell']],
+        [['close', 'short'], [], short, ['BTCUSDT buy']],
+        [['close', 'all'], [], [long('BTCUSDT')], ['BTCUSDT sell']],
+        [['close', 'shorts'], [long('ETHUSDT')], [long('ETHUSDT'), ...short], ['BTCUSDT buy']],
+        // The read may still list a position whose close is on its way: it is not closed twice.
+        [['close', 'all'], [long('ETHUSDT')], [long('ETHUSDT'), ...short], ['ETHUSDT sell', 'BTCUSDT buy']],
+        [
+          ['close', 'BTCUSDT,ETHUSDT'],
+          [long('ETHUSDT')],
+          [long('ETHUSDT'), long('BTCUSDT')],
+          ['ETHUSDT sell', 'BTCUSDT sell'],
+        ],
+      ])('%j closes a position only the read shows', async (args, before, after, sent) => {
+        const exchange = fresh(before, () => ({ after }));
+        expect((await command.execute(createMockContext(args, exchange))).success).toBe(true);
+        expect(closes(exchange)).toEqual(sent);
+        expect(exchange.readPositions).toHaveBeenCalledTimes(1);
+      });
+
+      it('closes the hedge leg only the read shows', async () => {
+        const exchange = fresh([long('BTCUSDT')], () => ({ after: [long('BTCUSDT'), ...short] }));
+        exchange.store!.options = { isHedged: true };
+        expect((await command.execute(createMockContext(['close'], exchange))).success).toBe(true);
+        expect(closes(exchange)).toEqual(['BTCUSDT sell', 'BTCUSDT buy']);
+      });
+
+      it('refuses a partial close that the read shows to be ambiguous, with nothing sent', async () => {
+        const exchange = fresh([long('BTCUSDT')], () => ({ after: [long('BTCUSDT'), ...short] }));
+        exchange.store!.options = { isHedged: true };
+        const result = await command.execute(createMockContext(['close', '50%'], exchange));
+        expect(result.error).toContain('Multiple positions on BTCUSDT');
+        expect(exchange.placeOrder).not.toHaveBeenCalled();
+      });
+
+      it.each([['close'], ['close all'], ['close long']])('%s fails when the read skips it or throws', async (line) => {
+        for (const read of [
+          () => ({ skipped: ['BTCUSDT'] }),
+          () => {
+            throw new Error('offline');
+          },
+        ]) {
+          const exchange = fresh([], read);
+          const result = await command.execute(createMockContext(line.split(' '), exchange));
+          expect(result).toMatchObject({ success: false, errorDetails: { outcome: 'unknown' } });
+          expect(result.error).toContain('one may still be open. Nothing was closed');
+          expect(exchange.placeOrder).not.toHaveBeenCalled();
+        }
+      });
+
+      it('says which symbol is flat and which one the read could not show', async () => {
+        const exchange = fresh([], () => ({ skipped: ['ETHUSDT'] }));
+        const result = await command.execute(createMockContext(['close', 'BTCUSDT,ETHUSDT'], exchange));
+        expect(result.error).toMatch(/^No position open on BTCUSDT\. No position is listed on ETHUSDT, but/);
+        expect(result.errorDetails).toMatchObject({ outcome: 'unknown' });
+      });
+
+      it.each(['close', 'close all'])('%s closes both rows of one leg, once each', async (line) => {
+        const rows = [long('BTCUSDT'), long('BTCUSDT')];
+        const exchange = fresh(rows, () => ({ after: rows }));
+        exchange.store!.options = { isHedged: true };
+        expect((await command.execute(createMockContext(line.split(' '), exchange))).success).toBe(true);
+        expect(closes(exchange)).toEqual(['BTCUSDT sell', 'BTCUSDT sell']);
+        expect(exchange.readPositions).toHaveBeenCalledTimes(1);
+      });
+
+      it('does not read when every named position is listed', async () => {
+        const exchange = fresh([long('BTCUSDT')], () => ({}));
+        expect((await command.execute(createMockContext(['close'], exchange))).success).toBe(true);
+        expect(exchange.readPositions).not.toHaveBeenCalled();
+      });
+
+      it('close all leaves a whitelisted position alone, also when only the read shows it', async () => {
+        const store = new MemoryPreprocessStore();
+        store.addToWhitelist('ETHUSDT');
+        store.addToWhitelist('SOLUSDT');
+        const after = [long('BTCUSDT'), long('ETHUSDT')];
+        const exchange = fresh([long('BTCUSDT')], () => ({ after, skipped: ['SOLUSDT'] }));
+        const ctx = createMockContext(['close', 'all'], exchange, 'BTCUSDT', store);
+        expect((await command.execute(ctx)).success).toBe(true);
+        expect(closes(exchange)).toEqual(['BTCUSDT sell']);
+        expect(ctx.adapter.printWarning).toHaveBeenCalledWith('Skipping whitelisted: ETHUSDT');
+      });
+    });
+
+    // Without a fresh read the flag counts as it stood: a fill from this very close can clear it.
+    it('close all succeeds when its own close clears a complete list', async () => {
+      const exchange = createMockExchange([long('BTCUSDT')]);
+      exchange.placeOrder = vi.fn(async () => {
+        exchange.store!.loaded = { positions: true, positionsComplete: false } as never;
+        return ['order-1'];
+      });
+      expect((await command.execute(createMockContext(['close', 'all'], exchange))).success).toBe(true);
     });
   });
 
