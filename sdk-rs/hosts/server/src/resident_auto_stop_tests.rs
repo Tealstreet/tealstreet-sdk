@@ -6626,3 +6626,135 @@ async fn a_side_whose_placement_lands_alerts_again_on_a_later_refusal() {
     }
     set_current(previous);
 }
+
+/// Phemex's own test signer setup: its engine takes private rows only with an identity.
+#[path = "../../../venues/phemex/tests/support/mod.rs"]
+mod phemex_support;
+
+/// `rows` as Phemex pushes them, read by its real decoder.
+fn phemex_orders(rows: &[String]) -> Vec<engine::Order> {
+    use safe_cex_engine::{Action, Event, Response, SocketChannel};
+    const NOW: f64 = 1_700_000_000_000.0;
+    const PRODUCTS: &str = r#"{"code":0,"data":{"perpProductsV2":[{"symbol":"BTCUSDT","type":"PerpetualV2","settleCurrency":"USDT","baseCurrency":"BTC","quoteCurrency":"USDT","qtyStepSize":"0.001","tickSize":"0.1","maxOrderQtyRq":"1000","maxLeverage":"100"}]}}"#;
+    let mut phemex = phemex_support::prepared_engine(phemex_support::Options {
+        key: Some("key".into()),
+        secret: Some("secret".into()),
+        ..Default::default()
+    });
+    phemex.start(NOW);
+    let products = phemex
+        .drain_actions()
+        .find_map(|action| match action {
+            Action::Http(request) if request.url.contains("products") => Some(request.id),
+            _ => None,
+        })
+        .expect("the products read");
+    phemex.handle(
+        NOW,
+        Event::HttpResponse {
+            request: products,
+            response: Response {
+                status: 200,
+                headers: "",
+                body: PRODUCTS,
+            },
+        },
+    );
+    let socket = phemex
+        .drain_actions()
+        .find_map(|action| match action {
+            Action::WsConnect {
+                socket,
+                channel: Some(SocketChannel::Private),
+                ..
+            } => Some(socket),
+            _ => None,
+        })
+        .expect("the private socket");
+    phemex.handle(NOW, Event::WsOpened { socket });
+    let pushed = format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{}]}}"#,
+        rows.join(",")
+    );
+    for text in [
+        r#"{"id":999,"error":null,"result":{"status":"success"}}"#,
+        &pushed,
+    ] {
+        phemex.handle(NOW + 100.0, Event::WsMessage { socket, text });
+    }
+    let orders = phemex.store().orders().to_vec();
+    assert_eq!(orders.len(), rows.len(), "every row was read");
+    orders
+}
+
+/// An untriggered Phemex stop as it lists one: leaves 0 until it fires, and size 0 for a whole one.
+fn phemex_stop_row(id: &str, size: &str, price: f64) -> String {
+    format!(
+        r#"{{"orderID":"{id}","symbol":"BTCUSDT","side":"Sell","posSide":"Merged","orderType":"Stop","ordStatus":"Untriggered","orderQtyRq":"{size}","cumQtyRq":"0","leavesQtyRq":"0","stopPxRp":"{price}","reduceOnly":true,"closeOnTrigger":true,"transactTimeNs":1700000000000000001}}"#
+    )
+}
+
+/// TEAL-1175: its own stop reads as whole and the trader's at its full size, so it keeps one stop.
+#[tokio::test]
+async fn keeps_its_whole_stop_as_phemex_lists_it_beside_the_traders_sized_one() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let (mut world, mut trigger) = placed_auto_1("phemex").await;
+    let show = |world: &World, trigger: f64| {
+        rest(
+            world,
+            phemex_orders(&[
+                phemex_stop_row("auto-1", "0", trigger),
+                phemex_stop_row("trader", "0.05", 59_500.0),
+            ]),
+        );
+    };
+    show(&world, trigger);
+    clock.set(1_100_000.0);
+    let capture = crate::state::log_capture::capture();
+    world.resident.round(true).await;
+    let lines = capture.finish();
+    assert_eq!(world.writes(), ["place"], "both stops are left alone");
+
+    let decision = lines
+        .iter()
+        .find(|line| line.contains("resident auto-sl decision") && line.contains("side=long"))
+        .unwrap_or_else(|| panic!("no decision in {lines:?}"));
+    // `sizedLadder` if its whole stop were read with a size
+    assert!(decision.contains("decision.stopState=fully"), "{decision}");
+    // the trader's stop closes half at a nearer price; with nothing left to close it would not count
+    let committed: f64 = decision
+        .split("decision.committedLoss=")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next()?.parse().ok())
+        .unwrap_or_else(|| panic!("no committed loss in {decision}"));
+    let all_at_own = 0.1 * (60_000.0 - trigger);
+    assert!(
+        committed < all_at_own,
+        "{committed} is not under {all_at_own}"
+    );
+
+    // a new position size only moves the one stop's price
+    for (step, size) in [0.2, 0.05].into_iter().enumerate() {
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.positions[0].contracts = size;
+            store.positions[0].notional = size * 60_000.0;
+        }
+        clock.set(1_200_000.0 + step as f64 * 100_000.0);
+        world.resident.round(true).await;
+        assert_eq!(world.writes().len(), step + 2, "{:?}", world.writes());
+        trigger = match world.venue.sent.borrow().last() {
+            Some(Command::AmendOrder {
+                id,
+                price: Some(price),
+                amount: None,
+                ..
+            }) if id == "auto-1" => *price,
+            other => panic!("not a price move of its own stop: {other:?}"),
+        };
+        show(&world, trigger);
+        clock.set(1_250_000.0 + step as f64 * 100_000.0);
+        world.resident.round(true).await;
+        assert_eq!(world.writes().len(), step + 2, "settled at its new price");
+    }
+}
