@@ -80,10 +80,10 @@ export const confirmClosed = async (exchange: ExchangeLike, sent: readonly SentC
         positionsComplete(exchange),
         started + READ_LIMIT_MS - Date.now(),
       );
-      // Every leg, also one seen flat before: it may be open again by the time the others are gone.
+      // Every leg, also one seen flat before: closed means one read shows them all flat.
       for (const close of closes)
         if (current && !current.skipped.includes(close.symbol)) proven.set(close, sizeOf(current.open, close));
-        else if (left.includes(close)) proven.delete(close);
+        else proven.delete(close);
       left = closes.filter((close) => proven.get(close) !== 0);
     }
     if (last || left.length === 0) break;

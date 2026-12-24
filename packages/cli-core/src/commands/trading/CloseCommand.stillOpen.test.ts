@@ -319,14 +319,17 @@ describe('close claims success only when the position is gone', () => {
     expect(result.error).toContain('2 position(s) not closed.');
   });
 
-  it('does not forget a side that is open again while the other one closes', async () => {
+  it.each([
+    ['is open again', { skipped: [], open: [long('XLMUSDT')] }],
+    ['is left out of the last read', { skipped: ['XLMUSDT'], open: [] }],
+  ])('does not count a side seen flat that %s when the other one closes', async (_, final) => {
     const xlm = long('XLMUSDT');
     const ada = long('ADAUSDT');
-    const lists = [[xlm, ada], [ada], [xlm]];
+    const reads = [{ skipped: [], open: [xlm, ada] }, { skipped: [], open: [ada] }, final];
     const { run, placeOrder } = fixture({
       positions: [xlm, ada],
       mode: 'uta',
-      read: () => ({ skipped: [], open: lists.length > 1 ? lists.shift() : lists[0] }),
+      read: () => (reads.length > 1 ? reads.shift() : reads[0]),
     });
     const { result, printed } = await run('close XLMUSDT,ADAUSDT');
     expect(placeOrder).toHaveBeenCalledTimes(2);
