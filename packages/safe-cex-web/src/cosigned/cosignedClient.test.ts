@@ -138,16 +138,18 @@ describe('attaching an account', () => {
     await flush();
     latest().open();
     const secret = `${'0'.repeat(63)}1`;
-    const options = { key: `0x${'1'.repeat(40)}`, secret, hyperliquidSignerAddress: 'stale' };
+    const applicationId = `0x${'2'.repeat(40)}`;
+    const options = { key: `0x${'1'.repeat(40)}`, secret, applicationId, hyperliquidSignerAddress: 'stale' };
     await add({ exchangeName: 'hyperliquid', options });
     expect(latest().of('init')).toMatchObject([
-      { key: options.key, hyperliquidSignerAddress: '0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf' },
+      { key: options.key, applicationId, hyperliquidSignerAddress: '0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf' },
     ]);
     expect(JSON.stringify(latest().sent)).not.toContain(secret);
   });
 
   it.each([
     ['a venue that cannot sign COSIGNED', { exchangeName: 'paradex' }],
+    ['a Hyperliquid account with no trading wallet', { exchangeName: 'hyperliquid' }],
     ['a DELEGATED account', { options: { key: 'k', secret: SECRET, signingMode: 'delegated' } }],
     ['an account without its secret', { options: { key: 'k' } }],
   ])('refuses %s before building or sending anything', async (_, over) => {

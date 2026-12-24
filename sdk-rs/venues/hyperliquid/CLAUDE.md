@@ -62,6 +62,13 @@ of the shared order seed so missing-evidence controls retain their meaning.
 Amend-read deadline controls likewise seed a fresh quote before submitting their
 short-lived intent, so quote admission does not mask the deadline assertions.
 
+**Never size a limit amend from `orderStatus` while the order is open (TEAL-1185).** HL keeps
+the placement-time `sz` there, so the filled part was bought again. `trading/partial_fill.rs`
+sizes from `frontendOpenOrders`, then reads the ended order's final `orderStatus` after the
+modify or cancel and cuts the new order for any fill in between. README "Native limit amends".
+In tests `support::reply` answers both reads; opt out with `answer_listing_by_hand` and
+`answer_final_by_hand`.
+
 A perp position TP/SL (`amount: 0`, `positionTpsl`) always sends `r: true`, even when
 reduce-only is not requested (TEAL-486). See `sdk-rs/venues/hyperliquid/README.md`.
 
@@ -117,6 +124,8 @@ which still decide placements from it.
 settles `builder_approved` as refused at construction: no action carries `builder`, no
 `maxBuilderFee` read is issued (startup, recheck or amend), nothing waits on the
 approval, and a frame source's VENUE_STATE approval is ignored.
+`tests/trading.rs` checks builder omission on exempt taker orders and restoration on the
+same order when exemption is off (TEAL-571).
 
 A market order is an `Ioc` limit at the 5% price cap, never `Gtc` (TEAL-1057): it fills what the cap
 allows, the venue cancels the rest and nothing rests. A no-match row fails the command with

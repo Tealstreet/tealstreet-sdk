@@ -309,6 +309,7 @@ fn place_bracket(stop_loss: Option<f64>, take_profit: Option<f64>) -> Vec<Value>
         close: None,
         stp_mode: None,
         attached_stop_scope: None,
+        replaces_order_id: None,
     };
     let mut actions = command(
         &mut e,
@@ -396,6 +397,7 @@ fn a_caller_id_in_the_link_namespace_is_refused_before_any_write() {
         close: None,
         stp_mode: None,
         attached_stop_scope: None,
+        replaces_order_id: None,
     };
     let actions = command(
         &mut e,

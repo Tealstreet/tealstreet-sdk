@@ -2042,6 +2042,32 @@ async fn a_command_whose_only_request_was_not_sent_is_not_sent_at_its_time_limit
         .await;
 }
 
+/// TEAL-1082: a swarm is one step of several requests, so each of them must be proven unsent.
+#[tokio::test(start_paused = true)]
+async fn a_swarm_whose_every_order_was_not_sent_is_not_sent_at_its_time_limit() {
+    LocalSet::new()
+        .run_until(async {
+            let not_sent = || ended(Outcome::NotSent);
+            assert_eq!(
+                outcome_at_the_time_limit(
+                    "swarm buy $1000 into 2",
+                    vec![(0, not_sent()), (0, not_sent())]
+                )
+                .await,
+                "notSent"
+            );
+            assert_eq!(
+                outcome_at_the_time_limit(
+                    "lev 3; swarm buy $1000 into 2",
+                    vec![(0, Ok("[]".into())), (0, not_sent()), (0, not_sent())]
+                )
+                .await,
+                "unknown"
+            );
+        })
+        .await;
+}
+
 /// A last `notSent` reply cannot speak for anything the command did before it or beside it.
 #[tokio::test(start_paused = true)]
 async fn a_command_that_may_have_sent_anything_stays_unknown_at_its_time_limit() {
@@ -2106,6 +2132,16 @@ async fn a_command_that_may_have_sent_anything_stays_unknown_at_its_time_limit()
                     "another swarm order lost",
                     "swarm buy $1000 into 2",
                     vec![(0, not_sent()), (0, lost())],
+                ),
+                (
+                    "first swarm order lost",
+                    "swarm buy $1000 into 2",
+                    vec![(0, lost()), (0, not_sent())],
+                ),
+                (
+                    "a swarm order accepted",
+                    "swarm buy $1000 into 2",
+                    vec![(0, Ok(r#"["accepted"]"#.into())), (0, not_sent())],
                 ),
                 (
                     "@ swarm still in flight",

@@ -71,6 +71,9 @@ this is a deliberate parity exception.
 An attached leg's native cancel target is its entry, so cancelling only the leg
 would cancel the entry. A listed inline leg named without its entry is refused
 NotSent before any write; named with its entry, it rides the entry's one cancel.
+Named beside other orders it stays and the others are cancelled (TEAL-1169). A cancel
+BloFin definitely refuses does not stop the ones after it either, and the command fails
+naming each order that stayed; an unclear answer or a rate limit still stops the rest.
 The docs say amend-order removes a leg whose trigger price is sent as `0`, but how a
 removed leg reads back has not been captured, and every native edit here must read back.
 

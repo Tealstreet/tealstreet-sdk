@@ -1,6 +1,14 @@
 import { StoreWorkerPayload } from '../StoreWorkerPayload';
 import { BaseHandler } from './BaseHandler';
 
+/** The ticker interest a `ui:state` payload carries, if any. */
+export function tickerInterestOf(data: { tickerInterest?: unknown } | undefined): string[] | 'all' | undefined {
+  const interest = data?.tickerInterest;
+  if (interest === 'all') return interest;
+  if (!Array.isArray(interest)) return undefined;
+  return interest.filter((symbol): symbol is string => typeof symbol === 'string');
+}
+
 export class UiStateHandler extends BaseHandler {
   handle(payload: StoreWorkerPayload): void {
     switch (payload.op) {
@@ -8,6 +16,7 @@ export class UiStateHandler extends BaseHandler {
         this.handleActiveSymbolsChange(payload.data);
         this.handleActiveMarginSymbolChange(payload.data);
         this.handleOptionInterest(payload.data);
+        this.handleTickerInterest(payload.data);
         break;
     }
   }
@@ -21,6 +30,12 @@ export class UiStateHandler extends BaseHandler {
     const existingSymbols = this._exchange.getActiveTickerSymbols?.() || [];
     const mergedSymbols = [...new Set([...existingSymbols, ...activeSymbols])];
     this._exchange.setActiveTickerSymbols(mergedSymbols);
+  }
+
+  /** `{ tickerInterest }`: every symbol the page reads, or 'all' while it lists all markets. */
+  private handleTickerInterest(data: { tickerInterest?: unknown }) {
+    const interest = tickerInterestOf(data);
+    if (interest) this._exchange.setTickerInterest?.(interest);
   }
 
   /** `{ optionInterest: { viewId, symbols } }`: one chain view's rows; `symbols: []` closes it. */
