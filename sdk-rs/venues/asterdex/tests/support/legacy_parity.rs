@@ -226,7 +226,10 @@ fn legacy_batch_refusal_does_not_stop_the_next_row() {
         h.engine.store_mut().set_tickers(vec![]);
         let mut first = ordinary(1.0, 1.0);
         first["type"] = json!(kind);
-        first["triggerPrice"] = json!(0.5);
+        if matches!(kind, "stop_market" | "take_profit_market") {
+            first["price"] = json!(0.5);
+            first["triggerPrice"] = json!(0.5);
+        }
         batch(&mut h, vec![first, ordinary(2.0, 1.0)]);
         let first = h.take(Method::Post);
         h.reply(first, r#"{"code":-2010,"msg":"insufficient margin"}"#);
