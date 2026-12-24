@@ -1419,7 +1419,8 @@ impl BitunixFutures {
             .native
             .get(&kept.id)
             .ok_or("Bitunix order identity not reconciled")?;
-        // The edit restates the kept price, so an unfinished move of it would be undone.
+        // The edit restates the kept price, so it would undo a whole placement still in flight.
+        // The engine's order lock already holds back a second change to this order.
         if self.trading.live.values().any(|live| {
             live.job
                 .active_position

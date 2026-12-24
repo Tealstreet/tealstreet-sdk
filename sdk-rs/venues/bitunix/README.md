@@ -88,7 +88,7 @@ The removal is Applied only when the pending list shows that exact order with th
 and the other leg's price null, or when the order's own cancellation was proven meanwhile. It is
 read with the same limits as above, and an order missing from the list proves nothing. An Unknown
 removal says which leg the request kept. The edit restates the kept price, so it is refused
-NotSent while an edit of the same position's TP/SL is still in flight.
+NotSent while another change to the order, or a new whole TP/SL on the position, is still in flight.
 
 The only unproven order on a position (above) goes to the position endpoint too. If it was a sized
 one after all, that changes nothing and the removal ends Unknown with both legs in place. With two

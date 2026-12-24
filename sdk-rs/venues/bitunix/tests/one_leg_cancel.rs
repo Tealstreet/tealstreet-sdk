@@ -273,31 +273,36 @@ fn the_edits_push_does_not_list_the_removed_leg_again() {
     assert_eq!(c.status(SL), OrderStatus::Open);
 }
 
-/// Cancelling the stop as well waits for the first removal, then ends the whole order.
+/// The stop's own cancel is refused until the first removal settles, then ends the whole order.
 #[test]
-fn cancelling_the_other_leg_too_waits_then_ends_the_order() {
+fn cancelling_the_other_leg_too_ends_the_order_once_the_first_settled() {
     let mut c = cancel(false, TP);
     let actions = c.answer(c.write.id, NULL_ACK);
     let first = read(&actions);
-    c.e.handle(
-        c.now,
-        Event::Command(Command::CancelOrders {
-            command: 2,
-            ids: vec![SL.into()],
-        }),
-    );
-    assert!(requests(&mut c.e).is_empty());
+    let stop = |c: &mut Cancel, command| {
+        c.e.handle(
+            c.now,
+            Event::Command(Command::CancelOrders {
+                command,
+                ids: vec![SL.into()],
+            }),
+        );
+        prepared_now(&mut c.e)
+    };
+    let held = stop(&mut c, 2);
+    assert!(!held.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(held.iter().any(|a| matches!(
+        a,
+        Action::Notice(Notice::CommandFailed { command: 2, error })
+            if error.outcome == Some(Outcome::NotSent)
+    )));
     reply(&mut c.e, first.id, &after(TP));
-    let actions = prepared_now(&mut c.e);
-    assert!(result(&actions).is_ok());
-    let second = actions
-        .iter()
-        .find_map(|a| match a {
-            Action::Http(r) if r.method == Method::Post => Some(r),
-            _ => None,
-        })
-        .expect("the stop's own cancel");
-    assert!(second.url.ends_with("/tpsl/cancel_order"));
+    assert!(result(&prepared_now(&mut c.e)).is_ok());
+    let sent = stop(&mut c, 3);
+    assert!(sent.iter().any(|a| matches!(
+        a,
+        Action::Http(r) if r.method == Method::Post && r.url.ends_with("/tpsl/cancel_order")
+    )));
 }
 
 /// The venue ending the whole order meanwhile proves the removal too.
@@ -316,32 +321,73 @@ fn the_orders_own_cancellation_proves_the_removal() {
     assert_eq!(c.status(SL), OrderStatus::Canceled);
 }
 
-/// The edit restates the kept price, so it must not undo a move of it still in flight.
+/// The edit restates the kept price, so it must not undo a move of it still in flight,
+/// whether an edit of this order or a new whole stop on the position.
 #[test]
 fn a_leg_is_not_removed_while_the_other_is_being_moved() {
-    let (mut e, _) = startup();
-    prepared_now(&mut e);
-    e.handle(
-        1.0,
-        Event::Command(Command::AmendOrder {
-            command: 3,
-            id: SL.into(),
-            price: Some(101000.0),
-            amount: None,
-        }),
-    );
-    let amend = requests(&mut e).remove(0);
-    assert!(amend.url.ends_with("/tpsl/position/modify_order"));
-    e.handle(
-        2.0,
-        Event::Command(Command::CancelOrders {
-            command: 1,
-            ids: vec![TP.into()],
-        }),
-    );
-    let actions = prepared_now(&mut e);
-    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
-    let error = result(&actions).expect_err("the stop is still moving");
-    assert_eq!(error.outcome, Some(Outcome::NotSent));
-    assert_eq!(e.store().order(TP).unwrap().status, OrderStatus::Open);
+    for placed in [false, true] {
+        let (mut e, socket) = startup();
+        let whole = TPSL_SIZED.replace(r#""type":"TPSL""#, r#""type":"POSITION_TPSL""#);
+        event(&mut e, socket, &whole);
+        prepared_now(&mut e);
+        e.handle(
+            101.0,
+            Event::Command(if placed {
+                let mut stop: PlaceOrderOpts = serde_json::from_str(
+                    r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","price":101000,"amount":0}"#,
+                )
+                .unwrap();
+                stop.kind = OrderType::StopLoss;
+                Command::PlaceOrders {
+                    command: 3,
+                    orders: vec![stop],
+                }
+            } else {
+                Command::AmendOrder {
+                    command: 3,
+                    id: SL.into(),
+                    price: Some(101000.0),
+                    amount: None,
+                }
+            }),
+        );
+        let write = (0..10)
+            .find_map(|_| {
+                let mut write = None;
+                for r in requests(&mut e) {
+                    let body = if r.method == Method::Post {
+                        write = Some(r);
+                        continue;
+                    } else if r.url.contains("get_pending_positions") {
+                        POSITIONS
+                    } else if r.url.contains("/tpsl/") {
+                        TPSL
+                    } else {
+                        r#"{"code":0,"data":{"orderList":[]}}"#
+                    };
+                    reply(&mut e, r.id, body);
+                }
+                write
+            })
+            .expect("the stop's move");
+        assert!(write.body.as_deref().unwrap().contains("101000"));
+        e.handle(
+            102.0,
+            Event::Command(Command::CancelOrders {
+                command: 1,
+                ids: vec![TP.into()],
+            }),
+        );
+        let actions = prepared_now(&mut e);
+        assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+        let error = result(&actions).expect_err("the stop is still moving");
+        assert_eq!(error.outcome, Some(Outcome::NotSent));
+        let words = if placed {
+            "still being changed"
+        } else {
+            "already in flight"
+        };
+        assert!(error.message.contains(words), "{}", error.message);
+        assert_eq!(e.store().order(TP).unwrap().status, OrderStatus::Open);
+    }
 }
