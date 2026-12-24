@@ -921,6 +921,7 @@ fn catalogue_capacity_start(
                         "clearinghouseState" => {
                             r#"{"assetPositions":[],"marginSummary":{"accountValue":"1000","totalMarginUsed":"0"},"time":1000}"#
                         }
+                        "referral" => r#"{"referredBy":null}"#,
                         other => panic!("unexpected startup read {other}"),
                     };
                     support::reply(&mut e, &r, 200, body);

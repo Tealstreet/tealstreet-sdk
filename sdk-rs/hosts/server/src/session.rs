@@ -4133,6 +4133,7 @@ fn notice_to_msg(
     notice: &Value,
     pending: &Arc<Mutex<HashMap<u32, Pending>>>,
 ) {
+    use safe_cex_engine::exchange_cancel::EXCHANGE_CANCEL;
     let kind = notice["type"].as_str().unwrap_or("");
     // As the SDK bridge: a partial history read is answered with its rows and a
     // positive `completeness` marker, never as complete.
@@ -4211,7 +4212,15 @@ fn notice_to_msg(
             }
             let _ = out.send(envelope::msg(name, "engine-event", notice.clone()));
             if notice["code"] == "order.rejected" && notice["level"] == "error" {
-                let _ = out.send(envelope::msg(name, "error", json!([notice["message"]])));
+                // An exchange cancel is on the event with its order (TEAL-1190). The text still goes
+                // out for apps that predate that, marked so an app that reads the event drops it.
+                let marked = notice["fields"].get(EXCHANGE_CANCEL).is_some();
+                let data = if marked {
+                    json!([notice["message"], { EXCHANGE_CANCEL: true }])
+                } else {
+                    json!([notice["message"]])
+                };
+                let _ = out.send(envelope::msg(name, "error", data));
             } else if notice["code"] == "order.partially_filled" {
                 let _ = out.send(envelope::msg(name, "warning", json!([notice["message"]])));
             }
@@ -7806,6 +7815,19 @@ mod tests {
         let error: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert_eq!(error["d"]["op"], "error");
         assert_eq!(error["d"]["data"], json!(["EC_PostOnlyWillTakeLiquidity"]));
+
+        // An exchange cancel says so beside the text, so an app shows it once (TEAL-1190).
+        notice_to_msg(
+            &out,
+            "acct",
+            &json!({"type":"event","level":"error","code":"order.rejected","message":"m",
+                "fields":{"exchangeCancel":"postOnly","orderId":"1"}}),
+            &pending,
+        );
+        let event: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(event["d"]["data"]["fields"]["orderId"], "1");
+        let error: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(error["d"]["data"], json!(["m", {"exchangeCancel": true}]));
 
         // A partial market fill is a warning the user must see (TEAL-1057).
         let partial =

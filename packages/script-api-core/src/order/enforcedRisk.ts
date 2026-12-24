@@ -2653,7 +2653,6 @@ const exactOpening = (
   if (!validPrice(lotStep)) return decision;
   const sizeOf = (lots: number) => roundToNearestMultipleDown(lots * lotStep, lotStep);
   let maxLoss = whole?.maxLoss;
-  // A full size whose partial fills cross a flattening branch may have smaller sizes whose worlds can be listed.
   /** Undefined once the budget is spent: no size past `lo` is then walked. */
   const fitsAt = (lots: number) => {
     const at = worstWith(scaleLegs(openingLegs, sizeOf(lots) / exposure.openingSize));
@@ -5768,8 +5767,12 @@ type ExactEntry = {
   readonly partial: boolean;
   readonly bracket?: number;
 };
-/** How a filled entry's bracket applies: closing its own size, or replacing the whole stops, earlier brackets and these sized ones. */
-type ExactScope = 'perOrder' | ReadonlySet<string>;
+/**
+ * How a filled entry's bracket applies: closing its own size (Partial), or as a Full bracket replacing the whole stops,
+ * earlier Full brackets and the sized stops in `replaces`. `keepsPartials`: earlier Partial brackets keep working beside
+ * it, as on Bybit; otherwise it replaces them too (TEAL-559).
+ */
+type ExactScope = 'perOrder' | { readonly replaces: ReadonlySet<string>; readonly keepsPartials: boolean };
 /**
  * What a flat trade drops besides position-scoped venue stops: nothing, its position-scoped (Full) brackets, or every
  * bracket (Bybit cancels Partial TP/SL with the position too, TEAL-587).
@@ -5781,6 +5784,19 @@ type ExactDrop = 'none' | 'position' | 'all';
  * affine. A fully closed trade realizes every entry's cost basis, so its loss is affine too (`affineMost`).
  */
 type ExactConfigs = readonly number[];
+/**
+ * The fills a walk stands for once a sized stop has flattened some and not others: that part of the fill box, by its
+ * corners. Undefined: every fill. `weights` read an affine quantity at a corner from its value in each configuration;
+ * `tight` marks the sides it lies on, the box's first and then one per cut (`cuts`).
+ */
+type ExactFills =
+  | { readonly corners: readonly { readonly weights: ExactConfigs; readonly tight: number }[]; readonly cuts: number }
+  | undefined;
+/** One bounded order's loss in each fill configuration, over the fills it stands for. */
+interface ExactLeaf {
+  readonly total: ExactConfigs;
+  readonly fills: ExactFills;
+}
 /**
  * One venue world: the entries kept (`kept`, a mask over the book's entries), the order its fills at once execute in
  * (`order`), each bracket's scope and what a flat trade drops. `loss`: its worst over every order at its ties and every
@@ -5794,18 +5810,61 @@ interface ExactWorld {
   readonly scopes: ReadonlyMap<string, ExactScope>;
   readonly drop: ExactDrop;
   readonly loss: number;
-  readonly leaves: readonly ExactConfigs[];
+  readonly leaves: readonly ExactLeaf[];
   readonly partial: boolean;
   readonly closed: number;
   readonly stranded: ReadonlyMap<string, number>;
+  /** The choices the walk met, as bits (`choicesOf`): a world that makes the same of these walks the same. */
+  readonly met: number;
 }
 
-/** The most an affine quantity reaches over the fill box, from its value in each configuration (`ExactConfigs`). */
-const affineMost = (values: ExactConfigs): number =>
-  values.reduce((most, value, c) => (c === 0 ? most : most + Math.max(0, value - values[0])), values[0]);
+const affineAt = (values: ExactConfigs, weights: ExactConfigs): number =>
+  values.reduce((sum, value, c) => sum + value * weights[c], 0);
+/** The most an affine quantity reaches over `fills`, from its value in each configuration (`ExactConfigs`). */
+const affineMost = (values: ExactConfigs, fills?: ExactFills): number =>
+  fills
+    ? fills.corners.reduce((most, { weights }) => Math.max(most, affineAt(values, weights)), -Infinity)
+    : values.reduce((most, value, c) => (c === 0 ? most : most + Math.max(0, value - values[0])), values[0]);
 /** The least, likewise. */
-const affineLeast = (values: ExactConfigs): number =>
-  values.reduce((least, value, c) => (c === 0 ? least : least + Math.min(0, value - values[0])), values[0]);
+const affineLeast = (values: ExactConfigs, fills?: ExactFills): number =>
+  fills
+    ? fills.corners.reduce((least, { weights }) => Math.min(least, affineAt(values, weights)), Infinity)
+    : values.reduce((least, value, c) => (c === 0 ? least : least + Math.min(0, value - values[0])), values[0]);
+/** Every fill of `parts` entries, each at its size or one lot. */
+const everyFill = (parts: number): NonNullable<ExactFills> => ({
+  corners: Array.from({ length: 1 << parts }, (_, lots) => {
+    const inPart = Array.from({ length: parts }, (_, i) => (lots >> i) & 1);
+    return {
+      weights: [1 - inPart.reduce((sum, weight) => sum + weight, 0), ...inPart],
+      tight: inPart.reduce((sides, weight, i) => sides | (1 << (2 * i + weight)), 0),
+    };
+  }),
+  cuts: 0,
+});
+/** The part of `fills` where an affine quantity is at most nothing (`sign` 1) or at least nothing (-1). */
+const fillsWhere = (values: ExactConfigs, sign: 1 | -1, fills: ExactFills): NonNullable<ExactFills> => {
+  const parts = values.length - 1;
+  const { corners, cuts } = fills ?? everyFill(parts);
+  const cut = 1 << (2 * parts + cuts);
+  const read = corners.map((corner) => ({ ...corner, at: sign * affineAt(values, corner.weights) }));
+  const outside = read.filter(({ at }) => at > EPSILON);
+  const inside = read.filter(({ at }) => at <= EPSILON);
+  const kept = inside.map(({ weights, tight, at }) => ({ weights, tight: at < -EPSILON ? tight : tight | cut }));
+  for (const from of inside) {
+    if (from.at >= -EPSILON) continue;
+    for (const to of outside) {
+      // only an edge crosses at a corner: its ends share every side but one
+      let shared = from.tight & to.tight;
+      const tight = shared | cut;
+      let sides = 0;
+      for (; shared !== 0; shared &= shared - 1) sides++;
+      if (sides < parts - 1) continue;
+      const share = from.at / (from.at - to.at);
+      kept.push({ weights: from.weights.map((weight, c) => weight + (to.weights[c] - weight) * share), tight });
+    }
+  }
+  return { corners: kept, cuts: cuts + 1 };
+};
 
 /** Every order of `items`. */
 const orderings = <T>(items: readonly T[]): T[][] =>
@@ -5821,9 +5880,9 @@ const orderings = <T>(items: readonly T[]): T[][] =>
  * nothing reserved at other terms, amended unanswered or filled unheard. A world is the entries the trader keeps (any
  * resting one may be cancelled, and a send in flight may never fill), the order what fills at once executes in (the
  * bracket of whichever fills last may govern every lot), how a filled entry's bracket applies (closing its own size, or
- * replacing the whole stops, earlier brackets and any set of the sized stops) and what a flat trade drops (nothing,
- * position-scoped Full brackets, or every bracket, as Bybit cancels Partial TP/SL with the position; standalone stops
- * survive). Price walks toward the stops, filling each entry it reaches
+ * replacing the whole stops, earlier Full brackets, any set of the sized stops and earlier Partial brackets unless it
+ * keeps them) and what a flat trade drops (nothing, position-scoped Full brackets, or every bracket, as Bybit cancels
+ * Partial TP/SL with the position; standalone stops survive). Price walks toward the stops, filling each entry it reaches
  * and firing each stop, and a fired stop is gone. A same-size closer proof also lists single-term reservations and
  * interleaves indivisible at-once fills with immediate stops at the reference, keeping the world's relative fill order.
  * At a tied price every order of its other events is walked.
@@ -5831,12 +5890,11 @@ const orderings = <T>(items: readonly T[]): T[][] =>
  *
  * Each kept entry but a heard fill may fill only in part, the rest never filling: a sized stop (or a bracket left
  * standing once flat) then closes the trade where the whole fill would not, and drops what a flat drops. Each world is
- * walked in every fill configuration (`ExactConfigs`) at once. Where every branch agrees across the configurations at
- * every fill between one lot and the whole, each order's loss is affine in the fills and its worst is at a corner;
- * where one may branch either way (a sized stop flattens some fills and not others), the listing is undefined. A
- * resting entry that may fill in part at a stop's or bracket's own price, the rest after it, is not listed either, nor
- * a book whose independent bracket scopes exceed the work budget. Undefined too where the book is not such a book or
- * its worlds are past the bounds above: the strict walk then decides alone.
+ * walked in every fill configuration (`ExactConfigs`) at once. Where a stop flattens some fills and not others, the walk
+ * splits there and each part of the fills goes on alone (`ExactFills`, TEAL-559), so each order's loss is affine over its
+ * part and its worst is at a corner. A resting entry that may fill in part at a stop's or bracket's own price, the rest
+ * after it, is not listed, nor a book whose worlds exceed the work budget. Undefined too where the book is not such a
+ * book or its worlds are past the bounds above: the strict walk then decides alone.
  */
 const exactVenueWorlds = (
   book: EnforcedRiskBook,
@@ -6025,7 +6083,8 @@ const exactVenueWorlds = (
   const scopeChoices: ExactScope[] = ['perOrder'];
   if (bracketed) {
     for (let set = 0; set < 1 << sizedIds.length; set++) {
-      scopeChoices.push(new Set(sizedIds.filter((_, i) => set & (1 << i))));
+      const replaces = new Set(sizedIds.filter((_, i) => set & (1 << i)));
+      scopeChoices.push({ replaces, keepsPartials: false }, { replaces, keepsPartials: true });
     }
   }
   const drops: readonly ExactDrop[] = bracketed ? ['none', 'position', 'all'] : ['none'];
@@ -6039,6 +6098,23 @@ const exactVenueWorlds = (
       for (const scope of scopeChoices) yield new Map([...remaining, [entry.id, scope]]);
     }
   }
+  // a world's choices as bits: whether a flat drops Full brackets and Partial ones, then for each bracketed entry
+  // whether its bracket is Full, whether it keeps Partial brackets, and each sized stop it replaces
+  const DROPS_FULL = 1;
+  const DROPS_PARTIAL = 2;
+  const scopeBits = new Map(
+    entries.filter((entry) => entry.bracket !== undefined).map((entry, i) => [entry.id, 2 + i * (2 + sizedIds.length)]),
+  );
+  const choicesOf = (scopes: ReadonlyMap<string, ExactScope>, drop: ExactDrop) => {
+    let choices = drop === 'none' ? 0 : drop === 'position' ? DROPS_FULL : DROPS_FULL | DROPS_PARTIAL;
+    for (const [id, scope] of scopes) {
+      if (scope === 'perOrder') continue;
+      const at = scopeBits.get(id)!;
+      choices |= (1 | (scope.keepsPartials ? 2 : 0)) << at;
+      sizedIds.forEach((sized, i) => (choices |= scope.replaces.has(sized) ? 4 << (at + i) : 0));
+    }
+    return choices;
+  };
   const maxLoss = [
     reference,
     ...stops.map((stop) => stop.exit),
@@ -6062,33 +6138,41 @@ const exactVenueWorlds = (
       Array.from({ length: configs }, (_, c) => (c > 0 && parts[c - 1] === entry ? (lot as number) : entry.size));
     const sum = (lots: readonly WalkLot[]) =>
       Array.from({ length: configs }, (_, c) => lots.reduce((total, held) => total + held.sizes[c], 0));
-    /** Whether an affine quantity is at most nothing at every fill; it may not vary. */
-    const surelyNone = (values: ExactConfigs): boolean => {
-      if (affineMost(values) <= EPSILON) return true;
-      if (affineLeast(values) > EPSILON) return false;
-      throw new RangeError('exact venue walk branches within a fill');
-    };
+    let met = 0;
     /** A filled entry's bracket joins the stops: its own size, or the whole trade in place of the stops it replaces. */
     const bracketOn = (live: readonly WalkStop[], entry: ExactEntry): readonly WalkStop[] => {
       if (entry.bracket === undefined) return live;
       const scope = scopes.get(entry.id)!;
+      const at = scopeBits.get(entry.id)!;
+      met |= 1 << at;
+      if (scope !== 'perOrder') {
+        for (const stop of live) {
+          if (stop.bracket) met |= stop.position ? 0 : 2 << at;
+          else sizedIds.forEach((id, i) => (met |= id === stop.id ? 4 << (at + i) : 0));
+        }
+      }
       const own = { id: `bracket:${entry.id}`, price: entry.bracket, exit: marketExit(entry.bracket), bracket: true };
       return scope === 'perOrder'
         ? [...live, { ...own, size: sizesOf(entry) }]
         : [
-            ...live.filter((stop) => !stop.bracket && stop.size !== 'whole' && !scope.has(stop.id)),
+            ...live.filter((stop) =>
+              stop.bracket
+                ? scope.keepsPartials && !stop.position
+                : stop.size !== 'whole' && !scope.replaces.has(stop.id),
+            ),
             { ...own, size: 'whole' as const, position: true },
           ];
     };
     let worst = -Infinity;
     let closedMost = 0;
     const stranded = new Map<string, number>();
-    const leaves = new Map<string, ExactConfigs>();
+    const leaves = new Map<string, ExactLeaf>();
     const walk = (
       lots: readonly WalkLot[],
       total: ExactConfigs,
       live: readonly WalkStop[],
       queue: readonly ExactEntry[],
+      fills?: ExactFills,
     ) => {
       budget.steps -= configs;
       if (budget.steps < 0) throw new RangeError('exact venue walk past its bound');
@@ -6101,15 +6185,15 @@ const exactVenueWorlds = (
       }
       if (price === undefined) {
         closedMost = Math.max(closedMost, total[0]);
-        if (!surelyNone(sum(lots))) {
+        if (affineMost(sum(lots), fills) > EPSILON) {
           for (const held of lots) {
             if (held.sizes[0] > EPSILON) stranded.set(held.id, Math.max(stranded.get(held.id) ?? 0, held.sizes[0]));
           }
           worst = Infinity;
           return;
         }
-        leaves.set(total.join(), total);
-        worst = Math.max(worst, affineMost(total));
+        leaves.set(JSON.stringify([total, fills]), { total, fills });
+        worst = Math.max(worst, affineMost(total, fills));
         return;
       }
       for (const entry of queue) {
@@ -6122,39 +6206,52 @@ const exactVenueWorlds = (
           total.map((value, c) => value + fee(sizes[c], entry.fillPrice)),
           bracketOn(live, entry),
           queue.filter((other) => other !== entry),
+          fills,
         );
       }
       for (const stop of live) {
         if (stop.price !== price) continue;
         const heldSizes = sum(lots);
-        // closing all it holds flattens the trade; the stop's size decides that alike at every fill
-        const flat =
-          stop.size === 'whole' || surelyNone(heldSizes.map((size, c) => size - (stop.size as ExactConfigs)[c]));
-        const held = lots.map((lot) => ({ ...lot, sizes: [...lot.sizes] }));
-        const closed = total.map((value, c) => {
-          let left = flat ? heldSizes[c] : (stop.size as ExactConfigs)[c];
-          let sum = value + fee(left, stop.exit);
-          for (const lot of held) {
-            if (left <= EPSILON) break;
-            const take = Math.min(lot.sizes[c], left);
-            sum += loss(take, lot.price, stop.exit);
-            lot.sizes[c] -= take;
-            left -= take;
+        const fire = (flat: boolean, fills: ExactFills) => {
+          const held = lots.map((lot) => ({ ...lot, sizes: [...lot.sizes] }));
+          // a configuration outside `fills` may close more than it holds: the last lot goes below nothing, so every
+          // quantity stays affine and its corners read true
+          const closed = total.map((value, c) => {
+            let left = flat ? heldSizes[c] : (stop.size as ExactConfigs)[c];
+            let sum = value + Math.sign(left) * fee(left, stop.exit);
+            held.forEach((lot, i) => {
+              const take = flat ? lot.sizes[c] : i === held.length - 1 ? left : Math.min(lot.sizes[c], left);
+              if (take === 0) return;
+              sum += loss(take, lot.price, stop.exit);
+              lot.sizes[c] -= take;
+              left -= take;
+            });
+            return sum;
+          });
+          let rest = live.filter((other) => other !== stop);
+          if (flat) {
+            for (const other of rest) if (other.bracket) met |= other.position ? DROPS_FULL : DROPS_PARTIAL;
+            rest = rest.filter((other) =>
+              other.bracket ? drop === 'none' || (drop === 'position' && !other.position) : !other.position,
+            );
           }
-          return sum;
-        });
-        let rest = live.filter((other) => other !== stop);
-        if (flat) {
-          rest = rest.filter((other) =>
-            other.bracket ? drop === 'none' || (drop === 'position' && !other.position) : !other.position,
+          walk(
+            held.filter((lot) => lot.sizes.some((size) => Math.abs(size) > EPSILON)),
+            closed,
+            rest,
+            queue,
+            fills,
           );
+        };
+        // closing all it holds flattens the trade; where the stop's size does that at some fills only, each part is walked
+        const over =
+          stop.size === 'whole' ? undefined : heldSizes.map((size, c) => size - (stop.size as ExactConfigs)[c]);
+        if (over === undefined || affineMost(over, fills) <= EPSILON) fire(true, fills);
+        else if (affineLeast(over, fills) > EPSILON) fire(false, fills);
+        else {
+          fire(true, fillsWhere(over, 1, fills));
+          fire(false, fillsWhere(over, -1, fills));
         }
-        walk(
-          held.filter((lot) => lot.sizes.some((size) => size > EPSILON)),
-          closed,
-          rest,
-          queue,
-        );
       }
     };
     const initialOrder = atOnceTies ? [] : order;
@@ -6192,6 +6289,7 @@ const exactVenueWorlds = (
       partial: configs > 1,
       closed: closedMost,
       stranded,
+      met,
     };
   };
   const worlds: ExactWorld[] = [];
@@ -6199,11 +6297,23 @@ const exactVenueWorlds = (
     for (let kept = 0; kept < 1 << optional; kept++) {
       const filled = entries.filter((entry) => entry.index === undefined || kept & (1 << entry.index));
       for (const order of orderings(filled.filter((entry) => entry.price === undefined))) {
+        /** The worlds walked, by the choices each met and what it made of them. */
+        const walked = new Map<number, Map<number, ExactWorld>>();
         for (const scopes of bracketScopes(filled)) {
           // with no per-order bracket filled, dropping every bracket is the position world again
           const perOrder = [...scopes.values()].includes('perOrder');
           for (const drop of drops)
-            if (drop !== 'all' || perOrder) worlds.push(walkWorld(kept, order, filled, scopes, drop));
+            if (drop !== 'all' || perOrder) {
+              const choices = choicesOf(scopes, drop);
+              let same: ExactWorld | undefined;
+              for (const [met, made] of walked) same ??= made.get(choices & met);
+              if (same && --budget.steps < 0) throw new RangeError('exact venue walk past its bound');
+              const world: ExactWorld = same ? { ...same, scopes, drop } : walkWorld(kept, order, filled, scopes, drop);
+              if (!same) walked.set(world.met, (walked.get(world.met) ?? new Map()).set(choices & world.met, world));
+              worlds.push(world);
+              // an opening past the max loss in one world does not fit, whatever the rest read
+              if (opening && world.loss > maxLoss + LOSS_EPSILON) return { worlds, sized: new Set(sizedIds), maxLoss };
+            }
         }
       }
     }
@@ -6215,17 +6325,50 @@ const exactVenueWorlds = (
 };
 
 /**
+ * Test seam: the venue worlds a decision on `book` lists for `side` (`exactVenueWorlds`), each with its loss and every
+ * bracketed entry's scope, or undefined where the book cannot be listed.
+ */
+export const listExactVenueWorlds = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+):
+  | readonly {
+      readonly loss: number;
+      readonly scopes: Readonly<
+        Record<string, 'perOrder' | { readonly replaces: readonly string[]; readonly keepsPartials: boolean }>
+      >;
+    }[]
+  | undefined => {
+  const { policy, ctx } = book;
+  if (policy.kind !== 'enforced' || !book.positionsLoaded || !conversionReady(ctx) || !costsReady(ctx, policy)) {
+    return undefined;
+  }
+  const position = sidePosition(book, side);
+  if (position === null) return undefined;
+  return exactVenueWorlds(book, side, policy, position)?.worlds.map((world) => ({
+    loss: world.loss,
+    scopes: Object.fromEntries(
+      [...world.scopes].map(([entry, scope]) => [
+        entry,
+        scope === 'perOrder' ? scope : { replaces: [...scope.replaces].sort(), keepsPartials: scope.keepsPartials },
+      ]),
+    ),
+  }));
+};
+
+/**
  * A stop edit the strict walk refuses passes where the venue's worlds can be listed (`exactVenueWorlds`) and none is
  * worse for it (TEAL-491). Each world after the edit is held to the same world before it (the same entries kept, order
  * of fills at once, scope and drop), at every fill size. Bounded, it loses no more than the max loss at any fill, or no
- * more than that world before at every fill: some order before loses at least as much as every order after, at each
- * fill configuration's corner. Unbounded (only for a stop moved closer at its size, or made larger and not farther,
- * and only where no kept entry may fill in part), it was unbounded before, leaves no more of any lot open than that
- * world did, and its stops realize no more than the larger of the max loss and what they realized before. A stop
- * resized between sized and whole is the same world whichever way a bracket would have treated it, held to the less of
- * the two before. The strict walk over-reads where it assumes a bracket replaced the stops before any bracketed entry
- * filled; listing every world reads the venue itself. Where the book before cannot be listed, every world after must be
- * bounded within the max loss (TEAL-525: the budget reads the asked book so).
+ * more than that world before at any fill: each outcome after (`ExactLeaf`: one order of the ties over the fills it
+ * stands for) is matched by some outcome before that loses at least as much at every one of those fills. Different
+ * outcomes after may be matched by different ones before (TEAL-559). Unbounded (only for a stop moved closer at its size,
+ * or made larger and not farther, and only where no kept entry may fill in part), it was unbounded before, leaves no more
+ * of any lot open than that world did, and its stops realize no more than the larger of the max loss and what they
+ * realized before. A stop resized between sized and whole is the same world whichever way a bracket would have treated
+ * it, held to the less of the two before. The strict walk over-reads where it assumes a bracket replaced the stops before
+ * any bracketed entry filled; listing every world reads the venue itself. Where the book before cannot be listed, every
+ * world after must be bounded within the max loss (TEAL-525: the budget reads the asked book so).
  */
 const exactlyAdmits = (
   book: EnforcedRiskBook,
@@ -6285,7 +6428,9 @@ const exactlyAdmits = (
       order,
       [...scopes].map(([entry, scope]) => [
         entry,
-        scope === 'perOrder' ? scope : [...scope].filter((id) => was.sized.has(id) && now.sized.has(id)).sort(),
+        scope === 'perOrder'
+          ? scope
+          : [scope.keepsPartials, [...scope.replaces].filter((id) => was.sized.has(id) && now.sized.has(id)).sort()],
       ]),
       drop,
     ]);
@@ -6301,8 +6446,15 @@ const exactlyAdmits = (
       return paired.every(
         (old) =>
           old.loss === Infinity ||
-          old.leaves.some((was) =>
-            world.leaves.every((leaf) => affineMost(leaf.map((value, c) => value - was[c])) <= LOSS_EPSILON),
+          world.leaves.every(({ total, fills }) =>
+            old.leaves.some(
+              (was) =>
+                (was.fills === undefined || JSON.stringify(was.fills) === JSON.stringify(fills)) &&
+                affineMost(
+                  total.map((value, c) => value - was.total[c]),
+                  fills,
+                ) <= LOSS_EPSILON,
+            ),
           ),
       );
     }

@@ -72,6 +72,9 @@ impl AccountPort for OwnOrdersPort {
         self.0.next_command_id()
     }
     fn command(&self, command: Command) -> CommandFuture {
+        if matches!(command, Command::PlaceOrders { .. }) {
+            self.0.own_orders.drop_settled(&self.0.store());
+        }
         let settle = self.0.own_orders.watch(&command);
         let authority = self.stop_cancel_authority(&command);
         let sent = self.0.dispatch_command(command, false, authority, None);
@@ -120,17 +123,19 @@ fn cancels_by_id(command: &Command) -> bool {
     )
 }
 
-/// How long a placement with an unknown outcome is still reported by a stop. By then the algo
-/// has looked for the order and told the user to check.
-const LOST_PLACEMENT_KEPT: Duration = Duration::from_secs(60);
+/// A placement whose answer was lost can still land for a while: only a complete read of the
+/// account's open orders this much later shows that it did not.
+const LOST_PLACEMENT_LANDS_MS: f64 = 60_000.;
+/// Past this many unknown placements, the oldest are merged by market and side.
+const PLACEMENTS_KEPT: usize = 64;
 /// A cancel accepted just before the stop may still have an open row; older ones do not.
 const CANCELS_KEPT_BEFORE_STOP: usize = 256;
 
 struct Placement {
     order: LeftOrder,
     client_id: Option<String>,
-    /// When its answer, or the last search for it, came back empty; None while one is awaited.
-    lost: Option<tokio::time::Instant>,
+    /// Host time its answer, or the last search for it, came back empty; None while awaited.
+    lost: Option<f64>,
 }
 
 #[derive(Default)]
@@ -187,6 +192,7 @@ impl OwnOrders {
                             lost: None,
                         },
                     );
+                    book.merge_oldest_lost();
                     Watched::Placement(id)
                 }),
             Command::Query {
@@ -222,14 +228,19 @@ impl OwnOrders {
         }
     }
 
+    /// Forgets the lost placements the account's orders have answered since.
+    fn drop_settled(&self, store: &AlgoStore) {
+        self.0
+            .borrow_mut()
+            .placing
+            .retain(|_, placement| !placement.settled(store));
+    }
+
     pub(super) fn begin_stop(&self, chasers: &[ActiveChaser], twaps: &[Value], store: &AlgoStore) {
         let mut book = self.0.borrow_mut();
         book.stopping = true;
-        book.placing.retain(|_, placement| {
-            placement
-                .lost
-                .is_none_or(|at| at.elapsed() < LOST_PLACEMENT_KEPT)
-        });
+        book.placing
+            .retain(|_, placement| !placement.settled(store));
         for chase in chasers {
             for id in &chase.current_order_ids {
                 book.owe(&chase.symbol, chase.side, id, store);
@@ -308,7 +319,63 @@ fn ended(order: &safe_cex_engine::model::Order) -> bool {
     matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
 }
 
+impl Placement {
+    /// Its order ended, or a later complete read shows it does not rest.
+    fn settled(&self, store: &AlgoStore) -> bool {
+        let Some(lost) = self.lost else {
+            return false;
+        };
+        let (symbol, side) = (self.order.symbol.as_str(), self.order.side);
+        let rests = match self.client_id.as_deref() {
+            Some(id) => match row(store, symbol, id) {
+                Some(row) if ended(row) => return true,
+                row => row.is_some(),
+            },
+            // Without its own id, any open order it could be keeps it.
+            None => store
+                .orders
+                .iter()
+                .any(|order| order.symbol == symbol && order.side == side && !ended(order)),
+        };
+        !rests
+            && store
+                .loaded
+                .as_ref()
+                .is_some_and(|loaded| loaded.orders && !loaded.orders_stale)
+            && store
+                .account_orders_read_at
+                .is_some_and(|read| read > lost + LOST_PLACEMENT_LANDS_MS)
+    }
+}
+
 impl Book {
+    /// Two unknown placements on one market and side are reported alike, so one can stand for
+    /// both. It loses its own id: finding one order must not settle the other.
+    fn merge_oldest_lost(&mut self) {
+        let mut lost: Vec<u64> = self
+            .placing
+            .iter()
+            .filter(|(_, placement)| placement.lost.is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        lost.sort_unstable();
+        for (index, id) in lost.iter().enumerate() {
+            if self.placing.len() <= PLACEMENTS_KEPT {
+                return;
+            }
+            let order = self.placing[id].order.clone();
+            let newer = lost[index + 1..]
+                .iter()
+                .find(|newer| self.placing[newer].order == order);
+            if let Some(newer) = newer {
+                self.placing.remove(id);
+                if let Some(newer) = self.placing.get_mut(newer) {
+                    newer.client_id = None;
+                }
+            }
+        }
+    }
+
     fn owe(&mut self, symbol: &str, side: OrderSide, id: &str, store: &AlgoStore) {
         if !row(store, symbol, id).is_some_and(ended) {
             self.owe_order(LeftOrder {
@@ -372,13 +439,13 @@ impl Book {
     /// A search that did not find the order.
     fn not_found(&mut self, client_id: &str) {
         if let Some(placement) = self.placement_as(client_id) {
-            placement.lost = Some(tokio::time::Instant::now());
+            placement.lost = Some(safe_cex_native::now_ms());
         }
     }
 
     fn lost(&mut self, placement: u64) {
         if let Some(placement) = self.placing.get_mut(&placement) {
-            placement.lost = Some(tokio::time::Instant::now());
+            placement.lost = Some(safe_cex_native::now_ms());
         }
     }
 
@@ -616,47 +683,119 @@ mod tests {
         assert!(wait().await.is_ok(), "a dropped cancel is not waited for");
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_placement_lost_just_before_the_stop_is_still_reported() {
+    /// A complete read of the account's open orders, `after` ms from now, listing `orders`.
+    fn read(after: f64, orders: Vec<safe_cex_engine::model::Order>) -> AlgoStore {
+        AlgoStore {
+            orders,
+            loaded: Some(safe_cex_engine::model::Loaded {
+                orders: true,
+                ..Default::default()
+            }),
+            account_orders_read_at: Some(safe_cex_native::now_ms() + after),
+            ..Default::default()
+        }
+    }
+    fn lost(command: &Command) -> OwnOrders {
         let orders = OwnOrders::default();
+        orders.watch(command).settled(&failed(Outcome::Unknown));
         orders
-            .watch(&place("limit"))
-            .settled(&failed(Outcome::Unknown));
-        tokio::time::advance(LOST_PLACEMENT_KEPT).await;
-        orders
-            .watch(&place("limit"))
-            .settled(&failed(Outcome::Unknown));
-        drop(orders.watch(&place("limit")));
-        orders
-            .watch(&place("limit"))
-            .settled(&failed(Outcome::Rejected));
-        orders
-            .watch(&place("limit"))
-            .settled(&Ok(r#"["n"]"#.into()));
-        orders.begin_stop(&[], &[], &AlgoStore::default());
-        assert_eq!(left(&orders), [None, None], "the old one is not reported");
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_lost_placement_is_kept_while_the_search_for_it_runs() {
-        for (searching, expected) in [(true, vec![None]), (false, vec![])] {
-            let orders = OwnOrders::default();
-            orders
-                .watch(&place_as("c"))
-                .settled(&failed(Outcome::Unknown));
-            let search = orders.watch(&look_up("c"));
-            tokio::time::advance(LOST_PLACEMENT_KEPT * 2).await;
-            let search = if searching {
-                Some(search)
-            } else {
-                search.settled(&Ok(r#"{"found":false}"#.into()));
-                tokio::time::advance(LOST_PLACEMENT_KEPT).await;
-                None
-            };
-            orders.begin_stop(&[], &[], &AlgoStore::default());
-            assert_eq!(left(&orders), expected, "searching: {searching}");
-            drop(search);
+    #[test]
+    fn only_placements_with_an_unknown_outcome_are_reported() {
+        let orders = lost(&place("limit"));
+        drop(orders.watch(&place("limit")));
+        for answer in [failed(Outcome::Rejected), Ok(r#"["n"]"#.into())] {
+            orders.watch(&place("limit")).settled(&answer);
         }
+        orders.begin_stop(&[], &[], &AlgoStore::default());
+        assert_eq!(left(&orders), [None, None]);
+    }
+
+    #[test]
+    fn a_lost_placement_is_forgotten_only_once_the_accounts_orders_answer_it() {
+        let later = LOST_PLACEMENT_LANDS_MS * 2.;
+        let open = |id: &str| store("BTCUSDT", "n", id, OrderStatus::Open).orders;
+        let stale = || {
+            let mut store = read(later, vec![]);
+            store.loaded.as_mut().unwrap().orders_stale = true;
+            store
+        };
+        let ended = || store("BTCUSDT", "n", "c", OrderStatus::Closed).orders;
+        for (name, command, store, kept) in [
+            ("never read", place_as("c"), AlgoStore::default(), true),
+            ("read too soon", place_as("c"), read(1_000., vec![]), true),
+            ("list is stale", place_as("c"), stale(), true),
+            ("not listed", place_as("c"), read(later, vec![]), false),
+            ("listed", place_as("c"), read(later, open("c")), true),
+            (
+                "another listed",
+                place_as("c"),
+                read(later, open("d")),
+                false,
+            ),
+            ("ended", place_as("c"), read(0., ended()), false),
+            (
+                "no id, none open",
+                place("limit"),
+                read(later, vec![]),
+                false,
+            ),
+            (
+                "no id, one open",
+                place("limit"),
+                read(later, open("d")),
+                true,
+            ),
+        ] {
+            let orders = lost(&command);
+            orders.drop_settled(&store);
+            assert_eq!(orders.0.borrow().placing.len(), usize::from(kept), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_placement_still_awaited_or_searched_for_is_never_forgotten() {
+        let gone = || read(LOST_PLACEMENT_LANDS_MS * 2., vec![]);
+        let orders = OwnOrders::default();
+        let _awaited = orders.watch(&place("limit"));
+        orders.drop_settled(&gone());
+        assert_eq!(left(&orders), [None]);
+
+        let orders = lost(&place_as("c"));
+        let search = orders.watch(&look_up("c"));
+        orders.drop_settled(&gone());
+        assert_eq!(left(&orders), [None]);
+        search.settled(&Ok(r#"{"found":false}"#.into()));
+        orders.drop_settled(&gone());
+        assert!(left(&orders).is_empty());
+    }
+
+    #[test]
+    fn unknown_placements_stay_bounded_and_every_market_is_still_reported() {
+        let orders = OwnOrders::default();
+        let mut other = place_as("other");
+        if let Command::PlaceOrders { orders, .. } = &mut other {
+            orders[0].symbol = "ETHUSDT".into();
+        }
+        orders.watch(&other).settled(&failed(Outcome::Unknown));
+        for n in 0..PLACEMENTS_KEPT * 4 {
+            let command = place_as(&format!("c{n}"));
+            orders.watch(&command).settled(&failed(Outcome::Unknown));
+        }
+        assert_eq!(orders.0.borrow().placing.len(), PLACEMENTS_KEPT);
+        // Finding every order still known by its id cannot answer for the merged ones.
+        for n in 0..PLACEMENTS_KEPT * 4 {
+            let answer = format!(r#"{{"found":true,"order":{{"id":"{n}","status":"closed"}}}}"#);
+            orders
+                .watch(&look_up(&format!("c{n}")))
+                .settled(&Ok(answer));
+        }
+        orders.begin_stop(&[], &[], &AlgoStore::default());
+        let left = orders.left(&AlgoStore::default()).into_iter();
+        let mut left: Vec<_> = left.map(|order| order.symbol).collect();
+        left.sort();
+        assert_eq!(left, ["BTCUSDT", "ETHUSDT"]);
     }
 
     #[test]

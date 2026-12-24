@@ -82,6 +82,7 @@ fn run_as(mode: &str, spot: bool, spot_meta: Option<&str>, first: &str, max_fee:
                         "clearinghouseState" => STATE.into(),
                         "frontendOpenOrders" => r#"[{"coin":"@1","oid":5,"side":"B","limitPx":"59000","origSz":"0.2","sz":"0.2","reduceOnly":false,"orderType":"Limit","tif":"Gtc","timestamp":1},{"coin":"BTC","oid":6,"side":"A","limitPx":"110","origSz":"1","sz":"1","reduceOnly":false,"orderType":"Limit","tif":"Gtc","timestamp":1}]"#.into(),
                         "spotClearinghouseState" => SPOT_STATE.into(),
+                        "referral" => r#"{"referredBy":null}"#.into(),
                         other => panic!("unexpected read {other}"),
                     };
                     reply(&mut e, &r, 200, &body);

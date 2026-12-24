@@ -32,7 +32,7 @@ def candidate_state():
     return (git('status', '--porcelain', '--untracked-files=all'), hashlib.sha256(diff).hexdigest())
 
 
-insist(os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('GITHUB_RUN_ATTEMPT') == '1'
+insist(os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('GITHUB_RUN_ATTEMPT') == str(authority['attempt'])
        and os.environ.get('GITHUB_RUN_ID') == authority['runId'], 'original Actions attempt required')
 insist(git('rev-parse', 'HEAD') == authority['candidate']
        and git('rev-parse', 'HEAD^{tree}') == authority['candidateTree'], 'candidate source differs')

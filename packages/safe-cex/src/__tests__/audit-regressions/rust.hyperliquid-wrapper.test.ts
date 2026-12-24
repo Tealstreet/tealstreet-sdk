@@ -48,10 +48,17 @@ const placement = (overrides: Partial<PlaceOrderOpts> = {}): PlaceOrderOpts => (
   ...overrides,
 });
 
+type ReferralAnswer = { result: unknown } | { error: string };
+
 // Exercise the real JS host's command/result protocol without building WASM.
-const fixture = (options: Partial<ExchangeOptions> = {}) => {
+const fixture = (
+  options: Partial<ExchangeOptions> = {},
+  referral: () => ReferralAnswer = () => ({ result: 'alreadySet' }),
+) => {
   const result = vi.fn((_command: Record<string, unknown>): unknown => []);
   const commands: Array<Record<string, unknown>> = [];
+  // Startup's own referral command, kept apart from the per-call commands each test pins.
+  const referrals: Array<Record<string, unknown>> = [];
   const noActions = () => '[]';
   const engine: WasmEngineLike = {
     capabilities: () => engineCapabilities('hyperliquid'),
@@ -61,6 +68,15 @@ const fixture = (options: Partial<ExchangeOptions> = {}) => {
       // not part of the native command these regressions compare.
       const { timeoutMs: _wait, ...command } = JSON.parse(json);
       if (command.op === 'setTickerSymbols' || command.op === 'setPollScale') return noActions();
+      if (command.op === 'ensureReferrer') {
+        referrals.push(command);
+        const answer = referral();
+        return JSON.stringify([
+          'error' in answer
+            ? { op: 'done', command: command.command, error: answer.error }
+            : { op: 'done', command: command.command, result: JSON.stringify(answer.result) },
+        ]);
+      }
       commands.push(command);
       return JSON.stringify([{ op: 'done', command: command.command, result: JSON.stringify(result(command)) }]);
     },
@@ -102,18 +118,103 @@ const fixture = (options: Partial<ExchangeOptions> = {}) => {
     { key: 'api-wallet', secret: 'private-key', ...options },
     store,
   );
-  return { exchange, construct, commands, result, load };
+  return { exchange, construct, commands, referrals, result, load };
 };
 
 describe('Rust Hyperliquid wrapper', () => {
   const exchanges: RustEngineExchange[] = [];
-  const setup = (options: Partial<ExchangeOptions> = {}) => {
-    const f = fixture(options);
+  const setup = (options: Partial<ExchangeOptions> = {}, referral?: () => ReferralAnswer) => {
+    const f = fixture(options, referral);
     exchanges.push(f.exchange);
     return f;
   };
   afterEach(() => {
     exchanges.splice(0).forEach((exchange) => exchange.dispose());
+    vi.restoreAllMocks();
+  });
+
+  /** The referral retries scheduled so far: `setTimeout` calls at the retry delay. */
+  const referralRetries = (timeouts: { mock: { calls: unknown[][] } }) =>
+    timeouts.mock.calls.filter((call) => call[1] === 10_000).map((call) => call[0] as () => void);
+
+  it('asks for the referral code at start, again while the engine answers pending, and stops at its answer', async () => {
+    const timeouts = vi.spyOn(globalThis, 'setTimeout');
+    const answers: ReferralAnswer[] = [{ result: 'pending' }, { result: 'pending' }, { result: 'set' }];
+    const { exchange, referrals } = setup({}, () => answers.shift() ?? { result: 'skipped' });
+    await exchange.start();
+    // Sent as startup completes: a late send would still be missed by the negative tests below.
+    expect(referrals).toEqual([{ op: 'ensureReferrer', command: expect.any(Number) }]);
+    for (const asked of [2, 3]) {
+      await vi.waitFor(() => expect(referralRetries(timeouts)).toHaveLength(asked - 1));
+      referralRetries(timeouts).at(-1)!();
+      expect(referrals).toHaveLength(asked);
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(referralRetries(timeouts)).toHaveLength(2);
+  });
+
+  it('logs one Info line, with no account detail, when every ask answers pending', async () => {
+    const timeouts = vi.spyOn(globalThis, 'setTimeout');
+    const { exchange, referrals } = setup({}, () => ({ result: 'pending' }));
+    const logs = vi.fn();
+    exchange.on('log', logs);
+    await exchange.start();
+    for (let asked = 2; asked <= 30; asked++) {
+      await vi.waitFor(() => expect(referralRetries(timeouts)).toHaveLength(asked - 1));
+      referralRetries(timeouts).at(-1)!();
+    }
+    await vi.waitFor(() =>
+      expect(logs.mock.calls.filter(([message]) => String(message).includes('referral'))).toHaveLength(1),
+    );
+    expect(referrals).toHaveLength(30);
+    const [[message, severity]] = logs.mock.calls.filter(([text]) => String(text).includes('referral'));
+    expect(message).toBe(
+      '[hyperliquid] Hyperliquid referral code not set: the account was never quiet long enough to send it',
+    );
+    expect(severity).toBe('info');
+    expect(message).not.toContain('api-wallet');
+    expect(referralRetries(timeouts)).toHaveLength(29);
+  });
+
+  it('never names a failed referral read as the reason a start timed out', async () => {
+    const { exchange } = setup();
+    const receive = (exchange as unknown as { receiveEvent: (event: unknown) => void }).receiveEvent;
+    receive({
+      code: 'request.failed',
+      level: 'info',
+      message: 'referral read failed',
+      fields: { readKind: 'referral' },
+    });
+    expect(exchange.lastReadFailure).toBeUndefined();
+    // Control: any other read is still the reason.
+    receive({ code: 'request.failed', level: 'info', message: 'orders read failed', fields: { readKind: 'orders' } });
+    expect(exchange.lastReadFailure).toBe('orders read failed');
+  });
+
+  it('keeps a refused referral write silent: no error event and no warning', async () => {
+    const { exchange, referrals } = setup({}, () => ({
+      error: 'Hyperliquid setReferrer rejected: Referrer already set',
+    }));
+    const errors = vi.fn();
+    const warnings = vi.fn();
+    exchange.on('error', errors);
+    exchange.on('warning', warnings);
+    await exchange.start();
+    expect(referrals).toHaveLength(1);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(errors).not.toHaveBeenCalled();
+    expect(warnings).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { name: 'a public-only account', options: { key: '', secret: '', publicDataOnly: true } },
+    { name: 'a worker mirror', options: { workerMirror: true } },
+  ])('sends no referral command from $name', async ({ options }) => {
+    const { exchange, referrals } = setup(options as Partial<ExchangeOptions>);
+    await exchange.start().catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(referrals).toEqual([]);
   });
 
   it.each([
@@ -217,7 +318,7 @@ describe('Rust Hyperliquid wrapper', () => {
     await expect(
       exchange.placeOrderWithClientOrderId(opts as PlaceOrderOpts & { clientOrderId: string }),
     ).resolves.toEqual({ orderIds: ['42'], clientOrderId: CLOID });
-    expect(commands).toEqual([{ op: 'placeOrders', orders: [opts], command: 1 }]);
+    expect(commands).toEqual([{ op: 'placeOrders', orders: [opts], command: expect.any(Number) }]);
   });
 
   it('rejects a whole batch before issuing any command when a cloid is invalid or repeated', async () => {
@@ -269,7 +370,7 @@ describe('Rust Hyperliquid wrapper', () => {
     expect(Array.isArray(ids)).toBe(true);
     expect(ids).toHaveLength(0);
     expect(replacementClientOrderIdOf(ids)).toBe(CLOID);
-    expect(commands).toEqual([{ op: 'amendOrder', id: '42', price: 105, command: 1 }]);
+    expect(commands).toEqual([{ op: 'amendOrder', id: '42', price: 105, command: expect.any(Number) }]);
   });
 
   it('forwards lookup symbol and cloid and preserves the engine verdict', async () => {
