@@ -1740,12 +1740,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   what it was), and any other mode clears it. The algo host reads whether any live holder
   maintains, and a count of maintaining holds ever recorded (a held socket that stops standing
   down counts too); any other live holder makes the account the client's. It never takes the TEAL-648 lease.
-- **Not on Coinbase (TEAL-1074, `refuses_stop_amends`).** Its engine refuses every stop amend and US futures do not
-  enforce reduce-only, while the maintainer resizes by amending. So the resident sends nothing there, tells a joiner
-  `client`, and logs why once per account host. A client can place a first stop, but its amends are refused too
-  (TEAL-955, `venues/coinbase/CLAUDE.md`), and with none open nothing places one. This is a defence for later: no
-  client delivers a policy yet, so the resident writes nowhere today. Remove it once the maintainer can resize on
-  Coinbase without an amend.
+- **Not on Coinbase yet (TEAL-1074, `refuses_stop_amends`).** Its engine refuses every stop amend. The maintainer replaces
+  a stop there instead (TEAL-1103), but on US futures the engine counts the old stop against the new one's reduce-only size
+  and refuses it. So the resident sends nothing there, tells a joiner `client`, and logs why once per account host. No
+  client delivers a policy yet, so the resident writes nowhere today. Remove it once a replacement gets through.
 - **Advertisement.** When the writer changes it broadcasts `msg` op `auto-stop-writer` with
   `{autoStopWriter: "resident" | "client"}` to live holders, and sends it again to each joiner
   even when it did not change: a joiner is answered as its join is taken, also while a write waits
@@ -1776,9 +1774,11 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   `{symbol, side, reason}` (T1 the stop price) through the account's host-notify lane
   (`AlgoNotify::push_event`, v1 ingest; `DELEGATED_RETENTION.md` "Host notification lane"). Reasons
   are closed: `notSent` (the engine proved it unsent), `venueRejected` (refused, no order kept) and
-  `unconfirmed` (no answer, an unreadable one, or one that may have rested: its side is held); the
+  `unconfirmed` (no answer, an unreadable one, one that may have rested, or a stop taken and not listed
+  15 s later: its side is held); the
   set is closed in the events crate (`AUTO_STOP_FAILED_REASONS`, enforced by `validate`). Once per
-  position side, so a retry loop never pushes each attempt. The side is armed again when it holds
+  position side, so a retry loop never pushes each attempt; a stop never listed is told once each
+  ("A stop taken and never listed"). The side is armed again when it holds
   its maintained stop again, whoever placed it: a placement the venue acknowledges, a held placement
   found resting, or an authoritative orders read (loaded, not stale) showing a working loss stop of
   that side the policy owns whose id was not resting when the side alerted (a page that took the
@@ -1935,14 +1935,32 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   protective stop on that side is creating, updating or cancelling. **Held sides are checked again
   under the locks (Claude r5):** admission refuses a write whose side another resident on the
   account (a successor built before publication) held after the outside check, rather than
-  overwriting that hold. **No second stop on a reprice (TEAL-898 4):** Hyperliquid and Bitrue
-  reprice by placing the new stop before cancelling the old one (TS `placesBeforeCancel`); the
-  resident's maintainer (`MaintainerState::cancelling_first`) cancels the old stop first and
-  places the new one only once that cancel is answered and the store no longer shows the old stop.
-  The side is unprotected between the two, never doubled. A refused cancel keeps the old stop and
-  places nothing; an unknown one holds the side as above. An untagged placement cut short before
+  overwriting that hold. **The new stop first on a reprice (TEAL-1087,
+  replacing TEAL-898 4):** Hyperliquid, Bitrue and Coinbase reprice by placing the new stop, then
+  cancelling the old one. The resident cancels it only once a current order list shows the side
+  covered without it, at the auto price or at least as near: an accepted answer does not prove a
+  stop rests. Two stops for a moment are chosen over none: Hyperliquid and Bitrue enforce reduce-only,
+  so there the second to trigger opens nothing (Coinbase US futures do not, below). The placement
+  holds the side until its row shows (by id, tag or client id), so while one is unseen nothing else
+  is really sent there. **A stop taken and never listed (TEAL-1087):** the old one stays, and 15 s
+  after the answer the trader is sent `risk.autoStop.failed` (`unconfirmed`), or as its hold ends if that
+  is sooner: once for each such stop, even on a side already told. A hold restored after a restart counts
+  the 15 s from its restore and is told without a price, which the record does not keep; nor does it
+  keep that a stop was told, so a restart can tell one again. The hold ends
+  once an orders read asked for 10 s or more after the answer shows no row of it, so a changed target
+  can be tried: at most `MAX_UNSEEN_REPLACEMENTS` in a row, the last staying held until the side is
+  flat. A placement with no id or tag proves nothing by being absent and stays held. A refused cancel keeps
+  both stops and is retried; an unknown one holds the side as above. An untagged placement cut short before
   its answer (its task ended mid-write) is reported as unresolved too; a tagged one is not, since
-  its tag still finds it. The algo port settles the account's pre-dispatch refusals and keeps
+  its tag still finds it. **Coinbase is the exception (TEAL-1103), once the resident may write there:** its engine refuses every
+  stop amend, so a stop is resized that way too. Its US futures do not enforce reduce-only, so a price
+  that crosses both in between can open the opposite position: that short window is chosen over leaving
+  no stop. So there a stop taken and never listed keeps its side held until it shows or the side is
+  flat, never freed by an orders read (TEAL-1087). A refused cancel is sent once
+  more after 1 s, then backs off with both stops resting; the engine proves no orders read, so the new
+  one is never taken back. An unknown cancel holds the side and is never resent. A closed side's own
+  stops are cancelled only if this resident saw it open; after a restart it logs that one is left.
+  Untested on a live account. The algo port settles the account's pre-dispatch refusals and keeps
   partial-effect evidence only for the resident's own commands, each marked for as long as the
   resident awaits its write (answered, refused before it was queued, timed out or drained on a
   rejoin), so no id stays marked for another algo's later command; other algos' answers are

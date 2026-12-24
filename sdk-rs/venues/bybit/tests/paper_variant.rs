@@ -128,6 +128,7 @@ fn paper_authentication_and_single_order_writes_stay_on_the_paper_service() {
                 bybit_bbo: None,
                 bybit_slippage_tolerance_ticks: None,
                 attached_stop_scope: None,
+                replaces_order_id: None,
             }],
         });
         let request = h.take("/v5/order/create");

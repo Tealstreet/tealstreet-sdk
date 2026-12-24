@@ -831,6 +831,7 @@ impl Bitrue {
                 bybit_slippage_tolerance_ticks: None,
                 implied_volatility: None,
                 attached_stop_scope: None,
+                replaces_order_id: None,
             };
             let rows = self.placement(cx, &put_back)?;
             // Current precision/limits may differ from the original venue order.
@@ -2501,6 +2502,7 @@ impl Bitrue {
                     bybit_slippage_tolerance_ticks: None,
                     implied_volatility: None,
                     attached_stop_scope: None,
+                    replaces_order_id: None,
                 };
                 let mut source = None;
                 if protective {
