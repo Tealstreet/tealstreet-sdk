@@ -36,6 +36,8 @@ pub struct Snapshot {
     pub loaded: Loaded,
     pub account_orders_read_at: Option<f64>,
     pub coins: Option<Vec<CoinBalance>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub currency_balances: Option<Vec<safe_cex_engine::model::CurrencyBalance>>,
     /// The engine's whole `stale_tickers` on every read, which the host adds: a price grows
     /// old without a write, so no `mark` tells.
     #[cfg(feature = "ticker-interest")]
@@ -98,6 +100,8 @@ pub fn project(
         loaded: store.loaded(),
         account_orders_read_at: store.account_read_cover(),
         coins: store.coin_balances().map(<[_]>::to_vec),
+        #[cfg(not(target_arch = "wasm32"))]
+        currency_balances: store.currency_balances().map(<[_]>::to_vec),
         #[cfg(feature = "ticker-interest")]
         stale_tickers: Vec::new(),
         mark: store.read_mark(),
@@ -152,6 +156,7 @@ pub fn apply(
         store.filled_stop_groups = snapshot.filled_stop_groups;
         store.positions_requested_at = snapshot.positions_requested_at;
         store.positions_undated = snapshot.positions_undated;
+        store.currency_balances = snapshot.currency_balances;
     }
     store.account_orders_read_at = snapshot.account_orders_read_at;
     store.positions = snapshot.positions;
@@ -423,6 +428,8 @@ mod tests {
                 orders_stale: false,
             },
             coins: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            currency_balances: None,
             account_orders_read_at: None,
             #[cfg(feature = "ticker-interest")]
             stale_tickers: Vec::new(),
@@ -674,6 +681,32 @@ mod review_b {
         assert!(store.is_option("BTC-27DEC26-100000-C"));
         assert!(store.is_option("BTC-27DEC26-90000-P"));
         assert!(!store.is_option("BTC-27DEC26") && !store.is_option("BTCUSDT"));
+    }
+
+    #[test]
+    fn currency_balances_reach_the_algo_store_and_a_reset_clears_them() {
+        use safe_cex_engine::model::CurrencyBalance;
+        let mut engine = safe_cex_engine::Store::default();
+        let mut store = AlgoStore::default();
+        let raw = |market: &Market, _| OrderMinimum::of_market(market);
+        read(&mut store, &engine, &raw);
+        assert_eq!(store.currency_balances, None, "never reported");
+        let usdc = vec![CurrencyBalance {
+            currency: "USDC".into(),
+            balance: Balance {
+                total: 5.,
+                ..Balance::default()
+            },
+        }];
+        engine.set_currency_balances(usdc.clone());
+        read(&mut store, &engine, &raw);
+        assert_eq!(store.currency_balances, Some(usdc));
+        engine.set_currency_balances(vec![]);
+        read(&mut store, &engine, &raw);
+        assert_eq!(store.currency_balances, Some(vec![]));
+        engine.reset_account();
+        read(&mut store, &engine, &raw);
+        assert_eq!(store.currency_balances, None, "a reset forgets them");
     }
 
     #[test]

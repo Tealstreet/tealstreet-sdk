@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use safe_cex_algos::AlgoStore;
 use safe_cex_engine::model as engine;
-use safe_cex_num::sizing::get_margin_currency;
+pub use safe_cex_num::sizing::get_margin_currency;
 use serde_json::Value;
 
 use crate::types::{
@@ -17,8 +17,8 @@ use crate::types::{
 /// safe-cex `DEFAULT_AMOUNT_PRECISION`: the lot step of a market that publishes none.
 const DEFAULT_AMOUNT_PRECISION: f64 = 0.000_000_01;
 
-/// What a book reads that the [`AlgoStore`] does not project yet; the host reads it from the engine
-/// store (the TS frame store carries all four).
+/// What a book reads beside the [`AlgoStore`]'s own rows, given by the host (the TS frame store
+/// carries all four). A native [`AlgoStore`] projects the currency balances and option symbols.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StoreExtras {
     /// `Store::currency_balances` (TS `balance.currencies`); `None` until a frame carries them.
@@ -203,6 +203,21 @@ pub fn balance_slice(
         return Some(engine::Balance::default());
     }
     Some(balance.clone())
+}
+
+/// TS: lacksMarginRow. Currencies are listed, but not the coin `market` is margined in: its balance
+/// is not read yet, and the account's total is other money. A missing dollar currency still reads
+/// the total, and Binance COIN-M's missing coin is a real 0.
+pub fn lacks_margin_row(extras: &StoreExtras, market: &Market) -> bool {
+    let currency = get_margin_currency(Some(market), "");
+    !currency.is_empty()
+        && !currency.contains("USD")
+        && extras
+            .currency_balances
+            .as_ref()
+            .is_some_and(|rows| !rows.is_empty())
+        && currency_balance(extras, currency).is_none()
+        && !(market.is_inverse == Some(true) && truthy(info_field(extras, "coinMargined")))
 }
 
 /// TS: cliBalanceInQuote. Bybit inverse on a unified account, and venues that report only a USD

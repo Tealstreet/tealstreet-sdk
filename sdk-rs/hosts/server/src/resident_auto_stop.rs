@@ -36,9 +36,13 @@ use safe_cex_enforced_risk::host::state::{
 use safe_cex_enforced_risk::host::telemetry::{
     AutoStopRecord, FailureFields, RecordBody, WindowEnd,
 };
-use safe_cex_enforced_risk::port::{StoreExtras, order_of, position_of, read_trade, ticker_last};
+use safe_cex_enforced_risk::port::{
+    StoreExtras, balance_slice, get_margin_currency, lacks_margin_row, market_of, order_of,
+    position_of, read_trade, ticker_last,
+};
 use safe_cex_enforced_risk::settings::{
-    PlannedStops, resolve_enforced_risk_account, with_enforced_risk_defaults,
+    AccountPolicy, MaxLoss, PlannedStops, resolve_enforced_risk_account,
+    with_enforced_risk_defaults,
 };
 use safe_cex_enforced_risk::types::{Book, Market, Order, OrderSide, PositionSide};
 use safe_cex_enforced_risk::venues::enforces_reduce_only;
@@ -470,6 +474,89 @@ impl BalanceRead {
     }
 }
 
+/// How the account's balance reads, and that of the currencies its trades are priced from
+/// (NX `unreadMarkets`): one bad currency holds back only its own markets (TEAL-1091).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BalanceReads {
+    account: BalanceRead,
+    /// Margin currencies no finite number, of the managed markets with a position or an opening
+    /// order whose max loss is a share of the balance. Looked at only once a balance is loaded.
+    not_finite: BTreeSet<String>,
+    /// Of the same markets, those with nothing to price from: a coin the venue lists no row for yet
+    /// (`lacks_margin_row`), or no row of their own beside a total that is no finite number.
+    missing: BTreeSet<String>,
+}
+
+impl BalanceReads {
+    fn of(store: &AlgoStore, account: &str, policy: Option<&Policy>) -> Self {
+        let mut reads = BalanceReads {
+            account: BalanceRead::of(store),
+            not_finite: BTreeSet::new(),
+            missing: BTreeSet::new(),
+        };
+        let Some(state) = policy.map(|policy| &policy.state) else {
+            return reads;
+        };
+        let by_balance = matches!(
+            resolve_enforced_risk_account(&state.mode, account),
+            AccountPolicy::Enforced(enforced)
+                if matches!(enforced.max_loss, MaxLoss::PercentOfAdjustedBalance { .. })
+        );
+        if reads.account == BalanceRead::Unread || !by_balance {
+            return reads;
+        }
+        let extras = extras_of(store);
+        let held = store.positions.iter().filter(|p| p.contracts != 0.0);
+        let opening = store.orders.iter().filter(|o| !o.reduce_only);
+        let symbols: BTreeSet<&str> = held
+            .map(|p| p.symbol.as_str())
+            .chain(opening.map(|o| o.symbol.as_str()))
+            .collect();
+        for symbol in symbols {
+            let Some(listed) = store.markets.get(symbol) else {
+                continue;
+            };
+            let market = market_of(listed, store.option_symbols.contains(symbol));
+            if !state.auto_stop_active(account, Some(&market), &store.venue) {
+                continue;
+            }
+            let slice = balance_slice(store.balance.as_ref(), &extras, &market);
+            let total_bad = reads.account == BalanceRead::NotFinite;
+            let currencies = if lacks_margin_row(&extras, &market)
+                || (total_bad && !has_margin_row(&extras, &market))
+            {
+                &mut reads.missing
+            } else if slice.is_some_and(|slice| !(slice.total + slice.upnl).is_finite()) {
+                &mut reads.not_finite
+            } else {
+                continue;
+            };
+            currencies.insert(get_margin_currency(Some(&market), "").to_owned());
+        }
+        reads
+    }
+
+    fn all_read(&self) -> bool {
+        self.account == BalanceRead::Read && self.not_finite.is_empty() && self.missing.is_empty()
+    }
+}
+
+/// The venue lists a balance of the market's own margin currency, so the account's total prices
+/// nothing here.
+fn has_margin_row(extras: &StoreExtras, market: &Market) -> bool {
+    let currency = get_margin_currency(Some(market), "");
+    let rows = extras.currency_balances.as_ref();
+    rows.is_some_and(|rows| rows.iter().any(|row| row.currency == currency))
+}
+
+fn extras_of(store: &AlgoStore) -> StoreExtras {
+    StoreExtras {
+        currency_balances: store.currency_balances.clone(),
+        option_symbols: store.option_symbols.iter().cloned().collect(),
+        ..StoreExtras::default()
+    }
+}
+
 fn positive(value: f64) -> Option<f64> {
     (value.is_finite() && value > 0.0).then_some(value)
 }
@@ -557,11 +644,14 @@ impl Snapshot {
         symbol: Option<&str>,
         at: f64,
     ) -> Self {
-        let extras = StoreExtras {
-            option_symbols: store.option_symbols.iter().cloned().collect(),
-            ..StoreExtras::default()
-        };
-        let trade = symbol.and_then(|symbol| read_trade(store, &extras, symbol));
+        let trade = symbol.and_then(|symbol| {
+            let extras = extras_of(store);
+            let mut trade = read_trade(store, &extras, symbol)?;
+            if lacks_margin_row(&extras, &trade.market) {
+                trade.adjusted_balance = f64::NAN; // no reading, so the side waits
+            }
+            Some(trade)
+        });
         let book = trade.as_ref().map(|trade| {
             read_store_book(
                 trade,
@@ -721,9 +811,9 @@ pub(crate) struct Resident {
     /// Symbols holding a position that had no positive price at the last round: the ticker that
     /// first prices one wakes the maintainer, which otherwise ignores tickers.
     unpriced: BTreeSet<String>,
-    /// The balance as the last round read it: while it is no reading, the frame that changes that
-    /// wakes the next (TEAL-1039).
-    balance: BalanceRead,
+    /// The balances as the last round read them: while one is no reading, the frame that changes
+    /// that wakes the next (TEAL-1039).
+    balances: BalanceReads,
     writer: Writer,
     /// Who the last round acted as: `writer` can change between rounds, when a joiner is answered.
     acting: Writer,
@@ -1318,7 +1408,11 @@ impl Resident {
             rechecks: BTreeMap::new(),
             planned_held: BTreeSet::new(),
             unpriced: BTreeSet::new(),
-            balance: BalanceRead::Read,
+            balances: BalanceReads {
+                account: BalanceRead::Read,
+                not_finite: BTreeSet::new(),
+                missing: BTreeSet::new(),
+            },
             writer: Writer::Client,
             acting: Writer::Client,
             client_may_write: false,
@@ -1803,7 +1897,9 @@ impl Resident {
             return true;
         }
         // a balance changes no row, so it is looked at only while the last round had no reading
-        if self.balance != BalanceRead::Read && BalanceRead::of(&self.port.store()) != self.balance
+        if !self.balances.all_read()
+            && BalanceReads::of(&self.port.store(), &self.account, self.policy.as_ref())
+                != self.balances
         {
             return true;
         }
@@ -2071,7 +2167,7 @@ impl Resident {
                 .collect()
         };
         let all = self.snapshot(policy, None, now);
-        self.note_balance();
+        self.note_balance(policy);
         let symbols = self.maintainer.begin_account_round(
             &mut policy.state,
             &self.account,
@@ -2125,21 +2221,53 @@ impl Resident {
         self.follow_trades_in_round(&mut policy.state);
     }
 
-    /// Keeps how this round read the balance, saying once when it is no reading. One that is no
-    /// finite number is a venue adapter's fault, so it is reported with the venue.
-    fn note_balance(&mut self) {
-        let (balance, venue) = {
+    /// Keeps how this round read the balances, saying once when one is no reading. One that is no
+    /// finite number is a venue adapter's fault, so it is reported with the venue; the journal
+    /// line also names the currencies.
+    fn note_balance(&mut self, policy: &Policy) {
+        let (balances, venue) = {
             let store = self.port.store();
-            (BalanceRead::of(&store), store.venue.clone())
+            (
+                BalanceReads::of(&store, &self.account, Some(policy)),
+                store.venue.clone(),
+            )
         };
-        let changed = std::mem::replace(&mut self.balance, balance) != balance;
-        match balance {
+        let before = std::mem::replace(&mut self.balances, balances);
+        let changed = before.account != self.balances.account;
+        let newly_bad: Vec<&str> = self
+            .balances
+            .not_finite
+            .difference(&before.not_finite)
+            .map(String::as_str)
+            .collect();
+        if !newly_bad.is_empty() {
+            let summary =
+                "resident auto stop: a margin currency is no finite number; its markets wait";
+            crate::state::Log::error(
+                &format!("{summary} venue={venue} currencies={}", newly_bad.join(",")),
+                &crate::telemetry::Report {
+                    kind: "resident_auto_stop.balance_not_finite",
+                    summary,
+                    venue: Some(&venue),
+                    ..Default::default()
+                },
+            );
+        }
+        // an account update still on its way, not an adapter's fault: the journal alone
+        for currency in self.balances.missing.difference(&before.missing) {
+            crate::state::Log::warn(&format!(
+                "{}: resident auto stop: no {currency} balance to price from, its markets wait",
+                self.account
+            ));
+        }
+        match self.balances.account {
             BalanceRead::Unread if changed => crate::state::Log::warn(&format!(
                 "{}: resident auto stop: balance not loaded, sides whose max loss needs it wait",
                 self.account
             )),
             BalanceRead::NotFinite if changed => {
-                let summary = "resident auto stop: balance is no finite number; read as not loaded";
+                let summary =
+                    "resident auto stop: balance is no finite number; markets priced from it wait";
                 crate::state::Log::error(
                     &format!("{summary} venue={venue}"),
                     &crate::telemetry::Report {
