@@ -116,9 +116,12 @@ The order commands are:
 | `positions:closeAll`                    | Close every position, or every one on one account                                       |
 | `leverage:set`                          | Set leverage                                                                            |
 
-"All" without an account means every account that is switched on. Any word
-the bar could not place, like a symbol after `cancel all`, is shown under the
-bar as **Not used** so it is never quietly ignored.
+"All" without an account means every account that is switched on. If you add a
+word these two commands cannot limit themselves by, like `close all perp` or
+`cancel all btc`, nothing is closed or cancelled: the bar says why and offers
+the single positions or markets that fit. For other commands, any word the bar
+could not place is shown under the bar as **Not used**, so it is never quietly
+ignored.
 
 ### Module and settings commands
 
