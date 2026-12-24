@@ -1582,16 +1582,35 @@ fn a_limit_stop_sends_its_trigger_and_its_limit_price() {
         let mut h = if uta_mode { uta() } else { Harness::classic() };
         h.engine.store_mut().set_positions(vec![]);
         place(&mut h, vec![order("stop_market", "sell", 80.0, 79.0)]);
-        let (path, none) = if uta_mode {
-            (
-                "/current-position",
-                r#"{"code":"00000","data":{"list":[]}}"#,
-            )
+        // The empty read is confirmed against the account's position mode, then read again.
+        let empty = if uta_mode {
+            r#"{"code":"00000","data":{"list":[]}}"#
         } else {
-            ("-position", r#"{"code":"00000","data":[]}"#)
+            r#"{"code":"00000","data":[]}"#
         };
-        h.respond(path, 200, none);
-        assert!(h.done[0].1.is_err());
+        for _ in 0..8 {
+            let reads = [
+                (
+                    "/account/account?",
+                    r#"{"code":"00000","data":{"posMode":"one_way_mode","marginMode":"crossed","crossedMarginLeverage":"20"}}"#,
+                ),
+                (
+                    "/account/settings",
+                    r#"{"code":"00000","data":{"holdMode":"hedge_mode"}}"#,
+                ),
+                ("/current-position", empty),
+                ("/all-position", empty),
+            ];
+            let next = reads
+                .into_iter()
+                .find(|(path, _)| h.requests.iter().any(|r| r.url.contains(path)));
+            match next {
+                Some((path, reply)) if h.done.is_empty() => h.respond(path, 200, reply),
+                _ => break,
+            }
+        }
+        let refusal = h.done[0].1.as_ref().unwrap_err();
+        assert!(refusal.contains("hasn’t loaded"), "{refusal}");
         assert!(h.requests.iter().all(|r| r.method == Method::Get));
     }
 }
