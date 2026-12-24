@@ -1,3 +1,5 @@
+// The protected signer store is Linux-only.
+#![cfg(target_os = "linux")]
 use safe_cex_engine::signing::*;
 use safe_cex_exchange_server::delegated::{DelegatedPair, prepare_delegated};
 use safe_cex_exchange_server::envelope::InitPayload;

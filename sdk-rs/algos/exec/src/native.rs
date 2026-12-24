@@ -14,6 +14,7 @@ use safe_cex_algo_twap::{TwapOptions, factory::TwapFactory};
 use safe_cex_chaser::{ChaserBook, ChaserOptions};
 mod nuke;
 mod tasks;
+pub use nuke::{FreshRead, OpenRow, parse_fresh_read};
 
 /// Register once in the server's account algo registry.
 #[derive(Default)]

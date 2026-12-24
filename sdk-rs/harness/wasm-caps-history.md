@@ -7,33 +7,67 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
-## 2026-12-24 — #4507 (TEAL-943) raises twelve family ceilings after merging master `dd09eaa6e27`
+## 2026-12-24 — one-off combined ceiling for six named PRs
 
-#4507 adds about 2 KB to each of these families, #4568's swarm result 4.7 to 6.2 KB and #4574's landed
-chase orders 1.4 to 2.0 KB. Together they pass eight caps and leave the other four under 500 B. No CI run had
-measured the merged code yet, so each size is a projection: #4507's own
-[run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51461024196) plus what the
-[#4568](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51439765151),
-[#4574](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51451799114) and
-[#4552](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51460958052) (6 to 17 B either way) runs
-measured over [master's](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51437531246) at
-`a42e6305fc0`. #4558 measured no change on the families compared. Each cap is rule 17 on the projection: plus the
-10240 B reserve, rounded up to a KiB. The other caps are unchanged.
+Master `dd09eaa6e2` measures 19951785 B in [its run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136198750),
+1879 B under the cap, so several open PRs would each have to raise the same line. This one raise covers
+#4403, #4380, #4501, #4462, #4548 and #4507. Each was measured by its own CI merged with that master:
 
-| module | #4507 B | #4568 adds | #4574 adds | projected B | cap before | cap after |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| apexomni | 2404331 | 4752 | 1407 | 2410475 | 2410496 | 2420736 |
-| asterdex | 2609156 | 4752 | 1408 | 2615301 | 2615296 | 2626560 |
-| backpack | 2434378 | 4718 | 1406 | 2440487 | 2440192 | 2451456 |
-| bitrue | 2205479 | 4757 | 1411 | 2211632 | 2211840 | 2222080 |
-| blofin | 2432440 | 4760 | 1409 | 2438594 | 2438144 | 2449408 |
-| cryptocom | 2105805 | 4759 | 1523 | 2112072 | 2112512 | 2122752 |
-| kraken | 2562537 | 4760 | 1528 | 2568810 | 2567168 | 2579456 |
-| kucoinspot | 2883787 | 6155 | 2001 | 2891960 | 2891776 | 2903040 |
-| orderly | 2040332 | 4747 | 1520 | 2046584 | 2046976 | 2057216 |
-| phemex | 2434573 | 4731 | 1391 | 2440685 | 2438144 | 2451456 |
-| weex | 2305152 | 4755 | 1523 | 2311415 | 2309120 | 2322432 |
-| woo | 3153425 | 6162 | 2015 | 3161619 | 3161088 | 3172352 |
+| PR | combined B | growth B |
+| --- | ---: | ---: |
+| #4403 | [19964093](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51496735390/job/159146108852) | +12308 |
+| #4380 | [19953926](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51497123424/job/159147575212) | +2141 |
+| #4501 | [19963788](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492836437/job/159136147163) | +12003 |
+| #4462 | [19954401](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492930311/job/159136307360) | +2616 |
+| #4548 | [19951785](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51495045323/job/159140838127) | +0 |
+| #4507 | [19992316](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51493906829/job/159151666219) | +40531 |
+| all six | 20021384 (sum) | +69599 |
+
+The sum is a projection; the six were not built together. #4403's size is from its head `0e9e40a537`; the run
+for its newer head `81555e091f` had not finished. The cap leaves 57208 B above the projection. It is a
+decision, not rule 17, which would give 20032512 B. Whoever merges the last of the six
+measures again and trims the cap if more than about 32 KiB of slack remains.
+
+| module | master B | projected B | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 19951785 | 20021384 | 19953664 | 20078592 |
+
+## 2026-12-24 — Phemex and WEEX ceilings after merges that fit alone but not together
+
+Master `dd09eaa6e2` is 770 B over on Phemex and 754 B over on WEEX in
+[its run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851). Both families have been over since `112be83ddf`. Growth since
+[`15788b04f9`](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51464994638), traced run by run:
+
+| merge | phemex B | weex B |
+| --- | ---: | ---: |
+| #4568 (swarm result) | +5123 | +5152 |
+| #4552 (TWAP refusal numbers) | -12 | -15 |
+| #4574 (late chase landings before a nuke) | +1367 | +1532 |
+
+The later merges (#4558, #4559, #4561, #4547) changed neither size. Each cap is rule 17 on master's size:
+plus the 10240 B reserve, rounded up to a KiB. Every other family passed.
+
+| module | `15788b04f9` B | master B | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| phemex | 2432436 | [2438914](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136200347) | 2438144 | 2449408 |
+| weex | 2303205 | [2309874](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136200289) | 2309120 | 2320384 |
+
+The same run left ten more families under 2 KiB below their caps, so the next shared change would turn
+master red again. They are raised by the same rule. The remaining family caps and the combined cap are
+unchanged.
+
+| module | master B | room before | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| kraken | [2567112](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136200130) | 56 | 2567168 | 2577408 |
+| blofin | [2437483](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136199948) | 661 | 2438144 | 2448384 |
+| woo | [3160005](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136200269) | 1083 | 3161088 | 3170304 |
+| backpack | [2438918](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136199999) | 1274 | 2440192 | 2449408 |
+| kucoinspot | [2890395](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136200160) | 1381 | 2891776 | 2900992 |
+| asterdex | [2613724](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136199985) | 1572 | 2615296 | 2624512 |
+| apexomni | [2408907](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136200150) | 1589 | 2410496 | 2419712 |
+| bitrue | [2210011](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136200003) | 1829 | 2211840 | 2221056 |
+| orderly | [2045031](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136200315) | 1945 | 2046976 | 2056192 |
+| cryptocom | [2110529](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136199987) | 1983 | 2112512 | 2121728 |
 
 ## 2026-12-24 — #4568 raises five family ceilings
 
@@ -5761,18 +5795,3 @@ local build is therefore no guide to this family's cap.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | derive | 2241681 | 2249728 | 2252800 | 11119 | `4dd4a5f941f3ce07717fef308722f2c6e2208c685243c151b50239c27e3f0f97` |
-
-## 2026-12-23 — TEAL-943 combined cap, with room for the next PRs (#4507)
-
-Bybit ticker interest and the algos' own price reads put the combined module 22,012 B over its cap.
-Measured by CI on `dccdec2413a` merged with master `a42e6305fc0`
-([run 51439489898](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51439489898/job/158954728607));
-that master alone measured 19934912 B, so #4507 adds 40,764 B.
-
-Rule 17 alone would give 19986432 B. The lead asked for about 100 KB of room instead, so the next PR does
-not fail on this cap: 19975676 + 102400 B, rounded up to a KiB. The reserve target stays 10,240 B, and
-every family cap is unchanged (Bybit measured 3022088 B on the same run, against 3033088 B).
-
-| module | measured B | cap before | cap after | room B | SHA-256 |
-| --- | ---: | ---: | ---: | ---: | --- |
-| combined | 19975676 | 19953664 | 20078592 | 102916 | `9b6fb0fd80bd1255998aa901eb39684c256e436a0c816f984c4ff30ee50ea5d6` |
