@@ -107,7 +107,7 @@ fn allowed(store: &Store, closer: &engine::Order, leg: engine::PositionSide, nam
             Rc::new(row.clone()),
         ],
         reference_price: Some(ENTRY),
-        planned_stops: Some(planned.clone()),
+        planned_stops: Some(planned),
         farthest_brackets: planned,
         reduce_only_market: true,
         attached_stop_on_resting: true,
