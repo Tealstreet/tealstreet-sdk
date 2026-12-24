@@ -38,6 +38,7 @@ use safe_cex_enforced_risk::settings::{
     PlannedStops, resolve_enforced_risk_account, with_enforced_risk_defaults,
 };
 use safe_cex_enforced_risk::types::{Book, Market, Order, OrderSide, PositionSide};
+use safe_cex_enforced_risk::venues::enforces_reduce_only;
 use safe_cex_engine::engine::{Command, CommandId, Fill};
 use safe_cex_engine::error::{Outcome, VenueError};
 use safe_cex_engine::model::{self as engine, CancelOrderRef, PlaceOrderOpts};

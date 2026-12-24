@@ -3786,6 +3786,30 @@ async fn an_unknown_coinbase_cancel_is_not_sent_again_while_the_old_stop_shows()
     assert!(!coinbase.settle().await.is_empty());
 }
 
+// TEAL-1087: an accepted stop the list never shows is told once and never followed by another
+#[tokio::test]
+async fn an_unlisted_coinbase_replacement_holds_its_side_until_it_is_flat() {
+    let mut coinbase = CoinbaseWorld::new();
+    coinbase.settle().await;
+    let from = coinbase.world.writes().len();
+    for step in 1..6 {
+        coinbase.world.venue.store.borrow_mut().positions[0].entry_price =
+            60_000.0 - 500.0 * f64::from(step);
+        coinbase.at += 60_000.0;
+        coinbase.clock.set(coinbase.at);
+        coinbase.world.resident.round(true).await;
+        coinbase
+            .world
+            .venue
+            .store
+            .borrow_mut()
+            .account_orders_read_at = Some(coinbase.at);
+    }
+    assert_eq!(coinbase.world.writes()[from..], ["place"]);
+    assert_eq!(coinbase.resting().len(), 1, "the old stop stays");
+    assert_eq!(auto_stop_failures(&coinbase.world).len(), 1);
+}
+
 // TEAL-871: only venues whose adapter keeps a caller id on one standalone stop get the tag, in the
 // minted form the auto stop namespace recognises; OKX and BloFin only on a sized stop.
 #[test]
