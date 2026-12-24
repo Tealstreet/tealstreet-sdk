@@ -772,6 +772,30 @@ impl Store {
         self.update_ticker_at(index, update);
     }
 
+    /// The host time rows are dated by, for ages against `reference_seen_at`.
+    pub fn clock(&self) -> f64 {
+        self.clock
+    }
+
+    /// Replace a row with a price just read, which counts as seen now even when unchanged.
+    pub fn read_ticker(&mut self, ticker: Ticker) {
+        const REFERENCES: u16 = 0b11100;
+        if let Some(index) = self.ticker_index(&ticker.symbol) {
+            self.update_ticker_at_observed(index, REFERENCES, |row| *row = ticker);
+        }
+    }
+
+    /// Replace a row with a price to show, not to trade on: unlike a live update it never
+    /// counts as a fresh reference (`protective_amend::fresh_reference`).
+    pub fn show_ticker(&mut self, ticker: Ticker) {
+        let symbol = ticker.symbol.clone();
+        self.update_ticker(&symbol, |row| *row = ticker);
+        if let Some(index) = self.ticker_index(&symbol) {
+            self.ticker_seen_at[index as usize] = [f64::NEG_INFINITY; 3];
+            self.set_observation_times(index, [f64::NEG_INFINITY; 3]);
+        }
+    }
+
     /// Mutate a row of the current ticker table; rebuild cached indexes on replacement.
     pub fn update_ticker_at(&mut self, index: u32, update: impl FnOnce(&mut Ticker)) {
         self.update_ticker_at_observed(index, 0, update);
@@ -845,6 +869,16 @@ impl Store {
 
     pub fn order(&self, id: &str) -> Option<&Order> {
         self.orders.iter().find(|order| order.id == id)
+    }
+
+    /// The one open row carrying this client ID. A venue need not keep client IDs
+    /// unique, so two rows sharing it name neither.
+    pub fn order_by_client_id(&self, client_id: &str) -> Option<&Order> {
+        let mut rows = self
+            .orders
+            .iter()
+            .filter(|order| order.client_order_id.as_deref() == Some(client_id));
+        rows.next().filter(|_| rows.next().is_none())
     }
 
     /// Last open row: the latest 64 confirmed losses or pending reset candidates for at

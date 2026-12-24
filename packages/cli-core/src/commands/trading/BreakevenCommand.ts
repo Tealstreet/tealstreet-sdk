@@ -1,10 +1,11 @@
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
-import { prepareCliOrder } from '../../order/prepareCliOrder';
+import { failed, moveStop, named, positionStops, watchForListing } from '../../order/moveStop';
+import { nativeCloseSize, prepareCliOrder } from '../../order/prepareCliOrder';
+import { sizedStopNote, wholeStopAmount } from '../../order/wholeStop';
 import { breakevenPrice } from '@tealstreet/script-api-core/src/order/breakevenPrice';
-import { OrderSide, OrderStatus, OrderTimeInForce, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
-import type { CommandOutcome } from '@tealstreet/safe-cex/src/commandOutcome';
-import type { Order, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
+import type { SerializedCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
 
 /**
  * Move the protective stop to break-even.
@@ -14,7 +15,7 @@ import type { Order, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
  * (Discord, 2026-09-29). `be` was typed twice before it was reported missing,
  * so the name is the one the user reached for.
  *
- * **It cancels STOP LOSSES only, never take-profits.** The obvious spelling of
+ * **It replaces STOP LOSSES only, never take-profits.** The obvious spelling of
  * this by hand is `cancel stops; stop $entry`, and `cancel stops` uses the
  * repo's `isStop` — "not a limit and not a market" — which sweeps up every
  * TP ladder rung along with the protective stop. Doing that here would close
@@ -106,12 +107,7 @@ export class BreakevenCommand extends TradingBaseCommand {
     const isLong = position.side === PositionSide.Long;
     const orderSide = isLong ? OrderSide.Sell : OrderSide.Buy;
 
-    // Cancel the protective stop we are replacing. Take-profits are left alone
-    // on purpose -- see the class comment.
-    const existingStops = (exchange.store?.orders ?? []).filter(
-      (order: Order) =>
-        isLive(order) && order.symbol === targetSymbol && order.type === OrderType.StopLoss && order.side === orderSide,
-    );
+    const existingStops = positionStops(exchange, targetSymbol, orderSide);
 
     // Same rule as `stop`: what the order IS depends on which side of the mark
     // it sits, because that is when it fires.
@@ -123,124 +119,73 @@ export class BreakevenCommand extends TradingBaseCommand {
         ? OrderType.TakeProfit
         : OrderType.StopLoss;
 
-    // Prepared before the cancel: an order we would refuse ourselves must not cost the position its stops.
-    // It carries no size to go stale: amount 0 is the whole position, resolved when the order is sent.
-    const replacement = prepareCliOrder(
+    // Amount 0 is the whole position, resolved when the order is sent, so it can't go stale. A venue with only sized
+    // stops gets the size held now; left over from a larger position it still only closes, as it is reduce-only.
+    const target = prepareCliOrder(
       exchange,
       {
         symbol: targetSymbol,
         side: orderSide,
         type,
-        timeInForce: OrderTimeInForce.GoodTillCancel,
+        // No timeInForce: see StopCommand.
         reduceOnly: true,
         price,
         triggerPrice: price,
-        amount: 0,
+        amount: wholeStopAmount(exchange, position),
       },
       existingStops,
     );
-    // A failed cancel may already have removed some stops, so the replacement is still sent.
-    // Placing first is not safe: with one stop per position, the later cancel would remove the new one.
-    const cancels = existingStops.length > 0 && Boolean(exchange.cancelOrders);
-    const cancelError = cancels ? await failureOf(async () => exchange.cancelOrders!(existingStops)) : undefined;
-    let placeError = await failureOf(async () => exchange.placeOrder!(replacement));
-    // An "order not found" cancel blocks the symbol until orders are read again. ORDER_FENCED
-    // proves nothing was sent, so only that refusal is tried again.
-    // Both clocks: one can stop while a device sleeps, the other can be set back, and
-    // neither may let an old price go out late.
-    const deadline = Date.now() + FENCED_WAIT_MS;
-    const monotonicDeadline = performance.now() + FENCED_WAIT_MS;
-    while (cancels && isFenced(placeError)) {
-      await sleep(FENCED_RETRY_MS);
-      if (exchange.isDisposed || Date.now() > deadline || performance.now() > monotonicDeadline) break;
-      placeError = await failureOf(async () => exchange.placeOrder!(replacement));
-    }
-    if (cancelError) {
-      const listed = new Set((exchange.store?.orders ?? []).filter(isLive).map((order: Order) => order.id));
-      throw unconfirmedCancel(
-        replacement,
-        existingStops.filter((stop) => listed.has(stop.id)),
-        cancelError,
-        placeError,
-      );
-    }
-    if (placeError) throw cancels ? unprotected(targetSymbol, placeError) : placeError;
+    const size = nativeCloseSize(exchange, position);
+    const offset = price === base ? '' : ` (break-even ${base}, offset ${offsetArg})`;
+    const sized = sizedStopNote(target.amount);
+    const note = sized && `.${sized}`;
 
-    const moved = price === base ? '' : ` (break-even ${base}, offset ${offsetArg})`;
-    this.printSuccess(ctx, `Stop moved to ${price}${moved}`);
-    // An UNDERWATER position has its break-even on the far side of the mark, so
-    // the order above is a take-profit and the protective stop this command
-    // just cancelled has not been replaced by one. Saying "Stop moved" and
-    // leaving it there would report protection the position does not have.
-    if (type === OrderType.TakeProfit) {
-      this.printWarning(
-        ctx,
-        `Break-even for ${targetSymbol} is on the far side of the market, so that is a reduce-only ` +
-          `take-profit at ${price}, not a stop — the position has no stop loss now.`,
+    if (type === OrderType.StopLoss) {
+      const end = await moveStop(exchange, target, existingStops, size);
+      if (end === 'closed') return this.closed(ctx, targetSymbol);
+      const said = { moved: 'Stop moved to', accepted: 'New stop accepted at', already: 'Your stop is already at' }[
+        end
+      ];
+      this.printSuccess(ctx, `${said} ${target.price}${offset}${note}`);
+      return this.success();
+    }
+
+    // Beyond the market break-even can only be a take profit, which protects nothing: every stop stays.
+    const protection = (): string => {
+      const stops = positionStops(exchange, targetSymbol, orderSide);
+      return stops.length ? `Your stop stays: ${named(stops)}` : 'The position has no stop loss';
+    };
+    const waitForListing = watchForListing(exchange, target, size);
+    let ids: string[];
+    try {
+      ids = await exchange.placeOrder(target);
+    } catch (error) {
+      const why = error instanceof Error ? error.message : String(error);
+      const { outcome } = error as SerializedCommandError;
+      const ended = outcome === 'rejected' || outcome === 'notSent' ? 'refused' : 'not confirmed';
+      throw failed(
+        `${targetSymbol}: break-even is beyond the market, and the take profit at ${target.price} was ${ended}. ${protection()}: ${why}`,
+        error,
       );
     }
+    const listed = await waitForListing(ids);
+    if (listed === 'closed') return this.closed(ctx, targetSymbol);
+    const beyond = `Break-even for ${targetSymbol} is on the far side of the market, so it can't be a stop. ${protection()}.`;
+    if (!listed) {
+      throw failed(
+        `The exchange took a take profit at ${target.price}${offset} but hasn't confirmed it among its open orders. ${beyond} Check your open orders`,
+        undefined,
+        'unknown',
+      );
+    }
+    this.printSuccess(ctx, `Take profit ${listed.proven ? 'placed' : 'accepted'} at ${target.price}${offset}${note}`);
+    this.printWarning(ctx, beyond);
+    return this.success();
+  }
+
+  /** The market reached break-even while the order was on its way, so nothing is left to protect. */
+  private closed(ctx: CommandContext, symbol: string): CommandResult {
+    this.printSuccess(ctx, `The ${symbol} position has closed, so there is nothing left to protect`);
     return this.success();
   }
 }
-
-// Some venues keep finished orders in the store; cancelling one can block new orders on the symbol.
-const isLive = (order: Order): boolean => order.status !== OrderStatus.Closed && order.status !== OrderStatus.Canceled;
-
-// Same wait as the Rust exec; OKX and BloFin can need over 3 s on a slow connection.
-const FENCED_WAIT_MS = 6_000;
-const FENCED_RETRY_MS = 250;
-const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
-const isFenced = (error: Error | undefined): boolean =>
-  (error as { causeCode?: string } | undefined)?.causeCode === 'ORDER_FENCED';
-
-const failureOf = async (call: () => Promise<unknown>): Promise<Error | undefined> => {
-  try {
-    await call();
-    return undefined;
-  } catch (error) {
-    return error instanceof Error ? error : new Error(String(error));
-  }
-};
-
-/** Definite only when neither call can still take effect, so a caller may retry. */
-const combinedOutcome = (...errors: Error[]): CommandOutcome => {
-  const outcomes = errors.map((error) => (error as { outcome?: CommandOutcome }).outcome);
-  if (outcomes.every((outcome) => outcome === 'notSent')) return 'notSent';
-  return outcomes.every((outcome) => outcome === 'notSent' || outcome === 'rejected') ? 'rejected' : 'unknown';
-};
-
-const unprotected = (symbol: string, placeError: Error): Error =>
-  Object.assign(
-    new Error(
-      `${symbol}: stop-loss removed, replacement not confirmed — ${
-        combinedOutcome(placeError) === 'unknown'
-          ? 'the position may be unprotected, check your open orders for a new stop'
-          : 'position unprotected; no stop is in place'
-      }: ${placeError.message}`,
-    ),
-    placeError,
-  );
-
-const unconfirmedCancel = (
-  replacement: PlaceOrderOpts,
-  stillOpen: Order[],
-  cancelError: Error,
-  placeError: Error | undefined,
-): Error => {
-  const openText = stillOpen.length
-    ? `Old stops still listed as open: ${stillOpen.map((stop) => `${stop.price} (${stop.id})`).join(', ')}`
-    : 'No old stop is listed as open now, check your open orders';
-  const kind = replacement.type === OrderType.TakeProfit ? 'take-profit' : 'stop';
-  const summary = placeError
-    ? `cancelling the old stops was not confirmed, and neither was the new ${kind}`
-    : `new ${kind} placed at ${replacement.price}, but cancelling the old stops was not confirmed`;
-  const causes = placeError ? `${cancelError.message}; ${placeError.message}` : cancelError.message;
-  // Keeps one error's venue details, the placement's when it failed: mixing two would describe neither.
-  return Object.assign(
-    new Error(`${replacement.symbol}: ${summary}. ${openText}: ${causes}`),
-    placeError ?? cancelError,
-    {
-      outcome: placeError ? combinedOutcome(cancelError, placeError) : 'unknown',
-    },
-  );
-};

@@ -20,6 +20,7 @@ use crate::model::{
 };
 use crate::public_feed::{PublicFeedPolicy, PublicFeedUpdate};
 use crate::store::Store;
+use crate::ticker_interest::TickerInterest;
 use crate::wire::{FrameWriter, section};
 use std::collections::HashMap;
 
@@ -79,7 +80,19 @@ pub type AuthorityGuard = Box<dyn std::any::Any + Send>;
 /// (`Engine::take_signing_authority`): held until the work itself ends.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
-pub struct SigningLease(#[allow(dead_code)] Vec<AuthorityGuard>);
+pub struct SigningLease(Vec<AuthorityGuard>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SigningLease {
+    pub fn new(guards: Vec<AuthorityGuard>) -> Self {
+        Self(guards)
+    }
+
+    /// Whether one of the signing command's authorities issued a `T` guard.
+    pub fn holds<T: std::any::Any>(&self) -> bool {
+        self.0.iter().any(|guard| (**guard).is::<T>())
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 impl std::fmt::Debug for SigningLease {
@@ -703,6 +716,10 @@ pub enum VenueAction {
     RegisterCancelChecks {
         orders: Vec<crate::model::CancelOrderRef>,
     },
+    /// Reads one ticker into the store unless its price is already current
+    /// (`Venue::stale_tickers`). Fails when the price could not be read.
+    #[cfg(feature = "command-ticker-interest")]
+    ReadTicker { symbol: String },
     /// Succeeds only once a positions read issued after this command has
     /// committed to the store; `Capabilities::fresh_positions` advertises it.
     ReadPositions,
@@ -849,6 +866,10 @@ pub enum Command {
     SetTickerSymbols {
         symbols: Vec<String>,
     },
+    /// Which non-option tickers stream (TEAL-943); reaches `Venue::on_ticker_interest`.
+    SetTickerInterest {
+        interest: TickerInterest,
+    },
     SubscribeOrderBook {
         symbol: String,
     },
@@ -993,6 +1014,7 @@ impl Command {
             | Self::FetchOptionChains { .. }
             | Self::FetchAccountGreeks { .. }
             | Self::SetTickerSymbols { .. }
+            | Self::SetTickerInterest { .. }
             | Self::SubscribeOrderBook { .. }
             | Self::UnsubscribeOrderBook { .. }
             | Self::SubscribeCandles { .. }
@@ -5372,6 +5394,12 @@ pub trait Venue {
         None
     }
 
+    /// Tickers whose stored price may be old because nothing streams them
+    /// (`ticker_interest`). An algo reads one again before it prices an order from it.
+    fn stale_tickers(&self, _store: &Store, _now: f64) -> Vec<String> {
+        Vec::new()
+    }
+
     /// The smallest order on `market`, in this venue's order-amount units. The
     /// engine refuses a placement or amend whose rounded size is below it.
     fn order_minimum(
@@ -5661,6 +5689,9 @@ pub trait Venue {
         false
     }
     fn on_poll_scale(&mut self, _cx: &mut Cx<'_, Self::Pending>, _scale: f64) {}
+    /// The host named the tickers it reads. A venue that streams by interest must add
+    /// every symbol the account holds, works or has a feed open on; others ignore it.
+    fn on_ticker_interest(&mut self, _cx: &mut Cx<'_, Self::Pending>, _interest: TickerInterest) {}
     /// Revalue account-derived state after host-owned public prices change.
     fn on_public_feed(&mut self, _cx: &mut Cx<'_, Self::Pending>) {}
     fn on_timer(&mut self, cx: &mut Cx<'_, Self::Pending>, timer: TimerId);
@@ -6612,6 +6643,11 @@ impl<V: Venue> Engine<V> {
         self.venue.capabilities()
     }
 
+    /// The venue's [`Venue::stale_tickers`], for hosts whose algos price orders.
+    pub fn stale_tickers(&self, now: f64) -> Vec<String> {
+        self.venue.stale_tickers(&self.store, now)
+    }
+
     /// The venue's [`Venue::order_minimum`], for hosts whose algos size orders
     /// before the engine sees them. It can read venue state (Binance's LOT_SIZE).
     pub fn order_minimum(
@@ -7221,12 +7257,15 @@ impl<V: Venue> Engine<V> {
         }
         if self.public_feed_policy() != PublicFeedPolicy::Direct {
             match &event {
+                // It opens no feed there: it says which prices its source streams.
+                Event::Command(Command::SetTickerInterest { .. }) if self.io.core.frame_fed => {}
                 Event::Command(Command::UnsubscribeOrderBook { symbol }) => {
                     self.shared_books.remove(symbol);
                     return;
                 }
                 Event::Command(
                     Command::SetTickerSymbols { .. }
+                    | Command::SetTickerInterest { .. }
                     | Command::SubscribeOrderBook { .. }
                     | Command::SubscribeCandles { .. }
                     | Command::UnsubscribeCandles { .. },
@@ -7268,6 +7307,9 @@ impl<V: Venue> Engine<V> {
                 .on_background_read_admission(&mut cx, token, expires_at),
             Event::Command(Command::RepairSubscription(topic)) => {
                 self.repair_subscription(now, &topic);
+            }
+            Event::Command(Command::SetTickerInterest { interest }) => {
+                self.venue.on_ticker_interest(&mut cx, interest)
             }
             // Before the frame-fed refusal: an unimplemented read is Unsupported there too.
             Event::Command(Command::Venue {
@@ -7655,6 +7697,22 @@ impl<V: Venue> Engine<V> {
                         *command,
                         VenueError::new(crate::model::REDUCE_ONLY_LEGS_REFUSAL)
                             .outcome(crate::Outcome::NotSent),
+                    );
+                    return;
+                }
+                // TEAL-1181: the entry would fill later with no stop, so nothing is sent.
+                if let Command::PlaceOrders { command, orders } = &command
+                    && self.venue.capabilities().refuses_resting_entry_legs
+                    && orders
+                        .iter()
+                        .any(crate::model::PlaceOrderOpts::resting_entry_with_attached_legs)
+                {
+                    cx.refuse_before_entry(
+                        *command,
+                        VenueError::new(crate::model::resting_entry_legs_refusal(
+                            self.venue.display_name(),
+                        ))
+                        .outcome(crate::Outcome::NotSent),
                     );
                     return;
                 }
@@ -13565,7 +13623,7 @@ mod placement_ack_tests {
         fn start(&mut self, _cx: &mut Cx<'_, ()>) {}
         fn on_open(&mut self, _cx: &mut Cx<'_, ()>, _socket: SocketId) {}
         /// The private stream reports the order named by the message, a group
-        /// child (`child@group`), or a fill of an unstored order (`fill:id`).
+        /// child (`child@group`), a row with its client id (`id#client`), or a fill of an unstored order (`fill:id`).
         fn on_message(&mut self, cx: &mut Cx<'_, ()>, _socket: SocketId, text: &str) {
             if let Some(id) = text.strip_prefix("remove:") {
                 cx.store.remove_orders(&[id]);
@@ -13578,6 +13636,10 @@ mod placement_ack_tests {
                     price: 1.,
                     amount: 1.,
                 });
+            } else if let Some((id, client)) = text.split_once('#') {
+                let mut row = order(id);
+                row.client_order_id = Some(client.into());
+                cx.store.upsert_order(row);
             } else if let Some((child, group)) = text.split_once('@') {
                 let mut row = order(child);
                 row.parent_id = Some(group.into());
@@ -13789,6 +13851,28 @@ mod placement_ack_tests {
             },
         );
         assert_eq!(engine.venue.sent, ["amend 7"]);
+    }
+
+    /// TEAL-1121: a placement answered with its client id is stored under the venue's.
+    #[test]
+    fn a_cancel_by_client_id_is_released_when_its_row_is_stored() {
+        let mut engine = engine(true);
+        place(&mut engine, 0.);
+        engine.drain_actions().for_each(drop);
+        cancel(&mut engine, 1., 2, "7");
+        assert!(results(&mut engine).is_empty(), "held");
+        engine.handle(
+            2.,
+            Event::WsMessage {
+                socket: SocketId(1),
+                text: "900#7",
+            },
+        );
+        // Dispatched to the venue, which resolves client ids itself.
+        assert_eq!(
+            results(&mut engine),
+            [(2, Err("Order 7 not found".to_owned()))]
+        );
     }
 
     #[test]

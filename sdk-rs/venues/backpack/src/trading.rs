@@ -1038,7 +1038,7 @@ impl Backpack {
                         take_profit: None,
                         reduce_only: Some(old.reduce_only),
                         time_in_force: old.time_in_force,
-                        trigger_type: None,
+                        trigger_type: old.trigger_type,
                         tp_trigger_type: None,
                         sl_trigger_type: None,
                         client_order_id: None,
@@ -1049,6 +1049,7 @@ impl Backpack {
                         bybit_slippage_tolerance_ticks: None,
                         implied_volatility: None,
                         attached_stop_scope: None,
+                        replaces_order_id: None,
                     };
                     let o = edited(price, left);
                     let execution_price = old

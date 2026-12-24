@@ -51,6 +51,8 @@ export interface ReduceOnlyClampContext extends OrderPolicyContext {
   readonly positions: readonly Position[];
   readonly restingOrders: readonly Order[];
   readonly ticker?: Ticker;
+  /** The exchange's detected mode, which decides whether sized stops hold position size. */
+  readonly bitgetAccountMode?: 'classic' | 'uta';
 }
 
 /**
@@ -120,7 +122,7 @@ export const prepareOrder = <T extends { symbol: string; type: OrderType; amount
  */
 export const clampReduceOnlyOrder = (
   order: PlaceOrderOpts,
-  { market, exchangeName, positions, restingOrders, ticker }: ReduceOnlyClampContext,
+  { market, exchangeName, positions, restingOrders, ticker, bitgetAccountMode }: ReduceOnlyClampContext,
 ): PlaceOrderOpts => {
   if (!order.reduceOnly || !exchangeName) return order;
   if (!venueAutoDownsizesReduceOrders(exchangeName)) return order;
@@ -129,5 +131,6 @@ export const clampReduceOnlyOrder = (
   return downSizeReduceOrder(market, order, positions, restingOrders, price, {
     exchangeName,
     locksPositionSize: venueReduceOrdersLockPositionSize(exchangeName),
+    bitgetAccountMode,
   });
 };

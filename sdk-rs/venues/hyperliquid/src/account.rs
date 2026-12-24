@@ -108,6 +108,11 @@ pub enum Request {
         id: String,
         amend: crate::trading::AmendRead,
     },
+    /// An amend's ended order, whose final status settles how much of it filled.
+    AmendFinal {
+        id: String,
+        amend: crate::trading::AmendRead,
+    },
     /// A protective amend's mark, read on demand when the stream's is too old.
     AmendMark {
         id: String,
@@ -141,6 +146,7 @@ impl Request {
             | Self::AmendQuote { .. }
             | Self::AmendRole { .. }
             | Self::AmendLinks { .. }
+            | Self::AmendFinal { .. }
             | Self::AmendMark { .. } => (ReadPriority::Foreground, false),
         };
         ReadClass { priority, staged }
@@ -160,6 +166,7 @@ impl Request {
             Self::AmendQuote { .. } => "amendQuote",
             Self::AmendRole { .. } => "amendRole",
             Self::AmendLinks { .. } => "amendLinks",
+            Self::AmendFinal { .. } => "amendFinal",
             Self::AmendMark { .. } => "amendMark",
         }
     }
@@ -167,6 +174,7 @@ impl Request {
         match self {
             Self::AmendRole { id, amend }
             | Self::AmendLinks { id, amend }
+            | Self::AmendFinal { id, amend }
             | Self::AmendSource { id, amend }
             | Self::AmendQuote { id, amend, .. }
             | Self::AmendMark { id, amend, .. } => Some((id, *amend)),
@@ -482,6 +490,7 @@ impl Hyperliquid {
                 | Request::AmendQuote { .. }
                 | Request::AmendRole { .. }
                 | Request::AmendLinks { .. }
+                | Request::AmendFinal { .. }
                 | Request::AmendMark { .. } => {}
                 _ => return,
             }
@@ -491,6 +500,7 @@ impl Hyperliquid {
             Request::State { .. }
             | Request::Spot { .. }
             | Request::AmendSource { .. }
+            | Request::AmendFinal { .. }
             | Request::AmendQuote { .. } => 2,
             _ => 20,
         };
@@ -1115,12 +1125,6 @@ impl Hyperliquid {
         if !self.amend_read_pending(cx, id, amend) {
             return;
         }
-        #[derive(Serialize)]
-        struct Read<'a> {
-            r#type: &'static str,
-            user: &'a str,
-            oid: u64,
-        }
         let Ok(oid) = id.parse::<u64>() else {
             self.amend_source_read(cx, id, amend, Err("the order ID is not numeric".to_owned()));
             return;
@@ -1157,7 +1161,8 @@ impl Hyperliquid {
             self.account.fence_read = false;
             return;
         };
-        if self.amend_entry_link_unread(cx, id) {
+        // The listing also says what is left of a plain limit, which its status does not.
+        if self.amend_entry_link_unread(cx, id) || self.amend_fills_unread() {
             let mut body = serde_json::json!({"type": "frontendOpenOrders", "user": user});
             let symbol = cx.store.order(id).map(|order| order.symbol.clone());
             let dex = symbol
@@ -1178,17 +1183,34 @@ impl Hyperliquid {
             self.account.fence_read = false;
             return;
         }
-        let body = serde_json::to_string(&Read {
-            r#type: "orderStatus",
-            user,
-            oid,
-        })
-        .unwrap();
+        let body = order_status_body(user, oid);
         self.account.fence_read = true;
         self.read_body(
             cx,
             body,
             Request::AmendSource {
+                id: id.to_owned(),
+                amend,
+            },
+        );
+        self.account.fence_read = false;
+    }
+    pub(crate) fn read_amend_final(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        id: &str,
+        amend: crate::trading::AmendRead,
+    ) {
+        let (Some(user), Ok(oid)) = (self.user(), id.parse::<u64>()) else {
+            self.final_fills_read(cx, id, amend, Err("the account is not resolved"));
+            return;
+        };
+        let body = order_status_body(user, oid);
+        self.account.fence_read = true;
+        self.read_body(
+            cx,
+            body,
+            Request::AmendFinal {
                 id: id.to_owned(),
                 amend,
             },
@@ -1769,7 +1791,14 @@ impl Hyperliquid {
                     oid: u64,
                 }
                 #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
                 struct Row {
+                    #[serde(default)]
+                    oid: Option<u64>,
+                    #[serde(default, deserialize_with = "crate::wire::optional_number")]
+                    orig_sz: Option<f64>,
+                    #[serde(default, deserialize_with = "crate::wire::optional_number")]
+                    sz: Option<f64>,
                     #[serde(default)]
                     children: Option<Vec<Child>>,
                 }
@@ -1780,8 +1809,20 @@ impl Hyperliquid {
                             .iter()
                             .flat_map(|row| row.children.iter().flatten())
                             .any(|child| child.oid == oid);
-                        self.set_amend_entry_link(linked);
-                        self.read_amend_source(cx, &id, amend);
+                        if self.amend_entry_link_unread(cx, &id) {
+                            self.set_amend_entry_link(linked);
+                        }
+                        let listed = rows
+                            .iter()
+                            .find(|row| row.oid == Some(oid))
+                            .and_then(|row| Some((row.orig_sz?, row.sz?)));
+                        self.set_amend_fills(listed);
+                        match self.amend_status_held() {
+                            Some((total, left)) => {
+                                self.amend_source_read(cx, &id, amend, Ok(("open", total, left)))
+                            }
+                            None => self.read_amend_source(cx, &id, amend),
+                        }
                     }
                     _ => self.amend_source_read(
                         cx,
@@ -1830,6 +1871,22 @@ impl Hyperliquid {
                     }
                     Err(error) => self.amend_source_read(cx, &id, amend, Err(error)),
                 }
+            }
+            Request::AmendFinal { id, amend } => {
+                #[derive(serde::Deserialize)]
+                struct Lookup<'a> {
+                    #[serde(default, borrow)]
+                    order: Option<crate::wire::OrderUpdate<'a>>,
+                }
+                let row = serde_json::from_str::<Lookup>(raw)
+                    .ok()
+                    .and_then(|lookup| lookup.order)
+                    .filter(|row| row.order.oid.to_string() == id);
+                let read = row
+                    .as_ref()
+                    .map(|row| (row.status.as_ref(), row.order.orig_sz, row.order.sz))
+                    .ok_or("the order read was unreadable");
+                self.final_fills_read(cx, &id, amend, read);
             }
             Request::AmendMark {
                 id,
@@ -2288,6 +2345,11 @@ impl Hyperliquid {
                     return;
                 }
                 self.amend_mark_answered(cx, &id, amend, &symbol, Err(error.to_owned()));
+            }
+            Request::AmendFinal { id, amend } => {
+                if self.amend_read_current(&id, amend) {
+                    self.final_fills_read(cx, &id, amend, Err(error));
+                }
             }
             Request::AmendQuote { id, amend, symbol } => {
                 self.amend_quote_answered(cx, &id, amend, &symbol, None);
@@ -4031,6 +4093,20 @@ pub(crate) fn infer(row: &OrderRow<'_>) -> (OrderType, f64) {
         (OrderType::Market, 0.0)
     }
 }
+fn order_status_body(user: &str, oid: u64) -> String {
+    #[derive(Serialize)]
+    struct Read<'a> {
+        r#type: &'static str,
+        user: &'a str,
+        oid: u64,
+    }
+    serde_json::to_string(&Read {
+        r#type: "orderStatus",
+        user,
+        oid,
+    })
+    .unwrap()
+}
 pub(crate) fn terminal(status: &str) -> bool {
     status == "filled"
         || status == "canceled"
@@ -4196,6 +4272,14 @@ mod read_class_tests {
             ),
             (
                 Request::AmendLinks {
+                    id: id(),
+                    amend: AmendRead::unowned(),
+                },
+                Foreground,
+                false,
+            ),
+            (
+                Request::AmendFinal {
                     id: id(),
                     amend: AmendRead::unowned(),
                 },

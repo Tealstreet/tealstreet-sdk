@@ -1,6 +1,7 @@
 //! TEAL-919: Bitunix answers a TP/SL cancel with a typed receipt that only acknowledges the
-//! request. The cancel is Applied only when TP/SL history shows that exact order CANCELED;
-//! anything else stays Unknown, as #11959's positive-only rule requires.
+//! request. The cancel is Applied only when TP/SL history shows that exact order CANCELED, or,
+//! for a command that places nothing afterwards, SYSTEM_CANCELED or a clean `20007` answer.
+//! Anything else stays Unknown, as #11959's positive-only rule requires.
 mod support;
 use safe_cex_engine::model::*;
 use safe_cex_engine::test_support::prepared_now;
@@ -195,4 +196,104 @@ fn a_lost_history_read_stays_unknown() {
         },
     );
     assert_unknown(&mut e, 4, &ids);
+}
+
+/// Live: closing a position ends its TP/SL itself, so cancelling one right after answers `20007`.
+#[test]
+fn a_stop_already_gone_at_bitunix_counts_as_cancelled() {
+    for body in [
+        r#"{"code":20007,"msg":"Order not found. It may have been filled or canceled"}"#.to_owned(),
+        format!(
+            r#"{{"code":0,"data":{{"successList":[],"failureList":[{{"orderId":"{STOP}","errorCode":20007,"errorMsg":"Order not found"}}]}}}}"#
+        ),
+    ] {
+        let (mut e, ids, cancel) = cancel_stop(5);
+        reply(&mut e, cancel.id, &body);
+        let (result, actions) = outcome(&mut e, 5);
+        assert!(result.is_ok(), "{body}: {result:?}");
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(r) if r.method != Method::Get)),
+            "nothing is sent again"
+        );
+        // 20007 does not say how the order ended, so an order read settles the rows.
+        for id in &ids {
+            assert_ne!(e.store().order(id).unwrap().status, OrderStatus::Canceled);
+        }
+        let timers: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+                _ => None,
+            })
+            .collect();
+        for (timer, at_ms) in timers {
+            e.handle(at_ms, Event::TimerFired { timer });
+        }
+        assert!(
+            requests(&mut e)
+                .iter()
+                .any(|r| r.url.contains("get_pending_orders")),
+            "an order read is queued"
+        );
+    }
+}
+
+/// A receipt whose stop then ended with its position.
+#[test]
+fn a_stop_its_position_close_ended_proves_the_cancel() {
+    let (mut e, ids, cancel) = cancel_stop(6);
+    reply(&mut e, cancel.id, RAW_RECEIPT);
+    let read = history_read(&mut e).expect("one TP/SL history read");
+    reply(
+        &mut e,
+        read.id,
+        &history(STOP, "BTCUSDT", "SYSTEM_CANCELED"),
+    );
+    let (result, _) = outcome(&mut e, 6);
+    assert!(result.is_ok(), "{result:?}");
+    for id in &ids {
+        assert_eq!(e.store().order(id).unwrap().status, OrderStatus::Canceled);
+    }
+}
+
+/// Any other refusal, and the same code under a failed HTTP status, still fails.
+#[test]
+fn only_a_clean_not_found_counts_as_cancelled() {
+    for (status, body, expected) in [
+        (200, r#"{"code":20003,"msg":"refused"}"#, Outcome::Rejected),
+        (
+            503,
+            r#"{"code":20007,"msg":"Order not found"}"#,
+            Outcome::Unknown,
+        ),
+        (
+            429,
+            r#"{"code":20007,"msg":"Order not found"}"#,
+            Outcome::Unknown,
+        ),
+    ] {
+        let (mut e, ids, cancel) = cancel_stop(7);
+        e.handle(
+            5.0,
+            Event::HttpResponse {
+                request: cancel.id,
+                response: safe_cex_engine::Response {
+                    status,
+                    headers: "",
+                    body,
+                },
+            },
+        );
+        let (result, _) = outcome(&mut e, 7);
+        assert_eq!(
+            result.unwrap_err().outcome,
+            Some(expected),
+            "{status} {body}"
+        );
+        for id in &ids {
+            assert_ne!(e.store().order(id).unwrap().status, OrderStatus::Canceled);
+        }
+    }
 }

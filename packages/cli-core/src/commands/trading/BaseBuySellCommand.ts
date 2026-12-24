@@ -348,7 +348,10 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
       amount: this.parseSizeForEntry(ctx.exchange!, symbol, sizeArg, reduceOnly, price),
       reduceOnly,
       ...(price !== undefined ? { price } : {}),
-      timeInForce: postOnly ? OrderTimeInForce.PostOnly : OrderTimeInForce.GoodTillCancel,
+      // a market order never rests, and Derive refuses one that says how long to
+      ...(price !== undefined
+        ? { timeInForce: postOnly ? OrderTimeInForce.PostOnly : OrderTimeInForce.GoodTillCancel }
+        : {}),
       ...(stopLoss !== undefined ? { stopLoss } : {}),
       ...(takeProfit !== undefined ? { takeProfit } : {}),
     };

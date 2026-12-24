@@ -16,6 +16,52 @@ updates the baseline before the command completes. Missing, ambiguous
 or unreadable evidence leaves the command Unknown. The read never resends the
 write.
 
+## Every TP/SL closes (TEAL-1145)
+
+The TP/SL list is asked for by position and never says reduce-only, so every row on it, whole or
+sized, is listed reduce-only. Sized rows used to be listed without it. The max-loss rule then read a
+long's own stop as a resting short entry with no readable stop, and told the trader to cancel it.
+
+## Two-leg TP/SL after a reload (TEAL-972)
+
+The pending TP/SL list gives no type, and no other documented read does. A position TP/SL with
+both legs and a sized one that an edit gave a second leg list the same fields (both captured live
+2026-12-23). Listing the first as sized made Auto SL replace the trader's stop and lose the take
+profit, so an untyped row with both legs at one size is listed whole (amount 0, reduce-only) unless
+something proves it sized:
+
+- a push typed `TPSL` (a push typed `POSITION_TPSL`, or our own whole placement, proves it whole);
+- unequal leg sizes, or a leg that executes as a limit;
+- another order on that position proven whole, since a position holds only one position TP/SL;
+- the position's fills. The list keeps the size the position had when the TP/SL was placed; adds,
+  partial closes and edits leave it. When the row's size is not the position's size now, one
+  `/trade/get_history_trades?positionId=` read rebuilds every size it has had. A row at none of
+  them is sized, but only once a second read, made after a newer list, says the same: the position
+  and its fills can both be one add behind the list.
+
+The fills prove nothing when they do not add up to the position now or the read fails (both backed
+off and retried), or when the position has over 100 of them. That `positionId`
+filters is confirmed on one account; unfiltered fills would rarely add up to the position.
+`NativeOrder.untyped_size` marks a row not yet proven either way, and it never enters
+`full_position_ids`. An edited sized TP/SL whose size the position once had stays unproven until a
+typed push.
+
+A position can list several unproven rows. At most one is its own TP/SL, so only the largest is
+listed whole; of equal sizes, the older, which the list gives last (both live captures were newest
+first). That is a guess: a partial TP/SL larger or older than the position's own is listed whole
+in its place until a typed push. No write relies on it.
+
+`/tpsl/position/modify_order` names no order: live on 2026-12-23, an edit meant for a partial TP/SL
+moved the trader's whole stop. So every unproven row is edited through `/tpsl/modify_order`, with
+its own ID and listed size. In the same capture that changed exactly the order named, and its push
+gave the type. A whole one placed at half the position's later size was edited that way and then
+triggered: it closed the entire position (one observation).
+
+A new whole stop or take profit placed alone would copy the other leg from an unproven order, and
+cancelling one leg of such an order would place the other again as a kind nobody has proven. Both
+are refused NotSent. Placing both legs together copies nothing and is sent. Moving one of its legs
+brings the typed push that settles the order.
+
 ## TP/SL cancel confirmation (TEAL-919)
 
 `/tpsl/cancel_order` answers code zero with `{"orderId":"…","clientId":null}`
@@ -26,10 +72,22 @@ open in the engine (`Cx::http_pending_cancel`). The command then reads
 [TP/SL history](https://www.bitunix.com/api-docs/futures/tp_sl/get_history_tp_sl_order.html)
 once for the symbol (`limit=100`) on Primary, with a five-second timeout. The
 cancel is Applied only when exactly one row has that ID and symbol and status
-`CANCELED`. Absence, any other status, duplicates or an unreadable or lost
-read leave it Unknown. A kept sibling leg is placed only after that proof. Any
-other receipt stays Unknown without a read. The read never resends the cancel.
+`CANCELED`, or `SYSTEM_CANCELED` (Bitunix ended it itself, for example with its
+position) when the command places nothing afterwards. Absence, any other status,
+duplicates or an unreadable or lost read leave it Unknown. A kept sibling leg is
+placed only after `CANCELED`; `SYSTEM_CANCELED` there leaves the command Unknown.
+Any other receipt stays Unknown without a read. The read never resends the cancel.
 Ordinary order history never lists TP/SL IDs, so it cannot serve as this proof.
+
+A `20007` (order not found) answer to a cancel that places nothing afterwards also
+counts as cancelled (TEAL-1147), without a history read. It must be the whole reply,
+under a 2xx status, to a cancel of one native order, or that order's only failure row.
+It does not say how the order ended, so listed rows keep their status until the order
+read that follows. Before a kept leg or other placement, and as the whole reply for
+several orders, `20007` stays refused.
+
+An entry that just filled can show its attached legs as cancelled until the next read:
+Bitunix has moved them onto the position, but the cancel only knows the entry is gone.
 
 ## Cancelling a dropped row (TEAL-289)
 
@@ -51,10 +109,11 @@ asked for together with its entry rides the entry's cancel, so the leg is never 
 second time. Asked for alone, a kept leg is still refused, as above.
 
 An accepted cancel ends every covered row and copy, including rows a private CREATE
-restored before the reply; a Closed row and its fill stay. A failure row with `20007`
-(order not found) ends every covered copy only in a well-formed reply where it is that
-target's only answer, and answers the same as it does for a listed row; rows it covers
-are left to the census, as listed rows are. A malformed reply, or one that also accepts
+restored before the reply; a Closed row and its fill stay. A `20007` (order
+not found) ends every covered copy. When nothing is placed afterwards it also counts as
+cancelled, as it does for a listed row. It must be that target's only failure row in a
+well-formed reply, or the whole reply to a cancel of one native order; rows it covers are
+left to the next order read, as listed rows are. A malformed reply, or one that also accepts
 or fails the same target, proves nothing about it, nor does one with a failure row that
 carries no order id. A success echo such a reply can't vouch for reports the target and the
 legs it covers Unknown, never Applied or Rejected. An Unknown answer keeps

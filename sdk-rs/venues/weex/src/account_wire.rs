@@ -245,11 +245,7 @@ impl OrderRow<'_> {
                         self.set_open_sl,
                         self.sl_trigger_price,
                     ),
-                    conditional_order_price: Some(if self.price != 0.0 {
-                        self.price
-                    } else {
-                        self.actual_price
-                    }),
+                    conditional_order_price: Some(self.price),
                     ..OrderExtra::default()
                 })
             } else {
@@ -296,14 +292,11 @@ impl OrderRow<'_> {
         }
         // Algo rows always trigger, even when their order type reads LIMIT/MARKET.
         order.trigger_type = (!self.working_type.is_empty()).then(|| trigger(&self.working_type));
+        // `actualPrice` is the fill price once triggered, never a limit; an amend would send it as one.
         order.extra = Some(OrderExtra {
             take_profit_known: Self::protection_known(self.set_open_tp, self.tp_trigger_price),
             stop_loss_known: Self::protection_known(self.set_open_sl, self.sl_trigger_price),
-            conditional_order_price: Some(if self.price != 0.0 {
-                self.price
-            } else {
-                self.actual_price
-            }),
+            conditional_order_price: Some(self.price),
             ..OrderExtra::default()
         });
         // Deliberate TS correction: conditional display/amend price is its

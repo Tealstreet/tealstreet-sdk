@@ -680,6 +680,35 @@ impl Account {
         self.signing.resident()
     }
 
+    /// An automation dispatch's send gates (TEAL-656): whether a leg may still start (its
+    /// deadline not reached, the resident key still signing), and, on a venue that fences its
+    /// writes, the same as each command's send authority, so a leg queued past either is not sent.
+    pub(crate) fn automation_gates(
+        &self,
+        deadline_ms: u64,
+    ) -> (
+        Arc<dyn Fn() -> bool + Send + Sync>,
+        Option<safe_cex_engine::CommandAuthority>,
+    ) {
+        let signing = Arc::downgrade(&self.signing);
+        let may_start: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            now_ms() < deadline_ms
+                && signing
+                    .upgrade()
+                    .is_some_and(|signing| signing.resident_available())
+        });
+        let authority = self.handle.fences_command_writes().then(|| {
+            let lease = self.signing.resident_authority();
+            Arc::new(move || {
+                if now_ms() >= deadline_ms {
+                    return None;
+                }
+                lease.as_ref()?()
+            }) as safe_cex_engine::CommandAuthority
+        });
+        (may_start, authority)
+    }
+
     pub(crate) fn actual_signing_mode(&self) -> crate::envelope::AccountSigningMode {
         if self.delegated().is_some() {
             crate::envelope::AccountSigningMode::Delegated
@@ -965,6 +994,25 @@ impl Account {
         }
         let holders = self.holders.lock().unwrap();
         holders.has_label(name)
+    }
+
+    /// Every label the box knows for this account, the set `has_label` tests: its name, its
+    /// holders' labels and those kept after they left and through retention. The resident folds
+    /// its farthest-bracket record under each (REALTIME_EVENTS_v1 §14).
+    pub(crate) fn known_labels(&self) -> std::collections::BTreeSet<String> {
+        let holders = self.holders.lock().unwrap();
+        let mut labels = std::collections::BTreeSet::from([self.name.clone()]);
+        labels.extend(holders.departed_labels.iter().cloned());
+        labels.extend(
+            holders
+                .labels
+                .values()
+                .flat_map(|held| held.keys().cloned()),
+        );
+        if let Some(retention) = &holders.retention {
+            labels.extend(retention.labels.iter().cloned());
+        }
+        labels
     }
 
     /// Labels a park holder keeps; an unlabeled park holder holds the account name.
@@ -1547,6 +1595,8 @@ pub struct Registry {
     /// TEAL-835: each account's resident Auto SL held placements, by `(user, registry_name)`,
     /// so a rebuilt account's resident inherits them; memory only, never past this box.
     resident_holds: Mutex<HashMap<(String, String), crate::resident_auto_stop::Holds>>,
+    /// TEAL-656: one automation dispatch at a time per account, across account rebuilds.
+    pub(crate) automation_lanes: Arc<crate::automation_lanes::Lanes>,
     /// Resumable sessions still open, by resume id: a resume of one whose drop
     /// the server has not seen yet (no close frame) takes it over.
     open: Mutex<HashMap<String, OpenSession>>,
@@ -2140,6 +2190,7 @@ impl Registry {
             delegated_bars: Mutex::default(),
             released_twaps: ReleasedTwaps::default(),
             resident_holds: Mutex::default(),
+            automation_lanes: Arc::default(),
             open: Mutex::default(),
             threads,
             ids: AtomicU64::new(1),
@@ -3420,7 +3471,7 @@ impl Registry {
 
     /// Releases a holder; DELEGATED disconnects start their separate retention clock.
     pub fn release(self: &Arc<Self>, account: &Arc<Account>, holder: u64, disposal: Disposal) {
-        self.release_with_labels(account, holder, disposal, Vec::new(), Vec::new());
+        self.release_with_labels(account, holder, disposal, Vec::new(), Vec::new(), None);
     }
 
     fn release_with_labels(
@@ -3430,6 +3481,7 @@ impl Registry {
         disposal: Disposal,
         mut labels: Vec<String>,
         mut leaving: Vec<Arc<str>>,
+        page: Option<crate::algos::LeavingPage>,
     ) {
         let page_dispose = matches!(disposal, Disposal::PageDisposed | Disposal::Orphaned);
         let (last, stopped, delegated_live, delegated) = {
@@ -3485,7 +3537,12 @@ impl Registry {
         if last && delegated {
             self.dispose_departed_delegated(account, disposal);
         } else if last {
+            if let Some(page) = page {
+                account.running.page_leaves(page);
+            }
             self.dispose_for(account, disposal, "account disposed", None);
+        } else if let Some(page) = page {
+            page.still_held();
         }
     }
 
@@ -3495,6 +3552,18 @@ impl Registry {
         holder: u64,
         label: &str,
         disposal: Disposal,
+    ) {
+        self.release_page(account, holder, label, disposal, None);
+    }
+
+    /// `release_label` for a page that stays to sign its algos' stop cancels.
+    pub(crate) fn release_page(
+        self: &Arc<Self>,
+        account: &Arc<Account>,
+        holder: u64,
+        label: &str,
+        disposal: Disposal,
+        page: Option<crate::algos::LeavingPage>,
     ) {
         let page_dispose = matches!(disposal, Disposal::PageDisposed | Disposal::Orphaned)
             && account.delegated().is_some();
@@ -3536,7 +3605,16 @@ impl Registry {
         if stop {
             self.dispose_departed_delegated(account, disposal);
         } else if !still_held {
-            self.release_with_labels(account, holder, disposal, vec![label.to_owned()], leaving);
+            self.release_with_labels(
+                account,
+                holder,
+                disposal,
+                vec![label.to_owned()],
+                leaving,
+                page,
+            );
+        } else if let Some(page) = page {
+            page.still_held();
         }
     }
 
@@ -3708,6 +3786,9 @@ impl Registry {
             }
             return;
         }
+        if let Some(link) = &account.link {
+            account.running.sign_stop_through(link);
+        }
         let handed = account.algos.as_ref().is_some_and(|algos| {
             algos
                 .send(crate::algos::AlgoInput::Dispose {
@@ -3722,6 +3803,12 @@ impl Registry {
                 link.mark_unavailable();
             }
             account.handle.dispose();
+            // Dropped instead when an algo host died: its orders are unknown.
+            if let Some(page) = account.running.take_leaving()
+                && account.algos.is_none()
+            {
+                page.stopped(Vec::new());
+            }
         }
     }
 

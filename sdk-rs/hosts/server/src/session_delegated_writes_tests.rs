@@ -15,6 +15,9 @@ use tokio::sync::mpsc;
 #[path = "session_delegated_activation_tests.rs"]
 mod activation;
 
+#[path = "automation_dispatch_tests.rs"]
+mod automation_dispatch;
+
 #[cfg(feature = "delegated-order-frames")]
 #[path = "session_order_frames_tests.rs"]
 mod order_frames;

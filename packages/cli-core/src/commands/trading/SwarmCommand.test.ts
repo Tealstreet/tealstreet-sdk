@@ -136,6 +136,7 @@ describe('MEXC native swarm quantities', () => {
     );
     expect(result.success).toBe(true);
     expect(placedOrders(ex).map((order) => order.amount)).toEqual([65, 65]);
+    for (const order of placedOrders(ex)) expect(order).not.toHaveProperty('timeInForce');
   });
   it('refuses an off-step total before distribution can round it away', async () => {
     const ex = exchange();

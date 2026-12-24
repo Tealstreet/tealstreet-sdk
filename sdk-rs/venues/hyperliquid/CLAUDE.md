@@ -62,6 +62,13 @@ of the shared order seed so missing-evidence controls retain their meaning.
 Amend-read deadline controls likewise seed a fresh quote before submitting their
 short-lived intent, so quote admission does not mask the deadline assertions.
 
+**Never size a limit amend from `orderStatus` while the order is open (TEAL-1185).** HL keeps
+the placement-time `sz` there, so the filled part was bought again. `trading/partial_fill.rs`
+sizes from `frontendOpenOrders`, then reads the ended order's final `orderStatus` after the
+modify or cancel and cuts the new order for any fill in between. README "Native limit amends".
+In tests `support::reply` answers both reads; opt out with `answer_listing_by_hand` and
+`answer_final_by_hand`.
+
 A perp position TP/SL (`amount: 0`, `positionTpsl`) always sends `r: true`, even when
 reduce-only is not requested (TEAL-486). See `sdk-rs/venues/hyperliquid/README.md`.
 

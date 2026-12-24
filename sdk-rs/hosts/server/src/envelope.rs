@@ -257,6 +257,9 @@ pub enum Inbound {
     Dispose {
         #[serde(rename = "accountName")]
         account_name: String,
+        /// The page keeps its signer for the algos' stop cancels until `account:stopped`.
+        #[serde(default, rename = "signStop")]
+        sign_stop: bool,
     },
     EchoRes(Value),
     Ping(Option<PingData>),

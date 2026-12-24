@@ -165,6 +165,7 @@ fn order(symbol: &str, amount: f64) -> PlaceOrderOpts {
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
         attached_stop_scope: None,
+        replaces_order_id: None,
     }
 }
 fn place(h: &mut Harness, command: u32, orders: Vec<PlaceOrderOpts>) {

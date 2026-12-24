@@ -36,6 +36,10 @@ pub struct Snapshot {
     pub loaded: Loaded,
     pub account_orders_read_at: Option<f64>,
     pub coins: Option<Vec<CoinBalance>>,
+    /// The engine's whole `stale_tickers` on every read, which the host adds: a price grows
+    /// old without a write, so no `mark` tells.
+    #[cfg(feature = "ticker-interest")]
+    pub stale_tickers: Vec<String>,
     pub mark: ReadMark,
 }
 
@@ -94,6 +98,8 @@ pub fn project(
         loaded: store.loaded(),
         account_orders_read_at: store.account_read_cover(),
         coins: store.coin_balances().map(<[_]>::to_vec),
+        #[cfg(feature = "ticker-interest")]
+        stale_tickers: Vec::new(),
         mark: store.read_mark(),
     }
 }
@@ -127,7 +133,8 @@ pub fn apply(
     let orders_read = store.account_orders_read_at != snapshot.account_orders_read_at;
     let positions = store.positions != snapshot.positions;
     let mut unequal_tickers = store.engine_read.map_or(0, |read| read.unequal_tickers);
-    let tickers = apply_tickers(
+    #[cfg_attr(not(feature = "ticker-interest"), allow(unused_mut))]
+    let mut tickers = apply_tickers(
         store,
         snapshot.tickers,
         snapshot.all_tickers,
@@ -150,6 +157,13 @@ pub fn apply(
     store.positions = snapshot.positions;
     if let Some(catalogue) = snapshot.catalogue {
         apply_catalogue(store, catalogue);
+    }
+    #[cfg(feature = "ticker-interest")]
+    {
+        let stale = snapshot.stale_tickers.into_iter().collect();
+        // A price seen again is news even when it did not move; one growing old is not.
+        tickers |= !store.stale_tickers.is_subset(&stale);
+        store.stale_tickers = stale;
     }
     store.coins = snapshot.coins;
     store.engine_read = Some(EngineRead {
@@ -410,6 +424,8 @@ mod tests {
             },
             coins: None,
             account_orders_read_at: None,
+            #[cfg(feature = "ticker-interest")]
+            stale_tickers: Vec::new(),
             mark: Store::default().read_mark(),
             catalogue: Some(Catalogue {
                 markets: vec![market("BTCUSDT"), market("ETHUSDT")],
@@ -477,6 +493,46 @@ mod tests {
         );
         assert!(!change.orders && !change.positions && !change.tickers);
         assert_eq!(store.update_ids.orders, 0);
+    }
+
+    /// The same price seen again is news to an algo that was waiting for it.
+    #[cfg(feature = "ticker-interest")]
+    #[test]
+    fn a_ticker_that_is_no_longer_stale_notifies_algos_at_an_unchanged_price() {
+        let mut store = AlgoStore::default();
+        for (stale, notified) in [(true, false), (false, true), (false, false)] {
+            let mut read = snapshot(true, true);
+            read.stale_tickers = stale.then(|| "BTCUSDT".into()).into_iter().collect();
+            let change = apply(&mut store, read, Vec::new(), false);
+            assert_eq!(change.tickers, notified, "stale {stale}");
+        }
+    }
+
+    /// An incremental read that carries no row says nothing about the price's age.
+    #[cfg(feature = "ticker-interest")]
+    #[test]
+    fn a_price_that_grows_old_without_a_write_is_stale_on_an_unchanged_read() {
+        let mut engine = Store::default();
+        engine.set_markets(vec![market("BTCUSDT")]);
+        engine.set_tickers(vec![Ticker {
+            id: "BTCUSDT".into(),
+            symbol: "BTCUSDT".into(),
+            last: 100.,
+            ..Ticker::default()
+        }]);
+        let minimum = |market: &Market, _| OrderMinimum::of_market(market);
+        let mut store = AlgoStore::default();
+        read(&mut store, &engine, &minimum);
+        for (stale, notified) in [(true, false), (true, false), (false, true), (true, false)] {
+            let mut unchanged = project(&engine, &minimum, store.engine_read);
+            assert!(unchanged.tickers.is_empty() && !unchanged.all_tickers);
+            assert!(unchanged.catalogue.is_none());
+            unchanged.stale_tickers = stale.then(|| "BTCUSDT".into()).into_iter().collect();
+            let change = apply(&mut store, unchanged, Vec::new(), false);
+            assert_eq!(store.is_stale("BTCUSDT"), stale);
+            assert_eq!(change.tickers, notified, "stale {stale}");
+            assert_eq!(store.tickers["BTCUSDT"].last, 100.);
+        }
     }
 
     #[test]
