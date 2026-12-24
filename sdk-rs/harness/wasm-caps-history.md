@@ -5795,3 +5795,15 @@ local build is therefore no guide to this family's cap.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | derive | 2241681 | 2249728 | 2252800 | 11119 | `4dd4a5f941f3ce07717fef308722f2c6e2208c685243c151b50239c27e3f0f97` |
+
+## 2026-12-23 — Paradex device join proof (#3583)
+
+Commit `8c522076aec` links the `hosted-join-proof` device recipe into the Paradex family, as GRVT, Lighter,
+Hyperliquid and Backpack already do. These are LOCAL macOS builds with the pinned Binaryen 132, not CI
+artifacts: this pull request targets #3580, so the Rust workflow has not measured it. Master `353ca45daeb`
+measured 2602444 B the same way, so the recipe adds 36,819 B. Rule 17 adds the 10,240 B reserve and rounds
+up to a KiB. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| paradex | 2639263 | 2607104 | 2650112 | 10849 | `9e3c6d4994fb661ec46d78c0d9806acf98b8412111c44e406bce38c57a7f6582` |
