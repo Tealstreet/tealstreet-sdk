@@ -544,6 +544,11 @@ impl Coinbase {
                 if orders.is_empty() || orders.len() > 100 {
                     return Err("Coinbase placement batch must contain 1 to 100 orders".into());
                 }
+                // the caller can cancel no old stop between two placements, so a second one would be refused halfway
+                let named: HashSet<_> = orders.iter().flat_map(|o| &o.replaces_order_id).collect();
+                if named.len() > 1 {
+                    return Err("Coinbase batch may replace only one resting stop".into());
+                }
                 let mut ids = HashSet::new();
                 let mut elements = Vec::with_capacity(orders.len());
                 for (index, opts) in orders.iter().enumerate() {

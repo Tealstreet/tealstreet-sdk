@@ -3384,6 +3384,34 @@ fn a_replacement_never_exceeds_the_position_or_the_other_stops() {
 }
 
 #[test]
+fn a_batch_that_replaces_two_stops_is_refused_before_anything_is_sent() {
+    let mut s = Session::new("CFM", false).ready();
+    for (command, id) in [(1122, "stop-a"), (1123, "stop-b")] {
+        let r = s.place(command, auto_stop(110.0, 1.0));
+        let reply = format!(r#"{{"success":true,"success_response":{{"order_id":"{id}"}}}}"#);
+        s.reply(r, 200, &reply);
+        assert!(s.done(command).is_ok());
+    }
+    s.command(Command::PlaceOrders {
+        command: 1124,
+        orders: vec![
+            replacing("stop-a", 105.0, 1.0),
+            replacing("stop-b", 104.0, 1.0),
+        ],
+    });
+    let refused = s.done(1124).unwrap_err();
+    assert!(refused.contains("only one resting stop"), "{refused}");
+    // one at a time, each is accepted
+    let r = s.place(1125, replacing("stop-a", 105.0, 1.0));
+    s.reply(
+        r,
+        200,
+        r#"{"success":true,"success_response":{"order_id":"new-a"}}"#,
+    );
+    assert!(s.done(1125).is_ok());
+}
+
+#[test]
 fn a_name_that_is_not_a_resting_stop_of_that_side_gets_the_normal_refusal() {
     let mut s = with_resting_auto_stop();
     let mut take_profit = opts("BTC-CDE", OrderType::Limit, OrderSide::Buy, 2.0);
