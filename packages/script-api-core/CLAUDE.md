@@ -51,6 +51,14 @@ fills only the free part. The mode comes from the VENUE_STATE frame section
 (`FrameStore.bitgetAccountMode`), never the once-only `bitget.account.mode` event.
 A whole-position TP/SL reaches here with amount 0 (the Bitget venue maps it so)
 and holds nothing; keep `unfilled(o) > 0` in the holding filter (AGT-70).
+**A full market close is not cut where the venue was measured to fill it whole**
+(`fullCloseIgnoresResting`, TEAL-1174): a hedged position on a unified Bitget account
+or on Bitunix closes entirely beside a sized stop and a reduce-only limit, and the
+venue then cancels those orders itself. One-way mode and Bitget Classic are unmeasured
+and keep the cut. The hosted twin, `full_close_ignores_resting` in
+`sdk-rs/algos/exec/src/capabilities.rs`, does not know the account mode.
+**No cut is silent**: `onLocked` fires for held size and for orders ahead alike,
+`cutText` words it, and `placeOrder`/`placeOrders` results carry it as `cut`/`cuts`.
 
 **Enforced risk mode's policy is here** (TEAL-452,
 `docs/plans/ENFORCED_RISK_MODE_v1.md` in tealstreet-next):

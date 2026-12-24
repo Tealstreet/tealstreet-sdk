@@ -5,6 +5,7 @@ import type { CLIPlatformAdapter, ExchangeLike } from '../types';
 import { executeCommand } from './CommandExecutor';
 import { preprocessCommand } from '../preprocess/preprocess';
 import { MemoryPreprocessStore } from '../preprocess/memoryStore';
+import { fillCloses } from '../order/fillingExchange.fixtures';
 import { parseConditionText } from '../preprocess/conditions';
 
 function fixture() {
@@ -27,7 +28,6 @@ function fixture() {
       orders: [], positions: [],
     },
     emitter: { on: vi.fn(), off: vi.fn(), emit: vi.fn() },
-    placeOrder: vi.fn().mockResolvedValue(['accepted']),
     cancelOrders: vi.fn().mockResolvedValue(undefined),
     syncAccountState: vi.fn(() => {
       exchange.store!.positions = [position];
@@ -35,6 +35,7 @@ function fixture() {
       exchange.store!.balance = { free: 123, used: 0, total: 123, upnl: 0 };
     }),
   };
+  fillCloses(exchange, ['accepted']);
   const adapter = {
     print: vi.fn(), printInfo: vi.fn(), printWarning: vi.fn(),
     printSuccess: vi.fn(), printError: vi.fn(),

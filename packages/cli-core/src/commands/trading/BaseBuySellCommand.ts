@@ -358,7 +358,7 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
     const exchange = ctx.exchange;
     if (!exchange) throw new Error('Not connected to exchange');
     if (typeof exchange.placeOrder !== 'function') throw new Error('Exchange does not support placing orders');
-    const prepared = prepareCliOrders(exchange, orders);
+    const prepared = prepareCliOrders(exchange, orders, this.cutNotice(ctx));
     // read after preparing: enforced risk mode wraps the method to settle what its gate admitted
     const placeOrder = exchange.placeOrder;
     const notionals = new Map<PlaceOrderOpts, number>();

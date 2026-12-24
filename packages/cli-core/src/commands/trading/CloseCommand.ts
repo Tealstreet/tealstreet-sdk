@@ -1,8 +1,10 @@
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
+import { combineCloseFailures, confirmClosed, sentClose, type SentClose } from '../../order/confirmClosed';
 import { nativeCloseSize, prepareCliOrder } from '../../order/prepareCliOrder';
 import { OrderSide, OrderType, PlaceOrderOpts, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { assertCloseLikeOrderAmount } from '@tealstreet/script-api-core/src/order/orderPricing';
+import { serializeCommandError, type SerializedCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
 import { closeSelectorOf, isSizeToken } from '../../order/orderTokens';
 
 /**
@@ -109,6 +111,7 @@ export class CloseCommand extends TradingBaseCommand {
     }
 
     const positions = exchange.store?.positions ?? [];
+    const fullCloses: SentClose[] = [];
 
     for (const symbol of possibleSymbols) {
       const symbolPositions = positions.filter(
@@ -132,6 +135,7 @@ export class CloseCommand extends TradingBaseCommand {
 
       for (const position of symbolPositions) {
         let amount: number;
+        let full: number;
         if (sizeArg) {
           try {
             amount = this.parseSizeAndConvertIfUsd(exchange, symbol, sizeArg, true, position.side, 'position');
@@ -141,9 +145,11 @@ export class CloseCommand extends TradingBaseCommand {
           // Cap at the position size — `close 200%` should not flip the
           // position. Both sides must be NATIVE for the comparison to mean
           // anything; `position.contracts` is base.
-          amount = this.capCloseAmount(exchange, symbol, amount, nativeCloseSize(exchange, position));
+          full = nativeCloseSize(exchange, position);
+          amount = this.capCloseAmount(exchange, symbol, amount, full);
         } else {
-          amount = nativeCloseSize(exchange, position);
+          full = nativeCloseSize(exchange, position);
+          amount = full;
         }
 
         const order: PlaceOrderOpts = {
@@ -154,9 +160,12 @@ export class CloseCommand extends TradingBaseCommand {
           reduceOnly: true,
         };
 
-        await exchange.placeOrder(prepareCliOrder(exchange, order));
+        const orderIds = await exchange.placeOrder(prepareCliOrder(exchange, order, this.cutNotice(ctx)));
+        if (amount >= full) fullCloses.push(sentClose(position, orderIds));
       }
     }
+    const stillOpen = await confirmClosed(exchange, fullCloses);
+    if (stillOpen) throw stillOpen;
 
     this.printSuccess(ctx, sizeArg ? 'Partial close placed' : 'Positions closed');
     return this.success();
@@ -239,6 +248,8 @@ export class CloseCommand extends TradingBaseCommand {
     }
 
     let placed = 0;
+    const fullCloses: SentClose[] = [];
+    const failures: SerializedCommandError[] = [];
     for (const position of targets) {
       // Per-position: a global close walks every open position, and one symbol
       // whose market has not loaded must not abort the rest of the sweep.
@@ -247,6 +258,7 @@ export class CloseCommand extends TradingBaseCommand {
       // refuses a missing market, and it used to sit outside this block — so
       // one unloaded symbol would have thrown past the catch and killed the
       // sweep, which is the regression this comment was written about.
+      let sending = false;
       try {
         const full = nativeCloseSize(exchange, position);
         const amount = sizeArg
@@ -266,12 +278,20 @@ export class CloseCommand extends TradingBaseCommand {
           reduceOnly: true,
         };
 
-        await placeOrder(prepareCliOrder(exchange, order));
+        const prepared = prepareCliOrder(exchange, order, this.cutNotice(ctx));
+        sending = true;
+        const orderIds = await placeOrder(prepared);
         placed++;
+        if (amount >= full) fullCloses.push(sentClose(position, orderIds));
       } catch (e) {
         this.printError(ctx, `${position.symbol}: ${(e as Error).message}`);
+        const error = serializeCommandError(e);
+        failures.push({ ...error, outcome: sending ? (error.outcome ?? 'unknown') : 'notSent' });
       }
     }
+
+    const failure = combineCloseFailures(failures, await confirmClosed(exchange, fullCloses), placed);
+    if (failure) return { ...this.error(failure.message), errorDetails: failure };
 
     const label = head === 'longs' ? 'long' : head === 'shorts' ? 'short' : 'open';
     this.printSuccess(

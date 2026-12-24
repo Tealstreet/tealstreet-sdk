@@ -358,9 +358,16 @@ fn clamp(order: &mut Value, store: &Value, market: &Value, ticker: &Value) {
     } else {
         1.
     };
-    let mut reduced = (n(order, "amount") * conversion).min(n(position, "contracts"));
+    let requested = n(order, "amount") * conversion;
+    let mut reduced = requested.min(n(position, "contracts"));
+    // Venues that fill a full market close whatever rests (`fullCloseIgnoresResting`, TEAL-1174).
+    let ignores_resting = order["type"] == "market"
+        && requested >= n(position, "contracts")
+        && position["positionMode"] == "hedged"
+        && crate::capabilities::full_close_ignores_resting(store["venue"].as_str().unwrap_or(""));
     for o in rows(store, "orders").iter().filter(|o| {
-        o["symbol"] == order["symbol"]
+        !ignores_resting
+            && o["symbol"] == order["symbol"]
             && o["side"] == order["side"]
             && o["type"] == "limit"
             && matches!(o["status"].as_str(), Some("open" | "creating"))

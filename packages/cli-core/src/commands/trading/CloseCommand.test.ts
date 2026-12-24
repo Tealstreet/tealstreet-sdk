@@ -3,6 +3,7 @@ import { CloseCommand } from './CloseCommand';
 import type { CommandContext } from '../Command';
 import { OrderSide, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import type { ExchangeLike } from '../../types';
+import { fillCloses } from '../../order/fillingExchange.fixtures';
 import { MemoryPreprocessStore } from '../../preprocess/memoryStore';
 
 // Helper to create mock exchange
@@ -10,7 +11,7 @@ function createMockExchange(
   positions: Array<{ symbol: string; side: PositionSide; contracts: number }> = [],
   overrides: Partial<ExchangeLike> = {},
 ): ExchangeLike {
-  return {
+  const exchange = {
     // A REAL venue id, not 'test': every write now goes through the shared
     // order policy, which asks `exchangeMetadata` about round-down, infinity
     // stops and the reduce-only clamp. A made-up name answers "unknown venue"
@@ -37,9 +38,9 @@ function createMockExchange(
       off: vi.fn(),
       emit: vi.fn(),
     },
-    placeOrder: vi.fn().mockResolvedValue(['order-123']),
     ...overrides,
   } as unknown as ExchangeLike;
+  return 'placeOrder' in overrides ? exchange : fillCloses(exchange, ['order-123']);
 }
 
 // Helper to create mock context
@@ -548,7 +549,8 @@ describe('CloseCommand', () => {
 
       const r = await command.execute(createMockContext(['close', 'allpos'], exchange, 'BTCUSDT'));
 
-      expect(r.success).toBe(true);
+      // ETH is still open, so the sweep as a whole is not a success.
+      expect(r).toMatchObject({ success: false, errorDetails: { outcome: 'rejected', partialOrderCount: 3 } });
       const calls = (exchange.placeOrder as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[0]);
       expect(calls.map((o) => o.symbol).sort()).toEqual(['BTCUSDT', 'SOLUSDT', 'WIFUSDT']);
     });

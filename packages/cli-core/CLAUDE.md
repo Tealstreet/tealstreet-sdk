@@ -758,9 +758,13 @@ so it cannot guarantee the user sees a re-run rejection. The worker router skips
 its own extra `exec-log` because the executor line already reached the stream.
 
 This outer-executor contract covers errors that propagate from awaited order
-calls. Commands which aggregate or log errors internally (global close and
-fire-and-forget nuke) keep their existing result semantics; the outer
-executor cannot recover metadata those command implementations have discarded.
+calls. Fire-and-forget nuke logs errors internally and keeps its existing result
+semantics; the outer executor cannot recover metadata it has discarded.
+A full `close` succeeds only when the position is gone (`order/confirmClosed.ts`,
+TEAL-1174): acceptance is not a close, so it waits up to 5 s for the store and otherwise
+fails naming what is still open (`unknown` when no fill was seen). A global close also
+fails when any leg was refused, `notSent` only when nothing was accepted or in doubt.
+Every `prepareCliOrder` caller passes `cutNotice`, so a reduced order is always printed.
 Swarm returns `errorDetails` for all its orders (`order/swarmOutcome.ts`, TEAL-1082),
 the twin of `swarm::settle` in `sdk-rs/algos/exec/src/swarm.rs`: `notSent` only when
 every order is proven not sent, `unknown` when any may be live. An unknown swarm fails even when

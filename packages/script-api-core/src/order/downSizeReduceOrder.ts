@@ -22,14 +22,15 @@ const needsFractionalLotBaseConversion = (market: Market): boolean => {
   return !market.isInverse && contractSize > 0 && contractSize < 1;
 };
 
-/** A reduce-only order cut by the position size its venue holds for resting close orders, in base units. */
+/** A reduce-only order cut to leave room for the close orders already resting, in base units. */
 export type ReduceOrderLock = {
   symbol: string;
   requested: number;
   sent: number;
   total: number;
+  /** Position size the resting orders keep: what the venue holds for them, plus those that fill first. */
   locked: number;
-  /** How many resting close orders hold it. */
+  /** How many resting close orders keep it. */
   orders: number;
 };
 
@@ -41,6 +42,11 @@ export const reservedText = (
   // Close orders can outsize the position; never say more is reserved than is held.
   `${formatAmount(Math.min(lock.locked, lock.total), precision)} of your ${lock.symbol} position is reserved by ` +
   `${lock.orders} open close order${lock.orders === 1 ? '' : 's'}`;
+
+/** "Reduced from 1 to 0.5: 0.5 of your <symbol> position is reserved by 1 open close order". */
+export const cutText = (lock: ReduceOrderLock, precision: number): string =>
+  `Reduced from ${formatAmount(Math.min(lock.requested, lock.total), precision)} to ` +
+  `${formatAmount(lock.sent, precision)}: ${reservedText(lock, precision)}`;
 
 /** Every unit of the position is held by resting close orders: nothing can be closed until they are cancelled. */
 export class ReduceOrderLockedError extends Error {
@@ -75,6 +81,19 @@ const heldSize = (holding: readonly Order[]): number => {
   );
 };
 
+/**
+ * Venues measured live to fill a full-size market close whatever is resting, cancelling the resting reduce-only
+ * limits themselves (TEAL-1174). Hedge mode only: one-way is unmeasured, and Bitget Classic fills just the free part.
+ */
+const fullCloseIgnoresResting = (
+  exchangeName: string | undefined,
+  positionMode: PositionMode | undefined,
+  bitgetAccountMode: 'classic' | 'uta' | undefined,
+): boolean =>
+  positionMode === PositionMode.Hedged &&
+  (exchangeName === 'bitunix' ||
+    ((exchangeName === 'bitget' || exchangeName === 'bitgetusdc') && bitgetAccountMode === 'uta'));
+
 export const downSizeReduceOrder = (
   market: Market,
   order: PlaceOrderOpts,
@@ -92,7 +111,7 @@ export const downSizeReduceOrder = (
     locksPositionSize?: boolean;
     /** The exchange's detected mode. Only `'uta'` frees stops and take profits; undetected counts them. */
     bitgetAccountMode?: 'classic' | 'uta';
-    /** Told when held size, not the position, cut the order. */
+    /** Told whenever resting orders, not the position's own size, cut the order. */
     onLocked?: (lock: ReduceOrderLock) => void;
   } = {},
 ): PlaceOrderOpts => {
@@ -125,12 +144,16 @@ export const downSizeReduceOrder = (
     o.side === order.side &&
     (o.status === OrderStatus.Open || o.status === OrderStatus.Creating);
 
+  // Half a step absorbs float noise between the position and its rounded native size.
+  const closesAll = order.type === OrderType.Market && orderAmountBase > position.contracts - precision / 2;
+  const ignoresResting = closesAll && fullCloseIgnoresResting(exchangeName, positionMode, bitgetAccountMode);
+
   // Close orders the venue holds size for, at any price. A unified Bitget account freezes nothing for stops and take
   // profits (TEAL-1090). Trailing stops there are unproven and Classic partly fills an oversized close, so both count.
   const frees = (o: Order) =>
     bitgetAccountMode === 'uta' && (o.type === OrderType.StopLoss || o.type === OrderType.TakeProfit);
   const holds = (o: Order) => o.reduceOnly && unfilled(o) > 0 && !frees(o);
-  const holding = locksPositionSize ? orders.filter((o) => resting(o) && holds(o)) : [];
+  const holding = locksPositionSize && !ignoresResting ? orders.filter((o) => resting(o) && holds(o)) : [];
   const locked = heldSize(holding);
   const free = position.contracts - locked;
   if (holding.length > 0 && roundToNearestMultiple(Math.max(0, free), precision) <= 0) {
@@ -143,6 +166,7 @@ export const downSizeReduceOrder = (
   let reducedSize = Math.min(orderAmountBase, free);
   const ordersAhead = orders.filter(
     (o) =>
+      !ignoresResting &&
       resting(o) &&
       !holding.includes(o) &&
       o.type === OrderType.Limit &&
@@ -167,14 +191,15 @@ export const downSizeReduceOrder = (
       `MEXC reduce requested ${order.amount} native contracts but downsizing would send ${nativeAmount}; cancel conflicting orders or request the available quantity explicitly`,
     );
   }
-  if (locked > 0 && free < orderAmountBase && rounded < orderAmountBase) {
+  const reserved = locked + ordersAhead.reduce((sum, o) => sum + o.amount, 0);
+  if (reserved > 0 && position.contracts - reserved < orderAmountBase && rounded < orderAmountBase) {
     onLocked?.({
       symbol: order.symbol,
       requested: orderAmountBase,
       sent: rounded,
       total: position.contracts,
-      locked,
-      orders: holding.length,
+      locked: reserved,
+      orders: holding.length + ordersAhead.length,
     });
   }
   return {

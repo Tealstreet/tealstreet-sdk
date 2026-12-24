@@ -198,6 +198,10 @@ Source: `TrailCommand.ts`.
 | `close 50%` / `close $100` | Partial close of focused             |
 | `close longs 50%`          | Partial close of every long globally |
 
+A full close reports success only once the position is gone. If part of it is
+still open, the command fails and says how much. When your resting close orders
+reduce the size of a close, the command prints the reduced size.
+
 Global variants (`longs`, `shorts`, `all`, `allpos`) honor the
 [whitelist](./safety.md#whitelist). Source: `CloseCommand.ts`.
 

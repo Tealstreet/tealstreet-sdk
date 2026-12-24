@@ -42,6 +42,11 @@ class OrderArgumentError extends Error {
  * Base class for trading commands with utility methods for size/price processing
  */
 export abstract class TradingBaseCommand extends BaseCommand {
+  /** For `prepareCliOrder`: warns when resting orders made a reduce-only order smaller than asked. */
+  protected cutNotice(ctx: CommandContext): (cut: string) => void {
+    return (cut) => this.printWarning(ctx, cut);
+  }
+
   // Resolve the leading symbol slot before scanning modifiers, so an alias
   // such as REDUCE has only its symbol role in this position.
   protected resolveLeadingSymbolSlot(ctx: CommandContext, index: number): CommandContext {

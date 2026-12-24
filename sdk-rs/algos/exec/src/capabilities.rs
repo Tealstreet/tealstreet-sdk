@@ -52,6 +52,10 @@ pub(crate) fn trailing(venue: &str) -> bool {
             | "krakenspot"
     )
 }
+/// Measured live in hedge mode: a full-size market close fills whatever is resting.
+pub(crate) fn full_close_ignores_resting(venue: &str) -> bool {
+    matches!(venue, "bitget" | "bitgetusdc" | "bitunix")
+}
 pub(crate) fn clamp(venue: &str) -> bool {
     matches!(
         venue,
