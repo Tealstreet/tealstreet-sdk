@@ -5,7 +5,9 @@ use crate::account::{Axis, NativeOrder};
 use crate::sign::Params;
 use crate::wire::Str;
 use crate::{BitunixFutures, Pending, codes, error};
-use safe_cex_engine::classify::{self, BatchItem, Intent, Native, NativeCode, Released, WriteFact};
+use safe_cex_engine::classify::{
+    self, BatchItem, Intent, Native, NativeCode, Released, Verdict, WriteFact,
+};
 use safe_cex_engine::credential_selection::CredentialRole;
 use safe_cex_engine::model::*;
 use safe_cex_engine::request_context::plan::{CallAuth, SerialCall, SerialPolicy, Slot};
@@ -2421,6 +2423,9 @@ impl BitunixFutures {
                 Err(_) if request.step.path == CANCEL_ALL && error::empty_success(&response) => {
                     ("null", None)
                 }
+                Err(error) if self.target_gone(&request, &response, &error) => {
+                    return self.cancel_gone(cx, request, error.message);
+                }
                 Err(error) => return self.write_refused(cx, request, &response, error),
             };
         if request.step.path == FULL_TPSL || request.step.path == AMEND_FULL {
@@ -3054,6 +3059,106 @@ impl BitunixFutures {
             Err(_) => Err(None),
         }
     }
+    /// This cancel only removes: no later step of its command places anything.
+    fn only_removes(&self, command: u32) -> bool {
+        self.trading.live.get(&command).is_some_and(|live| {
+            !live.amend
+                && live.job.kept.is_none()
+                && live.job.steps.iter().all(|step| {
+                    matches!(step.call, Call::Cancel { .. } | Call::CancelSymbol { .. })
+                })
+        })
+    }
+    fn cancel_codes(&self, command: u32) -> &'static classify::CodeTable {
+        if self.only_removes(command) {
+            &codes::BITUNIX_CANCEL
+        } else {
+            &codes::BITUNIX
+        }
+    }
+    /// The whole reply says "order not found" for a cancel of one native order.
+    fn target_gone(&self, request: &Request, response: &Response<'_>, error: &VenueError) -> bool {
+        let Call::Cancel {
+            ids,
+            protection_order_id,
+            ..
+        } = &request.step.call
+        else {
+            return false;
+        };
+        let native: HashSet<_> = ids
+            .iter()
+            .map(|id| self.account.native_order_id(id, false))
+            .collect();
+        (200..300).contains(&response.status)
+            && error
+                .venue_code
+                .as_deref()
+                .and_then(|code| code.parse().ok())
+                == Some(codes::NOT_FOUND)
+            && (protection_order_id.is_some() || native.len() == 1)
+            && self.only_removes(request.command)
+    }
+    /// Ends the command's cancel of an order Bitunix no longer has. The rows keep their status
+    /// for the order read that follows: 20007 does not say how the order ended.
+    fn cancel_gone(&mut self, cx: &mut Cx<'_, Pending>, request: Request, message: String) {
+        let Call::Cancel { ids, covered, .. } = &request.step.call else {
+            return;
+        };
+        let recorded = cx
+            .classify_write(
+                &request.context,
+                &codes::BITUNIX_CANCEL,
+                Some(&Native {
+                    code: NativeCode::Int(codes::NOT_FOUND),
+                    message: "",
+                }),
+                message,
+            )
+            .and_then(|fact| {
+                cx.http_write_fact(
+                    &request.context,
+                    WriteFact::Failed {
+                        fact,
+                        known_effects: false,
+                    },
+                    None,
+                )
+            });
+        if recorded.is_err() {
+            return;
+        }
+        let targets: Vec<_> = ids.iter().chain(covered).map(String::as_str).collect();
+        cx.store.forget_lost_orders(&targets);
+        self.report_canceled(request.command, &targets);
+        self.account.generations[2] += 1;
+        self.debounce(cx, Axis::Orders);
+        let command = request.command;
+        if let Some(live) = self.trading.live.get_mut(&command) {
+            live.current = Some((request.slot, request.context));
+        }
+        self.advance(cx, command);
+    }
+    fn report_canceled(&mut self, command: u32, ids: &[&str]) {
+        let Some(report) = self
+            .trading
+            .live
+            .get_mut(&command)
+            .and_then(|live| live.job.cancel_report.as_mut())
+        else {
+            return;
+        };
+        for id in ids {
+            report.record(
+                id,
+                ElementResult::Applied {
+                    effect: AppliedEffect::Cancel,
+                    target_order_id: Some((*id).to_owned()),
+                    position_key: None,
+                },
+            );
+        }
+    }
     fn unproven_cancel(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -3107,7 +3212,7 @@ impl BitunixFutures {
     }
 
     /// Positive-only (TEAL-808): the one history row with this exact ID and symbol reads
-    /// CANCELED. Absence, another status or an unreadable reply stays Unknown; never resends.
+    /// CANCELED or SYSTEM_CANCELED. Absence, another status or an unreadable reply stays Unknown; never resends.
     fn protection_cancel_answer(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -3140,11 +3245,16 @@ impl BitunixFutures {
                     .map(|raw| serde_json::from_str::<crate::wire::OrderRow<'_>>(raw.get()).ok())
                     .collect()
             });
+        // Bitunix's own cancel, as when the position closes, also ends the order. A leg to
+        // place again still needs the requested one.
+        let system = self.only_removes(command);
         let canceled = rows.is_some_and(|rows| {
             let mut rows = rows.iter().filter(|row| row.order_id == order_id.as_str());
-            rows.next()
-                .is_some_and(|row| row.symbol == symbol.as_str() && row.order_status == "CANCELED")
-                && rows.next().is_none()
+            rows.next().is_some_and(|row| {
+                row.symbol == symbol.as_str()
+                    && (row.order_status == "CANCELED"
+                        || system && row.order_status == "SYSTEM_CANCELED")
+            }) && rows.next().is_none()
         });
         let Some(live) = self.trading.live.get_mut(&command) else {
             return;
@@ -3471,6 +3581,7 @@ impl BitunixFutures {
         if clean {
             return Self::record(cx, request, Ok(Vec::new()));
         }
+        let table = self.cancel_codes(request.command);
         let mut items: Vec<_> = if ordinary {
             targets
                 .iter()
@@ -3517,8 +3628,20 @@ impl BitunixFutures {
                     f.order_id == *raw && (!sweep || matches!(sole_answer(raw), Some(Err(_))))
                 }) {
                     let native = native(failure);
+                    let verdict = table.verdict(&native, Intent::Cancel);
+                    if matches!(verdict, Verdict::Satisfied(_)) {
+                        report.record(
+                            id,
+                            ElementResult::Applied {
+                                effect: AppliedEffect::Cancel,
+                                target_order_id: Some((*id).clone()),
+                                position_key: None,
+                            },
+                        );
+                        continue;
+                    }
                     classify::error(
-                        codes::BITUNIX.verdict(&native, Intent::Cancel),
+                        verdict,
                         Intent::Cancel,
                         Released::Response(response),
                         Some(&native),
@@ -3567,14 +3690,8 @@ impl BitunixFutures {
         } else {
             message.join_with("; ")
         };
-        match cx.http_write_applied_batch(
-            &request.context,
-            &codes::BITUNIX,
-            expected,
-            &items,
-            message,
-            None,
-        ) {
+        match cx.http_write_applied_batch(&request.context, table, expected, &items, message, None)
+        {
             Ok(WriteResult::Accepted { .. }) => Ok(()),
             Ok(
                 WriteResult::Rejected(error)

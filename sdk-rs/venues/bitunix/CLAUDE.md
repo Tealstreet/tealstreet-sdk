@@ -1,5 +1,9 @@
 # Bitunix agent notes
 
+Closing a position ends its TP/SL orders as `SYSTEM_CANCELED`, and cancelling one right after answers `20007`
+(order not found; live 2026-12-24). Both count as cancelled (TEAL-1147), but only when the command places
+nothing afterwards: an entry that is gone may have filled, so a rebuild without its leg stays refused.
+
 Bitunix keeps one position TP/SL order per position, both legs under one id, and
 a placement without a leg replaces it. The REST pending list has no `type`, so
 `full_position_ids` remembers ids learned from `POSITION_TPSL` pushes, position
