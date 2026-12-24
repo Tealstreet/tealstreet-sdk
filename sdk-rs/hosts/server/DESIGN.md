@@ -2078,7 +2078,7 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     came, BloFin's stop put back after a take profit's cancel, or a stop already put back before the
     note reads as the trader's, so the resident stands aside. Before the first policy arrives no
     stop is known as the resident's, so what it is told is dropped.
-    Orderly, WOO, BloFin and Bitunix never adopt a whole stop as an older build's
+    Orderly, WOO, BloFin, Bitunix and Hyperliquid never adopt a whole stop as an older build's
     (`NO_LEGACY_ADOPTION_VENUES`). Orderly and Bitunix add a price-based path: a slot stop owned by
     the trigger Auto SL last kept there (`keep_own_slot_trigger_recorded`,
     `adopt_own_legs_after_fill`), which is how the page knows its own stop after a take profit
