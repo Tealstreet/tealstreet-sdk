@@ -722,15 +722,31 @@ describe('amend_order', () => {
       });
 
       it.each<[string, { entry?: Partial<Order>; leg?: Partial<Order> }]>([
-        ['has no known size', { entry: { nativeRemaining: null } }],
+        ['has no known price', { entry: { price: 0, amount: 4, remaining: 4, nativeRemaining: 4 } }],
         ['is not in the book', { entry: { id: 'other' } }],
         ['is on another account', { entry: { account: 'bybit-hedge' } }],
-      ])('checks it like any opening stop when its entry %s', (_name, rows) => {
+      ])('refuses only a raise when its entry %s', (_name, rows) => {
         const withSmallLeg = { ...rows, leg: small };
-        expect(amendLeg([{ amount: 6 }], 1, withSmallLeg).commands).toEqual([]);
-        expect(amendLeg([{ amount: 6 }], 240, withSmallLeg).rejections).toEqual([]);
+        expect(amendLeg([{ amount: 6 }], 1_000_000, withSmallLeg).rejections[0].reason).toMatch(/price .* is unknown/);
         expect(amendLeg([{ price: 45 }], 1, withSmallLeg).rejections).toEqual([]);
         expect(amendLeg([{ amount: 4 }], 1, withSmallLeg).rejections).toEqual([]);
+      });
+
+      it('checks it like any opening stop when its entry has no known size', () => {
+        const rows = { entry: { nativeRemaining: null }, leg: small };
+        expect(amendLeg([{ amount: 6 }], 1, rows).commands).toEqual([]);
+        expect(amendLeg([{ amount: 6 }], 240, rows).rejections).toEqual([]);
+        expect(amendLeg([{ price: 45 }], 1, rows).rejections).toEqual([]);
+      });
+
+      it('values it at a sell entry resting above the mark, at the higher of its price now and in the plan', () => {
+        const rows = { entry: { side: 'sell' as const, price: 50 }, leg: { ...small, side: 'buy' as const } };
+        expect(amendLeg([{ amount: 11 }], 500, rows).rejections[0].reason).toMatch(/about 550 notional/);
+        expect(amendLeg([{ amount: 11 }], 550, rows).rejections).toEqual([]);
+        const moved = amendLeg([{ orderId: 'entry', price: 60 }, { amount: 11 }], 600, rows);
+        expect(moved.rejections[0].reason).toMatch(/about 660 notional/);
+        const lowered = amendLeg([{ orderId: 'entry', price: 40 }, { amount: 11 }], 500, rows);
+        expect(lowered.commands.map((command) => command.step)).toEqual([0]);
       });
 
       it('judges the second size edit on the first’s result', () => {

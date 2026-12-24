@@ -16,8 +16,8 @@ export interface AmendFatFingerInput {
   readonly reduceOnly: boolean;
   /** A stop on the whole position, which can only close. */
   readonly closesPosition: boolean;
-  /** The size in contracts of the resting entry this stop or take profit is attached to; NaN when unknown, absent when to none. */
-  readonly entryTotal?: number;
+  /** The resting entry this stop or take profit is attached to; absent when to none. */
+  readonly entry?: AmendTerms;
   readonly current: AmendTerms;
   readonly next: AmendTerms;
   /** Not above zero when unknown. */
@@ -35,24 +35,25 @@ export type AmendFatFingerProblem =
  *
  * Refuses only an edit that raises the order's value past the limit, so an order over it can be lowered. Exempt:
  * reduce-only orders, standalone take profits, whole-position stops, and an attached stop or take profit that stays
- * within its entry's size (Bitget and ApeX Omni resize the entry with it). Moving a trigger is never refused.
+ * within its entry's size. Above it the entry's price counts too, since Bitget and ApeX Omni resize the entry with
+ * it. Moving a trigger is never refused.
  */
 export const amendFatFingerProblem = (input: AmendFatFingerInput): AmendFatFingerProblem | undefined => {
-  const { limit, type, current, next, entryTotal, markPrice, isInverse, notionalOf } = input;
+  const { limit, type, current, next, entry, markPrice, isInverse, notionalOf } = input;
   if (!(limit > 0) || input.reduceOnly || input.closesPosition) return undefined;
-  if (type === OrderTypes.TakeProfit && entryTotal === undefined) return undefined;
+  if (type === OrderTypes.TakeProfit && !entry) return undefined;
   const isStop = isStopLikeOrderType(type as OrderType);
   // From an unknown size, any size edit may be a raise; a price edit leaves both unknown.
   const raisesSize = !Object.is(next.total, current.total) && !(next.total <= current.total);
   const raisesPrice = next.price > current.price || (next.price > 0 && !(current.price > 0));
   if (!raisesSize && (isStop || !raisesPrice)) return undefined;
-  if (isStop && entryTotal !== undefined && next.total <= entryTotal * (1 + 1e-9)) return undefined;
+  if (isStop && entry && next.total <= entry.total * (1 + 1e-9)) return undefined;
   if (!Number.isFinite(next.total)) return { kind: 'unknownSize' };
   // At its trigger alone, a stop could be lowered, enlarged while it looks cheap, then raised again unchecked.
-  const priceOf = (price: number) => (isStop ? Math.max(price, markPrice) : price);
+  const priceOf = (price: number) => (isStop ? Math.max(price, markPrice, entry?.price ?? 0) : price);
   // An inverse contract is worth the same at any price.
-  if (!isInverse && !(next.price > 0 && Number.isFinite(next.price) && (!isStop || markPrice > 0)))
-    return { kind: 'unknownPrice' };
+  const prices = [next.price, ...(isStop ? [markPrice] : []), ...(isStop && entry ? [entry.price] : [])];
+  if (!isInverse && !prices.every((price) => price > 0 && Number.isFinite(price))) return { kind: 'unknownPrice' };
   const notional = notionalOf(next.total, priceOf(next.price));
   if (!Number.isFinite(notional)) return { kind: 'unknownPrice' };
   if (notional <= limit || notional <= notionalOf(current.total, priceOf(current.price))) return undefined;

@@ -316,11 +316,12 @@ the result is over the limit, so an order already over it can be lowered.
 Exempt: reduce-only orders, standalone take profits, whole-position stops
 (`closesPosition`), and a stop or take profit attached to a resting entry (`attachedTo`) while
 its size stays within that entry's (TEAL-1177). Any other stop opens a position:
-raising its size is checked, at the higher of its trigger and the mark; moving
+raising its size is checked, at the highest of its trigger, the mark and, when
+attached, its entry's price (Bitget and ApeX Omni resize the entry with it); moving
 its trigger never is. A raise with an unknown size or price is refused. Steps on
 one order add up, because a size and a price change are two steps, and an
-entry's size is the smaller of the book's and the plan's, since the send may see
-either.
+entry counts at the smaller size and higher price of the book's and the plan's,
+since the send may see either.
 
 **An opening order with no price reference is REFUSED, not waved through.** A
 linear notional needs a price; one with no limit price and no `lastPrice` used

@@ -886,18 +886,19 @@ const bookTerms = (order: OemsOrderRef, market: OemsMarketRef): AmendTerms => {
   return { total: Number.isFinite(total) ? roundToStep(total, market.amountStep) : Number.NaN, price: order.price };
 };
 
-/** The size of the entry a stop is attached to: the smaller of the book's and the plan's, as the send may see either. */
-const entryTotalOf = (
+/** The entry a stop or take profit is attached to: the stricter of the book's and the plan's, as the send may see either. */
+const entryTermsOf = (
   context: OemsContext,
   market: OemsMarketRef,
   order: OemsOrderRef,
   planned: PlannedOrders,
-): number | undefined => {
+): AmendTerms | undefined => {
   if (order.attachedTo === undefined) return undefined;
   const entry = context.orders.find((row) => row.account === order.account && row.id === order.attachedTo);
-  if (!entry) return Number.NaN;
-  const { total } = bookTerms(entry, market);
-  return Math.min(total, planned.get(entry)?.total ?? total);
+  if (!entry) return { total: Number.NaN, price: Number.NaN };
+  const book = bookTerms(entry, market);
+  const plan = planned.get(entry) ?? book;
+  return { total: Math.min(book.total, plan.total), price: Math.max(book.price, plan.price) };
 };
 
 /** The host's own check, made before the card is shown: at the send alone, the steps before a refused one have gone. */
@@ -914,7 +915,7 @@ const amendRefusal = (
     type: order.type,
     reduceOnly: order.reduceOnly,
     closesPosition: order.closesPosition === true,
-    entryTotal: entryTotalOf(context, market, order, planned),
+    entry: entryTermsOf(context, market, order, planned),
     current,
     next,
     markPrice: (market.markPrice ?? 0) > 0 ? (market.markPrice as number) : market.lastPrice,
