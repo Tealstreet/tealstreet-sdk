@@ -48371,7 +48371,7 @@
     },
     {
       "venue": "bitunix",
-      "tapeSha256": "fc56199e65164e1fa3b7181be36423d333b61769786fda41c982816de7af5d7e",
+      "tapeSha256": "22a25ac475da60879463320bff1f7b9aebba5ad3da5afb3b51848d66869f640c",
       "tape": "sdk-rs/harness/tapes/bitunix-private.jsonl",
       "diagnostics": [
         {

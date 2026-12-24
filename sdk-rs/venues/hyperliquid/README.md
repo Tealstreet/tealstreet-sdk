@@ -213,8 +213,37 @@ cancel-then-replace; this is a deliberate departure. The action never carries
 `always_place`. The row keeps the order's client ID when it has one. An order
 without one (placed elsewhere) is modified without one, never given an invented
 client ID; HL echoes the cloid on `frontendOpenOrders` and `orderUpdates` rows of
-every order placed with one. The fresh `orderStatus` sizing read still runs first,
-so a partly filled order modifies only what is left.
+every order placed with one. The fresh reads below size it first, so a partly filled
+order modifies only what is left.
+
+**What is left of a partly filled limit (TEAL-1185).** An amend's `amount` is the new
+total, filled part included; HL's modify and the replacement of a cancel-then-replace
+take what should rest. So both send that total (or the old one, for a price-only edit)
+minus the filled part, rounded down to the lot. Measured live on mainnet, 2026-12-24:
+
+- `orderStatus` keeps an **open** order's placement-time `sz`, however much has filled
+  since. It never sizes an amend. It once answered `unknownOid` for a listed order.
+- `userFills` can lag a fill that the open-orders listing already shows.
+- `frontendOpenOrders.sz` is right while the order is open, so it is the source of the
+  filled part (the stored row counts too when it has seen more). An order the listing
+  misses has its status and listing read again twice, then the amend is refused `notSent`: fills unknown.
+- Once the order has **ended** (`filled`, `canceled`), its `orderStatus.sz` is exact.
+
+A total at or below the filled part, or nothing left, is refused with nothing sent.
+A fill can still land between the listing and the write, so after HL accepts the
+modify or cancel the engine reads the old order's `orderStatus` until it is terminal,
+within five seconds, before the command finishes:
+
+- After a cancel, the replacement is sized from those final fills. If nothing is left,
+  or the fills stay unknown, nothing is placed and the error says so.
+- After a modify, any fill beyond the listing's is cut from the new order with one more
+  `batchModify` (or a cancel, when what would remain is below HL's minimum), and that
+  order is checked the same way, at most three times. A linked entry is never cancelled
+  for this, because that would drop its TP/SL.
+- A final read or a cut that fails is shown: "… may still be open for more than you
+  asked. Check your open orders." Nothing is resent.
+
+Triggers, sized or whole-position, are not part of this and keep their status sizing.
 
 Live mainnet captures (TEAL-29, `tests/fixtures/hyperliquid-batch-modify.json`)
 show that HL cancels the original first, then places the new order:

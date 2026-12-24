@@ -340,6 +340,7 @@ impl Hyperliquid {
             })?;
             // HL keeps an admitted entry's children but never resizes them: a fill
             // seen after the sizing read withdraws the admission.
+            let cutting = self.trading.active.as_ref().is_some_and(Job::cutting);
             let admitted = self
                 .trading
                 .active
@@ -348,7 +349,9 @@ impl Hyperliquid {
             if admitted
                 && store.order(&source.id).is_none_or(|live| {
                     live.filled > 0.
-                        || (live.remaining - record.order.amount).abs() > record.order.amount * 1e-9
+                        || !cutting
+                            && (live.remaining - record.order.amount).abs()
+                                > record.order.amount * 1e-9
                 })
             {
                 return Err(safe_cex_engine::protective_amend::refused(Some(

@@ -70,6 +70,7 @@ impl Hyperliquid {
                 linked_entry: false,
                 entry_link: None,
                 stop_move: None,
+                fills: None,
                 batch: None,
             },
         );

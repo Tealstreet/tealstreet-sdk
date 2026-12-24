@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { BaseExchange } from '../../exchanges/base';
 import { RustEngineExchange as OrderlyExchange, RustEngineExchange } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
-import { OrderSide, OrderStatus, OrderType } from '../../types';
+import { OrderSide, OrderStatus, OrderTimeInForce, OrderType } from '../../types';
 import { nativeFixture } from '../cutover/nativeFixture';
 import { adoptEngineCapabilities } from '../fixtures/engineCapabilities';
 import { ApexOmniExchange } from '../reference/apexomni/apexomni.exchange';
@@ -232,10 +232,22 @@ describe('clientOrderId fails closed before any write', () => {
   it.each(REGULAR_ONLY)('%s rejects a caller ID on a TP/SL bracket shape before any transport', async (name, Ctor) => {
     const { exchange, transportCalls, emitted } = setup(name, Ctor);
 
-    await expect(exchange.placeOrder(order({ clientOrderId: '12345', stopLoss: 49_000 }))).rejects.toThrow(
+    // Paradex takes a bracket only on an entry that cannot rest (TEAL-1181); a resting one is the next case
+    const timeInForce = name === 'paradex' ? OrderTimeInForce.ImmediateOrCancel : undefined;
+    await expect(exchange.placeOrder(order({ clientOrderId: '12345', stopLoss: 49_000, timeInForce }))).rejects.toThrow(
       /clientOrderId cannot be honored for this order shape/,
     );
     expect(emitted).toEqual([expect.stringMatching(/clientOrderId cannot be honored/)]);
+    expect(transportCalls).not.toHaveBeenCalled();
+  });
+
+  it('paradex refuses a resting bracket with a caller ID for its stop, before any transport', async () => {
+    const { exchange, transportCalls, emitted } = setup('paradex', ParadexExchange);
+
+    await expect(exchange.placeOrder(order({ clientOrderId: '12345', stopLoss: 49_000 }))).rejects.toThrow(
+      /can't attach a stop-loss or take-profit to a limit order that may rest/,
+    );
+    expect(emitted).toEqual([expect.stringMatching(/limit order that may rest/)]);
     expect(transportCalls).not.toHaveBeenCalled();
   });
 
