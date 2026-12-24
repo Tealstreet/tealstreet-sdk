@@ -24,7 +24,7 @@ use crate::types::{
 use crate::venues::{AttachedStopHeld, attached_stop_held_by};
 use crate::{auto_stop_book, auto_stop_opening, enforce_opening_risk};
 
-/// TS: AutoStopRefusalReason. The core's `none` reasons, and `stopLimit` (SDK TEAL-614).
+/// TS: AutoStopRefusalReason. The core's `none` reasons, and the host's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AutoStopRefusalReason {
     NotEnforced,
@@ -48,6 +48,7 @@ impl From<AutoStopNoneReason> for AutoStopRefusalReason {
             AutoStopNoneReason::PastMaxLoss => AutoStopRefusalReason::PastMaxLoss,
             AutoStopNoneReason::NoFit => AutoStopRefusalReason::NoFit,
             AutoStopNoneReason::Liquidation => AutoStopRefusalReason::Liquidation,
+            AutoStopNoneReason::StopLimit => AutoStopRefusalReason::StopLimit,
         }
     }
 }
@@ -801,6 +802,7 @@ pub fn judge_max_loss_alone(
             AutoStopNoneReason::Liquidation => Some(false),
             AutoStopNoneReason::Unknown
             | AutoStopNoneReason::Flat
+            | AutoStopNoneReason::StopLimit
             | AutoStopNoneReason::NotEnforced => None,
         },
         AutoStopOrRefused::Price(_) => Some(false),

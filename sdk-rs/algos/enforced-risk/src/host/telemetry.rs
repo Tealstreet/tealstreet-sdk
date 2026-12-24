@@ -79,6 +79,7 @@ impl From<AutoStopNoneReason> for DecisionResult {
             AutoStopNoneReason::PastMaxLoss => DecisionResult::PastMaxLoss,
             AutoStopNoneReason::NoFit => DecisionResult::NoFit,
             AutoStopNoneReason::Liquidation => DecisionResult::Liquidation,
+            AutoStopNoneReason::StopLimit => DecisionResult::StopLimit,
         }
     }
 }
