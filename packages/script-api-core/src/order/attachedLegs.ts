@@ -22,11 +22,18 @@ const isChildRow = (order: Order) => order.parentId !== undefined && order.paren
 export const isAttachedOrder = (order: Order): boolean =>
   order.parentId !== undefined && order.extra?.stopScope !== OrderStopScope.Standalone;
 
-/** The entry `order` is attached to in `orders`, or undefined when it is not an attached leg there. */
-export const attachedLegEntry = <T extends Order>(order: Order, orders: readonly T[]): T | undefined => {
+/** The entry `order` names as its parent in `orders`, whatever the two sizes; see `attachedLegEntry` for a leg's. */
+export const attachedLegParent = <T extends Order>(order: Order, orders: readonly T[]): T | undefined => {
   if (!isChildRow(order) || order.reduceOnly || order.close === true || !LEG_TYPES.has(order.type)) return undefined;
   const entry = orders.find((row) => row.id === order.parentId);
   if (!entry || isChildRow(entry) || entry.symbol !== order.symbol || entry.side === order.side) return undefined;
+  return entry;
+};
+
+/** The entry `order` is attached to in `orders`, or undefined when it is not an attached leg there. */
+export const attachedLegEntry = <T extends Order>(order: Order, orders: readonly T[]): T | undefined => {
+  const entry = attachedLegParent(order, orders);
+  if (!entry) return undefined;
   return Math.abs(order.amount - entry.amount) <= Math.max(order.amount, entry.amount) * 1e-9 ? entry : undefined;
 };
 

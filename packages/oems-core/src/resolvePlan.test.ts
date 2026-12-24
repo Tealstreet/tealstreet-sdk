@@ -587,7 +587,7 @@ describe('amend_order', () => {
         {
           fatFingerNotional: limit,
           orders: [{ ...base.orders[0], price: 40, amount: coins, remaining: coins, nativeRemaining: 10, ...row }],
-          markets: [{ ...base.markets[0], amountStep: 1, priceStep: 0.01, contractSize, isInverse }],
+          markets: [{ ...base.markets[0], lastPrice: 40, amountStep: 1, priceStep: 0.01, contractSize, isInverse }],
         },
       );
     };
@@ -656,6 +656,103 @@ describe('amend_order', () => {
       expect(amend([{ price: 45 }], 440, unknown).rejections[0].reason).toMatch(/cannot be checked/);
       expect(amend([{ price: 39 }], 440, unknown).rejections).toEqual([]);
       expect(amend([{ price: 45 }], 0, unknown).rejections).toEqual([]);
+    });
+
+    it('adds up two size raises, and judges a step after a refused one on what is left', () => {
+      const raised = amend([{ amount: 11 }, { amount: 12 }, { amount: 11 }], 440);
+      expect(raised.commands.map((command) => command.step)).toEqual([0, 2]);
+      expect(raised.rejections.map((rejection) => rejection.step)).toEqual([1]);
+    });
+
+    it('refuses a raise on an order with no price, and counts a conditional order’s', () => {
+      expect(amend([{ amount: 11 }], 440, { price: 0 }).rejections[0].reason).toMatch(/price .* is unknown/);
+      expect(amend([{ price: 45 }], 440, { type: 'conditional' }).commands).toEqual([]);
+    });
+
+    describe('on a stop attached to a resting entry (TEAL-1177)', () => {
+      const amendLeg = (
+        steps: readonly { orderId?: string; amount?: number; price?: number }[],
+        limit: number,
+        {
+          entry = {},
+          leg = {},
+          markPrice = 40,
+        }: { entry?: Partial<Order>; leg?: Partial<Order>; markPrice?: number } = {},
+      ) => {
+        const base = context();
+        const size = { amount: 10, remaining: 10, nativeRemaining: 10 };
+        const row = { ...base.orders[0], ...size, price: 40 };
+        return resolve(
+          plan(
+            ...steps.map((step) => ({ kind: 'amend_order' as const, account: 'binance-main', orderId: 'sl', ...step })),
+          ),
+          {
+            fatFingerNotional: limit,
+            orders: [
+              { ...row, id: 'entry', ...entry },
+              { ...row, id: 'sl', side: 'sell', type: 'stop_market', price: 30, attachedTo: 'entry', ...leg },
+            ],
+            markets: [{ ...base.markets[0], lastPrice: 40, markPrice, amountStep: 1, priceStep: 0.01 }],
+          },
+        );
+      };
+      const small = { amount: 5, remaining: 5, nativeRemaining: 5 };
+
+      it('passes up to its entry’s size and checks it one step above', () => {
+        expect(amendLeg([{ amount: 10 }], 1, { leg: small }).rejections).toEqual([]);
+        expect(amendLeg([{ amount: 11 }], 1, { leg: small }).rejections[0].reason).toMatch(/about 440 notional/);
+        expect(amendLeg([{ amount: 11 }], 440, { leg: small }).rejections).toEqual([]);
+      });
+
+      it('counts what its entry has already filled', () => {
+        const entry = { filled: 4, remaining: 6, nativeRemaining: 6 };
+        expect(amendLeg([{ amount: 10 }], 1, { entry, leg: small }).rejections).toEqual([]);
+        expect(amendLeg([{ amount: 11 }], 1, { entry, leg: small }).commands).toEqual([]);
+      });
+
+      it.each<[string, { entry?: Partial<Order>; leg?: Partial<Order> }]>([
+        ['has no known size', { entry: { nativeRemaining: null } }],
+        ['is not in the book', { entry: { id: 'other' } }],
+        ['is on another account', { entry: { account: 'bybit-hedge' } }],
+      ])('checks it like any opening stop when its entry %s', (_name, rows) => {
+        const withSmallLeg = { ...rows, leg: small };
+        expect(amendLeg([{ amount: 6 }], 1, withSmallLeg).commands).toEqual([]);
+        expect(amendLeg([{ amount: 6 }], 240, withSmallLeg).rejections).toEqual([]);
+        expect(amendLeg([{ price: 45 }], 1, withSmallLeg).rejections).toEqual([]);
+        expect(amendLeg([{ amount: 4 }], 1, withSmallLeg).rejections).toEqual([]);
+      });
+
+      it('judges the second size edit on the first’s result', () => {
+        const twice = amendLeg([{ amount: 10 }, { amount: 11 }], 1, { leg: small });
+        expect(twice.commands.map((command) => command.step)).toEqual([0]);
+        expect(twice.rejections.map((rejection) => rejection.step)).toEqual([1]);
+        // Over the limit but lowered by the first step: the second is a raise again.
+        const loweredFirst = amendLeg([{ amount: 11 }, { amount: 12 }], 440, {
+          leg: { ...small, amount: 20, remaining: 20, nativeRemaining: 20 },
+        });
+        expect(loweredFirst.commands.map((command) => command.step)).toEqual([0]);
+      });
+
+      it('compares it with the smaller of the entry’s size now and after the plan’s own edits', () => {
+        const lowered = amendLeg([{ orderId: 'entry', amount: 6 }, { amount: 8 }], 1, { leg: small });
+        expect(lowered.commands.map((command) => command.step)).toEqual([0]);
+        const raised = amendLeg([{ orderId: 'entry', amount: 12 }, { amount: 12 }], 480, { leg: small });
+        expect(raised.rejections).toEqual([]);
+      });
+
+      it('prices a size raise at the mark when its trigger is lower, so moving the trigger first gains nothing', () => {
+        const opening = { attachedTo: undefined };
+        const cheap = amendLeg([{ price: 1 }, { amount: 50 }, { price: 30 }], 440, { leg: opening });
+        expect(cheap.commands.map((command) => command.step)).toEqual([0, 2]);
+        expect(cheap.rejections[0].reason).toMatch(/about 2000 notional/);
+        expect(amendLeg([{ amount: 11 }], 440, { leg: { ...opening, price: 50 } }).commands).toEqual([]);
+      });
+
+      it('falls back to the last price without a mark', () => {
+        const opening = { attachedTo: undefined, price: 1 };
+        expect(amendLeg([{ amount: 12 }], 440, { leg: opening, markPrice: 0 }).commands).toEqual([]);
+        expect(amendLeg([{ amount: 11 }], 440, { leg: opening, markPrice: 0 }).rejections).toEqual([]);
+      });
     });
 
     it('shows the refusal beside the plan’s other order, before anything is sent', () => {

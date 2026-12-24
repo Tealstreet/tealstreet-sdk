@@ -309,14 +309,18 @@ order looks fine on the confirm card and then fails mid-batch. The exemptions
 have to match the host's exactly, because refusing a close when the position is
 large would be the protection working backwards.
 
-**An amend is checked too (TEAL-1167)**, by the same rule as the web host's
-`assertAmendWithinFatFinger`: refused only when it raises the order's value and
+**An amend is checked too (TEAL-1167)**, by `amendFatFingerProblem` in
+`script-api-core/src/order/amendFatFinger.ts`, which the web host also runs on
+the live order as it sends: refused only when it raises the order's value and
 the result is over the limit, so an order already over it can be lowered.
-Exempt: reduce-only orders, take profits, and stops that can only close
-(`closesPosition`, set by the producer for a whole-position stop or an entry's
-attached leg). Any other stop opens a position, so raising its size is checked;
-moving its trigger is not. Steps on one order add up, because a size and a price
-change are two steps. The host checks each amend again on the live order.
+Exempt: reduce-only orders, take profits, whole-position stops
+(`closesPosition`), and a stop attached to a resting entry (`attachedTo`) while
+its size stays within that entry's (TEAL-1177). Any other stop opens a position:
+raising its size is checked, at the higher of its trigger and the mark; moving
+its trigger never is. A raise with an unknown size or price is refused. Steps on
+one order add up, because a size and a price change are two steps, and an
+entry's size is the smaller of the book's and the plan's, since the send may see
+either.
 
 **An opening order with no price reference is REFUSED, not waved through.** A
 linear notional needs a price; one with no limit price and no `lastPrice` used

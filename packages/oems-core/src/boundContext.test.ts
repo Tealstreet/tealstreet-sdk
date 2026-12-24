@@ -301,6 +301,20 @@ describe('the option flag (TEAL-426)', () => {
     expect(again.markets[0].isOption).toBe(true);
   });
 
+  it('carries a stop’s entry and a market’s mark price, and adds neither key when absent (TEAL-1177)', () => {
+    const bounded = boundOemsContext(
+      context({
+        orders: [{ ...order, attachedTo: 'entry' }, order],
+        markets: [{ ...market, markPrice: 2 }, { ...market, markPrice: Number.NaN }, market],
+      }),
+    );
+    expect(bounded.orders.map((row) => row.attachedTo)).toEqual(['entry', undefined]);
+    expect(Object.keys(bounded.orders[1])).not.toContain('attachedTo');
+    expect(bounded.markets[0].markPrice).toBe(2);
+    expect(bounded.markets[1].markPrice).not.toBeGreaterThan(0);
+    expect(Object.keys(bounded.markets[2])).not.toContain('markPrice');
+  });
+
   it('adds no key to a row that is not an option, so older contexts bound unchanged', () => {
     for (const isOption of [undefined, false, 'true' as never, 1 as never]) {
       const bounded = boundOemsContext(
