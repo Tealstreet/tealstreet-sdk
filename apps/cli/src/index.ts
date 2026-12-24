@@ -575,7 +575,7 @@ recordCmd
   .option('--levels <levels>', 'Orderbook levels to store', '25')
   .description('Start recording market data')
   .action(async (exchange, options) => {
-    const { initDatabase, startRecorder, parseInterval, parseRetention } = await import('./record');
+    const { initDatabase, startRecorder, parseInterval, parseLevels, parseRetention } = await import('./record');
 
     // Initialize database
     initDatabase();
@@ -583,7 +583,7 @@ recordCmd
     const dataType = options.type as 'orderbook' | 'trades' | 'funding';
     const intervalMs = parseInterval(options.interval);
     const retentionDays = parseRetention(options.retention);
-    const levels = parseInt(options.levels, 10);
+    const levels = parseLevels(options.levels);
 
     printOutput(chalk.cyan(`\nStarting ${dataType} recorder for ${exchange}:${options.symbol}`));
     printOutput(chalk.gray(`  Interval: ${options.interval} (${intervalMs}ms)`));
@@ -774,14 +774,14 @@ recordCmd
     }
 
     // Same logic as "record start"
-    const { initDatabase, startRecorder, parseInterval, parseRetention } = await import('./record');
+    const { initDatabase, startRecorder, parseInterval, parseLevels, parseRetention } = await import('./record');
 
     initDatabase();
 
     const dataType = options.type as 'orderbook' | 'trades' | 'funding';
     const intervalMs = parseInterval(options.interval);
     const retentionDays = parseRetention(options.retention);
-    const levels = parseInt(options.levels, 10);
+    const levels = parseLevels(options.levels);
 
     printOutput(chalk.cyan(`\nStarting ${dataType} recorder for ${exchange}:${options.symbol}`));
     printOutput(chalk.gray(`  Interval: ${options.interval} (${intervalMs}ms)`));

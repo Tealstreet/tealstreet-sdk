@@ -64,7 +64,7 @@ export class SwarmCommand extends TradingBaseCommand {
     let i = 2;
     let symbol = ctx.symbol;
     let explicitSymbol = false;
-    if (args[i]?.includes(',')) return this.error('swarm supports only one symbol per command');
+    if (args[i]?.includes(',') && !this.tokenLooksLikeNonSymbol(args[i])) return this.error('swarm supports only one symbol per command');
     const leading = this.validateSymbols(exchange, args[i] ? [args[i]] : []);
     if (leading.length > 0) {
       symbol = leading[0];

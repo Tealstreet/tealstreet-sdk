@@ -1,5 +1,6 @@
 import { parseConditionText } from './conditions';
 import { peelParenBlock } from './parserUtils';
+import { commaNumberHint } from '../order/orderNumber';
 import type { PreprocessContext } from './types';
 
 /**
@@ -71,7 +72,7 @@ export function tryExpandIfElse(
   // so the condition body can use `either`/`both` combinators.
   const parsed = parseConditionText(cond.body);
   if (!parsed) {
-    throw new Error(`if: unrecognized condition '${cond.body}'`);
+    throw new Error(`if: ${commaNumberHint(cond.body) ?? 'unrecognized condition'} '${cond.body}'`);
   }
   if (!ctx.exchange) {
     throw new Error(`if: not connected to an exchange (condition needs market state)`);

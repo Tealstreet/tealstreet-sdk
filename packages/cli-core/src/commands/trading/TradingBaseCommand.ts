@@ -164,7 +164,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
    * Convert a percentage string to an absolute price
    */
   protected convertPercentageToPrice(percentage: string, currentPrice: number): number {
-    const cleanPercentage = parseFloat(percentage.replace('%', ''));
+    const cleanPercentage = this.parseOrderNumber(percentage.replace('%', ''));
     return currentPrice + currentPrice * (cleanPercentage / 100);
   }
 

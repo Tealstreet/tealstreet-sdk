@@ -53,6 +53,10 @@ echo @spread          # re-reads bid/ask now
 sleep 5s; echo @spread # re-reads again
 ```
 
+The source must come out as one plain number each time `@x` is used. `100$`, `5%` or an
+[unclear number](./sizing-and-prices.md#numbers) such as `87,500` is refused there
+rather than cut down to its first digits.
+
 Reactive vars are **session-scoped** — they don't persist across CLI
 restarts.
 

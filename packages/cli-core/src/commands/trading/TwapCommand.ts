@@ -168,10 +168,10 @@ export class TwapCommand extends TradingBaseCommand {
     if (timeoutIdx !== -1) {
       const pctArg = args[timeoutIdx + 1];
       const actionArg = args[timeoutIdx + 2];
-      if (!pctArg || !/^\d+(?:\.\d+)?%$/.test(pctArg)) {
+      if (!pctArg?.endsWith('%') || !this.tokenLooksLikeNonSymbol(pctArg) || !/^\d/.test(pctArg)) {
         return this.error(`twap chase timeout: expected '<pct%>' got '${pctArg}'`);
       }
-      timeoutPct = Number(pctArg.slice(0, -1));
+      timeoutPct = this.parseOrderNumber(pctArg.slice(0, -1));
       if (timeoutPct <= 0 || timeoutPct > 100) {
         return this.error(`twap chase timeout: ${timeoutPct}% must be in (0, 100]`);
       }
@@ -336,7 +336,7 @@ export class TwapCommand extends TradingBaseCommand {
 
     const args = this.getRawArgs(ctx);
 
-    if (args[2]?.includes(',')) return this.error('twap supports only one symbol per command');
+    if (args[2]?.includes(',') && !this.tokenLooksLikeNonSymbol(args[2])) return this.error('twap supports only one symbol per command');
     const leadingSymbols = this.validateSymbols(exchange, args[2] ? [args[2]] : []);
     const leadingSymbol = leadingSymbols.length > 0;
     const consumed = leadingSymbol ? [1, 2, 3] : [1, 2];

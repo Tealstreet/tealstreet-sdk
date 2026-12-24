@@ -1,3 +1,4 @@
+import { parseOrderNumber } from '../order/orderNumber';
 import type { Command, CommandCategory, CommandContext, CommandResult } from './Command';
 import { CommandType, CommandAvailability } from './Command';
 
@@ -62,7 +63,7 @@ export abstract class BaseCommand implements Command {
   }
 
   protected parseOrderNumber(token: string | undefined): number {
-    return token !== undefined && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(token) ? Number(token) : NaN;
+    return parseOrderNumber(token);
   }
 
   protected refuseDuplicateModifiers(

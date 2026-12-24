@@ -1,5 +1,6 @@
 import { BaseCommand } from '../BaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
+import { commaNumberHint } from '../../order/orderNumber';
 
 /**
  * `budget`            — show the current cap and how much has been spent
@@ -56,14 +57,14 @@ export class BudgetCommand extends BaseCommand {
     // `budget <usd>` — accept `$5000`, `5000$`, or bare `5000`. Require a
     // strict numeric token so `5000abc` doesn't silently parse to 5000.
     const numericPart = a1.replace(/^\$/, '').replace(/\$$/, '');
-    if (!/^\d+(\.\d+)?$/.test(numericPart)) {
+    const usd = this.parseOrderNumber(numericPart);
+    if (!/^\d/.test(numericPart) || !Number.isFinite(usd)) {
       this.printError(
         ctx,
-        `Invalid budget '${this.getArg(ctx, 1)}' — use a USD amount (e.g. $5000), 'off', or 'reset'`,
+        `Invalid budget '${a1}': ${commaNumberHint(a1) ?? "use a USD amount (e.g. $5000), 'off', or 'reset'"}`,
       );
       return this.error('Invalid budget');
     }
-    const usd = parseFloat(numericPart);
     if (usd === 0) {
       store.setBudget(0);
       this.printSuccess(ctx, 'Budget disabled');
