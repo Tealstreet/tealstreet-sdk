@@ -680,6 +680,35 @@ impl Account {
         self.signing.resident()
     }
 
+    /// An automation dispatch's send gates (TEAL-656): whether a leg may still start (its
+    /// deadline not reached, the resident key still signing), and, on a venue that fences its
+    /// writes, the same as each command's send authority, so a leg queued past either is not sent.
+    pub(crate) fn automation_gates(
+        &self,
+        deadline_ms: u64,
+    ) -> (
+        Arc<dyn Fn() -> bool + Send + Sync>,
+        Option<safe_cex_engine::CommandAuthority>,
+    ) {
+        let signing = Arc::downgrade(&self.signing);
+        let may_start: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            now_ms() < deadline_ms
+                && signing
+                    .upgrade()
+                    .is_some_and(|signing| signing.resident_available())
+        });
+        let authority = self.handle.fences_command_writes().then(|| {
+            let lease = self.signing.resident_authority();
+            Arc::new(move || {
+                if now_ms() >= deadline_ms {
+                    return None;
+                }
+                lease.as_ref()?()
+            }) as safe_cex_engine::CommandAuthority
+        });
+        (may_start, authority)
+    }
+
     pub(crate) fn actual_signing_mode(&self) -> crate::envelope::AccountSigningMode {
         if self.delegated().is_some() {
             crate::envelope::AccountSigningMode::Delegated
@@ -965,6 +994,25 @@ impl Account {
         }
         let holders = self.holders.lock().unwrap();
         holders.has_label(name)
+    }
+
+    /// Every label the box knows for this account, the set `has_label` tests: its name, its
+    /// holders' labels and those kept after they left and through retention. The resident folds
+    /// its farthest-bracket record under each (REALTIME_EVENTS_v1 §14).
+    pub(crate) fn known_labels(&self) -> std::collections::BTreeSet<String> {
+        let holders = self.holders.lock().unwrap();
+        let mut labels = std::collections::BTreeSet::from([self.name.clone()]);
+        labels.extend(holders.departed_labels.iter().cloned());
+        labels.extend(
+            holders
+                .labels
+                .values()
+                .flat_map(|held| held.keys().cloned()),
+        );
+        if let Some(retention) = &holders.retention {
+            labels.extend(retention.labels.iter().cloned());
+        }
+        labels
     }
 
     /// Labels a park holder keeps; an unlabeled park holder holds the account name.
@@ -1547,6 +1595,8 @@ pub struct Registry {
     /// TEAL-835: each account's resident Auto SL held placements, by `(user, registry_name)`,
     /// so a rebuilt account's resident inherits them; memory only, never past this box.
     resident_holds: Mutex<HashMap<(String, String), crate::resident_auto_stop::Holds>>,
+    /// TEAL-656: one automation dispatch at a time per account, across account rebuilds.
+    pub(crate) automation_lanes: Arc<crate::automation_lanes::Lanes>,
     /// Resumable sessions still open, by resume id: a resume of one whose drop
     /// the server has not seen yet (no close frame) takes it over.
     open: Mutex<HashMap<String, OpenSession>>,
@@ -2140,6 +2190,7 @@ impl Registry {
             delegated_bars: Mutex::default(),
             released_twaps: ReleasedTwaps::default(),
             resident_holds: Mutex::default(),
+            automation_lanes: Arc::default(),
             open: Mutex::default(),
             threads,
             ids: AtomicU64::new(1),

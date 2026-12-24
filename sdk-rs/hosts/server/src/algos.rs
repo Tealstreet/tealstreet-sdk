@@ -51,6 +51,9 @@ pub enum AlgoInput {
         /// Its numbered queue, whose Pongs prove what reached the client.
         delivery: Arc<crate::out::Delivery>,
     },
+    /// A router-signed automation dispatch (TEAL-656): placements on this port, or a chase
+    /// start reported with its job.
+    Automation(Box<crate::automation::Run>),
     /// Revoke local scheduling without canceling exchange orders or replaying work.
     RouterFence { stopped: StopNotice },
     /// A client delivered the account's risk policy (TEAL-835, §14), for the resident's Auto SL.
@@ -1070,6 +1073,186 @@ impl AccountPort for Port {
     }
 }
 
+/// `automation::Run`'s send gates, carried to its order legs.
+/// Why `may_start` said no.
+fn not_started(deadline_ms: u64) -> crate::automation::Reason {
+    if crate::accounts::now_ms() >= deadline_ms {
+        crate::automation::Reason::Expired
+    } else {
+        crate::automation::Reason::NoSession
+    }
+}
+
+struct AutomationGates {
+    deadline_ms: u64,
+    may_start: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    authority: Option<safe_cex_engine::CommandAuthority>,
+    running: Arc<Running>,
+    /// The account's automation turn, let go when the last leg settles or the task is dropped.
+    _turn: std::sync::Arc<crate::automation_lanes::Turn>,
+}
+
+/// An automation's placements (TEAL-656), each through the socket's own translator, typed
+/// command and receipt builder. A `close longs` runs every leg under the one intent, so only a
+/// single order carries the intent as its caller ID.
+async fn run_automation_orders(
+    port: Rc<Port>,
+    venue: String,
+    orders: Vec<Value>,
+    intent_id: String,
+    gates: AutomationGates,
+    audit: serde_json::Map<String, Value>,
+    reply: oneshot::Sender<crate::automation::RunResult>,
+) {
+    let AutomationGates {
+        deadline_ms,
+        may_start,
+        authority,
+        running,
+        _turn,
+    } = gates;
+    let single = orders.len() == 1;
+    let intent = Value::String(intent_id.clone());
+    let mut receipts = Vec::with_capacity(orders.len());
+    for mut order in orders {
+        let not_sent =
+            |message: &str| Err(serde_json::json!({"message": message, "outcome": "notSent"}));
+        // A leg starting past the envelope's life, or once the resident key stopped signing,
+        // is not sent; earlier legs keep their outcome.
+        if !may_start() {
+            let reason = not_started(deadline_ms);
+            let message = if reason == crate::automation::Reason::Expired {
+                "not sent: the automation expired"
+            } else {
+                "not sent: the account is no longer Delegated"
+            };
+            if receipts.is_empty() {
+                let _ = reply.send(crate::automation::RunResult::Refused(reason));
+                return;
+            }
+            receipts.push(crate::session::delegated_intent_receipt(
+                &intent,
+                None,
+                0,
+                not_sent(message),
+            ));
+            continue;
+        }
+        let Some(params) = order.as_object_mut() else {
+            receipts.push(crate::session::delegated_intent_receipt(
+                &intent,
+                None,
+                0,
+                not_sent("not sent: invalid order"),
+            ));
+            continue;
+        };
+        let client_id = (single
+            && !crate::order_contract::bybit_protection(&venue, params)
+            && !crate::order_contract::trigger_refuses_caller_id(&venue, params))
+        .then(|| crate::order_contract::client_order_id(&venue, &intent_id))
+        .flatten();
+        let method = match &client_id {
+            Some(id) => {
+                params.insert("clientOrderId".into(), id.clone().into());
+                "placeOrderWithClientOrderId"
+            }
+            None => "placeOrder",
+        };
+        let capabilities = port.capabilities();
+        let command = match crate::methods::translate_delegated(
+            &venue,
+            method,
+            &[order],
+            &capabilities,
+            &[],
+            false,
+        ) {
+            Ok(plans) if plans.len() == 1 => match plans.into_iter().next() {
+                Some(
+                    crate::methods::Plan::Command { command, .. }
+                    | crate::methods::Plan::AfterLoad { command, .. },
+                ) => Ok(command),
+                _ => Err("not sent: this order shape is not available".to_owned()),
+            },
+            Ok(_) => Err("not sent: this order shape is not available".to_owned()),
+            Err(refused) => Err(refused.message),
+        };
+        let mut command = match command {
+            Ok(command) => command,
+            Err(message) => {
+                receipts.push(crate::session::delegated_intent_receipt(
+                    &intent,
+                    None,
+                    0,
+                    not_sent(&message),
+                ));
+                continue;
+            }
+        };
+        let legs = crate::order_contract::bracket_protective_legs(&venue, &command);
+        let id = port.next_command_id();
+        command["command"] = id.into();
+        // The resident's own write: a pre-dispatch refusal settles it, partial evidence is kept.
+        port.resident_commands.borrow_mut().insert(id);
+        let _unmark = Unmark(Rc::downgrade(&port), id);
+        let Ok(typed) = safe_cex_engine::command::decode_command(&command.to_string()) else {
+            receipts.push(crate::session::delegated_intent_receipt(
+                &intent,
+                None,
+                0,
+                not_sent("not sent: invalid order"),
+            ));
+            continue;
+        };
+        // Held only through the hand-off, like every hand-placed start.
+        let sent = {
+            let admission = running.user.get().map(|user| user.admit());
+            if matches!(admission, Some(Err(_))) {
+                None
+            } else {
+                Some(port.dispatch(
+                    typed,
+                    false,
+                    authority.clone(),
+                    None,
+                    AUTOMATION_ORIGIN,
+                    audit.clone(),
+                ))
+            }
+        };
+        let Some(sent) = sent else {
+            if receipts.is_empty() {
+                let _ = reply.send(crate::automation::RunResult::Refused(
+                    crate::automation::Reason::Draining,
+                ));
+                return;
+            }
+            receipts.push(crate::session::delegated_intent_receipt(
+                &intent,
+                None,
+                0,
+                not_sent("not sent: the cloud server is moving this account"),
+            ));
+            continue;
+        };
+        let answer = match sent.await {
+            Ok(text) => serde_json::from_str(&text).map_err(|_| {
+                serde_json::json!({"message": "We couldn’t confirm this order. It may still be open. Check your open orders before trying again.", "outcome": "unknown"})
+            }),
+            Err(error) => Err(serde_json::to_value(&error)
+                .unwrap_or_else(|_| serde_json::json!({"message": "Order outcome unknown", "outcome": "unknown"}))),
+        };
+        receipts.push(crate::session::delegated_intent_receipt(
+            &intent,
+            client_id.as_deref(),
+            legs,
+            answer,
+        ));
+    }
+    let _ = reply.send(crate::automation::RunResult::Orders(receipts));
+}
+
 impl Port {
     /// A command over the account handle; `authority` fences every request it owns (TEAL-872)
     /// and `fence` stops its unsent writes at the caller's deadline (TEAL-930).
@@ -1079,6 +1262,28 @@ impl Port {
         keep_partial_effects: bool,
         authority: Option<safe_cex_engine::CommandAuthority>,
         fence: Option<safe_cex_native::CommandFence>,
+    ) -> CommandFuture {
+        let extra = serde_json::Map::new();
+        self.dispatch(
+            command,
+            keep_partial_effects,
+            authority,
+            fence,
+            ALGO_ORIGIN,
+            extra,
+        )
+    }
+
+    /// `dispatch_command` whose audit line names `origin` and carries `extra` beside the
+    /// command's own fields (an automation's trigger, input and market, TEAL-656).
+    fn dispatch(
+        &self,
+        command: Command,
+        keep_partial_effects: bool,
+        authority: Option<safe_cex_engine::CommandAuthority>,
+        fence: Option<safe_cex_native::CommandFence>,
+        origin: &'static str,
+        extra: serde_json::Map<String, Value>,
     ) -> CommandFuture {
         if !self.running.io_allowed() {
             return Box::pin(async {
@@ -1093,14 +1298,20 @@ impl Port {
             self.placed
                 .record(orders.iter().map(|order| order.symbol.as_str()));
         }
-        let audit = crate::audit::typed(&command).map(|fields| AuditLine {
-            who: self.who.clone(),
-            fields,
-            write: |line| println!("{line}"),
+        let audit = crate::audit::typed(&command).map(|mut fields| {
+            fields.extend(extra);
+            AuditLine {
+                who: self.who.clone(),
+                origin,
+                fields,
+                write: |line| println!("{line}"),
+            }
         });
-        // the resident's own writes carry an authority and are its own
+        // the resident's own writes carry an authority and are its own; an automation's are not
         let watch = match (&command, self.resident.get()) {
-            (Command::PlaceOrders { orders, .. }, Some(resident)) if authority.is_none() => {
+            (Command::PlaceOrders { orders, .. }, Some(resident))
+                if authority.is_none() || origin == AUTOMATION_ORIGIN =>
+            {
                 let resident = resident.clone();
                 crate::resident_auto_stop::watch_whole_orders(
                     &self.who.venue,
@@ -1275,17 +1486,26 @@ fn errors_notice(errors: Vec<String>) -> Option<Notice> {
     })
 }
 
+const ALGO_ORIGIN: &str = "algo";
+const AUTOMATION_ORIGIN: &str = "automation";
+
 /// A command's audit line, also written if its waiter gives up before the
 /// result (a chaser's bounded cancel), whose answer nothing then hears.
 struct AuditLine {
     who: crate::audit::Who,
+    origin: &'static str,
     fields: serde_json::Map<String, Value>,
     write: fn(&Value),
 }
 
 impl AuditLine {
     fn settled(self, result: Value) {
-        (self.write)(&crate::audit::line(&self.who, "algo", &self.fields, result));
+        (self.write)(&crate::audit::line(
+            &self.who,
+            self.origin,
+            &self.fields,
+            result,
+        ));
         std::mem::forget(self);
     }
 }
@@ -1296,7 +1516,12 @@ impl Drop for AuditLine {
             "message": "no answer before the caller stopped waiting; the command may still complete",
             "outcome": "unknown",
         });
-        (self.write)(&crate::audit::line(&self.who, "algo", &self.fields, result));
+        (self.write)(&crate::audit::line(
+            &self.who,
+            self.origin,
+            &self.fields,
+            result,
+        ));
     }
 }
 
@@ -2335,6 +2560,58 @@ pub(crate) async fn run_with_identity(
                         // Dispatch admission is not proof that an asynchronous job or
                         // its venue writes completed. Ordinary algo events reconcile it.
                         receipt.finish(Err(serde_json::json!({"message":"Your automated-order request was sent. Check its status before trying again.","outcome":"unknown"})));
+                    }
+                }
+                Some(AlgoInput::Automation(run)) => {
+                    use crate::automation::{Reason, RunResult, Work};
+                    let crate::automation::Run { work, intent_id, deadline_ms, may_start, authority, audit, owner, turn, reply } = *run;
+                    if !running.io_allowed() {
+                        let _ = reply.send(RunResult::Refused(Reason::Fenced));
+                        continue;
+                    }
+                    if crate::accounts::now_ms() >= deadline_ms {
+                        let _ = reply.send(RunResult::Refused(Reason::Expired));
+                        continue;
+                    }
+                    match work {
+                        Work::Chase(options) => {
+                            let admission = match running.user.get().map(|user| user.admit()) {
+                                Some(Err(_)) => {
+                                    let _ = reply.send(RunResult::Refused(Reason::Draining));
+                                    continue;
+                                }
+                                admission => admission,
+                            };
+                            // Admission can wait: re-check the resident and its owner after it.
+                            let changed = owner != twap_owner.snapshot();
+                            if changed || !may_start() {
+                                let reason = if changed { Reason::NoSession } else { not_started(deadline_ms) };
+                                let _ = reply.send(RunResult::Refused(reason));
+                                continue;
+                            }
+                            let started = serde_json::from_value::<safe_cex_chaser::ChaserOptions>(options)
+                                .map_err(|_| "The chase wasn't started".to_owned())
+                                .and_then(|options| book.start(options));
+                            drop(admission);
+                            running.refresh(&book.active_chasers(), &twap.active_twaps(&name), exec.pending_operations() + twap.pending_placements());
+                            let mut fields = audit;
+                            fields.insert("op".into(), "chaser:start".into());
+                            let result = match &started {
+                                Ok(id) => serde_json::json!({"jobId": id}),
+                                Err(error) => crate::audit::algo_error(error),
+                            };
+                            println!("{}", crate::audit::line(&who, AUTOMATION_ORIGIN, &fields, result));
+                            let _ = reply.send(match started {
+                                Ok(id) => RunResult::Started(id),
+                                Err(error) => RunResult::AlgoRefused(error),
+                            });
+                        }
+                        Work::Orders(orders) => {
+                            cx.spawn(run_automation_orders(port.clone(), who.venue.clone(), orders, intent_id, AutomationGates { deadline_ms, may_start, authority, running: running.clone(), _turn: turn }, audit, reply));
+                        }
+                        Work::Nothing => {
+                            let _ = reply.send(RunResult::Orders(Vec::new()));
+                        }
                     }
                 }
                 Some(AlgoInput::Nuke { mode, request_id, action }) => {
@@ -4353,6 +4630,7 @@ mod tests {
                 account: "acct".into(),
                 venue: "bybit".into(),
             },
+            origin: "algo",
             fields: serde_json::Map::new(),
             write: |line| LINES.with(|lines| lines.borrow_mut().push(line.clone())),
         };
