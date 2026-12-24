@@ -385,8 +385,7 @@ fn clamp(order: &mut Value, store: &Value, market: &Value, ticker: &Value) {
         reduced -= n(o, "amount");
     }
     if reduced > 0. {
-        order["amount"] =
-            json!(nearest(reduced, lot) / conversion);
+        order["amount"] = json!(nearest(reduced, lot) / conversion);
     }
 }
 pub(crate) fn tradfi_preflight(store: &Value, market: &Value) -> Result<(), String> {
