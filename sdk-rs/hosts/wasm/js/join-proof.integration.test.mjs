@@ -88,6 +88,29 @@ test('actual WASM signs a challenge issued up to 5 s ahead of the device clock o
   } finally { r.dispose(); }
 });
 
+test('actual WASM says why a wrong clock or an unread key refused the join, with a closed cause', async () => {
+  const detail = async (host, input) => {
+    const error = await host.hostedJoinProof(JSON.stringify(input)).then(() => assert.fail('must refuse'), (e) => e);
+    return JSON.parse(error.venueError);
+  };
+  const r = rig();
+  try {
+    const slow = request();
+    slow.joinProof.statement.issuedAtMs = 181000;
+    assert.deepEqual(await detail(r.host, slow), { kind: 'invalidInput', outcome: 'notSent', causeCode: 'DEVICE_CLOCK',
+      message: "Your computer's clock is about 3 minutes behind, so this account could not connect. Turn on automatic date and time, then reconnect the account." });
+    r.now(181000);
+    assert.deepEqual(await detail(r.host, request()), { kind: 'invalidInput', outcome: 'notSent', causeCode: 'DEVICE_CLOCK',
+      message: "This account could not connect. Either your computer's clock is about 3 minutes ahead, or the connection request arrived late. Check that automatic date and time is on, then reconnect the account." });
+  } finally { r.dispose(); }
+  const engine = new WasmEngine('backpack', '{}');
+  const host = new EngineHost(engine, { now: () => 1000, setTimeout, clearTimeout });
+  try {
+    assert.deepEqual(await detail(host, request()), { kind: 'invalidInput', outcome: 'notSent', causeCode: 'SIGNING_KEY_UNREADABLE',
+      message: 'The backpack API key could not be read on this device, so this account could not connect. Enter the key again, then reconnect the account.' });
+  } finally { host.dispose(); engine.free(); }
+});
+
 test('proof and ordinary signing use one capture identity pool, retain their formats, and retire on use/cancel/timeout', () => {
   const r = rig();
   try {

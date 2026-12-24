@@ -124,6 +124,13 @@ describe('SDK join-proof source lifetime', () => {
     await expect(pending).rejects.toThrow(/signing|worker|changed/i);
   });
 
+  it('keeps the closed cause of an engine refusal', async () => {
+    const detail = { message: 'clock text', kind: 'invalidInput', outcome: 'notSent', causeCode: 'DEVICE_CLOCK' };
+    const refused = Object.assign(new Error(detail.message), { venueError: JSON.stringify(detail) });
+    const { exchange } = fixture(Promise.resolve(), Promise.reject(refused));
+    await expect(exchange.signJoinProof(raw)).rejects.toMatchObject(detail);
+  });
+
   it('refuses an installed but unbound owner before touching the signing host', async () => {
     const { exchange, hostedJoinProof } = fixture();
     exchange.setWorkerOwner(() => undefined);

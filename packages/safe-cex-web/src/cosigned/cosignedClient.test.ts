@@ -181,6 +181,66 @@ describe('attaching an account', () => {
     expect(onError).toHaveBeenCalledExactlyOnceWith('API key refused', { initRefused: true });
   });
 
+  describe('when this page could not answer the join', () => {
+    const generic = 'Could not verify your key; account not attached';
+    const clock = "Your computer's clock is about 3 minutes behind, so this account could not connect.";
+    const refuseJoin = async (error: Error) => {
+      engine.on('error', () => undefined);
+      engine.signJoinProof.mockRejectedValue(error);
+      latest().receive('sign-req', {
+        id: 'r1',
+        type: 'join-proof',
+        accountName: 'Main',
+        exchangeName: 'bybit',
+        instanceId: instanceId(),
+        joinProof: { version: 1, statement: {} },
+      });
+      await flush();
+      expect(latest().of('sign-res')).toEqual([{ id: 'r1', error: 'Join proof refused' }]);
+    };
+    const serverRefuses = (options: object) =>
+      latest().receive('msg', {
+        op: 'error',
+        accountName: 'Main',
+        instanceId: instanceId(),
+        data: [generic, { initRefused: true, ...options }],
+      });
+
+    it.each(['DEVICE_CLOCK', 'SIGNING_KEY_UNREADABLE'])('shows its own reason for %s', async (causeCode) => {
+      const account = await connected();
+      const onError = vi.fn();
+      account.exchange.on('error', onError);
+      await refuseJoin(Object.assign(new Error(clock), { causeCode }));
+      serverRefuses({ kind: 'unverified' });
+      await expect(account.ready).rejects.toThrow(clock);
+      expect(onError).toHaveBeenCalledExactlyOnceWith(clock, { initRefused: true, kind: 'unverified' });
+    });
+
+    it('keeps the server text for any other failure, whose text is never shown', async () => {
+      const account = await connected();
+      await refuseJoin(new Error(SECRET));
+      serverRefuses({ kind: 'unverified' });
+      await expect(account.ready).rejects.toThrow(generic);
+    });
+
+    it('keeps the server text for a refusal that is not about the key', async () => {
+      const account = await connected();
+      await refuseJoin(Object.assign(new Error(clock), { causeCode: 'DEVICE_CLOCK' }));
+      serverRefuses({ kind: 'admission' });
+      await expect(account.ready).rejects.toThrow(generic);
+    });
+
+    it('forgets the reason once the account is asked for again', async () => {
+      const account = await connected();
+      await refuseJoin(Object.assign(new Error(clock), { causeCode: 'DEVICE_CLOCK' }));
+      latest().close();
+      await vi.advanceTimersByTimeAsync(20_000);
+      latest().open();
+      serverRefuses({ kind: 'unverified' });
+      await expect(account.ready).rejects.toThrow(generic);
+    });
+  });
+
   it('allows one client per page, and a new one after close', () => {
     const options = { url: 'wss://host/account', getToken: () => 'token' };
     expect(() => createCosignedClient(options)).toThrow('already has a COSIGNED client');

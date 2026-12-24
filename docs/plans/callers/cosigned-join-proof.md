@@ -98,6 +98,12 @@ An unsupported proof returns the existing account error envelope with
 probe, and leaves an existing resident account intact. An unknown or retired
 venue still uses its existing unsupported-venue refusal.
 
+When the page itself could not answer because the computer's clock is wrong, or because it
+could not read the account's key, the server still sends its general `unverified` text. The
+page knows more: `respondToJoinProof` passes a ready-to-show sentence to its optional last
+argument, `onRefused`. Show that sentence in place of the `unverified` text until the account
+is asked for again. `createCosignedClient` already does this.
+
 Hosts must surface this refusal and keep the account unadmitted. They must not
 interpret silence, an existing resident account or a matching settings
 fingerprint as successful verification. A new proof family needs positive,

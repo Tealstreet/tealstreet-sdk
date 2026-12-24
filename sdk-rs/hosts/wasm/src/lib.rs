@@ -927,7 +927,8 @@ pub struct WasmEngine {
     #[cfg(feature = "hosted-signing")]
     hosted_identity: Option<(String, safe_cex_engine::signing::Identities)>,
     #[cfg(feature = "hosted-join-proof")]
-    join_proof_identity: Option<safe_cex_venues::hosted_join_proof::Account>,
+    join_proof_identity:
+        Option<Result<safe_cex_venues::hosted_join_proof::Account, safe_cex_engine::VenueError>>,
     #[cfg(any(feature = "hosted-signing", feature = "hosted-join-proof"))]
     hosted_captures: safe_cex_engine::signing_capture::Capture<HostedCapture>,
     #[cfg(feature = "hosted-wallet")]
@@ -1052,7 +1053,9 @@ impl WasmEngine {
         let account = self
             .join_proof_identity
             .as_ref()
-            .ok_or_else(|| hosted_error(SignError::Unsupported))?;
+            .ok_or_else(|| hosted_error(SignError::Unsupported))?
+            .as_ref()
+            .map_err(|error| construction_error(error.clone()))?;
         let (protocol_now, revision) = self.inner.signing_clock(now);
         if !protocol_now.is_finite() || !(0. ..=9_007_199_254_740_991.).contains(&protocol_now) {
             return Err(hosted_error(SignError::InvalidRequest));
@@ -1064,7 +1067,7 @@ impl WasmEngine {
         }
         let (work, pending) = account
             .prepare(raw, protocol_now.floor() as u64, &entropy)
-            .map_err(hosted_error)?;
+            .map_err(construction_error)?;
         let remaining = work
             .receipt
             .expiry_ms
@@ -1235,14 +1238,11 @@ impl WasmEngine {
         })
         .flatten();
         #[cfg(feature = "hosted-join-proof")]
-        let join_proof_identity = if dispatch_signing {
-            options.signing.as_ref().and_then(|identities| {
-                safe_cex_venues::hosted_join_proof::Account::capture(venue, identities, &options)
-                    .ok()
-            })
-        } else {
-            None
-        };
+        let join_proof_identity = dispatch_signing.then(|| {
+            let none = safe_cex_engine::signing::Identities::default();
+            let identities = options.signing.as_ref().unwrap_or(&none);
+            safe_cex_venues::hosted_join_proof::Account::capture(venue, identities, &options)
+        });
         #[cfg(feature = "hosted-wallet")]
         let hosted_wallet = (dispatch_signing && safe_cex_venues::hosted_wallet::admitted(venue))
             .then(|| {
