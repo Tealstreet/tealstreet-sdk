@@ -150,12 +150,13 @@ impl Port {
     /// Engines without a store (host test doubles) have nothing to project.
     fn refresh(&self, engine: &dyn AnyEngine, fills: Vec<Fill>) {
         let Some(store) = engine.store() else { return };
-        let change = projection::apply(
-            &mut self.store.borrow_mut(),
-            projection::project(store, &|market, kind| engine.order_minimum(market, kind)),
-            fills,
-            false,
+        let since = self.store.borrow().engine_read;
+        let snapshot = projection::project(
+            store,
+            &|market, kind| engine.order_minimum(market, kind),
+            since,
         );
+        let change = projection::apply(&mut self.store.borrow_mut(), snapshot, fills, false);
         let algo_store = self.store.borrow();
         self.placed
             .borrow_mut()

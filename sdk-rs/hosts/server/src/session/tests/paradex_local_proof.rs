@@ -55,9 +55,7 @@ fn registry() -> Arc<Registry> {
         },
         ..Default::default()
     });
-    let fixture = Arc::get_mut(&mut registry).unwrap();
-    crate::accounts::testing::set_join_admission(fixture, true);
-    crate::accounts::testing::ready_paradex_proof(fixture);
+    crate::accounts::testing::set_join_admission(Arc::get_mut(&mut registry).unwrap(), true);
     registry
 }
 
@@ -117,6 +115,12 @@ async fn finish(
 
 #[tokio::test]
 async fn paradex_proof_uses_captured_account_public_key_and_network() {
+    paradex_proof_uses_captured_account_public_key_and_network_using(response).await;
+}
+
+async fn paradex_proof_uses_captured_account_public_key_and_network_using(
+    sign: fn(&Request, u8) -> String,
+) {
     tokio::task::LocalSet::new()
         .run_until(async {
             for testnet in [false, true] {
@@ -142,7 +146,7 @@ async fn paradex_proof_uses_captured_account_public_key_and_network() {
                     serde_json::to_value(request.statement()).unwrap()["identityDigest"],
                     json!(expected.digest())
                 );
-                session.handle(&response(&request, 7)).await.unwrap();
+                session.handle(&sign(&request, 7)).await.unwrap();
                 let completed = tokio::time::timeout(Duration::from_secs(5), done.recv())
                     .await
                     .unwrap()
@@ -186,6 +190,12 @@ async fn paradex_other_hex_spelling_attaches_the_same_resident() {
 
 #[tokio::test]
 async fn paradex_different_valid_key_leaves_resident_and_signer_untouched() {
+    paradex_different_valid_key_leaves_resident_and_signer_untouched_using(response).await;
+}
+
+async fn paradex_different_valid_key_leaves_resident_and_signer_untouched_using(
+    sign: fn(&Request, u8) -> String,
+) {
     tokio::task::LocalSet::new()
         .run_until(async {
             let registry = registry();
@@ -195,7 +205,7 @@ async fn paradex_different_valid_key_leaves_resident_and_signer_untouched() {
             let mut done = session.take_verified();
             session.init(init()).await.unwrap();
             let request = challenge(&mut sent).await;
-            session.handle(&response(&request, 8)).await.unwrap();
+            session.handle(&sign(&request, 8)).await.unwrap();
             let completed = tokio::time::timeout(Duration::from_secs(5), done.recv())
                 .await
                 .unwrap()
@@ -216,6 +226,12 @@ async fn paradex_different_valid_key_leaves_resident_and_signer_untouched() {
 
 #[tokio::test]
 async fn paradex_foreign_socket_cannot_complete_the_joining_socket_proof() {
+    paradex_foreign_socket_cannot_complete_the_joining_socket_proof_using(response).await;
+}
+
+async fn paradex_foreign_socket_cannot_complete_the_joining_socket_proof_using(
+    sign: fn(&Request, u8) -> String,
+) {
     tokio::task::LocalSet::new()
         .run_until(async {
             for owner in ["alice", "bob"] {
@@ -227,7 +243,7 @@ async fn paradex_foreign_socket_cannot_complete_the_joining_socket_proof() {
                 let mut done = original.take_verified();
                 original.init(init()).await.unwrap();
                 let request = challenge(&mut sent).await;
-                let reply = response(&request, 7);
+                let reply = sign(&request, 7);
                 foreign.handle(&reply).await.unwrap();
                 tokio::task::yield_now().await;
                 assert!(done.try_recv().is_err());
@@ -249,6 +265,12 @@ async fn paradex_foreign_socket_cannot_complete_the_joining_socket_proof() {
 
 #[tokio::test]
 async fn paradex_previous_attempt_and_consumed_reply_are_not_reused() {
+    paradex_previous_attempt_and_consumed_reply_are_not_reused_using(response).await;
+}
+
+async fn paradex_previous_attempt_and_consumed_reply_are_not_reused_using(
+    sign: fn(&Request, u8) -> String,
+) {
     tokio::task::LocalSet::new()
         .run_until(async {
             let registry = registry();
@@ -257,7 +279,7 @@ async fn paradex_previous_attempt_and_consumed_reply_are_not_reused() {
             let mut first_done = first.take_verified();
             first.init(init()).await.unwrap();
             let old = challenge(&mut first_sent).await;
-            let old_reply = response(&old, 7);
+            let old_reply = sign(&old, 7);
             first.handle(&old_reply).await.unwrap();
             let completed = tokio::time::timeout(Duration::from_secs(5), first_done.recv())
                 .await
@@ -296,7 +318,7 @@ async fn paradex_previous_attempt_and_consumed_reply_are_not_reused() {
             }
             second.init(init()).await.unwrap();
             let fresh = challenge(&mut second_sent).await;
-            second.handle(&response(&fresh, 7)).await.unwrap();
+            second.handle(&sign(&fresh, 7)).await.unwrap();
             let completed = tokio::time::timeout(Duration::from_secs(5), second_done.recv())
                 .await
                 .unwrap()
@@ -446,19 +468,6 @@ async fn paradex_sealed_handover_replay_into_a_new_attempt_preserves_resident() 
 }
 
 #[tokio::test]
-async fn paradex_stays_unavailable_until_its_catalog_record_is_ready() {
-    let mut registry = crate::accounts::tests::registry();
-    crate::accounts::testing::set_join_admission(Arc::get_mut(&mut registry).unwrap(), true);
-    assert!(!crate::delegated::probe::cosigned_ready(&init()));
-    let (mut session, mut sent) = user_session(registry.clone(), "alice");
-    session.init(init()).await.unwrap();
-    let frame: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
-    assert_eq!(frame["d"]["data"][1]["kind"], "proof-unavailable");
-    assert!(session.pending_verifications.is_empty() && session.joined.is_empty());
-    session.close();
-}
-
-#[tokio::test]
 async fn paradex_other_network_or_account_never_reaches_the_resident() {
     tokio::task::LocalSet::new()
         .run_until(async {
@@ -588,4 +597,65 @@ async fn paradex_resume_window_reuses_the_resident_then_builds_a_fresh_account()
             fresh.close();
         })
         .await;
+}
+
+fn wasm_response(request: &Request, scalar: u8) -> String {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let module = std::env::var("SAFE_CEX_PARADEX_JOIN_WASM")
+        .expect("set SAFE_CEX_PARADEX_JOIN_WASM to a fresh Paradex family module");
+    assert!(
+        std::path::Path::new(&module).is_file(),
+        "SAFE_CEX_PARADEX_JOIN_WASM names no file: {module}"
+    );
+    let mut child = Command::new("node")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/paradex/join-proof-device.mjs"
+        ))
+        .arg(scalar.to_string())
+        .arg(init().subkey_address.unwrap())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(request).unwrap())
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(
+        result.status.success(),
+        "real Paradex WASM device failed (exit {:?}): {}",
+        result.status.code(),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    String::from_utf8(result.stdout).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires Node22 and SAFE_CEX_PARADEX_JOIN_WASM pointing to a fresh Paradex family module"]
+async fn paradex_actual_wasm_session_positive() {
+    paradex_proof_uses_captured_account_public_key_and_network_using(wasm_response).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Node22 and SAFE_CEX_PARADEX_JOIN_WASM pointing to a fresh Paradex family module"]
+async fn paradex_actual_wasm_session_wrong_key() {
+    paradex_different_valid_key_leaves_resident_and_signer_untouched_using(wasm_response).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Node22 and SAFE_CEX_PARADEX_JOIN_WASM pointing to a fresh Paradex family module"]
+async fn paradex_actual_wasm_session_foreign_socket() {
+    paradex_foreign_socket_cannot_complete_the_joining_socket_proof_using(wasm_response).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Node22 and SAFE_CEX_PARADEX_JOIN_WASM pointing to a fresh Paradex family module"]
+async fn paradex_actual_wasm_session_replay() {
+    paradex_previous_attempt_and_consumed_reply_are_not_reused_using(wasm_response).await;
 }

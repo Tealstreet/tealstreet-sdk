@@ -5807,3 +5807,14 @@ local build is therefore no guide to this family's cap.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | derive | 2241681 | 2249728 | 2252800 | 11119 | `4dd4a5f941f3ce07717fef308722f2c6e2208c685243c151b50239c27e3f0f97` |
+
+## 2026-12-23 — Paradex device join proof (#3583)
+
+Commit `aadd1c77f` links the `hosted-join-proof` device recipe into the Paradex family, as GRVT, Lighter,
+Hyperliquid and Backpack already do. Measured by CI at `7eff31594c4`: Rust SDK run 51527591625, job
+159246882697 (`Rust / wasm family (paradex)`); the web, Node and replay outputs are identical. Rule 17 adds
+the 10,240 B reserve and rounds up to a KiB. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| paradex | 2641155 | 2607104 | 2652160 | 11005 | `b4b20844188a1142648159db440e3161dcb50667e0c334186ed8096ec498ab63` |

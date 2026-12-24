@@ -8,6 +8,8 @@ use safe_cex_engine::model::{
 };
 use safe_cex_engine::order_minimum::OrderMinimums;
 
+use crate::projection::EngineRead;
+
 /// The account state an algo reads, decoded from engine frames by the port.
 /// It is a copy: an algo never mutates the engine's store.
 #[derive(Clone, Debug, Default)]
@@ -49,6 +51,8 @@ pub struct AlgoStore {
     /// carry it, so no other venue's wasm links the option code (TEAL-426).
     #[cfg(feature = "product-semantics")]
     pub option_symbols: HashSet<String>,
+    /// How far `projection` has read the engine store into this copy.
+    pub engine_read: Option<EngineRead>,
 }
 
 /// TEAL-426 (Sam, 2026-12-09): chase, TWAP and scaled orders refuse option

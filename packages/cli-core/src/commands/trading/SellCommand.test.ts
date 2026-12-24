@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { SellCommand } from './SellCommand';
 import type { CommandContext } from '../Command';
-import { OrderSide, OrderType, OrderTimeInForce } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderType } from '@tealstreet/safe-cex/src/types';
 import type { ExchangeLike } from '../../types';
 
 // Helper to create mock exchange
@@ -37,11 +37,7 @@ function createMockExchange(overrides: Partial<ExchangeLike> = {}): ExchangeLike
 }
 
 // Helper to create mock context
-function createMockContext(
-  args: string[],
-  exchange: ExchangeLike | null = null,
-  symbol = 'BTCUSDT',
-): CommandContext {
+function createMockContext(args: string[], exchange: ExchangeLike | null = null, symbol = 'BTCUSDT'): CommandContext {
   return {
     raw: args.join(' '),
     args: { _: args },
@@ -140,9 +136,9 @@ describe('SellCommand', () => {
           side: OrderSide.Sell,
           type: OrderType.Market,
           reduceOnly: false,
-          timeInForce: OrderTimeInForce.GoodTillCancel,
         }),
       );
+      expect((exchange.placeOrder as ReturnType<typeof vi.fn>).mock.calls[0][0]).not.toHaveProperty('timeInForce');
       expect(ctx.adapter.printSuccess).toHaveBeenCalledWith('Order placed');
     });
 
@@ -209,9 +205,7 @@ describe('SellCommand', () => {
 
       expect(result.success).toBe(false);
       expect(result.error).toBe('Invalid syntax');
-      expect(ctx.adapter.printError).toHaveBeenCalledWith(
-        expect.stringContaining('did you mean'),
-      );
+      expect(ctx.adapter.printError).toHaveBeenCalledWith(expect.stringContaining('did you mean'));
     });
 
     /**
@@ -397,9 +391,7 @@ describe('SellCommand', () => {
     it('end-to-end: `sell 1000$ best` best-quote with suffix size', async () => {
       const exchange = createMockExchange();
       // Best needs bid/ask on the ticker.
-      exchange.store!.tickers = [
-        { symbol: 'BTCUSDT', last: 50000, bid: 49995, ask: 50005 } as never,
-      ];
+      exchange.store!.tickers = [{ symbol: 'BTCUSDT', last: 50000, bid: 49995, ask: 50005 } as never];
       const ctx = createMockContext(['sell', '1000$', 'best'], exchange, 'BTCUSDT');
       const result = await command.execute(ctx);
 
@@ -420,10 +412,7 @@ describe('SellCommand', () => {
         ...exchange.store!.markets!,
         { symbol: '1000PEPEUSDT', base: '1000PEPE', quote: 'USDT', precision: { amount: 1, price: 0.000001 } } as never,
       ];
-      exchange.store!.tickers = [
-        ...exchange.store!.tickers!,
-        { symbol: '1000PEPEUSDT', last: 0.001 } as never,
-      ];
+      exchange.store!.tickers = [...exchange.store!.tickers!, { symbol: '1000PEPEUSDT', last: 0.001 } as never];
       const ctx = createMockContext(['sell', '1000$'], exchange, 'BTCUSDT');
       const result = await command.execute(ctx);
 
@@ -444,10 +433,7 @@ describe('SellCommand', () => {
         ...exchange.store!.markets!,
         { symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
       ];
-      exchange.store!.tickers = [
-        ...exchange.store!.tickers!,
-        { symbol: '1000USDT', last: 0.5 } as never,
-      ];
+      exchange.store!.tickers = [...exchange.store!.tickers!, { symbol: '1000USDT', last: 0.5 } as never];
       const ctx = createMockContext(['sell', '1000$'], exchange, 'BTCUSDT');
       const result = await command.execute(ctx);
 
@@ -466,9 +452,7 @@ describe('SellCommand', () => {
       const result = await command.execute(ctx);
       expect(result.success).toBe(true);
       expect(exchange.placeOrder).toHaveBeenCalledTimes(2);
-      const orders = (exchange.placeOrder as ReturnType<typeof vi.fn>).mock.calls.map(
-        (c) => c[0],
-      );
+      const orders = (exchange.placeOrder as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[0]);
       expect(orders.every((o) => o.side === OrderSide.Sell)).toBe(true);
       expect(orders.map((o) => o.symbol).sort()).toEqual(['BTCUSDT', 'ETHUSDT']);
     });
@@ -479,19 +463,11 @@ describe('SellCommand', () => {
         ...exchange.store!.markets!,
         { symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
       ];
-      exchange.store!.tickers = [
-        ...exchange.store!.tickers!,
-        { symbol: '1000USDT', last: 0.5 } as never,
-      ];
-      const ctx = createMockContext(
-        ['sell', 'BTCUSDT,ETHUSDT', '1000$'],
-        exchange,
-      );
+      exchange.store!.tickers = [...exchange.store!.tickers!, { symbol: '1000USDT', last: 0.5 } as never];
+      const ctx = createMockContext(['sell', 'BTCUSDT,ETHUSDT', '1000$'], exchange);
       const result = await command.execute(ctx);
       expect(result.success).toBe(true);
-      const orders = (exchange.placeOrder as ReturnType<typeof vi.fn>).mock.calls.map(
-        (c) => c[0],
-      );
+      const orders = (exchange.placeOrder as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[0]);
       expect(orders).toHaveLength(2);
       const bySymbol = Object.fromEntries(orders.map((o) => [o.symbol, o]));
       expect(bySymbol.BTCUSDT.amount).toBeCloseTo(0.02);

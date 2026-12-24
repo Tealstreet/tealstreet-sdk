@@ -1506,6 +1506,7 @@ impl BitunixFutures {
             client_order_id: None,
             close: None,
             attached_stop_scope: None,
+            replaces_order_id: None,
         };
         Ok(self.payloads(cx, &o)?.into_iter().next().map(|(_, p)| p))
     }
