@@ -2105,7 +2105,25 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     `adopt_own_legs_after_fill`), which is how the page knows its own stop after a take profit
     rebuilds it under a new id. The resident has it off (`is_own_leg_after_fill` under
     `AutoStopState::resident`, TEAL-871), so there a rebuilt stop reads as the trader's: the
-    resident stands aside on that whole-stop slot rather than adopting by price.
+    resident stands aside on that whole-stop slot rather than adopting by price. On the page the path
+    carries Auto SL's stop across the rebuild only at its own symbol, side and trigger price; a stop
+    left at another price, or on the other side, stays the trader's (TEAL-956,
+    `orderly_keeps_its_stop_rebuilt_under_a_new_id_at_its_price`; the resident's stand-aside:
+    `orderly_resident_stands_aside_on_its_rebuilt_stop`).
+  - Orderly's amount-0 whole-position stop (TEAL-956). It cancels the side's proven
+    `POSITIONAL_TP_SL` in the resolved margin mode and re-posts it at the resident's price with
+    its take-profit, so the trader's stop price is lost and the new one can be looser. A quantity
+    `TP_SL` stays beside it, and unproven provenance blocks the placement. If that re-post is
+    refused, the adapter re-posts the cancelled pair at its own prices once, warns
+    `orders.replaced` naming the legs it put back, and still fails the command as `rejected`
+    with no partial ids: the side is as it was, so Auto SL takes its refusal backoff rather
+    than the unconfirmed hold (`an_orderly_rebuild_refused_and_put_back_backs_off_across_rounds`).
+    Its answer names the pair's root algo id, not the stop leg's; a `Standalone` leg under that
+    root is the resident's (`Unresolved::names`;
+    `orderly_knows_its_stop_leg_under_the_root_id_its_answer_named`). If the put-back (or the surviving stop a
+    take-profit cancel re-posts) fails too, it raises `child_leg.failed` at error level, and the
+    notice and the command's error name every leg lost, the trader's take-profit included. An Unknown outcome is never resent or put back: it
+    warns to check open orders instead.
 - **Holders.** Any live socket that does not stand down makes the client the writer. A client that
   stands down (TEAL-838) keeps the resident writing beside it; one that maintains no Auto SL and
   sends no flag (an older mobile build) leaves nobody maintaining the account: it fails safe.
