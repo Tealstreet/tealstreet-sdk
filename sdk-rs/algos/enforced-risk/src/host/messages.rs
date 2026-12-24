@@ -821,6 +821,7 @@ mod tests {
             auto_part_uncovered("S", side, 0.1, 0.3, reason()),
             auto_stop_too_large("S", side, reason()),
             auto_leftover_stop("S", side, 1.0, reason()),
+            auto_unneeded_stop("S", side, 1.0, reason()),
             auto_leftover_stop_manual("S", side, 1.0),
             auto_trader_full_stop_past(1.0),
             auto_tighten_kept("S", side, 1.0),

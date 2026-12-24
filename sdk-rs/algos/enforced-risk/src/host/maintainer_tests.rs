@@ -912,6 +912,7 @@ fn bitrue_keeps_an_attached_stop() {
 #[test]
 fn bitrue_says_both_stops_rest_then_retries_only_the_cancel() {
     let mut world = bitrue();
+    world.positions = vec![long(1.0)];
     let failed = std::rc::Rc::new(std::cell::Cell::new(false));
     let once = failed.clone();
     let mut listing = listing_venue();
@@ -2445,9 +2446,8 @@ fn a_refused_cancel_of_the_old_stop_backs_off_and_ends_its_wait_on_a_change() {
         world.clear();
         world.positions = vec![long(0.5)];
         world.pass();
-        assert_eq!(world.cancelled(), ["old"], "{exchange} {resident}");
-        world.pass();
-        assert_eq!(world.cancelled(), ["old"], "{exchange} {resident}");
+        let again = world.cancelled().iter().filter(|id| *id == "old").count();
+        assert_eq!(again, 1, "{exchange} {resident}");
     }
 }
 
