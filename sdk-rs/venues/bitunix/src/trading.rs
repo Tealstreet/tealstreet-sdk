@@ -3069,6 +3069,11 @@ impl BitunixFutures {
                 })
         })
     }
+    /// Bitunix's own cancel, as when the position closes, also ends the order. A leg to
+    /// place again still needs the requested one.
+    fn cancel_proven(&self, command: u32, status: &str) -> bool {
+        status == "CANCELED" || status == "SYSTEM_CANCELED" && self.only_removes(command)
+    }
     fn cancel_codes(&self, command: u32) -> &'static classify::CodeTable {
         if self.only_removes(command) {
             &codes::BITUNIX_CANCEL
@@ -3212,7 +3217,7 @@ impl BitunixFutures {
     }
 
     /// Positive-only (TEAL-808): the one history row with this exact ID and symbol reads
-    /// CANCELED or SYSTEM_CANCELED. Absence, another status or an unreadable reply stays Unknown; never resends.
+    /// CANCELED. Absence, another status or an unreadable reply stays Unknown; never resends.
     fn protection_cancel_answer(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -3245,15 +3250,10 @@ impl BitunixFutures {
                     .map(|raw| serde_json::from_str::<crate::wire::OrderRow<'_>>(raw.get()).ok())
                     .collect()
             });
-        // Bitunix's own cancel, as when the position closes, also ends the order. A leg to
-        // place again still needs the requested one.
-        let system = self.only_removes(command);
         let canceled = rows.is_some_and(|rows| {
             let mut rows = rows.iter().filter(|row| row.order_id == order_id.as_str());
             rows.next().is_some_and(|row| {
-                row.symbol == symbol.as_str()
-                    && (row.order_status == "CANCELED"
-                        || system && row.order_status == "SYSTEM_CANCELED")
+                row.symbol == symbol.as_str() && self.cancel_proven(command, &row.order_status)
             }) && rows.next().is_none()
         });
         let Some(live) = self.trading.live.get_mut(&command) else {
