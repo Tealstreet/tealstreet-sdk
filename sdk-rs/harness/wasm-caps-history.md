@@ -5923,3 +5923,13 @@ Other families and the combined cap are unchanged.
 | bitget | 3214381 | 3214336 | 3225600 | 11219 | `77b022a3c74e59ddf3aa159bc1ec01b709f86f8edd4b829708a8ba20c55fb274` |
 | bitunix | 2362332 | 2360320 | 2372608 | 10276 | `1fa836f9388eca632d07e86daa3473d5bfeb5b3eba5f7be5a3bad4c8939219bb` |
 | coinbase | 2634971 | 2634752 | 2646016 | 11045 | `e78a32e571cc9612b6ca0574b85eb1df67c4e1ab665423779abdc505459e9f8e` |
+
+## 2026-12-24 — Bitget whole-position stops merged with master (#4652)
+
+With #4659's exchange cancel events merged in, Bitget is 2,681 B over the cap this PR set. Measured by CI at
+`ff898741a0`: Rust SDK run 51672983290, job 159730823996 (`Rust / wasm family (bitget)`); the replay outputs are
+identical. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. #4620 is not included.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3230329 | 3227648 | 3240960 | 10631 | `94b0481c22050112cb0cf3fd6151f3f524d15985080c6c1c38fb1146830d3798` |
