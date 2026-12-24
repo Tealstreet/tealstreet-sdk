@@ -561,7 +561,7 @@ async fn an_old_stop_that_could_not_be_cancelled_is_named() {
         let (message, outcome) = run.error().await;
         assert!(
             message.contains(
-                "new stop at 50000 is in place, but old stops may still be open: 47000 (a)"
+                "new stop at 50000 is in place, but old stops may still be open. Stops listed now: 47000 (a), 50000 (new)"
             ),
             "{message}"
         );
@@ -705,6 +705,48 @@ async fn finished_stops_and_an_open_entrys_own_stop_are_left_alone() {
         assert_eq!(run.venue.sent(), ["place stop 50000"]);
     })
     .await;
+}
+
+#[test]
+fn an_attached_leg_is_told_apart_by_the_auto_stop_rule() {
+    use safe_cex_enforced_risk::{attached_legs::attached_leg_entry, port::order_of};
+    let mut entry = order("e", OrderSide::Buy, 45_000., 2.);
+    entry.kind = OrderType::Limit;
+    let mut leg = stop("leg", 44_000., 2.);
+    leg.parent_id = Some("e".into());
+    leg.reduce_only = false;
+    type Change = fn(&mut Order, &mut Order);
+    let cases: [(bool, Change); 11] = [
+        (true, |_, _| {}),
+        (true, |leg, _| leg.kind = OrderType::TakeProfit),
+        (true, |_, entry| entry.parent_id = Some("e".into())),
+        (false, |leg, _| leg.kind = OrderType::TrailingStopLoss),
+        (false, |leg, _| leg.parent_id = None),
+        (false, |leg, _| leg.parent_id = Some("leg".into())),
+        (false, |leg, _| leg.reduce_only = true),
+        (false, |leg, _| leg.close = Some(true)),
+        (false, |leg, _| leg.amount = 1.),
+        (false, |leg, _| leg.symbol = "ETHUSDT".into()),
+        (false, |leg, entry| {
+            entry.side = leg.side;
+            entry.parent_id = Some("other".into());
+        }),
+    ];
+    for (index, (expected, change)) in cases.into_iter().enumerate() {
+        let (mut leg, mut entry) = (leg.clone(), entry.clone());
+        change(&mut leg, &mut entry);
+        let rows = [Rc::new(order_of(&leg)), Rc::new(order_of(&entry))];
+        assert_eq!(
+            attached_leg_entry(&rows[0], &rows).is_some(),
+            expected,
+            "case {index}"
+        );
+        assert_eq!(
+            safe_cex_exec::is_leg_of(&leg, &entry),
+            expected,
+            "case {index}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

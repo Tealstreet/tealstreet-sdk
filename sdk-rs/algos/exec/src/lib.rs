@@ -16,6 +16,8 @@ pub mod native;
 mod order_tools;
 mod placement;
 mod protection;
+#[doc(hidden)]
+pub use protection::is_leg_of;
 mod swarm;
 mod waits;
 
