@@ -110,11 +110,11 @@ export class RecordCommand extends BaseCommand {
     const dataType = (this.getOption(ctx, 'type', 't') || 'orderbook') as 'orderbook' | 'trades' | 'funding';
 
     try {
-      const { initDatabase, startRecorder, parseInterval, parseRetention } = await import('../../record');
+      const { initDatabase, startRecorder, parseInterval, parseLevels, parseRetention } = await import('../../record');
 
       const intervalMs = parseInterval(intervalStr);
       const retentionDays = parseRetention(retentionStr);
-      const levels = parseInt(levelsStr, 10);
+      const levels = parseLevels(levelsStr);
 
       initDatabase();
 

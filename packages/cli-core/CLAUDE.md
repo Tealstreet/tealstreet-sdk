@@ -367,7 +367,7 @@ double-convert. `BuyCommand.test.ts` now covers both linear ctVal directions.
 (`buy`/`sell`/`close`, sizes and prices left unconverted) or one typed refusal. The
 router Worker's DO runs it at admission (REALTIME_EVENTS_v1 §13.5, TEAL-656), so:
 
-- **Its runtime imports are import-free modules only** (`order/orderTokens.ts`,
+- **Its runtime imports are import-free modules only** (`order/orderNumber.ts`, `order/orderTokens.ts`,
   `commands/parseArgs.ts`, `preprocess/tokenize.ts`), held by
   `orderCommandPurity.test.ts`. Do not import safe-cex, script-api-core or the
   registry there. `orderCommandAllowlist.workerBudget.test.ts` bundles it as the Worker does
@@ -398,6 +398,18 @@ router Worker's DO runs it at admission (REALTIME_EVENTS_v1 §13.5, TEAL-656), s
   only the `$last`/`$bid`/`$ask`/`$mark`/`$index` anchors (read from the ORDER's
   market, since a trigger has no focus), and only `;` chains. `webhook/webhookGuard.ts`
   is a different thing, the CLI REPL's denylist for relayed commands, and stays.
+
+## Typed numbers have one reader (`src/order/orderNumber.ts`, TEAL-1156)
+
+`parseOrderNumber` (also `BaseCommand.parseOrderNumber`) reads the whole text or answers NaN; build a new token
+shape from `ORDER_NUMBER`. **Never `parseFloat`, `parseInt` or `Number` on text a trader typed**: `set @x 87,500`
+then `@x*2` once placed a limit at 174. Only clear grouping is taken (`1,000,000`, `1,234.56`).
+
+- A variable's text goes through `parseSubstitutedNumber`, which also reads the exponent `String(1e-7)` writes.
+- `commaNumberHint` words a refusal as the command bar does. `refusedOrderToken` applies it to every order command
+  before parsing, except to the first argument of `cancel` and `move`, which may be a comma list of numeric ids.
+- `typedNumbers.test.ts` runs every slot of every command with plain, grouped and unreadable numbers. Add a row for
+  a new number slot.
 
 ## Token detection gotcha — `validateSymbols` rejects size-shaped strings
 

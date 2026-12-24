@@ -2,6 +2,7 @@ import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { OrderSide, OrderStatus, OrderType, type Order } from '@tealstreet/safe-cex/src/types';
 import { ID_SUFFIX_RE } from '../../preprocess/parserUtils';
+import { parseSubstitutedNumber } from '../../order/orderNumber';
 import type { ExchangeLike } from '../../types';
 
 const FILTER_KEYWORDS = [
@@ -101,7 +102,7 @@ export class CancelCommand extends TradingBaseCommand {
       if (!exchange.cancelOrders) {
         return this.error('Exchange does not support canceling specific orders');
       }
-      const n = Number(args[2]);
+      const n = parseSubstitutedNumber(args[2]);
       if (!Number.isSafeInteger(n) || n <= 0) {
         return this.error(`Usage: cancel ${head} <n> [SYMBOL]`);
       }
@@ -143,9 +144,9 @@ export class CancelCommand extends TradingBaseCommand {
       if (!exchange.cancelOrders) {
         return this.error('Exchange does not support canceling specific orders');
       }
-      const p1 = args[2]?.trim() ? Number(args[2]) : NaN;
+      const p1 = parseSubstitutedNumber(args[2]);
       const toKw = (args[3] ?? '').toLowerCase();
-      const p2 = args[4]?.trim() ? Number(args[4]) : NaN;
+      const p2 = parseSubstitutedNumber(args[4]);
       if (!Number.isFinite(p1) || toKw !== 'to' || !Number.isFinite(p2)) {
         return this.error('Usage: cancel from <p1> to <p2> [SYMBOL]');
       }

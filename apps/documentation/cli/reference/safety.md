@@ -67,6 +67,9 @@ Reduce-only orders are skipped — closing a position cannot blow it up.
 | `unfatfinger <symbol>`  | Remove for one symbol      |
 | `unfatfinger all`       | Remove every limit         |
 
+The limit is read in full or refused, like every [number you type](./sizing-and-prices.md#numbers):
+`fatfinger 87,500` is refused and the old limit stays.
+
 Persisted to `~/.tealstreet/fatfingers.json`. Source: `FatfingerCommand.ts`,
 `TradingBaseCommand.ts:enforceFatfinger`.
 

@@ -4,6 +4,7 @@ import { ID_SUFFIX_RE, peelParenBlock, whitespaceTokenize } from './parserUtils'
 import { evaluateLiveVarSource } from './reactiveVars';
 import { resolveTrackedVar } from './trackedVars';
 import type { PreprocessContext, PreprocessStore } from './types';
+import { commaNumberHint, parseOrderNumber, parseSubstitutedNumber } from '../order/orderNumber';
 
 /**
  * Evaluatable condition tokens shared by `wait` (poll until true) and
@@ -110,10 +111,11 @@ function resolveAtNameForCondition(
   }
   const staticVal = cctx.store.getVar(name);
   if (staticVal !== undefined) {
-    const n = parseFloat(staticVal);
+    const n = parseSubstitutedNumber(staticVal);
     if (!Number.isFinite(n)) {
+      const hint = commaNumberHint(staticVal);
       throw new Error(
-        `condition: @${name}='${staticVal}' is not numeric`,
+        `condition: @${name}='${staticVal}' is not numeric${hint ? `. ${hint}` : ''}`,
       );
     }
     return n;
@@ -139,12 +141,8 @@ type RhsTarget =
 
 function parseRhsTarget(arg: string): RhsTarget | null {
   if (!arg) return null;
-  // Numeric literal — accept signed decimals only. parseFloat is
-  // permissive ('123abc' → 123) so we gate it on a strict regex
-  // first to keep accidental @-refs from sneaking through.
-  if (/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(arg)) {
-    return { kind: 'literal', value: parseFloat(arg) };
-  }
+  const literal = parseOrderNumber(arg);
+  if (!Number.isNaN(literal)) return { kind: 'literal', value: literal };
   const m = arg.match(/^@([a-zA-Z][\w]*)$/);
   if (m) return { kind: 'var', name: m[1] };
   return null;

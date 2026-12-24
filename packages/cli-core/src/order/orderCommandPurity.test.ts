@@ -9,6 +9,7 @@ const ENTRY = resolve(__dirname, 'orderCommandAllowlist.ts');
 const ALLOWED = [
   'commands/parseArgs.ts',
   'order/orderCommandAllowlist.ts',
+  'order/orderNumber.ts',
   'order/orderTokens.ts',
   'preprocess/tokenize.ts',
 ];

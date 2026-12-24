@@ -109,6 +109,7 @@ import { createStandalonePlatformAdapter } from './platform-adapter';
 import { logger, originalConsoleLog, setConsoleTap, setPromptController } from './logger';
 import type { ExchangeLike, TwapTaskParams } from '../../../packages/cli-core/src/types';
 import { formatBaseSize } from '../../../packages/cli-core/src/utils/formatBaseSize';
+import { parseOrderNumber } from '../../../packages/cli-core/src/order/orderNumber';
 import { login, logout, showAuthStatus, isLoggedIn, tokenNeedsRefresh, getTokenExpiryDays } from './auth';
 import { getCurrentVersion, performUpdate, forceCheckForUpdates } from './updater';
 import { ExchangeManager } from './exchange-manager';
@@ -1258,8 +1259,10 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     } else if (sub === '' || sub === 'status') {
       adapter.printInfo(`Audit log: ${isAuditEnabled() ? 'ON' : 'OFF'} (${getAuditLogPath()})`);
     } else if (sub === 'tail' || sub.startsWith('tail ')) {
-      const n = parseInt(sub.slice('tail'.length).trim(), 10);
-      const entries = readAuditTail(Number.isFinite(n) && n > 0 ? n : 20);
+      const typed = sub.slice('tail'.length).trim();
+      const n = typed ? parseOrderNumber(typed) : 20;
+      if (!Number.isSafeInteger(n)) throw stepFailure(`audit tail: "${typed}" is not a whole number`);
+      const entries = readAuditTail(n > 0 ? n : 20);
       if (entries.length === 0) {
         adapter.printInfo('Audit log is empty');
       } else {
@@ -1363,7 +1366,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
       const labelStr = name ? ` ${name}` : text ? ` "${text}"` : '';
       adapter.printSuccess(`Added '${type}${labelStr}'${group ? ' [right]' : ''}`);
     } else if (subLower.startsWith('remove ')) {
-      const idx = parseInt(sub.slice('remove '.length).trim(), 10);
+      const idx = parseOrderNumber(sub.slice('remove '.length).trim());
       const segs = segsOrDefault();
       if (!Number.isInteger(idx) || idx < 0 || idx >= segs.length) {
         throw stepFailure(`Invalid index. Use 'footer list' to see indices (0..${segs.length - 1}).`);

@@ -3,6 +3,7 @@ import { CommandCategory, type CommandContext, type CommandResult } from '../Com
 import { releaseUnsentCliOrders } from '../../order/enforcedRisk/gate';
 import { prepareCliOrders } from '../../order/prepareCliOrder';
 import { isOptionMarket, optionRefusal } from '../../order/optionMarket';
+import { ORDER_NUMBER } from '../../order/orderNumber';
 import { OrderSide, OrderTimeInForce, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { subtract } from '@tealstreet/safe-cex/src/utils/safe-math';
 
@@ -49,8 +50,8 @@ export class ScaleCommand extends TradingBaseCommand {
    * optional symbol scope.
    */
   private parseCommand(input: string): ParsedScaleCommand | string {
-    const sizeRe = String.raw`(?:\$\d+(?:\.\d+)?|\d+(?:\.\d+)?\$|\d+(?:\.\d+)?%(?:bal|pos)?)`;
-    const priceRe = String.raw`(?:[-+]?[\d.]+%?|\d+%?)`;
+    const sizeRe = String.raw`(?:\$${ORDER_NUMBER}|${ORDER_NUMBER}\$|${ORDER_NUMBER}%(?:bal|pos)?)`;
+    const priceRe = `(?:[-+]?${ORDER_NUMBER}%?)`;
     const core = new RegExp(String.raw`^scale (?:buy|sell) ${sizeRe} into \d+ from ${priceRe} to ${priceRe}( .*)?$`);
     const match = core.exec(input);
     if (!match) {
@@ -147,7 +148,7 @@ export class ScaleCommand extends TradingBaseCommand {
     }
 
     const orderSide = args[1] === 'buy' ? OrderSide.Buy : OrderSide.Sell;
-    const ordersCount = parseInt(args[4], 10);
+    const ordersCount = this.parseOrderNumber(args[4]);
 
     const currentPrice = exchange.store?.tickers?.find((ticker) => ticker.symbol === targetSymbol)?.last;
     if (!currentPrice) {
@@ -156,8 +157,8 @@ export class ScaleCommand extends TradingBaseCommand {
 
     const from = this.processPrice(args[6], currentPrice);
     const to = this.processPrice(args[8], currentPrice);
-    const priceUpper = Math.max(parseFloat(from), parseFloat(to));
-    const priceLower = Math.min(parseFloat(to), parseFloat(from));
+    const priceUpper = Math.max(Number(from), Number(to));
+    const priceLower = Math.min(Number(to), Number(from));
     const priceIncrement = subtract(priceUpper, priceLower) / subtract(ordersCount, 1);
 
     // Split the request before lot rounding. Dollar/balance shares convert at
@@ -194,7 +195,7 @@ export class ScaleCommand extends TradingBaseCommand {
       orders.map((order) => ({
         side: order.side,
         symbol: targetSymbol,
-        price: parseFloat(order.price),
+        price: Number(order.price),
         type: OrderType.Limit,
         amount: order.size,
         ...(!allowTaker ? { timeInForce: OrderTimeInForce.PostOnly } : {}),

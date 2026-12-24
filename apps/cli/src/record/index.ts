@@ -47,7 +47,7 @@ export type {
   DatabaseStats,
 } from './types';
 
-export { parseInterval, parseRetention, formatBytes } from './types';
+export { parseInterval, parseLevels, parseRetention, formatBytes } from './types';
 
 // Recorders
 export {

@@ -98,7 +98,7 @@ export class BreakevenCommand extends TradingBaseCommand {
     // WIDENS the stop. `processPrice` gives the same `+N` / `+N%` / absolute
     // grammar the rest of the CLI uses.
     const offsetArg = args.find((arg, index) => index > 0 && this.looksLikePrice(arg));
-    const price = offsetArg ? parseFloat(this.processPrice(offsetArg, base)) : base;
+    const price = offsetArg ? Number(this.processPrice(offsetArg, base)) : base;
     if (!Number.isFinite(price) || price <= 0) {
       return this.error(`Break-even price for ${targetSymbol} is not a usable price (${price}).`);
     }
