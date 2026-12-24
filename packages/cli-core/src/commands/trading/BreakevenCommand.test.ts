@@ -62,7 +62,7 @@ function makeExchange(
       orders,
       positions,
       hasOrdersReadCover: () => true,
-      loaded: { positions: true },
+      loaded: { positions: true, positionsComplete: true },
     },
     // A read that agrees with the store. Tests where the two differ replace it.
     requestOrdersRead: vi.fn(async () => 'read'),
@@ -462,27 +462,45 @@ describe('BreakevenCommand', () => {
       ['a fresh read fails', { read: 'fails' }, false],
       ['a fresh read skipped the symbol', { read: 'skipped' }, false],
       ['a fresh read shows it flat', { read: 'flat' }, true],
-      ['the positions are not loaded and cannot be read', { loaded: false }, false],
-    ])('says the position closed only when that is proven: %s', async (_name, { read, loaded = true }, closed) => {
-      const ex = underwater([order({ id: 'sl' })]);
-      const held = ex.store!.positions;
-      ex.store!.loaded = { positions: loaded } as never;
+      ['the positions are not loaded and cannot be read', { loaded: {} }, false],
+      ['the list is loaded but not proven complete', { loaded: { positions: true, positionsComplete: false } }, false],
+      ['the list is proven complete', { loaded: { positions: true, positionsComplete: true } }, true],
+    ])(
+      'says the position closed only when that is proven: %s',
+      async (_name, { read, loaded = { positions: true } }, closed) => {
+        const ex = underwater([order({ id: 'sl' })]);
+        const held = ex.store!.positions;
+        ex.store!.loaded = loaded as never;
+        vi.mocked(ex.placeOrder!).mockImplementation(async () => {
+          ex.store!.positions = [];
+          return ['new'];
+        });
+        if (read) {
+          ex.capabilities = { freshPositions: true };
+          ex.readPositions = vi.fn(async () => {
+            if (read === 'fails') throw new Error('offline');
+            if (read === 'open') ex.store!.positions = held;
+            return { skipped: read === 'skipped' ? ['BTCUSDT'] : [] };
+          });
+        }
+        const { value, error, success } = await run(ex);
+        expect(success.includes('position has closed')).toBe(closed);
+        if (closed) expect(value?.success).toBe(true);
+        else expect(error).toMatchObject({ outcome: 'unknown' });
+      },
+    );
+
+    it('keeps the old stops, unconfirmed, when the row drops out of an incomplete list', async () => {
+      const ex = makeExchange([pos()], [sized({ id: 'a' })]);
+      ex.store!.loaded = { positions: true, positionsComplete: false } as never;
       vi.mocked(ex.placeOrder!).mockImplementation(async () => {
         ex.store!.positions = [];
         return ['new'];
       });
-      if (read) {
-        ex.capabilities = { freshPositions: true };
-        ex.readPositions = vi.fn(async () => {
-          if (read === 'fails') throw new Error('offline');
-          if (read === 'open') ex.store!.positions = held;
-          return { skipped: read === 'skipped' ? ['BTCUSDT'] : [] };
-        });
-      }
-      const { value, error, success } = await run(ex);
-      expect(success.includes('position has closed')).toBe(closed);
-      if (closed) expect(value?.success).toBe(true);
-      else expect(error).toMatchObject({ outcome: 'unknown' });
+      const { error, success } = await run(ex);
+      expect(success).toBe('');
+      expect(error).toMatchObject({ outcome: 'unknown', message: expect.stringContaining('47000 (a)') });
+      expect(ex.cancelOrders).not.toHaveBeenCalled();
     });
 
     it.each([
