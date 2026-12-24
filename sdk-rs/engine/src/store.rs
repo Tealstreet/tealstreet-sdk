@@ -871,6 +871,16 @@ impl Store {
         self.orders.iter().find(|order| order.id == id)
     }
 
+    /// The one open row carrying this client ID. A venue need not keep client IDs
+    /// unique, so two rows sharing it name neither.
+    pub fn order_by_client_id(&self, client_id: &str) -> Option<&Order> {
+        let mut rows = self
+            .orders
+            .iter()
+            .filter(|order| order.client_order_id.as_deref() == Some(client_id));
+        rows.next().filter(|_| rows.next().is_none())
+    }
+
     /// Last open row: the latest 64 confirmed losses or pending reset candidates for at
     /// most a day, else an active UI cancel's pinned row. A later native row or explicit
     /// removal supersedes any copy.

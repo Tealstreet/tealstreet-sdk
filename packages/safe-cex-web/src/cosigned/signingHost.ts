@@ -140,6 +140,15 @@ export function forgetSigningAccount(accountName: string): void {
   signingExchanges.delete(accountName);
 }
 
+/** Keep a removed account's signer, now under `instanceId`: the same name may be added again. */
+export function keepSignerForStop(accountName: string, instanceId: string): void {
+  const exchange = signingExchanges.get(accountName);
+  const options = signingOptions.get(accountName);
+  forgetSigningAccount(accountName);
+  if (exchange) signingExchanges.set(instanceId, exchange);
+  if (options) signingOptions.set(instanceId, options);
+}
+
 /**
  * Build (if needed) and cache the account's signing exchange, reporting whether
  * this host can sign for it.
