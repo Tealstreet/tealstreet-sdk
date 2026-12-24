@@ -963,10 +963,12 @@ fn backs_off_first_stop_refusals_capped_at_three_minutes() {
         10_000.0, 20_000.0, 40_000.0, 80_000.0, 160_000.0, 180_000.0, 180_000.0,
     ] {
         let count = world.placed().len();
+        assert_eq!(world.recheck(), Some(delay));
         world.now = attempt + delay - 1.0;
         world.pass();
         assert_eq!(world.placed().len(), count);
-        assert_eq!(world.recheck(), Some(delay));
+        // the pass that waits asks for the look its wait ends with (TEAL-1086)
+        assert_eq!(world.recheck(), Some(1.0));
         world.now = attempt + delay;
         world.pass();
         assert_eq!(world.placed().len(), count + 1);
@@ -3520,6 +3522,119 @@ fn a_refused_entry_stop_move_waits_for_the_sides_own_stop() {
         assert!(world.warnings()[0].text.contains("entry stop refused"));
         assert_eq!(retries(&mut world), vec![2_000.0]);
     }
+}
+
+const PART_FILLED: &str =
+    "you cannot modify TakeProfitX and StopLossX as this order in PartiallyFilled status";
+
+/// A Bybit long whose resting entry is part-filled: the venue refuses the entry's stop with `refusal`.
+fn part_filled_entry(refusal: impl Fn() -> SendResult + 'static) -> World {
+    let mut world = World::new();
+    world.venue = Box::new(move |action, orders| match action {
+        Action::Amend { order, .. } if order.id == "e1__stop_loss" => refusal(),
+        other => ok_venue(other, orders),
+    });
+    let [entry, leg] = entry_with_stop("bybit", OrderStatus::Open, 57_000.0);
+    let entry = Order {
+        filled: 0.01,
+        ..entry
+    };
+    world.set_orders(vec![entry, leg, stop("own", 57_000.0)]);
+    world
+}
+
+fn moves_of(world: &World, id: &str) -> usize {
+    world.amends().iter().filter(|(of, ..)| of == id).count()
+}
+
+// TS: "Bybit's part-filled entry refuses its stop's move (TEAL-1086)"
+#[test]
+fn a_part_filled_entrys_stop_is_sent_again_only_once_the_entry_changes() {
+    let mut world = part_filled_entry(|| fail(PART_FILLED));
+    for _ in 0..3 {
+        world.pass();
+        world.advance(2_000.0);
+    }
+    assert_eq!(moves_of(&world, "e1__stop_loss"), 1);
+    // the side's own stop is still moved, its retry still runs and the refusal stays said
+    assert_eq!(moves_of(&world, "own"), 3);
+    assert!(
+        world
+            .warnings()
+            .iter()
+            .all(|w| w.text.contains(PART_FILLED))
+    );
+    assert_eq!(retries(&mut world).len(), 3);
+    let changes: [fn(&mut Order); 2] = [
+        |entry| entry.filled = 0.03,
+        |entry| entry.status = OrderStatus::Canceling,
+    ];
+    for (changed, change) in changes.into_iter().enumerate() {
+        change(Rc::make_mut(&mut world.orders[0]));
+        let before = moves_of(&world, "e1__stop_loss");
+        world.pass();
+        world.pass();
+        assert_eq!(
+            moves_of(&world, "e1__stop_loss") - before,
+            1,
+            "change {changed}"
+        );
+    }
+}
+
+// TS: "keeps retrying a refusal that can clear by itself"; an unknown answer proves no refusal either
+#[test]
+fn another_refusal_of_an_entrys_stop_is_sent_again() {
+    let unknown = || SendResult::Failed {
+        message: PART_FILLED.into(),
+        may_have_taken_effect: true,
+        fields: FailureFields::default(),
+    };
+    let limited = || fail("Too many visits. Exceeded the API Rate Limit.");
+    for mut world in [part_filled_entry(limited), part_filled_entry(unknown)] {
+        world.pass();
+        world.pass();
+        assert_eq!(moves_of(&world, "e1__stop_loss"), 2);
+    }
+}
+
+#[test]
+fn knows_the_part_filled_refusal_however_it_is_spaced() {
+    for said in [
+        PART_FILLED,
+        "order is Partially Filled",
+        "PARTIALLY  FILLED",
+    ] {
+        assert!(says_part_filled(said), "{said}");
+    }
+    for said in ["partially closed, then filled", "filled", ""] {
+        assert!(!says_part_filled(said), "{said}");
+    }
+}
+
+// TS: "sends a lost replacement again, with no frame, when another wait $hold". The side has one recheck, so the
+// pass a nearer wait ends must ask again for the 10 s wait it returns on.
+#[test]
+fn a_pass_asks_again_for_every_wait_it_returns_on() {
+    let mut world = World::new();
+    world.exchange = "hyperliquid".into();
+    world.set_orders(vec![sized("a", 1.0, 57_000.0)]);
+    world.venue = Box::new(|_, _| SendResult::Failed {
+        message: "timed out".into(),
+        may_have_taken_effect: true,
+        fields: FailureFields::default(),
+    });
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    world.clear();
+    world.advance(4_000.0);
+    world.pass();
+    assert!(world.sent.is_empty());
+    let asked = world.events.iter().filter_map(|event| match event {
+        Event::RecheckAfter { delay_ms, .. } => Some(*delay_ms),
+        _ => None,
+    });
+    assert_eq!(asked.fold(f64::INFINITY, f64::min), 6_000.0);
 }
 
 // the side's own failure is the one said; an account that changed says nothing
