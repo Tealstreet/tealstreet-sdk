@@ -422,6 +422,16 @@ impl OrderRow<'_> {
             ),
         };
         let mut orders = vec![primary];
+        // The hedge leg the row names, its bracket legs' too (TEAL-487): hedged rows read
+        // `reduceOnly` false. One-way rows name `Merged`.
+        let leg = match self.pos_side.as_ref() {
+            "Long" => Some(PositionSide::Long),
+            "Short" => Some(PositionSide::Short),
+            _ => None,
+        };
+        if leg.is_some() {
+            orders[0].extra.get_or_insert_default().position_side = leg;
+        }
         for (suffix, kind, price, source) in [
             (
                 "stop_loss",
