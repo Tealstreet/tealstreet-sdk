@@ -29,9 +29,10 @@ fn body(r: &HttpRequest) -> serde_json::Value {
     serde_json::from_str(r.body.as_deref().unwrap()).unwrap()
 }
 
-/// Cancels the TP leg, acks the cancel, and returns the follow-up writes and actions.
+/// Cancels a sized order's TP leg, acks it, and returns the follow-up writes and actions.
 fn cancel_tp_leg() -> (TestEngine, Vec<HttpRequest>, Vec<Action>) {
-    let (mut e, _) = startup();
+    let (mut e, socket) = startup();
+    event(&mut e, socket, TPSL_SIZED);
     prepared_now(&mut e);
     e.handle(
         1.0,
@@ -75,6 +76,48 @@ fn cancelling_one_leg_of_a_position_tpsl_replaces_the_other() {
     assert!(p.get("tpPrice").is_none_or(|v| v.is_null()), "{p}");
     reply(&mut e, place.id, r#"{"code":0,"data":{"orderId":"kept"}}"#);
     assert!(matches!(outcome(&prepared_now(&mut e), 1), Some(Ok(_))));
+}
+
+/// Nothing has proven this two-leg order whole, and putting its stop back as either kind could
+/// change it, so a lone unproven order keeps both legs. Its first edit's push settles the kind.
+#[test]
+fn one_leg_of_an_unproven_tpsl_is_not_cancelled_until_its_kind_is_known() {
+    let cancel = |e: &mut TestEngine, command| {
+        e.handle(
+            101.0,
+            Event::Command(Command::CancelOrders {
+                command,
+                ids: vec!["protect__position-1__tp".into()],
+            }),
+        );
+        prepared_now(e)
+    };
+    let (mut e, socket) = startup();
+    prepared_now(&mut e);
+    let actions = cancel(&mut e, 1);
+    assert!(writes(&actions).is_empty(), "{:?}", writes(&actions));
+    let error = outcome(&actions, 1).unwrap().unwrap_err();
+    assert!(error.contains("covers the whole position"), "{error}");
+    for leg in ["tp", "sl"] {
+        let row = e.store().order(&format!("protect__position-1__{leg}"));
+        assert_eq!(row.unwrap().status, OrderStatus::Open);
+    }
+    event(
+        &mut e,
+        socket,
+        &TPSL_SIZED.replace(r#""type":"TPSL""#, r#""type":"POSITION_TPSL""#),
+    );
+    prepared_now(&mut e);
+    let sent = writes(&cancel(&mut e, 2));
+    assert!(sent[0].url.ends_with("/tpsl/cancel_order"));
+    reply(
+        &mut e,
+        sent[0].id,
+        r#"{"code":0,"data":{"successList":[{"orderId":"protect"}],"failureList":[]}}"#,
+    );
+    let place = &writes(&prepared_now(&mut e))[0];
+    assert!(place.url.ends_with("/tpsl/position/place_order"));
+    assert_eq!(body(place)["slPrice"], "100000");
 }
 
 #[test]

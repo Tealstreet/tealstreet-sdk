@@ -49,9 +49,15 @@ export interface ExchangeLike {
   readonly bitgetAccountMode?: 'classic' | 'uta';
   /** Synchronize native private state before making a store-based decision. */
   syncAccountState?: () => void;
+  /** Ask the exchange for these symbols' open orders; `store.hasOrdersReadCover` tells when the answer is in. */
+  requestOrdersRead?: (symbols?: string[]) => Promise<string>;
+  /** A positions read issued by this call, in the store when it resolves; only with `capabilities.freshPositions`. */
+  readPositions?: () => Promise<{ skipped: string[] }>;
+  capabilities?: { freshPositions?: boolean };
   store?: {
     markets?: Market[];
     orders?: Order[];
+    hasOrdersReadCover?: (symbol: string, token: string) => boolean;
     positions?: Position[];
     tickers?: Ticker[];
     balance?: Balance;
@@ -84,11 +90,12 @@ export interface ExchangeLike {
   // Order management methods (optional, for trading commands)
   isDisposed?: boolean;
   stopAcceptingNewOrders?: () => void | Promise<void>;
-  /** The amount step and smallest order the venue takes now, in order units. */
+  /** The amount step and smallest order the venue takes now, in order units; `contracts` when
+   * those units are contracts rather than coin. */
   sliceMinimum?: (
     symbol: string,
     order?: { market?: boolean; reduceOnly?: boolean; slices?: number },
-  ) => { step: number; minimum: number } | undefined;
+  ) => { step: number; minimum: number; contracts: boolean } | undefined;
   placeOrder?: (opts: PlaceOrderOpts) => Promise<string[]>;
   placeOrders?: (opts: PlaceOrderOpts[]) => Promise<string[]>;
   updateOrder?: (opts: UpdateOrderOpts) => Promise<string[]>;

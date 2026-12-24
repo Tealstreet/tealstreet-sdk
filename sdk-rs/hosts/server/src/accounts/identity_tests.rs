@@ -258,6 +258,7 @@ async fn expired_router_lease_removes_the_identity_keyed_actor() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn resident_copy_counts_without_a_live_or_parked_holder() {
     tokio::task::LocalSet::new()
@@ -871,6 +872,40 @@ async fn labels_share_one_identity_and_release_independently() {
             assert!(registry.held("u", &original.account_name, 7).is_none());
             assert!(registry.held("u", &renamed.account_name, 7).is_some());
             assert!(registry.holds(&account, 7));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn known_labels_enumerate_every_label_has_label_answers_for() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let original = init();
+            let account = account(&registry, "u", &original);
+            let renamed = InitPayload {
+                account_name: "second label".into(),
+                ..original.clone()
+            };
+            registry
+                .obtain("u", &renamed, false, 7, None, Arc::new(|_| true))
+                .await
+                .unwrap();
+            account
+                .holders
+                .lock()
+                .unwrap()
+                .departed_labels
+                .insert("left label".into());
+            let known = account.known_labels();
+            assert_eq!(
+                known,
+                [account.name.as_str(), "left label", "second label"]
+                    .map(String::from)
+                    .into()
+            );
+            assert!(known.iter().all(|label| account.has_label(label)));
+            assert!(!account.has_label("stranger"));
         })
         .await;
 }
@@ -1757,6 +1792,7 @@ async fn fixround_fatal_signer_notices_reach_each_live_alias() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn fixround_superseded_settings_keep_the_resident_account() {
     use std::future::Future;

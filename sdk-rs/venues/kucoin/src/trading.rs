@@ -632,6 +632,9 @@ impl Kucoin {
             kind: OrderIdentityKind::ClientOrderId,
             identity: payload.client_oid.clone(),
         };
+        if reduce && !limit && !is_stop {
+            self.account_market_close_sent(&payload.client_oid);
+        }
         let mut step = post(
             if has_attached {
                 "/api/v1/st-orders"
@@ -756,6 +759,7 @@ impl Kucoin {
             client_order_id: None,
             close: parent.close,
             attached_stop_scope: None,
+            replaces_order_id: None,
         };
         preflight_native(std::slice::from_ref(&opts), stop_limit)?;
         Ok((parent.clone(), opts))

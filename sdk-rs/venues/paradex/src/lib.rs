@@ -193,6 +193,9 @@ impl Venue for Paradex {
             // `prepare` sends the REDUCE_ONLY flag, children included; reduce-only orders larger than
             // the position are cancelled (docs.paradex.trade order-instructions, TEAL-486).
             enforces_reduce_only: true,
+            // An order names no parent or group (api.prod.paradex.trade/swagger/doc.json `OrderRequest`)
+            // and a flat account's leg closes `REDUCE_ONLY_WILL_INCREASE` (live, TEAL-1181).
+            refuses_resting_entry_legs: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

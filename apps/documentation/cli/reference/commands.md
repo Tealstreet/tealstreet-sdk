@@ -34,6 +34,7 @@ optional reduce-only / post-only / bracket stop-loss and take-profit.
 | `buy $100 at +100` / `at 1%` | Limit at relative / percent offset        |
 | `buy $100 at 50000 reduce`   | Reduce-only limit                         |
 | `buy $100 at 50000 po`       | Post-only limit                           |
+| `buy $100 SYMBOL at 50000`   | Limit on a named market (the symbol may also follow the price) |
 | `buy $100 best`              | Limit at best bid (buy) / best ask (sell) |
 | `buy $100 stop 49500`        | Bracketed entry with attached stop loss   |
 | `buy $100 at 50000 stop 49500 tp 51000` | Entry with both attached brackets |
@@ -63,6 +64,12 @@ for a long, below the mark for a short.
 position they close, so the command is refused before anything is sent ("A
 stop-loss or take-profit can't be attached to a reduce-only order. Place it as
 its own order."). Place the stop separately with the `stop` command.
+
+On Paradex, a limit order that may rest cannot carry `stop` or `tp`: the exchange
+has no way to tie them to an order that has not filled, so the entry would fill
+without its stop. The whole command is refused before anything is sent, `best`
+and `po` orders included. Place the stop once the entry fills, or use a market
+order, which can still carry both.
 
 **`at` is required for a limit order.** `buy 100$ 50000` is not a limit — there
 is nothing for the price to attach to, so it would be a market order with a
@@ -135,20 +142,52 @@ little in. On a SHORT the profitable side is DOWN, so the same buffer is
 `be $entry -3%`; `be +3%` there widens the stop instead of tightening it. A bare
 `be -3%` is [refused for now](./sizing-and-prices.md#negative-offsets).
 
-**It cancels stop losses only — your take-profits are left alone.** Writing this
+**It replaces stop losses only — your take-profits are left alone.** Writing this
 by hand as `cancel stops; stop $entry` does not do the same thing: `cancel
 stops` means "everything that is not a limit or a market", which includes every
-rung of a TP ladder.
+rung of a TP ladder. It also leaves you without a stop if the new one is refused.
 
-**If cancelling an old stop fails, `be` still tries to place the new one.** It then
-reports an error that says whether the new stop was placed and which old stops
-are still listed as open, so check those before running it again.
+**On accounts the CLI trades itself, `be` never cancels your old stop first.** The rest of
+this section describes those accounts. On accounts our servers run (Hosted), `be` still
+cancels the old stop first, so you can be left without a stop if the new one is refused or
+if you are underwater. Check your stop after `be` there.
 
-**If you are underwater, `be` warns you.** Break-even on a losing position sits
-on the far side of the market, so the order becomes a reduce-only take-profit
-rather than a stop — and the stop it replaced has already been cancelled. The
-command says so plainly when that happens; it does not report "Stop moved" and
-leave you to find out.
+A stop that covers the whole position is edited. `be` places the new stop first and then
+removes the old ones when:
+
+- you only have smaller stops;
+- your stop has a limit price; or
+- you trade on BingX, where an edit can lose the stop, or on Derive, which can't edit one.
+
+On Derive the stop covers the size you hold now. If you add to the position, run `be` again.
+If the position closes while `be` runs there, `be` can't confirm that and exits 1.
+
+It removes them only once the exchange's own open orders show the new stop, and only
+then says "Stop moved". `be` exits 1, and names the stops it knows of, when:
+
+- **The new stop is refused.** Your old stop stays.
+- **An edit fails halfway.** Many exchanges edit a stop by cancelling and placing it
+  again. If the old stop can't be put back, `be` says it may be gone. Check your
+  position right away.
+- **The new stop isn't confirmed within about 10 seconds.** Your old stops stay, so you may
+  have both the old and new stop open. `be` counts only a stop it can tell is its own,
+  not a similar one attached to an entry that hasn't filled.
+- **The CLI can't confirm it at all.** On Bitunix, KuCoin, MEXC and WOO, `be` can't prove
+  the new stop is listed, so it keeps your old stops. Check, then cancel them. With no old
+  stops to remove, it exits 0 and says "New stop accepted" instead of "Stop moved".
+
+OKX, Binance and Bitunix hold one whole-position stop. If yours has a limit price, they
+may refuse `be` every time. Replace it with a market stop by hand.
+
+A stop attached to an entry order that hasn't filled is left alone.
+
+**If you are underwater, `be` keeps your stop and adds a take profit.** Break-even on
+a losing position sits on the far side of the market, where an order can only be a
+take profit. `be` places that, leaves your stop where it is, and says which price it
+is at, or that you have no stop loss.
+
+Right after an entry, break-even is almost the market price, so many exchanges
+refuse the order. Run `be` again once the price has moved.
 
 **Fees are not included**, because a live position does not carry them — so
 this is break-even on price, and the round trip still costs you the taker fee.
@@ -755,6 +794,13 @@ used by web. Exchange-specific fields include `--passphrase`,
 `--grvt-signer-address`, `--grvt-trading-account-id`, `--vault`,
 `--tealstreet-tunnel`, and `--tealstreet-ws-route`.
 
+`tealstreet account demo` adds Tealstreet's built-in demo account, which trades
+demo money at live Bybit prices. It needs `tealstreet login` first and no
+exchange key. The account gets the same name as in the web app, with a number
+added if another of your accounts already uses it. Each login has one demo account, so running it again only refreshes the
+saved key. `--default` also makes it the default account. Orders, `close`,
+`chase` and the rest work on it as on any other account.
+
 `tealstreet account list` shows the first and last four characters of each
 API key. Paradex and Polymarket store a private key there, so for them it shows
 the account's public address when it has one, and `******` otherwise — never
@@ -952,7 +998,7 @@ REPL. With a subcommand, it runs one-shot.
 | `exec <command…>`                                                                     | —                     | One-shot. `-a <account>`, `-s <symbol>` for context scoping                          |
 | `buy` / `sell` / `close` / `cancel` / `scale` / `chase` / `nuke` / `balance` / `stop` | —                     | Shorthand wrappers around `exec <verb> …`. All accept `-a` / `-s`                    |
 | `login` / `logout` / `auth`                                                           | `whoami` (for `auth`) | Sign in through the browser, sign out, show who is signed in                         |
-| `account` (group)                                                                     | `accounts`            | `list` / `add` / `remove` / `default` / `symbol` / `exchanges` / `import` / `export` |
+| `account` (group)                                                                     | `accounts`            | `list` / `add` / `demo` / `remove` / `default` / `symbol` / `exchanges` / `import` / `export` |
 | `cross-trade` (group)                                                                 | `crosstrade`          | Manage and run the cross-trade engine (configs at `~/.tealstreet/cross-trade.json`)  |
 | `tasks list` / `tasks clear`                                                          | —                     | Persisted tasks from `~/.tealstreet/tasks.json` _(see warning below)_                |
 | `record` (group)                                                                      | —                     | `start` / `stop` / `list` / `stats`                                                  |
@@ -963,6 +1009,13 @@ REPL. With a subcommand, it runs one-shot.
 > **`tealstreet tasks` is different from REPL `tasks`.** Top-level reads
 > persisted task records from `~/.tealstreet/tasks.json`. REPL `tasks` lists
 > live chasers + TWAPs from memory. Don't conflate them.
+
+One-shot commands that need a price wait up to 10 seconds for the first one, so
+an order right after connecting can be sized. These are `buy`, `sell`, `scale`,
+`swarm`, `stop`, `trail`, `be`, `max`, `chase buy|sell`, new `twap`s, and any
+chain that uses a price such as `$last`. If no price arrives, a warning names
+the market and the command runs anyway. Other commands, such as `nuke`,
+`cancel`, `close` and `balance`, never wait.
 
 One-shot `exec` commands that start TWAPs keep the process alive until those
 TWAPs finish, then disconnect the exchange session.

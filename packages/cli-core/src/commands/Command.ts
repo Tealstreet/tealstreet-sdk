@@ -2,6 +2,7 @@ import type { CLIPlatformAdapter, ExchangeLike, TaskAction } from '../types';
 import { CommandType, CommandAvailability, ExecutionMode } from '../types';
 import type { PromptConfig } from '../utils/PromptFormatter';
 import type { PreprocessStore } from '../preprocess/types';
+import type { SerializedCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
 
 // Re-export TaskAction for convenience
 export type { TaskAction };
@@ -71,6 +72,8 @@ export interface CommandResult {
   message?: string;
   /** Error message (if failed) */
   error?: string;
+  /** What is known about the orders behind a failure, or behind a partial success. */
+  errorDetails?: SerializedCommandError;
   /** Whether to update session state */
   updateSession?: {
     symbol?: string;
