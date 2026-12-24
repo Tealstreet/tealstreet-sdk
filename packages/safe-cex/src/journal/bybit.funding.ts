@@ -1,4 +1,5 @@
 import type { IncomeRecord } from '../types';
+import type { BybitClosedRow } from './bybit.evidence';
 import type { BybitLifecycle } from './bybit.lifecycles';
 import type { BybitLifecycleContext } from './bybit.position-adapter';
 
@@ -32,13 +33,13 @@ export const bybitFinancialContext = (
     } else cashFlow.set(id, amount);
   }
 
-  return (lifecycle: BybitLifecycle, rows: readonly Record<string, unknown>[]): BybitLifecycleContext | undefined => {
+  return (lifecycle: BybitLifecycle, rows?: readonly BybitClosedRow[]): BybitLifecycleContext | undefined => {
     const interval = lifecycle.interval;
     if (
       !interval.complete ||
       interval.closedAt === undefined ||
       lifecycle.closingExecutionIds.length === 0 ||
-      rows.length === 0
+      rows?.length === 0
     )
       return undefined;
     const asset = resolveSettleCurrency(interval.symbol);
@@ -64,8 +65,8 @@ export const bybitFinancialContext = (
       funding = funding.plus(amount);
     }
     let net = new BigNumber(0);
-    let fees = new BigNumber(0);
-    for (const row of rows) {
+    let fees = new BigNumber(rows ? 0 : interval.fees);
+    for (const row of rows ?? []) {
       const pnl = parseBybitDecimal(row.closedPnl);
       const openFee = parseBybitDecimal(row.openFee);
       const closeFee = parseBybitDecimal(row.closeFee);
@@ -76,8 +77,8 @@ export const bybitFinancialContext = (
     // Independent native cash flow excludes fees and funding. Bound rounding
     // reconciliation at 1e-8 per input term; publish the native gross value.
     // Unattributed leg funding stays inside native net, so that leg cannot reconcile.
-    const tolerance = new BigNumber('0.00000001').times(rows.length + lifecycle.closingExecutionIds.length + 1);
-    if (fundingAttributed && net.plus(fees).minus(funding).minus(gross).abs().gt(tolerance)) return undefined;
+    const tolerance = new BigNumber('0.00000001').times((rows?.length ?? 0) + lifecycle.closingExecutionIds.length + 1);
+    if (rows && fundingAttributed && net.plus(fees).minus(funding).minus(gross).abs().gt(tolerance)) return undefined;
     const result: BybitLifecycleContext = {
       openedAt: interval.openedAt,
       realizedPnl: gross.toNumber(),

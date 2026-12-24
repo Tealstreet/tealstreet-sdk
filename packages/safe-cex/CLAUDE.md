@@ -1312,35 +1312,42 @@ a saturated lookback. Other venues retain their existing read shape and limits.
 
 ## Rust incomplete history
 
-Canonical Bybit closed-position records group native closing orders only when the fills
-and order-leg join prove one lifecycle and its full closed volume. The reader
-joins transaction-log `positionAfter` and `executionQuantity` by execution ID
-to establish the initial signed size independently; a window that starts during an older position must
-not assume it started flat. Missing or contradictory anchors keep it incomplete.
-The generic fill fold's original ordering remains the default; Bybit supplies
-the source order established from native post-trade sizes for equal-time fills.
-The engine's `positionHistory: 'bybitLifecycles'` capability selects this path; variants
-and older engines report `'bybit'` and keep the closed-PnL aggregate. Order reads older
-than a day always carry `retentionLimit` for expired unfilled orders; that marker alone
-does not block the join, because a missing filled order leaves its own symbol unresolved.
-The reader uses a bounded 14-day lookback for straddling lifecycles; average
-entry price and time gaps never establish identity. Keys use the `bybit-lifecycle-v2` namespace
-and canonical native opening/closing execution identities, so overlapping
-queries update the same lifecycle. Partial closes of a still-open lifecycle do
-not create closed positions. Missing joins, incomplete source reads, missing
-close events, and ambiguous opposing fills at the same native timestamp leave
-the history incomplete rather than inventing groups. Raw closing events remain
-available through `fetchClosedPositions`. Previously stored heuristic aggregates
-need a controlled replay before they can be combined with the new projection;
-the SDK does not delete persisted history or upgrade the venue's grade.
+Canonical Bybit closed positions (`journal/bybit.evidence.ts`, TEAL-1127) join closed-PnL rows,
+order legs, fills and the transaction log's `positionAfter`/`executionQuantity` by native id. Entry
+price and time gaps never establish identity. The engine's `positionHistory: 'bybitLifecycles'`
+selects this path; variants and older engines report `'bybit'` and keep the closed-PnL aggregate.
+
+- **Lookback is adaptive.** Only the window is read, unless a close in it belongs to a position
+  (`positionAfter` shows it was already open) or a resting order that began earlier. Then that symbol
+  is read back one 7-day span at a time until flat, a permanent refusal, or 729 days. Settled whole
+  spans are cached per session (32).
+- **Every reported close is represented.** A proven position is one record, keyed
+  `bybit-lifecycle-v2` plus account, symbol, leg and native opening/closing execution ids. Any other
+  close is one record per closing order, keyed `bybit-closing-order` plus account, symbol and order id;
+  the leg stays out of that key so finding it later updates the row. Both carry `closingOrderIds`, by
+  which a store retires the per-order rows once the position is proven.
+- A leg not found after a complete search is published as `positionSide: 'both'`; `side` is Bybit's.
+- One closing order may close two positions: each is valued from its own fills (`provenance: 'derived'`).
+- **A window is incomplete only for something a retry can change**: a failed read, a leg search cut
+  short, or a close under an hour old whose fills have not all arrived. Permanent gaps publish
+  per-order records and complete.
+
+`historical_positions` in NX is keyed `(user_id, exchange, account, venue_id)` and `venue_id` is this
+record key, so old aggregates and new records for one close are different rows. **Ship order: the NX SQL
+(`closing_order_ids`, `superseded_by`, and `fn_historical_positions_read` with the other readers
+skipping replaced rows), the NX release, then this projection.** Nothing is deleted or replayed.
+Raw closing events stay available through `fetchClosedPositions`.
 
 Canonical Bybit also requires the lifecycle's native transaction cash-flow evidence
 and explicit closing-order fees before publishing financial context. Gross PnL
 excludes signed funding: `closedPnl + openFee + closeFee - funding` must agree
 with the independent native `tradeCashFlow` sum (bounded rounding tolerance of
 1e-8 per input term). Repeated flow/fee projections count each execution once.
-Missing or conflicting evidence and currency disagreement stay incomplete; an
-absent field never proves zero. A hedge leg with symbol funding in its lifetime is
+On missing or conflicting evidence or currency disagreement the position is not
+published: its closes keep their per-order records, whose PnL still contains any
+funding, and the window waits only while the close is under an hour old. A position
+valued from its own fills takes fees from them and skips the row check. An absent
+field never proves zero. A hedge leg with symbol funding in its lifetime is
 still published: native gross PnL, `funding: 0` and `fundingAttributed: false`,
 because the symbol ledger has no per-leg split. Only that leg skips the net check,
 since its closed PnL contains the funding we cannot attribute.

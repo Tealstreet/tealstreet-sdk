@@ -69,13 +69,24 @@ export type BybitLifecycle = {
   readonly closingExecutionIds: readonly string[];
 };
 
+export type BybitReconstruction = {
+  readonly lifecycles: readonly BybitLifecycle[];
+  /** Closed positions already open at the first fill: only older history can show their opening. */
+  readonly unopened: readonly { symbol: string; closedAt: number; closingOrderIds: readonly string[] }[];
+  /** Quantity each order executed, on legs whose fills and post-trade sizes all agree. */
+  readonly executed: ReadonlyMap<string, BigNumber>;
+};
+
+const NOTHING_PROVEN: BybitReconstruction = { lifecycles: [], unopened: [], executed: new Map() };
+
 /** Source-order membership, never entry-price buckets or a guessed time gap. */
 export const reconstructBybitLifecycles = (
-  fills: Execution[],
+  fills: readonly Execution[],
   resolveLeg: (orderId: string) => PositionSide | 'both' | undefined,
   positionAfter: ReadonlyMap<string, BybitExecutionEvidence>,
-): BybitLifecycle[] => {
+): BybitReconstruction => {
   const lifecycles: BybitLifecycle[] = [];
+  const unopened: { symbol: string; closedAt: number; closingOrderIds: readonly string[] }[] = [];
   const byId = new Map<string, Execution>();
   for (const fill of fills) {
     if (
@@ -88,9 +99,9 @@ export const reconstructBybitLifecycles = (
       !(fill.price > 0) ||
       (fill.side !== 'buy' && fill.side !== 'sell')
     )
-      return [];
+      return NOTHING_PROVEN;
     const prior = byId.get(fill.id);
-    if (prior && JSON.stringify(prior) !== JSON.stringify(fill)) return [];
+    if (prior && JSON.stringify(prior) !== JSON.stringify(fill)) return NOTHING_PROVEN;
     byId.set(fill.id, fill);
   }
   const unique = [...byId.values()];
@@ -214,6 +225,9 @@ export const reconstructBybitLifecycles = (
         return;
       const closingSide = interval.side === 'long' ? 'sell' : 'buy';
       const closing = sources.filter((fill) => fill.side === closingSide);
+      const closingOrderIds = [...new Set(closing.map((fill) => fill.orderId ?? ''))].sort();
+      if (!interval.complete && interval.closedAt !== undefined)
+        unopened.push({ symbol: interval.symbol, closedAt: interval.closedAt, closingOrderIds });
       const closingSizes = new Map<string, BigNumber>();
       for (const fill of closing) {
         const post = decimal(positionAfter.get(fill.id ?? '')?.positionAfter ?? NaN);
@@ -228,7 +242,6 @@ export const reconstructBybitLifecycles = (
         .flatMap((fill) => (fill.id ? [fill.id] : []))
         .sort()[0];
       if (!openingId) return;
-      const closingOrderIds = [...new Set(closing.map((fill) => fill.orderId ?? ''))].sort();
       lifecycles.push({
         interval,
         // Canonical representatives of the full source sets, not input order:
@@ -242,5 +255,12 @@ export const reconstructBybitLifecycles = (
       });
     },
   });
-  return lifecycles;
+  const executed = new Map<string, BigNumber>();
+  for (const fill of unique) {
+    const leg = resolveLeg(fill.orderId ?? '');
+    if (unresolvedSymbols.has(fill.symbol) || !trusted.has(`${fill.symbol}|${leg}`)) continue;
+    const id = fill.orderId ?? '';
+    executed.set(id, (executed.get(id) ?? new BigNumber(0)).plus(fill.qty));
+  }
+  return { lifecycles, unopened, executed };
 };

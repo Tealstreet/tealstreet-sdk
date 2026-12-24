@@ -346,8 +346,9 @@ Transaction-log rows with an execution reference retain optional native decimal
 strings `positionAfter` and `executionQuantity` beside `tradeId`. They preserve
 signed post-event position size and exact execution quantity. Missing, empty or
 invalid evidence is omitted, never converted to flat. A source event whose
-explicit cash flow and fee are zero retains a balance-neutral `other` record so
-its flat-position evidence is not lost. Existing financial components, signs
+explicit cash flow and fee are zero (an opening maker fill with no fee, for
+example) retains one balance-neutral `other` record, income 0 and `tranId`
+suffix `:position`, so its position evidence is not lost. Existing financial components, signs
 and identities are unchanged.
 
 The SDK joins these facts to executions, validates their quantities using decimal
