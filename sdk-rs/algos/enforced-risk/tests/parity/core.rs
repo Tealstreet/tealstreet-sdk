@@ -32,6 +32,7 @@ pub const FAMILIES: &[&str] = &[
     "decideEntryStopAmend",
     "decideStopEdit",
     "decideStopCloser",
+    "decideStopSmaller",
     "decideOpeningAmend",
     "unknownBracketMessage",
     "beyondUnknownMessage",
@@ -39,12 +40,14 @@ pub const FAMILIES: &[&str] = &[
 
 pub fn run(family: &str, input: &Wire) -> Option<Wire> {
     Some(match family {
-        "decideStopEdit" | "decideStopCloser" => Wire::of(&er::decide_stop_edit(
-            &book::build(input.get("book")),
-            input.get("side").read(),
-            &input.get("edit").read(),
-            input.get("mode").read(),
-        )),
+        "decideStopEdit" | "decideStopCloser" | "decideStopSmaller" => {
+            Wire::of(&er::decide_stop_edit(
+                &book::build(input.get("book")),
+                input.get("side").read(),
+                &input.get("edit").read(),
+                input.get("mode").read(),
+            ))
+        }
         "decideOpeningAmend" => Wire::of(&er::decide_opening_amend(
             &book::build(input.get("book")),
             &input.get("amend").read(),

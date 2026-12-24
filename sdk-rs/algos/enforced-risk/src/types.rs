@@ -442,6 +442,8 @@ pub struct Book {
     pub reservation_of: Option<EntryHook<Option<ReservationRef>>>,
     pub frozen_max_loss: Option<PerSide>,
     pub auto_stop_max_adverse_move_bps: Option<PerSide>,
+    /// `autoStopLoss?: true`. Only words messages (TEAL-615): no decision, size or price reads it.
+    pub auto_stop_loss: bool,
 }
 
 impl fmt::Debug for Book {
@@ -477,6 +479,7 @@ impl fmt::Debug for Book {
                 "auto_stop_max_adverse_move_bps",
                 &self.auto_stop_max_adverse_move_bps,
             )
+            .field("auto_stop_loss", &self.auto_stop_loss)
             .finish()
     }
 }
@@ -786,6 +789,8 @@ pub enum AutoStopNoneReason {
     PastMaxLoss,
     NoFit,
     Liquidation,
+    /// An owned stop-limit rests where a market stop would fit: cancelling it is the action (TEAL-614).
+    StopLimit,
 }
 
 /// `Extract<EnforcedRiskAutoStop, { kind: 'none' }>` without the tag.
@@ -793,6 +798,9 @@ pub enum AutoStopNoneReason {
 #[serde(rename_all = "camelCase")]
 pub struct AutoStopNone {
     pub reason: AutoStopNoneReason,
+    /// TS: blockedBy. Why no stop fits, on `noFit` and `pastMaxLoss` (TEAL-736); `None` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<AutoStopBlock>,
     /// TS `minStopDistancePct`, from `autoStopOpening` on `noFit` only: the add floor alone kept
     /// every whole lot out, as more fit without it (TEAL-844).
     #[serde(
@@ -801,6 +809,22 @@ pub struct AutoStopNone {
         skip_serializing_if = "Option::is_none"
     )]
     pub min_stop_distance_percent: Option<f64>,
+}
+
+/// TS: EnforcedRiskAutoStopBlock. What keeps the stop from sitting nearer: one tick past the
+/// market, or past the deepest entry on the side (a resting one or the order's own leg).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoStopBlock {
+    pub kind: AutoStopBlockKind,
+    pub price: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AutoStopBlockKind {
+    Market,
+    Entry,
 }
 
 /// TS: EnforcedRiskAutoStopRefused, without the tag.

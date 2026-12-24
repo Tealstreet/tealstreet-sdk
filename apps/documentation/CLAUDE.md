@@ -89,6 +89,9 @@ Not in `vercel.json`. Set in Vercel **Project Settings → Functions**:
 
 - **CLI section ships from `apps/cli/CLAUDE.md`'s doc-sync table.** When CLI behavior changes, the matching `apps/documentation/cli/**` doc updates in the same commit. The table lives in `apps/cli/CLAUDE.md` — that's the source of truth for which doc pairs with which code surface, do not duplicate it here.
 - **TradingView webhooks are unavailable.** Keep the V3 and CLI status pages at their existing URLs so old links explain what happened. The CLI Operations sidebar is for local hooks and the loopback listener. Arkham setup remains in the V3 Webhooks guide.
+- **`docs/trade/enforced-risk.mdx` is linked from the app** ("Learn more" in the risk settings, web and mobile) and holds
+  the only explanation of those settings. Keep its URL, update it with any change to enforced risk behaviour, and promote
+  it before the web release that relies on it.
 - **Mobile app pages quote the app's own labels and error text.** `docs/trade/mobile/**` is written against
   tealstreet-mobile's English strings (`src/mobile/locales/en/trade.json`, plus synced web keys). Re-check those
   strings before editing a step or a troubleshooting heading: the troubleshooting anchors are the error text itself.

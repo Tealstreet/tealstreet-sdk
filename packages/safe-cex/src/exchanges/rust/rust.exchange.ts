@@ -1904,6 +1904,11 @@ export class RustEngineExchange extends BaseExchange {
     return this.host?.algosRunning === true;
   }
 
+  /** The amount step and smallest order the venue takes for `symbol` now, in order units, as a
+   * Rust TWAP start is gated on them; undefined before the engine loads or on an older build. */
+  sliceMinimum = (symbol: string, order?: { market?: boolean; reduceOnly?: boolean; slices?: number }) =>
+    this.host?.sliceMinimum(symbol, order);
+
   /** Start the engine's algos under the worker's account name; false on a build
    * without them, or before the engine host exists (nothing is decided then). */
   startAlgos = (accountName: string): boolean => {
@@ -3351,6 +3356,11 @@ export class RustEngineExchange extends BaseExchange {
     // Only an explicit clock-advice listener replaces the generic info log.
     if (event.code === 'bybit.clock.corrected' && event.level === 'info' && this.emitter.hasListeners('clock-advice')) {
       this.emitter.emit('clock-advice', event);
+      return;
+    }
+    // The venue cancelled the rest, so the user is told; a warning log alone is never shown.
+    if (event.code === 'order.partially_filled' && this.emitter.hasListeners('warning')) {
+      this.emitter.emit('warning', event.message);
       return;
     }
     if (event.level === 'error')

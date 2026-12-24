@@ -632,6 +632,9 @@ impl Kucoin {
             kind: OrderIdentityKind::ClientOrderId,
             identity: payload.client_oid.clone(),
         };
+        if reduce && !limit && !is_stop {
+            self.account_market_close_sent(&payload.client_oid);
+        }
         let mut step = post(
             if has_attached {
                 "/api/v1/st-orders"

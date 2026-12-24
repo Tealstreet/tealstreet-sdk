@@ -30,10 +30,13 @@ const ATTACHED_STOP_ON_RESTING: Readonly<Partial<Record<ExchangeName, RestingKin
   // 2026-12-09 (limit entries, OTO): DOGE 250@0.043501 + 250@0.045479 left two stop children. A limit with legs
   // is never split (the SDK refuses it). Lighter market entries are split brackets, but a market never rests.
   lighter: { limit: true, trigger: false },
+  // 2026-12-09, with SDK #4178 (`tpslMode: Partial`): DOGEUSDT 150@0.044 + 150@0.046 left two `PartialStopLoss`,
+  // 150 each; BTCUSD 5+5 alike. Every engine that sends Bybit orders carries #4178 since 2026-12-13.
+  bybit: { limit: true, trigger: false },
+  bybitinverse: { limit: true, trigger: false },
   // Not listed: phemex, hyrotrader, woo, orderly (position-scoped); backpack limits and the split-bracket venues
   // (not atomic); bitget (classic accounts untested); apexomni (the SDK's open-orders read misses its attached
-  // stops); bybit/bybitinverse until the NX wasm pin, the hosted box and mobile carry SDK #4178 (`tpslMode: Partial`;
-  // without it one Full stop covers the position); bybitdemo, lighter-robinhood and every venue with no live test.
+  // stops); bybitdemo, lighter-robinhood and every venue with no live test.
 };
 
 /** Whether the host may send the gate's named stop attached to a resting opening order (the book's `attachedStopOnResting`). */
@@ -43,6 +46,40 @@ export const attachesStopOnResting = (exchangeName: string, conditional: boolean
     : undefined;
   return kinds !== undefined && (conditional ? kinds.trigger : kinds.limit);
 };
+
+/**
+ * `attachedStop`: the venue or its engine refuses to move a stop attached to a resting entry. `attachedStopUnread`: it
+ * would take the change, but the engine's rows give auto stop loss nothing to move.
+ */
+export type AttachedStopHeld = 'attachedStop' | 'attachedStopUnread';
+
+/**
+ * Venues where auto stop loss cannot move the stop attached to its own resting entry (TEAL-1004, read from
+ * `sdk-rs/venues` 2026-12-23). An add that needs one moved must be refused before it is sent: the stop follows the order
+ * (TEAL-1049), so here it would stay behind. A venue added above belongs here until its rows are proven to move.
+ */
+const ATTACHED_STOP_HELD: Readonly<Partial<Record<ExchangeName, AttachedStopHeld>>> = {
+  // a stop is moved by placing a new one and cancelling the old, which cannot stay attached
+  hyperliquid: 'attachedStop',
+  bitrue: 'attachedStop',
+  // its engine refuses every stop amend (TEAL-1074)
+  coinbase: 'attachedStop',
+  // its engine refuses an edit of a grouped stop before sending it
+  lighter: 'attachedStop',
+  // the stop is a field of the entry's row, with no stop row beside it
+  mexc: 'attachedStopUnread',
+  // the stop's row names neither its entry nor an owner
+  bitunix: 'attachedStopUnread',
+  // the stop's row is reduce-only, so it is not read as the entry's
+  blofin: 'attachedStopUnread',
+  kucoin: 'attachedStopUnread',
+};
+
+/** Why auto stop loss cannot move a resting entry's attached stop on this venue; undefined where it can. */
+export const attachedStopHeldBy = (exchangeName: string | undefined): AttachedStopHeld | undefined =>
+  exchangeName !== undefined && Object.hasOwn(ATTACHED_STOP_HELD, exchangeName)
+    ? ATTACHED_STOP_HELD[exchangeName as ExchangeName]
+    : undefined;
 
 /**
  * Venues proven to keep a real full-position stop while the side is flat (design Q8). The bar: the stop still shows

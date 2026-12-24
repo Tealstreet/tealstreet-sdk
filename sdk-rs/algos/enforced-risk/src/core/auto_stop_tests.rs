@@ -10,6 +10,7 @@ use crate::settings::{AccountPolicy, EnforcedPolicy, MaxLoss};
 use crate::types::{
     AutoStopOpening, AutoStopOpeningOptions, AutoStopOptions, Book, BracketEntry, HostFn, Leg,
     Order, OrderSide, OrderStatus, OrderType, Position, PositionExtra, PositionMode, PositionSide,
+    WorkingEntry,
 };
 
 const MAX_LOSS: f64 = 100.0;
@@ -309,4 +310,44 @@ fn a_trader_bracketed_entry_is_priced_at_its_own_bracket() {
         &AutoStopOptions::default(),
     );
     assert_eq!(blind.orders[1].price, 57_000.0);
+}
+
+#[test]
+fn the_bracket_of_a_traders_reserved_entry_stays_put() {
+    // the entry's row has not shown: only its reservation and its attached leg are in the book
+    let leg = Order {
+        parent_id: Some("theirs-entry".into()),
+        ..order("leg", OrderType::StopLoss, OrderSide::Sell, 52_000.0)
+    };
+    let mut book = book(false, vec![leg]);
+    book.extra_entries = Some(vec![Rc::new(WorkingEntry {
+        price: 59_000.0,
+        native_size: SIZE,
+        market_filled: false,
+        trigger: None,
+        side: OrderSide::Buy,
+        id: Some("theirs-entry".into()),
+        stop: Some(Some(52_000.0)),
+        known_stops: None,
+        bracket_unread: false,
+        close_only: false,
+        filled: false,
+        worst_fill: None,
+        latest_rest: None,
+        alternate_terms: false,
+    })]);
+    let leg_at = |owned: bool| {
+        let options = AutoStopOptions {
+            owns_entry_bracket: Some(HostFn(Rc::new(
+                move |entry: BracketEntry<'_>| match entry {
+                    BracketEntry::Order(_) => true,
+                    BracketEntry::Entry(_) => owned,
+                },
+            ))),
+            ..AutoStopOptions::default()
+        };
+        auto_stop_book(&book, PositionSide::Long, 57_000.0, &options).orders[0].price
+    };
+    assert_eq!(leg_at(false), 52_000.0);
+    assert_eq!(leg_at(true), 57_000.0);
 }

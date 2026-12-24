@@ -19,6 +19,7 @@ import chalk from 'chalk';
 import type { CLISession, PromptConfig } from '../../../packages/cli-core/src/index';
 import { accountsToStart } from './accountsToStart';
 import { watchOneShotChases } from './chaseAbandoned';
+import { createPriceWait, type PriceWait } from './oneShotPrices';
 import type { CommandContext } from '../../../packages/cli-core/src/commands/Command';
 import {
   executeCommand as cliExecuteCommand,
@@ -147,6 +148,8 @@ import { awaitScriptsLoaded, loadScripts, lookupScript, getScriptsDir } from './
 import { getCliTranspile } from './bun-transpile';
 import { parseScriptInvocation } from './script-dispatcher';
 import { BRAND } from './brand';
+import { onTerminalGone, stopOnce } from './broken-pipe';
+import { endReplSession, endReplSessionOnClose, isReplExitCommand, setReplSessionStop } from './repl-session-end';
 
 const adapter = createStandalonePlatformAdapter();
 /**
@@ -412,7 +415,7 @@ export function recreateReadline(): void {
       appendToHistory(trimmedLine);
       commandQueue = enqueueSessionWork(
         commandQueue,
-        () => processCommand(trimmedLine),
+        () => (isReplExitCommand(trimmedLine) ? sayGoodbyeAndEnd() : processCommand(trimmedLine)),
         (message) => adapter.printInfo(message),
       ).catch((error) => {
         if (!(error instanceof StorageSessionCancelledError)) console.error(error);
@@ -424,19 +427,22 @@ export function recreateReadline(): void {
     });
   });
 
-  newRl.on('close', () => {
-    // Skip if we're recreating readline (not a real close)
-    if (isRecreatingReadline) return;
-
-    if (stopMonitorFn) {
-      stopMonitorFn();
-    }
-    originalConsoleLog('\nGoodbye!');
-    process.exit(0);
-  });
+  endReplSessionOnClose(
+    newRl,
+    () => isRecreatingReadline,
+    () => {
+      if (stopMonitorFn) stopMonitorFn();
+      originalConsoleLog('\nGoodbye!');
+    },
+  );
 
   newRl.prompt();
 }
+
+const sayGoodbyeAndEnd = (): Promise<void> => {
+  adapter.printInfo('Goodbye!');
+  return endReplSession();
+};
 
 /**
  * Start watch account mode - continuously display positions and orders
@@ -2102,6 +2108,15 @@ async function runStep(step: import('@tealstreet/cli-core').PreprocessedStep): P
     return;
   }
 
+  if (oneShotPriceWait) {
+    try {
+      await oneShotPriceWait.beforeStep(resolvedCommand);
+    } catch (e) {
+      reportStepError(step, e as Error);
+      return;
+    }
+  }
+
   const fire = () => {
     const printed = { printed: 0 };
     return stepErrors.run(printed, async () => {
@@ -2607,6 +2622,32 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
     },
   });
 
+  // What the session stops when it ends, also when its terminal goes away under it (TEALSTREET-CLI-A/B).
+  // A hung-up pty ends readline and the terminal together: both callers await this one run.
+  const stopSession = stopOnce(async () => {
+    // Stop connection monitor
+    if (connectionMonitor) {
+      connectionMonitor.stop();
+      connectionMonitor = null;
+    }
+
+    // Stop network monitor
+    if (networkMonitor) {
+      networkMonitor.stop();
+      networkMonitor = null;
+    }
+
+    stopListener();
+    stopWebhookRelay();
+    stopAliasSync();
+    stopEnforcedRiskRefresh();
+
+    // Stop all exchanges (primary and enabled)
+    await exchangeManager.stopAll();
+  });
+  onTerminalGone(stopSession);
+  setReplSessionStop(stopSession);
+
   rl.on('line', (line) => {
     const command = line.trim();
 
@@ -2622,24 +2663,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
     commandQueue = enqueueSessionWork(
       commandQueue,
       async () => {
-        if (command === 'exit' || command === 'quit') {
-          adapter.printInfo('Goodbye!');
-          if (connectionMonitor) {
-            connectionMonitor.stop();
-            connectionMonitor = null;
-          }
-          if (networkMonitor) {
-            networkMonitor.stop();
-            networkMonitor = null;
-          }
-          stopListener();
-          stopWebhookRelay();
-          stopAliasSync();
-          stopEnforcedRiskRefresh();
-          // Stop all exchanges (primary and enabled)
-          await exchangeManager.stopAll();
-          process.exit(0);
-        }
+        if (isReplExitCommand(command)) return sayGoodbyeAndEnd();
 
         // Process command
         await processCommand(command);
@@ -2662,31 +2686,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
     });
   });
 
-  rl.on('close', async () => {
-    // Skip if we're recreating readline (not a real close)
-    if (isRecreatingReadline) return;
-
-    // Stop connection monitor
-    if (connectionMonitor) {
-      connectionMonitor.stop();
-      connectionMonitor = null;
-    }
-
-    // Stop network monitor
-    if (networkMonitor) {
-      networkMonitor.stop();
-      networkMonitor = null;
-    }
-
-    stopListener();
-    stopWebhookRelay();
-    stopAliasSync();
-    stopEnforcedRiskRefresh();
-
-    // Stop all exchanges (primary and enabled)
-    await exchangeManager.stopAll();
-    process.exit(0);
-  });
+  endReplSessionOnClose(rl, () => isRecreatingReadline);
 }
 
 // Execute a single command and exit
@@ -2748,6 +2748,21 @@ export function getSessionInfo(): {
   };
 }
 
+/** Set only for a one-shot run, so the REPL never waits; `runStep` uses it for later steps. */
+let oneShotPriceWait: PriceWait | null = null;
+
+async function waitForOneShotPrices(
+  exchange: NonNullable<typeof session.currentExchange>,
+  commandString: string,
+): Promise<void> {
+  oneShotPriceWait = createPriceWait(exchange, {
+    symbol: () => session.currentSymbol,
+    store: preprocessStore,
+    warn: (message) => adapter.printWarning(message),
+  });
+  await oneShotPriceWait.beforeChain(commandString);
+}
+
 export async function runSingleCommand(
   commandString: string,
   accountName?: string,
@@ -2803,6 +2818,8 @@ export async function runSingleCommand(
 
   // Setup event listeners
   setupExchangeListeners(session.currentExchange, exchangeListenerContext, session.currentAccountName);
+  // Before the key check, so a key rejected during the wait is still caught by it.
+  await waitForOneShotPrices(session.currentExchange, commandString);
 
   // A rejected key is terminal for anything that needs the venue — running it
   // anyway is what printed a zeroed balance table that read as an empty
@@ -2881,6 +2898,7 @@ async function runSingleCommandJson(commandString: string, accountName?: string,
         }
 
         setupExchangeListeners(session.currentExchange, exchangeListenerContext, session.currentAccountName);
+        await waitForOneShotPrices(session.currentExchange, commandString);
         ensureCommandsRegistered();
         const requestedCommand = commandRegistry.find(commandString.trim().split(/\s+/)[0]?.toLowerCase() ?? '');
         const needsKey = requestedCommand?.requiresConnection !== false;

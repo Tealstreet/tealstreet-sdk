@@ -147,7 +147,9 @@ impl<P> Cx<'_, P> {
         calls: usize,
         timeout_ms: u32,
     ) -> Result<Context, Error> {
-        if !self.io.core.native_independent_write_plans
+        // a raw request under the command root that no host authority guards (TEAL-872)
+        if self.io.core.fences_command_writes
+            || !self.io.core.native_independent_write_plans
             || !self.io.core.independent_write_plans
             || !self
                 .io
@@ -830,6 +832,28 @@ mod tests {
                 .iter()
                 .all(|action| !matches!(action, Action::SetTimer { .. }))
         );
+    }
+    /// TEAL-872 (Claude r4 2, #4426): a venue declaring its command writes fenced admits no
+    /// native independent writes, raw requests under the command root that no host authority
+    /// guards; the control admits them.
+    #[test]
+    fn a_fenced_venue_admits_no_native_independent_writes() {
+        for fenced in [true, false] {
+            let mut io = crate::engine::Io::<()>::default();
+            let mut store = Store::default();
+            let mut cx = Cx {
+                now: 1.,
+                io: &mut io,
+                store: &mut store,
+            };
+            cx.io.core.independent_write_plans = true;
+            cx.io.core.native_independent_write_plans = true;
+            cx.io.core.fences_command_writes = fenced;
+            cx.io.core.request_contexts.dispatch = Some((7, crate::classify::Intent::Cancel));
+            cx.io.begin_command_entry(Some(7));
+            let admitted = cx.admit_native_independent_writes(2, 50);
+            assert_eq!(admitted.is_err(), fenced, "fenced={fenced}");
+        }
     }
     #[test]
     fn native_lease_keeps_fixed_credits_and_retires_every_request_on_completion() {
