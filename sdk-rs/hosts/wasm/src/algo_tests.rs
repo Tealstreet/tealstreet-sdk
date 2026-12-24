@@ -712,7 +712,9 @@ fn a_failed_command_keeps_its_kind_for_the_chaser() {
     let mut error = VenueError::new("HTTP transport request failed");
     error.kind = Some(safe_cex_engine::ErrorKind::Network);
     error.outcome = Some(safe_cex_engine::Outcome::Unknown);
+    error.protection = Some(safe_cex_engine::error::Protection::Restored);
     let settled = completion_error(&error);
+    assert_eq!(settled.protection, error.protection);
     assert_eq!(settled.kind, Some(safe_cex_engine::ErrorKind::Network));
     assert_eq!(settled.outcome, Some(safe_cex_engine::Outcome::Unknown));
     assert_eq!(settled.message, "HTTP transport request failed");

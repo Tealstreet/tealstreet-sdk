@@ -184,7 +184,8 @@ impl Port {
 /// What the server's settle rebuilds from a done notice: the message (or the
 /// partial-batch JSON) and the outcome.
 /// The kind travels too: the chaser retries a cancel only on a transport kind. So do
-/// the per-element results, from which a TWAP names only the slices left uncancelled.
+/// the per-element results, from which a TWAP names only the slices left uncancelled,
+/// and whether a refused stop edit put the old stop back, which `be` tells.
 fn completion_error(error: &VenueError) -> VenueError {
     let mut settled = VenueError::new(error.legacy_text());
     settled.kind = error.kind;
@@ -192,6 +193,7 @@ fn completion_error(error: &VenueError) -> VenueError {
     settled.cause_code = error.cause_code;
     settled.partial = error.partial.clone();
     settled.elements = error.elements.clone();
+    settled.protection = error.protection;
     settled
 }
 

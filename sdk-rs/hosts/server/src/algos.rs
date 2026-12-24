@@ -4,7 +4,7 @@ use safe_cex_algos::projection::{self, Snapshot};
 use safe_cex_algos::{AccountPort, AlgoCx, AlgoStore, Change, CommandFuture, Registry, Scope};
 use safe_cex_chaser::ActiveChaser;
 use safe_cex_engine::engine::{Command, CommandId, Fill, VenueAction};
-use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, VenueError};
+use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, Protection, VenueError};
 use safe_cex_engine::model::{OrderStatus, OrderType};
 use safe_cex_native::{AccountHandle, Outgoing};
 use serde_json::Value;
@@ -2689,6 +2689,12 @@ fn completion(notice: &Value) -> Result<String, VenueError> {
                 Some("notSent") => Some(Outcome::NotSent),
                 _ => None,
             };
+            // `be` tells whether the old stop was put back.
+            error.protection = match notice["detail"]["protection"].as_str() {
+                Some("restored") => Some(Protection::Restored),
+                Some("unprotected") => Some(Protection::Unprotected),
+                _ => None,
+            };
             if error.kind == Some(ErrorKind::RateLimited)
                 && error.outcome == Some(Outcome::NotSent)
                 && notice["detail"]["causeCode"].as_str() == Some("PHEMEX_TRADING_CAPACITY")
@@ -4304,6 +4310,19 @@ mod tests {
             ErrorKind::Internal,
         ] {
             assert_eq!(error_kind(kind.as_str()), Some(kind));
+        }
+    }
+
+    #[test]
+    fn a_refused_stop_edit_keeps_whether_the_old_stop_was_put_back() {
+        for (sent, kept) in [
+            (json!("restored"), Some(Protection::Restored)),
+            (json!("unprotected"), Some(Protection::Unprotected)),
+            (Value::Null, None),
+        ] {
+            let notice = json!({"type":"done","command":7,"error":"refused",
+                "detail":{"outcome":"rejected","protection":sent}});
+            assert_eq!(completion(&notice).unwrap_err().protection, kept);
         }
     }
 

@@ -411,6 +411,27 @@ async fn a_failed_edit_keeps_the_old_stop_says_so_and_is_never_resent() {
     .await;
 }
 
+/// Hosts send an error naming a put-back order as JSON text, with no outcome (Phemex).
+#[tokio::test(start_paused = true)]
+async fn a_put_back_stop_is_told_in_plain_words() {
+    local(async {
+        let mut error = VenueError::new(
+            json!({"message":"venue said no","partialOrderIds":["sl"],"partialOrderCount":1})
+                .to_string(),
+        );
+        error.protection = Some(Protection::Restored);
+        let venue = Venue::new("phemex", vec![stop("sl", 47_000., 0.)]).fails(error);
+        let result = Run::start(venue, "be").finish().await;
+        assert_eq!(
+            result["error"],
+            "BTCUSDT: the stop was not moved to 50000. Your old stop was put back: 47000 (sl): venue said no"
+        );
+        assert_eq!(result["errorDetails"]["partialOrderIds"], json!(["sl"]));
+        assert_eq!(result["errorDetails"]["protection"], "restored");
+    })
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_engine_failing_to_put_the_stop_back_is_said_plainly() {
     local(async {

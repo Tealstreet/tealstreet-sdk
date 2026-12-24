@@ -596,7 +596,9 @@ impl Target {
     fn refused(&self, cx: &AlgoCx, edited: bool, error: Value) -> Value {
         let Self { symbol, price, .. } = self;
         let left = self.stops(cx);
-        let definite = matches!(error["outcome"].as_str(), Some("notSent" | "rejected"));
+        let restored = error["protection"] == "restored";
+        let definite =
+            restored || matches!(error["outcome"].as_str(), Some("notSent" | "rejected"));
         let unlisted = "No stop is listed, so the position may be unprotected";
         let summary = if error["protection"] == "unprotected" && left.is_empty() {
             format!("{symbol}: position unprotected; no stop is in place")
@@ -617,7 +619,7 @@ impl Target {
             };
             format!("{symbol}: the stop at {price} was refused. {now}")
         } else {
-            let kept = if error["protection"] == "restored" {
+            let kept = if restored {
                 "Your old stop was put back"
             } else {
                 "Your stop is unchanged"
@@ -789,7 +791,18 @@ pub(crate) async fn move_stop(
 }
 async fn send(cx: &AlgoCx, command: safe_cex_engine::engine::Command) -> Result<(), Value> {
     let reply = cx.port.command(command).await;
-    reply.map(drop).map_err(crate::native::serialize_error)
+    reply.map(drop).map_err(|error| {
+        let mut error = crate::native::serialize_error(error);
+        // Hosts send an error that names accepted orders as JSON text (`legacy_text`).
+        if let Ok(Value::Object(fields)) = serde_json::from_str(crate::message_of(&error))
+            && fields.get("message").is_some_and(Value::is_string)
+        {
+            for (key, value) in fields {
+                error[key] = value;
+            }
+        }
+        error
+    })
 }
 fn kept_stops(stops: &[Rc<Order>]) -> String {
     if stops.is_empty() {
