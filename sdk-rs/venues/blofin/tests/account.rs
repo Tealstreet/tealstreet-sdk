@@ -3005,3 +3005,79 @@ fn authoritative_position_size_must_be_readable_before_certifying_flat() {
         );
     }
 }
+
+/// Each order decision the engine reported: its code, order id and message.
+fn order_decisions(actions: Vec<Action>) -> Vec<(&'static str, String, String)> {
+    use safe_cex_engine::log::{Value, code};
+    actions
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::Notice(safe_cex_engine::Notice::Event(event))
+                if matches!(event.code, code::ORDER_ACCEPTED | code::ORDER_REJECTED) =>
+            {
+                let id = event.fields.iter().find_map(|(name, value)| match value {
+                    Value::Str(id) if *name == "orderId" => Some(id.to_string()),
+                    _ => None,
+                });
+                Some((
+                    event.code,
+                    id.unwrap_or_default(),
+                    event.message.to_string(),
+                ))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn every_order_decision_names_the_placed_order() {
+    let accepted = |id: &str| {
+        (
+            "order.accepted",
+            id.to_string(),
+            "Order accepted".to_string(),
+        )
+    };
+    let post_only = |id: &str, state: &str, source: &str| {
+        reduce_only_event(id, state, 1_000, 1_040)
+            .replace("\"reduceOnly\":\"true\"", "\"reduceOnly\":\"false\"")
+            .replace("\"orderType\":\"limit\"", "\"orderType\":\"post_only\"")
+            .replace(
+                "\"averagePrice\"",
+                &format!("\"cancelSource\":\"{source}\",\"averagePrice\""),
+            )
+    };
+    let mut h = flat_harness();
+    let mut decisions = |text: &str| {
+        h.ws(text);
+        order_decisions(std::mem::take(&mut h.actions))
+    };
+    assert_eq!(
+        decisions(&reduce_only_event("701", "live", 1_000, 1_000)),
+        [accepted("701")]
+    );
+    assert_eq!(
+        decisions(&reduce_only_event("701", "canceled", 1_000, 1_040)),
+        [("order.rejected", "701".to_string(), blofin_cancelled("701"))]
+    );
+    assert_eq!(decisions(&post_only("702", "live", "")), [accepted("702")]);
+    let refused = decisions(&post_only("702", "canceled", "system_canceled"));
+    assert_eq!(
+        (refused[0].0, refused[0].1.as_str()),
+        ("order.rejected", "702")
+    );
+    assert!(
+        refused[0]
+            .2
+            .ends_with(safe_cex_engine::error::POST_ONLY_REFUSED)
+    );
+    assert_eq!(decisions(&post_only("703", "live", "")), [accepted("703")]);
+    assert_eq!(
+        decisions(&post_only("703", "canceled", "user_canceled")),
+        []
+    );
+    // A TP/SL order is stored per leg, and placed under its own id.
+    let tpsl = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"704","orderType":"conditional","side":"sell","size":"-1","tpTriggerPrice":"70000","slTriggerPrice":"50000","reduceOnly":"true","state":"live","createTime":"1000","updateTime":"1000"}]}"#;
+    assert_eq!(decisions(tpsl), [accepted("704")]);
+}

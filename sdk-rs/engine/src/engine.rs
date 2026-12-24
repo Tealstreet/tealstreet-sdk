@@ -2413,6 +2413,8 @@ struct IoCore {
     delivered_slot: Option<CredentialSlot>,
     /// Each retried read's latest Error time and digit-normalised text, by call site.
     retried_failures: HashMap<&'static str, (f64, String)>,
+    /// Orders last reported by `Cx::order_accepted`, newest last.
+    accepted_orders: std::collections::VecDeque<String>,
     #[cfg(feature = "managed-sockets")]
     socket_driver: crate::socket_driver::Driver,
     #[cfg(feature = "managed-sockets")]
@@ -2699,6 +2701,7 @@ impl Default for IoCore {
             socket_backoffs: Vec::new(),
             delivered_slot: None,
             retried_failures: HashMap::new(),
+            accepted_orders: Default::default(),
             #[cfg(feature = "managed-sockets")]
             socket_driver: Default::default(),
             #[cfg(feature = "managed-sockets")]
@@ -3563,8 +3566,18 @@ impl<P> Cx<'_, P> {
 
     /// The venue took this acknowledged order. A venue that decides after its placement
     /// answer reports each order's decision here or through [`Self::order_rejected`], so a
-    /// host can wait for it; an undecided row is reported through neither.
+    /// host can wait for it; an undecided row is reported through neither. Call it for every
+    /// decided row: only an order's first one is reported.
     pub fn order_accepted(&mut self, id: &str) {
+        const KEPT: usize = 64;
+        let accepted = &mut self.io.core.accepted_orders;
+        if accepted.iter().any(|known| known == id) {
+            return;
+        }
+        accepted.push_back(id.into());
+        if accepted.len() > KEPT {
+            accepted.pop_front();
+        }
         self.event(
             Level::Info,
             log_code::ORDER_ACCEPTED,
@@ -3573,12 +3586,26 @@ impl<P> Cx<'_, P> {
         );
     }
 
-    /// The venue refused this acknowledged order after its placement answer.
+    /// The account's order stream is subscribed: decisions on orders sent from here on arrive.
+    pub fn order_stream_live(&mut self) {
+        self.event(
+            Level::Info,
+            log_code::ORDER_STREAM_LIVE,
+            "Order updates connected",
+            Vec::new(),
+        );
+    }
+
+    /// The venue refused this acknowledged order after its placement answer. `filled` tells a
+    /// host that part of it had already executed.
     pub fn order_rejected(&mut self, order: &crate::model::Order, error: &VenueError) {
-        let fields = vec![
+        let mut fields = vec![
             ("orderId", order.id.as_str().into()),
             ("orderType", order.kind.as_str().into()),
         ];
+        if order.filled > 0.0 {
+            fields.push(("filled", order.filled.into()));
+        }
         self.core()
             .notice_error(Level::Error, log_code::ORDER_REJECTED, error, fields)
     }

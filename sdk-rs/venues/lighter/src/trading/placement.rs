@@ -276,6 +276,44 @@ fn verdict(row: &OrderRow, shape: Shape) -> Option<Verdict> {
         _ => None,
     }
 }
+/// The venue's decision on a grouped leg from its stream row, by the same status rules as an
+/// ordinary placement. `canceled-child` ends a leg whose entry was refused.
+pub(crate) fn leg_decision(raw: &serde_json::value::RawValue) -> Option<Result<(), VenueError>> {
+    #[derive(Deserialize)]
+    struct Nested<'a> {
+        #[serde(default, borrow)]
+        order: Option<&'a serde_json::value::RawValue>,
+    }
+    let nested = serde_json::from_str::<Nested<'_>>(raw.get()).ok()?;
+    let row = serde_json::from_str::<OrderRow>(nested.order.unwrap_or(raw).get()).ok()?;
+    // Only the attached legs of a group are ever `pending`: they wait on their entry.
+    let shape = Shape {
+        immediate: false,
+        trigger: true,
+    };
+    match verdict(&row, shape)? {
+        Verdict::Live if row.status == "canceled-child" => Some(Err(refused("canceled-child"))),
+        Verdict::Live => Some(Ok(())),
+        Verdict::Refused(native) => Some(Err(refused(&native))),
+    }
+}
+/// A refused placement in the user's words.
+fn refused(native: &str) -> VenueError {
+    if native == REDUCE_ONLY_STATUS {
+        return VenueError::reduce_only_refused(native);
+    }
+    let message = format!(
+        "Lighter did not place the order: {}",
+        reason_text(native).unwrap_or(native)
+    );
+    if native == POST_ONLY_STATUS {
+        return VenueError::post_only_refused(message, native);
+    }
+    VenueError::new(message)
+        .kind(ErrorKind::Rejected)
+        .outcome(Outcome::Rejected)
+        .venue_message(native.to_owned())
+}
 /// The text fields a failed transaction's `event_info` has been seen to carry.
 #[derive(Deserialize)]
 struct EventInfo {
@@ -488,6 +526,9 @@ impl Lighter {
                     if !proof.verdicts.contains_key(&id)
                         && let Some(verdict) = verdict(row, shape)
                     {
+                        if matches!(verdict, Verdict::Live) {
+                            cx.order_accepted(&id);
+                        }
                         proof.verdicts.insert(id, verdict);
                     }
                 }
@@ -683,21 +724,7 @@ impl Lighter {
             }
         } else if refused.len() == ids.len() {
             let (_, native) = &refused[0];
-            let error = if native == REDUCE_ONLY_STATUS {
-                VenueError::reduce_only_refused(native.clone())
-            } else if native == POST_ONLY_STATUS {
-                let reason = reason_text(native).unwrap_or(native);
-                VenueError::post_only_refused(
-                    format!("Lighter did not place the order: {reason}"),
-                    native.clone(),
-                )
-            } else {
-                let reason = reason_text(native).unwrap_or(native);
-                VenueError::new(format!("Lighter did not place the order: {reason}"))
-                    .kind(ErrorKind::Rejected)
-                    .outcome(Outcome::Rejected)
-                    .venue_message(native.clone())
-            };
+            let error = self::refused(native);
             match receipt.map(|r| cx.reject_pending_placement(r, error.clone())) {
                 Some(Ok(())) => Err(error),
                 _ => Err(uncertain("Invalid Lighter placement evidence")),

@@ -1614,6 +1614,9 @@ accept or refuse of each acknowledged order, on venues whose answer comes before
 (`exchanges/rust/placementConfirmation.ts`). A refusal rejects with the venue's words; a live or
 undecided order is always named in `partialOrderIds` and never leaves the outcome `rejected` or
 `notSent`; no decision within 5 s is `unknown`. Nothing is resent. Other venues ignore the option.
+The send itself first waits up to 3 s for the order stream to connect (`orders.stream_live`). MEXC
+and BloFin show a refused order as open first, so an unfilled order must stay open for the venue's
+hold time before it counts.
 Venue side: `sdk-rs/README.md`, "Orders decided after the placement answer".
 
 ## Automatic retries are for reads only

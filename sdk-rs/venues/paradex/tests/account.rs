@@ -1873,7 +1873,17 @@ fn every_order_decision_names_its_order_and_an_undecided_row_reports_none() {
             "CLOSED",
             "NOT_ENOUGH_MARGIN",
             "1",
-            [accepted, refused].concat(),
+            vec![
+                accepted[0].clone(),
+                (
+                    ORDER_REJECTED,
+                    vec![
+                        id.clone(),
+                        ("orderType", "limit".into()),
+                        ("filled", 1.0.into()),
+                    ],
+                ),
+            ],
         ),
     ] {
         let (mut h, socket) = loaded();

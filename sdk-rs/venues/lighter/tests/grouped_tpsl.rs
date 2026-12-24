@@ -800,3 +800,67 @@ fn a_final_nonce_refusal_after_an_acknowledged_group_never_says_try_again() {
     assert_eq!(error.cause_code, None, "{error:?}");
     assert!(!error.message.contains("Try again"), "{error:?}");
 }
+
+fn order_decisions(actions: &[Action]) -> Vec<(&'static str, String)> {
+    use safe_cex_engine::log::{Value as Field, code};
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Notice(Notice::Event(event))
+                if matches!(event.code, code::ORDER_ACCEPTED | code::ORDER_REJECTED) =>
+            {
+                event.fields.iter().find_map(|(name, value)| match value {
+                    Field::Str(id) if *name == "orderId" => Some((event.code, id.to_string())),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A refused group once finished as placed: a cancelled leg's row counted as proof it was live.
+#[test]
+fn each_grouped_leg_is_decided_under_the_id_its_placement_returned() {
+    for (statuses, expected) in [
+        (["open", "open", "open"], ["order.accepted"; 3]),
+        (
+            ["canceled-post-only", "canceled-child", "canceled-child"],
+            ["order.rejected"; 3],
+        ),
+        (
+            ["open", "open", "canceled-reduce-only"],
+            ["order.accepted", "order.accepted", "order.rejected"],
+        ),
+    ] {
+        let (mut e, s, mut t) = ready_grouped();
+        let send = submit(&mut e, &mut t, vec![grouped()]);
+        let legs = ids(&send);
+        ack(&mut e, &mut t, &send);
+        // Not decided yet: neither an event nor proof.
+        stream(
+            &mut e,
+            s,
+            NOW + 50.0,
+            &[(&native(0), Some(&legs[0]), "in-progress")],
+        );
+        let undecided = drain(&mut e, &mut t);
+        assert_eq!(order_decisions(&undecided), []);
+        assert!(terminals(&undecided, 7).is_empty());
+        for (i, leg) in legs.iter().enumerate() {
+            stream(
+                &mut e,
+                s,
+                NOW + 100.0 + i as f64,
+                &[(&native(i), Some(leg), statuses[i])],
+            );
+        }
+        let actions = drain(&mut e, &mut t);
+        let named: Vec<_> = expected.into_iter().zip(legs.iter().cloned()).collect();
+        assert_eq!(order_decisions(&actions), named, "{statuses:?}");
+        assert!(matches!(
+            terminals(&actions, 7)[..],
+            [Notice::CommandDone { .. }]
+        ));
+    }
+}

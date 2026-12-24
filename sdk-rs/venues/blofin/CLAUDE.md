@@ -31,3 +31,7 @@ protection field reads as stored, and never for a leg edit (it reads its entry).
 
 BloFin sizes whole-position protection `-1`. Every row, TP/SL and trigger alike, lists it at amount 0, the
 amount it is placed with (TEAL-939); web knows a whole stop by that. `remaining_native` still carries the `-1`.
+
+BloFin refuses some orders by cancelling them within seconds of `live`. An unfilled cancel the user
+did not ask for is `order.rejected`, under the ID the placement returned (`tpslId` for TP/SL, not the
+per-leg store ID). See `sdk-rs/README.md` "Orders decided after the placement answer" (TEAL-1184).
