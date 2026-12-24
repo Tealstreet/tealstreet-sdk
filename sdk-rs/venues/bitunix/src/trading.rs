@@ -1410,6 +1410,7 @@ impl BitunixFutures {
             bybit_slippage_tolerance_ticks: None,
             implied_volatility: None,
             attached_stop_scope: None,
+            replaces_order_id: None,
         };
         let (path, mut p) = self
             .payloads(cx, &o)?
@@ -1466,6 +1467,7 @@ impl BitunixFutures {
             client_order_id: None,
             close: None,
             attached_stop_scope: None,
+            replaces_order_id: None,
         };
         Ok(self.payloads(cx, &o)?.into_iter().next().map(|(_, p)| p))
     }

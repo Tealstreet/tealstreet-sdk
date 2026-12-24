@@ -796,6 +796,7 @@ fn opts(symbol: &str, kind: OrderType, side: OrderSide, amount: f64) -> PlaceOrd
         implied_volatility: None,
         stp_mode: None,
         attached_stop_scope: None,
+        replaces_order_id: None,
     }
 }
 impl Session {
@@ -3285,4 +3286,129 @@ fn reduce_only_ids_stay_ours_and_spot_never_mints_one() {
     assert!(s.done(604).is_ok());
     assert!(!s.e.store().order("spot-ro").unwrap().reduce_only);
     assert_eq!(stop_scope(&s, "spot-ro"), None);
+}
+
+/// A short of 2 contracts with a full-size stop resting on it, as Auto SL places one: the resident's
+/// `stop_order` and the web's `createStopLossOrder` both send these fields.
+fn auto_stop(price: f64, amount: f64) -> PlaceOrderOpts {
+    let mut stop = opts("BTC-CDE", OrderType::StopLoss, OrderSide::Buy, amount);
+    stop.reduce_only = Some(true);
+    stop.trigger_price = Some(price);
+    stop.price = Some(price);
+    stop.time_in_force = Some(TimeInForce::GoodTillCancel);
+    stop
+}
+
+fn with_resting_auto_stop() -> Session {
+    let mut s = Session::new("CFM", false).ready();
+    let r = s.place(1122, auto_stop(110.0, 2.0));
+    s.reply(
+        r,
+        200,
+        r#"{"success":true,"success_response":{"order_id":"old-stop"}}"#,
+    );
+    assert!(s.done(1122).is_ok());
+    s
+}
+
+// TEAL-1122: Coinbase is never asked. The request has no reduce-only field, so only this engine refuses.
+#[test]
+fn a_new_stop_is_refused_beside_a_full_size_one_it_does_not_name() {
+    for amount in [2.0, 1.0] {
+        let mut s = with_resting_auto_stop();
+        s.command(Command::PlaceOrders {
+            command: 1123,
+            orders: vec![auto_stop(105.0, amount)],
+        });
+        let refused = s.done(1123).unwrap_err();
+        assert!(refused.contains("exceed observed unreserved"), "{refused}");
+    }
+}
+
+fn replacing(id: &str, price: f64, amount: f64) -> PlaceOrderOpts {
+    let mut stop = auto_stop(price, amount);
+    stop.replaces_order_id = Some(id.into());
+    stop
+}
+
+#[test]
+fn a_new_stop_that_names_the_one_it_replaces_is_sent_at_full_size() {
+    for amount in [2.0, 1.0] {
+        let mut s = with_resting_auto_stop();
+        let r = s.place(1123, replacing("old-stop", 105.0, amount));
+        assert!(!r.body.as_ref().unwrap().contains("old-stop"));
+        s.reply(
+            r,
+            200,
+            r#"{"success":true,"success_response":{"order_id":"new-stop"}}"#,
+        );
+        assert!(s.done(1123).is_ok());
+        // both rest until the caller's cancel lands, and the next one names only the new stop
+        s.command(Command::PlaceOrders {
+            command: 1124,
+            orders: vec![replacing("new-stop", 104.0, 2.0)],
+        });
+        assert!(s.done(1124).unwrap_err().contains("exceed"));
+    }
+}
+
+#[test]
+fn a_replacement_never_exceeds_the_position_or_the_other_stops() {
+    let mut s = with_resting_auto_stop();
+    s.command(Command::PlaceOrders {
+        command: 1123,
+        orders: vec![replacing("old-stop", 105.0, 3.0)],
+    });
+    assert!(s.done(1123).unwrap_err().contains("exceed"));
+    // two replacements of one stop, together or queued, take its size once
+    s.command(Command::PlaceOrders {
+        command: 1124,
+        orders: vec![
+            replacing("old-stop", 105.0, 2.0),
+            replacing("old-stop", 104.0, 2.0),
+        ],
+    });
+    assert!(s.done(1124).unwrap_err().contains("exceed"));
+    let first = s.place(1125, replacing("old-stop", 105.0, 2.0));
+    s.command(Command::PlaceOrders {
+        command: 1126,
+        orders: vec![replacing("old-stop", 104.0, 2.0)],
+    });
+    assert!(s.done(1126).unwrap_err().contains("exceed"));
+    s.reply(
+        first,
+        200,
+        r#"{"success":true,"success_response":{"order_id":"new-stop"}}"#,
+    );
+    assert!(s.done(1125).is_ok());
+}
+
+#[test]
+fn a_name_that_is_not_a_resting_stop_of_that_side_gets_the_normal_refusal() {
+    let mut s = with_resting_auto_stop();
+    let mut take_profit = opts("BTC-CDE", OrderType::Limit, OrderSide::Buy, 2.0);
+    take_profit.reduce_only = Some(true);
+    take_profit.price = Some(80.0);
+    let r = s.place(1123, take_profit.clone());
+    s.reply(
+        r,
+        200,
+        r#"{"success":true,"success_response":{"order_id":"take-profit"}}"#,
+    );
+    assert!(s.done(1123).is_ok());
+    for (command, name) in [(1124, "unknown"), (1125, "take-profit"), (1126, "")] {
+        s.command(Command::PlaceOrders {
+            command,
+            orders: vec![replacing(name, 105.0, 2.0)],
+        });
+        let refused = s.done(command).unwrap_err();
+        assert!(refused.contains("exceed observed unreserved"), "{refused}");
+    }
+    // only a stop is replaced this way
+    take_profit.replaces_order_id = Some("take-profit".into());
+    s.command(Command::PlaceOrders {
+        command: 1127,
+        orders: vec![take_profit],
+    });
+    assert!(s.done(1127).unwrap_err().contains("exceed"));
 }

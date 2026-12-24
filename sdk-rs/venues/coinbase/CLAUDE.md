@@ -134,6 +134,12 @@ walk) now trusts these rows as unable to flip a position. Auto SL's stop is
 sized and cannot be resized here, so after any partial reduction (a take profit
 filling, a close on Coinbase's own site) it is larger than the position and can
 open a reverse position the risk gate does not count (known TEAL-955 trade-off).
+**A replacement names the stop it replaces (`replacesOrderId`, TEAL-1122).** `reduction_capacity` counts every resting
+stop, so a full-size stop beside the old one was always refused and a US futures stop could never move. The named order is
+left out when it is an `Open` stop of the same symbol and side; every other name, and a size over the position, gets the
+normal refusal. The caller cancels the old stop once the new one is accepted: until then either one can open a reverse
+position. This check is only ours: create has no reduce-only field, and Coinbase's docs name no limit on resting stops.
+Whether a second stop needs more margin is untested live.
 Auto SL stops placed before TEAL-955 keep plain IDs, still read as attached,
 and are neither recognised nor consolidated; cancel them by hand.
 Every row names its client ID as `parent_id`; a reduce-only stop also carries

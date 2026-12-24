@@ -817,6 +817,9 @@ pub struct PlaceOrderOpts {
         skip_serializing_if = "Option::is_none"
     )]
     pub attached_stop_scope: Option<AttachedStopScope>,
+    /// The resting stop this one replaces. Only Coinbase reads it (TEAL-1122).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces_order_id: Option<String>,
 }
 
 impl PlaceOrderOpts {
