@@ -230,6 +230,7 @@ fn opts() -> PlaceOrderOpts {
         close: None,
         stp_mode: None,
         attached_stop_scope: None,
+        replaces_order_id: None,
     }
 }
 fn command(e: &mut Engine<Grvt>, c: Command) -> Vec<Action> {
