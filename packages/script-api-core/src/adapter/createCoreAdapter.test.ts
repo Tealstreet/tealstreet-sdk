@@ -665,7 +665,8 @@ describe('createCoreAdapter', () => {
       async (type, amount) => {
         for (const hosted of [false, true]) {
           const { done, sent } = await resize(type, amount, hosted);
-          await expect(done).rejects.toThrow(`order size ${amount} rounds to `);
+          const why = Number.isFinite(amount) && amount > 0 ? 'below the venue lot step' : 'is not a valid size';
+          await expect(done).rejects.toThrow(why);
           expect(sent).not.toHaveBeenCalled();
         }
       },
