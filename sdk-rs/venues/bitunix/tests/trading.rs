@@ -268,6 +268,7 @@ fn after_failure_tpsl_stops_remaining_protection_and_ordinary_rows() {
 #[test]
 fn after_failure_cancel_request_loss_stops_kept_parent_rebuild() {
     let (mut e, _) = startup();
+    list_entry_unfilled(&mut e);
     e.handle(
         1.0,
         Event::Command(Command::CancelOrders {
@@ -296,6 +297,7 @@ fn after_failure_cancel_request_loss_stops_kept_parent_rebuild() {
 #[test]
 fn after_failure_resolved_cancel_refusal_does_not_rebuild_parent() {
     let (mut e, _) = startup();
+    list_entry_unfilled(&mut e);
     e.handle(
         1.0,
         Event::Command(Command::CancelOrders {
@@ -800,6 +802,7 @@ fn standalone_tpsl_amend_uses_raw_id_and_preserves_sibling() {
 // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at packages/safe-cex/src/__tests__/reference/bitunix/bitunix.exchange.ts:1663-1729
 fn cancel_failure_restores_open_status_without_replacing_parent() {
     let (mut e, _) = startup();
+    list_entry_unfilled(&mut e);
     e.handle(
         1.0,
         Event::Command(Command::CancelOrders {
@@ -843,6 +846,7 @@ fn rejected_settings_write_never_changes_settings() {
 // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at packages/safe-cex/src/__tests__/reference/bitunix/bitunix.exchange.ts:1663-1729
 fn cancel_item_failure_aborts_replacement_and_keeps_parent_open() {
     let (mut e, _) = startup();
+    list_entry_unfilled(&mut e);
     e.handle(
         1.0,
         Event::Command(Command::CancelOrders {
@@ -1043,6 +1047,7 @@ fn fallback_places_what_a_fill_during_its_cancel_left() {
 // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at packages/safe-cex/src/__tests__/reference/bitunix/bitunix.exchange.ts:1663-1729
 fn incomplete_cancel_ack_never_places_replacement() {
     let (mut e, _) = startup();
+    list_entry_unfilled(&mut e);
     e.handle(
         1.0,
         Event::Command(Command::CancelOrders {
@@ -1083,6 +1088,7 @@ fn cancelling_both_attached_limit_legs_needs_no_recreation() {
     safe_cex_engine::test_support::prepared_now(&mut e)
         .into_iter()
         .for_each(drop);
+    list_entry_unfilled(&mut e);
     e.handle(
         1.0,
         Event::Command(Command::CancelOrders {
@@ -1109,6 +1115,7 @@ fn malformed_or_stale_final_fill_totals_never_create_replacements() {
         r#"{"symbol":"BTCUSDT","orderId":"one","qty":"3","tradeQty":"1","status":"FILLED"}"#,
     ] {
         let (mut e, _) = startup();
+        list_entry_unfilled(&mut e);
         e.handle(
             1.0,
             Event::Command(Command::CancelOrders {
@@ -1842,16 +1849,374 @@ fn a_refused_attached_edit_places_only_what_had_not_filled() {
     ] {
         let (mut e, _) = startup();
         let read = fallback_to_fill_read(&mut e, 1110);
-        reply(&mut e, read.id, &final_detail(status, filled));
-        let replacement = requests(&mut e).remove(0);
-        assert!(replacement.url.ends_with("/place_order"));
-        let body: serde_json::Value =
-            serde_json::from_str(replacement.body.as_deref().unwrap()).unwrap();
+        let (body, warnings) = placed_rest(&mut e, 1110, read, &final_detail(status, filled));
         assert_eq!(body["qty"], rest, "{status} {filled}");
         assert_eq!(body["tpPrice"], "79");
         assert_eq!(body["side"], "SELL");
         assert_eq!(body["price"], "100");
+        assert_eq!(
+            warnings,
+            [format!(
+                "{filled} of 3 of your BTCUSDT order had filled before this edit. That part keeps its old stop loss at 110 and take profit at 80; the edit covers only the rest. Check your position."
+            )]
+        );
     }
+}
+
+/// The read's answer places the rest: its body, and what the trader is warned of on the way.
+fn placed_rest(
+    e: &mut TestEngine,
+    command: u32,
+    read: safe_cex_engine::HttpRequest,
+    answer: &str,
+) -> (serde_json::Value, Vec<String>) {
+    reply(e, read.id, answer);
+    let actions = safe_cex_engine::test_support::prepared_now(e);
+    let writes = after_failure_writes(&actions);
+    assert_eq!(writes.len(), 1, "{actions:?}");
+    assert!(writes[0].url.ends_with("/place_order"));
+    let body = serde_json::from_str(writes[0].body.as_deref().unwrap()).unwrap();
+    let warnings = part_filled_warnings(&actions);
+    reply(e, writes[0].id, r#"{"code":0,"data":{"orderId":"rest"}}"#);
+    let ended = safe_cex_engine::test_support::prepared_now(e);
+    assert!(after_failure_writes(&ended).is_empty());
+    // An edit keeps Bitunix's first refusal and names the new order; a leg cancel succeeds.
+    assert!(
+        ended.iter().any(|a| match a {
+            Action::Notice(Notice::CommandDone { command: c, .. }) => *c == command,
+            Action::Notice(Notice::CommandFailed { command: c, error }) =>
+                *c == command
+                    && error.outcome.is_none()
+                    && error
+                        .partial
+                        .as_ref()
+                        .is_some_and(|p| p.order_ids == ["rest__tp"]),
+            _ => false,
+        }),
+        "{ended:?}"
+    );
+    (body, warnings)
+}
+fn part_filled_warnings(actions: &[Action]) -> Vec<String> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::Event(event)) if event.code == "order.partially_filled" => {
+                assert_eq!(event.level, safe_cex_engine::Level::Warn);
+                Some(event.message.to_string())
+            }
+            _ => None,
+        })
+        .collect()
+}
+/// Cancels a leg of an entry the order list shows unfilled, up to the read of what filled.
+fn leg_cancel_to_fill_read(
+    e: &mut TestEngine,
+    command: u32,
+    leg: &str,
+) -> safe_cex_engine::HttpRequest {
+    list_entry_unfilled(e);
+    e.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command,
+            ids: vec![leg.into()],
+        }),
+    );
+    let cancel = requests(e).remove(0);
+    assert!(cancel.url.ends_with("/cancel_orders"));
+    reply(
+        e,
+        cancel.id,
+        r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#,
+    );
+    let read = requests(e).remove(0);
+    assert!(read.url.contains("get_order_detail?orderId=one"));
+    read
+}
+/// `minTradeVolume` 0.5 over a 0.001 size step.
+fn startup_with_minimum() -> TestEngine {
+    let e = engine(Options {
+        key: Some("replay-key".into()),
+        secret: Some("replay-secret".into()),
+        ..Options::default()
+    });
+    let pairs = PAIRS.replace(
+        r#""basePrecision":3"#,
+        r#""basePrecision":3,"minTradeVolume":"0.5""#,
+    );
+    assert_ne!(pairs, PAIRS);
+    startup_serving(e, &pairs, TICKERS).0
+}
+
+#[test]
+fn a_cancelled_leg_goes_from_the_rest_and_the_filled_part_is_named() {
+    for (leg, name, kept, gone, price) in [
+        ("one__tp", "take profit", "slPrice", "tpPrice", "110"),
+        ("one__sl", "stop loss", "tpPrice", "slPrice", "80"),
+    ] {
+        let (mut e, _) = startup();
+        let read = leg_cancel_to_fill_read(&mut e, 1120, leg);
+        let (body, warnings) = placed_rest(
+            &mut e,
+            1120,
+            read,
+            &final_detail("PART_FILLED_CANCELED", "1"),
+        );
+        assert_eq!(body["qty"], "2");
+        assert_eq!(body[kept], price);
+        assert!(body.get(gone).is_none(), "{body}");
+        assert_eq!(
+            warnings,
+            [format!(
+                "1 of 3 of your BTCUSDT order had filled before its {name} was cancelled. That part still has its stop loss at 110 and take profit at 80; only the rest goes without the {name}. Check your position."
+            )]
+        );
+    }
+}
+
+/// The filled part is on the position even if the rest is then refused.
+#[test]
+fn a_filled_part_is_named_even_when_the_rest_is_refused() {
+    let (mut e, _) = startup();
+    let read = leg_cancel_to_fill_read(&mut e, 1121, "one__tp");
+    reply(&mut e, read.id, &final_detail("PART_FILLED_CANCELED", "1"));
+    let actions = safe_cex_engine::test_support::prepared_now(&mut e);
+    assert_eq!(part_filled_warnings(&actions).len(), 1);
+    let write = after_failure_writes(&actions)[0].id;
+    reply(
+        &mut e,
+        write,
+        r#"{"code":20003,"msg":"Insufficient balance"}"#,
+    );
+    assert!(done(&mut e, 1121).is_err());
+}
+
+#[test]
+fn a_leg_cancel_with_nothing_filled_warns_of_nothing() {
+    let (mut e, socket) = startup();
+    event(
+        &mut e,
+        socket,
+        r#"{"ch":"order","data":{"event":"CREATE","symbol":"BTCUSDT","orderId":"two","side":"Buy","type":"LIMIT","qty":"3","price":"90","dealAmount":"0","tpPrice":"120","slPrice":"80"}}"#,
+    );
+    after_failure_actions(&mut e);
+    e.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 1122,
+            ids: vec!["two__tp".into()],
+        }),
+    );
+    let cancel = parity_next_write(&mut e);
+    reply(
+        &mut e,
+        cancel.id,
+        r#"{"code":0,"data":{"successList":[{"orderId":"two"}],"failureList":[]}}"#,
+    );
+    let read = requests(&mut e).remove(0);
+    let (body, warnings) = placed_rest(
+        &mut e,
+        1122,
+        read,
+        &final_detail("CANCELED", "0").replace("\"one\"", "\"two\""),
+    );
+    assert_eq!(body["qty"], "3");
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+/// Bitunix has no way to drop a leg from what already filled, so nothing is sent.
+#[test]
+fn a_leg_of_an_entry_listed_part_filled_is_not_cancelled() {
+    for (ids, leg) in [
+        (vec!["one__tp"], "take profit"),
+        (vec!["one__sl"], "stop loss"),
+        (vec!["one__tp", "one__sl"], "take profit"),
+    ] {
+        let (mut e, _) = startup();
+        e.handle(
+            1.0,
+            Event::Command(Command::CancelOrders {
+                command: 1123,
+                ids: ids.iter().map(|id| (*id).into()).collect(),
+            }),
+        );
+        let actions = safe_cex_engine::test_support::prepared_now(&mut e);
+        assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+        let error = (actions.iter())
+            .find_map(|a| match a {
+                Action::Notice(Notice::CommandFailed { error, .. }) => Some(error),
+                _ => None,
+            })
+            .expect("refused");
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+        assert_eq!(
+            error.legacy_text(),
+            format!(
+                "1 of 3 of your BTCUSDT order has filled, so its {leg} was not cancelled. Bitunix puts it on the position once the order finishes or is cancelled. Cancel it on the position then."
+            )
+        );
+        for id in ["one", "one__tp", "one__sl"] {
+            assert_eq!(e.store().order(id).unwrap().status, OrderStatus::Open);
+        }
+    }
+    // Cancelling the entry itself still takes its legs along.
+    let (mut e, _) = startup();
+    e.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 1124,
+            ids: vec!["one".into(), "one__tp".into(), "one__sl".into()],
+        }),
+    );
+    assert!(requests(&mut e)[0].url.ends_with("/cancel_orders"));
+}
+
+#[test]
+fn a_rest_below_bitunixs_smallest_order_is_not_placed() {
+    for (filled, left) in [("2.8", "0.2"), ("2.9999", "0.0001")] {
+        let mut e = startup_with_minimum();
+        let read = fallback_to_fill_read(&mut e, 1125);
+        reply(
+            &mut e,
+            read.id,
+            &final_detail("PART_FILLED_CANCELED", filled),
+        );
+        let (error, wrote) = failed_without_write(&mut e, 1125);
+        assert!(!wrote);
+        assert_eq!(
+            error,
+            format!(
+                "{filled} of 3 of your BTCUSDT order had filled before this edit. The remaining {left} was not placed again because Bitunix’s smallest order is 0.5. The filled part keeps its old stop loss at 110 and take profit at 80. Check your position."
+            )
+        );
+    }
+    let mut e = startup_with_minimum();
+    let read = leg_cancel_to_fill_read(&mut e, 1126, "one__sl");
+    reply(
+        &mut e,
+        read.id,
+        &final_detail("PART_FILLED_CANCELED", "2.8"),
+    );
+    let (error, wrote) = failed_without_write(&mut e, 1126);
+    assert!(!wrote);
+    assert_eq!(
+        error,
+        "2.8 of 3 of your BTCUSDT order had filled before its stop loss was cancelled. The remaining 0.2 was not placed again because Bitunix’s smallest order is 0.5. The filled part still has its stop loss at 110 and take profit at 80. Check your position."
+    );
+    // Without a published minimum, the size step is the smallest order.
+    let (mut e, _) = startup();
+    let read = fallback_to_fill_read(&mut e, 1127);
+    reply(
+        &mut e,
+        read.id,
+        &final_detail("PART_FILLED_CANCELED", "2.9999"),
+    );
+    let (error, wrote) = failed_without_write(&mut e, 1127);
+    assert!(!wrote);
+    assert!(
+        error.contains(
+            "The remaining 0.0001 was not placed again because Bitunix’s smallest order is 0.001."
+        ),
+        "{error}"
+    );
+    // Exactly the minimum is placed.
+    let mut e = startup_with_minimum();
+    let read = fallback_to_fill_read(&mut e, 1128);
+    let (body, _) = placed_rest(
+        &mut e,
+        1128,
+        read,
+        &final_detail("PART_FILLED_CANCELED", "2.5"),
+    );
+    assert_eq!(body["qty"], "0.5");
+}
+
+#[test]
+fn a_leg_cancel_that_places_nothing_says_cancel_not_edit() {
+    for (status, filled, says) in [
+        (
+            "FILLED",
+            "3",
+            "Your BTCUSDT order filled before its take profit was cancelled, so the take profit is still active. Check your position.",
+        ),
+        (
+            "PART_FILLED",
+            "1",
+            "Bitunix hasn’t finished cancelling your BTCUSDT order to remove its take profit, so nothing was placed. The order may still be open. Check your open orders and position before trying again.",
+        ),
+        (
+            "EXPIRED",
+            "1",
+            "Bitunix ended your BTCUSDT order before its take profit was cancelled, so nothing was placed again. Check your position before trying again.",
+        ),
+        (
+            "CANCELED",
+            "4",
+            "Bitunix didn’t confirm how much of your BTCUSDT order filled before it was cancelled to remove its take profit, so the rest was not placed again. Check your open orders and position before trying again.",
+        ),
+    ] {
+        let (mut e, _) = startup();
+        let read = leg_cancel_to_fill_read(&mut e, 1129, "one__tp");
+        reply(&mut e, read.id, &final_detail(status, filled));
+        let (error, wrote) = failed_without_write(&mut e, 1129);
+        assert!(!wrote);
+        assert_eq!(error, says);
+    }
+}
+
+/// A read refused before it is sent leaves the entry cancelled and its fill unknown.
+#[test]
+fn a_fill_read_refused_before_sending_places_nothing() {
+    let (mut e, _) = startup();
+    e.handle(
+        1.0,
+        Event::Command(Command::AmendOrder {
+            command: 1130,
+            id: "one__tp".into(),
+            price: Some(79.0),
+            amount: None,
+        }),
+    );
+    let edit = requests(&mut e).remove(0);
+    reply(
+        &mut e,
+        edit.id,
+        r#"{"code":20003,"msg":"The order does not support this operation"}"#,
+    );
+    let cancel = requests(&mut e).remove(0);
+    reply(
+        &mut e,
+        cancel.id,
+        r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#,
+    );
+    let token = e
+        .drain_actions()
+        .find_map(|action| match action {
+            Action::ManagedHttp(action) => match *action {
+                safe_cex_engine::request_context::HttpAction::Prepare {
+                    preparation,
+                    request,
+                    ..
+                } if request.url.contains("get_order_detail") => Some(preparation),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("the read waits for its signature");
+    e.http_preparation_failed(
+        1.0,
+        token,
+        safe_cex_engine::request_context::Error::Invalid,
+        safe_cex_engine::VenueError::new("signer refused")
+            .outcome(safe_cex_engine::Outcome::NotSent),
+    );
+    let (error, wrote) = failed_without_write(&mut e, 1130);
+    assert!(!wrote);
+    assert_eq!(
+        error,
+        "Bitunix didn’t confirm how much of your BTCUSDT order filled before it was cancelled for this edit, so the rest was not placed again. Check your open orders and position before trying again."
+    );
 }
 
 /// The size belongs to the entry: one sent with its stop is refused, not dropped.
@@ -1880,7 +2245,7 @@ fn a_refused_attached_edit_places_nothing_once_its_order_has_filled() {
     for (status, filled) in [
         ("FILLED", "3"),
         ("CANCELED", "3"),
-        ("PART_FILLED_CANCELED", "2.9999"),
+        ("PART_FILLED_CANCELED", "3"),
     ] {
         let (mut e, _) = startup();
         let read = fallback_to_fill_read(&mut e, 1111);
@@ -2189,6 +2554,7 @@ fn parity_parent_rebuild_sends_preserved_off_tick_sibling_after_cancel() {
         r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","slPrice":"110.04"}}"#,
     );
     after_failure_actions(&mut e);
+    list_entry_unfilled(&mut e);
     e.handle(
         1.0,
         Event::Command(Command::CancelOrders {
@@ -2671,6 +3037,7 @@ fn lost_or_inconclusive_rebuild_read_ends_known_without_an_unknown_event() {
             r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","slPrice":"110.04"}}"#,
         );
         after_failure_actions(&mut e);
+        list_entry_unfilled(&mut e);
         e.handle(
             1.0,
             Event::Command(Command::CancelOrders {

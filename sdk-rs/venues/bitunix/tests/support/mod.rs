@@ -205,3 +205,10 @@ pub fn startup_recording(
     );
     (e, private.unwrap(), sent, armed)
 }
+/// The fixture's entry as listed before any of it filled; the venue's later read still counts.
+pub fn list_entry_unfilled(e: &mut TestEngine) {
+    let mut entry = e.store().order("one").unwrap().clone();
+    entry.filled = 0.0;
+    entry.remaining = entry.amount;
+    e.store_mut().upsert_order(entry);
+}
