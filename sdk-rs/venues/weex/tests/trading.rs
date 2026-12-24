@@ -933,17 +933,74 @@ fn a_leg_that_cannot_go_alone_does_not_hold_back_the_other_cancels() {
         assert_eq!(status(&e, id), OrderStatus::Open, "{id}");
     }
 
-    // A refused cancel among the rest still names the legs that stayed.
+    // A refused cancel does not stop the ones after it, and every order that stayed is named.
     let (mut e, sent) = start();
     let refused = json!({"orderId":"66","success":false,"errorCode":"42002","errorMessage":"busy"});
     let actions = response(&mut e, &sent[0], refused);
+    let sent = writes(&actions);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].url.ends_with("/algoOrder?orderId=77"));
+    let actions = response(&mut e, &sent[0], json!({"orderId":"77","success":true}));
     let error = failure(&actions);
+    for part in ["55__tp, 55__sl", "Order 66 wasn’t cancelled", "busy"] {
+        assert!(error.message.contains(part), "{}", error.message);
+    }
+    assert!(!error.message.contains("other orders were cancelled"));
+    assert_eq!(error.outcome, None);
+    assert_eq!(status(&e, "66"), OrderStatus::Open);
+    assert_eq!(status(&e, "77"), OrderStatus::Canceled);
+}
+#[test]
+fn every_refused_cancel_is_named_and_an_unclear_one_still_stops() {
+    let start = || {
+        let mut e = engine();
+        import_orders(
+            &mut e,
+            json!([]),
+            json!([
+                position_leg("66", "STOP_MARKET", "67000", "0"),
+                position_leg("77", "TAKE_PROFIT_MARKET", "71000", "0"),
+                position_leg("88", "STOP_MARKET", "66000", "0")
+            ]),
+        );
+        let actions = command(
+            &mut e,
+            Command::CancelOrders {
+                command: 1,
+                ids: ["66", "77", "88"].map(str::to_owned).into(),
+            },
+        );
+        let refused =
+            json!({"orderId":"66","success":false,"errorCode":"42002","errorMessage":"busy"});
+        let actions = response(&mut e, &writes(&actions)[0], refused);
+        let next = writes(&actions).pop().unwrap();
+        assert!(next.url.ends_with("/algoOrder?orderId=77"));
+        (e, next)
+    };
+    let (mut e, next) = start();
+    let actions = response(
+        &mut e,
+        &next,
+        json!({"orderId":"77","success":false,"errorCode":"42002","errorMessage":"late"}),
+    );
+    let last = writes(&actions).pop().unwrap();
+    let actions = response(&mut e, &last, json!({"orderId":"88","success":true}));
+    let error = failure(&actions);
+    for part in ["Order 66 wasn’t", "busy", "Order 77 wasn’t", "late"] {
+        assert!(error.message.contains(part), "{}", error.message);
+    }
+    assert_eq!(e.store().order("88").unwrap().status, OrderStatus::Canceled);
+
+    let (mut e, next) = start();
+    let actions = response(&mut e, &next, json!({"orderId":"9"}));
+    assert!(writes(&actions).is_empty());
+    let error = failure(&actions);
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
     assert!(
-        error.message.contains("busy") && error.message.contains("55__sl"),
+        error.message.contains("Order 66 wasn’t cancelled"),
         "{}",
         error.message
     );
-    assert_eq!(status(&e, "66"), OrderStatus::Open);
 }
 #[test]
 fn an_unclear_reply_to_cancelling_an_entry_and_its_legs_is_unknown_and_never_resent() {

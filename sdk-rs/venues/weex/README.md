@@ -49,7 +49,8 @@ second entry first could fill both.
 
 A cancel naming a leg without its entry therefore leaves that leg in place. With other orders in the
 same command ("cancel all stops"), those are cancelled first and the command then fails naming the
-legs that stayed; with nothing else to cancel it is refused `NotSent` (TEAL-1169).
+legs that stayed; with nothing else to cancel it is refused `NotSent` (TEAL-1169). An order WEEX
+refuses to cancel does not stop the ones after it, and the error names each; an unclear reply does.
 Naming the entry, with or without its legs, still cancels it once. Position TP/SL are placed one leg
 per order, each with its own id, so cancelling one leaves the other resting.
 
