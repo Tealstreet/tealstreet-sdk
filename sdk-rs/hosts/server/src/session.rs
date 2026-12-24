@@ -1575,6 +1575,14 @@ impl Session {
                 }
                 self.reset_settings(request);
             }
+            Inbound::RiskPolicy(policy) => {
+                if !authenticated {
+                    return Err(Close::Policy("Unauthenticated risk policy rejected"));
+                }
+                if text.len() <= 4_096 {
+                    self.deliver_risk_policy(policy);
+                }
+            }
             Inbound::Msg(msg) => {
                 if msg.op == "set-publish-interval" {
                     self.set_publish_interval(msg);
@@ -2376,6 +2384,42 @@ impl Session {
             .client
             .publication
             .send_modify(|preferences| preferences.tickers = tickers);
+    }
+
+    fn deliver_risk_policy(&self, policy: envelope::RiskPolicy) {
+        let name = &policy.account_name;
+        let Some(joined) = self.joined.get(name) else {
+            return;
+        };
+        if policy.revision > 9_007_199_254_740_991
+            || !policy.mode["enabled"].is_boolean()
+            || !policy.mode["autoStopLoss"].is_boolean()
+            || joined.admitted_mode != envelope::AccountSigningMode::Delegated
+            || joined.account.delegated().is_none()
+            || !joined.account.running.io_allowed()
+            || joined
+                .account
+                .running
+                .automation_risk_policy()
+                .is_some_and(|(reported, _)| reported >= policy.revision)
+            || self.pending_verifications.contains_key(name)
+            || self.moved_by_drain()
+            || !joined.out.order_binding(policy.instance_id.as_deref())
+            || !self.registry.holds_label(
+                &joined.account,
+                self.socket,
+                joined.out.account_label(&joined.account.name),
+            )
+        {
+            return;
+        }
+        joined
+            .account
+            .deliver_risk_policy(crate::resident_auto_stop::Delivery {
+                revision: policy.revision,
+                mode: policy.mode,
+                ..Default::default()
+            });
     }
 
     async fn msg(&mut self, msg: AccountMsg) {

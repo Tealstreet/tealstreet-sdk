@@ -1719,6 +1719,21 @@ a socket uses, as one more in-process client:
   - Algos are owned by the account entry in `accounts.rs` and die on dispose. Chases and TWAPs keep running while the account is parked.
 - **Wire:** algo ops (`chaser:*`, `twap:*`, `exec`) reach the algo through a registry in `accounts.rs`: `fn algo(op) -> Option<&dyn AlgoFactory>`. Replies use the existing op names.
 
+### Hosted risk policy delivery (TEAL-656)
+
+A current DELEGATED registration sends `{"t":"risk.policy","d":{"accountName":...,
+"instanceId":...,"revision":...,"mode":...}}`. The mode has effective
+`enabled` and `autoStopLoss` booleans and, for a governed account, its resolved
+max loss, buffer and floor. Off and exempt both report disabled. It is bound to
+the socket's joined registration and supplies no order authority. Absent
+reports remain distinct from a reported revision zero. The session drops a
+frame no newer than the account's highest report. `Account::deliver_risk_policy`
+itself still forwards every delivery to the algo host (the resident restores
+each one's ownership record, TEAL-873); its revision mailbox and
+`Running::automation_risk_policy`, which dispatch reads for the gate before an
+automated opening, keep the highest. Per-side Auto SL state and resident activation remain with
+their respective rollout prerequisites.
+
 ### Resident Auto SL (TEAL-835)
 
 `src/resident_auto_stop.rs` runs `safe-cex-enforced-risk`'s Auto SL maintainer (`host::maintainer`,

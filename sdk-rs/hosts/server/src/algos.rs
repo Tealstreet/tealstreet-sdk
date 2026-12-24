@@ -191,6 +191,7 @@ pub struct Running {
     /// The newest risk policy revision delivered to the account (TEAL-835), published before
     /// the algo host reads it, so a resident round on an older one yields before its next write.
     risk_revision: std::sync::atomic::AtomicU64,
+    automation_risk_policy: Mutex<Option<(u64, bool)>>,
     #[cfg(all(test, feature = "delegated-order-frames"))]
     nuke_read_pause: Mutex<Option<NukeReadPause>>,
 }
@@ -211,9 +212,25 @@ impl Running {
             release_marked: Mutex::new(None),
             unheard_budget: &UNHEARD,
             risk_revision: std::sync::atomic::AtomicU64::new(0),
+            automation_risk_policy: Mutex::new(None),
             #[cfg(all(test, feature = "delegated-order-frames"))]
             nuke_read_pause: Mutex::default(),
         }
+    }
+
+    /// Keeps the highest report for dispatch; an older one is still forwarded to the algo host,
+    /// whose resident restores each delivery's ownership record (TEAL-873).
+    pub(crate) fn report_risk_policy(&self, revision: u64, enforced: bool) {
+        self.note_risk_revision(revision);
+        let mut stored = self.automation_risk_policy.lock().unwrap();
+        if stored.is_none_or(|(previous, _)| previous < revision) {
+            *stored = Some((revision, enforced));
+        }
+    }
+
+    /// Latest report for dispatch admission: revision and whether enforced risk governs this account.
+    pub fn automation_risk_policy(&self) -> Option<(u64, bool)> {
+        *self.automation_risk_policy.lock().unwrap()
     }
 
     pub(crate) fn note_risk_revision(&self, revision: u64) {

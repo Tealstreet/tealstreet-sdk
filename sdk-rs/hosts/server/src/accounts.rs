@@ -1078,7 +1078,8 @@ impl Account {
             // is queued wholly before this one is published, or refused
             // a poisoned lock refuses every resident write, so publishing without it is safe
             let _holders = self.holders.lock();
-            self.running.note_risk_revision(delivery.revision);
+            self.running
+                .report_risk_policy(delivery.revision, delivery.mode["enabled"] == true);
         }
         self.algos.as_ref().is_some_and(|algos| {
             algos
