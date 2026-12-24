@@ -1812,7 +1812,11 @@ fn fallback_to_fill_read(e: &mut TestEngine, command: u32) -> safe_cex_engine::H
     );
     let read = requests(e).remove(0);
     assert_eq!(read.method, safe_cex_engine::Method::Get, "{}", read.url);
-    assert!(read.url.contains("get_order_detail"), "{}", read.url);
+    assert!(
+        read.url.contains("get_order_detail?orderId=one"),
+        "{}",
+        read.url
+    );
     read
 }
 fn final_detail(status: &str, filled: &str) -> String {
@@ -1828,27 +1832,60 @@ fn fallback_to_replacement_actions(e: &mut TestEngine, command: u32) -> Vec<Acti
 
 #[test]
 fn a_refused_attached_edit_places_only_what_had_not_filled() {
+    // Live (2026-12-24), an entry cancelled after a partial fill reads PART_FILLED_CANCELED.
+    // A rest off the size step goes down to it, never up.
+    for (status, filled, rest) in [
+        ("CANCELED", "1", "2"),
+        ("PART_FILLED_CANCELED", "1", "2"),
+        ("PART_FILLED_CANCELED", "1.0004", "1.999"),
+        ("PART_FILLED_CANCELED", "2.9", "0.1"),
+    ] {
+        let (mut e, _) = startup();
+        let read = fallback_to_fill_read(&mut e, 1110);
+        reply(&mut e, read.id, &final_detail(status, filled));
+        let replacement = requests(&mut e).remove(0);
+        assert!(replacement.url.ends_with("/place_order"));
+        let body: serde_json::Value =
+            serde_json::from_str(replacement.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["qty"], rest, "{status} {filled}");
+        assert_eq!(body["tpPrice"], "79");
+        assert_eq!(body["side"], "SELL");
+        assert_eq!(body["price"], "100");
+    }
+}
+
+/// The size belongs to the entry: one sent with its stop is refused, not dropped.
+#[test]
+fn a_size_sent_with_an_attached_edit_is_refused_before_anything_is_sent() {
     let (mut e, _) = startup();
-    let read = fallback_to_fill_read(&mut e, 1110);
-    reply(&mut e, read.id, &final_detail("CANCELED", "1"));
-    let replacement = requests(&mut e).remove(0);
-    assert!(replacement.url.ends_with("/place_order"));
-    let body: serde_json::Value =
-        serde_json::from_str(replacement.body.as_deref().unwrap()).unwrap();
-    assert_eq!(body["qty"], "2", "the part that filled is not placed again");
-    assert_eq!(body["tpPrice"], "79");
+    e.handle(
+        1.0,
+        Event::Command(Command::AmendOrder {
+            command: 1113,
+            id: "one__tp".into(),
+            price: Some(79.0),
+            amount: Some(2.0),
+        }),
+    );
+    let (error, wrote) = failed_without_write(&mut e, 1113);
+    assert!(!wrote);
+    assert!(error.contains("its size can’t be changed"), "{error}");
 }
 
 #[test]
 fn a_refused_attached_edit_places_nothing_once_its_order_has_filled() {
-    for (status, filled) in [("FILLED", "3"), ("CANCELED", "3")] {
+    for (status, filled) in [
+        ("FILLED", "3"),
+        ("CANCELED", "3"),
+        ("PART_FILLED_CANCELED", "2.9999"),
+    ] {
         let (mut e, _) = startup();
         let read = fallback_to_fill_read(&mut e, 1111);
         reply(&mut e, read.id, &final_detail(status, filled));
         let (error, wrote) = failed_without_write(&mut e, 1111);
         assert!(!wrote, "{status}");
         assert!(
-            error.contains("Your BTCUSDT order filled before its edit; the edit was not applied"),
+            error.contains("Your BTCUSDT order filled before its edit; the edit was not applied. Any stop loss or take profit it had stays at its old price. Check your position."),
             "{status}: {error}"
         );
     }
@@ -1856,14 +1893,33 @@ fn a_refused_attached_edit_places_nothing_once_its_order_has_filled() {
 
 #[test]
 fn a_refused_attached_edit_places_nothing_when_the_fill_is_not_known() {
-    // Lost, still working, unreadable, another order, and a total below a fill already seen.
-    for answer in [
-        None,
-        Some(final_detail("PART_FILLED", "1")),
-        Some(r#"{"code":0,"data":null}"#.to_owned()),
-        Some(r#"{"code":10007,"msg":"sign error"}"#.to_owned()),
-        Some(final_detail("CANCELED", "1").replace("\"one\"", "\"two\"")),
-        Some(final_detail("CANCELED", "0")),
+    // Lost, still working, ended by Bitunix, unreadable, refused, another order or symbol,
+    // an unknown status, more filled than ordered, and a total below a fill already seen.
+    const UNREAD: &str = "Bitunix didn’t confirm how much of your BTCUSDT order filled before it was cancelled for this edit, so the rest was not placed again. Check your open orders and position before trying again.";
+    const WORKING: &str = "Bitunix hasn’t finished cancelling your BTCUSDT order for this edit, so the edit was not applied and nothing was placed. The order may still be open. Check your open orders and position before trying again.";
+    const ENDED: &str = "Bitunix ended your BTCUSDT order before its edit, so the edit was not applied and nothing was placed again. Check your position before trying again.";
+    for (answer, says) in [
+        (None, UNREAD),
+        (Some(final_detail("PART_FILLED", "1")), WORKING),
+        (Some(final_detail("NEW_", "1")), WORKING),
+        (Some(final_detail("SYSTEM_CANCELED", "1")), ENDED),
+        (Some(final_detail("EXPIRED", "1")), ENDED),
+        (Some(final_detail("SOMETHING_NEW", "1")), UNREAD),
+        (Some(r#"{"code":0,"data":null}"#.to_owned()), UNREAD),
+        (
+            Some(r#"{"code":10007,"msg":"sign error"}"#.to_owned()),
+            UNREAD,
+        ),
+        (
+            Some(final_detail("CANCELED", "1").replace("\"one\"", "\"two\"")),
+            UNREAD,
+        ),
+        (
+            Some(final_detail("CANCELED", "1").replace("BTCUSDT", "ETHUSDT")),
+            UNREAD,
+        ),
+        (Some(final_detail("CANCELED", "4")), UNREAD),
+        (Some(final_detail("CANCELED", "0")), UNREAD),
     ] {
         let (mut e, s) = startup();
         let read = fallback_to_fill_read(&mut e, 1112);
@@ -1897,19 +1953,11 @@ fn a_refused_attached_edit_places_nothing_when_the_fill_is_not_known() {
         assert_eq!(errors.len(), 1, "{answer:?}: {actions:?}");
         // The edit was refused but its order is cancelled: never "not sent" or "refused".
         assert_eq!(errors[0].outcome, None, "{answer:?}");
-        let text = errors[0].legacy_text();
-        assert!(
-            text.contains("how much of your BTCUSDT order filled before it was cancelled for this edit, so the rest was not placed again"),
-            "{answer:?}: {text}"
-        );
-        assert_eq!(text.matches("Check your open orders").count(), 1, "{text}");
         assert_eq!(
-            text.contains("may still be open"),
-            answer
-                .as_ref()
-                .is_some_and(|body| body.contains("PART_FILLED")),
-            "{text}"
+            errors[0].cause_code, None,
+            "{answer:?}: a read wrote nothing"
         );
+        assert_eq!(errors[0].legacy_text(), says, "{answer:?}");
     }
 }
 
@@ -2178,6 +2226,7 @@ fn parity_parent_rebuild_sends_preserved_off_tick_sibling_after_cancel() {
 #[test]
 // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: bitunix | cancel-recreate-edit-fallback
 // TS packages/safe-cex/src/__tests__/reference/bitunix/bitunix.exchange.ts:1751-1815,2278-2288.
+// This now deliberately differs from TS, which places the full size again (TEAL-1166).
 fn parity_amend_fallback_sends_the_rounded_payload() {
     let (mut e, socket) = startup();
     event(
