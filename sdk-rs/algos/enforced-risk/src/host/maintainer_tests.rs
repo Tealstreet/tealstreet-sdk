@@ -3710,6 +3710,40 @@ fn one_whole_stop_venues_wait_for_the_balance_and_the_judgement() {
     }
 }
 
+// TEAL-1058: NaN or infinity is no reading, so it waits as an unread balance does; 0 or less is one
+#[test]
+fn a_balance_that_is_no_finite_number_waits_as_an_unread_one() {
+    for orders in [Vec::new(), vec![stop("a", 57_000.0)]] {
+        for balance in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut world = unread_balance();
+            world.balance_loaded = true;
+            world.adjusted_balance = balance;
+            world.set_orders(orders.clone());
+            world.pricing.committed_loss.set(Some(0.0));
+            let frozen = world.state.frozen().clone();
+            look(&mut world);
+            assert!(world.sent.is_empty(), "{balance}: {:?}", world.sent);
+            assert_eq!(world.state.frozen(), &frozen, "{balance}");
+            world.adjusted_balance = 10_000.0;
+            world.pass();
+            assert_eq!(world.sent.len(), 1, "{balance}: {:?}", world.sent);
+        }
+        for balance in [0.0, -50.0] {
+            let mut world = unread_balance();
+            world.balance_loaded = true;
+            world.adjusted_balance = balance;
+            world.set_orders(orders.clone());
+            world.pass();
+            assert_eq!(world.sent.len(), 1, "{balance} is a reading");
+        }
+    }
+    let mut fixed = unread_balance();
+    fixed.state.mode.max_loss = MaxLoss::Amount { value: 100.0 };
+    fixed.adjusted_balance = f64::NAN;
+    fixed.pass();
+    assert!(!fixed.sent.is_empty(), "a fixed amount needs no balance");
+}
+
 const CLOID: &str = "0x74736173000000000000000000000001";
 
 /// An own resting entry of `status` and its stop, as `exchange`'s engine lists them (TEAL-1076).
