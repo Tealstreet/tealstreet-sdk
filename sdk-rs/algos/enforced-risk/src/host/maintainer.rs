@@ -4223,9 +4223,11 @@ impl SidePass {
             }
         }
         if ctx.maintainer.arrivals_by_id
-            && !self
-                .fresh(ctx)
-                .is_some_and(|(plan, price)| self.replacement_covers(ctx, &stop, &plan, price))
+            && !self.fresh(ctx).is_some_and(|(plan, planned)| {
+                // never let go of a nearer stop for the closed trade's price (TEAL-1071)
+                let price = self.held_stop_price(ctx, &plan, planned);
+                self.replacement_covers(ctx, &stop, &plan, price)
+            })
         {
             return self.keep_until_covered(ctx, &stop, after);
         }

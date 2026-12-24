@@ -2254,7 +2254,9 @@ impl Resident {
             Action::Pause { delay_ms } => {
                 // nothing is out, so a page that joins or an account that stops is told at once
                 let pause = Duration::from_millis(*delay_ms as u64);
-                let _ = self.while_taking_inputs(state, tokio::time::sleep(pause)).await;
+                let _ = self
+                    .while_taking_inputs(state, tokio::time::sleep(pause))
+                    .await;
                 return SendResult::Done { ids: Vec::new() };
             }
             // only Coinbase asks, and its engine cannot prove an orders read (`refreshes_orders`)
