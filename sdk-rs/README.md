@@ -121,8 +121,8 @@ a retired generation is never reinstated on that binding.
 Bound restores refuse pre-release-8 untagged rows with a visible error; see the
 [TWAP ownership contract](algos/twap/README.md) for the exact messages.
 
-| Crate | Purpose |
-| --- | --- |
+| Crate             | Purpose                                                                                                |
+| ----------------- | ------------------------------------------------------------------------------------------------------ |
 | `safe-cex-crypto` | Signing primitives: HMAC, Ed25519, P-256, EIP-712, Starknet SNIP-12, Lighter Poseidon2/Schnorr, zkLink |
 
 EIP-712 venues encode their fixed domain and message words locally. Shared crypto
@@ -145,7 +145,7 @@ the private position row has not changed.
 | Bybit inverse perpetuals and dated futures (`bybitinverse`, plus `bybit` with `enableInverseMarkets`) | `unrealisedPnl`, settle coin                              | Engine output; internal positions and balance calculations retain native inputs                   |
 | Binance COIN-M perpetuals and delivery futures (`binanceinverse`, `Variant::CoinM`)                   | REST `unRealizedProfit`, private stream `up`, margin coin | Engine output                                                                                     |
 | Bitget Classic COIN-FUTURES (`bitgetinverse`)                                                         | `unrealizedPL`, margin coin                               | Engine output; inverse UTA remains unsupported                                                    |
-| OKX inverse swaps and supported EEA X-Perps (`okx`, `okxdemo`, `okxeu`, `okxeudemo`)                            | `upl`, settlement currency                                | OKX's mapper already converts base-coin `upl` at mark; engine output passes its USD value through |
+| OKX inverse swaps and supported EEA X-Perps (`okx`, `okxdemo`, `okxeu`, `okxeudemo`)                  | `upl`, settlement currency                                | OKX's mapper already converts base-coin `upl` at mark; engine output passes its USD value through |
 
 The other current discovery paths do not expose inverse positions: Kraken lists
 only `PF_` products (excluding `PI_`/`FI_` inverse contracts); KuCoin selects
@@ -206,10 +206,28 @@ A standalone `stop_market` or `take_profit_market` order fires at `triggerPrice`
 market when `price` agrees with it or is absent. When the two differ it is a stop-limit:
 fire at `triggerPrice`, rest at `price`. An adapter that reads only one of them places a
 different order than the one asked for, so the engine refuses a two-price stop `NotSent`
-before any venue sees it (`PlaceOrderOpts::stop_limit_refusal`) unless the venue declares
+before any venue sees it (`PlaceOrderOpts::settle_trigger`) unless the venue declares
 `Venue::places_stop_limits` and formats `PlaceOrderOpts::stop_limit_price`. OKX, Phemex
 perpetuals and Bitget futures do. They need a size (a whole-position stop runs at market only,
 OKX 51330) and good-till-cancelled.
+
+### Entries with a trigger price (TEAL-1194)
+
+The same rule covers a `limit` or `market` order with a non-zero `triggerPrice`: it waits for the
+trigger, then goes out at its limit or at market. Adapters that never read the trigger there put
+the order straight on the book. `Venue::trigger_entries` says what a venue does instead:
+
+| Venue                                     | Result                                                                       |
+| ----------------------------------------- | ---------------------------------------------------------------------------- |
+| Bybit, Binance USD-M and Portfolio Margin | sent as `conditional`, keeps `reduceOnly` and `timeInForce`                  |
+| BloFin                                    | sent as `conditional`, keeps `reduceOnly`; good-till-cancelled only          |
+| Paradex                                   | sent as `conditional`, limit only, keeps `timeInForce`; `reduceOnly` refused |
+| OKX, WEEX                                 | sent as `conditional`, good-till-cancelled only; `reduceOnly` refused        |
+| Backpack                                  | sent as typed: its limit and market orders take a trigger                    |
+| Every other venue                         | refused `NotSent`                                                            |
+
+`close` with a trigger is refused everywhere the order would become a `conditional`. A flag the
+venue's trigger order cannot carry is refused, never dropped.
 
 ## Journal-only Unknown telemetry
 
@@ -430,6 +448,7 @@ package is about a tenth of the combined engine's bytes and cold-load CPU
 `--venue hyperliquid` (or any venue name) builds that venue's family in place
 of the combined bindings, for replay gates. CI applies the 1.2 MB budget to
 every family package.
+
 ## Replay tapes
 
 From the repository root, `corepack yarn rust:test-harness` checks the tape
@@ -517,7 +536,6 @@ fills omit both. MEXC and WEEX retain their live realized-PnL fields and absolut
 fees. This does not change the separate gross realized-PnL convention used by
 historical execution queries.
 
-
 Private account-read dispatchers may call `Cx::tag_account_read` after selecting
 the signer. The pure `Venue::account_auth_outcome` hook returns only definitive
 final evidence, respecting typed validity, existing retry admission and session
@@ -525,7 +543,6 @@ generation fences. Core preserves captured slot/scope through streamed and
 buffered continuations, suppresses recovery on missing lists, and emits ordered
 `Notice::AccountAuth` context to the host. Public/unsigned/trading requests remain
 untagged; generic HTTP or business success is not credential evidence.
-
 
 ## Expected order refusal causes (TEAL-208)
 

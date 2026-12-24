@@ -3316,6 +3316,12 @@ impl Venue for BybitLinear {
         true
     }
 
+    fn trigger_entries(&self) -> safe_cex_engine::model::TriggerEntries {
+        safe_cex_engine::model::TriggerEntries::Conditional {
+            reduce_only: true,
+            time_in_force: true,
+        }
+    }
     fn display_name(&self) -> Option<&str> {
         Some(if self.variant.is_hyro() {
             "HyroTrader"

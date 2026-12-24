@@ -285,7 +285,7 @@ const marketFillPrice = (exchange: ExchangeLike, symbol: string, side: OrderSide
 };
 
 const legOf = (exchange: ExchangeLike, order: PlaceOrderOpts): EnforcedRiskLeg => {
-  if (order.type === OrderType.Market)
+  if (order.type === OrderType.Market && order.triggerPrice === undefined)
     return { price: marketFillPrice(exchange, order.symbol, order.side), nativeSize: order.amount, marketFilled: true };
   if (order.type === OrderType.Limit && order.triggerPrice === undefined)
     return { price: order.price ?? NaN, nativeSize: order.amount, marketFilled: false };

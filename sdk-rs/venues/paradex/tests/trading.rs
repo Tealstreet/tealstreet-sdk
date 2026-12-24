@@ -4180,3 +4180,24 @@ fn review_unknown_telemetry_carries_decimal_accepted_ids() {
         events[0]
     );
 }
+
+// TEAL-1194: a triggered limit is Paradex's own stop limit; a reduce-only one can't be.
+#[test]
+fn an_entry_with_a_trigger_is_a_stop_limit() {
+    let mut triggered = opts(OrderType::Limit);
+    triggered.client_order_id = None;
+    triggered.trigger_price = Some(110.);
+    let mut h = private();
+    place(&mut h, 1, vec![triggered.clone()]);
+    let request = h.take("/orders");
+    let payload: Payload = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    assert_eq!(payload.kind, "STOP_LIMIT");
+    assert_eq!(payload.price.as_deref(), Some("100"));
+    assert_eq!(payload.trigger_price.as_deref(), Some("110"));
+
+    triggered.reduce_only = Some(true);
+    let mut h = private();
+    place(&mut h, 2, vec![triggered]);
+    assert!(h.result(2).unwrap_err().contains("reduce-only"));
+    assert_eq!(order_posts(&h), 0);
+}

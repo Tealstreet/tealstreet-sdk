@@ -5088,6 +5088,13 @@ pub trait Venue {
         false
     }
 
+    /// How placement takes a limit or market order carrying a `triggerPrice` (TEAL-1194). An
+    /// adapter that ignores the trigger would put it straight on the book, so the default refuses.
+    #[inline]
+    fn trigger_entries(&self) -> crate::model::TriggerEntries {
+        crate::model::TriggerEntries::Unsupported
+    }
+
     /// Whether every write a command makes is a managed request owned by that command's entry
     /// (or an execution it joins), so a host send authority reaches it (TEAL-872). A venue with
     /// any unmanaged command write (`Cx::request` plus a legacy signing selection) keeps false,
@@ -7666,11 +7673,13 @@ impl<V: Venue> Engine<V> {
                     );
                     return;
                 }
-                if let Command::PlaceOrders { command, orders } = &command
-                    && let Some(reason) = orders.iter().find_map(|order| {
-                        order.stop_limit_refusal(
+                let mut command = command;
+                if let Command::PlaceOrders { command, orders } = &mut command
+                    && let Some(reason) = orders.iter_mut().find_map(|order| {
+                        order.settle_trigger(
                             self.venue.display_name(),
                             self.venue.places_stop_limits(),
+                            self.venue.trigger_entries(),
                         )
                     })
                 {

@@ -656,7 +656,7 @@ fn market_entry_with_zero_brackets_places_only_the_entry() {
 fn trigger_price_is_refused_unless_it_repeats_the_stop_price() {
     for (kind, trigger, says) in [
         ("stop_market", 98., "Stops with a limit price"),
-        ("limit", 99., "triggerPrice"),
+        ("limit", 99., "trigger price"),
     ] {
         let (mut e, _, _) = ready(false);
         let mut o = opts(kind, 99.);

@@ -523,7 +523,7 @@ fn assert_dispatched_ambiguity_for<'a>(
                         "protective-create" => "stop_market",
                         _ => "conditional",
                     };
-                    let orders = serde_json::from_value(serde_json::json!([{"symbol":"BTCUSDT","type":kind,"side":"sell","amount":1,"price":if kind == "stop_market" { 61000 } else { 55000 },"triggerPrice":61000,"reduceOnly":operation != "algo-create"}])).unwrap();
+                    let orders = serde_json::from_value(serde_json::json!([{"symbol":"BTCUSDT","type":kind,"side":"sell","amount":1,"price":if kind == "stop_market" { 61000 } else { 55000 },"triggerPrice":(operation != "create").then_some(61000),"reduceOnly":operation != "algo-create"}])).unwrap();
                     (
                         Command::PlaceOrders { command: 7, orders },
                         match operation {
@@ -6498,4 +6498,26 @@ fn a_put_back_waits_for_every_earlier_chunk() {
     }
     assert_eq!(paths, ["cancel-tpsl:10", "cancel-tpsl:1", "order-tpsl"]);
     assert!(h.failures.is_empty(), "{:?}", h.failures.last());
+}
+
+// TEAL-1194: BloFin only read the trigger of a `conditional`, so a triggered limit rested plainly.
+#[test]
+fn an_entry_with_a_trigger_is_a_trigger_order() {
+    for (kind, order_price) in [("limit", "60000"), ("market", "-1")] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        place(
+            &mut h,
+            &format!(
+                r#"[{{"symbol":"BTCUSDT","type":"{kind}","side":"sell","amount":1,"price":60000,"triggerPrice":62000,"reduceOnly":true}}]"#
+            ),
+        );
+        let r = h.take("order-algo");
+        let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
+        assert_eq!(p["orderType"], "trigger");
+        assert_eq!(p["triggerPrice"], "62000");
+        assert_eq!(p["orderPrice"], order_price);
+        assert_eq!(p["reduceOnly"], "true");
+    }
 }
