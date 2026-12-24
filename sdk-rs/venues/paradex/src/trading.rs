@@ -435,7 +435,8 @@ fn prepare(
             OrderType::Limit => "LIMIT",
             OrderType::Market => "MARKET",
             OrderType::Conditional => "STOP_LIMIT",
-            OrderType::StopLoss => "STOP_MARKET",
+            // Not STOP_MARKET, which Paradex cannot edit in place (`editable_trigger`).
+            OrderType::StopLoss => "STOP_LOSS_MARKET",
             OrderType::TakeProfit => "TAKE_PROFIT_MARKET",
             OrderType::TrailingStopLoss => {
                 return Err("Paradex trailing orders are unsupported".into());
@@ -648,10 +649,7 @@ fn place_operations(
                 child.stop_loss = None;
                 child.reduce_only = Some(true);
                 child.time_in_force = None;
-                let mut payload = prepare(cx, &child, true, None)?;
-                if kind == OrderType::StopLoss {
-                    payload.kind = "STOP_LOSS_MARKET";
-                }
+                let payload = prepare(cx, &child, true, None)?;
                 let (body, step) = signed(
                     account,
                     signer,

@@ -55,9 +55,11 @@ Leverage requests carry a JSON integer.
 After an amendment, another amendment requires coherent native order evidence;
 an old replica response cannot restore the previous signed price, size or trigger.
 
-`STOP_LOSS_MARKET` (bracket stops) and `TAKE_PROFIT_MARKET` orders are edited in place with
+Stop losses are placed as `STOP_LOSS_MARKET` and take profits as `TAKE_PROFIT_MARKET`,
+alone or in a bracket, always reduce-only. Both are edited in place with
 `PUT /orders/{id}`. Paradex refuses that for `STOP_MARKET` and `STOP_LIMIT`
-(`ORDER_IS_NOT_OPEN`), so those are cancelled and placed anew. An accepted edit is not
+(`ORDER_IS_NOT_OPEN`), so those (older stops, or stops placed
+elsewhere) are cancelled and placed anew, a stop loss as `STOP_LOSS_MARKET`. An accepted edit is not
 proof: Paradex answers 200 with the new trigger even when it then drops the edit, for a
 trigger past the market or a size above the position, and it reports no reason. The order
 is therefore re-read, up to three times. A row still at its old version is a refusal with
@@ -69,6 +71,10 @@ Checked live 2026-12-24: for a dropped edit `orders.ALL` sends the old row again
 showed on the stream. An applied edit sends one row with the new trigger and a newer
 `last_updated_at`. If the stream did show the edit but the reads keep the old version, the
 outcome is Unknown and the row goes back to what the reads show.
+
+Paradex accepts a stop or take profit whose trigger is already past the market, then closes
+it with `INVALID_TPSL_TRIGGER_PRICE`; that is reported as an `order.rejected` notice.
+`STOP_MARKET` would instead rest and trigger from the other side.
 
 `docs/plans/RUST_PARADEX.md` records phase reviews and replay gates. The harness
 verifies emitted authentication/order signatures independently and replays

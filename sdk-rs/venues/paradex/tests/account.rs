@@ -1676,6 +1676,45 @@ fn the_user_s_own_cancel_is_not_logged_as_a_rejection() {
 }
 
 #[test]
+fn a_trigger_past_the_market_is_reported_in_plain_words() {
+    for (kind, side, name) in [
+        ("STOP_LOSS_MARKET", "SELL", "stop loss"),
+        ("STOP_LOSS_MARKET", "BUY", "stop loss"),
+        ("TAKE_PROFIT_MARKET", "SELL", "take profit"),
+        ("TAKE_PROFIT_MARKET", "BUY", "take profit"),
+    ] {
+        let (mut h, socket) = loaded();
+        authenticate(&mut h, socket);
+        h.now += 5_000.;
+        h.actions.clear();
+        let row = ORDER
+            .replace("\"type\":\"LIMIT\"", &format!("\"type\":\"{kind}\""))
+            .replace("\"side\":\"BUY\"", &format!("\"side\":\"{side}\""))
+            .replace("\"status\":\"OPEN\"", "\"status\":\"CLOSED\"")
+            .replace(
+                "\"instruction\":\"GTC\"",
+                "\"instruction\":\"GTC\",\"flags\":[\"REDUCE_ONLY\"],\"trigger_price\":\"105\",\"cancel_reason\":\"INVALID_TPSL_TRIGGER_PRICE\"",
+            )
+            .replace("1700000000000", "1700000005000");
+        order_update(&mut h, socket, &row);
+        let expected = format!(
+            "Paradex didn’t place your BTC-USD-PERP {name} at 105: that price is already past the market. Check the trigger price before trying again."
+        );
+        let notices: Vec<_> = h
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notice(safe_cex_engine::Notice::Event(event)) => {
+                    Some(event.message.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices, [expected], "{kind} {side}");
+    }
+}
+
+#[test]
 fn a_post_only_cancel_keeps_its_notice_and_ends_with_the_typed_reason() {
     let (mut h, socket) = loaded();
     authenticate(&mut h, socket);

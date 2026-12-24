@@ -1717,8 +1717,36 @@ fn an_untriggered_stop_edit_cancels_and_replaces() {
     confirm_stop_cancel(&mut h);
     let place = h.take("/orders");
     let payload: Payload = serde_json::from_str(place.body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        payload.kind, "STOP_LOSS_MARKET",
+        "the next move is in place"
+    );
     assert_eq!(payload.trigger_price.as_deref(), Some("91"));
     assert_eq!(payload.size.as_deref(), Some("3"));
+}
+
+#[test]
+fn standalone_stops_are_placed_as_the_kinds_paradex_edits_in_place() {
+    for (kind, native) in [
+        (OrderType::StopLoss, "STOP_LOSS_MARKET"),
+        (OrderType::TakeProfit, "TAKE_PROFIT_MARKET"),
+    ] {
+        for (side, wire) in [(OrderSide::Buy, "BUY"), (OrderSide::Sell, "SELL")] {
+            let mut h = private();
+            let mut order = opts(kind);
+            order.side = side;
+            order.client_order_id = None;
+            place(&mut h, 14, vec![order]);
+            let request = h.take("/orders");
+            let body = request.body.as_deref().unwrap();
+            assert!(body.contains(&format!(r#""side":"{wire}""#)), "{body}");
+            let payload: Payload = serde_json::from_str(body).unwrap();
+            assert_eq!(payload.kind, native);
+            assert_eq!(payload.trigger_price.as_deref(), Some("100"));
+            assert_eq!(payload.price, None);
+            assert_eq!(payload.flags, Some(vec!["REDUCE_ONLY".to_owned()]));
+        }
+    }
 }
 
 #[test]
