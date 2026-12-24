@@ -3340,6 +3340,7 @@
     "exchange-cancel-reason-delisted": "The market was delisted.",
     "exchange-cancel-reason-liquidated": "Your position was liquidated.",
     "exchange-cancel-reason-vault-withdrawal": "Its margin was needed for a vault withdrawal.",
+    "exchange-cancel-reason-larger-than-position": "Nothing was closed. This happens when the order is larger than the open position.",
     "exchange-cancel-reason-other": "Reason: {{reason}}"
   },
   "module-draft-marker": "(draft)",
