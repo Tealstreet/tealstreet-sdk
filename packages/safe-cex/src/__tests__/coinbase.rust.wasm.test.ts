@@ -447,7 +447,7 @@ describe('retained Coinbase Rust family oracle', () => {
         receipts: [{ symbol: 'BTC-USD', kind: 'clientOrderId', identity: secondId }],
       }),
     );
-    // A random order ID can decode to a credential word, which log redaction then masks.
+    // Logs are scrubbed, and about 1 in 1,600 random IDs reads as an encoded credential.
     const receipts = JSON.stringify([{ symbol: 'BTC-USD', kind: 'clientOrderId', identity: secondId }]);
     expect(logs).toContain(
       redactDiagnosticData(`[coinbasespot] Late order identity receipt ${secondFailure.receiptKey}: ${receipts}`),

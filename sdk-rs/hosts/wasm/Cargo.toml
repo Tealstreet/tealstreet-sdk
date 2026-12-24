@@ -12,6 +12,8 @@ crate-type = ["cdylib", "rlib"]
 # the combined build link them (LOCAL worker algos run on Rust).
 algos = ["dep:safe-cex-algos", "dep:safe-cex-chaser", "dep:safe-cex-algo-twap"]
 algos-exec = ["algos", "dep:safe-cex-exec"]
+# Algos read a price nothing streams before they trade on it (venues with a ticker interest).
+ticker-interest = ["safe-cex-algos?/ticker-interest", "safe-cex-algo-twap?/ticker-interest", "safe-cex-exec?/ticker-interest", "safe-cex-engine/command-ticker-interest"]
 hosted-operation-proof = ["kraken", "safe-cex-engine/test-support"]
 # Nondefault offline qualification: fixed public fixture credentials only.
 bingx-spot-replay = ["bingx", "dep:safe-cex-venue-bingx", "dep:safe-cex-crypto", "safe-cex-engine/command-order-book"]
@@ -36,7 +38,7 @@ polymarket = ["safe-cex-venues/polymarket", "text-ingress", "safe-cex-engine/com
 coinbase = ["safe-cex-venues/coinbase", "text-ingress", "dispatch-signing", "hosted-signing"]
 # The combined build isolates the startup subscription decoder.
 cold-subscriptions = []
-paradex = ["safe-cex-venues/paradex", "sign-meta", "dispatch-signing", "address-nonce", "hosted-wallet"]
+paradex = ["safe-cex-venues/paradex", "sign-meta", "dispatch-signing", "address-nonce", "hosted-wallet", "hosted-join-proof"]
 apexomni = ["safe-cex-venues/apexomni", "text-ingress", "safe-cex-engine/command-apexomni", "dispatch-signing", "hosted-signing"]
 txflow = ["safe-cex-venues/txflow", "text-ingress", "dispatch-signing", "address-nonce", "hosted-wallet"]
 kraken = ["safe-cex-venues/kraken", "text-ingress", "sign-meta", "dispatch-signing", "hosted-signing"]
@@ -89,7 +91,7 @@ cryptocom = ["safe-cex-venues/cryptocom", "text-ingress", "dispatch-signing", "h
 binance = ["safe-cex-venues/binance", "text-ingress", "dispatch-signing", "hosted-signing", "safe-cex-algos?/product-semantics", "safe-cex-chaser?/options", "safe-cex-algo-twap?/options", "safe-cex-exec?/options"]
 kucoin = ["safe-cex-venues/kucoin", "dispatch-signing", "text-ingress", "hosted-signing"]
 kucoinspot = ["safe-cex-venues/kucoinspot", "dispatch-signing", "hosted-signing", "text-ingress", "safe-cex-engine/command-kucoinspot"]
-bybit = ["safe-cex-venues/bybit", "text-ingress", "dispatch-signing", "hosted-signing", "safe-cex-algos?/product-semantics", "safe-cex-chaser?/options", "safe-cex-algo-twap?/options", "safe-cex-exec?/options"]
+bybit = ["safe-cex-venues/bybit", "ticker-interest", "text-ingress", "dispatch-signing", "hosted-signing", "safe-cex-algos?/product-semantics", "safe-cex-chaser?/options", "safe-cex-algo-twap?/options", "safe-cex-exec?/options"]
 hyperliquid = ["safe-cex-venues/hyperliquid", "text-ingress", "dispatch-signing", "address-nonce", "hosted-wallet", "hosted-join-proof"]
 okx = ["safe-cex-venues/okx", "text-ingress", "dispatch-signing", "hosted-signing"]
 orderly = ["safe-cex-venues/orderly", "text-ingress"]

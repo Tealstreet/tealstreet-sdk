@@ -289,6 +289,32 @@ describe('diagnostic copies', () => {
     );
   });
 
+  // REALTIME_EVENTS_v1 §13.3 (TEAL-656): a webhook's secret is its URL's last segment, and at
+  // 22 base64url characters it is too short for the value-shape rules.
+  it('removes the secret from every /hooks/v1/*/* form and keeps the webhook id', () => {
+    const secret = ['k9QzP2', 'xWv7Lm', 'R4tYb8', 'Nc'].join('');
+    const id = 'wh_01JF8Q';
+    const url = `https://connect-tyo.tealstreet.io/hooks/v1/${id}/${secret}`;
+    for (const form of [
+      `POST ${url} 413`,
+      `${url}?id=1`,
+      `/hooks/v1/${id}/${secret}`,
+      JSON.stringify({ url }),
+      `%2Fhooks%2Fv1%2F${id}%2F${secret}`,
+      `\\/hooks\\/v1\\/${id}\\/${secret}`,
+      `/HOOKS/V1/${id}/${secret}`,
+    ]) {
+      const text = diagnosticText(form);
+      expect(text).not.toContain(secret);
+      expect(diagnosticText({ [form]: form, message: form })).not.toContain(secret);
+    }
+    expect(redactDiagnosticData({ url, symbol: 'BTCUSDT' })).toEqual({
+      url: `https://connect-tyo.tealstreet.io/hooks/v1/${id}/[REDACTED]`,
+      symbol: 'BTCUSDT',
+    });
+    expect(diagnosticText('/hooks/v1/status and /api/v1/a/b')).toBe('/hooks/v1/status and /api/v1/a/b');
+  });
+
   it('does not throw or leak when a diagnostic is circular', () => {
     const data: Record<string, unknown> = { token: 'fake-token' };
     data.self = data;
