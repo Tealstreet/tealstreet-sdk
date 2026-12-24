@@ -118,6 +118,9 @@ pub struct Store {
     orders: Vec<Order>,
     #[cfg(not(target_arch = "wasm32"))]
     filled_stop_groups: Option<Arc<VecDeque<FilledStopGroup>>>,
+    /// `account_orders_listed_at`.
+    #[cfg(not(target_arch = "wasm32"))]
+    orders_listed_at: Option<f64>,
     /// Broad late-ACK fence: every row change advances it. Kept separate from
     /// the snapshot fence by docs/plans/RUST_ORDER_FENCE_DOMAINS.md.
     orders_revision: u64,
@@ -1075,6 +1078,19 @@ impl Store {
         self.read_covers.account()
     }
 
+    /// When the last account list whose rows are all the venue's own was asked for, at a venue that
+    /// commits no read cover (Coinbase). Host-only, so it grants a client no authority.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn account_orders_listed_at(&self) -> Option<f64> {
+        self.orders_listed_at
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_account_orders_listed_at(&mut self, asked: f64) {
+        self.orders_listed_at = Some(asked);
+        self.changes.orders = true;
+    }
+
     /// Every required order read has answered: orders are loaded, rows as they are. Startup may
     /// end on a failed read, so this never says that a stream gap has been read over.
     pub fn set_orders_loaded(&mut self) {
@@ -1273,6 +1289,7 @@ impl Store {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.filled_stop_groups = None;
+            self.orders_listed_at = None;
         }
         let before = std::mem::take(&mut self.orders);
         // Failed snapshots may leave candidates from an earlier reset. Bound

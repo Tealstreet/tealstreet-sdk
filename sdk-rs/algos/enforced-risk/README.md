@@ -149,7 +149,9 @@ saw open (ruling D4), never a resting entry's. An old stop that refuses its canc
 then, on US futures, the new one is taken back only where `Action::ReadOrders` proves the old one covers as much, as near. A host
 that cannot prove a read answers `Failed` and keeps both. With `arriving_by_id` (the resident) an old stop is cancelled only once a
 current order list shows the side as covered without it, at the auto price or nearer; the web cancels on the acknowledgement.
-Untested on a live account.
+`Action::PlaceStop::replaces` names the old stop, which the engine needs to accept a second full-size one (TEAL-1122). A host that
+hears the new one fill first says so (`note_replacement_filled`): the old one is cancelled before anything else on the side, open or
+flat, with no settle wait. Untested on a live account.
 
 **Where a stop is moved by placing a new one (Hyperliquid, Bitrue), an accepted answer never proves the new one rests**
 (TEAL-1087): Hyperliquid answers the same for a stop that fires at once and is never listed. The old stop is cancelled only once

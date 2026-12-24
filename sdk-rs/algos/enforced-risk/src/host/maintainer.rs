@@ -177,6 +177,9 @@ pub enum Action {
         side: OrderSide,
         price: f64,
         amount: f64,
+        /// TS `replacesOrderId`: the resting stop this one replaces, where none can be amended. The venue's
+        /// engine counts the position's size once for the two.
+        replaces: Option<String>,
     },
     /// TS cancelOrders, `initiator: 'autoStop'`.
     Cancel { orders: Vec<Rc<Order>> },
@@ -541,6 +544,11 @@ pub struct MaintainerState {
     own_replacements: BTreeMap<String, BTreeSet<String>>,
     /// TS: replacementIds. The ids a replacement rests under, by the old stop's `side_entry`.
     replacement_ids: BTreeMap<String, Vec<String>>,
+    /// The ids each stop was replaced under, by the old stop's `side_entry`, for as long as it rests: a fill may be
+    /// heard after `replacement_ids` let go of them. Only on a host whose stops arrive by id.
+    replaced_by: BTreeMap<String, BTreeSet<String>>,
+    /// Old stops whose replacement filled first, by `side_entry`, with their cancel's delay and when it may go out.
+    outlived: BTreeMap<String, (f64, f64)>,
     /// TS: replaceRetry, where no stop can be amended.
     replace_retry: BTreeMap<String, ReplaceRetry>,
     /// TS: openOn. Sides this host read open: only their leftover stops are cancelled (D4).
@@ -1820,6 +1828,23 @@ impl MaintainerState {
         (unseen.looked_again, unseen.missed) = (false, false);
     }
 
+    /// The order `id` on venue key `k` filled. True where it replaced a stop that still rests: nothing it
+    /// protected is left for that one, which would open a position where reduce-only is not enforced, so the
+    /// next pass cancels it before anything else.
+    pub fn note_replacement_filled(&mut self, k: &str, id: &str) -> bool {
+        let prefix = format!("{k}:");
+        let outlived = self
+            .replaced_by
+            .iter()
+            .filter(|(key, ids)| key.starts_with(&prefix) && ids.contains(id));
+        let outlived: Vec<String> = outlived.map(|(key, _)| key.clone()).collect();
+        for key in &outlived {
+            let first = (MOVE_RETRY_MS / 2.0, 0.0);
+            self.outlived.entry(key.clone()).or_insert(first);
+        }
+        !outlived.is_empty()
+    }
+
     /// TS `rerun.add(k)`: the side is planned again once this pass ends.
     fn pass_again(&mut self, k: &str) {
         self.events.push(Event::PassAgain { k: k.to_owned() });
@@ -2016,6 +2041,10 @@ impl MaintainerState {
         if orders_read {
             let live: BTreeSet<String> = symbols.iter().cloned().collect();
             state.forget_frozen_max_loss_beyond(account, &live, on_its_way);
+        }
+        if orders_read {
+            self.replaced_by.retain(|key, _| !gone(key, 1));
+            self.outlived.retain(|key, _| !gone(key, 1));
         }
         if orders_read && positions_proven {
             self.blofin_stop_slot_holds.retain(|m, _| !gone(m, 2));
@@ -2636,6 +2665,8 @@ enum Stage {
     AwaitUnneededRead(Option<After>),
     /// TS clearLeftoverStops: the cancel of a flat side's own stops.
     AwaitLeftovers(Vec<Rc<Order>>),
+    /// The cancel of old stops whose replacement filled first.
+    AwaitOutlived(Vec<Rc<Order>>),
     AwaitExtras(Vec<Rc<Order>>),
     AwaitSideStop {
         before: BTreeSet<String>,
@@ -2938,6 +2969,9 @@ impl SidePass {
                 ctx.maintainer.replace_retry.remove(&m);
             }
         }
+        if let Some(step) = self.cancel_outlived(ctx, &plan) {
+            return Some(step);
+        }
         if plan.open != Some(false) {
             ctx.maintainer.forget_leftovers(&k);
         } else if places_before_cancel(view.exchange_name)
@@ -2967,6 +3001,90 @@ impl SidePass {
                 None
             }
         }
+    }
+
+    /// Cancels the old stops whose replacement filled first ([`MaintainerState::note_replacement_filled`]), whatever
+    /// the side now holds: a position there is the rest of the trade, or the next one, and gets a stop of its own.
+    /// Nothing else is done on the side until they are gone. `None` where none rests.
+    fn cancel_outlived(
+        &mut self,
+        ctx: &mut PassContext<'_, '_>,
+        plan: &SidePlan,
+    ) -> Option<PassStep> {
+        let (k, now, view) = (self.k.clone(), ctx.now, ctx.view);
+        let maintainer = &mut *ctx.maintainer;
+        let prefix = format!("{k}:");
+        let gone = |key: &String| {
+            let id = key.strip_prefix(&prefix);
+            lists_current(&view) && id.is_some_and(|id| live_row(&view, id).is_none())
+        };
+        maintainer.replaced_by.retain(|key, _| !gone(key));
+        maintainer.outlived.retain(|key, _| !gone(key));
+        let due = |o: &Order| maintainer.outlived.get(&side_entry(&k, &o.id)).copied();
+        let left: Vec<Rc<Order>> = plan
+            .stops
+            .iter()
+            .filter(|o| due(o).is_some())
+            .cloned()
+            .collect();
+        if left.is_empty() {
+            return None;
+        }
+        let wait = left
+            .iter()
+            .filter_map(|o| due(o))
+            .fold(0.0, |wait, (_, at)| math_max(wait, at - now));
+        if wait > 0.0 {
+            maintainer.recheck_after(&k, wait);
+            return Some(PassStep::Finished);
+        }
+        self.stage = Stage::AwaitOutlived(left.clone());
+        let action = Action::Cancel { orders: left };
+        self.record_sent(ctx, &action);
+        Some(PassStep::Send(action))
+    }
+
+    /// The answer to [`Self::cancel_outlived`]'s cancel. One still listed later is cancelled again.
+    fn outlived_answered(
+        &mut self,
+        ctx: &mut PassContext<'_, '_>,
+        left: &[Rc<Order>],
+        result: SendResult,
+    ) -> PassStep {
+        let (k, m, now) = (self.k.clone(), self.m.clone(), ctx.now);
+        let refused = match result {
+            SendResult::Failed { message, .. } => Some(message),
+            _ => None,
+        };
+        let maintainer = &mut *ctx.maintainer;
+        let mut wait = WHOLE_PENDING_MS;
+        for o in left {
+            if let Some((delay, at)) = maintainer.outlived.get_mut(&side_entry(&k, &o.id)) {
+                if refused.is_some() {
+                    *delay = math_min(*delay * 2.0, MOVE_RETRY_MAX_MS);
+                    wait = *delay;
+                }
+                *at = now + wait;
+            }
+        }
+        maintainer.recheck_after(&k, wait);
+        match refused {
+            Some(message) => {
+                let reason = Param::reason(Param::Text(message));
+                let flat = side_open(&ctx.view, &self.symbol, self.side) == Some(false);
+                let message = if flat {
+                    messages::auto_leftover_stop(&self.symbol, self.side, left[0].price, reason)
+                } else {
+                    messages::auto_stop_too_large(&self.symbol, self.side, reason)
+                };
+                maintainer.warn_once(&m, message, now);
+            }
+            None => {
+                maintainer.clear_warning(&m);
+                maintainer.pass_again(&k);
+            }
+        }
+        PassStep::Finished
     }
 
     /// TS: clearLeftoverStops. Auto stop loss's own standalone stops on a flat side, where one could
@@ -3539,6 +3657,13 @@ impl SidePass {
                             .entry(k.clone())
                             .or_default()
                             .extend(ids.iter().cloned());
+                        if ctx.maintainer.arrivals_by_id {
+                            ctx.maintainer
+                                .replaced_by
+                                .entry(pending_key.clone())
+                                .or_default()
+                                .extend(ids.iter().cloned());
+                        }
                         if ctx.maintainer.cancels_once_accepted(ctx.view.exchange_name) {
                             ctx.maintainer
                                 .replacement_ids
@@ -3718,6 +3843,7 @@ impl SidePass {
                 Ok(after)
             }
             Stage::AwaitLeftovers(left) => return self.leftovers_answered(ctx, &left, result),
+            Stage::AwaitOutlived(left) => return self.outlived_answered(ctx, &left, result),
             Stage::AwaitUnneededRead(after) => {
                 if matches!(result, SendResult::Done { .. }) {
                     ctx.maintainer.orders_proven(&k);
@@ -4535,6 +4661,7 @@ impl SidePass {
                 side: stop.side,
                 price,
                 amount: size,
+                replaces: cannot_amend_stops(view.exchange_name).then(|| stop.id.clone()),
             };
             self.stage = Stage::AwaitReplacement {
                 stop,
@@ -5223,6 +5350,7 @@ impl SidePass {
             side: stop_side(self.side),
             price,
             amount,
+            replaces: None,
         }
     }
 

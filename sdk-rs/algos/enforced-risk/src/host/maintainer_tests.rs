@@ -4009,6 +4009,9 @@ fn a_resident_replaces_a_coinbase_stop_only_once_the_new_one_shows() {
     world.pass();
     assert_eq!(wrote(&world), ["place"]);
     assert_eq!(world.placed(), [(58_000.0, 1.0)]);
+    assert!(
+        matches!(&world.sent[0], Action::PlaceStop { replaces: Some(old), .. } if old == "old")
+    );
     world.advance(PART_LOOK_MS + 100.0);
     world.pass();
     assert_eq!(wrote(&world), ["place"], "not shown yet");
@@ -4062,7 +4065,64 @@ fn a_grown_coinbase_position_gets_one_more_stop_and_no_amend() {
     let mut world = coinbase(resident(), 1.5, &[("a", 1.0, 58_000.0)]);
     world.pass();
     assert_eq!(world.placed(), [(58_000.0, 0.5)]);
+    assert!(matches!(
+        &world.sent[0],
+        Action::PlaceStop { replaces: None, .. }
+    ));
     assert_eq!(wrote(&world), ["place"]);
+}
+
+// TEAL-1122: whatever the side holds then, the old stop protects nothing the new one did not close
+#[test]
+fn a_filled_coinbase_replacement_takes_the_old_stop_at_once() {
+    for held in [0.0, 0.3, 1.0] {
+        let mut world = coinbase(resident(), 1.0, &[("old", 1.0, 57_000.0)]);
+        world.pass();
+        // its row was seen and gone again before the fill was heard
+        world.advance(100.0);
+        world.pass();
+        assert!(!world.maintainer.note_replacement_filled(K, "other"));
+        assert!(world.maintainer.note_replacement_filled(K, "stop"));
+        world.positions = if held > 0.0 {
+            vec![long(held)]
+        } else {
+            Vec::new()
+        };
+        let mut refusals = 1;
+        world.venue = Box::new(move |action, orders| match action {
+            Action::Cancel { .. } if refusals > 0 => {
+                refusals -= 1;
+                fail("cancel refused")
+            }
+            Action::Cancel { .. } => {
+                orders.clear();
+                ok_venue(action, orders)
+            }
+            _ => ok_venue(action, orders),
+        });
+        world.sent.clear();
+        world.pass();
+        assert_eq!(world.cancelled(), ["old"], "{held}");
+        assert_eq!(wrote(&world), ["cancel"], "{held}: nothing beside it");
+        let key = if held > 0.0 {
+            "trade.enforced-risk-runtime-auto-stop-too-large"
+        } else {
+            "trade.enforced-risk-runtime-auto-leftover-stop"
+        };
+        assert_eq!(world.warnings().last().unwrap().key, key);
+        world.pass();
+        assert_eq!(
+            wrote(&world),
+            ["cancel"],
+            "{held}: it waits before the retry"
+        );
+        world.advance(MOVE_RETRY_MS + 100.0);
+        world.pass();
+        assert_eq!(world.cancelled(), ["old", "old"], "{held}");
+        world.pass();
+        let after = &wrote(&world)[2..];
+        assert_eq!(after.len(), usize::from(held > 0.0), "{held}: {after:?}");
+    }
 }
 
 #[test]

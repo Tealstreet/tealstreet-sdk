@@ -3440,3 +3440,66 @@ fn a_name_that_is_not_a_resting_stop_of_that_side_gets_the_normal_refusal() {
     });
     assert!(s.done(1127).unwrap_err().contains("exceed"));
 }
+
+/// Answers reads until `done`; the requests for the open orders list seen meanwhile.
+fn lists_until(s: &mut Session, done: impl Fn(&Session) -> bool) -> usize {
+    let mut lists = 0;
+    for _ in 0..200 {
+        if done(s) {
+            return lists;
+        }
+        let reads = s.collect();
+        for r in &reads {
+            lists += usize::from(r.url.contains("order_status=OPEN"));
+        }
+        let idle = reads.is_empty();
+        for r in reads {
+            s.answer(r);
+        }
+        if idle {
+            s.fire();
+        }
+    }
+    panic!("the list never came")
+}
+
+// TEAL-1122: this engine lists an order as its placement is accepted, so a host needs to know when the exchange did
+#[test]
+fn a_host_learns_when_the_list_that_shows_its_new_stop_was_asked_for() {
+    let mut s = with_resting_auto_stop();
+    let placed = s.now;
+    assert!(s.e.store().order("old-stop").is_some(), "its own row");
+    assert!(
+        s.e.store()
+            .account_orders_listed_at()
+            .is_none_or(|asked| asked < placed)
+    );
+    s.open_orders = r#"{"order_id":"old-stop","client_order_id":"tealstreet-ro-1","product_id":"BTC-CDE","side":"BUY","status":"OPEN","filled_size":"0","order_type":"STOP_LIMIT","order_configuration":{"stop_limit_stop_limit_gtc":{"base_size":"2","limit_price":"111.1","stop_price":"110"}}}"#.into();
+    s.now += 1_000.0;
+    let asked = s.now;
+    s.command(Command::Venue {
+        command: 1130,
+        action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+    });
+    assert!(s.done(1130).is_ok(), "answered before the list is read");
+    lists_until(&mut s, |s| {
+        s.e.store()
+            .account_orders_listed_at()
+            .is_some_and(|at| at >= asked)
+    });
+    assert!(s.e.store().order("old-stop").is_some());
+    // one it does not list is gone from the store by then
+    s.open_orders.clear();
+    s.now += 1_000.0;
+    let asked = s.now;
+    s.command(Command::Venue {
+        command: 1131,
+        action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+    });
+    lists_until(&mut s, |s| {
+        s.e.store()
+            .account_orders_listed_at()
+            .is_some_and(|at| at >= asked)
+    });
+    assert!(s.e.store().order("old-stop").is_none());
+}

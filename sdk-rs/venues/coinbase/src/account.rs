@@ -62,6 +62,8 @@ pub struct Orders {
     unidentified: bool,
     invalid: bool,
     revision: u64,
+    /// When its first page was asked for; None for the stream's own snapshot.
+    asked_at: Option<f64>,
     kind: ProductKind,
     status: usize,
     page: usize,
@@ -128,6 +130,8 @@ pub(crate) struct Account {
     startup_failures: u8,
     inflight: [bool; 4],
     last_orders: f64,
+    /// A list asked for while another was being read: read again once that one ends.
+    orders_wanted: bool,
     backoff_until: f64,
     revision: u64,
     snapshot_revision: u64,
@@ -1156,8 +1160,29 @@ impl Coinbase {
                 )
             }
         }
-        if orders && !self.account.inflight[3] {
+        if orders {
+            self.orders_read(cx, kind);
+        }
+    }
+    /// A host asks for the list as it is now, as after a stop was accepted. One a second at most:
+    /// `private_after_write` reads it again 2 s after a write anyway.
+    pub(crate) fn private_refresh_orders(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.private_drb.enabled || cx.now < self.account.backoff_until {
+            return;
+        }
+        let Some(kind) = self.account.kind else {
+            return;
+        };
+        if self.account.inflight[3] {
+            self.account.orders_wanted = true;
+        } else if cx.now - self.account.last_orders >= 1_000.0 {
+            self.orders_read(cx, kind);
+        }
+    }
+    fn orders_read(&mut self, cx: &mut Cx<'_, Pending>, kind: ProductKind) {
+        if !self.account.inflight[3] {
             self.account.inflight[3] = true;
+            self.account.orders_wanted = false;
             self.account.last_orders = cx.now;
             self.account_read(
                 cx,
@@ -1169,6 +1194,7 @@ impl Coinbase {
                     unidentified: false,
                     invalid: false,
                     revision: self.account.revision,
+                    asked_at: Some(cx.now),
                     kind,
                     status: 0,
                     page: 1,
@@ -2003,6 +2029,11 @@ impl Coinbase {
                     } else {
                         self.account.inflight[3] = false;
                         self.commit_orders(cx, *s);
+                        if std::mem::take(&mut self.account.orders_wanted)
+                            && let Some(kind) = self.account.kind
+                        {
+                            self.orders_read(cx, kind);
+                        }
                     }
                 }
             }
@@ -2047,6 +2078,8 @@ impl Coinbase {
             s.skipped.is_empty() && !s.unidentified,
             s.rows.keys().map(String::as_str),
         );
+        // the engine lists an order as its placement is accepted, so a row it kept proves nothing here
+        let mut listed_by_venue = s.skipped.is_empty() && !s.unidentified;
         for o in cx.store.orders() {
             if self
                 .account
@@ -2054,6 +2087,7 @@ impl Coinbase {
                 .get(&o.id)
                 .is_some_and(|v| *v > s.revision)
             {
+                listed_by_venue = false;
                 s.rows.insert(o.id.clone(), o.clone());
                 s.proofs.remove(&o.id);
                 if let Some(p) = self.account.proofs.get(&o.id) {
@@ -2092,6 +2126,12 @@ impl Coinbase {
         let mut rows = s.rows.into_values().collect::<Vec<_>>();
         rows.sort_by(|a, b| a.id.cmp(&b.id));
         cx.store.set_orders(rows);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(asked) = s.asked_at.filter(|_| listed_by_venue) {
+            cx.store.set_account_orders_listed_at(asked);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = (s.asked_at, listed_by_venue);
         self.account.committed_orders_revision =
             self.account.committed_orders_revision.max(s.revision);
     }
@@ -2378,6 +2418,7 @@ impl Coinbase {
                 unidentified: false,
                 invalid: false,
                 revision,
+                asked_at: None,
                 kind: self.account.kind.unwrap_or(ProductKind::Spot),
                 status: 0,
                 page: 1,
