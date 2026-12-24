@@ -593,13 +593,7 @@ impl Hyperliquid {
             Command::CancelOrders { command, ids } => {
                 let orders = ids
                     .iter()
-                    .map(|id| {
-                        cx.store
-                            .order(id)
-                            .or_else(|| cx.store.lost_order(id))
-                            .cloned()
-                            .ok_or_else(|| unreconciled_cancel(cx.store, id))
-                    })
+                    .map(|id| self.cancel_target(cx, id).cloned())
                     .collect::<Result<Vec<_>, String>>();
                 let orders = match orders {
                     Ok(orders) => orders,
@@ -621,14 +615,13 @@ impl Hyperliquid {
                 let orders = orders
                     .iter()
                     .map(|named| {
-                        match cx
-                            .store
-                            .order(&named.id)
-                            .or_else(|| cx.store.lost_order(&named.id))
-                        {
-                            Some(order) => Ok(order.clone()),
-                            None if own_orders => Ok(named.limit_stand_in()),
-                            None => Err(unreconciled_cancel(cx.store, &named.id)),
+                        match self.cancel_target(cx, &named.id) {
+                            Ok(order) => Ok(order.clone()),
+                            // The stand-in is cancelled by oid, which a client ID is not.
+                            Err(_) if own_orders && !valid_cloid(&named.id) => {
+                                Ok(named.limit_stand_in())
+                            }
+                            Err(error) => Err(error),
                         }
                     })
                     .collect::<Result<Vec<_>, String>>();
@@ -2187,6 +2180,31 @@ impl Hyperliquid {
                 .orders()
                 .iter()
                 .any(|o| o.client_order_id.as_deref() == Some(id))
+    }
+    /// The order a cancel names, by its oid or by its cloid: a full-position trigger is
+    /// answered with no oid, so the cloid is the only ID its caller was given (TEAL-1121).
+    fn cancel_target<'s>(&self, cx: &'s Cx<'_, Pending>, id: &str) -> Result<&'s Order, String> {
+        if let Some(order) = cx.store.order(id).or_else(|| cx.store.lost_order(id)) {
+            return Ok(order);
+        }
+        if !valid_cloid(id) {
+            return Err(unreconciled_cancel(cx.store, id));
+        }
+        if let Some(order) = cx.store.order_by_client_id(id) {
+            return Ok(order);
+        }
+        let shared = |o: &Order| o.client_order_id.as_deref() == Some(id);
+        Err(if cx.store.orders().iter().any(shared) {
+            format!(
+                "More than one open order has the client ID {id}, so none was cancelled. Cancel it from Open Orders."
+            )
+        } else if cx.store.loaded().orders && self.client_id_held(cx, id) {
+            format!(
+                "Hyperliquid hasn’t listed order {id} yet, so it can’t be matched and wasn’t cancelled. Try again in a moment."
+            )
+        } else {
+            unreconciled_cancel(cx.store, id)
+        })
     }
     /// A refused placement never rested, so its record no longer holds its cloid.
     fn release_client_ids(&mut self, effect: &Effect, refused: impl Fn(usize) -> bool) {

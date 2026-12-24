@@ -383,6 +383,14 @@ they do not arm local position-refresh timers or account reads.
 
 ## Cancellation reporting
 
+**Cancel by client ID (TEAL-1121).** HL accepts a full-position stop or take profit as
+`waitingForTrigger`, with no oid, so its placement returns the cloid. A cancel may name
+that cloid (or the cloid of any open order): it is matched to the row carrying it and
+sent by that row's oid. A cancel sent before the row is listed is held by the engine
+(`placement_acks`, at most ten seconds) and goes out when the row arrives. If it never
+does, the refusal says HL hasn't listed the order yet, not that it isn't open. Two open
+rows sharing a cloid cancel neither. An amend still needs the oid.
+
 Decoded failed cancellation batches retain an indexed logical journal beside
 the engine's native classification and partial metadata. Confirmed rows report
 `applied` with effect `cancel` and their existing target IDs. Unproven rows
