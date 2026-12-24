@@ -90,7 +90,9 @@ export const reserveCliSends = (account: string, exchange: ExchangeLike, rows: r
     // a position frame can beat the fill event: the journal starts from the position before the send (TEAL-1150)
     const market = marketOf(exchange, row.symbol);
     const loaded = market && exchange.store?.loaded?.positions === true;
-    const position = loaded ? legPositions(exchange.store?.positions ?? [], row.symbol, market).legs[row.leg] : null;
+    const size = loaded ? legPositions(exchange.store?.positions ?? [], row.symbol, market).legs[row.leg] : null;
+    // a missing row is flat only on a complete list
+    const position = size === 0 && exchange.store?.loaded?.positionsComplete !== true ? null : size;
     next = openFillJournal(next, { account, symbol: row.symbol, leg: row.leg, position, at });
   }
   writeCliLedger(account, next);
