@@ -47,11 +47,21 @@ fn catalogue_and_tickers_keep_option_terms_and_native_contract_units() {
     assert_eq!(market.precision.price, 5.);
     assert_eq!(market.contract_size, Some(1.));
     assert_eq!(market.is_expiring, Some(true));
+    assert_eq!(market.is_inverse, Some(false));
+    assert!(!market.reduce_only_market);
     let product = &store.derivative_products().unwrap()[0];
     assert_eq!(product.kind, ProductKind::Call);
     assert_eq!(
         (product.underlying.as_str(), product.expiry, product.strike),
         ("BTC", Some(1798185600000.), Some(85000.))
+    );
+    assert_eq!(
+        (
+            product.chain.as_deref(),
+            product.index.as_deref(),
+            product.settlement_price
+        ),
+        (Some("BTCUSDT"), Some("BTCUSDT"), None)
     );
     let ticker = &store.tickers()[0];
     assert_eq!(
@@ -156,6 +166,66 @@ fn invalid_member_refuses_the_whole_batch_before_any_write() {
     }
 }
 #[test]
+fn the_option_record_declares_eapi_limit_only_orders_and_refuses_before_any_write() {
+    use safe_cex_engine::model::TimeInForce;
+    use safe_cex_engine::{ErrorKind, OptionGreeksSource, OptionRfq};
+    let mut h = started(true);
+    let record = h.engine.venue().capabilities().options.expect("options");
+    assert!(record.chain);
+    assert_eq!(record.account_greeks, OptionGreeksSource::Venue);
+    assert!(!record.iv_orders && !record.market_orders && !record.trigger_orders);
+    assert!(record.resting_reduce_only);
+    assert!(!record.native_amend);
+    assert_eq!(
+        record.time_in_force,
+        [
+            TimeInForce::GoodTillCancel,
+            TimeInForce::ImmediateOrCancel,
+            TimeInForce::FillOrKill,
+            TimeInForce::PostOnly
+        ]
+    );
+    assert_eq!(record.rfq, OptionRfq::None);
+    h.requests.clear();
+    for (command, order, reason) in [
+        (
+            81,
+            PlaceOrderOpts {
+                kind: OrderType::Market,
+                ..limit()
+            },
+            "accept limit orders only",
+        ),
+        (
+            82,
+            PlaceOrderOpts {
+                implied_volatility: Some(0.55),
+                ..limit()
+            },
+            "accept no implied-volatility price",
+        ),
+        (
+            83,
+            PlaceOrderOpts {
+                stop_loss: Some(800.),
+                ..limit()
+            },
+            "accept no trigger, stop-loss or take-profit order",
+        ),
+    ] {
+        h.event(Event::Command(Command::PlaceOrders {
+            command,
+            orders: vec![order],
+        }));
+        let (id, error) = h.failures.pop().expect("refused");
+        assert_eq!(id, command);
+        assert_eq!(error.message, format!("Binance options {reason}"));
+        assert_eq!(error.kind, Some(ErrorKind::Unsupported));
+        assert_eq!(error.outcome, Some(Outcome::NotSent));
+    }
+    assert!(h.requests.is_empty());
+}
+#[test]
 fn maximum_is_refused_without_splitting_or_reusing_client_identity() {
     let mut h = started(true);
     h.requests.clear();
@@ -231,6 +301,50 @@ fn option_cancel_uses_native_id_and_quantity_ack_without_resending() {
     );
     assert!(h.requests.is_empty());
     assert_eq!(h.done.iter().filter(|(id, _)| *id == 80).count(), 1);
+}
+/// An algo's own option order the store holds no row of is cancelled by its named
+/// symbol and Binance's order id (AGT-394); from any other caller it is refused unsent.
+#[test]
+fn an_own_option_order_never_listed_is_cancelled_by_its_named_symbol() {
+    for own_orders in [true, false] {
+        let mut h = started(true);
+        h.respond("/eapi/v1/openOrders", 200, "[]");
+        h.requests.clear();
+        h.event(Event::Command(Command::CancelOrdersWithSymbols {
+            command: 83,
+            orders: vec![safe_cex_engine::model::CancelOrderRef {
+                id: "4611875134427365001".into(),
+                symbol: SYMBOL.into(),
+            }],
+            own_orders,
+        }));
+        if !own_orders {
+            assert!(h.requests.is_empty(), "{:?}", h.requests);
+            assert!(h.result(83).unwrap().is_err());
+            continue;
+        }
+        let request = h.take("/eapi/v1/order?");
+        assert!(
+            request
+                .url
+                .contains("symbol=BTC-261225-85000-C&orderId=4611875134427365001&timestamp="),
+            "{}",
+            request.url
+        );
+        h.reply(
+            request.id,
+            200,
+            "",
+            &ORDERS
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .replace("4611875134427365000", "4611875134427365001")
+                .replace("PARTIALLY_FILLED", "CANCELED"),
+        );
+        assert!(h.result(83).unwrap().is_ok(), "{:?}", h.result(83));
+        assert!(h.engine.store().orders().is_empty());
+        assert!(h.requests.is_empty());
+    }
 }
 #[test]
 fn option_cancel_all_uses_only_the_single_native_family() {
@@ -403,6 +517,7 @@ fn option_chain_joins_two_fresh_caller_owned_observations() {
         command: 101,
         query: safe_cex_engine::model::OptionChainQuery {
             underlying: "BTC".into(),
+            chain: None,
             expiry: None,
             right: None,
             strike_min: None,
@@ -411,7 +526,7 @@ fn option_chain_joins_two_fresh_caller_owned_observations() {
     }));
     h.respond("/eapi/v1/ticker", 200, DAILY);
     assert!(!h.done.iter().any(|(id, _)| *id == 101));
-    h.respond("/eapi/v1/mark",200,r#"[{"symbol":"BTC-261225-85000-C","markPrice":"3845.503","markIV":"0.36","bidIV":"0.35","askIV":"-1","delta":"0.44767474","gamma":"0.00003129","vega":"137.16680603","theta":"-37.86983988"}]"#);
+    h.respond("/eapi/v1/mark",200,r#"[{"symbol":"BTC-261225-85000-C","markPrice":"3845.503","markIV":"0.36","bidIV":"0.35","askIV":"-1","delta":"0.44767474","gamma":"0.00003129","vega":"137.16680603","theta":"-37.86983988","highPriceLimit":"6100","lowPriceLimit":"1600","riskFreeInterest":"0.0295"}]"#);
     let result = h
         .done
         .iter()
@@ -421,11 +536,76 @@ fn option_chain_joins_two_fresh_caller_owned_observations() {
         .as_ref()
         .unwrap();
     assert!(result.contains("\"right\":\"call\""));
-    assert!(result.contains("\"askIv\":0.0"));
-    assert!(result.contains("\"vega\":137.16680603"));
-    assert!(result.contains("\"underlyingPrice\":81565.34009019"));
+    assert!(
+        result.contains("\"chain\":\"BTCUSDT\",\"index\":\"BTCUSDT\",\"settlementPrice\":null")
+    );
+    assert!(result.contains("\"isInverse\":false"));
+    let rows: Vec<serde_json::Value> = serde_json::from_str(result).unwrap();
+    // A chain row is a market and an ordinary ticker carrying `option`.
+    assert!(rows[0].get("quote").is_none());
+    assert_eq!(
+        rows[0]["ticker"],
+        serde_json::json!({
+            "id":"BTC-261225-85000-C", "symbol":"BTC-261225-85000-C", "bid":3885.0, "ask":3930.0,
+            "last":4520.0, "mark":3845.503, "index":81565.34009019, "percentage":18.5,
+            "openInterest":0.0, "fundingRate":0.0, "fundingTime":0.0, "volume":2.22,
+            "quoteVolume":9831.45,
+            "option":{
+                // Binance's -1 ask IV is no quote; its ticker carries no touch sizes.
+                "markIv":0.36, "bidIv":0.35, "askIv":null, "bidSize":null, "askSize":null,
+                "underlyingPrice":81565.34009019, "forwardPrice":null,
+                "minPrice":1600.0, "maxPrice":6100.0,
+                "greeks":{"delta":0.44767474, "gamma":0.00003129, "vega":137.16680603,
+                    "theta":-37.86983988, "rho":null, "convention":"bsQuote",
+                    "units":"Black-Scholes per 1 unit of the underlying, in the premium asset: vega per 1 vol point, theta per calendar day"}
+            }
+        })
+    );
     assert!(h.requests.is_empty());
     assert!(h.sockets.is_empty());
+}
+#[test]
+fn an_unqualified_option_chain_query_before_the_catalogue_loads_is_refused_before_sending() {
+    let mut h = Harness::started(Options {
+        variant: Variant::Options,
+        public_data_only: true,
+        ..Options::default()
+    });
+    h.requests.clear();
+    h.event(Event::Command(Command::FetchOptionChain {
+        command: 105,
+        query: safe_cex_engine::model::OptionChainQuery {
+            underlying: "BTC".into(),
+            chain: None,
+            expiry: None,
+            right: None,
+            strike_min: None,
+            strike_max: None,
+        },
+    }));
+    let (_, error) = h.failures.iter().find(|(id, _)| *id == 105).unwrap();
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::InvalidInput));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert!(!h.has_request("/eapi/v1/ticker"), "nothing is sent");
+}
+#[test]
+fn option_chains_list_each_chain_with_its_expiries_without_io() {
+    let mut h = started(false);
+    h.event(Event::Command(Command::FetchOptionChains { command: 104 }));
+    let result = h
+        .done
+        .iter()
+        .find(|(id, _)| *id == 104)
+        .unwrap()
+        .1
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(result).unwrap(),
+        serde_json::json!([{"chain":"BTCUSDT","underlying":"BTC","index":"BTCUSDT",
+            "premiumAsset":"USDT","settleAsset":"USDT","expiries":[1798185600000.0]}])
+    );
+    assert!(h.requests.is_empty());
 }
 #[test]
 fn expired_chain_does_not_issue_a_second_observation_or_complete_a_reused_id() {
@@ -434,6 +614,7 @@ fn expired_chain_does_not_issue_a_second_observation_or_complete_a_reused_id() {
         command: 102,
         query: safe_cex_engine::model::OptionChainQuery {
             underlying: "BTC".into(),
+            chain: None,
             expiry: None,
             right: None,
             strike_min: None,
@@ -445,10 +626,7 @@ fn expired_chain_does_not_issue_a_second_observation_or_complete_a_reused_id() {
     h.reply(first.id, 200, "", DAILY);
     assert!(!h.has_request("/eapi/v1/mark"));
     assert_eq!(h.done.iter().filter(|(id, _)| *id == 102).count(), 1);
-    h.event(Event::Command(Command::FetchOptionExpiries {
-        command: 102,
-        underlying: "BTC".into(),
-    }));
+    h.event(Event::Command(Command::FetchOptionChains { command: 102 }));
     assert_eq!(h.done.iter().filter(|(id, _)| *id == 102).count(), 2);
 }
 #[test]
@@ -485,6 +663,8 @@ fn account_greeks_use_the_selected_read_identity_and_exact_native_units() {
         .unwrap();
     assert!(result.contains("\"underlying\":\"BTC\""));
     assert!(result.contains("\"delta\":-0.05"));
+    assert!(result.contains("\"rho\":null"));
+    assert!(result.contains("\"convention\":\"unmeasured\""));
     assert!(result.contains("scale not measured"));
 }
 #[test]
@@ -562,6 +742,7 @@ fn chain_sorts_expiry_then_strike_then_call_before_put() {
         command: 104,
         query: safe_cex_engine::model::OptionChainQuery {
             underlying: "BTC".into(),
+            chain: None,
             expiry: None,
             right: None,
             strike_min: None,
@@ -668,10 +849,7 @@ fn advertised_option_commands_cross_the_compiled_json_ingress() {
             r#"{"op":"fetchOptionChain","command":901,"query":{"underlying":"BTC"}}"#,
             Some("/eapi/v1/ticker"),
         ),
-        (
-            r#"{"op":"fetchOptionExpiries","command":901,"underlying":"BTC"}"#,
-            None,
-        ),
+        (r#"{"op":"fetchOptionChains","command":901}"#, None),
         (
             r#"{"op":"fetchAccountGreeks","command":901}"#,
             Some("/eapi/v1/marginAccount"),
@@ -744,4 +922,92 @@ fn window_fills_with_no_limit_flag_a_full_page() {
             .any(|(id, result)| *id == 83 && result.is_ok())
     );
     assert!(h.command_notices.contains(&(83, "incomplete")));
+}
+
+const READ_TOKEN: &str = "01234567-89ab-4def-8123-456789abcdef-000000000001";
+/// Asks for a causal read of `SYMBOL`; only a read released after this can answer.
+fn ask_for_cover(h: &mut Harness) {
+    h.event(Event::Command(Command::Venue {
+        command: 900,
+        action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+            symbols: Some(vec![SYMBOL.into()]),
+            token: READ_TOKEN.into(),
+        },
+    }));
+    assert!(!h.failures.iter().any(|(id, _)| *id == 900), "refused");
+}
+fn covered(h: &mut Harness) -> bool {
+    use safe_cex_engine::wire::{section, sections};
+    sections(h.engine.snapshot_frame(h.now)).any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+}
+#[test]
+fn a_complete_orders_read_answers_a_causal_ask() {
+    let mut h = started(true);
+    h.respond("/eapi/v1/openOrders", 200, ORDERS);
+    assert!(!covered(&mut h));
+    ask_for_cover(&mut h);
+    assert!(!covered(&mut h), "nothing answered yet");
+    h.respond("/eapi/v1/openOrders", 200, ORDERS);
+    assert!(covered(&mut h));
+    assert_eq!(h.engine.store().orders().len(), 1);
+}
+#[test]
+fn a_read_released_before_the_ask_does_not_answer_it() {
+    let mut h = started(true);
+    let earlier = h.take("/eapi/v1/openOrders");
+    ask_for_cover(&mut h);
+    h.reply(earlier.id, 200, "", ORDERS);
+    assert!(!covered(&mut h));
+    h.respond("/eapi/v1/openOrders", 200, ORDERS);
+    assert!(covered(&mut h));
+}
+#[test]
+fn a_failed_or_partly_unreadable_orders_read_never_covers() {
+    let unreadable = ORDERS.replace("PARTIALLY_FILLED", "UNKNOWN_STATUS");
+    let unnamed = ORDERS.replace("BTC-261225-85000-C", "");
+    for (status, body) in [
+        (503, "Service Unavailable"),
+        (200, r#"{"code":-1000,"msg":"unknown"}"#),
+        (200, unreadable.as_str()),
+        (200, unnamed.as_str()),
+    ] {
+        let mut h = started(true);
+        h.respond("/eapi/v1/openOrders", 200, "[]");
+        ask_for_cover(&mut h);
+        h.respond("/eapi/v1/openOrders", status, body);
+        assert!(!covered(&mut h), "{status} {body}");
+    }
+}
+#[test]
+fn an_order_placed_after_the_read_started_leaves_it_without_a_cover() {
+    let mut h = started(true);
+    h.respond("/eapi/v1/openOrders", 200, "[]");
+    ask_for_cover(&mut h);
+    let read = h.take("/eapi/v1/openOrders");
+    h.event(Event::Command(Command::PlaceOrders {
+        command: 901,
+        orders: vec![limit()],
+    }));
+    h.respond("/eapi/v1/order?", 200, r#"{"orderId":4611875134427365001}"#);
+    h.reply(read.id, 200, "", "[]");
+    assert!(!covered(&mut h), "the list may predate the placed order");
+    h.advance(5_000.0);
+    h.respond(
+        "/eapi/v1/openOrders",
+        200,
+        &ORDERS.replace("4611875134427365000", "4611875134427365001"),
+    );
+    assert!(covered(&mut h), "the next read lists it");
+    assert!(h.engine.store().order("4611875134427365001").is_some());
+}
+/// The cover speaks only for carried contracts, so an order on another neither blocks it nor counts.
+#[test]
+fn an_order_on_an_uncarried_contract_leaves_the_carried_ones_covered() {
+    let mut h = started(true);
+    h.respond("/eapi/v1/openOrders", 200, "[]");
+    ask_for_cover(&mut h);
+    let uncarried = ORDERS.replace("BTC-261225-85000-C", "BTC-261225-1-C");
+    h.respond("/eapi/v1/openOrders", 200, &uncarried);
+    assert!(covered(&mut h));
+    assert!(h.engine.store().orders().is_empty(), "never claimed");
 }

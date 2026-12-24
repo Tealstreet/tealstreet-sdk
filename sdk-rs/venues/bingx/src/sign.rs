@@ -64,6 +64,8 @@ pub type RequestParts = (String, Vec<(&'static str, String)>, Option<String>);
 
 /// Native public transport bytes, shared with managed unsigned intent. API-key
 /// and signature material are deliberately absent from this static declaration.
+/// Only a POST has a body: BingX binds a DELETE that declares JSON from its empty
+/// body and answers 109400 (TEALSTREET-NEXT-EK1), so bodyless methods declare none.
 pub fn unsigned_headers(method: Method) -> &'static [(&'static str, &'static str)] {
     if method == Method::Post {
         &[
@@ -71,14 +73,20 @@ pub fn unsigned_headers(method: Method) -> &'static [(&'static str, &'static str
             ("Content-Type", "application/json"),
         ]
     } else {
-        &[
-            ("X-SOURCE-KEY", "Tealstreet"),
-            ("Content-Type", "application/json, charset=utf-8"),
-        ]
+        &[("X-SOURCE-KEY", "Tealstreet")]
     }
 }
 
 impl Params {
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().map(String::as_str)
+    }
+    pub(crate) fn text_value(&self, key: &str) -> Option<&str> {
+        match self.0.get(key) {
+            Some(Param::Text(value)) => Some(value),
+            _ => None,
+        }
+    }
     pub fn new() -> Self {
         Self::default()
     }
@@ -97,6 +105,17 @@ impl Params {
     pub fn boolean(mut self, name: &str, value: bool) -> Self {
         self.0.insert(name.into(), Param::Boolean(value));
         self
+    }
+    /// A millisecond time field. BingX answers 109400 to a fractional one, and
+    /// calibrated protocol time carries a fraction, so floor it once here.
+    pub fn time(self, name: &str, ms: f64) -> Self {
+        self.num(name, safe_cex_engine::time::wire_stamp_ms(ms))
+    }
+    pub fn opt_time(self, name: &str, ms: Option<f64>) -> Self {
+        match ms {
+            Some(ms) => self.time(name, ms),
+            None => self,
+        }
     }
     pub fn opt_num(self, name: &str, value: Option<f64>) -> Self {
         match value {
@@ -124,8 +143,12 @@ impl Params {
         path: &str,
         mut headers: Vec<(&'static str, String)>,
     ) -> RequestParts {
-        let public = unsigned_headers(method);
-        headers.push((public[1].0, public[1].1.into()));
+        headers.extend(
+            unsigned_headers(method)
+                .iter()
+                .filter(|(name, _)| *name == "Content-Type")
+                .map(|&(name, value)| (name, value.into())),
+        );
         let url = format!("{}{path}", crate::paths::REST);
         if method == Method::Post {
             let body = (!self.0.is_empty())
@@ -171,6 +194,34 @@ pub fn signs(path: &str) -> bool {
 #[cfg(test)]
 mod wire_tests {
     use super::*;
+
+    #[test]
+    fn bodyless_requests_declare_no_content_type() {
+        for method in [Method::Get, Method::Put, Method::Delete] {
+            assert_eq!(
+                unsigned_headers(method),
+                &[("X-SOURCE-KEY", "Tealstreet")],
+                "{method:?}"
+            );
+            let (_, headers, body) =
+                Params::new()
+                    .str("orderId", "1")
+                    .render(method, "/x", Vec::new());
+            assert!(headers.is_empty(), "{method:?}: {headers:?}");
+            assert!(body.is_none());
+        }
+    }
+
+    #[test]
+    fn post_headers_keep_the_existing_json_media_type() {
+        assert_eq!(
+            unsigned_headers(Method::Post),
+            &[
+                ("X-SOURCE-KEY", "Tealstreet"),
+                ("Content-Type", "application/json"),
+            ]
+        );
+    }
 
     #[test]
     fn a_post_body_carries_the_numbers_the_signature_covers() {

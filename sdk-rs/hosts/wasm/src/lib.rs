@@ -11,6 +11,7 @@ mod hosted_operation_proof;
 #[cfg(feature = "kraken")]
 mod hosted_operations;
 #[cfg(not(any(
+    feature = "derive",
     feature = "grvt",
     feature = "paradex",
     feature = "bitrue",
@@ -40,7 +41,7 @@ mod hosted_operations;
     feature = "okx"
 )))]
 compile_error!(
-    "safe-cex-wasm requires at least one venue feature: paradex, apexomni, asterdex, bitrue, binance, bitunix, kucoin, kucoinspot, bybit, cryptocom, bingx, blofin, mexc, backpack, bitget, grvt, hyperliquid, kraken, txflow, coinbase, lighter, orderly, polymarket, okx, phemex, woo or weex"
+    "safe-cex-wasm requires at least one venue feature: derive, paradex, apexomni, asterdex, bitrue, binance, bitunix, kucoin, kucoinspot, bybit, cryptocom, bingx, blofin, mexc, backpack, bitget, grvt, hyperliquid, kraken, txflow, coinbase, lighter, orderly, polymarket, okx, phemex, woo or weex"
 );
 
 use safe_cex_engine::{
@@ -50,9 +51,11 @@ use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
 mod managed_http;
+mod store_frames;
 use managed_http::{HttpPacket, HttpPhaseOut};
 
 trait AnyEngine {
+    fn background_read_admission(&mut self, _now: f64, _token: u32, _expires_at: f64) {}
     #[cfg(feature = "address-nonce")]
     fn has_started(&self) -> bool {
         false
@@ -164,6 +167,13 @@ trait AnyEngine {
         Err(safe_cex_engine::request_context::Error::Revoked)
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities;
+    /// The venue's `order_minimum` (`Engine::order_minimum`), read by the algo store projection.
+    #[cfg(feature = "algos")]
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum;
     fn apply_public_feed(
         &mut self,
         now: f64,
@@ -173,6 +183,14 @@ trait AnyEngine {
     fn handle(&mut self, now: f64, event: Event<'_>);
     /// The data source's clock offset for a frame-fed engine.
     fn set_source_clock_offset(&mut self, _offset_ms: Option<f64>) {}
+    /// `Engine::export_restart_state`: venue state kept across a restart.
+    fn export_restart_state(&mut self, _scope: &str) -> Option<Vec<u8>> {
+        None
+    }
+    /// `Engine::restore_restart_state`, for the same account scope only.
+    fn restore_restart_state(&mut self, _scope: &str, _record: &[u8]) -> bool {
+        false
+    }
     /// A data source's frame into a frame-fed engine (`Engine::apply_frame`).
     fn apply_frame(&mut self, _now: f64, _frame: &[u8], _snapshot: bool) -> Result<(), String> {
         Err("frame ingest requires a frameFed engine".into())
@@ -189,14 +207,13 @@ trait AnyEngine {
         Ok(())
     }
     fn drain(&mut self) -> Vec<Action>;
-    fn frame(&mut self, now: f64, market_only: bool) -> Option<&[u8]>;
-    fn snapshot(&mut self, now: f64) -> &[u8];
-    fn account_snapshot(&mut self, now: f64) -> &[u8];
+    fn frame(&mut self, now: f64, market_only: bool) -> Option<Vec<u8>>;
+    fn snapshot(&mut self, now: f64) -> Vec<u8>;
+    fn account_snapshot(&mut self, now: f64) -> Vec<u8>;
     fn health(&self) -> Health {
         Health::default()
     }
     /// The engine store, projected for algos between engine calls.
-    #[cfg(feature = "algos")]
     fn store(&self) -> Option<&safe_cex_engine::Store> {
         None
     }
@@ -338,12 +355,27 @@ impl<V: Venue> AnyEngine for Engine<V> {
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         Engine::capabilities(self)
     }
+    #[cfg(feature = "algos")]
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        Engine::order_minimum(self, market, kind)
+    }
     fn apply_public_feed(
         &mut self,
         now: f64,
         update: safe_cex_engine::PublicFeedUpdate,
     ) -> Result<(), &'static str> {
         Engine::apply_public_feed(self, now, update)
+    }
+    fn background_read_admission(&mut self, now: f64, token: u32, expires_at: f64) {
+        Engine::handle(
+            self,
+            now,
+            Event::BackgroundReadAdmission { token, expires_at },
+        );
     }
     fn start(&mut self, now: f64) {
         Engine::start(self, now);
@@ -353,6 +385,12 @@ impl<V: Venue> AnyEngine for Engine<V> {
     }
     fn set_source_clock_offset(&mut self, offset_ms: Option<f64>) {
         Engine::set_source_clock_offset(self, offset_ms);
+    }
+    fn export_restart_state(&mut self, scope: &str) -> Option<Vec<u8>> {
+        Engine::export_restart_state(self, scope)
+    }
+    fn restore_restart_state(&mut self, scope: &str, record: &[u8]) -> bool {
+        Engine::restore_restart_state(self, scope, record)
     }
     fn handle(&mut self, now: f64, event: Event<'_>) {
         Engine::handle(self, now, event);
@@ -368,24 +406,19 @@ impl<V: Venue> AnyEngine for Engine<V> {
     fn drain(&mut self) -> Vec<Action> {
         self.drain_actions().collect()
     }
-    fn frame(&mut self, now: f64, market_only: bool) -> Option<&[u8]> {
-        if market_only {
-            self.take_market_frame(now)
-        } else {
-            self.take_frame(now)
-        }
+    fn frame(&mut self, now: f64, market_only: bool) -> Option<Vec<u8>> {
+        self.take_frame_owned(now, market_only)
     }
-    fn snapshot(&mut self, now: f64) -> &[u8] {
-        self.snapshot_frame(now)
+    fn snapshot(&mut self, now: f64) -> Vec<u8> {
+        self.snapshot_frame_owned(now)
     }
-    fn account_snapshot(&mut self, now: f64) -> &[u8] {
-        self.account_snapshot_frame(now)
+    fn account_snapshot(&mut self, now: f64) -> Vec<u8> {
+        self.account_snapshot_frame_owned(now)
     }
     fn health(&self) -> Health {
         Engine::health(self).clone()
     }
 
-    #[cfg(feature = "algos")]
     fn store(&self) -> Option<&safe_cex_engine::Store> {
         Some(Engine::store(self))
     }
@@ -431,6 +464,12 @@ impl safe_cex_venues::Visit for Boxed {
 #[derive(Serialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 enum ActionOut<'a> {
+    BackgroundRead {
+        token: u32,
+        weight: u32,
+        url: &'a Option<String>,
+        core: bool,
+    },
     #[cfg(feature = "address-nonce")]
     RetireAddressSetup {
         task: u64,
@@ -553,8 +592,21 @@ fn encode(actions: &[Action]) -> String {
     if actions.is_empty() {
         return String::new();
     }
+    let actions = actions.iter();
+    // Native builds of this crate (its tests) also see the host-only fill
+    // claim notices (AGT-196); a page never gets them.
+    #[cfg(not(target_arch = "wasm32"))]
+    let actions = actions.filter(|action| {
+        !matches!(
+            action,
+            Action::Notice(
+                Notice::OrderTriggered { .. }
+                    | Notice::OrderNativeId { .. }
+                    | Notice::PlacementNativeId { .. }
+            )
+        )
+    });
     let out: Vec<ActionOut<'_>> = actions
-        .iter()
         .map(|action| match action {
             #[cfg(feature = "address-nonce")]
             Action::RetireAddressSetup { task, token } => ActionOut::RetireAddressSetup {
@@ -590,6 +642,14 @@ fn encode(actions: &[Action]) -> String {
             Action::Http(request) => ActionOut::Http {
                 packet: HttpPacket::from(request),
             },
+            Action::BoundedHttp {
+                request,
+                deadline_ms,
+            } => {
+                let mut packet = HttpPacket::from(request);
+                packet.deadline_ms = Some(*deadline_ms);
+                ActionOut::Http { packet }
+            }
             Action::ManagedHttp(action) => ActionOut::ManagedHttp {
                 phase: HttpPhaseOut::from(action.as_ref()),
             },
@@ -616,6 +676,17 @@ fn encode(actions: &[Action]) -> String {
                 credential: *credential,
                 scope: *scope,
                 outcome: *outcome,
+            },
+            Action::Notice(Notice::BackgroundRead {
+                token,
+                weight,
+                url,
+                core,
+            }) => ActionOut::BackgroundRead {
+                token: *token,
+                weight: *weight,
+                url,
+                core: *core,
             },
             Action::Notice(Notice::Deactivate) => ActionOut::Deactivate,
             Action::Notice(Notice::CommandError { command, message }) => ActionOut::CommandError {
@@ -649,8 +720,18 @@ fn encode(actions: &[Action]) -> String {
                     receipts,
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::Notice(
+                Notice::OrderTriggered { .. }
+                | Notice::OrderNativeId { .. }
+                | Notice::PlacementNativeId { .. },
+            ) => unreachable!("filtered above"),
         })
         .collect();
+    #[cfg(not(target_arch = "wasm32"))]
+    if out.is_empty() {
+        return String::new();
+    }
     serde_json::to_string(&out).unwrap_or_default()
 }
 
@@ -841,6 +922,7 @@ pub struct WasmEngine {
     #[cfg(feature = "coinbase")]
     coinbase_binding: Option<String>,
     construction: String,
+    store_frames: store_frames::LocalFrames,
     inner: Box<dyn AnyEngine>,
     #[cfg(feature = "hosted-signing")]
     hosted_identity: Option<(String, safe_cex_engine::signing::Identities)>,
@@ -1074,6 +1156,7 @@ impl WasmEngine {
         feature = "bingx",
         feature = "mexc",
         feature = "bitget",
+        feature = "derive",
         feature = "grvt",
         feature = "bitrue",
         feature = "bitunix",
@@ -1201,6 +1284,10 @@ impl WasmEngine {
             .map_err(|_| js_sys::Error::new("Invalid Coinbase public signing binding"))?;
         let construction = serde_json::to_string(&options.construction(venue))
             .map_err(|error| js_sys::Error::new(&error.to_string()))?;
+        let realtime_last_price = options
+            .tuning
+            .as_ref()
+            .is_some_and(|tuning| tuning.calculate_upnl_from_realtime_last_price);
         let inner = safe_cex_venues::build_with_signer_in_context(
             safe_cex_venues::ConstructionContext::Client,
             venue,
@@ -1216,6 +1303,7 @@ impl WasmEngine {
         Ok(Self {
             inner,
             construction,
+            store_frames: store_frames::LocalFrames::new(venue, realtime_last_price),
             dispatch_signing,
             external_signer,
             #[cfg(feature = "hosted-signing")]
@@ -1422,6 +1510,20 @@ impl WasmEngine {
         self.inner.set_source_clock_offset(offset_ms);
     }
 
+    /// Venue state the host keeps for `scope` (its account) across an engine
+    /// restart, or `undefined` when the venue keeps none. Contains no keys.
+    #[wasm_bindgen(js_name = exportRestartState)]
+    pub fn export_restart_state(&mut self, scope: &str) -> Option<Vec<u8>> {
+        self.inner.export_restart_state(scope)
+    }
+
+    /// Restore a record exported for the same `scope` by an earlier engine;
+    /// `false`, applying nothing, for any other scope or an unreadable record.
+    #[wasm_bindgen(js_name = restoreRestartState)]
+    pub fn restore_restart_state(&mut self, scope: &str, record: &[u8]) -> bool {
+        self.inner.restore_restart_state(scope, record)
+    }
+
     #[wasm_bindgen(js_name = applyFrame)]
     pub fn apply_frame(
         &mut self,
@@ -1437,6 +1539,7 @@ impl WasmEngine {
 
     fn flush(&mut self) -> String {
         let actions = self.inner.drain();
+        self.store_frames.actions(&actions);
         if actions.is_empty() {
             return String::new();
         }
@@ -1471,6 +1574,13 @@ impl WasmEngine {
         self.inner.sync_host_time(now, utc)
     }
 
+    /// Issuance scheduling grants no network or mutation authority.
+    #[wasm_bindgen(js_name = backgroundReadAdmission)]
+    pub fn background_read_admission(&mut self, token: u32, expires_at: f64, now: f64) -> String {
+        self.inner.background_read_admission(now, token, expires_at);
+        self.flush()
+    }
+
     pub fn start(&mut self, now: f64) -> String {
         #[cfg(feature = "address-nonce")]
         if !self.inner.has_started()
@@ -1490,6 +1600,7 @@ impl WasmEngine {
     pub fn ws_open(&mut self, socket: f64, now: f64) -> Result<String, js_sys::Error> {
         let socket = host_resource_id(socket)?;
         let socket = SocketId(socket);
+        self.store_frames.opened(socket, now);
         self.inner.handle(now, Event::WsOpened { socket });
         Ok(self.flush())
     }
@@ -1503,6 +1614,7 @@ impl WasmEngine {
     ) -> Result<String, js_sys::Error> {
         let socket = host_resource_id(socket)?;
         let socket = SocketId(socket);
+        self.store_frames.received(socket, now);
         self.inner.handle(now, Event::WsMessage { socket, text });
         Ok(self.flush())
     }
@@ -1546,6 +1658,7 @@ impl WasmEngine {
         now: f64,
     ) -> Result<String, js_sys::Error> {
         let socket = host_resource_id(socket)?;
+        self.store_frames.received(SocketId(socket), now);
         self.inner.handle(
             now,
             Event::WsBinary {
@@ -1560,6 +1673,7 @@ impl WasmEngine {
     pub fn ws_close(&mut self, socket: f64, code: u16, now: f64) -> Result<String, js_sys::Error> {
         let socket = host_resource_id(socket)?;
         let socket = SocketId(socket);
+        self.store_frames.closed(socket, Some(code), now);
         self.inner.handle(now, Event::WsClosed { socket, code });
         Ok(self.flush())
     }
@@ -1614,6 +1728,12 @@ impl WasmEngine {
         let request = RequestId(request);
         self.inner.handle(now, Event::HttpEnd { request });
         Ok(self.flush())
+    }
+
+    #[wasm_bindgen(js_name = reconnectRoutes)]
+    pub fn reconnect_routes(&mut self, now: f64) -> String {
+        self.inner.handle(now, Event::ReconnectRoutes);
+        self.flush()
     }
 
     #[wasm_bindgen(js_name = httpFailed)]
@@ -1719,17 +1839,25 @@ impl WasmEngine {
     /// or skipped frames. Frames taken afterwards apply on top of it.
     #[wasm_bindgen(js_name = snapshotFrame)]
     pub fn snapshot_frame(&mut self, now: f64) -> js_sys::Uint8Array {
-        js_sys::Uint8Array::from(self.inner.snapshot(now))
+        let frame = self.inner.snapshot(now);
+        let frame = self
+            .store_frames
+            .frame(frame, self.inner.store(), true, now);
+        js_sys::Uint8Array::from(frame.as_slice())
     }
 
     /// Full private sections; leaves pending deltas and public baselines intact.
     #[wasm_bindgen(js_name = accountSnapshotFrame)]
     pub fn account_snapshot_frame(&mut self, now: f64) -> js_sys::Uint8Array {
-        js_sys::Uint8Array::from(self.inner.account_snapshot(now))
+        let frame = self.inner.account_snapshot(now);
+        let frame = self
+            .store_frames
+            .frame(frame, self.inner.store(), true, now);
+        js_sys::Uint8Array::from(frame.as_slice())
     }
 
     /// Transfer `frame.buffer` to the consumer: it is copied once, straight
-    /// out of the engine's reused frame buffer.
+    /// out of the owned native frame buffer.
     /// With `market_only`, just books, candles and fills (for the venue's
     /// book cadence); store sections wait for the next full frame.
     #[wasm_bindgen(js_name = takeFrame)]
@@ -1738,9 +1866,17 @@ impl WasmEngine {
         if self.algos.is_running() {
             return self.take_frame_with(now, market_only, |frame| js_sys::Uint8Array::from(frame));
         }
-        self.inner
+        let frame = self
+            .inner
             .frame(now, market_only)
-            .map(js_sys::Uint8Array::from)
+            .unwrap_or_else(|| safe_cex_store_frames::empty(now));
+        let frame = if market_only {
+            frame
+        } else {
+            self.store_frames
+                .frame(frame, self.inner.store(), false, now)
+        };
+        (frame.len() > 16).then(|| js_sys::Uint8Array::from(frame.as_slice()))
     }
 }
 
@@ -1756,11 +1892,19 @@ impl WasmEngine {
         market_only: bool,
         copy: impl FnOnce(&[u8]) -> T,
     ) -> Option<T> {
-        let frame = self.inner.frame(now, market_only)?;
-        let fills = safe_cex_engine::wire::fills(frame).unwrap_or_default();
-        let out = copy(frame);
-        self.algos.frame(self.inner.store(), fills);
-        Some(out)
+        let frame = self
+            .inner
+            .frame(now, market_only)
+            .unwrap_or_else(|| safe_cex_store_frames::empty(now));
+        let fills = safe_cex_engine::wire::fills(&frame).unwrap_or_default();
+        self.algos.frame(&*self.inner, fills);
+        let frame = if market_only {
+            frame
+        } else {
+            self.store_frames
+                .frame(frame, self.inner.store(), false, now)
+        };
+        (frame.len() > 16).then(|| copy(&frame))
     }
 }
 
@@ -1772,6 +1916,7 @@ impl WasmEngine {
             dispatch_signing: false,
             external_signer: false,
             construction: String::new(),
+            store_frames: Default::default(),
             inner,
             #[cfg(feature = "hosted-signing")]
             hosted_identity: None,
@@ -1797,6 +1942,37 @@ mod public_custody_tests;
 
 #[cfg(test)]
 mod tests {
+    /// Review B (942d22190f): a native build of this crate sees the host-only
+    /// notice when a venue links a triggered child; it encodes to nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_host_only_order_triggered_notice_encodes_to_nothing() {
+        let triggered = safe_cex_engine::Action::Notice(safe_cex_engine::Notice::OrderTriggered {
+            symbol: "BTCUSDT".into(),
+            order_id: "child".into(),
+            by: vec!["algo".into()],
+        });
+        assert_eq!(super::encode(&[triggered]), "");
+    }
+
+    #[cfg(all(feature = "bybit", feature = "bingx"))]
+    #[test]
+    fn constructor_supplies_display_metadata_and_user_tuning_to_local_frames() {
+        for (venue, tuning, expected) in [
+            ("bybit", false, true),
+            ("bybit", true, true),
+            ("bingx", false, false),
+            ("bingx", true, true),
+        ] {
+            let options = serde_json::json!({"publicDataOnly":true, "tuning":{"calculateUpnlFromRealtimeLastPrice":tuning}}).to_string();
+            let engine = super::WasmEngine::new(venue, &options, None).unwrap();
+            assert_eq!(
+                engine.store_frames.inputs.borrow().calculate_upnl_from_last,
+                expected,
+                "{venue}/{tuning}"
+            );
+        }
+    }
     #[test]
     fn socket_public_topics_are_optional_and_do_not_replace_the_primary_role() {
         let mut action = safe_cex_engine::Action::WsConnect {
@@ -2322,6 +2498,7 @@ mod tests {
         feature = "bybit",
         feature = "coinbase",
         feature = "cryptocom",
+        feature = "derive",
         feature = "grvt",
         feature = "hyperliquid",
         feature = "kraken",
@@ -2370,6 +2547,7 @@ mod tests {
             "bybitspot",
             "bybitdemo",
             "hyrotrader",
+            "paper",
             "cryptocom",
             "kucoin",
             "kucoinspot",
@@ -2470,6 +2648,7 @@ mod tests {
                         "bybit",
                         "bybitinverse",
                         "bybitdemo",
+                        "paper",
                         "hyrotrader",
                         "bitget",
                         "bitgetinverse",
@@ -2498,7 +2677,13 @@ mod tests {
                 ),
                 income_history: !no_orders_or_income
                     && !any(
-                        &["bybitspot", "hyrotrader", "coinbase", "coinbasespot"],
+                        &[
+                            "bybitspot",
+                            "hyrotrader",
+                            "paper",
+                            "coinbase",
+                            "coinbasespot",
+                        ],
                         venue,
                     ),
                 fills_by_order_id: venue == "grvt",
@@ -2532,6 +2717,7 @@ mod tests {
                         "bybit",
                         "bybitinverse",
                         "bybitdemo",
+                        "paper",
                         "bitget",
                         "bitgetinverse",
                         "bitgetusdc",
@@ -2584,11 +2770,12 @@ mod tests {
                     ],
                     venue,
                 ),
-                options: false,
+                options: None,
                 market_refresh: any(
                     &[
                         "bybit",
                         "bybitdemo",
+                        "paper",
                         "bybitinverse",
                         "bybitspot",
                         "hyrotrader",
@@ -2620,6 +2807,7 @@ mod tests {
                     &[
                         "bybit",
                         "bybitdemo",
+                        "paper",
                         "hyrotrader",
                         "bybitinverse",
                         "bybitspot",
@@ -2645,7 +2833,7 @@ mod tests {
                     _ => safe_cex_engine::PositionHistory::Unsupported,
                 },
                 closed_position_format: match venue {
-                    "bybit" | "bybitdemo" | "hyrotrader" | "bybitinverse" => {
+                    "bybit" | "bybitdemo" | "hyrotrader" | "paper" | "bybitinverse" => {
                         safe_cex_engine::ClosedPositionFormat::Bybit
                     }
                     "okx" | "okxeu" | "okxdemo" | "okxeudemo" => {
@@ -2670,6 +2858,7 @@ mod tests {
                         "bybitinverse",
                         "bybitspot",
                         "bybitdemo",
+                        "paper",
                         "hyrotrader",
                     ],
                     venue,
@@ -2711,19 +2900,27 @@ mod tests {
                 ) || any(&OKX, venue),
                 order_read_covers: any(
                     &[
+                        "apexomni",
+                        "asterdex",
+                        "backpack",
                         "binance",
                         "binancepm",
                         "binanceinverse",
                         "binancespot",
+                        "binanceoptions",
                         "bingx",
                         "bitget",
                         "bitgetinverse",
                         "bitgetusdc",
+                        "bitrue",
                         "blofin",
                         "bybit",
                         "bybitdemo",
+                        "paper",
                         "bybitinverse",
                         "bybitspot",
+                        "cryptocom",
+                        "derive",
                         "hyperliquid",
                         "hyperliquidspot",
                         "lighter",
@@ -2733,6 +2930,63 @@ mod tests {
                     ],
                     venue,
                 ) || any(&OKX, venue),
+                reduce_only_market: any(
+                    &[
+                        "bingx",
+                        "weex",
+                        "derive",
+                        "orderly",
+                        "kodiakfi",
+                        "mode",
+                        "what",
+                        "woofi",
+                        "bitunix",
+                        "asterdex",
+                        "backpack",
+                        "phemex",
+                        "kucoin",
+                        "woo",
+                        "apexomni",
+                        "binance",
+                        "binancepm",
+                        "binanceinverse",
+                        "bybit",
+                        "bybitdemo",
+                        "paper",
+                        "bybitinverse",
+                        "bitget",
+                        "bitgetinverse",
+                        "bitgetusdc",
+                        "blofin",
+                        "cryptocom",
+                        "grvt",
+                        "hyperliquid",
+                        "kraken",
+                        "lighter",
+                        "lighter-robinhood",
+                        "mexc",
+                        "paradex",
+                    ],
+                    venue,
+                ) || any(&OKX, venue),
+                // TEAL-486: the venue's flag on every shape and its docs; everything else is false.
+                enforces_reduce_only: any(
+                    &[
+                        "bybit",
+                        "bybitdemo",
+                        "paper",
+                        "bybitinverse",
+                        "cryptocom",
+                        "grvt",
+                        "hyperliquid",
+                        "kraken",
+                        "lighter",
+                        "lighter-robinhood",
+                        "paradex",
+                        "woo",
+                    ],
+                    venue,
+                ),
             };
             let Ok(engine) = super::WasmEngine::new(venue, &engine_options(venue, ""), None) else {
                 panic!("{venue} engine constructs");
@@ -2751,7 +3005,168 @@ mod tests {
             ) else {
                 panic!("{venue} engine constructs");
             };
-            assert_eq!(engine.inner.capabilities().options, options, "{venue}");
+            assert_eq!(
+                engine.inner.capabilities().options.is_some(),
+                options,
+                "{venue}"
+            );
+        }
+    }
+
+    #[cfg(all(
+        feature = "apexomni",
+        feature = "asterdex",
+        feature = "backpack",
+        feature = "binance",
+        feature = "bingx",
+        feature = "bitget",
+        feature = "bitrue",
+        feature = "bitunix",
+        feature = "blofin",
+        feature = "bybit",
+        feature = "coinbase",
+        feature = "cryptocom",
+        feature = "derive",
+        feature = "grvt",
+        feature = "hyperliquid",
+        feature = "kraken",
+        feature = "kucoin",
+        feature = "kucoinspot",
+        feature = "lighter",
+        feature = "mexc",
+        feature = "okx",
+        feature = "orderly",
+        feature = "paradex",
+        feature = "phemex",
+        feature = "polymarket",
+        feature = "txflow",
+        feature = "weex",
+        feature = "woo"
+    ))]
+    #[test]
+    fn every_venue_fence_admits_reduce_only_exactly_where_its_capability_says() {
+        // TEAL-488: the uncertain-placement fence reads `reduce_only_enforced`, the
+        // published capability, so the two agree for every venue and order kind.
+        use safe_cex_engine::model::{Market, OrderType, PlaceOrderOpts};
+        const ENFORCING: [&str; 12] = [
+            "bybit",
+            "bybitdemo",
+            "paper",
+            "bybitinverse",
+            "cryptocom",
+            "grvt",
+            "hyperliquid",
+            "kraken",
+            "lighter",
+            "lighter-robinhood",
+            "paradex",
+            "woo",
+        ];
+        let venues = [
+            "coinbase",
+            "coinbasespot",
+            "apexomni",
+            "asterdex",
+            "binance",
+            "binancespot",
+            "binanceinverse",
+            "backpack",
+            "binancepm",
+            "bitget",
+            "bitgetusdc",
+            "bitgetinverse",
+            "blofin",
+            "bitrue",
+            "bitunix",
+            "grvt",
+            "mexc",
+            "woo",
+            "bingx",
+            "bybit",
+            "bybitinverse",
+            "bybitspot",
+            "bybitdemo",
+            "hyrotrader",
+            "paper",
+            "cryptocom",
+            "kucoin",
+            "kucoinspot",
+            "polymarket",
+            "hyperliquid",
+            "hyperliquidspot",
+            "paradex",
+            "txflow",
+            "kraken",
+            "krakenspot",
+            "lighter",
+            "lighter-robinhood",
+            "weex",
+            "phemex",
+            "kodiakfi",
+            "mode",
+            "what",
+            "woofi",
+            "okx",
+            "okxeu",
+            "okxdemo",
+            "okxeudemo",
+        ];
+        let market = |symbol: &str, is_spot: bool| -> Market {
+            let mut market: Market = serde_json::from_value(serde_json::json!({
+                "id": symbol, "symbol": symbol, "base": "BTC", "quote": "USDT", "active": true,
+                "precision": {"amount": 1, "price": 1},
+                "limits": {"amount": {"min": 1, "max": 100}, "leverage": {"min": 1, "max": 10}}
+            }))
+            .unwrap();
+            market.is_spot = Some(is_spot);
+            market
+        };
+        let mut store = safe_cex_engine::Store::default();
+        store.set_markets(vec![market("PERP", false), market("SPOT", true)]);
+        let kinds = [
+            (OrderType::Market, "market"),
+            (OrderType::Limit, "limit"),
+            (OrderType::Conditional, "conditional"),
+            (OrderType::StopLoss, "stop_market"),
+            (OrderType::TakeProfit, "take_profit_market"),
+            (OrderType::TrailingStopLoss, "trailing_stop_market"),
+        ];
+        for venue in venues {
+            let options = if venue == "txflow" {
+                r#"{"publicDataOnly":true,"testnet":true}"#.to_owned()
+            } else if venue == "hyrotrader" {
+                r#"{"publicDataOnly":true,"endpoints":{"rest":"https://hyro.test","publicWs":"wss://hyro.test/public","privateWs":"wss://hyro.test/private"}}"#.to_owned()
+            } else {
+                r#"{"publicDataOnly":true}"#.to_owned()
+            };
+            let Ok(engine) = super::WasmEngine::new(venue, &options, None) else {
+                panic!("{venue} engine constructs");
+            };
+            let capabilities = engine.inner.capabilities();
+            assert_eq!(
+                capabilities.enforces_reduce_only,
+                ENFORCING.contains(&venue),
+                "{venue}"
+            );
+            for (kind, wire) in kinds {
+                for symbol in ["PERP", "SPOT", "UNLISTED"] {
+                    for reduce_only in [None, Some(false), Some(true)] {
+                        let order: PlaceOrderOpts = serde_json::from_value(serde_json::json!({
+                            "symbol": symbol, "type": wire, "side": "sell", "amount": 1,
+                            "price": 90, "triggerPrice": 90, "reduceOnly": reduce_only
+                        }))
+                        .unwrap();
+                        assert_eq!(order.kind, kind);
+                        assert_eq!(
+                            capabilities.reduce_only_enforced(&store, &order),
+                            capabilities.enforces_reduce_only
+                                && symbol == "PERP"
+                                && reduce_only == Some(true),
+                            "{venue} {kind:?} {symbol} {reduce_only:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -2874,6 +3289,14 @@ mod tests {
             fn capabilities(&self) -> safe_cex_engine::Capabilities {
                 safe_cex_engine::Capabilities::BASE
             }
+            #[cfg(feature = "algos")]
+            fn order_minimum(
+                &self,
+                market: &safe_cex_engine::model::Market,
+                _: safe_cex_engine::model::OrderType,
+            ) -> safe_cex_engine::order_minimum::OrderMinimum {
+                safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+            }
             fn apply_public_feed(
                 &mut self,
                 now: f64,
@@ -2904,14 +3327,14 @@ mod tests {
                 self.drains.set(self.drains.get() + 1);
                 Vec::new()
             }
-            fn frame(&mut self, _: f64, _: bool) -> Option<&[u8]> {
+            fn frame(&mut self, _: f64, _: bool) -> Option<Vec<u8>> {
                 None
             }
-            fn snapshot(&mut self, _: f64) -> &[u8] {
-                &[]
+            fn snapshot(&mut self, _: f64) -> Vec<u8> {
+                Vec::new()
             }
-            fn account_snapshot(&mut self, _: f64) -> &[u8] {
-                &[]
+            fn account_snapshot(&mut self, _: f64) -> Vec<u8> {
+                Vec::new()
             }
         }
         let events = Rc::new(RefCell::new(Vec::new()));
@@ -2932,6 +3355,7 @@ mod tests {
             algos: Default::default(),
             external_signer: false,
             construction: "{}".into(),
+            store_frames: Default::default(),
             inner: Box::new(Commands {
                 events: Rc::clone(&events),
                 drains: Rc::clone(&drains),
@@ -3019,6 +3443,25 @@ mod tests {
     }
 
     #[test]
+    fn typed_refusal_causes_cross_the_wasm_command_boundary() {
+        for cause in [
+            safe_cex_engine::ErrorCause::ReduceOnlyNoPosition,
+            safe_cex_engine::ErrorCause::PostOnlyWouldTake,
+        ] {
+            let encoded = encode(&[Action::Notice(Notice::CommandFailed {
+                command: 1,
+                error: safe_cex_engine::VenueError::new("native words").cause_code(cause),
+            })]);
+            let rows: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(rows[0]["error"], "native words");
+            assert_eq!(
+                rows[0]["detail"]["causeCode"],
+                cause.order_refusal_str().unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn structured_failures_keep_the_legacy_error_text_beside_their_detail() {
         let ids = ["a".to_owned()];
         let actions = [
@@ -3049,7 +3492,7 @@ mod tests {
 
     use super::*;
     use safe_cex_engine::Command;
-    #[cfg(any(feature = "asterdex", feature = "kucoinspot"))]
+    #[cfg(any(feature = "asterdex", feature = "kucoinspot", feature = "bingx"))]
     use safe_cex_engine::model::CancelOrderRef;
     #[cfg(feature = "asterdex")]
     use safe_cex_engine::model::StpMode;
@@ -3059,12 +3502,12 @@ mod tests {
         let wire = safe_cex_engine::command::decode_command(
             r#"{"op":"amendOrderWithSymbol","command":19,"id":"unobserved","symbol":"BTC-USDT","price":100}"#,
         );
-        #[cfg(feature = "kucoinspot")]
+        #[cfg(any(feature = "kucoinspot", feature = "bingx"))]
         assert!(
             matches!(wire.unwrap(), Command::AmendOrderWithSymbol { command: 19, id, symbol, price: Some(100.0), amount: None }
             if id == "unobserved" && symbol == "BTC-USDT")
         );
-        #[cfg(not(feature = "kucoinspot"))]
+        #[cfg(not(any(feature = "kucoinspot", feature = "bingx")))]
         assert!(wire.is_err());
         let legacy = safe_cex_engine::command::decode_command(
             r#"{"op":"amendOrder","command":19,"id":"legacy","symbol":"ignored","price":100}"#,
@@ -3096,6 +3539,14 @@ mod tests {
         fn capabilities(&self) -> safe_cex_engine::Capabilities {
             safe_cex_engine::Capabilities::BASE
         }
+        #[cfg(feature = "algos")]
+        fn order_minimum(
+            &self,
+            market: &safe_cex_engine::model::Market,
+            _: safe_cex_engine::model::OrderType,
+        ) -> safe_cex_engine::order_minimum::OrderMinimum {
+            safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        }
 
         fn apply_public_feed(
             &mut self,
@@ -3120,14 +3571,14 @@ mod tests {
         fn drain(&mut self) -> Vec<Action> {
             std::mem::take(&mut self.actions)
         }
-        fn frame(&mut self, _now: f64, _market_only: bool) -> Option<&[u8]> {
+        fn frame(&mut self, _now: f64, _market_only: bool) -> Option<Vec<u8>> {
             None
         }
-        fn snapshot(&mut self, _now: f64) -> &[u8] {
-            &[]
+        fn snapshot(&mut self, _now: f64) -> Vec<u8> {
+            Vec::new()
         }
-        fn account_snapshot(&mut self, _now: f64) -> &[u8] {
-            &[]
+        fn account_snapshot(&mut self, _now: f64) -> Vec<u8> {
+            Vec::new()
         }
     }
 
@@ -3180,6 +3631,14 @@ mod tests {
             fn capabilities(&self) -> safe_cex_engine::Capabilities {
                 safe_cex_engine::Capabilities::BASE
             }
+            #[cfg(feature = "algos")]
+            fn order_minimum(
+                &self,
+                market: &safe_cex_engine::model::Market,
+                _: safe_cex_engine::model::OrderType,
+            ) -> safe_cex_engine::order_minimum::OrderMinimum {
+                safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+            }
             fn apply_public_feed(
                 &mut self,
                 _: f64,
@@ -3192,14 +3651,14 @@ mod tests {
             fn drain(&mut self) -> Vec<Action> {
                 Vec::new()
             }
-            fn frame(&mut self, _: f64, _: bool) -> Option<&[u8]> {
+            fn frame(&mut self, _: f64, _: bool) -> Option<Vec<u8>> {
                 None
             }
-            fn snapshot(&mut self, _: f64) -> &[u8] {
-                &[]
+            fn snapshot(&mut self, _: f64) -> Vec<u8> {
+                Vec::new()
             }
-            fn account_snapshot(&mut self, _: f64) -> &[u8] {
-                &[]
+            fn account_snapshot(&mut self, _: f64) -> Vec<u8> {
+                Vec::new()
             }
             fn health(&self) -> Health {
                 Health {
@@ -3232,6 +3691,7 @@ mod tests {
                 algos: Default::default(),
                 external_signer: false,
                 construction: "{}".into(),
+                store_frames: Default::default(),
                 inner: Box::new(Counted),
             }
             .health(),
@@ -3268,6 +3728,7 @@ mod tests {
                 algos: Default::default(),
                 external_signer: false,
                 construction: "{}".into(),
+                store_frames: Default::default(),
                 inner: Box::<Messages>::default(),
             };
             let text = engine.ws_message(id as f64, "wide", 1.).unwrap();
@@ -3301,6 +3762,7 @@ mod tests {
             algos: Default::default(),
             external_signer: false,
             construction: "{}".into(),
+            store_frames: Default::default(),
             inner: Box::<Messages>::default(),
         };
         let mut legacy = engine();
@@ -3339,6 +3801,7 @@ mod tests {
             algos: Default::default(),
             external_signer: false,
             construction: "{}".into(),
+            store_frames: Default::default(),
             inner: Box::<Messages>::default(),
         };
         let mut bytes = WasmEngine {
@@ -3357,6 +3820,7 @@ mod tests {
             algos: Default::default(),
             external_signer: false,
             construction: "{}".into(),
+            store_frames: Default::default(),
             inner: Box::<Messages>::default(),
         };
         // A rejected byte message must neither handle an event nor drain existing actions.
@@ -3388,19 +3852,19 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "asterdex", feature = "kucoinspot"))]
+    #[cfg(any(feature = "asterdex", feature = "kucoinspot", feature = "bingx"))]
     #[test]
     fn cancellation_with_symbols_preserves_caller_identity() {
         let wire = safe_cex_engine::command::decode_command(
             r#"{"op":"cancelOrdersWithSymbols","command":19,"orders":[{"id":"22542179","symbol":"BTCUSDT"}]}"#,
         ).unwrap();
         assert!(
-            matches!(wire, Command::CancelOrdersWithSymbols { command: 19, orders }
+            matches!(wire, Command::CancelOrdersWithSymbols { command: 19, orders, .. }
             if orders == vec![CancelOrderRef { id: "22542179".into(), symbol: "BTCUSDT".into() }])
         );
     }
 
-    // Compile command parsers only for venues that expose each SDK method.
+    // Decoder ingress follows the compiled family; venue capability guards stay separate.
     #[test]
     fn aster_commands_follow_the_compiled_venue_feature() {
         let commands = [
@@ -3414,7 +3878,11 @@ mod tests {
             if index == 0 {
                 assert_eq!(
                     safe_cex_engine::command::decode_command(json).is_ok(),
-                    cfg!(any(feature = "asterdex", feature = "kucoinspot"))
+                    cfg!(any(
+                        feature = "asterdex",
+                        feature = "kucoinspot",
+                        feature = "bingx"
+                    ))
                 );
                 continue;
             }
@@ -3431,6 +3899,7 @@ mod tests {
                     Command::CancelOrdersWithSymbols {
                         command: 19,
                         orders,
+                        ..
                     },
                 ) => {
                     assert_eq!(
@@ -3463,7 +3932,7 @@ mod tests {
                 _ => panic!("Aster command {index} changed its wire mapping"),
             }
             #[cfg(not(feature = "asterdex"))]
-            if cfg!(feature = "polymarket") && matches!(index, 2 | 3) {
+            if cfg!(any(feature = "polymarket", feature = "bingx")) && matches!(index, 2 | 3) {
                 let command = parsed.unwrap();
                 assert!(matches!(
                     (index, command),

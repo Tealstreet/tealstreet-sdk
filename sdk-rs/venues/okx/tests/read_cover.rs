@@ -456,3 +456,35 @@ fn a_source_ask_joins_an_ordinary_census_and_owes_one_successor() {
     assert_eq!(account_cover(&mut e, now).1, Some(starts[1]));
     assert!(!out.iter().any(|(a, _)| census_start(a)), "no third census");
 }
+
+/// TEAL-19, Codex FINDINGS at 0376c0e9: an OKX client ID never changes, and a
+/// bracket entry's link lives in it, so a stream row that omits it keeps it.
+#[test]
+fn a_stream_row_without_a_client_id_keeps_the_known_one() {
+    let (mut e, private, _) = startup();
+    let with = STREAM_ORDER.replace(r#""ordType""#, r#""clOrdId":"keepme","ordType""#);
+    ws(
+        &mut e,
+        private,
+        &format!(r#"{{"arg":{{"channel":"orders"}},"data":[{with}]}}"#),
+    );
+    assert_eq!(
+        e.store().order("777").unwrap().client_order_id.as_deref(),
+        Some("keepme")
+    );
+    for without in [
+        STREAM_ORDER.to_owned(),
+        STREAM_ORDER.replace(r#""ordType""#, r#""clOrdId":"","ordType""#),
+    ] {
+        ws(
+            &mut e,
+            private,
+            &format!(r#"{{"arg":{{"channel":"orders"}},"data":[{without}]}}"#),
+        );
+        assert_eq!(
+            e.store().order("777").unwrap().client_order_id.as_deref(),
+            Some("keepme"),
+            "{without}"
+        );
+    }
+}

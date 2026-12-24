@@ -1,9 +1,7 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { mkdtempSync } from 'node:fs';
+import { afterAll, afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
 import type { OrderBook } from '@tealstreet/safe-cex/src/types';
-import { deferred, sessionFixture } from './deferred-test.fixture';
+import { deferred, removeTempConfigRoots, sessionFixture, tempConfigRoot } from './deferred-test.fixture';
 const transport = vi.hoisted((): { create: () => Promise<PublicExchange> } => ({
   create: async () => new PublicExchange(),
 }));
@@ -45,10 +43,11 @@ beforeEach(() => {
   vi.useFakeTimers();
   effects.length = 0;
   transport.create = async () => new PublicExchange();
-  const root = mkdtempSync(join(tmpdir(), 'cli-owner-recorder-'));
+  const root = tempConfigRoot('cli-owner-recorder-');
   vi.stubEnv('TEALSTREET_CONFIG_DIR', root);
   vi.stubEnv('TEALSTREET_CONFIG_FILE', join(root, 'config.json'));
 });
+afterAll(removeTempConfigRoots);
 afterEach(async () => {
   await (await import('./record/recorders')).stopAllRecorders();
   vi.useRealTimers();

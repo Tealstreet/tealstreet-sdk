@@ -34,6 +34,15 @@ impl OrderSide {
     }
 }
 
+/// A terminal stop execution and corroborating position close for an acknowledged group.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilledStopGroup {
+    pub group_id: String,
+    pub symbol: String,
+    pub side: OrderSide,
+}
+
 /// A candle interval: the TS `AnyTimeframe` spellings, parsed once where a
 /// command enters the engine. Venues map it to their own codes and reject
 /// what they cannot serve instead of substituting another interval.
@@ -289,18 +298,18 @@ pub enum MarginType {
     Cross,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MinMax {
     pub min: f64,
     pub max: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Min {
     pub min: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Precision {
     pub amount: f64,
     pub price: f64,
@@ -315,7 +324,7 @@ impl Precision {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Limits {
     pub amount: MinMax,
     pub leverage: MinMax,
@@ -361,14 +370,34 @@ pub struct DerivativeProduct {
     pub premium_asset: Option<String>,
     pub style: Option<String>,
     pub settlement: Option<String>,
+    /// Options only: the venue-scoped chain this instrument belongs to (every expiry
+    /// and strike sharing underlying, index and settlement), never the EIP-712 chain.
+    pub chain: Option<String>,
+    /// Options only: the price index the option settles against.
+    pub index: Option<String>,
+    /// Published after settlement; absent before.
+    pub settlement_price: Option<f64>,
 }
 
+/// The scale a venue's greeks are in (TS `GreekConvention`). A venue
+/// claims one only from a measurement or its own documents; nothing sums across them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GreekConvention {
+    BsQuote,
+    PaPremium,
+    Unmeasured,
+}
+
+/// Greeks as the venue publishes them; `None` is unpublished, never zero.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct OptionGreeks {
-    pub delta: f64,
-    pub gamma: f64,
-    pub vega: f64,
-    pub theta: f64,
+    pub delta: Option<f64>,
+    pub gamma: Option<f64>,
+    pub vega: Option<f64>,
+    pub theta: Option<f64>,
+    pub rho: Option<f64>,
+    pub convention: GreekConvention,
     pub units: String,
 }
 
@@ -383,6 +412,8 @@ pub struct PositionGreeks {
 #[serde(rename_all = "camelCase")]
 pub struct OptionChainQuery {
     pub underlying: String,
+    /// Required when the underlying has more than one chain.
+    pub chain: Option<String>,
     pub expiry: Option<f64>,
     #[serde(default, deserialize_with = "replayed_enum::optional")]
     pub right: Option<OptionRight>,
@@ -420,7 +451,7 @@ pub struct PredictionHolding {
     pub mergeable: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Market {
     pub id: String,
@@ -444,6 +475,12 @@ pub struct Market {
     pub is_perpetual: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_read_only: Option<bool>,
+    /// The venue refuses cross margin on this market; only isolated is offered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolated_only: Option<bool>,
+    /// Whether this market accepts a reduce-only MARKET order. Unknown is false.
+    #[serde(default)]
+    pub reduce_only_market: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub taker_fee: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -470,13 +507,28 @@ pub struct Ticker {
     pub quote_volume: f64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum StopScope {
+    Position = 1,
+    Standalone = 2,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrderExtra {
+    /// Native lifetime evidence travels through ORDERS, like native_algo, not JSON.
+    #[serde(skip)]
+    pub stop_scope: Option<StopScope>,
     #[serde(skip)]
     pub take_profit_known: bool,
     #[serde(skip)]
     pub stop_loss_known: bool,
+    /// The venue's own row says this order has no stop-loss (Bybit's empty or `0`), as
+    /// opposed to not saying. ORDERS bit 19; readers publish it as an own undefined
+    /// `stopLoss` (TEAL-963).
+    #[serde(skip)]
+    pub stop_loss_absent: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tp_trigger_type: Option<StopTriggerType>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -499,20 +551,43 @@ pub struct OrderExtra {
 }
 
 /// ORDERS' per-row trigger word: bits 0-7 the take-profit trigger and 8-15 the
-/// stop-loss trigger (0 none, else the type + 1), bit 16 `OrderExtra::native_algo`.
+/// stop-loss trigger (0 none, else the type + 1), bit 16 `OrderExtra::native_algo`,
+/// bits 17-18 the stop scope (0 unknown, 1 position, 2 standalone) and bit 19
+/// `OrderExtra::stop_loss_absent`.
 /// Decoders mask each field, so a bit an older build does not know is ignored.
 pub mod order_trigger_word {
     pub const TP_SHIFT: u32 = 0;
     pub const SL_SHIFT: u32 = 8;
     pub const TRIGGER_MASK: u32 = 0xff;
     pub const NATIVE_ALGO: u32 = 1 << 16;
+    pub const STOP_SCOPE_SHIFT: u32 = 17;
+    pub const STOP_SCOPE_MASK: u32 = 3;
+    pub const STOP_LOSS_ABSENT: u32 = 1 << 19;
+
+    pub fn stop_scope(word: u32) -> Option<super::StopScope> {
+        match (word >> STOP_SCOPE_SHIFT) & STOP_SCOPE_MASK {
+            1 => Some(super::StopScope::Position),
+            2 => Some(super::StopScope::Standalone),
+            _ => None,
+        }
+    }
+
+    pub fn scope_word(scope: Option<super::StopScope>) -> u32 {
+        scope.map_or(0, |scope| scope as u32) << STOP_SCOPE_SHIFT
+    }
 
     /// The word for one order's extra fields.
     pub fn encode(extra: &super::OrderExtra) -> u32 {
         let trigger = |t: Option<super::StopTriggerType>| t.map_or(0, |t| t as u32 + 1);
         (trigger(extra.tp_trigger_type) << TP_SHIFT)
             | (trigger(extra.sl_trigger_type) << SL_SHIFT)
+            | scope_word(extra.stop_scope)
             | if extra.native_algo { NATIVE_ALGO } else { 0 }
+            | if extra.stop_loss_absent {
+                STOP_LOSS_ABSENT
+            } else {
+                0
+            }
     }
 }
 
@@ -551,7 +626,7 @@ impl CancelOrderRef {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Order {
     pub id: String,
@@ -641,6 +716,12 @@ pub struct Loaded {
     pub markets: bool,
     pub tickers: bool,
     pub positions: bool,
+    #[serde(rename = "positionsComplete")]
+    pub positions_complete: bool,
+    /// The private stream dropped and no full order list has arrived since: `orders` stays
+    /// loaded with the last rows, which may miss what changed during the gap.
+    #[serde(rename = "ordersStale")]
+    pub orders_stale: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
@@ -665,6 +746,16 @@ pub struct Candle {
 #[inline(never)]
 pub fn sort_candles_by_time(rows: &mut [Candle]) {
     rows.sort_by(|a, b| a.timestamp.total_cmp(&b.timestamp));
+}
+
+/// Which quantity an entry's attached stop-loss/take-profit covers once the entry fills
+/// (TEAL-644). `Position` asks for one whole-position stop that each fill replaces; `Order`
+/// covers only that order. Only Bybit linear/inverse reads it; every other venue ignores it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AttachedStopScope {
+    Position,
+    Order,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -720,6 +811,12 @@ pub struct PlaceOrderOpts {
     pub bybit_slippage_tolerance_ticks: Option<f64>,
     #[serde(default)]
     pub implied_volatility: Option<f64>,
+    #[serde(
+        default,
+        deserialize_with = "replayed_enum::optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub attached_stop_scope: Option<AttachedStopScope>,
 }
 
 impl PlaceOrderOpts {
@@ -732,6 +829,41 @@ impl PlaceOrderOpts {
         ) && self.trigger_price.is_some()
             && self.trigger_price == self.price
     }
+
+    /// AGT-115: a stop-type, trigger or trailing entry carrying a non-zero attached
+    /// stop-loss or take-profit. An adapter that would place it without those legs
+    /// refuses it before any write with [`stop_entry_legs_refusal`].
+    pub fn stop_entry_with_attached_legs(&self) -> bool {
+        !matches!(self.kind, OrderType::Limit | OrderType::Market) && self.has_attached_legs()
+    }
+
+    /// AGT-120: an order that can only reduce the position (`reduceOnly` or `close`)
+    /// carrying a non-zero stop-loss or take-profit. Its legs would outlive the position
+    /// as stray reduce-only triggers, so the engine refuses it before any venue sees it.
+    pub fn reduce_only_with_attached_legs(&self) -> bool {
+        (self.reduce_only == Some(true) || self.close == Some(true)) && self.has_attached_legs()
+    }
+
+    /// A non-zero attached stop-loss or take-profit, which split-bracket venues place as
+    /// their own legs (AGT-214 names them in the write plan).
+    pub fn has_attached_legs(&self) -> bool {
+        [self.stop_loss, self.take_profit]
+            .iter()
+            .any(|leg| leg.is_some_and(|price| price != 0.0))
+    }
+}
+
+/// AGT-120: one copy for every venue. Like [`stop_entry_legs_refusal`] it omits "nothing
+/// was sent": the outcome is `NotSent` and the app's placement toast already says so.
+pub const REDUCE_ONLY_LEGS_REFUSAL: &str = "A stop-loss or take-profit can't be attached to a reduce-only order. Place it as its own order.";
+
+/// One refusal copy for every venue that cannot attach legs to a stop entry (AGT-115).
+/// It omits "nothing was sent": the outcome is `NotSent`, and the app's placement
+/// toast already says the order was not sent and nothing was placed.
+pub fn stop_entry_legs_refusal(venue: &str) -> String {
+    format!(
+        "Attaching a stop-loss or take-profit to a stop entry isn't supported on {venue}. Place the stop-loss after the entry fills."
+    )
 }
 
 fn caller_client_order_id<'de, D: serde::Deserializer<'de>>(
@@ -784,6 +916,77 @@ mod tests {
         assert_eq!(
             closes,
             inline.iter().map(|row| row.close).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn only_a_non_plain_entry_with_a_non_zero_leg_is_a_stop_entry_bracket() {
+        let order = |kind: &str, legs: &str| -> PlaceOrderOpts {
+            serde_json::from_str(&format!(
+                r#"{{"symbol":"X","type":"{kind}","side":"buy","amount":1{legs}}}"#
+            ))
+            .unwrap()
+        };
+        for kind in [
+            "conditional",
+            "stop_market",
+            "take_profit_market",
+            "trailing_stop_market",
+        ] {
+            for legs in [
+                r#","stopLoss":1"#,
+                r#","takeProfit":2"#,
+                r#","stopLoss":0,"takeProfit":2"#,
+            ] {
+                assert!(
+                    order(kind, legs).stop_entry_with_attached_legs(),
+                    "{kind}{legs}"
+                );
+            }
+            for legs in ["", r#","stopLoss":0"#, r#","stopLoss":null,"takeProfit":0"#] {
+                assert!(
+                    !order(kind, legs).stop_entry_with_attached_legs(),
+                    "{kind}{legs}"
+                );
+            }
+        }
+        for kind in ["limit", "market"] {
+            assert!(
+                !order(kind, r#","stopLoss":1,"takeProfit":2"#).stop_entry_with_attached_legs()
+            );
+        }
+        for (reduce, legs, expected) in [
+            (r#","reduceOnly":true"#, r#","stopLoss":1"#, true),
+            (r#","close":true"#, r#","takeProfit":2"#, true),
+            (
+                r#","reduceOnly":true"#,
+                r#","stopLoss":0,"takeProfit":2"#,
+                true,
+            ),
+            (r#","reduceOnly":true"#, "", false),
+            (
+                r#","reduceOnly":true"#,
+                r#","stopLoss":0,"takeProfit":null"#,
+                false,
+            ),
+            (
+                r#","reduceOnly":false,"close":false"#,
+                r#","stopLoss":1"#,
+                false,
+            ),
+            ("", r#","stopLoss":1,"takeProfit":2"#, false),
+        ] {
+            for kind in ["limit", "market", "stop_market"] {
+                assert_eq!(
+                    order(kind, &format!("{reduce}{legs}")).reduce_only_with_attached_legs(),
+                    expected,
+                    "{kind}{reduce}{legs}"
+                );
+            }
+        }
+        assert_eq!(
+            stop_entry_legs_refusal("OKX"),
+            "Attaching a stop-loss or take-profit to a stop entry isn't supported on OKX. Place the stop-loss after the entry fills."
         );
     }
 

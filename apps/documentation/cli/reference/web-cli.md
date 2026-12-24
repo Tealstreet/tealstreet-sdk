@@ -56,6 +56,7 @@ that exist only in the standalone binary.
 | `logs` / `clearlogs`        | Filesystem-backed log file                          |
 | `record *`                  | SQLite-backed market data recorder                  |
 | `when`                      | Needs a session that stays open to fire later       |
+| `marginmode` / `mmode`      | No web-worker command yet; use the margin selector  |
 
 Top-level binary subcommands (`tealstreet account add`, `tealstreet exec`,
 `tealstreet record`, `tealstreet tasks`, etc.) are by definition
@@ -94,7 +95,7 @@ A few cases where the web CLI is the wrong tool:
 | Want                                                            | Use                                                                      |
 | --------------------------------------------------------------- | ------------------------------------------------------------------------ |
 | Watch a TWAP from a `wp --all` panel without leaving your shell | Standalone, `wp --all`                                                   |
-| Check current TradingView webhook status                        | [Hooks & webhooks](../operations/hooks-and-webhooks.md)                  |
+| Run a command through a local HTTP hook                         | Standalone (see [Local hooks](../operations/hooks-and-webhooks.md))     |
 | Record an L2 orderbook to SQLite                                | Standalone (see [Recording](../operations/recording.md))                 |
 | Leave the listener up overnight while the browser is asleep     | Standalone — pair it with the web tab                                    |
 

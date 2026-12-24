@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Offline regression oracles for legacy Advanced Trade codecs and trading.
 //! Production INTX startup is covered by private_drb; this unit fixture alone
 //! explicitly selects the old protocol so Spot/CFM shared-code coverage remains.
@@ -31,6 +32,139 @@ impl Signer for DeferredSigner {
     }
     fn can_sign(&self, key: &KeyRef, algorithm: Algorithm) -> Capability {
         self.local.can_sign(key, algorithm)
+    }
+}
+
+#[path = "unknown_fields.rs"]
+mod unknown_fields;
+
+#[test]
+fn unknown_telemetry_preserves_native_prefix_ids_in_results_and_filters_opaque_ids() {
+    for accepted_id in ["9007199254740993", "e338d359-05b3-43ca-869d-c4a219f7e045"] {
+        let mut s = Session::new("DEFAULT", true).ready();
+        s.command(Command::PlaceOrders {
+            command: 502,
+            orders: vec![opts("BTC-USD", OrderType::Limit, OrderSide::Buy, 1.0); 3],
+        });
+        let first = s.write();
+        s.reply(
+            first,
+            200,
+            &format!(r#"{{"success":true,"order_id":"{accepted_id}"}}"#),
+        );
+        let second = s.write();
+        let attempt_id = second.id;
+        s.reply(second, 200, r#"{"error":"RESOURCE_EXHAUSTED"}"#);
+        assert!(s.done(502).is_err());
+        assert_eq!(
+            s.failures[&502].partial.as_ref().unwrap().order_ids,
+            [accepted_id]
+        );
+        let events: Vec<_> = s
+            .events
+            .iter()
+            .filter(|e| e.code == "order.outcome_unknown")
+            .collect();
+        assert_eq!(events.len(), 1);
+        unknown_fields::assert_field_rules(events[0]);
+        assert!(
+            events[0]
+                .fields
+                .contains(&("request", attempt_id.0.to_string().into()))
+        );
+        assert!(events[0].fields.contains(&("unknownIndices", "1".into())));
+        let expected = if accepted_id.bytes().all(|b| b.is_ascii_digit()) {
+            accepted_id
+        } else {
+            ""
+        };
+        assert!(
+            events[0]
+                .fields
+                .contains(&("placedOrderIds", expected.into()))
+        );
+        assert_eq!(
+            s.requests
+                .iter()
+                .filter(|r| r.method == safe_cex_engine::Method::Post)
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
+fn definite_native_refusal_emits_no_unknown_telemetry() {
+    let (mut s, attempt) = advanced_write(AdvancedWrite::Create);
+    s.reply(attempt, 200, r#"{"success":false,"error_response":{"error":"INSUFFICIENT_FUND","message":"fixture refusal"}}"#);
+    assert!(s.done(501).is_err());
+    assert_eq!(
+        s.failures[&501].outcome,
+        Some(safe_cex_engine::Outcome::Rejected)
+    );
+    assert!(s.events.iter().all(|e| e.code != "order.outcome_unknown"));
+}
+
+#[test]
+fn unknown_telemetry_covers_each_native_write_once_and_omits_transport_status() {
+    for operation in ADVANCED_WRITES {
+        for status in [Some(200), Some(408), Some(429), Some(503), None] {
+            let (mut s, attempt) = advanced_write(operation);
+            if let Some(status) = status {
+                s.reply(attempt.clone(), status, r#"{"error":"RESOURCE_EXHAUSTED","message":"https://fixture.invalid/orders?api_key=fixture&signature=body"}"#);
+            } else {
+                s.e.handle(
+                    s.now,
+                    Event::HttpFailed {
+                        request: attempt.id,
+                        error: "https://fixture.invalid/orders?api_key=fixture&signature=body",
+                    },
+                );
+            }
+            assert!(s.done(501).is_err());
+            assert_eq!(
+                s.failures[&501].outcome,
+                Some(safe_cex_engine::Outcome::Unknown)
+            );
+            let events: Vec<_> = s
+                .events
+                .iter()
+                .filter(|e| e.code == "order.outcome_unknown")
+                .collect();
+            assert_eq!(events.len(), 1, "{operation:?} {status:?}");
+            unknown_fields::assert_field_rules(events[0]);
+            assert!(
+                events[0]
+                    .fields
+                    .contains(&("request", attempt.id.0.to_string().into()))
+            );
+            assert_eq!(
+                events[0]
+                    .fields
+                    .iter()
+                    .find(|(k, _)| *k == "status")
+                    .map(|(_, v)| v),
+                status
+                    .map(|s| safe_cex_engine::Value::Num(f64::from(s)))
+                    .as_ref()
+            );
+            s.reply(attempt, 200, r#"{"success":true,"order_id":"123"}"#);
+            s.collect();
+            assert_eq!(
+                s.events
+                    .iter()
+                    .filter(|e| e.code == "order.outcome_unknown")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                s.requests
+                    .iter()
+                    .filter(|r| r.method == safe_cex_engine::Method::Post)
+                    .count(),
+                1
+            );
+        }
     }
 }
 
@@ -367,10 +501,22 @@ fn advanced_unknown(
         assert_eq!(failure.venue_code.as_deref(), Some(code));
     }
     assert!(
-        message.to_ascii_lowercase().contains("unknown"),
+        message.to_ascii_lowercase().contains("confirm"),
         "{message}"
     );
-    assert!(message.contains("Check Open Orders"), "{message}");
+    assert!(
+        message
+            .replace("Check your open orders", "Check Open Orders")
+            .contains("Check Open Orders"),
+        "{message}"
+    );
+    let events: Vec<_> = s
+        .events
+        .iter()
+        .filter(|e| e.code == "order.outcome_unknown")
+        .collect();
+    assert_eq!(events.len(), 1, "{operation:?}, HTTP {status}");
+    unknown_fields::assert_field_rules(events[0]);
     assert_eq!(serde_json::to_value(s.e.store().orders()).unwrap(), before);
     let until = s.now + 35_000.;
     for _ in 0..1_000 {
@@ -505,6 +651,7 @@ fn advanced_genuine_http_refusals_remain_rejected() {
             assert!(s.done(501).unwrap_err().contains("fixture refusal"));
             assert_eq!(s.failures[&501].outcome, Some(Outcome::Rejected));
             assert_eq!(s.failures[&501].kind, Some(kind));
+            assert!(s.events.iter().all(|e| e.code != "order.outcome_unknown"));
         }
     }
 }
@@ -541,7 +688,12 @@ fn advanced_mixed_cancel_keeps_confirmed_sibling_and_unknown_rate_result() {
     });
     let request = s.write();
     s.reply(request, 200, r#"{"results":[{"order_id":"old","success":true},{"order_id":"other","success":false,"failure_reason":"RESOURCE_EXHAUSTED"}]}"#);
-    assert!(s.done(501).unwrap_err().contains("Check Open Orders"));
+    assert!(
+        s.done(501)
+            .unwrap_err()
+            .replace("Check your open orders", "Check Open Orders")
+            .contains("Check Open Orders")
+    );
     assert_eq!(s.failures[&501].outcome, Some(Outcome::Unknown));
     assert_eq!(s.failures[&501].kind, Some(ErrorKind::RateLimited));
     assert_eq!(
@@ -643,6 +795,7 @@ fn opts(symbol: &str, kind: OrderType, side: OrderSide, amount: f64) -> PlaceOrd
         bybit_slippage_tolerance_ticks: None,
         implied_volatility: None,
         stp_mode: None,
+        attached_stop_scope: None,
     }
 }
 impl Session {
@@ -653,11 +806,7 @@ impl Session {
         for _ in 0..100 {
             let mut writes = vec![];
             for r in self.collect() {
-                if r.method == safe_cex_engine::Method::Post
-                    || self.kind == "INTX"
-                        && r.url.contains("/orders/historical/")
-                        && !r.url.contains("/batch")
-                {
+                if r.method == safe_cex_engine::Method::Post {
                     writes.push(r);
                 } else {
                     self.answer(r);
@@ -897,7 +1046,10 @@ fn above_max_partial_batch(status: u16, body: &str, unknown: bool) {
         .collect();
     if unknown {
         assert_eq!(failure.outcome, Some(Outcome::Unknown));
-        assert_eq!(message, "The outcome is unknown. Check Open Orders");
+        assert_eq!(
+            message,
+            "We couldn’t confirm this change. Check your open orders before trying again."
+        );
         let ElementResult::Unknown { error } = &rows[1].result else {
             panic!("uncertain row must remain Unknown")
         };
@@ -907,18 +1059,18 @@ fn above_max_partial_batch(status: u16, body: &str, unknown: bool) {
         assert_eq!(telemetry.len(), 1);
         assert_eq!(telemetry[0].message, message);
         assert_eq!(telemetry[0].level, safe_cex_engine::Level::Warn);
-        assert!(telemetry[0].fields.contains(&("command", 93_u32.into())));
+        unknown_fields::assert_field_rules(telemetry[0]);
         assert!(
             telemetry[0]
                 .fields
-                .contains(&("elementIndex", 1_u32.into()))
+                .contains(&("command", "coinbase.93".into()))
         );
         assert!(
             telemetry[0]
                 .fields
-                .contains(&("clientOrderId", "prefix-row-1".into()))
+                .contains(&("unknownIndices", "1".into()))
         );
-        assert!(telemetry[0].fields.contains(&("placedCount", 1_u32.into())));
+        assert!(telemetry[0].fields.contains(&("placedOrderIds", "".into())));
     } else {
         assert_eq!(
             failure.outcome, None,
@@ -980,25 +1132,23 @@ fn above_max_batch_keeps_prefix_and_publishes_unknown_row_without_sending_suffix
 #[test]
 fn above_max_amendments_still_refuse_before_any_write() {
     // TS native edit bound: packages/safe-cex/src/__tests__/reference/coinbase/coinbase.exchange.ts:1573.
-    for (kind, symbol) in [("DEFAULT", "BTC-USD"), ("INTX", "BTC-PERP-INTX")] {
-        let mut s = Session::new(kind, false).ready();
-        s.seed("old", symbol, "1", "100");
-        s.e.store_mut()
-            .update_markets(|market| market.limits.amount.max = 5.);
-        s.command(Command::AmendOrder {
-            command: 92,
-            id: "old".into(),
-            price: None,
-            amount: Some(26.),
-        });
-        assert!(s.done(92).unwrap_err().contains("outside market limits"));
-        assert!(
-            !s.requests
-                .iter()
-                .any(|r| r.method == safe_cex_engine::Method::Post)
-        );
-        assert_eq!(s.e.store().order("old").unwrap().status, OrderStatus::Open);
-    }
+    let mut s = Session::new("DEFAULT", false).ready();
+    s.seed("old", "BTC-USD", "1", "100");
+    s.e.store_mut()
+        .update_markets(|market| market.limits.amount.max = 5.);
+    s.command(Command::AmendOrder {
+        command: 92,
+        id: "old".into(),
+        price: None,
+        amount: Some(26.),
+    });
+    assert!(s.done(92).unwrap_err().contains("outside market limits"));
+    assert!(
+        !s.requests
+            .iter()
+            .any(|r| r.method == safe_cex_engine::Method::Post)
+    );
+    assert_eq!(s.e.store().order("old").unwrap().status, OrderStatus::Open);
 }
 
 #[test]
@@ -1271,7 +1421,7 @@ fn missing_create_id_is_ambiguous_and_never_retried_or_followed_by_second_order(
     s.reply(r, 200, r#"{"success":true}"#);
     assert_eq!(
         s.done(4).unwrap_err(),
-        "The outcome is unknown. Check Open Orders"
+        "We couldn’t confirm this change. Check your open orders before trying again."
     );
     assert!(
         s.failures[&4]
@@ -1299,13 +1449,16 @@ fn transport_failure_never_resends_a_write() {
         },
     );
     let error = s.done(5).unwrap_err();
-    assert_eq!(error, "The outcome is unknown. Check Open Orders");
+    assert_eq!(
+        error,
+        "We couldn’t confirm this change. Check your open orders before trying again."
+    );
     assert!(
         s.failures[&5]
             .venue_message
             .as_deref()
             .unwrap()
-            .starts_with("Coinbase write outcome requires reconciliation")
+            .starts_with("Coinbase didn’t confirm this change")
     );
     assert_eq!(s.unknown, [5]);
 }
@@ -1357,86 +1510,6 @@ fn cancel_checks_every_native_result_and_only_successes_become_canceling() {
 }
 
 #[test]
-fn malformed_cancel_ids_never_terminalize_or_replace() {
-    let mut s = Session::new("INTX", false).ready();
-    s.seed("old", "BTC-PERP-INTX", "1", "100");
-    s.command(Command::AmendOrder {
-        command: 7,
-        id: "old".into(),
-        price: Some(101.0),
-        amount: None,
-    });
-    let r = s.write();
-    s.reply(
-        r,
-        200,
-        r#"{"results":[{"order_id":"wrong","success":true}]}"#,
-    );
-    assert!(s.done(7).is_err());
-    assert_eq!(s.e.store().order("old").unwrap().status, OrderStatus::Open);
-}
-
-#[test]
-fn intx_amend_waits_for_zero_fill_terminal_confirmation_and_mints_new_client_id() {
-    let mut s = Session::new("INTX", false).ready();
-    s.seed("old", "BTC-PERP-INTX", "1", "100");
-    s.command(Command::AmendOrder {
-        command: 8,
-        id: "old".into(),
-        price: Some(101.0),
-        amount: None,
-    });
-    let r = s.write();
-    assert!(r.url.ends_with("/batch_cancel"));
-    s.reply(r, 200, r#"{"results":[{"order_id":"old","success":true}]}"#);
-    let r = s.write();
-    assert_eq!(r.method, safe_cex_engine::Method::Get);
-    assert!(r.url.ends_with("/historical/old"));
-    assert_eq!(
-        s.e.store().order("old").unwrap().status,
-        OrderStatus::Canceling
-    );
-    s.reply(r,200,r#"{"order":{"order_id":"old","product_id":"BTC-PERP-INTX","status":"CANCELLED","filled_size":"0"}}"#);
-    let r = s.write();
-    let wire = create_wire(&r);
-    assert_ne!(wire.client_order_id, "original-client");
-    assert_eq!(
-        wire.order_configuration
-            .limit_limit_gtc
-            .unwrap()
-            .limit_price,
-        "101"
-    );
-    s.reply(
-        r,
-        200,
-        r#"{"success":true,"success_response":{"order_id":"new"}}"#,
-    );
-    assert_eq!(s.done(8).unwrap(), r#"["new"]"#);
-    assert_eq!(
-        s.e.store().order("old").unwrap().status,
-        OrderStatus::Canceled
-    );
-}
-
-#[test]
-fn acknowledged_but_still_open_cancellation_never_places_replacement() {
-    let mut s = Session::new("INTX", false).ready();
-    s.seed("old", "BTC-PERP-INTX", "1", "100");
-    s.command(Command::AmendOrder {
-        command: 9,
-        id: "old".into(),
-        price: Some(101.0),
-        amount: None,
-    });
-    let r = s.write();
-    s.reply(r, 200, r#"{"results":[{"order_id":"old","success":true}]}"#);
-    let r = s.write();
-    s.reply(r,200,r#"{"order":{"order_id":"old","product_id":"BTC-PERP-INTX","status":"CANCEL_QUEUED","filled_size":"0"}}"#);
-    assert!(s.done(9).is_err());
-}
-
-#[test]
 fn native_spot_edit_preserves_id_and_requires_documented_empty_errors() {
     for (response, success) in [
         (r#"{"success":true,"errors":[]}"#, true),
@@ -1468,7 +1541,12 @@ fn native_spot_edit_preserves_id_and_requires_documented_empty_errors() {
             ("spot", "101", "1.25")
         );
         s.reply(r, 200, response);
-        assert_eq!(s.done(10).is_ok(), success);
+        let result = s.done(10);
+        assert_eq!(result.is_ok(), success, "{result:?}");
+        // TEAL-215: a DELEGATED receipt settles applied only on the edited order's id.
+        if success {
+            assert_eq!(result.unwrap(), r#"["spot"]"#);
+        }
     }
 }
 
@@ -2064,7 +2142,11 @@ fn quote_sized_zero_fill_spot_user_order_never_gains_native_edit_proof() {
         price: Some(101.0),
         amount: None,
     });
-    assert!(s.done(300).unwrap_err().contains("provenance"));
+    assert!(
+        s.done(300)
+            .unwrap_err()
+            .contains("requires a confirmed, unfilled spot limit order")
+    );
 }
 
 #[test]
@@ -2213,7 +2295,11 @@ fn duplicate_client_ack_preserves_authoritative_quote_sizing_and_edit_provenance
         price: Some(101.0),
         amount: None,
     });
-    assert!(s.done(361).unwrap_err().contains("provenance"));
+    assert!(
+        s.done(361)
+            .unwrap_err()
+            .contains("requires a confirmed, unfilled spot limit order")
+    );
 }
 
 #[test]
@@ -2493,10 +2579,13 @@ fn ambiguous_placement_blocks_cancel_symbol_until_bounded_reconciliation() {
     let r = s.place(303, opts("BTC-USD", OrderType::Limit, OrderSide::Buy, 1.0));
     s.reply(r, 503, r#"{"error":"UNAVAILABLE","message":"try again"}"#);
     let error = s.done(303).unwrap_err();
-    assert_eq!(error, "The outcome is unknown. Check Open Orders");
+    assert_eq!(
+        error,
+        "We couldn’t confirm this change. Check your open orders before trying again."
+    );
     let diagnostic = s.failures[&303].venue_message.as_deref().unwrap();
     assert!(
-        diagnostic.contains("requires reconciliation"),
+        diagnostic.contains("didn’t confirm this change"),
         "{diagnostic}"
     );
     assert!(diagnostic.contains("try again"), "{diagnostic}");
@@ -2974,41 +3063,6 @@ fn cancelled_foreign_orders_are_not_cancelled_again() {
     assert!(s.done(325).is_ok());
 }
 
-fn read_credentials() -> safe_cex_engine::ReadCredentials {
-    serde_json::from_str(&format!(
-        r#"{{"key":"organizations/test/apiKeys/read","secret":"{}"}}"#,
-        STANDARD.encode([9; 32])
-    ))
-    .unwrap()
-}
-
-#[test]
-fn intx_amend_cancellation_proof_is_read_with_the_trading_key() {
-    let mut s = Session::with_options(
-        "INTX",
-        Options {
-            key: "organizations/test/apiKeys/test".into(),
-            secret: STANDARD.encode([7; 32]),
-            read_credentials: Some(read_credentials()),
-            ..Default::default()
-        },
-    )
-    .ready();
-    s.seed("old", "BTC-PERP-INTX", "1", "100");
-    s.command(Command::AmendOrder {
-        command: 326,
-        id: "old".into(),
-        price: Some(101.0),
-        amount: None,
-    });
-    let r = s.write();
-    s.reply(r, 200, r#"{"results":[{"order_id":"old","success":true}]}"#);
-    let r = s.write();
-    assert!(r.url.ends_with("/historical/old"));
-    assert!(jwt_subject(&r).ends_with("/test"));
-    assert_eq!(r.route, Some(safe_cex_engine::RequestRoute::Primary));
-}
-
 #[test]
 fn concurrent_read_key_rejections_never_deactivate_the_account() {
     let mut s = read_key_session("portfolio-one");
@@ -3099,26 +3153,136 @@ fn transient_then_mismatched_key_check_still_discovers_the_portfolio() {
     assert!(!s.deactivated);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn an_intx_limit_whose_replacement_is_refused_says_the_order_is_gone() {
-    let mut s = Session::new("INTX", false).ready();
-    s.seed("old", "BTC-PERP-INTX", "1", "100");
-    s.command(Command::AmendOrder {
-        command: 8,
-        id: "old".into(),
-        price: Some(101.0),
-        amount: None,
+fn hosted_budget_trade_refusal_keeps_typed_rate_limit() {
+    let mut s = Session::new("DEFAULT", true).ready();
+    s.command(Command::PlaceOrders {
+        command: 501,
+        orders: vec![opts("BTC-USD", OrderType::Limit, OrderSide::Buy, 1.)],
     });
-    let r = s.write();
-    s.reply(r, 200, r#"{"results":[{"order_id":"old","success":true}]}"#);
-    let r = s.write();
-    s.reply(r,200,r#"{"order":{"order_id":"old","product_id":"BTC-PERP-INTX","status":"CANCELLED","filled_size":"0"}}"#);
-    let r = s.write();
+    let request = s.write();
+    assert_eq!(
+        s.e.legacy_http_budget_class(request.id, &request.url),
+        safe_cex_engine::request_budget::RequestClass::OrderWrite
+    );
+    assert_eq!(s.e.http_write_commands(request.id), [501]);
+    s.e.legacy_http_budget_refused(s.now, request.id, "Allowance reached. Try again shortly.");
+    assert!(s.done(501).is_err());
+    assert_eq!(
+        s.failures[&501].kind,
+        Some(safe_cex_engine::ErrorKind::RateLimited)
+    );
+    assert_eq!(
+        s.failures[&501].outcome,
+        Some(safe_cex_engine::Outcome::NotSent)
+    );
+}
+
+fn stop_scope(s: &Session, id: &str) -> Option<StopScope> {
+    s.e.store().order(id).unwrap().extra.as_ref()?.stop_scope
+}
+
+/// Coinbase has no native reduce-only, and its rows name the client ID as parent: the ID we mint
+/// must keep reduce-only through updates and reloads, and mark the stop as the position's (TEAL-955).
+#[test]
+fn reduce_only_stop_keeps_reduce_only_and_reads_standalone_after_an_update() {
+    let mut s = Session::new("CFM", false).ready();
+    let mut stop = opts("BTC-CDE", OrderType::StopLoss, OrderSide::Buy, 2.0);
+    stop.reduce_only = Some(true);
+    stop.trigger_price = Some(110.0);
+    stop.price = Some(110.0);
+    let r = s.place(601, stop);
+    assert!(!r.body.as_ref().unwrap().contains("reduce_only"));
+    let client = create_wire(&r).client_order_id;
+    assert!(client.starts_with("tealstreet-ro-"), "{client}");
     s.reply(
         r,
         200,
-        r#"{"success":false,"error_response":{"error":"INSUFFICIENT_FUND","message":"refused"}}"#,
+        r#"{"success":true,"success_response":{"order_id":"auto-sl"}}"#,
     );
-    let error = s.done(8).unwrap_err();
-    assert!(error.contains("order is gone"), "{error}");
+    assert!(s.done(601).is_ok());
+    assert!(s.e.store().order("auto-sl").unwrap().reduce_only);
+    assert_eq!(stop_scope(&s, "auto-sl"), Some(StopScope::Standalone));
+    s.message(
+        1,
+        "update",
+        &format!(
+            r#"[{{"order_id":"auto-sl","client_order_id":"{client}","product_id":"BTC-CDE","status":"OPEN","order_side":"BUY","order_type":"STOP_LIMIT","cumulative_quantity":"0","leaves_quantity":"2","limit_price":"111.1","stop_price":"110","avg_price":"0"}}]"#
+        ),
+    );
+    let order = s.e.store().order("auto-sl").unwrap();
+    assert!(order.reduce_only);
+    assert_eq!(order.parent_id.as_deref(), Some(client.as_str()));
+    assert_eq!(stop_scope(&s, "auto-sl"), Some(StopScope::Standalone));
+}
+
+#[test]
+fn reloaded_rows_keep_reduce_only_only_for_our_reduce_only_ids() {
+    let row = |id: &str, client: &str, kind: &str, config: &str| {
+        format!(
+            r#"{{"order_id":"{id}","client_order_id":"{client}","product_id":"BTC-CDE","side":"BUY","status":"OPEN","order_type":"{kind}","filled_size":"0","average_filled_price":"0","order_configuration":{config}}}"#
+        )
+    };
+    let stop = r#"{"stop_limit_stop_limit_gtc":{"base_size":"2","limit_price":"111.1","stop_price":"110","stop_direction":"STOP_DIRECTION_STOP_UP"}}"#;
+    let limit = r#"{"limit_limit_gtc":{"base_size":"1","limit_price":"80"}}"#;
+    let mut s = Session::new("CFM", false);
+    s.open_orders = [
+        row("ours", "tealstreet-ro-0123", "STOP_LIMIT", stop),
+        row("ours-limit", "tealstreet-ro-4567", "LIMIT", limit),
+        row("site", "0e9c1d2a", "STOP_LIMIT", stop),
+        row("plain", "tealstreet-89ab", "STOP_LIMIT", stop),
+    ]
+    .join(",");
+    let s = s.ready();
+    let reduce = |id: &str| s.e.store().order(id).unwrap().reduce_only;
+    assert!(reduce("ours"));
+    assert_eq!(stop_scope(&s, "ours"), Some(StopScope::Standalone));
+    assert!(reduce("ours-limit"));
+    assert_eq!(stop_scope(&s, "ours-limit"), None);
+    for id in ["site", "plain"] {
+        assert!(!reduce(id), "{id}");
+        assert_eq!(stop_scope(&s, id), None, "{id}");
+        assert!(s.e.store().order(id).unwrap().parent_id.is_some(), "{id}");
+    }
+}
+
+#[test]
+fn reduce_only_ids_stay_ours_and_spot_never_mints_one() {
+    let mut s = Session::new("CFM", false).ready();
+    let mut forged = opts("BTC-CDE", OrderType::Limit, OrderSide::Buy, 1.0);
+    forged.client_order_id = Some("tealstreet-ro-caller".into());
+    s.command(Command::PlaceOrders {
+        command: 602,
+        orders: vec![forged],
+    });
+    assert!(s.done(602).is_err());
+    assert_eq!(
+        s.failures[&602].outcome,
+        Some(safe_cex_engine::Outcome::NotSent)
+    );
+    let mut s = Session::new("DEFAULT", true).ready();
+    let mut sell = opts("BTC-USD", OrderType::Limit, OrderSide::Sell, 1.0);
+    sell.reduce_only = Some(true);
+    let r = s.place(603, sell.clone());
+    let client = create_wire(&r).client_order_id;
+    assert!(!client.starts_with("tealstreet-ro-"), "{client}");
+    s.reply(
+        r,
+        200,
+        r#"{"success":true,"success_response":{"order_id":"spot-plain"}}"#,
+    );
+    assert!(s.done(603).is_ok());
+    // the SDK mints the prefix from intent alone; on spot it stays a plain order
+    sell.client_order_id = Some("tealstreet-ro-sdk".into());
+    let r = s.place(604, sell);
+    assert_eq!(create_wire(&r).client_order_id, "tealstreet-ro-sdk");
+    s.reply(
+        r,
+        200,
+        r#"{"success":true,"success_response":{"order_id":"spot-ro"}}"#,
+    );
+    assert!(s.done(604).is_ok());
+    assert!(!s.e.store().order("spot-ro").unwrap().reduce_only);
+    assert_eq!(stop_scope(&s, "spot-ro"), None);
 }

@@ -76,7 +76,9 @@ test('compiled Kraken Spot documented native triggers retain their protective pr
     const orders = r.frames.map((frame) => frame.orders()).filter(Boolean).at(-1);
     const row = Array.from({ length: orders.count }, (_, i) => i).find((i) => orders.id(i) === 'O-STOP');
     assert.notEqual(row, undefined);
-    assert.equal(orders.price[row], 80);
+    // Rule 5 (TEAL-219, #4024): this pinned 80, the trigger before the amend. A proven
+    // AmendOrder now moves the stored row at once, so it shows the amended trigger.
+    assert.equal(orders.price[row], 81);
   } finally { r.dispose(); }
 });
 test('compiled Kraken Spot batches final trade and filled lifecycle without duplicating an execution', async () => {

@@ -203,8 +203,10 @@ fn terminal_order_history_uses_cancel_reason_and_total_minus_remaining() {
     assert_eq!(rows[0]["filled"], 1.5);
     assert_eq!(rows[0]["averagePrice"], 30001.);
 }
+// Even a complete open+history scan is a miss, never absence: nothing bounds when an
+// accepted order becomes visible to it (TEAL-43). Only a found refusal row is.
 #[test]
-fn lookup_checks_open_and_closed_orders_and_only_complete_misses_are_definitive() {
+fn lookup_checks_open_and_closed_orders_and_even_a_complete_miss_is_not_definitive() {
     let mut h = private();
     read(
         &mut h,
@@ -230,7 +232,10 @@ fn lookup_checks_open_and_closed_orders_and_only_complete_misses_are_definitive(
     );
     h.reply("/orders?", r#"{"results":[]}"#);
     h.reply("/orders-history", r#"{"results":[]}"#);
-    assert_eq!(h.result(8).unwrap(), r#"{"found":false,"definitive":true}"#);
+    assert_eq!(
+        h.result(8).unwrap(),
+        r#"{"found":false,"definitive":false}"#
+    );
 }
 #[test]
 fn public_trades_keep_the_shared_qty_and_quote_qty_shape_without_auth() {
@@ -253,7 +258,7 @@ fn public_trades_keep_the_shared_qty_and_quote_qty_shape_without_auth() {
 }
 
 #[test]
-fn lookup_exhausts_open_order_pages_before_a_definitive_miss() {
+fn lookup_exhausts_open_order_pages_before_a_miss() {
     let mut h = private();
     read(
         &mut h,
@@ -1123,17 +1128,21 @@ fn a_market_unlisted_at_admission_keeps_its_native_empty_answers() {
             .any(|r| r.url.contains("/orders-history") || r.url.contains("/orders?"))
     );
 }
+// Paradex calls client_id only "Unique client assigned ID" (DUPLICATED_CLIENT_ID, scope
+// undocumented) and a busted trade returns an order "to their pre-trade state"
+// (https://docs.paradex.trade/risk/trade-busts), so a refused row may be another send's
+// and is never proof the lost one was not placed (TEAL-43).
 #[test]
 fn a_lookup_says_placed_only_for_an_order_the_venue_took() {
     let unfilled = ORDER.replace(r#""remaining_size":"0.5""#, r#""remaining_size":"2""#);
     for (row, expected) in [
         (
             unfilled.replace("USER_CANCELED", "POST_ONLY_WOULD_CROSS"),
-            r#"{"found":false,"definitive":true}"#,
+            r#"{"found":false,"definitive":false}"#,
         ),
         (
             unfilled.replace(r#""status":"CLOSED""#, r#""status":"REJECTED""#),
-            r#"{"found":false,"definitive":true}"#,
+            r#"{"found":false,"definitive":false}"#,
         ),
         (
             unfilled.replace("USER_CANCELED", ""),

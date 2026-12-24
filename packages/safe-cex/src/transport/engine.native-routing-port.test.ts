@@ -65,6 +65,7 @@ const BASE_URLS: Partial<Record<ExchangeName, string>> = {
   bitunix: 'https://fapi.bitunix.com',
   asterdex: 'https://fapi.asterdex.com',
   grvt: 'https://trades.grvt.io',
+  derive: 'https://api.derive.xyz',
   woo: 'https://api.woox.io',
 };
 

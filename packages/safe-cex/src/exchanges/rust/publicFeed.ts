@@ -1,3 +1,4 @@
+import { Frame } from '@tealstreet/safe-cex-wasm/wire';
 import type {
   Candle,
   ExchangeName,
@@ -13,6 +14,14 @@ import type { RustEngineExchange } from './rust.exchange';
 /** Explicitly transfer the shared port when options cross a worker boundary. */
 export type RustPublicFeedPolicy = { mode: 'direct' | 'disabled' } | { mode: 'shared'; port: MessagePort };
 
+export type RustPublicFeedPort = {
+  postMessage(data: unknown): void;
+  addEventListener(type: 'message' | 'messageerror', listener: Listener): void;
+  removeEventListener(type: 'message' | 'messageerror', listener: Listener): void;
+  start(): void;
+  close(): void;
+};
+
 type FeedUpdate = {
   op: 'publicFeedUpdate';
   tickers?: Array<
@@ -24,6 +33,7 @@ type FeedUpdate = {
   >;
   books?: Array<{ symbol: string; bids: number[][]; asks: number[][] }>;
   candles?: Array<Candle & { symbol: string; interval: string }>;
+  messageHandlerStats?: { replace: boolean; rows: Array<{ group: number; topic: string; subscribed: boolean; active: boolean; ageMs: number | null }> };
 };
 type Request =
   | { op: 'hello'; identity: string; observations?: boolean }
@@ -44,7 +54,8 @@ type FeedMarket = Pick<
   underlying?: string;
   expiry?: number;
   strike?: number;
-  option?: Market['option'];
+  // A published settlement price is an outcome, not identity, so it never fails the catalogue check.
+  option?: Omit<NonNullable<Market['option']>, 'settlementPrice'>;
 };
 const stringValue = (value: unknown) => (typeof value === 'string' ? value : undefined);
 const numberValue = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : undefined);
@@ -73,10 +84,26 @@ const feedMarket = (market: Market): FeedMarket => ({
       settlement: market.option.settlement,
       settleAsset: market.option.settleAsset,
       premiumAsset: market.option.premiumAsset,
+      chain: market.option.chain,
+      index: market.option.index,
     },
   }),
 });
-type Reply = { op: 'ready'; markets: FeedMarket[] } | { op: 'pong' } | { op: 'error'; message: string } | FeedUpdate;
+/**
+ * Option rows list and expire mid-session (TEAL-425): a catalogue change that only adds or
+ * drops option rows is re-announced. Any other change, to any row, still fails closed.
+ */
+const optionListingOnly = (previous: FeedMarket[], next: FeedMarket[]) => {
+  const before = new Map(previous.map((market) => [market.symbol, JSON.stringify(market)]));
+  const after = new Set(next.map((market) => market.symbol));
+  return (
+    next.every((market) => {
+      const old = before.get(market.symbol);
+      return old === undefined ? Boolean(market.option) : old === JSON.stringify(market);
+    }) && previous.every((market) => after.has(market.symbol) || Boolean(market.option))
+  );
+};
+type Reply = { op: 'ready'; markets: FeedMarket[] } | { op: 'pong' } | { op: 'error'; message: string } | { op: 'publicDiagnostics'; frame: ArrayBuffer } | FeedUpdate;
 
 const tickerFields = [
   'bid',
@@ -110,10 +137,10 @@ export const rustPublicFeedIdentity = (name: ExchangeName, options: ExchangeOpti
 const sourcesWithProvider = new WeakSet<RustEngineExchange>();
 
 export class RustPublicFeedProvider {
-  private readonly clients = new Map<MessagePort, { cleanup(): void; expired(): boolean }>();
+  private readonly clients = new Map<RustPublicFeedPort, { cleanup(): void; expired(): boolean }>();
   private disposed = false;
   private sweep?: ReturnType<typeof setInterval>;
-  private readonly tickerDemands = new Map<MessagePort, string[]>();
+  private readonly tickerDemands = new Map<RustPublicFeedPort, string[]>();
   private readonly originalTickerSymbols: string[];
 
   constructor(private readonly source: RustEngineExchange) {
@@ -129,24 +156,32 @@ export class RustPublicFeedProvider {
     this.originalTickerSymbols = [...source.getActiveTickerSymbols()];
   }
 
+  /**
+   * An empty demand wants every ticker, but option tickers stream only by name
+   * (TEAL-429): a demand naming only options still wants every other ticker, and an
+   * "every ticker" demand never drops another account's options.
+   */
   private updateTickerDemand() {
     if (this.source.isDisposed) return;
+    const markets = this.source.store.marketsBySymbol;
     const demands = [this.originalTickerSymbols, ...this.tickerDemands.values()];
-    this.source.setActiveTickerSymbols(
-      demands.some((symbols) => symbols.length === 0) ? [] : [...new Set(demands.flat())],
-    );
+    const options = demands.flat().filter((symbol) => markets[symbol]?.option);
+    const everyTicker = demands.some((symbols) => symbols.every((symbol) => markets[symbol]?.option));
+    this.source.setActiveTickerSymbols([...new Set(everyTicker ? options : demands.flat())]);
   }
 
-  attach(port: MessagePort): () => void {
+  attach(port: RustPublicFeedPort): () => void {
     if (this.disposed || this.source.isDisposed) throw new Error('Shared public feed provider disposed');
     if (this.clients.has(port)) throw new Error('Shared public feed port already attached');
     let ready = false;
     let observations = false;
     let lastSeen = Date.now();
-    const catalog = () =>
-      JSON.stringify(this.source.store.markets.map(feedMarket).sort((a, b) => a.symbol.localeCompare(b.symbol)));
-    const initialCatalog = catalog();
+    const catalog = () => this.source.store.markets.map(feedMarket);
+    let announced = catalog();
+    let announcedText = JSON.stringify(announced);
     const subscriptions = new Map<string, () => void>();
+    // Book/candle requests for an option the source has not listed yet wait for its listing.
+    const waiting = new Map<string, Extract<Request, { op: 'book' | 'candle' }>>();
     const send = (message: Reply) => {
       try {
         port.postMessage(message);
@@ -161,10 +196,27 @@ export class RustPublicFeedProvider {
     };
     const unsubscribe = this.source.observePublicFeed({
       updated: (catalogChanged) => {
-        if (catalogChanged && catalog() !== initialCatalog) {
-          send({ op: 'error', message: 'Shared public feed catalog changed; restart provider and accounts' });
-          cleanup();
-        } else seed();
+        const next = catalogChanged ? catalog() : announced;
+        const nextText = catalogChanged ? JSON.stringify(next) : announcedText;
+        if (nextText !== announcedText) {
+          if (!optionListingOnly(announced, next)) {
+            send({ op: 'error', message: 'Shared public feed catalog changed; restart provider and accounts' });
+            cleanup();
+            return;
+          }
+          announced = next;
+          announcedText = nextText;
+          if (ready) send({ op: 'ready', markets: next });
+        }
+        if (catalogChanged) {
+          // A newly listed option may already be in a retained ticker demand or a waiting request.
+          this.updateTickerDemand();
+          for (const request of [...waiting.values()]) subscribe(request);
+        }
+        seed();
+      },
+      diagnostics: (frame) => {
+        if (ready) send({ op: 'publicDiagnostics', frame: frame.buffer.slice(0) });
       },
       closed: () => {
         send({ op: 'error', message: 'Shared public feed source disposed' });
@@ -182,6 +234,7 @@ export class RustPublicFeedProvider {
       this.updateTickerDemand();
       for (const stop of subscriptions.values()) stop();
       subscriptions.clear();
+      waiting.clear();
       port.removeEventListener('message', onMessage);
       port.removeEventListener('messageerror', onError);
       port.close();
@@ -200,6 +253,9 @@ export class RustPublicFeedProvider {
         ready = true;
         observations = data.observations === true;
         send({ op: 'ready', markets: this.source.store.markets.map(feedMarket) });
+        const snapshot = this.source.snapshotFrame();
+        if (snapshot && new Frame(snapshot).messageHandlerStats())
+          send({ op: 'publicDiagnostics', frame: snapshot });
         seed();
       } else if (data.op === 'dispose') cleanup();
       else if (ready && data.op === 'tickerSymbols') {
@@ -212,58 +268,67 @@ export class RustPublicFeedProvider {
         // Only a stream this account holds; the source's engine decides resubscribe or reconnect.
         if (subscriptions.has(`candle:${data.symbol}:${data.interval}`))
           this.source.repairOHLCV({ symbol: data.symbol, interval: data.interval });
-      } else if (ready && (data.op === 'book' || data.op === 'candle')) {
-        if (typeof data.symbol !== 'string' || !this.source.store.marketsBySymbol[data.symbol]) {
-          send({ op: 'error', message: 'Shared public feed symbol unavailable' });
-          return;
-        }
-        const interval = data.op === 'candle' ? data.interval : '1m';
-        const key = data.op === 'book' ? `book:${data.symbol}` : `candle:${data.symbol}:${interval}`;
-        if (!data.subscribe) {
-          subscriptions.get(key)?.();
-          subscriptions.delete(key);
-          return;
-        }
-        if (subscriptions.has(key)) return;
-        if (data.op === 'book') {
-          const symbol = data.symbol;
-          const forward = (book: OrderBook) =>
+      } else if (ready && (data.op === 'book' || data.op === 'candle')) subscribe(data);
+    };
+    const subscribe = (data: Extract<Request, { op: 'book' | 'candle' }>) => {
+      if (typeof data.symbol !== 'string') {
+        send({ op: 'error', message: 'Shared public feed symbol unavailable' });
+        return;
+      }
+      const interval = data.op === 'candle' ? data.interval : '1m';
+      const key = data.op === 'book' ? `book:${data.symbol}` : `candle:${data.symbol}:${interval}`;
+      if (!data.subscribe) {
+        subscriptions.get(key)?.();
+        subscriptions.delete(key);
+        waiting.delete(key);
+        return;
+      }
+      const market = this.source.store.marketsBySymbol[data.symbol];
+      // A retained expired option keeps its frozen book, so it waits as if unlisted.
+      if (!market || (market.option && !market.active)) {
+        waiting.set(key, data);
+        return;
+      }
+      waiting.delete(key);
+      if (subscriptions.has(key)) return;
+      if (data.op === 'book') {
+        const symbol = data.symbol;
+        const forward = (book: OrderBook) =>
+          send({
+            op: 'publicFeedUpdate',
+            books: [
+              {
+                symbol,
+                bids: book.bids.map(({ price, amount }) => [price, amount]),
+                asks: book.asks.map(({ price, amount }) => [price, amount]),
+              },
+            ],
+          });
+        subscriptions.set(key, this.source.listenOrderBookForFeed(symbol, forward));
+        const snapshot = this.source.snapshotOrderBook(symbol);
+        if (snapshot) forward(snapshot);
+      } else {
+        const { symbol } = data;
+        subscriptions.set(
+          key,
+          this.source.listenOHLCVForFeed({ symbol, interval }, (candle) =>
             send({
               op: 'publicFeedUpdate',
-              books: [
+              candles: [
                 {
                   symbol,
-                  bids: book.bids.map(({ price, amount }) => [price, amount]),
-                  asks: book.asks.map(({ price, amount }) => [price, amount]),
+                  interval,
+                  timestamp: candle.timestamp,
+                  open: candle.open,
+                  high: candle.high,
+                  low: candle.low,
+                  close: candle.close,
+                  volume: candle.volume,
                 },
               ],
-            });
-          subscriptions.set(key, this.source.listenOrderBookForFeed(symbol, forward));
-          const snapshot = this.source.snapshotOrderBook(symbol);
-          if (snapshot) forward(snapshot);
-        } else {
-          const { symbol } = data;
-          subscriptions.set(
-            key,
-            this.source.listenOHLCVForFeed({ symbol, interval }, (candle) =>
-              send({
-                op: 'publicFeedUpdate',
-                candles: [
-                  {
-                    symbol,
-                    interval,
-                    timestamp: candle.timestamp,
-                    open: candle.open,
-                    high: candle.high,
-                    low: candle.low,
-                    close: candle.close,
-                    volume: candle.volume,
-                  },
-                ],
-              }),
-            ),
-          );
-        }
+            }),
+          ),
+        );
       }
     };
     this.clients.set(port, { cleanup, expired: () => Date.now() - lastSeen > (ready ? 20_000 : 10_000) });
@@ -297,13 +362,14 @@ export class RustPublicFeedClient {
   private disposed = false;
   private ready = false;
   private catalog = new Map<string, FeedMarket>();
+  private accountMarkets: FeedMarket[] = [];
   private timer?: ReturnType<typeof setTimeout>;
   private heartbeat?: ReturnType<typeof setInterval>;
   private lastPong = 0;
   private reject?: (error: Error) => void;
   private resolve?: () => void;
   constructor(
-    private readonly port: MessagePort,
+    private readonly port: RustPublicFeedPort,
     private readonly identity: string,
     private readonly ingest: (update: FeedUpdate) => Promise<unknown>,
     private readonly fail: (error: Error) => void,
@@ -351,7 +417,14 @@ export class RustPublicFeedClient {
         this.failed(new Error('Invalid shared public feed catalog'));
         return;
       }
-      this.catalog = new Map(message.markets.map((market) => [market.symbol, market]));
+      const catalog = new Map(message.markets.map((market) => [market.symbol, market]));
+      try {
+        this.validateCatalog(this.accountMarkets, catalog);
+      } catch (error) {
+        this.failed(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
+      this.catalog = catalog;
       this.ready = true;
       this.lastPong = Date.now();
       if (!this.heartbeat)
@@ -364,14 +437,36 @@ export class RustPublicFeedClient {
       this.reject = undefined;
     } else if (message.op === 'pong') this.lastPong = Date.now();
     else if (message.op === 'error') this.failed(new Error(message.message));
+    else if (this.ready && message.op === 'publicDiagnostics') {
+      if (!(message.frame instanceof ArrayBuffer)) this.failed(new Error('Invalid native public diagnostics'));
+      else {
+        try {
+          const stats = new Frame(message.frame).messageHandlerStats();
+          if (stats) void this.ingest({
+            op: 'publicFeedUpdate',
+            messageHandlerStats: { replace: stats.replace, rows: Array.from({ length: stats.count }, (_, index) => ({
+              group: stats.group(index), topic: stats.topic(index), subscribed: stats.subscribed(index), active: stats.active(index),
+              ageMs: Number.isNaN(stats.ageMs(index)) ? null : stats.ageMs(index),
+            })) },
+          }).catch(this.failed);
+        }
+        catch (error) { this.failed(error instanceof Error ? error : new Error(String(error))); }
+      }
+    }
     else if (this.ready && message.op === 'publicFeedUpdate') void this.ingest(message).catch(this.failed);
   };
   validateMarkets(markets: Market[]): void {
+    const expected = markets.map(feedMarket);
+    this.validateCatalog(expected, this.catalog);
+    this.accountMarkets = expected;
+  }
+  private validateCatalog(markets: FeedMarket[], catalog: Map<string, FeedMarket>): void {
     for (const market of markets) {
-      const shared = this.catalog.get(market.symbol);
-      // exchange-server's source can trail the account's own catalog by a listing.
-      if (!shared && this.policy.inProcess) continue;
-      if (JSON.stringify(shared) !== JSON.stringify(feedMarket(market))) {
+      const shared = catalog.get(market.symbol);
+      // exchange-server's source can trail the account's own catalog by a listing, and any
+      // source can trail it by an option listing until its own refresh re-announces `ready`.
+      if (!shared && (this.policy.inProcess || market.option)) continue;
+      if (JSON.stringify(shared) !== JSON.stringify(market)) {
         throw new Error(`Shared public feed catalog/product mismatch: ${market.symbol}`);
       }
     }
@@ -432,12 +527,12 @@ class InProcessPort {
 }
 
 /** A connected pair of in-memory ports for a same-realm public feed. */
-export const inProcessPortPair = (): [MessagePort, MessagePort] => {
+export const inProcessPortPair = (): [RustPublicFeedPort, RustPublicFeedPort] => {
   const a = new InProcessPort();
   const b = new InProcessPort();
   a.peer = b;
   b.peer = a;
-  return [a as unknown as MessagePort, b as unknown as MessagePort];
+  return [a, b];
 };
 
 /** In-process sources load before handing data over; TS waits as long. */
@@ -481,11 +576,14 @@ class InProcessHub {
   private tickerTimer?: ReturnType<typeof setTimeout>;
   private sweep?: ReturnType<typeof setInterval>;
   private readonly unsubscribe: () => void;
+  private readonly nativeSnapshot: () => ArrayBuffer | undefined;
 
   constructor(
     private readonly source: PublicDataSource,
     private readonly release: () => void,
   ) {
+    if (!source.snapshotFrame) throw new Error('Native shared public source requires snapshotFrame');
+    this.nativeSnapshot = source.snapshotFrame.bind(source);
     this.unsubscribe = source.store.subscribe(() => this.updated());
     this.sweep = setInterval(() => {
       const now = Date.now();
@@ -545,7 +643,13 @@ class InProcessHub {
     client.resubscribe();
   }
 
+  private diagnostics(client: HubClient) {
+    const frame = this.read(this.nativeSnapshot);
+    if (frame && new Frame(frame).messageHandlerStats()) client.send({ op: 'publicDiagnostics', frame });
+  }
+
   seed(client: HubClient) {
+    this.diagnostics(client);
     const tickers = this.read(() => this.source.store.tickers);
     if (!tickers?.length) return;
     client.send({ op: 'publicFeedUpdate', tickers: tickers.map((ticker) => tickerRow(ticker, client.observations)) });
@@ -559,6 +663,7 @@ class InProcessHub {
         client.ready = true;
         client.send({ op: 'ready', markets: this.markets });
         if (seed) client.send(seed);
+        this.diagnostics(client);
         client.resubscribe();
       }
       return;
@@ -569,6 +674,7 @@ class InProcessHub {
 
   private tick = () => {
     this.tickerTimer = undefined;
+    for (const client of this.clients) if (client.ready) this.diagnostics(client);
     const tickers = this.read(() => this.source.store.tickers);
     if (!tickers?.length) return;
     const changed: TickerRow[] = [];
@@ -602,7 +708,7 @@ const inProcessHubs = new WeakMap<PublicDataSource, InProcessHub>();
  * restarts, so accounts keep running; catalog changes re-send `ready`, and
  * book/candle requests for symbols the source has not announced wait for it.
  */
-export const serveInProcessPublicData = (source: PublicDataSource, port: MessagePort): (() => void) => {
+export const serveInProcessPublicData = (source: PublicDataSource, port: RustPublicFeedPort): (() => void) => {
   let hub = inProcessHubs.get(source);
   if (!hub) {
     hub = new InProcessHub(source, () => inProcessHubs.delete(source));

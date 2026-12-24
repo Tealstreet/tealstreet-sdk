@@ -96,6 +96,15 @@ export {
 } from './key-manager';
 export type { KeyPair } from './key-manager';
 
+// ECDSA (secp256k1) API keys
+export {
+  ecdsaLighterPublicKey,
+  ecdsaSignLighterMessage,
+  ecdsaSignLighterTxHash,
+  lighterApiKeyType,
+} from './ecdsa';
+export type { LighterApiKeyType } from './ecdsa';
+
 // Main signer class
 export {
   TransactionSigner,

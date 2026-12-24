@@ -1,5 +1,5 @@
 import type { ExchangeLike } from '../types';
-import type { ExchangeName, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
+import type { ExchangeName, Order, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 
 import { tradfiPreflightMessage } from '@tealstreet/safe-cex/src/instrument-class/describe';
 import { classifyMarket } from '@tealstreet/safe-cex/src/instrument-class/resolve';
@@ -7,6 +7,7 @@ import { assertMinimumPrice, roundOrderPrice } from '@tealstreet/script-api-core
 import { nativePositionSize, type NativeSizeInputs } from '@tealstreet/script-api-core/src/order/positionSizing';
 import { clampReduceOnlyOrder, prepareOrder } from '@tealstreet/script-api-core/src/order/prepareOrder';
 import { ScriptValidationError } from '@tealstreet/script-api-core/src/order/ScriptValidationError';
+import { gateCliOrder, releaseUnsentCliOrders } from './enforcedRisk/gate';
 
 /**
  * The CLI's door onto the shared order policy.
@@ -33,6 +34,8 @@ import { ScriptValidationError } from '@tealstreet/script-api-core/src/order/Scr
 export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts['type']; amount: number }>(
   exchange: ExchangeLike,
   opts: T,
+  // Orders this one replaces: cancelled first, so they reserve no position size.
+  replacing: readonly Order[] = [],
 ): PlaceOrderOpts => {
   const market = exchange.store?.markets?.find((m) => m.symbol === opts.symbol);
   if (!market) throw new ScriptValidationError(`Market not found for ${opts.symbol}`);
@@ -53,13 +56,17 @@ export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts
 
   const rounded = prepareOrder(opts, { market, exchangeName });
 
-  return clampReduceOnlyOrder(rounded, {
+  const clamped = clampReduceOnlyOrder(rounded, {
     market,
     exchangeName,
     positions: exchange.store?.positions ?? [],
-    restingOrders: exchange.store?.orders ?? [],
+    restingOrders: (exchange.store?.orders ?? []).filter((order) => !replacing.some(({ id }) => id === order.id)),
     ticker: exchange.store?.tickers?.find((t) => t.symbol === opts.symbol),
   });
+
+  // Enforced risk mode (TEAL-471): last, on the rounded size, so the cap is never rounded back up. The core caps
+  // in whole lots, so the sent size needs no second rounding.
+  return gateCliOrder(exchange, market, clamped);
 };
 
 /**
@@ -74,7 +81,17 @@ export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts
 export const prepareCliOrders = <T extends { symbol: string; type: PlaceOrderOpts['type']; amount: number }>(
   exchange: ExchangeLike,
   orders: readonly T[],
-): PlaceOrderOpts[] => orders.map((order) => prepareCliOrder(exchange, order));
+): PlaceOrderOpts[] => {
+  const prepared: PlaceOrderOpts[] = [];
+  try {
+    for (const order of orders) prepared.push(prepareCliOrder(exchange, order));
+  } catch (error) {
+    // the batch will not go, so the rungs already admitted hold nothing
+    releaseUnsentCliOrders(prepared);
+    throw error;
+  }
+  return prepared;
+};
 
 /**
  * Round and validate a price for amends and order-price notional sizing.

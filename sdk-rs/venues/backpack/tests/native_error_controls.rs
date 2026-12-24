@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 mod support;
 
 use safe_cex_engine::{Action, Command, Event, HttpRequest, Method, Notice, Outcome, VenueError};
@@ -7,8 +8,12 @@ use support::managed::*;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const ENGINE_UNKNOWN_TEXT: &str = "The outcome is unknown. Check Open Orders";
+const ENGINE_UNKNOWN_TEXT: &str =
+    "We couldn’t confirm this change. Check your open orders before trying again.";
 const UNKNOWN_MESSAGE: &str = ENGINE_UNKNOWN_TEXT;
+// A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+const SETTING_UNKNOWN_MESSAGE: &str =
+    "We couldn’t confirm this change. Check the setting before trying again.";
 
 fn assert_unknown(error: &VenueError) {
     assert_eq!(error.outcome, Some(Outcome::Unknown));
@@ -227,7 +232,7 @@ fn definitive_trigger_replacement_refusal_keeps_rejection_wording() -> Result {
         Some(safe_cex_engine::error::Protection::Unprotected)
     );
     assert!(error.message.contains("replacement was refused"));
-    assert!(!error.message.contains("outcome is unknown"));
+    assert!(!error.message.contains("confirm"));
     assert_eq!(error.venue_code.as_deref(), Some("INVALID_ORDER"));
     assert_eq!(error.venue_message.as_deref(), Some("synthetic refusal"));
     assert!(!out.iter().any(|action| matches!(action, Action::Http(_))));
@@ -537,6 +542,7 @@ fn standalone_transport_failure_guides_unknown() -> Result {
 }
 
 fn nonplacement_transport_failure(command: Command, method: Method, path: &str) -> Result {
+    let setting = matches!(command, Command::SetLeverage { .. });
     let (mut engine, _) = ready_orders(&format!("[{ORDER}]"));
     engine.handle(2000., Event::Command(command));
     let sent = requests(&mut engine);
@@ -562,7 +568,12 @@ fn nonplacement_transport_failure(command: Command, method: Method, path: &str) 
             _ => None,
         })
         .ok_or("missing mutation failure")?;
-    assert_unknown(error);
+    if setting {
+        assert_eq!(error.outcome, Some(Outcome::Unknown));
+        assert_eq!(error.message, SETTING_UNKNOWN_MESSAGE);
+    } else {
+        assert_unknown(error);
+    }
     assert!(!out.iter().any(|action| matches!(action, Action::Http(_))));
     assert!(requests(&mut engine).is_empty());
     Ok(())

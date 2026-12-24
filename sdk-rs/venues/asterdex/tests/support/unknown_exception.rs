@@ -1,19 +1,20 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 use super::legacy_parity::{batch, configured, ordinary, write_sequence};
 use super::*;
 use safe_cex_engine::write_plan::ElementResult;
 use safe_cex_engine::{Outcome, VenueError};
 
-const ENGINE_UNKNOWN_TEXT: &str = "The outcome is unknown. Check Open Orders";
+const ENGINE_UNKNOWN_TEXT: &str =
+    "We couldn’t confirm this change. Check your open orders before trying again.";
 const HTTP_UNKNOWN_TEXT: &str =
-    "Response does not prove the write outcome. The outcome is unknown. Check Open Orders";
-const UNKNOWN_AFTER_REFUSAL: &str = "The outcome of this order change is unknown: a later request was not confirmed. Check Open Orders";
+    "The exchange reply didn’t confirm this change. Check your open orders before trying again.";
+const UNKNOWN_AFTER_REFUSAL: &str = "This order change wasn’t confirmed because a later request didn’t complete. Check your open orders before trying again.";
 
 #[derive(Clone, Copy, Debug)]
 enum Path {
     Split,
     Batch,
     Bracket,
-    Replace,
     Capacity,
     Cancels,
     Runtime,
@@ -101,20 +102,6 @@ fn check(path: Path, cases: &[Uncertain]) {
                     (4, 1, Method::Post)
                 }
             }
-            Path::Replace => {
-                h.engine
-                    .store_mut()
-                    .set_orders(vec![order("10", OrderType::Limit)]);
-                h.command(Command::AmendOrder {
-                    command: 1,
-                    id: "10".into(),
-                    price: Some(1.0),
-                    amount: Some(12.0),
-                });
-                let cancel = h.take(Method::Delete);
-                h.reply(cancel, r#"{"orderId":10,"status":"CANCELED"}"#);
-                (4, 2, Method::Post)
-            }
             Path::Cancels => {
                 h.engine.store_mut().set_orders(vec![
                     order("10", OrderType::Limit),
@@ -174,15 +161,6 @@ fn check(path: Path, cases: &[Uncertain]) {
                 .all(|row| row.result == ElementResult::NotSent { error: None }),
             "{label}"
         );
-        if matches!(path, Path::Replace) {
-            assert!(
-                matches!(&rows[0].result, ElementResult::Applied {
-                effect: safe_cex_engine::write_plan::AppliedEffect::Cancel,
-                target_order_id: Some(id), ..
-            } if id == "10"),
-                "{label}"
-            );
-        }
         if method == Method::Delete {
             assert!(
                 matches!(rows[0].result, ElementResult::Applied { .. }),
@@ -231,12 +209,12 @@ fn check(path: Path, cases: &[Uncertain]) {
                 error.message
             );
         }
-        // Engine-sealed telemetry awaits the later engine hook; other pins stay.
-        if !engine_sealed {
+        // Both engine-sealed and venue-decoded Unknowns publish once.
+        {
             let events: Vec<_> = h
                 .events
                 .iter()
-                .filter(|event| event.code == "write.unknown")
+                .filter(|event| event.code == "order.outcome_unknown")
                 .collect();
             assert_eq!(events.len(), 1, "{label}: {:?}", h.events);
             assert!(events[0].message.contains(ENGINE_UNKNOWN_TEXT), "{label}");
@@ -248,8 +226,47 @@ fn check(path: Path, cases: &[Uncertain]) {
                 "{label}"
             );
             assert!(
-                events[0].fields.iter().any(|(key, value)| *key == "command"
-                    && matches!(value, safe_cex_engine::log::Value::Num(id) if *id == 1.0)),
+                events[0]
+                    .fields
+                    .iter()
+                    .any(|(key, value)| *key == "command" && value.as_str() == Some("asterdex.1")),
+                "{label}"
+            );
+            assert!(
+                events[0].fields.iter().any(|(key, value)| *key == "request"
+                    && value.as_str() == Some(unknown_request.0.to_string().as_str())),
+                "{label}"
+            );
+            // Only placed rows are placed order IDs; an applied cancel target is not.
+            let expected_ids = rows
+                .iter()
+                .flat_map(|row| match &row.result {
+                    ElementResult::Placed { order_ids } => order_ids.as_slice(),
+                    _ => &[],
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(",");
+            assert!(
+                events[0]
+                    .fields
+                    .iter()
+                    .any(|(key, value)| *key == "placedOrderIds"
+                        && value.as_str() == Some(expected_ids.as_str())),
+                "{label}"
+            );
+            let expected_indices = rows
+                .iter()
+                .filter(|row| matches!(row.result, ElementResult::Unknown { .. }))
+                .map(|row| row.element.index.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            assert!(
+                events[0]
+                    .fields
+                    .iter()
+                    .any(|(key, value)| *key == "unknownIndices"
+                        && value.as_str() == Some(expected_indices.as_str())),
                 "{label}"
             );
         }
@@ -271,11 +288,11 @@ fn check(path: Path, cases: &[Uncertain]) {
             "{label}: no retry or continuation after late ACK"
         );
         assert_eq!(h.failures.len(), 1, "{label}: one terminal");
-        if !engine_sealed {
+        {
             assert_eq!(
                 h.events
                     .iter()
-                    .filter(|event| event.code == "write.unknown")
+                    .filter(|event| event.code == "order.outcome_unknown")
                     .count(),
                 1,
                 "{label}: one telemetry event"
@@ -298,11 +315,6 @@ fn unknown_exception_serial_batch() {
 #[test]
 fn unknown_exception_protection_children() {
     check(Path::Bracket, VENUE_FAILURES);
-}
-// PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at packages/safe-cex/src/__tests__/reference/asterdex/asterdex.exchange.ts:1040,867,975-997.
-#[test]
-fn unknown_exception_split_replacement() {
-    check(Path::Replace, VENUE_FAILURES);
 }
 // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at packages/safe-cex/src/__tests__/reference/asterdex/asterdex.exchange.ts:773-774,975-997.
 #[test]
@@ -349,7 +361,6 @@ macro_rules! gateway_pin {
 gateway_pin!(unknown_exception_gateway_split, Split);
 gateway_pin!(unknown_exception_gateway_batch, Batch);
 gateway_pin!(unknown_exception_gateway_bracket, Bracket);
-gateway_pin!(unknown_exception_gateway_replace, Replace);
 gateway_pin!(unknown_exception_gateway_capacity, Capacity);
 gateway_pin!(unknown_exception_gateway_cancels, Cancels);
 gateway_pin!(unknown_exception_gateway_runtime, Runtime);

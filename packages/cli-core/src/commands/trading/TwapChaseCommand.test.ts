@@ -418,3 +418,57 @@ describe('TwapCommand — twap chase parsing', () => {
     });
   });
 });
+
+describe('TwapCommand — options (TEAL-426)', () => {
+  it.each(['twap buy $1000 duration=1h', 'twap chase buy $1000 duration=1h'])(
+    'refuses an option market: %s',
+    async (command) => {
+      const ex = makeExchange();
+      (ex.store!.markets![0] as { info?: unknown }).info = { instrumentKind: 'PUT' };
+      const r = await new TwapCommand().execute(ctx(command.split(' '), ex));
+      expect(r.success).toBe(false);
+      expect(r.error).toBe(
+        'TWAP isn’t available for options: BTCUSDT is an option market. Place a limit order instead.',
+      );
+      expect(r.taskAction).toBeUndefined();
+    },
+  );
+});
+
+describe('TwapCommand — slices the venue would refuse (TEAL-121)', () => {
+  // $5 minimum order value at $50,000: 0.0001 BTC.
+  const limited = (minimum = 0.0001) => {
+    const sliceMinimum = vi.fn().mockReturnValue({ step: 0.00001, minimum, contracts: false });
+    return { exchange: { ...makeExchange(), sliceMinimum } as ExchangeLike, sliceMinimum };
+  };
+
+  it('refuses the plan before it starts and says what to change', async () => {
+    const { exchange, sliceMinimum } = limited(0.001);
+    const result = await new TwapCommand().execute(
+      ctx(['twap', 'buy', '$1000', 'into', '100', 'over', '10'], exchange),
+    );
+    expect(result.success).toBe(false);
+    expect(result.error).toBe(
+      'TWAP BTCUSDT rejected: each slice would be 0.0002, below the minimum 0.001; use at most 20 slices or a larger size. ' +
+        'Slices average about $10.00; the minimum is about $50.00',
+    );
+    expect(result.taskAction).toBeUndefined();
+    expect(sliceMinimum).toHaveBeenCalledWith('BTCUSDT', { market: true, reduceOnly: false, slices: 100 });
+  });
+
+  it('checks a chase and passes reduce through to the venue rule', async () => {
+    const { exchange, sliceMinimum } = limited(0.001);
+    const chase = ['twap', 'chase', 'buy', '$1000', 'into', '100', 'over', '10'];
+    expect((await new TwapCommand().execute(ctx(chase, exchange))).success).toBe(false);
+    await new TwapCommand().execute(ctx([...chase, 'reduce'], exchange));
+    expect(sliceMinimum).toHaveBeenLastCalledWith('BTCUSDT', { market: false, reduceOnly: true, slices: 100 });
+  });
+
+  it('starts a plan the venue accepts, and one whose limits are unknown', async () => {
+    const plan = ['twap', 'buy', '$1000', 'into', '20', 'over', '10'];
+    for (const exchange of [limited(0.001).exchange, makeExchange()]) {
+      const result = await new TwapCommand().execute(ctx(plan, exchange));
+      expect(result.taskAction).toMatchObject({ action: 'start', type: 'twap' });
+    }
+  });
+});

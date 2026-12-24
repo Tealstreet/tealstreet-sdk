@@ -104,7 +104,7 @@ fn response(request: &Request, byte: u8) -> String {
 async fn paradex_catalog_uses_captured_account_public_key_and_network() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            assert!(crate::delegated::probe::cosigned_ready("paradex"));
+            assert!(crate::delegated::probe::cosigned_ready(&init()));
             for testnet in [false, true] {
                 let registry = registry();
                 let mut init = init();

@@ -1,3 +1,14 @@
+# Native frame cutover
+
+`ExchangeWorker` forwards native SCXF frames in every mode and sends native
+snapshot bytes to late subscribers. There is no `op: store`, serialized seed,
+mutable-store postprocessing, ticker delta side channel or derived payload.
+`FrameStore` owns the decoded generated state. UI leverage reads track in-flight
+requests outside account state and wait for native SETTINGS frames. Book delivery
+does not rewrite ticker values. Engine recovery replaces the frame store and
+establishes a new native snapshot baseline. The historical bridge notes below
+are superseded wherever they describe the removed mutable store transport.
+
 # CLAUDE.md — safe-cex/src/webworker
 
 The worker that runs an exchange instance off the main thread and
@@ -66,6 +77,10 @@ main-thread caller emits the one `write.timing` event. See
 The browser main thread owns public time polling. It synchronizes once per
 tab, then sends the `sync-time` payload with the measured epoch milliseconds
 to every local worker; `store.webworker.ts` applies it before exchange routing.
+Senders stamp `sentAtMs` (`utils/syncTimePush.ts`) and the receiver ages the
+reading by its queue time, since a throttled tab once delivered it 12 s late
+(F7T). A negative age counts as 0. A push over 60 s old is dropped once the
+worker has a clock; the first one is applied aged, since startup waits on it.
 Do not make each exchange worker call the public endpoint: one tab may have
 many accounts, and foreground/page-show handling already forces a fresh
 main-thread sync after sleep.
@@ -366,9 +381,11 @@ phase tag and never ship it. Counts from this tag are a floor, not a census.
   postMessaging `{op: '<event>', data: [...args]}` for a fixed
   set (`error`, `warning`, `log`, `exec-log`, `exec-result`,
   `chaser:complete`, `grafana-info`, `grafana-error`, `grafana-pws`, `grafana-pws-sub`,
-  `grafana-http-request`, `grafana-http-response`, `ws-diagnostic`). The latter
-  carries one sanitized `WsDiagnosticEvent` object and remains default-off via
-  `__workerConfig.wsDiagnosticsEnabled`. Adding a new
+  `grafana-http-request`, `grafana-http-response`, `ws-diagnostic`,
+  `host-diagnostic`). `ws-diagnostic` carries one sanitized `WsDiagnosticEvent`
+  object and remains default-off via `__workerConfig.wsDiagnosticsEnabled`.
+  `host-diagnostic` carries the wasm host's closed `host.observer_failed` record;
+  it is deliberately not `error`, which the page toasts. Adding a new
   bridged event requires adding it both to the worker-side
   forwarder in `_setupExchangeEventListeners` and the main-side
   `workerListener` switch in `exchangeAccountController.ts`, plus
@@ -558,7 +575,8 @@ exchange server. A runtime without Web Locks gets a no-op lock.
 The Rust TWAP persists a slice as `state.inFlight` (its size and, for market and
 limit slices, the `clientOrderId` sent on the order) before its order goes out,
 and clears it when it is counted. A restore settles it before resuming: found by
-client id counts it; a definitive miss puts the size back; anything else (an
+client id counts it; a definitive miss (no venue gives one since TEAL-43) puts
+the size back; anything else (an
 uncertain lookup, a chaser slice, a venue without client ids) counts it with an
 error toast, because placing it again could double it.
 
@@ -613,3 +631,37 @@ classifications without forwarding the free-form message or a signed request.
 the owning page. It supplies dedicated workers' timer-lateness diagnostics;
 it changes no reconnect, throttle or account policy. A callback delivered after
 the page is visible is not counted as a hidden callback.
+
+## Protection-loss telemetry
+
+`workerErrorProtectionTags` derives `worker_error_unprotected: true` from the
+closed native `protection: 'unprotected'` fact, `worker_error_restored: true` from
+`protection: 'restored'`, and `worker_error_partial: true` from
+non-empty `partialOrderIds`/`partialOrderCount` or an `elements` entry that is `placed` or
+`applied` (a write that partly landed, so the host never files it as a plain venue refusal;
+TEAL-288), before diagnostic Error cloning. A journal of only Unknown/NotSent elements is not
+partial: a lone lost amend stays `outcome: unknown` without the tag (TEAL-807). Bybit's one
+`setLeverage` call writes both rails (TEAL-809). When both the aggregate and its sole `notSent`
+row record `rejected` with code 110013 and no partial or protection evidence, the worker emits
+`worker_error_leverage_no_effect: true`, the affirmative proof that nothing changed.
+BaseExchange and direct worker error reporting attach it to plain metadata;
+custom Error properties disappear during `postMessage` structured cloning.
+Hosts may preserve these fixed safety facts through privacy projection; the SDK
+does not decide host reporting policy or add a telemetry client.
+
+## Closed history diagnostics
+
+`logError` projects only allowlisted native history causes and validated
+`historyDecode` schema/reason pairs into its detached error object. Shared
+`exchangeErrorTags` indexes them as `cause_code`, `history_schema` and
+`history_reason`, including when message text is redacted. Unknown causes,
+invalid pairs and extra row/request fields are dropped; the diagnostic packet
+still passes through the existing redactor and the web Sentry sanitizer.
+
+## Closed BingX write diagnostics
+
+`bingxWriteShape` crosses host/command/worker boundaries only after closed enum,
+parameter-name and numeric-bound validation. The original error keeps its existing
+classification and reporting policy. Existing typed error tags carry endpoint,
+method, parameter-name chunks, ID class/digit count, target kind, symbol format
+and observed/unobserved replacement provenance. No request/row values are copied.

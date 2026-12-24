@@ -10,7 +10,7 @@ import { prepareRecordedHttp } from './recorded-http.mjs';
 import { replayPositions } from './bitget-anchor-positions.mjs';
 import { parseArgs } from 'node:util';
 import { gunzipSync } from 'node:zlib';
-import { NONE, ORDER_COLUMNS, POSITION_COLUMNS, orderEnums, positionEnums } from '../hosts/wasm/js/wire.mjs';
+import { Frame, NONE, ORDER_COLUMNS, POSITION_COLUMNS, orderEnums, positionEnums } from '../hosts/wasm/js/wire.mjs';
 import { axiosClients, replayVenueOf } from './venues.mjs';
 import { Tape, replayStoreReady, ReplayClock } from './tape.mjs';
 import { setTimeout as realTimeout, clearTimeout as realClearTimeout } from 'node:timers';
@@ -374,8 +374,12 @@ async function runRust() {
       const settlement = derivativeProducts.settlement(i);
       const premiumAsset = derivativeProducts.premiumAsset(i);
       const settleAsset = derivativeProducts.settleAsset(i);
-      if (Number.isFinite(expiry) && Number.isFinite(strike) && style === 'european' && settlement === 'cash' && premiumAsset && settleAsset) {
-        row.option = { underlying: derivativeProducts.underlying(i), expiry, strike, right: derivativeProducts.kind[i] === 2 ? 'call' : 'put', style, settlement, premiumAsset, settleAsset };
+      const chain = derivativeProducts.chain(i);
+      const index = derivativeProducts.index(i);
+      const settlementPrice = derivativeProducts.settlementPrice?.[i];
+      if (Number.isFinite(expiry) && Number.isFinite(strike) && style === 'european' && settlement === 'cash' && premiumAsset && settleAsset && chain && index) {
+        row.option = { underlying: derivativeProducts.underlying(i), expiry, strike, right: derivativeProducts.kind[i] === 2 ? 'call' : 'put', style, settlement, premiumAsset, settleAsset,
+          chain, index, settlementPrice: Number.isFinite(settlementPrice) ? settlementPrice : null };
       }
     }
     const tickerRows = [];
@@ -519,8 +523,8 @@ async function tsCommand(exchange, store, record) {
       return exchange.fetchOHLCV(args);
     case 'fetchOptionChain':
       return exchange.fetchOptionChain(args.query);
-    case 'fetchOptionExpiries':
-      return exchange.fetchOptionExpiries(args.underlying);
+    case 'fetchOptionChains':
+      return exchange.fetchOptionChains();
     case 'fetchAccountGreeks':
       return exchange.fetchAccountGreeks();
     case 'subscribeCandles':
@@ -557,7 +561,7 @@ function rustAccount({ markets, orders, positions, positionGreeks, balance, sett
       if (column !== 'contractsNative' && column !== 'unrealizedPnlNative') row[column] = positions[column][i];
     }
     const greekIndex = positionGreeks && Array.from({ length: positionGreeks.count }, (_, index) => index).find((index) => positionGreeks.positionId(index) === positions.id(i));
-    if (greekIndex !== undefined) row.option = { greeks: { delta: positionGreeks.delta[greekIndex], gamma: positionGreeks.gamma[greekIndex], vega: positionGreeks.vega[greekIndex], theta: positionGreeks.theta[greekIndex], units: positionGreeks.units(greekIndex) } };
+    if (greekIndex !== undefined) row.option = { greeks: { ...Object.fromEntries(['delta', 'gamma', 'vega', 'theta', 'rho'].map((name) => [name, Number.isNaN(positionGreeks[name][greekIndex]) ? null : positionGreeks[name][greekIndex]])), convention: positionGreeks.convention(greekIndex), units: positionGreeks.units(greekIndex) } };
     if (positions.contractsNative[i] !== undefined || positions.unrealizedPnlNative[i] !== undefined) {
       row.extra = { contractsNative: positions.contractsNative[i], unrealizedPnlNative: positions.unrealizedPnlNative[i] };
     }
@@ -603,7 +607,7 @@ function rustAccount({ markets, orders, positions, positionGreeks, balance, sett
 }
 
 async function runTs() {
-  const { memory: heapBefore, loadMetrics, loaded: { tape, TapeWebSocket, Exchange, DefaultStore, ExchangeWorker, adapter } } = await idleLoadedBaseline({
+  const { memory: heapBefore, loadMetrics, loaded: { tape, TapeWebSocket, Exchange, FrameStore, adapter } } = await idleLoadedBaseline({
     baseline,
     load: async () => {
       await initializeReplay();
@@ -668,7 +672,7 @@ async function runTs() {
       const wsModule = require.resolve('ws');
       require.cache[wsModule] = { id: wsModule, filename: wsModule, loaded: true, exports: TapeWebSocket };
       const { [venue.ts.className]: Exchange } = await import(venue.ts.module);
-      const { DefaultStore } = await import('../../packages/safe-cex/src/store/store.base.ts');
+      const { FrameStore } = await import('../../packages/safe-cex/src/store/frameStore.ts');
       const adapter = async (config) => {
         const base = config.baseURL ?? '';
         const url = new URL(config.url.startsWith('http') ? config.url : `${base.replace(/\/+$/, '')}/${config.url.replace(/^\/+/, '')}`);
@@ -715,9 +719,8 @@ async function runTs() {
         }
         return response;
       };
-      const { ExchangeWorker } = await import('../../packages/safe-cex/src/webworker/ExchangeWorker.ts');
       await venue.loadTs?.({ isPrivate });
-      return { tape, TapeWebSocket, Exchange, DefaultStore, ExchangeWorker, adapter };
+      return { tape, TapeWebSocket, Exchange, FrameStore, adapter };
     },
   });
   const cpuStart = { process: process.cpuUsage(), thread: process.threadCpuUsage() };
@@ -726,19 +729,23 @@ async function runTs() {
   const clock = deterministicReplay(venue, isPrivate) ? new ReplayClock(metadata?.epoch ?? Date.now(), frozenReplayStartup(venue, isPrivate), continuousReplayStartup(venue, isPrivate)) : undefined;
   clock?.install();
 
-  const store = new DefaultStore();
-  const mainStore = new DefaultStore();
-  // Exercise the production browser-worker packer, including its ticker
-  // baseline, and the real receiver. Rust already transfers every store table.
-  const worker = new ExchangeWorker({}, 'replay', venue.ts.name, {}, {}, {}, 'replay');
-  worker._store = store;
-  let state;
-  store.subscribe((data) => {
-    state = data;
-  });
-  const postStore = () => {
-    if (!values['no-egress'] && state) mainStore.update(structuredClone(worker._prepareStorePayload(state)), true);
+  const store = new FrameStore();
+  const mainStore = new FrameStore();
+  // Transfer each source frame through the same native receiver used by main.
+  const pendingFrames = [];
+  const apply = store.apply.bind(store);
+  store.apply = (frame, ...args) => {
+    const result = apply(frame, ...args);
+    if (!values['no-egress']) pendingFrames.push(frame.buffer.slice(0));
+    return result;
   };
+  const postFrames = () => {
+    for (const buffer of pendingFrames.splice(0))
+      mainStore.ingest(new Frame(structuredClone(buffer, { transfer: [buffer] })));
+  };
+  // Install the tape before construction: Aster's read-key proxy retains a
+  // private axios client that instance enumeration cannot reach afterwards.
+  await venue.prepareTsTransport?.(adapter);
   const exchange = new Exchange(venue.ts.name, { ...options, tealstreetTunnel: false }, store);
   // Model worker dispatch through the exchange's real local methods.
   exchange.emitter.on('callMethod', ({ method, args, requestId }) => {
@@ -754,11 +761,11 @@ async function runTs() {
     });
   });
   venue.configureTs?.(exchange);
-  await venue.prepareTs?.(exchange, TapeWebSocket);
+  const { applyReferenceFixture } = await import('../../packages/safe-cex/src/__tests__/cutover/referenceFixture.ts');
+  await venue.prepareTs?.(exchange, TapeWebSocket, (data) => applyReferenceFixture(store, data));
   const executions = [];
   exchange.emitter.on('fill', (fill) => executions.push(fill));
   for (const client of axiosClients(exchange)) client.defaults.adapter = adapter;
-  await venue.prepareTsTransport?.(exchange, adapter);
   const finalBooks = {};
   const started = exchange.start();
   const subscribed = (async () => {
@@ -821,11 +828,14 @@ async function runTs() {
       transportReceipt: tape.transportReceipt(),
     }, tape.audit, { final });
   };
+  const drain = venue.drainTs
+    ? () => within(venue.drainTs(exchange, { isPrivate, clock }), 15_000, 'TS pending venue messages')
+    : undefined;
   const checkpoints = [];
   const frames = await tape.play(
     (t) => {
       if (t - lastFlush >= 250) {
-        postStore();
+        postFrames();
         if (!values['no-egress']) {
           for (const [symbol, book] of Object.entries(finalBooks)) mainBooks[symbol] = structuredClone(book);
         }
@@ -837,8 +847,12 @@ async function runTs() {
       await venue.prepareTsReady?.(exchange, { isPrivate });
       await until(() => venue.tsBooksSubscribed(exchange, bookSymbols.length), 'TS book subscriptions');
       if (venue.tsBooksBeforeStart) await until(() => bookSymbols.every((symbol) => finalBooks[symbol]), 'TS first books');
+      // Match Rust replay startup's loaded categories. Completeness is separate
+      // census proof that the retained TS reference adapters do not produce.
       const loaded = () =>
-        accountReady ? Object.values(store.loaded).every(Boolean) : store.loaded.markets && store.loaded.tickers;
+        accountReady
+          ? ['balance', 'orders', 'markets', 'tickers', 'positions'].every((key) => store.loaded[key])
+          : store.loaded.markets && store.loaded.tickers;
       await until(() => !(isPrivate || venue.polling) || loaded(), `TS account startup (${JSON.stringify(store.loaded)})`);
       await until(() => replayTransportReady(venue, tape.open.size), 'TS initial transport');
       await until(() => !tape.audit || tape.audit.ready(accountReady), 'TS protocol readiness');
@@ -847,19 +861,21 @@ async function runTs() {
     clock,
     undefined,
     values.performance ? undefined : (point) => {
-      postStore();
+      postFrames();
       if (!values['no-egress'])
         for (const [symbol, book] of Object.entries(finalBooks)) mainBooks[symbol] = structuredClone(book);
       checkpoints.push(captureCheckpoint(point, () => comparisonSnapshot(capture(point.ordinal))));
     },
+    drain,
   );
   await within(Promise.all([started, subscribed]), 15_000, 'TS startup/subscriptions');
   if (venue.tsReplaySettled)
     await until(() => venue.tsReplaySettled(exchange, bookSymbols.length), 'TS pending book snapshots');
   await within(venue.settleTs?.(exchange, { isPrivate, clock }) ?? Promise.resolve(), 15_000, 'TS pending venue reads');
   await settle();
+  if (drain) await drain();
   if (!values.performance) tape.assertWritesConsumed();
-  postStore();
+  postFrames();
   if (!values['no-egress'])
     for (const [symbol, book] of Object.entries(finalBooks)) mainBooks[symbol] = structuredClone(book);
   const finish = values.performance ? measureBeforeCapture : finalizeReplay;

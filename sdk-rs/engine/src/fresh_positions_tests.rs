@@ -62,6 +62,8 @@ impl Venue for Probe {
             for position in self.commits.drain(..) {
                 cx.store.upsert_position(position);
             }
+            cx.store.set_positions(cx.store.positions().to_vec());
+            cx.store.reconcile_positions(true);
             let step = self.steps.get(generation as usize - 1).cloned();
             for (key, skipped) in step.unwrap_or_else(|| vec![(0, Vec::new())]) {
                 self.fresh.committed(cx, key, generation, &skipped);
@@ -159,7 +161,7 @@ fn row(symbol: &str, contracts: f64) -> crate::model::Position {
         symbol: symbol.into(),
         side: crate::model::PositionSide::Short,
         entry_price: 10.,
-        notional: 20.,
+        notional: contracts.abs() * 10.,
         leverage: 2.,
         margin_type: None,
         position_mode: None,

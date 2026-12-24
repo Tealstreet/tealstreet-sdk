@@ -67,6 +67,26 @@ impl LocalProof {
     }
 }
 
+#[derive(Debug)]
+pub enum RegistrationError {
+    Unavailable,
+    RateLimited,
+}
+impl From<Refused> for RegistrationError {
+    fn from(_: Refused) -> Self {
+        Self::Unavailable
+    }
+}
+impl RegistrationError {
+    pub(crate) fn probe_refusal(self) -> crate::delegated::probe::ProbeRefusal {
+        let mut refusal = crate::delegated::probe::ProbeRefusal::TRANSIENT;
+        if matches!(self, Self::RateLimited) {
+            refusal.error_kind = Some(safe_cex_engine::ErrorKind::RateLimited);
+        }
+        refusal
+    }
+}
+
 /// Use the account's existing routed transport and captured IO authority.
 /// Dropping this future closes its event channel, canceling native IO. Each
 /// continuation checks the captured owner before accepting any public metadata.
@@ -76,9 +96,9 @@ pub async fn fetch_lighter_registered_key<T: Transport>(
     account: u64,
     index: u8,
     allowed: Arc<dyn Fn() -> bool + Send + Sync>,
-) -> Result<PublicKey, Refused> {
+) -> Result<PublicKey, RegistrationError> {
     if !allowed() {
-        return Err(Refused);
+        return Err(RegistrationError::Unavailable);
     }
     let request = lighter_registration::request(network, account, index)?;
     let id = request.id;
@@ -89,13 +109,21 @@ pub async fn fetch_lighter_registered_key<T: Transport>(
                 safe_cex_engine::request_context::RoutingIntent::Public,
             )
             .await
-            .map_err(|_| Refused)?;
+            .map_err(|error| {
+                if error == safe_cex_native::HttpPrepareError::BudgetRefused {
+                    RegistrationError::RateLimited
+                } else {
+                    RegistrationError::Unavailable
+                }
+            })?;
         if !allowed() {
-            return Err(Refused);
+            return Err(RegistrationError::Unavailable);
         }
-        let bound = prepared.bind(request).map_err(|_| Refused)?;
+        let bound = prepared
+            .bind(request)
+            .map_err(|_| RegistrationError::Unavailable)?;
         if !bound.ready() || !allowed() {
-            return Err(Refused);
+            return Err(RegistrationError::Unavailable);
         }
         let (events, mut receive) = tokio::sync::mpsc::unbounded_channel();
         struct AbortOnDrop(tokio::task::AbortHandle);
@@ -109,7 +137,7 @@ pub async fn fetch_lighter_registered_key<T: Transport>(
         let mut body = Vec::new();
         while let Some(event) = receive.recv().await {
             if !allowed() {
-                return Err(Refused);
+                return Err(RegistrationError::Unavailable);
             }
             match event {
                 HostEvent::HttpStart {
@@ -119,7 +147,7 @@ pub async fn fetch_lighter_registered_key<T: Transport>(
                 } if request == id && !started => started = true,
                 HostEvent::HttpChunk(request, chunk) if request == id && started => {
                     if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
-                        return Err(Refused);
+                        return Err(RegistrationError::Unavailable);
                     }
                     body.extend_from_slice(&chunk);
                 }
@@ -127,15 +155,19 @@ pub async fn fetch_lighter_registered_key<T: Transport>(
                     let public = lighter_registration::decode(&body, account, index)?;
                     let public =
                         PublicKey::new(safe_cex_crypto::admission::Family::Schnorr, &public)
-                            .map_err(|_| Refused)?;
-                    return if allowed() { Ok(public) } else { Err(Refused) };
+                            .map_err(|_| RegistrationError::Unavailable)?;
+                    return if allowed() {
+                        Ok(public)
+                    } else {
+                        Err(RegistrationError::Unavailable)
+                    };
                 }
-                _ => return Err(Refused),
+                _ => return Err(RegistrationError::Unavailable),
             }
         }
-        Err(Refused)
+        Err(RegistrationError::Unavailable)
     };
     tokio::time::timeout(Duration::from_millis(u64::from(TIMEOUT_MS)), work)
         .await
-        .map_err(|_| Refused)?
+        .map_err(|_| RegistrationError::Unavailable)?
 }

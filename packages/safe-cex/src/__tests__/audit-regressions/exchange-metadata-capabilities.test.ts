@@ -1,16 +1,15 @@
-vi.mock('../../exchanges/rust/betaVenues', async (importOriginal) => {
-  const { retainedRustPolicy } = await import('../reference/retainedRustPolicy');
-  return retainedRustPolicy(await importOriginal<typeof import('../../exchanges/rust/betaVenues')>());
-});
-
-
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { exchangeMetadata } from '../../exchangeMetadata';
 import { BaseExchange, CAPABILITY_METHODS } from '../../exchanges/base';
-import { DefaultStore } from '../../store/store.base';
+import { FrameStore } from '../../store/frameStore';
 import { ExchangeName, ExchangeOptions } from '../../types';
 import { legacyVenueRegistry as exchangeRegistry } from '../reference/legacyVenueRegistry';
+
+vi.mock('../../exchanges/rust/betaVenues', async (importOriginal) => {
+  const { retainedRustPolicy } = await import('../reference/retainedRustPolicy');
+  return retainedRustPolicy(await importOriginal<typeof import('../../exchanges/rust/betaVenues')>());
+});
 
 vi.hoisted(() => {
   // HyroTrader builds Bybit REST clients during construction, before the test ever starts I/O.
@@ -47,7 +46,7 @@ const createImplementation = async (exchangeName: ExchangeName, publicDataOnly =
     grvtTradingAccountId: 'capability-contract-account',
   };
 
-  const exchange = new Exchange(exchangeName, options, new DefaultStore());
+  const exchange = new Exchange(exchangeName, options, new FrameStore());
   liveInstances.push(exchange);
   return exchange;
 };
@@ -68,6 +67,10 @@ afterEach(() => {
 });
 
 describe('exchange metadata runtime non-fallback invariants', () => {
+  it('offers Chase on the built-in demo account (TEAL-593)', () => {
+    expect(exchangeMetadata.paper.supportsChaser).toBe(true);
+  });
+
   it(
     'loads and constructs every registered exchange without starting I/O',
     async () => {
@@ -106,7 +109,7 @@ describe('exchange metadata runtime non-fallback invariants', () => {
     expect(advertised).toEqual(['bybit']);
     for (const name of advertised) {
       const exchange = await createImplementation(name);
-      for (const capability of ['optionChain', 'optionExpiries', 'accountGreeks'] as const) {
+      for (const capability of ['optionChain', 'optionChains', 'accountGreeks'] as const) {
         expectImplemented(exchange, capability, name);
       }
     }

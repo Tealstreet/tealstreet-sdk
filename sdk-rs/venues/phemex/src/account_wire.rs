@@ -274,11 +274,17 @@ impl OrderRow<'_> {
     pub fn version(&self) -> u64 {
         self.transact_time_ns.max(self.action_time_ns)
     }
+    /// A native replace's first row: the replaced version, Canceled, of an order that
+    /// keeps its id and is `ReAdded` next (live, TEAL-212). It never ends the order.
+    pub fn replaced_out(&self) -> bool {
+        self.exec_status == "ReplaceToCanceled"
+    }
     pub fn terminal(&self) -> bool {
-        matches!(
-            self.status.to_ascii_lowercase().as_str(),
-            "filled" | "canceled" | "cancelled" | "rejected" | "deactivated" | "expired"
-        )
+        !self.replaced_out()
+            && matches!(
+                self.status.to_ascii_lowercase().as_str(),
+                "filled" | "canceled" | "cancelled" | "rejected" | "deactivated" | "expired"
+            )
     }
     pub fn status(&self) -> Option<OrderStatus> {
         match self.status.to_ascii_lowercase().as_str() {

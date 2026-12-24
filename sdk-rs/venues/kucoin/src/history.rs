@@ -819,6 +819,14 @@ impl Kucoin {
             }
         }
     }
+    pub(crate) fn history_refused(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        error: VenueError,
+    ) {
+        let _ = request.owner.reject(cx, error);
+    }
     fn history_finish(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -871,6 +879,8 @@ mod tests {
             pretty_symbol: None,
             is_perpetual: Some(true),
             is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: true,
             is_spot: None,
             base: "BTC".into(),
             quote: "USDT".into(),

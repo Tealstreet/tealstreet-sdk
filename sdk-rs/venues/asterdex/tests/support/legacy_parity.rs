@@ -133,34 +133,6 @@ fn legacy_bracket_capacity_is_checked_per_intent_without_a_new_cumulative_gate()
     );
 }
 
-// Legacy TS: :1039-1040 cancels, then dispatches the replacement through placeOrder.
-// KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: asterdex | cancel-replace (audit trading.rs:1407)
-// Legacy TS: asterdex.exchange.ts:975-997; dispatch/result sequence is intentional.
-#[test]
-fn legacy_cancel_replace_does_not_add_a_split_lot_minimum_preflight() {
-    let mut h = configured(4.0, 5.0, 1.0, 0.0, 10);
-    h.engine
-        .store_mut()
-        .set_orders(vec![order("10", OrderType::Limit)]);
-    h.command(Command::AmendOrder {
-        command: 1,
-        id: "10".into(),
-        price: Some(1.0),
-        amount: Some(6.0),
-    });
-    let cancel = h.take(Method::Delete);
-    h.reply(cancel, r#"{"orderId":10,"status":"CANCELED"}"#);
-    assert_eq!(quantities(&mut h), ["5", "1"]);
-    assert_eq!(
-        write_sequence(&h),
-        [
-            "Delete order orderId=10",
-            "Post order type=LIMIT quantity=5",
-            "Post order type=LIMIT quantity=1"
-        ]
-    );
-}
-
 // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: asterdex | runtime placement continuation
 // Legacy TS: asterdex.exchange.ts:975-997; dispatch/result sequence is intentional.
 #[test]
@@ -340,93 +312,6 @@ fn legacy_cancellation_refusal_does_not_stop_later_cancels() {
     assert_eq!(
         write_sequence(&h),
         ["Delete order orderId=10", "Delete order orderId=11"]
-    );
-}
-
-// Legacy TS: asterdex.exchange.ts:1039-1040; dispatch/result sequence is intentional.
-#[test]
-fn legacy_cancel_replace_stops_if_its_single_cancel_is_refused() {
-    let mut h = configured(1.0, 5.0, 1.0, 0.0, 10);
-    h.engine
-        .store_mut()
-        .set_orders(vec![order("10", OrderType::Limit)]);
-    h.command(Command::AmendOrder {
-        command: 1,
-        id: "10".into(),
-        price: Some(1.0),
-        amount: Some(1.0),
-    });
-    let cancel = h.take(Method::Delete);
-    h.reply(cancel, r#"{"code":-2010,"msg":"cancel refused"}"#);
-    assert_eq!(h.sent_writes, 1);
-    assert!(h.requests.is_empty());
-    assert!(h.result(1).is_err());
-    assert_eq!(write_sequence(&h), ["Delete order orderId=10"]);
-}
-
-// KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: asterdex | cancel-replace (audit trading.rs:1407)
-// Legacy TS: asterdex.exchange.ts:1040,865-867,975-997; dispatch/result sequence is intentional.
-#[test]
-fn legacy_split_replacement_continues_after_a_rejected_lot() {
-    let mut h = configured(1.0, 5.0, 1.0, 0.0, 10);
-    h.engine
-        .store_mut()
-        .set_orders(vec![order("10", OrderType::Limit)]);
-    h.command(Command::AmendOrder {
-        command: 1,
-        id: "10".into(),
-        price: Some(1.0),
-        amount: Some(6.0),
-    });
-    let cancel = h.take(Method::Delete);
-    h.reply(cancel, r#"{"orderId":10,"status":"CANCELED"}"#);
-    let first = h.take(Method::Post);
-    h.reply(first, r#"{"code":-2010,"msg":"insufficient margin"}"#);
-    let tail = h.take(Method::Post);
-    assert!(tail.url.contains("quantity=1"));
-    h.reply(tail, r#"{"orderId":803}"#);
-    assert_eq!(h.result(1).as_ref().unwrap(), "[\"803\"]");
-    assert_eq!(h.sent_writes, 3);
-    assert_eq!(
-        write_sequence(&h),
-        [
-            "Delete order orderId=10",
-            "Post order type=LIMIT quantity=5",
-            "Post order type=LIMIT quantity=1"
-        ]
-    );
-}
-
-// KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: asterdex | cancel-replace (audit trading.rs:1407)
-// Legacy TS: asterdex.exchange.ts:1040,865-867,975-997; dispatch/result sequence is intentional.
-#[test]
-fn legacy_split_replacement_with_no_accepted_lots_still_fails() {
-    let mut h = configured(1.0, 5.0, 1.0, 0.0, 10);
-    h.engine
-        .store_mut()
-        .set_orders(vec![order("10", OrderType::Limit)]);
-    h.command(Command::AmendOrder {
-        command: 1,
-        id: "10".into(),
-        price: Some(1.0),
-        amount: Some(6.0),
-    });
-    let cancel = h.take(Method::Delete);
-    h.reply(cancel, r#"{"orderId":10,"status":"CANCELED"}"#);
-    for _ in 0..2 {
-        let lot = h.take(Method::Post);
-        h.reply(lot, r#"{"code":-2010,"msg":"insufficient margin"}"#);
-    }
-    assert!(h.result(1).is_err());
-    assert_eq!(h.sent_writes, 3);
-    assert_eq!(h.failures[0].1.elements.as_ref().unwrap().len(), 3);
-    assert_eq!(
-        write_sequence(&h),
-        [
-            "Delete order orderId=10",
-            "Post order type=LIMIT quantity=5",
-            "Post order type=LIMIT quantity=1"
-        ]
     );
 }
 

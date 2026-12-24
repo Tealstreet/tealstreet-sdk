@@ -234,6 +234,10 @@ fn full_position_amend_never_replaces_its_zero_size_sentinel_with_new_size() {
 const TRAILING: &str = r#"{"instId":"BTC-USDT-SWAP","algoId":"91","ordType":"move_order_stop","state":"live","side":"sell","sz":"4","tdMode":"cross","posSide":"net","reduceOnly":"true","algoClOrdId":"OldTrail91","callbackSpread":"50","callbackRatio":"","activePx":"41000","moveTriggerPx":"39500","last":"40000"}"#;
 
 fn native_engine(row: &str, kind: &str) -> Engine<Okx> {
+    native_engine_on(MARKET, row, kind)
+}
+
+fn native_engine_on(instrument: &str, row: &str, kind: &str) -> Engine<Okx> {
     let mut e = engine(FixtureOptions {
         key: Some("test-key".into()),
         secret: Some("test-secret".into()),
@@ -242,7 +246,7 @@ fn native_engine(row: &str, kind: &str) -> Engine<Okx> {
     });
     e.start(0.);
     let a = take_http(&mut prepared(&mut e, 0.));
-    reply(&mut e, &a, &envelope(MARKET), 1.);
+    reply(&mut e, &a, &envelope(instrument), 1.);
     let mut out = prepared(&mut e, 1.);
     let ticker = take_http(&mut out);
     reply(&mut e, &ticker, &envelope(TICKER), 2.);
@@ -488,7 +492,8 @@ fn unknown_exception_protective_cancel_replace() {
             .collect();
         assert_eq!(failures.len(), 1);
         assert_unknown_message(failures[0], ENGINE_UNKNOWN_TEXT);
-        assert!(failures[0].message.contains("91"));
+        // The request stays out of the user's text; the event names it (TEAL-481).
+        assert!(!failures[0].message.contains("91") && !failures[0].message.contains('{'));
         assert!(failures[0].partial.is_none());
         assert!(failures[0].protection.is_none());
         let events: Vec<_> = out
@@ -635,6 +640,33 @@ fn amount_only_trailing_edit_preserves_ratio_and_activation_and_restores_origina
     assert_eq!(restore["callbackRatio"], "0.005");
     assert_eq!(restore["activePx"], "41000");
     assert_eq!(restore["sz"], "4");
+}
+
+#[test]
+fn a_trailing_size_edit_is_held_to_the_minimum_in_contracts() {
+    // 10-BTC contracts, minSz 1: `limits.amount.min` stores 10 BTC, the edit sends contracts.
+    let instrument = MARKET
+        .replace(r#""ctVal":"0.01""#, r#""ctVal":"10""#)
+        .replace(r#""lotSz":"0.01""#, r#""lotSz":"1""#)
+        .replace(r#""minSz":"0.01""#, r#""minSz":"1""#);
+    let mut e = native_engine_on(&instrument, TRAILING, "move_order_stop");
+    assert_eq!(e.store().market("BTCUSDT").unwrap().limits.amount.min, 10.);
+    amend(&mut e, "91_tsl", None, Some(5.));
+    let out = prepared(&mut e, 5.);
+    assert!(
+        !out.iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { .. }))),
+        "5 contracts meet OKX's 1-contract minimum: {out:?}"
+    );
+    let cancel = post(&out, "/cancel-algos");
+    reply(
+        &mut e,
+        &cancel,
+        &envelope(r#"{"algoId":"91","sCode":"0"}"#),
+        6.,
+    );
+    let replace = post(&prepared(&mut e, 6.), "/order-algo");
+    assert_eq!(body(&replace)["sz"], "5");
 }
 
 #[test]
@@ -1038,6 +1070,104 @@ fn failed_foreign_expired_or_firing_quote_keeps_the_trailing_stop() {
         assert_eq!(
             e.store().order("91_tsl").unwrap().status,
             OrderStatus::Open,
+            "{case}"
+        );
+    }
+}
+
+/// A read lost before any write ends NotSent, so it reports no outcome event.
+#[test]
+fn lost_source_read_ends_not_sent_without_an_unknown_event() {
+    let mut row = stored("91_tsl", OrderType::TrailingStopLoss);
+    row.amount = 0.;
+    row.remaining = 0.;
+    let mut e = frame_writer(row);
+    amend(&mut e, "91_tsl", Some(39940.), Some(5.));
+    let Action::Http(read) = source_read(&mut e) else {
+        unreachable!()
+    };
+    e.handle(
+        6.,
+        Event::HttpFailed {
+            request: read.id,
+            error: "connection reset",
+        },
+    );
+    let out = prepared(&mut e, 6.);
+    let outcome = out.iter().find_map(|a| match a {
+        Action::Notice(Notice::CommandFailed { command: 20, error }) => Some(error.outcome),
+        _ => None,
+    });
+    let events = out
+        .iter()
+        .filter(|a| matches!(a, Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown"))
+        .count();
+    assert_eq!(outcome, Some(Some(safe_cex_engine::Outcome::NotSent)));
+    assert_eq!(events, 0, "{out:?}");
+}
+
+/// TEALSTREET-NEXT-FAH (2026-12-16): the stored stop changed while its native parameters
+/// were read. Nothing was sent, so the guard is the expected protective-amend refusal; a
+/// failed, foreign or terminal source read keeps its plain error.
+#[test]
+fn a_stop_changed_during_its_source_read_is_an_expected_unsent_refusal() {
+    for case in ["repriced", "canceled", "foreign", "terminal"] {
+        let mut o = stored("91_sl", OrderType::StopLoss);
+        o.trigger_type = Some(StopTriggerType::LastPrice);
+        let mut e = frame_writer(o);
+        amend(&mut e, "91_sl", Some(36500.), None);
+        let read = source_read(&mut e);
+        let row = r#"{"instId":"BTC-USDT-SWAP","algoId":"91","ordType":"trigger","state":"live","side":"sell","sz":"2","reduceOnly":"true","triggerPx":"36000","triggerPxType":"last"}"#;
+        let response = match case {
+            "foreign" => envelope(&row.replace("\"algoId\":\"91\"", "\"algoId\":\"99\"")),
+            "terminal" => envelope(&row.replace("\"state\":\"live\"", "\"state\":\"canceled\"")),
+            _ => envelope(row),
+        };
+        match case {
+            "repriced" => {
+                let mut changed = e.store().order("91_sl").unwrap().clone();
+                changed.price = 35800.;
+                e.store_mut().upsert_order(changed);
+            }
+            "canceled" => {
+                e.store_mut()
+                    .set_order_status("91_sl", OrderStatus::Canceled);
+            }
+            _ => {}
+        }
+        reply(&mut e, &read, &response, 6.);
+        let out = prepared(&mut e, 6.);
+        assert!(
+            !out.iter()
+                .any(|a| matches!(a, Action::Http(r) if r.method != safe_cex_engine::Method::Get)),
+            "{case}"
+        );
+        let error = out
+            .iter()
+            .find_map(|a| match a {
+                Action::Notice(Notice::CommandFailed { command: 20, error }) => Some(error),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{case}: {out:?}"));
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::NotSent),
+            "{case}"
+        );
+        let changed = matches!(case, "repriced" | "canceled");
+        if changed {
+            assert_eq!(
+                error.message,
+                "OKX order changed while its native parameters were read; the order is unchanged"
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(error).unwrap()["causeCode"],
+            if changed {
+                serde_json::json!("PROTECTIVE_AMEND_REFUSED")
+            } else {
+                serde_json::Value::Null
+            },
             "{case}"
         );
     }

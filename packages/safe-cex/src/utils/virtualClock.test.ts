@@ -22,7 +22,7 @@ describe('virtualClock', () => {
 
     // Reset virtualClock state
     virtualClock.stop();
-    (virtualClock as any).started = false;
+    virtualClock.started = false;
     (virtualClock as any).server = null;
     (virtualClock as any).client = null;
     (virtualClock as any).offsetMs = 0;
@@ -77,7 +77,7 @@ describe('virtualClock', () => {
 
   describe('stop', () => {
     it('should set started to false', () => {
-      (virtualClock as any).started = true;
+      virtualClock.started = true;
       virtualClock.stop();
       expect(virtualClock.started).toBe(false);
     });
@@ -109,7 +109,7 @@ describe('virtualClock', () => {
         (global as any).window = {};
         let elapsed = 0;
         vi.spyOn(performance, 'now').mockImplementation(() => elapsed);
-        let finish!: (time: number | undefined) => void;
+        let finish: ((time: number | undefined) => void) | undefined;
         const source = vi
           .fn()
           .mockImplementationOnce(
@@ -128,6 +128,7 @@ describe('virtualClock', () => {
           }
           expect(source).toHaveBeenCalledOnce();
           if (stop) virtualClock.stop();
+          if (!finish) throw new Error('Expected the pending time-source callback');
           finish(fail ? undefined : Date.now());
           await pending;
           await vi.advanceTimersByTimeAsync(0);
@@ -489,6 +490,37 @@ describe('virtualClock', () => {
       expect(axios.get).toHaveBeenCalledTimes(2);
 
       (global as any).window = originalWindow;
+    });
+
+    // A browser worker's scheduled tick fetches nothing, so a discard there loses
+    // the page-pushed offset until the next push.
+    it.each([
+      { name: 'an on-time tick', wallGapMs: 0, monotonicGapMs: 0, discards: false },
+      { name: 'a tick 90 s late', wallGapMs: 90_000, monotonicGapMs: 90_000, discards: false },
+      { name: 'a device sleep', wallGapMs: 120_000, monotonicGapMs: 0, discards: true },
+      { name: 'a frozen tab', wallGapMs: 120_000, monotonicGapMs: 120_000, discards: true },
+      { name: 'a freeze across a backward wall step', wallGapMs: -60_000, monotonicGapMs: 120_000, discards: true },
+    ])('discards the cached offset only after a real gap: $name', async ({ wallGapMs, monotonicGapMs, discards }) => {
+      const originalWindow = global.window;
+      (global as any).window = undefined;
+      let monotonicMs = 0;
+      vi.spyOn(performance, 'now').mockImplementation(() => monotonicMs);
+      try {
+        virtualClock.syncFromServerTime(Date.now() + 10_000);
+        await virtualClock.start();
+        expect((virtualClock as any).offsetMs).toBe(10_000);
+
+        // Time the timers never saw: the device was suspended or the thread frozen.
+        vi.setSystemTime(Date.now() + wallGapMs);
+        monotonicMs += monotonicGapMs;
+        monotonicMs += TIME_SYNC_INTERVAL_MS;
+        await vi.advanceTimersByTimeAsync(TIME_SYNC_INTERVAL_MS);
+
+        expect((virtualClock as any).offsetMs).toBe(discards ? 0 : 10_000);
+        expect(vi.getTimerCount()).toBe(1);
+      } finally {
+        (global as any).window = originalWindow;
+      }
     });
   });
 

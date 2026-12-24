@@ -1,3 +1,4 @@
+import { FrameStore } from '../../safe-cex/src/store/frameStore';
 import type { Exchange } from '@tealstreet/safe-cex/src/exchanges/base';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -5,7 +6,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { exchangeRegistry } from '@tealstreet/safe-cex/src/exchanges/registry';
 import { RustEngineExchange } from '@tealstreet/safe-cex/src/exchanges/rust/rust.exchange';
 import { adoptEngineCapabilities } from '@tealstreet/safe-cex/src/__tests__/fixtures/engineCapabilities';
-import { DefaultStore } from '@tealstreet/safe-cex/src/store/store.base';
 
 import { supportedTools, tools } from './tools';
 
@@ -14,7 +14,7 @@ afterEach(() => live.splice(0).forEach((e) => e.dispose?.()));
 
 const construct = async (name: 'bybit' | 'binancepm', options = false) => {
   const Exchange = await exchangeRegistry[name]();
-  const exchange = new Exchange(name, { key: 'k', secret: 's', publicDataOnly: true }, new DefaultStore());
+  const exchange = new Exchange(name, { key: 'k', secret: 's', publicDataOnly: true }, new FrameStore());
   live.push(exchange);
   // Server tool discovery runs after loading the engine capability record.
   adoptEngineCapabilities(exchange as RustEngineExchange, { options });
@@ -40,7 +40,7 @@ describe('supportedTools', () => {
 });
 
 describe('option tools', () => {
-  const OPTION_TOOLS = ['get_option_chain', 'get_option_expiries', 'get_account_greeks'];
+  const OPTION_TOOLS = ['get_option_chain', 'get_option_chains', 'get_account_greeks'];
   const names = (exchange: Exchange, options: boolean) => supportedTools(exchange, { options }).map((t) => t.name);
 
   it('lists option tools only when the server runs with options on', async () => {
@@ -54,7 +54,7 @@ describe('option tools', () => {
   });
 
   it('does not advertise cold Rust option methods without native support', async () => {
-    const cold = new RustEngineExchange('bybit', { key: '', secret: '', publicDataOnly: true }, new DefaultStore());
+    const cold = new RustEngineExchange('bybit', { key: '', secret: '', publicDataOnly: true }, new FrameStore());
     live.push(cold);
     for (const name of OPTION_TOOLS) expect(names(cold, true)).not.toContain(name);
   });
@@ -80,20 +80,37 @@ describe('option tools', () => {
       symbol: 'BTC-6NOV26-84000-C-USDT',
       option: { strike: 84000, right: 'call', expiry: 1793952000000 },
     };
-    const quote = {
+    const ticker = {
+      symbol: market.symbol,
       bid: 2865,
-      ask: 2895,
+      ask: 0,
       mark: 2897,
-      markIv: 0.35,
-      bidIv: 0.34,
-      askIv: 0.35,
-      underlyingPrice: 83893,
-      greeks: { delta: 0.51, gamma: 0.00005, vega: 84.2, theta: -63.7, units: 'per 1 vol point' },
+      option: {
+        markIv: 0.35,
+        bidIv: 0.34,
+        askIv: null,
+        bidSize: 1.5,
+        askSize: null,
+        underlyingPrice: 83893,
+        forwardPrice: null,
+        minPrice: 5,
+        maxPrice: 7500,
+        greeks: {
+          delta: 0.51,
+          gamma: 0.00005,
+          vega: 84.2,
+          theta: -63.7,
+          rho: null,
+          convention: 'bsQuote',
+          units: 'per 1 vol point',
+        },
+      },
     };
-    const exchange = { fetchOptionChain: async () => [{ market, quote }] };
+    const exchange = { fetchOptionChain: async () => [{ market, ticker }] };
 
     expect(await run('get_option_chain', exchange, { underlying: 'BTC' })).toEqual({
       units: 'per 1 vol point',
+      convention: 'bsQuote',
       rows: [
         {
           symbol: market.symbol,
@@ -102,19 +119,53 @@ describe('option tools', () => {
           expiry: 1793952000000,
           date: '2026-11-06T08:00:00.000Z',
           bid: 2865,
-          ask: 2895,
+          ask: null,
           mark: 2897,
           markIv: 0.35,
           bidIv: 0.34,
-          askIv: 0.35,
+          askIv: null,
+          bidSize: 1.5,
+          askSize: null,
           underlyingPrice: 83893,
+          forwardPrice: null,
+          minPrice: 5,
+          maxPrice: 7500,
           delta: 0.51,
           gamma: 0.00005,
           vega: 84.2,
+          rho: null,
           theta: -63.7,
+          convention: 'bsQuote',
         },
       ],
     });
+  });
+
+  it('names each row its own convention and leaves the chain-wide label off when they differ', async () => {
+    const row = (symbol: string, greeks: Record<string, unknown> | null) => ({
+      market: { symbol, option: { strike: 1, right: 'call', expiry: 1793952000000 } },
+      ticker: { symbol, bid: 1, ask: 2, mark: 1.5, option: { markIv: 0.5, greeks } },
+    });
+    const greeks = (convention: string) => ({
+      delta: 0.5,
+      gamma: null,
+      vega: 1,
+      theta: -1,
+      rho: null,
+      convention,
+      units: convention,
+    });
+    const exchange = {
+      fetchOptionChain: async () => [row('A', greeks('bsQuote')), row('B', greeks('unmeasured')), row('C', null)],
+    };
+    const result = (await run('get_option_chain', exchange, { underlying: 'BTC' })) as any;
+    expect(result.convention).toBeUndefined();
+    expect(result.units).toBeUndefined();
+    expect(result.rows.map((r: any) => [r.symbol, r.convention, r.delta, r.gamma])).toEqual([
+      ['A', 'bsQuote', 0.5, null],
+      ['B', 'unmeasured', 0.5, null],
+      ['C', null, null, null],
+    ]);
   });
 });
 
@@ -144,6 +195,7 @@ describe('order tools', () => {
   it('rounds the price to the tick with fresh positions and orders before placing', async () => {
     const placeOrder = vi.fn(async () => ['id']);
     const market = {
+      reduceOnlyMarket: false,
       symbol: 'BTCUSDT',
       base: 'BTC',
       quote: 'USDT',

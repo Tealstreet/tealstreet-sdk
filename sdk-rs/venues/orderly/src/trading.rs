@@ -1005,7 +1005,7 @@ impl Orderly {
                     .any(|(_, blocked)| scopes.iter().any(|s| blocked.contains(s))))
         {
             return Err(
-                "Orderly protective state requires reconciliation before another write".into(),
+                "Orderly’s protection update hasn’t been confirmed. Check your open orders before making another change.".into(),
             );
         }
         let total = steps.len();
@@ -1306,6 +1306,9 @@ impl Orderly {
                         self.account
                             .created_pairs
                             .insert(parent.clone(), (symbol.clone(), *side, *mode));
+                        #[cfg(not(target_arch = "wasm32"))]
+                        self.bind_stop_fills(cx, &parent, symbol, *side);
+                        let mut own_legs = vec![];
                         for order in cx.store.orders().iter().filter(|o| {
                             o.parent_id.as_ref() == Some(&parent)
                                 && o.symbol == *symbol
@@ -1320,6 +1323,16 @@ impl Orderly {
                                 proof.mode_known = true;
                                 proof.positional_repair = true;
                             }
+                            if order.reduce_only {
+                                own_legs.push(order.id.clone());
+                            }
+                        }
+                        // A leg streamed before this answer could not know its root was no entry.
+                        for id in own_legs {
+                            cx.store.update_order(&id, |order| {
+                                order.extra.get_or_insert_default().stop_scope =
+                                    Some(StopScope::Standalone);
+                            });
                         }
                     }
                     self.trading
@@ -1866,11 +1879,13 @@ fn answer_failure(response: Response<'_>, message: String, write: bool) -> Venue
 fn ambiguous_write(mut error: VenueError) -> VenueError {
     error
         .venue_message
-        .get_or_insert_with(|| error.message.into_boxed_str());
-    error.message = "Orderly write outcome is unknown. Check Open Orders".into();
+        .get_or_insert_with(|| error.message.into());
+    error.message =
+        "Orderly didn’t confirm this change. Check your open orders before trying again.".into();
     error.outcome(Outcome::Unknown)
 }
 
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #[cfg(test)]
 mod allocation_tests {
     use super::ts_lot_count;

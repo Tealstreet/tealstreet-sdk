@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 mod support;
 use safe_cex_engine::{Command, Event, HttpRequest, Method, Outcome};
 use support::*;
@@ -53,8 +54,12 @@ fn assert_unknown_setting(command: Command, path: &str, status: u16, response: &
     };
     assert_eq!(error.outcome, Some(Outcome::Unknown), "{path}: {error:?}");
     let text = error.legacy_text();
-    assert!(text.contains("unknown"), "{path}: {text}");
-    assert!(text.contains("Check Open Orders"), "{path}: {text}");
+    assert!(text.contains("confirm"), "{path}: {text}");
+    // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+    assert!(
+        text.contains("Check the setting before trying again."),
+        "{path}: {text}"
+    );
     assert!(!text.contains("rejected"), "{path}: {text}");
     let after = h.e.store().setting("BTCUSDT").unwrap();
     assert_eq!(after.leverage, before.leverage);
@@ -131,6 +136,10 @@ fn non2xx_setting_failures_without_refusal_proof_keep_uncertainty_guidance() {
 fn native_setting_refusals_name_the_setting_and_retain_the_actual_code_and_message() {
     for nested in [false, true] {
         for (command, kind, path) in settings() {
+            if !nested && path == "set-position-mode" {
+                // Its own wording: position_mode_bad_request_tells_the_user_to_change_it_on_blofin.
+                continue;
+            }
             let mut h = Harness::new();
             h.seed();
             let request = issue(&mut h, command, path);
@@ -151,7 +160,7 @@ fn native_setting_refusals_name_the_setting_and_retain_the_actual_code_and_messa
             assert_eq!(error.venue_code.as_deref(), Some(code), "{error:?}");
             assert_eq!(error.venue_message.as_deref(), Some(message), "{error:?}");
             assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
-            assert!(!error.legacy_text().contains("unknown"), "{error:?}");
+            assert!(!error.legacy_text().contains("confirm"), "{error:?}");
             assert!(
                 error
                     .message
@@ -164,6 +173,76 @@ fn native_setting_refusals_name_the_setting_and_retain_the_actual_code_and_messa
             assert_eq!(h.e.store().setting("BTCUSDT").unwrap().leverage, 20.0);
             assert!(!h.e.store().hedged());
         }
+    }
+}
+
+/// BloFin answers code 400 to every set-position-mode body from a Tealstreet key,
+/// even `{}` and an invalid mode, while its other setters validate parameters
+/// (live probe 2026-12-03, TEAL-230). The refusal is BloFin's, not the request's.
+#[test]
+fn position_mode_bad_request_tells_the_user_to_change_it_on_blofin() {
+    for hedged in [false, true] {
+        let mut h = Harness::new();
+        h.seed();
+        let command = Command::SetPositionMode {
+            command: 7,
+            symbol: None,
+            hedged,
+        };
+        let request = issue(&mut h, command, "set-position-mode");
+        h.respond(request, r#"{"code":"400","msg":"Bad Request"}"#);
+        let [error] = h.failures.as_slice() else {
+            panic!("{:?}", h.failures)
+        };
+        assert_eq!(error.venue_code.as_deref(), Some("400"), "{error:?}");
+        assert_eq!(
+            error.venue_message.as_deref(),
+            Some("Bad Request"),
+            "{error:?}"
+        );
+        assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
+        assert_eq!(
+            error.message,
+            "BloFin refused the position mode change from Tealstreet (venue code 400). \
+             Change position mode on BloFin, then reload this account.",
+        );
+        assert!(!h.pending.iter().any(|r| r.method == Method::Post));
+        assert!(!h.e.store().hedged());
+    }
+}
+
+/// Only the observed top-level answer gets that wording; other code-400 replies,
+/// nested rows included, keep their own text.
+#[test]
+fn other_position_mode_code_400_replies_keep_the_native_text() {
+    let nested = r#"{"code":"0","msg":"success","data":[{"code":"400","msg":"Bad Request"}]}"#;
+    for (status, message, body) in [
+        (400, "Bad Request", None),
+        (200, "Invalid parameter", None),
+        (200, "Bad Request", Some(nested)),
+    ] {
+        let mut h = Harness::new();
+        h.seed();
+        let command = Command::SetPositionMode {
+            command: 7,
+            symbol: None,
+            hedged: true,
+        };
+        let request = issue(&mut h, command, "set-position-mode");
+        let envelope = format!(r#"{{"code":"400","msg":"{message}"}}"#);
+        h.respond_status(request, status, body.unwrap_or(&envelope));
+        let [error] = h.failures.as_slice() else {
+            panic!("{:?}", h.failures)
+        };
+        assert_eq!(error.venue_code.as_deref(), Some("400"), "{error:?}");
+        assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
+        assert_eq!(
+            error.message,
+            format!(
+                "BloFin position mode setting rejected (HTTP {status}, venue code 400): {message}"
+            ),
+        );
+        assert!(!h.pending.iter().any(|r| r.method == Method::Post));
     }
 }
 
@@ -209,15 +288,17 @@ fn http_setting_failures_distinguish_transport_status_from_vendor_evidence() {
                 assert!(error.message.contains("HTTP 400"), "{error:?}");
             } else {
                 assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
-                assert!(error.legacy_text().contains("unknown"), "{error:?}");
+                assert!(error.legacy_text().contains("confirm"), "{error:?}");
                 assert!(
-                    error.legacy_text().contains("Check Open Orders"),
+                    error
+                        .legacy_text()
+                        .contains("Check the setting before trying again."),
                     "{error:?}"
                 );
                 assert!(matches!(
                     &error.elements.as_ref().unwrap()[0].result,
                     safe_cex_engine::write_plan::ElementResult::Unknown { error }
-                        if error.message == "The outcome is unknown. Check Open Orders"
+                        if error.message == "We couldn’t confirm this change. Check the setting before trying again."
                 ));
             }
             assert!(!h.pending.iter().any(|r| r.method == Method::Post));

@@ -1,8 +1,3 @@
-vi.mock('../../exchanges/rust/betaVenues', async (importOriginal) => {
-  const { retainedRustPolicy } = await import('../reference/retainedRustPolicy');
-  return retainedRustPolicy(await importOriginal<typeof import('../../exchanges/rust/betaVenues')>());
-});
-
 import type { WasmEngineModule } from '../../exchanges/rust/rust.exchange';
 import type { ExchangeName, ExchangeOptions, PlaceOrderOpts } from '../../types';
 
@@ -13,9 +8,14 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { nativeTransport } from '@tealstreet/safe-cex-wasm/host';
 import { loadNodeEngine } from '../../exchanges/rust/loadNodeEngine';
 import { RustEngineExchange, setRustEngineTransport, setWasmEngineLoader } from '../../exchanges/rust/rust.exchange';
-import { DefaultStore } from '../../store/store.base';
+import { FrameStore } from '../../store/frameStore';
 import { OrderSide, OrderType } from '../../types';
-import { adoptEngineCapabilities, engineCapabilities } from '../fixtures/engineCapabilities';
+import { adoptEngineCapabilities, BYBIT_OPTION_CAPABILITIES, engineCapabilities } from '../fixtures/engineCapabilities';
+
+vi.mock('../../exchanges/rust/betaVenues', async (importOriginal) => {
+  const { retainedRustPolicy } = await import('../reference/retainedRustPolicy');
+  return retainedRustPolicy(await importOriginal<typeof import('../../exchanges/rust/betaVenues')>());
+});
 
 const exchanges: RustEngineExchange[] = [];
 afterEach(() => {
@@ -28,7 +28,7 @@ const setup = (name: ExchangeName, options: Partial<ExchangeOptions> = {}) => {
   const exchange = new RustEngineExchange(
     name,
     { key: '', secret: '', publicDataOnly: true, ...options },
-    new DefaultStore(),
+    new FrameStore(),
   );
   exchanges.push(exchange);
   vi.spyOn(exchange, 'emitAndLogError').mockImplementation(() => {});
@@ -48,7 +48,9 @@ it.each([
       constructor(venue: string, options: string) {
         constructor(venue, JSON.parse(options));
       }
-      syncHostTime() { return true; }
+      syncHostTime() {
+        return true;
+      }
       capabilities() {
         return engineCapabilities('bybit', { options: enableOptionMarkets });
       }
@@ -72,7 +74,7 @@ it.each(['binance', 'okx', 'grvt', 'bybitdemo', 'bybitinverse', 'bybitspot', 'hy
     Object.assign(exchange, { host: { command, dispose: vi.fn() } });
     adoptEngineCapabilities(exchange);
     expect(() => exchange.fetchOptionChain({ underlying: 'BTC' })).toThrow(/Options are not enabled/);
-    expect(() => exchange.fetchOptionExpiries('BTC')).toThrow(/Options are not enabled/);
+    expect(() => exchange.fetchOptionChains()).toThrow(/Options are not enabled/);
     expect(() => exchange.fetchAccountGreeks()).toThrow(/Options are not enabled/);
     const plain: PlaceOrderOpts = {
       symbol: 'BTCUSDT',
@@ -88,13 +90,37 @@ it.each(['binance', 'okx', 'grvt', 'bybitdemo', 'bybitinverse', 'bybitspot', 'hy
   },
 );
 
+it('projects the option record onto exchange.capabilities, each read from its own field', () => {
+  const venueGreeks = setup('bybit', { enableOptionMarkets: true });
+  adoptEngineCapabilities(venueGreeks, { options: true });
+  expect(venueGreeks.capabilities).toMatchObject({
+    options: true,
+    optionCapabilities: BYBIT_OPTION_CAPABILITIES,
+    optionChain: true,
+    optionChains: true,
+    accountGreeks: true,
+  });
+  const derived = setup('bybit', { enableOptionMarkets: true });
+  adoptEngineCapabilities(derived, {
+    options: true,
+    optionCapabilities: { ...BYBIT_OPTION_CAPABILITIES, chain: false, accountGreeks: 'derived' },
+  });
+  expect(derived.capabilities).toMatchObject({ optionChain: false, optionChains: false, accountGreeks: false });
+  // A record-less engine (one that predates it) answers no option read even with the flag on.
+  const recordless = setup('bybit', { enableOptionMarkets: true });
+  adoptEngineCapabilities(recordless, { options: true, optionCapabilities: undefined });
+  expect(recordless.capabilities).toMatchObject({ optionChain: false, optionChains: false, accountGreeks: false });
+});
+
 it('rejects legacy TS public providers before native product construction', async () => {
   const constructor = vi.fn();
   class Engine {
     constructor(venue: string, options: string) {
       constructor(venue, JSON.parse(options));
     }
-    syncHostTime() { return true; }
+    syncHostTime() {
+      return true;
+    }
     capabilities() {
       return engineCapabilities('bybit', { options: true });
     }
@@ -118,7 +144,9 @@ it('keeps combined native products enabled with an explicit shared-feed policy',
     constructor(venue: string, options: string) {
       constructor(venue, JSON.parse(options));
     }
-    syncHostTime() { return true; }
+    syncHostTime() {
+      return true;
+    }
     capabilities() {
       return engineCapabilities('bybit', { options: true });
     }

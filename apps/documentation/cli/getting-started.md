@@ -35,11 +35,16 @@ More options, including direct downloads: [Install](./install.md).
 tealstreet login
 ```
 
-Your browser opens; sign in with your Tealstreet account and the CLI prints
+Your browser opens; sign in with your Tealstreet account, then click
+**Sign in the CLI** on that page. The CLI prints
 `Successfully logged in as <email>`. Sign-in covers identity, update checks and
 proxy routing. Your API secret stays on this machine and requests are signed
 here; an account set to use Tealstreet's proxy (below) sends the signed request,
 including its API key header, through that proxy.
+
+On a machine that cannot open a browser (a headless server), the CLI prints the
+sign-in link instead. Open it in a browser that can reach port 9876 on that
+machine, for example after `ssh -L 9876:localhost:9876 <host>`.
 
 ```bash
 tealstreet whoami
@@ -73,6 +78,15 @@ prompt, `clients` lists approved browsers and `clients revoke <id>` removes one.
 
 Once paired, that browser keeps connecting automatically. Details:
 [Listener](./operations/listener.md).
+
+### Or start with the demo account
+
+No exchange account needed: once signed in (step 2), this adds an account
+that trades demo money at live prices.
+
+```bash
+tealstreet account demo --default
+```
 
 ### Or add a key directly
 

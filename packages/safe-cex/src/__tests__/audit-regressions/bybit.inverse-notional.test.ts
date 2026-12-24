@@ -12,9 +12,11 @@ const position = (notional: number | null, symbol = 'BTCUSD'): Position => ({
   entryPrice: 100,
   notional,
   leverage: 5,
-  unrealizedPnl: 5,
+  // The published value is quote-valued; the balance revalues the native coin amount.
+  unrealizedPnl: 999,
   contracts: 2,
   liquidationPrice: null,
+  extra: { unrealizedPnlNative: 5 },
 });
 
 describe('inverse quote PnL with nullable position valuation', () => {
@@ -28,6 +30,6 @@ describe('inverse quote PnL with nullable position valuation', () => {
   });
 
   it('keeps independently reported linear PnL usable', () => {
-    expect(positionUpnlInQuote(position(null, 'BTCUSDT'))).toBe(5);
+    expect(positionUpnlInQuote({ ...position(null, 'BTCUSDT'), unrealizedPnl: 5, extra: undefined })).toBe(5);
   });
 });

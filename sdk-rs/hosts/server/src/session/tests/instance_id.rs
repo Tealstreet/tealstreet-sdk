@@ -179,7 +179,7 @@ async fn actual_snapshot_and_resnapshot_echo_instance_id() {
             let (account, mut session, mut sent) = fixture(Some("snapshot-registration")).await;
             for resnapshot in [false, true] {
                 if resnapshot {
-                    assert!(session.resnapshot("acct").await);
+                    assert!(session.resnapshot("acct", None).await);
                     ready().await;
                 }
                 let mut snapshots = Vec::new();
@@ -274,13 +274,14 @@ async fn same_owner_resume_updates_the_connection_id() {
         .run_until(async {
             let (account, session, mut old_sent) = fixture(Some("before-resume")).await;
             let registry = session.registry.clone();
-            let resume = session.resume_id.clone();
+            let (resume, proof) = (session.resume_id.clone(), session.resume_proof.clone());
             session.close();
             while old_sent.try_recv().is_ok() {}
             drop(old_sent);
             let (mut next, mut sent) = user_session(registry, "u");
             next.identity.resume_from = Some(resume);
             next.open().await;
+            next.present_resume_proof(&proof).await;
             next.init(init(Some("after-resume"))).await.unwrap();
             assert!(Arc::ptr_eq(&account, &next.joined["acct"].account));
             let frame = envelope::msg("acct", "exec-result", json!({"reqId":"resumed"}));
@@ -426,11 +427,12 @@ async fn resumed_pending_sign_request_uses_the_new_registration() {
             let work = signing(&account);
             let before = sign_request(&mut first_sent).await;
             let registry = first.registry.clone();
-            let resume = first.resume_id.clone();
+            let (resume, proof) = (first.resume_id.clone(), first.resume_proof.clone());
             first.close();
             let (mut next, mut sent) = user_session(registry, "u");
             next.identity.resume_from = Some(resume);
             next.open().await;
+            next.present_resume_proof(&proof).await;
             next.init(init(Some("after-resume"))).await.unwrap();
             let after = sign_request(&mut sent).await;
             assert_eq!(
@@ -473,7 +475,7 @@ async fn deferred_read_drops_retired_generation_without_relabelling_registration
         session.socket = 7; // The held-load fixture's existing holder.
         // Keep the held-load fixture's original COSIGNED browser-signer admission.
         // join now requires that provenance explicitly.
-        session.join(old.clone(),session.out.account("acct").with_instance_id(Some("registration-A")), envelope::AccountSigningMode::Cosigned).await;
+        session.join(old.clone(),session.out.account("acct").with_instance_id(Some("registration-A")), envelope::AccountSigningMode::Cosigned, Preferences::default()).await;
         session.handle(r#"{"t":"msg","d":{"op":"callMethod","accountName":"acct","data":{"requestId":"deferred-A","method":"fetchOrders","args":[]}}}"#).await.unwrap();
         assert_eq!(old.frame_reads.available_permits(),crate::accounts::MAX_FRAME_READS-1,
             "A's detached read is in flight before replacement");
@@ -648,7 +650,8 @@ async fn stopped_reply(
         _ => envelope::error(
             Some("acct"),
             &format!(
-                "{op} was not run: this account is not connected yet. Try again once it has loaded"
+                "{} wasn’t possible: this account isn’t connected yet. Try again once it has loaded.",
+                super::super::algo_action_label(op)
             ),
         ),
     };
@@ -871,7 +874,7 @@ async fn reviewer_fresh_registration_receives_its_own_rebuild_refusal() {
             let (account, owner, _) = fixture(Some("existing-owner")).await;
             let (mut attempt, mut sent) = user_session(owner.registry.clone(), "u");
             let mut payload = init(Some("registration-A"));
-            payload.key = "synthetic-different-credentials".into();
+            payload.enable_spot_markets = Some(true);
             attempt.init(payload.clone()).await.unwrap();
             let mut replies = Vec::new();
             while let Ok(frame) = sent.try_recv() {
@@ -944,7 +947,7 @@ async fn same_registration_rebuild_refusal_retries_stay_silent() {
             let (account, owner, _) = fixture(Some("owner")).await;
             let (mut attempt, mut sent) = user_session(owner.registry.clone(), "u");
             let mut payload = init(Some("one-click"));
-            payload.key = "synthetic-other-key".into();
+            payload.enable_spot_markets = Some(true);
             refused_registration(&mut attempt, &mut sent, &payload, true).await;
             for _ in 0..4 {
                 refused_registration(&mut attempt, &mut sent, &payload, false).await;
@@ -964,7 +967,7 @@ async fn interleaved_refused_registrations_each_receive_exactly_one_error() {
             let (account, owner, _) = fixture(Some("owner")).await;
             let (mut attempt, mut sent) = user_session(owner.registry.clone(), "u");
             let mut payload = init(None);
-            payload.key = "synthetic-other-key".into();
+            payload.enable_spot_markets = Some(true);
             for (id, notify) in [
                 (None, true),
                 (Some("A"), true),
@@ -995,13 +998,13 @@ async fn legacy_rebuild_refusal_suppression_and_changed_reasons_are_byte_exact()
             let (account, owner, _) = fixture(None).await;
             let (mut attempt, mut sent) = user_session(owner.registry.clone(), "u");
             let mut payload = init(None);
-            payload.key = "synthetic-other-key".into();
+            payload.enable_spot_markets = Some(true);
             refused_registration(&mut attempt, &mut sent, &payload, true).await;
             refused_registration(&mut attempt, &mut sent, &payload, false).await;
-            payload.testnet = Some(true);
+            payload.enable_inverse_markets = Some(true);
             refused_registration(&mut attempt, &mut sent, &payload, true).await;
             refused_registration(&mut attempt, &mut sent, &payload, false).await;
-            payload.testnet = None;
+            payload.enable_inverse_markets = None;
             refused_registration(&mut attempt, &mut sent, &payload, true).await;
             payload.instance_id = Some("".into());
             refused_registration(&mut attempt, &mut sent, &payload, false).await;
@@ -1028,7 +1031,9 @@ async fn reviewer_refused_fresh_registration_does_not_reuse_a_stopped_registrati
         let (mut other, mut other_sent) = user_session(registry, "u");
         other.init(replacement).await.unwrap();
         while sent.try_recv().is_ok() {}
-        let fresh = init(Some("fresh-registration-C"));
+        let mut fresh = init(Some("fresh-registration-C"));
+        fresh.key = "synthetic-key-B".into();
+        fresh.enable_spot_markets = Some(true);
         refused_registration(&mut original, &mut sent, &fresh, true).await;
         for op in ["callMethod", "updatePositions", "chaser:start", "twap:start"] {
             stopped_reply(&mut original, &mut sent, op, Some("fresh-registration-C")).await;
@@ -1049,7 +1054,7 @@ async fn reviewer_refused_fresh_registration_does_not_reuse_a_stopped_registrati
 }
 
 #[tokio::test(start_paused = true)]
-async fn unsupported_fresh_registration_replaces_stopped_fallback_provenance() {
+async fn unsupported_fresh_registration_does_not_replace_stopped_fallback_provenance() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let (account, mut session, mut sent) = fixture(Some("old-A")).await;
@@ -1069,7 +1074,7 @@ async fn unsupported_fresh_registration_replaces_stopped_fallback_provenance() {
                 "chaser:start",
                 "twap:start",
             ] {
-                stopped_reply(&mut session, &mut sent, op, Some("unsupported-C")).await;
+                stopped_reply(&mut session, &mut sent, op, Some("old-A")).await;
             }
             session.close();
             account.handle.dispose();
@@ -1092,7 +1097,10 @@ async fn refused_registration_without_id_removes_the_old_stopped_reply_id() {
                 let (mut other, _) = user_session(registry, "u");
                 other.init(replacement).await.unwrap();
                 while sent.try_recv().is_ok() {}
-                refused_registration(&mut session, &mut sent, &init(id), true).await;
+                let mut fresh = init(id);
+                fresh.key = "synthetic-key-B".into();
+                fresh.enable_spot_markets = Some(true);
+                refused_registration(&mut session, &mut sent, &fresh, true).await;
                 for op in [
                     "callMethod",
                     "updatePositions",
@@ -1118,7 +1126,7 @@ async fn disposal_after_a_refused_registration_cannot_restore_the_old_reply_id()
             let (mut other, _) = user_session(original.registry.clone(), "u");
             other.init(init(Some("holder-B"))).await.unwrap();
             let mut fresh = init(Some("fresh-C"));
-            fresh.key = "synthetic-other-key".into();
+            fresh.enable_spot_markets = Some(true);
             let expected = envelope::init_refused(
                 "acct",
                 &original
@@ -1234,7 +1242,12 @@ async fn delegated_mode_refusal_reply(
                 // Keep the fixture's existing protected DELEGATED admission.
                 // Only the explicit provenance argument is new.
                 session
-                    .join(held, previous, envelope::AccountSigningMode::Delegated)
+                    .join(
+                        held,
+                        previous,
+                        envelope::AccountSigningMode::Delegated,
+                        Preferences::default(),
+                    )
                     .await;
                 assert!(session.joined.contains_key("acct"));
                 ready().await;
@@ -1351,7 +1364,7 @@ async fn queued_mode_refusal_retired_queue(
                     .unwrap_or_else(|_| panic!("same-mode hold succeeds"));
                 // Keep the fixture's existing protected DELEGATED admission.
                 // Only the explicit provenance argument is new.
-                session.join(held, previous, envelope::AccountSigningMode::Delegated).await;
+                session.join(held, previous, envelope::AccountSigningMode::Delegated, Preferences::default()).await;
                 assert!(session.joined.contains_key("acct"));
                 ready().await;
                 while sent.try_recv().is_ok() {}

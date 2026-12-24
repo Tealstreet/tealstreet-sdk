@@ -7,7 +7,7 @@ pub const TICKERS: &str = r#"{"success":true,"rows":[{"symbol":"PERP_UNKNOWN_USD
 pub fn requests(e: &mut TestEngine) -> Vec<HttpRequest> {
     e.drain_actions()
         .filter_map(|a| {
-            if let Action::Http(r) = a {
+            if let Action::Http(r) | Action::BoundedHttp { request: r, .. } = a {
                 Some(r)
             } else {
                 None
@@ -34,7 +34,7 @@ pub fn released_requests(e: &mut TestEngine, now: f64) -> Vec<HttpRequest> {
     released_actions(e, now)
         .into_iter()
         .filter_map(|action| match action {
-            Action::Http(request) => Some(request),
+            Action::Http(request) | Action::BoundedHttp { request, .. } => Some(request),
             _ => None,
         })
         .collect()
@@ -158,7 +158,7 @@ pub fn prepared_seed_requests(e: &mut TestEngine, now: f64) -> Vec<HttpRequest> 
     prepared_seed_actions(e, now)
         .into_iter()
         .filter_map(|action| match action {
-            Action::Http(request) => Some(request),
+            Action::Http(request) | Action::BoundedHttp { request, .. } => Some(request),
             _ => None,
         })
         .collect()

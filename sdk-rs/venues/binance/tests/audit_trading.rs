@@ -4,10 +4,14 @@
 use support::Options;
 mod support;
 
+use safe_cex_engine::error::Outcome;
 use safe_cex_engine::model::OrderStatus;
 use safe_cex_engine::{Command, Event, Method};
 use safe_cex_venue_binance::Variant;
 use support::Harness;
+
+/// PM limits still cancel, then replace; USD-M limits modify in place (`native_modify`).
+const LIMIT_CANCEL_REPLACE: [Variant; 1] = [Variant::PortfolioMargin];
 
 fn root(variant: Variant) -> &'static str {
     if variant == Variant::PortfolioMargin {
@@ -82,10 +86,18 @@ fn ready_reads(
         200,
         r#"[{"symbol":"BTCUSDT","positionSide":"BOTH","positionAmt":"7","entryPrice":"100","markPrice":"100","unRealizedProfit":"0","leverage":"20","marginType":"cross","notional":"700","liquidationPrice":"50"}]"#,
     );
+    h.respond(
+        if variant == Variant::PortfolioMargin {
+            "/papi/v1/um/symbolConfig"
+        } else {
+            "/fapi/v1/symbolConfig"
+        },
+        200,
+        "[]",
+    );
     if variant == Variant::PortfolioMargin {
         h.respond("/papi/v1/balance", 200, "[]");
     } else {
-        h.respond("/fapi/v1/symbolConfig", 200, "[]");
         h.respond("/fapi/v3/account", 200, r#"{"assets":[]}"#);
     }
     h.respond(&format!("{root}/openOrders"), 200, r#"[{"symbol":"BTCUSDT","orderId":12,"clientOrderId":"maker","price":"100","origQty":"7","executedQty":"2","type":"LIMIT","side":"BUY","status":"PARTIALLY_FILLED","timeInForce":"GTC"}]"#);
@@ -135,7 +147,7 @@ fn quantity(url: &str) -> Option<&str> {
 
 #[test]
 fn cancel_ack_and_stream_race_replace_only_unfilled_target_quantity() {
-    for variant in [Variant::UsdM, Variant::PortfolioMargin] {
+    for variant in LIMIT_CANCEL_REPLACE {
         for (racing_fill, target, expected) in [
             (None, None, "4"),
             (Some(4), None, "3"),
@@ -200,7 +212,7 @@ fn unknown_cancel_after_full_or_partial_fill_never_places_again() {
 
 #[test]
 fn full_fill_beats_late_cancel_and_reduced_target_cannot_overfill() {
-    for variant in [Variant::UsdM, Variant::PortfolioMargin] {
+    for variant in LIMIT_CANCEL_REPLACE {
         for (stream, ack_filled, target) in
             [(true, 2, None), (false, 7, None), (false, 3, Some(3.0))]
         {
@@ -247,10 +259,34 @@ fn malformed_or_mismatched_cancellation_fences_amendment() {
         ] {
             let mut h = ready(variant);
             amend(&mut h, variant, 91, None);
-            let cancel = h.take(&format!("{}/order", root(variant)));
-            h.reply(cancel.id, 200, "", &body);
+            let request = h.take(&format!("{}/order", root(variant)));
+            assert_eq!(
+                request.method,
+                if variant == Variant::UsdM {
+                    Method::Put
+                } else {
+                    Method::Delete
+                }
+            );
+            h.reply(request.id, 200, "", &body);
+            if variant == Variant::UsdM {
+                // EZ4 (SDK #4113): native USD-M/COIN-M Unknown permits exactly one
+                // read-only order GET; USD-M uses GET /fapi/v1/order, never a write.
+                let read = h.take("/fapi/v1/order?");
+                assert_eq!(read.method, Method::Get);
+                assert!(read.url.contains("symbol=BTCUSDT&orderId=12&"));
+                assert_eq!(read.timeout_ms, Some(20_000));
+                assert!(read.body.is_none());
+            }
             assert!(h.only_reconcile_reads(), "{variant:?} {body}");
             assert!(h.result(91).unwrap().is_err(), "{variant:?} {body}");
+            assert_eq!(h.failures[0].1.outcome, Some(Outcome::Unknown));
+            let order = h.engine.store().order(id(variant)).unwrap();
+            assert_eq!(order.status, OrderStatus::Open);
+            assert_eq!((order.price, order.amount, order.filled), (100.0, 7.0, 2.0));
+            amend(&mut h, variant, 92, None);
+            assert!(h.result(92).unwrap().is_err());
+            assert!(h.only_reconcile_reads(), "{variant:?} {body}");
         }
     }
 }
@@ -906,6 +942,7 @@ fn leverage_waits_for_a_failed_bracket_read_rather_than_clamping_to_1x() {
 // (10) Binance may report R=false on a hedge close; the row's own side decides.
 #[test]
 fn amending_a_hedge_close_keeps_its_native_position_side() {
+    // USD-M modifies the row in place, so its side never changes.
     let mut h = ready(Variant::UsdM);
     h.engine.store_mut().set_hedged(true);
     h.message(
@@ -919,14 +956,36 @@ fn amending_a_hedge_close_keeps_its_native_position_side() {
         price: Some(101.0),
         amount: None,
     }));
-    let cancel = h.take("/fapi/v1/order");
+    let modify = h.take("/fapi/v1/order");
+    assert_eq!(modify.method, Method::Put);
+    assert!(modify.url.contains("orderId=44&"), "{}", modify.url);
+    assert!(modify.url.contains("side=SELL&"), "{}", modify.url);
+    assert!(!modify.url.contains("positionSide"), "{}", modify.url);
+    assert!(!modify.url.contains("reduceOnly"), "{}", modify.url);
+
+    // PM still cancels and replaces: the replacement keeps the row's own side.
+    let mut h = ready(Variant::PortfolioMargin);
+    h.engine.store_mut().set_hedged(true);
+    h.message(
+        "/pm/ws",
+        r#"{"e":"ORDER_TRADE_UPDATE","T":1000,"E":1000,"o":{"s":"BTCUSDT","c":"close","i":44,"S":"SELL","o":"LIMIT","f":"GTC","q":"7","p":"100","x":"NEW","X":"NEW","l":"0","z":"0","L":"0","R":false,"ps":"LONG"}}"#,
+    );
+    assert!(!h.engine.store().order("close").unwrap().reduce_only);
+    h.event(Event::Command(Command::AmendOrder {
+        command: 91,
+        id: "close".into(),
+        price: Some(101.0),
+        amount: None,
+    }));
+    let cancel = h.take("/papi/v1/um/order");
+    assert_eq!(cancel.method, Method::Delete);
     h.reply(
         cancel.id,
         200,
         "",
         r#"{"symbol":"BTCUSDT","orderId":44,"clientOrderId":"close","origQty":"7","executedQty":"0","status":"CANCELED"}"#,
     );
-    let replacement = h.take("/fapi/v1/order");
+    let replacement = h.take("/papi/v1/um/order");
     assert_eq!(replacement.method, Method::Post);
     assert!(
         replacement.url.contains("positionSide=LONG"),
@@ -1006,14 +1065,15 @@ fn a_quantity_rounding_to_zero_is_refused_and_a_split_uses_ts_lots() {
 
 #[test]
 fn an_amend_below_the_value_minimum_is_refused_before_the_cancel() {
-    let mut h = ready(Variant::UsdM);
-    let mut order = h.engine.store().order("12").unwrap().clone();
+    // PM still cancels before replacing; USD-M modifies, and Binance keeps a refused modify.
+    let mut h = ready(Variant::PortfolioMargin);
+    let mut order = h.engine.store().order("maker").unwrap().clone();
     order.reduce_only = false;
     h.engine.store_mut().upsert_order(order);
     h.requests.clear();
     h.event(Event::Command(Command::AmendOrder {
         command: 80,
-        id: "12".into(),
+        id: "maker".into(),
         price: Some(0.1),
         amount: None,
     }));
@@ -1031,7 +1091,7 @@ fn an_amend_below_the_value_minimum_is_refused_before_the_cancel() {
 
 #[test]
 fn an_already_gone_amend_reports_plain_words_without_a_replacement() {
-    for variant in [Variant::UsdM, Variant::PortfolioMargin] {
+    for variant in LIMIT_CANCEL_REPLACE {
         let mut h = ready(variant);
         amend(&mut h, variant, 91, None);
         let cancel = h.take(&format!("{}/order", root(variant)));
@@ -1047,9 +1107,131 @@ fn an_already_gone_amend_reports_plain_words_without_a_replacement() {
             "Binance order was already filled or cancelled; check Open Orders"
         );
         assert_eq!(h.failures[0].1.venue_code.as_deref(), Some("-2011"));
+        // An expected refusal (TEALSTREET-NEXT-ENQ): reported with its closed cause.
+        assert_eq!(
+            h.failures[0].1.outcome,
+            Some(safe_cex_engine::Outcome::Rejected)
+        );
+        assert_eq!(
+            h.failures[0].1.cause_code,
+            Some(safe_cex_engine::error::ErrorCause::OrderGone)
+        );
         assert_eq!(
             h.engine.store().order(id(variant)).unwrap().status,
             OrderStatus::Open
+        );
+    }
+}
+
+/// The limit drag where cancel-replace remains (PM): the cancel lands, the
+/// replacement is refused, and the words say the order is gone.
+#[test]
+fn a_pm_limit_whose_replacement_is_refused_says_the_order_is_gone() {
+    let mut h = ready(Variant::PortfolioMargin);
+    amend(&mut h, Variant::PortfolioMargin, 12, None);
+    let cancel = h.take("/papi/v1/um/order");
+    assert_eq!(cancel.method, Method::Delete);
+    h.reply(cancel.id, 200, "", &ack(2, "CANCELED"));
+    let replacement = h.take("/papi/v1/um/order");
+    assert_eq!(replacement.method, Method::Post);
+    h.reply(
+        replacement.id,
+        400,
+        "",
+        r#"{"code":-2019,"msg":"Margin is insufficient."}"#,
+    );
+    let [(12, error)] = h.failures.as_slice() else {
+        panic!("{:?}", h.failures);
+    };
+    assert_eq!(
+        error.message,
+        "Your BTCUSDT order was cancelled and its replacement was declined: Margin is insufficient."
+    );
+    assert_eq!(error.outcome, None, "the cancel already took effect");
+}
+
+fn cancel_named(h: &mut Harness, command: u32, id: &str, own_orders: bool) {
+    h.event(Event::Command(Command::CancelOrdersWithSymbols {
+        command,
+        orders: vec![safe_cex_engine::model::CancelOrderRef {
+            id: id.into(),
+            symbol: "BTCUSDT".into(),
+        }],
+        own_orders,
+    }));
+}
+
+/// An algo's own order the store holds no row of is cancelled by its named symbol
+/// (AGT-394): by Binance's order id on USD-M, by our client id on PM. Its ack proves
+/// the cancel, -2011 says it is no longer open, and no row is invented either way.
+#[test]
+fn an_own_order_never_listed_is_cancelled_by_its_named_symbol() {
+    for (variant, id, named) in [
+        (Variant::UsdM, "31", "orderId=31"),
+        (Variant::PortfolioMargin, "ghost", "origClientOrderId=ghost"),
+    ] {
+        for unknown in [false, true] {
+            let mut h = ready(variant);
+            cancel_named(&mut h, 120, id, true);
+            let cancel = h.take(&format!("{}/order", root(variant)));
+            assert_eq!(cancel.method, Method::Delete, "{variant:?}");
+            assert!(cancel.url.contains("symbol=BTCUSDT"), "{}", cancel.url);
+            assert!(cancel.url.contains(named), "{variant:?}: {}", cancel.url);
+            if unknown {
+                h.reply(
+                    cancel.id,
+                    400,
+                    "",
+                    r#"{"code":-2011,"msg":"Unknown order sent."}"#,
+                );
+            } else {
+                h.reply(cancel.id, 200, "", &format!(r#"{{"symbol":"BTCUSDT","orderId":31,"clientOrderId":"cancel-request","origClientOrderId":"{id}","origQty":"7","executedQty":"0","status":"CANCELED"}}"#));
+            }
+            // A USD-M stand-in carries no client ID, so Binance's row shows whether
+            // it was a linked bracket entry (TEAL-19); a plain one ends there.
+            if variant == Variant::UsdM {
+                let read = h.take("/fapi/v1/order");
+                assert_eq!(read.method, Method::Get, "{}", read.url);
+                h.reply(read.id, 200, "", r#"{"orderId":31,"symbol":"BTCUSDT","status":"CANCELED","clientOrderId":"chaser-31","executedQty":"0","side":"BUY","positionSide":"BOTH","time":1}"#);
+            }
+            assert!(
+                h.result(120).unwrap().is_ok(),
+                "{variant:?} unknown={unknown}: {:?}",
+                h.result(120)
+            );
+            assert!(h.engine.store().order(id).is_none(), "{variant:?}");
+        }
+    }
+}
+
+/// Only an algo naming its own order proves the symbol (TEAL-23): from any other
+/// caller a rowless id is refused before sending, and a listed row still goes by it.
+#[test]
+fn another_callers_named_cancel_needs_the_row() {
+    for variant in [Variant::UsdM, Variant::PortfolioMargin] {
+        let mut h = ready(variant);
+        cancel_named(
+            &mut h,
+            121,
+            if variant == Variant::UsdM {
+                "31"
+            } else {
+                "ghost"
+            },
+            false,
+        );
+        assert!(
+            !h.has_request(&format!("{}/order", root(variant))),
+            "{variant:?}"
+        );
+        assert!(h.result(121).unwrap().is_err(), "{variant:?}");
+        cancel_named(&mut h, 122, id(variant), false);
+        let cancel = h.take(&format!("{}/order", root(variant)));
+        h.reply(cancel.id, 200, "", &ack(2, "CANCELED"));
+        assert!(
+            h.result(122).unwrap().is_ok(),
+            "{variant:?}: {:?}",
+            h.result(122)
         );
     }
 }

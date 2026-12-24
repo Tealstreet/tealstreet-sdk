@@ -4,8 +4,9 @@ import type { Axios, AxiosInstance } from 'axios';
 import type { TinyEmitter } from 'tiny-emitter';
 import type { JoinProofResponse } from '../joinProof.types';
 import type { PositionRecord } from '../journal/position.types';
-import type { Store } from '../store/store.interface';
+import type { FrameStore } from '../store/frameStore';
 import type { WorkerFrameRejection } from '../store/workerFrameRecoveryScopes';
+import type { CancelTelemetry } from '../telemetry';
 import type { EnhancedAxiosError } from '../utils/axiosErrorEnhancer';
 import type { HttpFailureRecord } from '../utils/httpFailureContext';
 import type {
@@ -26,14 +27,14 @@ import uniq from 'lodash/uniq';
 import { nanoid } from 'nanoid';
 import { forEachSeries, mapSeries } from 'p-iteration';
 
-import { Frame } from '@tealstreet/safe-cex-wasm/wire';
+import { Frame, SECTION } from '@tealstreet/safe-cex-wasm/wire';
 import { sleep } from '@tealstreet/sleep/src/sleep';
 import { classifiedError, deserializeCommandError, exchangeErrorTags, markErrorReported } from '../commandOutcome';
 import { createApiWithSecondaryKey } from '../createApiWithSecondaryKey';
 import { exchangeMetadata, getExchangeMetadata } from '../exchangeMetadata';
 import { withHistoryCompleteness } from '../historyCompleteness';
 import { buildFoldedPositionRecords } from '../journal/buildRecords';
-import { FrameApplier, FrameApplyError } from '../store/frameApplier';
+import { FrameApplyError } from '../store/frameStore';
 import { WorkerFrameRecoveryScopes } from '../store/workerFrameRecoveryScopes';
 import { reportException } from '../telemetry';
 import {
@@ -57,6 +58,7 @@ import {
   OHLCVSOptions,
   OptionChainQuery,
   OptionChainRow,
+  OptionChainSummary,
   Order,
   OrderBook,
   OrderHistoryOptions,
@@ -81,7 +83,7 @@ import { readHttpFailureContext, recordHttpFailure } from '../utils/httpFailureC
 import { adjust } from '../utils/safe-math';
 import { signHttpCapture } from '../utils/signHttpCapture';
 import { getTickIntervalMultiplier } from '../utils/tickIntervalOverride';
-import { chaserOrderUpdates } from '../webworker/postProcessors/ChaserOrderEnrichmentPostprocessor';
+import { workerErrorProtectionTags } from '../utils/workerErrorProtectionTags';
 import { claimWriteTiming, emitWriteTiming, TIMED_WRITE_METHODS } from '../writeTiming';
 import { BaseWebSocket } from './base.ws';
 import {
@@ -234,7 +236,7 @@ export type BaseCapabilityMethod =
   | 'fetchPositions'
   | 'start'
   | 'fetchOptionChain'
-  | 'fetchOptionExpiries'
+  | 'fetchOptionChains'
   | 'fetchAccountGreeks';
 
 type BrandedCapabilityFallback = {
@@ -311,19 +313,29 @@ export const CAPABILITY_METHODS = {
   incomeRange: 'fetchIncomeHistoryRange',
   closedPnl: 'fetchClosedPnl',
   optionChain: 'fetchOptionChain',
-  optionExpiries: 'fetchOptionExpiries',
+  optionChains: 'fetchOptionChains',
   accountGreeks: 'fetchAccountGreeks',
 } as const satisfies Record<string, BaseCapabilityMethod>;
 
 /** What this venue can answer. The only supported way to ask; never inspect the methods. */
 export type ExchangeCapabilities = Record<keyof typeof CAPABILITY_METHODS, boolean> & Partial<EngineCapabilities>;
 
+/**
+ * Whether the venue itself refuses or clips a reduce-only order that would open or increase a
+ * position (TEAL-486). Unknown is false: no record yet, an older engine, or an unverified venue.
+ * It describes derivative markets; for spot symbols on `hyperliquid` read each order's `reduceOnly`.
+ */
+export const enforcesReduceOnly = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
+  capabilities?.enforcesReduceOnly === true;
+
+/** Unknown and older market metadata never grants closing credit. */
+export const reduceOnlyMarket = (market: Partial<Market> | undefined): boolean => market?.reduceOnlyMarket === true;
+
 export type OrderBookFrameRejection = { stream: 'orderBook'; symbol: string; error: unknown };
 export type OHLCVFrameRejection = { stream: 'ohlcv'; symbol: string; interval: string; error: unknown };
 
 export type EngineSnapshot = {
   frame: ArrayBuffer;
-  fetchedLeverage: Record<string, FetchedLeverage>;
 };
 
 /** Methods a main-thread Rust mirror forwards whole to its worker's engine. */
@@ -353,7 +365,7 @@ export const WORKER_FORWARDED_METHODS = [
   'changePositionMode',
   'updateSymbolMetadata',
   'fetchOptionChain',
-  'fetchOptionExpiries',
+  'fetchOptionChains',
   'fetchAccountGreeks',
 ] as const;
 
@@ -389,6 +401,8 @@ export const WORKER_OPTIONAL_METHODS = [
   'refreshAccountSettings',
   // ...and, while it holds an uncertain write, for orders from a fresh read.
   'refreshAccountOrders',
+  // Account shutdown closes order admission on the engine that sends the writes.
+  'stopAcceptingNewOrders',
 ] as const;
 
 const WORKER_READ_METHODS: ReadonlySet<string> = new Set([
@@ -418,8 +432,10 @@ const WORKER_READ_METHODS: ReadonlySet<string> = new Set([
   'updateSymbolMetadata',
   'fetchOrderBook',
   'fetchOptionChain',
-  'fetchOptionExpiries',
+  'fetchOptionChains',
   'fetchAccountGreeks',
+  // Closes local order admission; it sends nothing to the venue.
+  'stopAcceptingNewOrders',
 ]);
 
 /** Worker RPCs that dispatch venue writes: an interrupted one has an unknown outcome. */
@@ -481,6 +497,8 @@ export interface Exchange {
   externalPublicDataProvider?: ExternalPublicDataProvider | InProcessPublicDataProvider;
 
   get name(): ExchangeName;
+  /** Stable page-telemetry identity when this implementation owns an SDK engine. */
+  readonly engineInstanceId?: string;
   get isOnline(): boolean;
   /** What this venue can answer. Rust venues know theirs once the engine exists. */
   get capabilities(): ExchangeCapabilities;
@@ -504,7 +522,7 @@ export interface Exchange {
   disablePublicWebsockets(): void;
   setOnlineStatus: (isOnline: boolean) => void;
 
-  store: Store;
+  store: FrameStore;
   emitter: TinyEmitter;
   options: ExchangeOptions;
   isDisposed: boolean;
@@ -532,7 +550,7 @@ export interface Exchange {
   mintClientOrderId: (opts: PlaceOrderOpts) => string | undefined;
   findOrderByClientOrderId: (symbol: string, clientOrderId: string) => Promise<ClientOrderLookup>;
   updateOrder: (opts: UpdateOrderOpts) => Promise<string[]>;
-  cancelOrders: (orders: Order[]) => Promise<void>;
+  cancelOrders: (orders: Order[], telemetry?: CancelTelemetry) => Promise<void>;
   cancelSymbolOrders: (symbol: string) => Promise<void>;
   cancelAllOrders: () => Promise<void>;
   scheduleCancel: (time?: number | null) => Promise<void>;
@@ -549,12 +567,14 @@ export interface Exchange {
   fetchIncomeHistory: (opts?: IncomeHistoryOptions) => Promise<IncomeRecord[]>;
   fetchHistoricalOrders: (opts?: OrderHistoryOptions) => Promise<HistoricalOrder[]>;
   fetchOptionChain: (query: OptionChainQuery) => Promise<OptionChainRow[]>;
-  fetchOptionExpiries: (underlying: string) => Promise<number[]>;
+  fetchOptionChains: () => Promise<OptionChainSummary[]>;
   fetchAccountGreeks: () => Promise<AccountGreeks[]>;
   fetchIncomeHistoryRange: (startTime: number, endTime: number, incomeType?: string) => Promise<IncomeRecord[]>;
   fetchPublicTrades: (symbol: string, limit?: number) => Promise<PublicTrade[]>;
   getActiveTickerSymbols: () => string[];
   setActiveTickerSymbols: (symbols: string[]) => void;
+  /** Rust engines only: one chain view's on-screen option rows; an empty list closes the view (TEAL-429). */
+  setOptionInterest?: (viewId: string, symbols: readonly string[]) => void;
   listenOHLCV: (
     o: OHLCVOptions,
     c: (c: Candle) => void,
@@ -620,12 +640,18 @@ export interface Exchange {
 export type AccountMarketOverlay = (markets: Market[]) => Market[];
 
 export class BaseExchange implements Exchange {
+  private readonly _engineInstanceId = nanoid();
+
+  get engineInstanceId(): string {
+    return this._engineInstanceId;
+  }
+
   isDemo = false;
   isSpot = false;
   initTime = Date.now();
 
   _exchangeName: ExchangeName;
-  store: Store;
+  store: FrameStore;
   options: ExchangeOptions;
   emitter: ExchangeEmitter;
 
@@ -661,7 +687,6 @@ export class BaseExchange implements Exchange {
   private _lastHttpFailure?: HttpFailureRecord;
   private remoteSignerAvailabilityCleanups = new Set<() => void>();
   private readonly unsubscribeFromStore: () => void;
-  private applyingWorkerChaserTags = false;
 
   on: TinyEmitter['on'];
   once: TinyEmitter['once'];
@@ -697,7 +722,7 @@ export class BaseExchange implements Exchange {
     return xhr;
   }
 
-  constructor(exchangeName: ExchangeName, opts: ExchangeOptions, store: Store) {
+  constructor(exchangeName: ExchangeName, opts: ExchangeOptions, store: FrameStore) {
     this._exchangeName = exchangeName;
     this.options = opts;
     this.store = store;
@@ -714,20 +739,6 @@ export class BaseExchange implements Exchange {
     };
 
     this.unsubscribeFromStore = this.store.subscribe((data) => {
-      // Frames carry native orders; chaser tags arrive independently with the
-      // worker's derived fields. Reapply on either notification order.
-      if (this.workerFrameApplier && !this.applyingWorkerChaserTags) {
-        const orders = chaserOrderUpdates(data);
-        if (orders.length) {
-          this.applyingWorkerChaserTags = true;
-          try {
-            this.store.addOrUpdateOrders(orders.map(({ order, extra }) => ({ ...order, extra })));
-          } finally {
-            this.applyingWorkerChaserTags = false;
-          }
-          return;
-        }
-      }
       this.emitter.emit('update', data);
     });
   }
@@ -910,7 +921,6 @@ export class BaseExchange implements Exchange {
     try {
       this.accountMarketOverlay = await load();
       if (this.isDisposed || this.store.markets.length === 0) return;
-      this.store.update({ markets: this.adaptExternalMarkets(this.store.markets) });
     } catch (err: any) {
       const message = err?.response?.data?.msg || err?.message;
       if (err instanceof Error) this.emitAndLogError(err, message ? `Exchange Error: ${message}` : undefined);
@@ -1066,7 +1076,6 @@ export class BaseExchange implements Exchange {
     const removed = Array.from(oldMarkets.values()).filter((m) => !newMarkets.find((n) => n.id === m.id));
 
     if (added.length > 0 || removed.length > 0) {
-      this.store.update({ markets: newMarkets });
       this.emitter.emit('markets:changed', { added, removed });
       this.log(
         `Markets refreshed: +${added.length} -${removed.length} (total: ${newMarkets.length})`,
@@ -1109,12 +1118,6 @@ export class BaseExchange implements Exchange {
         buyLeverage: leverage,
         sellLeverage: leverage,
       };
-      this.store.update({
-        fetchedLeverage: {
-          ...this.store.fetchedLeverage,
-          [symbol]: leverageObj,
-        },
-      });
       return leverageObj;
     } catch (err) {
       this.log(`Error fetching leverage for ${symbol}: ${err}`, LogSeverity.Warning);
@@ -1174,7 +1177,7 @@ export class BaseExchange implements Exchange {
     if (!rule || !(rule.isHonorableShape ?? isRegularClientOrderShape)(opts)) return undefined;
     if (!this.store.marketsBySymbol[opts.symbol] || this.wouldSplitOrder(opts)) return undefined;
     // A venue's own format carries its attribution; never trade it for a generic ID.
-    const candidates = rule.mint ? [rule.mint()] : defaultMintCandidates();
+    const candidates = rule.mint ? [rule.mint(opts)] : defaultMintCandidates();
     return candidates.find((candidate) => rule.isValid(candidate));
   };
 
@@ -1272,7 +1275,7 @@ export class BaseExchange implements Exchange {
     return [] as string[];
   };
 
-  cancelOrders = async (_orders: Order[]) => {
+  cancelOrders = async (_orders: Order[], _telemetry?: CancelTelemetry) => {
     await Promise.reject(new Error('Not implemented'));
   };
 
@@ -1433,12 +1436,9 @@ export class BaseExchange implements Exchange {
     },
   );
 
-  fetchOptionExpiries = markBaseCapabilityFallback(
-    'fetchOptionExpiries',
-    async (_underlying: string): Promise<number[]> => {
-      throw new Error(`Option expiries are not supported on ${this._exchangeName}`);
-    },
-  );
+  fetchOptionChains = markBaseCapabilityFallback('fetchOptionChains', async (): Promise<OptionChainSummary[]> => {
+    throw new Error(`Option chains are not supported on ${this._exchangeName}`);
+  });
 
   fetchAccountGreeks = markBaseCapabilityFallback('fetchAccountGreeks', async (): Promise<AccountGreeks[]> => {
     throw new Error(`Account greeks are not supported on ${this._exchangeName}`);
@@ -1723,6 +1723,7 @@ export class BaseExchange implements Exchange {
     this.off('grafana-pws');
     this.off('grafana-pws-sub');
     this.off('ws-diagnostic');
+    this.off('host-diagnostic');
 
     this.store.reset();
   }
@@ -1775,8 +1776,6 @@ export class BaseExchange implements Exchange {
     };
   }
 
-  private workerFrameApplier?: FrameApplier;
-
   /** Engine-backed venues take the record a snapshot frame carries; others have none. */
   protected adoptEngineCapabilities(_capabilities: EngineCapabilities): void {}
   private workerFrameRecoveryPending = false;
@@ -1785,10 +1784,15 @@ export class BaseExchange implements Exchange {
   private workerFrameRecoveryAttempts = 0;
   private workerFrameRecoveryAt = 0;
   private workerFrameRecoveryRevision = 0;
+  private workerFrameLatestTime = -Infinity;
   private readonly workerFrameRejectedSections = new WorkerFrameRecoveryScopes();
 
+  protected noteWorkerFrameTime(time: number): void {
+    if (Number.isFinite(time)) this.workerFrameLatestTime = Math.max(this.workerFrameLatestTime, time);
+  }
+
   fetchEngineSnapshot = async (): Promise<EngineSnapshot> => {
-    throw new Error('Engine snapshots are unavailable for this exchange');
+    throw new Error('Account snapshots aren’t available for this exchange');
   };
 
   protected observeOrderBookFrameRejections(symbol: string, observer?: (signal: OrderBookFrameRejection) => void) {
@@ -1836,18 +1840,54 @@ export class BaseExchange implements Exchange {
    * to this store and emit its books, candles and fills as the worker's
    * object messages are emitted, so subscribers cannot tell the difference.
    */
-  applyWorkerFrame(buffer: ArrayBuffer) {
-    this.applyWorkerFrameBuffer(buffer, true);
+  applyWorkerFrame(buffer: ArrayBuffer, snapshot = false): boolean {
+    return this.applyDisplayWorkerFrame(buffer, true, snapshot);
   }
 
-  private applyWorkerFrameBuffer(buffer: ArrayBuffer, recover: boolean) {
-    const applier = (this.workerFrameApplier ??= new FrameApplier(this.store));
+  /** A frame-recovery snapshot from the worker; a frame-fed mirror also hands it to its page engine. */
+  protected applyWorkerRecoverySnapshot(buffer: ArrayBuffer): boolean {
+    return this.applyDisplayWorkerFrame(buffer, false, true);
+  }
+
+  private applyDisplayWorkerFrame(buffer: ArrayBuffer, recover: boolean, snapshot: boolean): boolean {
+    const recoveringSections = this.workerFrameRejectedSections.size > 0;
+    const accepted = this.store.withOrdersReadProof(
+      () => this.applyWorkerFrameBuffer(buffer, recover, snapshot).displayAccepted,
+    );
+    if (accepted) this.settleWorkerFrameRecovery(recoveringSections);
+    return accepted;
+  }
+
+  protected settleWorkerFrameRecovery(recoveredSections = false): void {
+    if (this.workerFrameRecoveryAttempts === 0 || this.workerFrameRejectedSections.size > 0) return;
+    const needsProof = this.store.needsOrdersProofSnapshot;
+    if (needsProof && (!recoveredSections || this.workerFrameRecoveryPending)) return;
+    clearTimeout(this.workerFrameRecoveryTimer);
+    this.workerFrameRecoveryTimer = undefined;
+    this.workerFrameRecoveryAttempts = 0;
+    this.workerFrameRecoveryAt = 0;
+    if (needsProof) {
+      this.requestWorkerFrameRecovery();
+    } else {
+      this.workerFrameRecoveryQueued = false;
+      this.workerFrameRecoveryRevision++;
+    }
+  }
+
+  protected applyWorkerFrameBuffer(
+    buffer: ArrayBuffer,
+    recover: boolean,
+    snapshot: boolean,
+    display = true,
+  ): { frame?: Frame; displayAccepted: boolean } {
+    const applier = this.store;
     let frame: Frame | undefined;
+    let sourceAccepted = false;
     let needsSnapshot = false;
-    const recovering = this.workerFrameRejectedSections.size > 0;
     const notified = new Set<string>();
     const rejected = (section: 'frame' | 'books' | 'candles' | 'fills', error: unknown) => {
       needsSnapshot = true;
+      applier.invalidateOrdersReadProof();
       const signal = this.workerFrameRejectedSections.reject(
         section,
         error,
@@ -1862,23 +1902,37 @@ export class BaseExchange implements Exchange {
         this.dispatchFrameEvent(() => this.emitter.emit('workerCandleFrameRejected', signal));
     };
     try {
-      frame = new Frame(buffer);
+      const decoded = (frame = new Frame(buffer));
+      this.noteWorkerFrameTime(decoded.time);
+      const capabilities = this.validateSourceFrameMetadata(decoded);
+      if (display && capabilities) this.adoptEngineCapabilities(capabilities);
+      sourceAccepted = true;
     } catch (error) {
-      applier.invalidateMarketIdentity();
+      this.invalidateFrameMarketIdentity();
       rejected('frame', error);
       diagnosticConsole.error('Invalid engine frame', error);
     }
-    if (frame) {
+    const deliver = <T>(
+      read: () => T[],
+      event: string,
+      section: 'books' | 'candles' | 'fills',
+      accept: (rows: T[]) => void,
+    ) => {
+      let rows: T[];
+      try {
+        rows = read();
+        if (applier.hasMarketIdentity) accept(rows);
+      } catch (error) {
+        rejected(section, error);
+        diagnosticConsole.error('Engine frame section failed', error);
+        return;
+      }
+      for (const row of rows) this.dispatchFrameEvent(() => this.emitter.emit(event, row));
+    };
+    if (frame && display && sourceAccepted) {
       const decoded = frame;
       try {
-        const capabilities = decoded.capabilities();
-        if (capabilities) this.adoptEngineCapabilities(capabilities);
-      } catch (error) {
-        diagnosticConsole.error('Engine capabilities section failed', error);
-      }
-      try {
-        applier.apply(decoded);
-        if (applier.hasMarketIdentity && decoded.markets()) this.workerFrameRejectedSections.acceptMarketSnapshot();
+        applier.ingest(decoded, { snapshot });
       } catch (error) {
         if (error instanceof FrameApplyError) {
           needsSnapshot = true;
@@ -1887,23 +1941,8 @@ export class BaseExchange implements Exchange {
         }
         diagnosticConsole.error('Engine frame apply failed', error);
       }
-      const deliver = <T>(
-        read: () => T[],
-        event: string,
-        section: 'books' | 'candles' | 'fills',
-        accept: (rows: T[]) => void,
-      ) => {
-        let rows: T[];
-        try {
-          rows = read();
-          if (applier.hasMarketIdentity) accept(rows);
-        } catch (error) {
-          rejected(section, error);
-          diagnosticConsole.error('Engine frame section failed', error);
-          return;
-        }
-        for (const row of rows) this.dispatchFrameEvent(() => this.emitter.emit(event, row));
-      };
+      if (!needsSnapshot && applier.hasMarketIdentity && decoded.markets())
+        this.workerFrameRejectedSections.acceptMarketSnapshot();
       deliver(
         () => applier.books(decoded),
         'listenOrderBook',
@@ -1916,26 +1955,45 @@ export class BaseExchange implements Exchange {
         'candles',
         (rows) => this.workerFrameRejectedSections.acceptCandles(rows),
       );
+    }
+    if (frame) {
+      const decoded = frame;
       deliver(
         () => applier.fills(decoded),
         'fill',
         'fills',
         (rows) => this.workerFrameRejectedSections.acceptFills(rows.length > 0),
       );
-      if (recovering && !needsSnapshot && this.workerFrameRejectedSections.size === 0) {
-        clearTimeout(this.workerFrameRecoveryTimer);
-        this.workerFrameRecoveryTimer = undefined;
-        this.workerFrameRecoveryQueued = false;
-        this.workerFrameRecoveryAttempts = 0;
-        this.workerFrameRecoveryAt = 0;
-        this.workerFrameRecoveryRevision++;
-      }
     }
-    if (needsSnapshot && recover) this.requestWorkerFrameRecovery();
+    if (needsSnapshot) {
+      applier.invalidateOrdersReadProof();
+      if (recover) this.requestWorkerFrameRecovery();
+    }
+    return { frame: sourceAccepted ? frame : undefined, displayAccepted: display && !needsSnapshot };
+  }
+
+  protected validateSourceFrameMetadata(frame: Frame): EngineCapabilities | undefined {
+    if (!Number.isFinite(frame.time)) throw new Error('Invalid source frame time');
+    for (const kind of [SECTION.STATUS, SECTION.CAPABILITIES]) {
+      const sections = frame.of(kind);
+      sections.next();
+      if (!sections.next().done) throw new Error(`Duplicate source metadata section ${kind}`);
+    }
+    frame.status();
+    frame.accountRead();
+    return frame.capabilities();
+  }
+
+  protected invalidateFrameMarketIdentity(): void {
+    try {
+      this.store.invalidateMarketIdentity();
+    } catch (error) {
+      diagnosticConsole.error('Engine frame market invalidation subscriber failed', error);
+    }
   }
 
   private requestWorkerFrameRecovery() {
-    if (this.isDisposed || this.workerFrameRejectedSections.size === 0) return;
+    if (this.isDisposed || (this.workerFrameRejectedSections.size === 0 && !this.store.needsOrdersProofSnapshot)) return;
     if (this.workerFrameRecoveryPending) {
       this.workerFrameRecoveryQueued = true;
       return;
@@ -1952,7 +2010,7 @@ export class BaseExchange implements Exchange {
       );
       return;
     }
-    const applier = this.workerFrameApplier;
+    const applier = this.store;
     if (!applier) return;
     const ceiling = Math.min(30_000, 500 * 2 ** this.workerFrameRecoveryAttempts);
     this.workerFrameRecoveryAt = now + ceiling * (0.5 + Math.random() * 0.5);
@@ -1965,14 +2023,25 @@ export class BaseExchange implements Exchange {
         const requestSnapshot: BaseExchange['callMethodInWorker'] = this.callMethodInWorker;
         const snapshot = await requestSnapshot('fetchEngineSnapshot');
         if (!this.isDisposed && revision === this.workerFrameRecoveryRevision) {
-          this.applyWorkerFrameBuffer(snapshot.frame, false);
-          this.dispatchFrameEvent(() => applier.applyLeverageSnapshot(snapshot.fetchedLeverage));
+          const time = snapshot.frame.byteLength >= 16 ? new DataView(snapshot.frame).getFloat64(8, true) : NaN;
+          if (time < this.workerFrameLatestTime) {
+            // Unrepaired sections still need a snapshot; keep both consumers and retry.
+            this.workerFrameRecoveryQueued = true;
+            return;
+          }
+          // Rule 5 / #3640 review: recovery establishes a new snapshot sequence domain.
+          this.applyWorkerRecoverySnapshot(snapshot.frame);
         }
       })
-      .catch((error) => diagnosticConsole.error('Engine frame recovery failed', error))
+      .catch((error) => {
+        if (!this.isDisposed) diagnosticConsole.error('Engine frame recovery failed', error);
+      })
       .finally(() => {
         this.workerFrameRecoveryPending = false;
-        if (this.workerFrameRecoveryQueued) {
+        if (
+          this.workerFrameRecoveryQueued ||
+          (revision === this.workerFrameRecoveryRevision && applier.needsOrdersProofSnapshot)
+        ) {
           this.workerFrameRecoveryQueued = false;
           this.requestWorkerFrameRecovery();
         }
@@ -2012,19 +2081,6 @@ export class BaseExchange implements Exchange {
 
   fetchAndSetOrders = async (symbols?: string[]): Promise<Order[]> => {
     const orders = await this.fetchOrders(symbols);
-
-    // if we pass symbols assume its not a full update...
-    if (symbols) {
-      for (const symbol of symbols) {
-        const symbolOrders = orders.filter((o) => o.symbol === symbol);
-        this.store.setOrdersForSymbol(symbol, symbolOrders);
-      }
-    } else {
-      this.store.update({
-        orders,
-        loaded: { ...this.store.loaded, orders: true },
-      });
-    }
 
     return orders;
   };
@@ -2121,7 +2177,14 @@ export class BaseExchange implements Exchange {
       };
       this.emitter.on('callMethod:done', handleDone);
       try {
-        this.emitter.dispatch('callMethod', { method, args, requestId, ...(timing ? { timing: timing.marks } : {}) });
+        // Cancel telemetry belongs to the page request, never the worker's command.
+        const workerArgs = method === 'cancelOrders' ? args.slice(0, 1) : args;
+        this.emitter.dispatch('callMethod', {
+          method,
+          args: workerArgs,
+          requestId,
+          ...(timing ? { timing: timing.marks } : {}),
+        });
       } catch (error) {
         clearTimeout(timeout);
         this.pendingWorkerCalls.delete(abandon);
@@ -2137,8 +2200,8 @@ export class BaseExchange implements Exchange {
     ..._args: Parameters<this[M]>
   ) => {};
 
-  removeOrders = (orders: Pick<Order, 'id'>[]) => {
-    this.store.removeOrders(orders);
+  removeOrders = (_orders: Pick<Order, 'id'>[]) => {
+    throw new Error('Order state is owned by native frames');
   };
 
   // called on ws reconnect before resubscribing, refetch any private data snapshots needed
@@ -2150,7 +2213,7 @@ export class BaseExchange implements Exchange {
     // re-open resync (BaseWebSocket.trackConnected) with tries=10. Without these checks a disposed
     // account (browser gone / remote signer dead) would keep retrying
     // fetchOrders() — each retry signs a REST request that throws
-    // "Remote signer unavailable", flooding logs/CPU forever. See
+    // "Signing isn’t available for this account", flooding logs/CPU forever. See
     // base.ws.ts send()/dispose() guards for the matching reconnect side.
     if (this.isDisposed) return;
 
@@ -2160,10 +2223,6 @@ export class BaseExchange implements Exchange {
       try {
         const orders = await this.fetchOrders();
         if (this.isDisposed) return;
-        this.store.update({
-          orders,
-          loaded: { ...this.store.loaded, orders: true },
-        });
         return;
       } catch (e: any) {
         if (this.isDisposed) return;
@@ -2204,7 +2263,6 @@ export class BaseExchange implements Exchange {
       if (this.isDisposed) return [];
 
       delete this._fetchPositionForSymbolPromise[symbol];
-      this.store.addOrUpdatePositions(foundPositions);
     }
     return foundPositions;
   };
@@ -2272,8 +2330,13 @@ export class BaseExchange implements Exchange {
     const structuredExtraData =
       extraData && typeof extraData === 'object' && !Array.isArray(extraData) ? extraData : {};
     const suppressConsoleLog = structuredExtraData.suppressConsoleLog === true;
+    // Set only by a caller that knows the failure was a read; see `isTransportFailure`.
+    // Still reported: its `transient_read_op` tag lets the host sink decide on demotion.
+    const transientRead = structuredExtraData.transientRead === true;
 
-    if (!suppressConsoleLog) {
+    if (!suppressConsoleLog && transientRead) {
+      diagnosticConsole.warn('exchange read failed', err);
+    } else if (!suppressConsoleLog) {
       diagnosticConsole.error('exchange error', err);
       diagnosticConsole.trace();
     }
@@ -2288,6 +2351,7 @@ export class BaseExchange implements Exchange {
       ...(structuredExtraData.engineEvent?.code === 'startup.incomplete'
         ? startupDiagnosticTags(structuredExtraData.engineEvent)
         : {}),
+      ...workerErrorProtectionTags(err),
     };
     const sentryExtra =
       structuredExtraData.sentryExtra && typeof structuredExtraData.sentryExtra === 'object'
@@ -2299,6 +2363,8 @@ export class BaseExchange implements Exchange {
           key !== 'sentryTags' &&
           key !== 'sentryExtra' &&
           key !== 'suppressConsoleLog' &&
+          key !== 'transientRead' &&
+          key !== 'cancelRequestId' &&
           key !== 'engineEvent' &&
           key !== 'classified',
       ),
@@ -2420,7 +2486,15 @@ export class BaseExchange implements Exchange {
     } else {
       // In main thread: report directly for a better stack trace (to the host's sink).
       if (errorObject) {
+        const commandId = (errorObject as { commandId?: unknown }).commandId;
         reportException(errorObject, {
+          engine: {
+            instanceId: this.engineInstanceId,
+            ...(typeof structuredExtraData.cancelRequestId === 'string'
+              ? { requestId: structuredExtraData.cancelRequestId }
+              : {}),
+            ...(typeof commandId === 'number' && Number.isSafeInteger(commandId) && commandId > 0 ? { commandId } : {}),
+          },
           tags: {
             exchange: this.name,
             module: 'Exchange',
@@ -2627,9 +2701,7 @@ export class BaseExchange implements Exchange {
    * true via the no-source branch below, so stale public data could not go red.
    */
   private syncSocketHealthToStoreInternal = () => {
-    this.store.updateSocketHealth(
-      summarizeSocketHealth(this.getPublicSockets(), this.getPrivateSockets(), this.externalPublicDataProvider),
-    );
+    // Native frames publish socket health.
   };
 
   public fetchLastLogsFromWebsockets = (): string[] => {

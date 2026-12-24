@@ -1,7 +1,8 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Variant order semantics from the V5 create/cancel specifications and the
 //! documented Hyro simulator identity/reconciliation contract.
 mod support;
-use safe_cex_engine::model::{BybitBbo, OrderSide, OrderType, PlaceOrderOpts};
+use safe_cex_engine::model::{AttachedStopScope, BybitBbo, OrderSide, OrderType, PlaceOrderOpts};
 use safe_cex_engine::{Command, Event, HttpRequest, Query};
 use safe_cex_venue_bybit::{Endpoints, Variant};
 use support::Harness;
@@ -163,6 +164,7 @@ fn order(symbol: &str, amount: f64) -> PlaceOrderOpts {
         max_slippage_pct: None,
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
+        attached_stop_scope: None,
     }
 }
 fn place(h: &mut Harness, command: u32, orders: Vec<PlaceOrderOpts>) {
@@ -173,8 +175,9 @@ fn body(request: &HttpRequest) -> &str {
 }
 
 #[test]
-fn second_review_perp_remainder_keeps_ts_protection() {
-    // reference/bybit/bybit.exchange.ts:2723-2731 restores the original request on the remainder.
+fn perp_split_protects_every_lot_with_partial_legs() {
+    // TEAL-478: a Partial leg covers only its own lot, so every lot carries one, not only the
+    // first and the remainder (reference/bybit/bybit.exchange.ts:2723-2731, whose legs were Full).
     // KNOWN-ISSUE: legacy TS under-allocates (sum 25 of requested 26); kept for exact TS parity per Sam's decision
     for (amount, expected, sum) in [
         (26., &["4", "4", "4", "4", "4", "4", "1"][..], 25.),
@@ -208,20 +211,118 @@ fn second_review_perp_remainder_keeps_ts_protection() {
             sum
         );
         for (index, row) in rows.iter().enumerate() {
-            let protected = index == 0 || (amount == 26. && index == rows.len() - 1);
             for (key, value) in [
                 ("stopLoss", "90"),
                 ("takeProfit", "110"),
                 ("slTriggerBy", "MarkPrice"),
                 ("tpTriggerBy", "LastPrice"),
+                ("tpslMode", "Partial"),
+                ("slOrderType", "Market"),
+                ("tpOrderType", "Market"),
             ] {
                 assert_eq!(
                     row.get(key).and_then(|v| v.as_str()),
-                    protected.then_some(value),
+                    Some(value),
                     "amount={amount}, row={index}, key={key}"
                 );
             }
         }
+    }
+}
+
+/// The legs each sent row carries, by key, for a split or single create.
+fn sent_rows(h: &mut Harness, path: &str) -> Vec<serde_json::Value> {
+    let request = h.take(path);
+    let sent: serde_json::Value = serde_json::from_str(body(&request)).unwrap();
+    match sent.get("request") {
+        Some(rows) => rows.as_array().unwrap().clone(),
+        None => vec![sent],
+    }
+}
+
+#[test]
+fn position_scoped_attached_stop_is_sent_full_on_one_lot() {
+    // TEAL-644: an Auto SL entry asks for the whole-position stop, so its legs go without
+    // tpslMode (Bybit applies them Full and the fill replaces the position's stop), and a split
+    // brackets only the first lot and the remainder, as before TEAL-478.
+    for variant in [Variant::Linear, Variant::Inverse] {
+        let symbol = if variant.is_inverse() {
+            "BTCUSD"
+        } else {
+            "BTCUSDT"
+        };
+        let mut h = ready(variant);
+        let mut opts = order(symbol, 1.);
+        opts.stop_loss = Some(90.);
+        opts.take_profit = Some(110.);
+        opts.attached_stop_scope = Some(AttachedStopScope::Position);
+        place(&mut h, 911, vec![opts]);
+        resolve_mode(&mut h, symbol);
+        let rows = sent_rows(&mut h, "/v5/order/create");
+        assert_eq!(rows.len(), 1, "{variant:?}");
+        let row = &rows[0];
+        assert_eq!(row["stopLoss"], "90", "{variant:?}");
+        assert_eq!(row["takeProfit"], "110", "{variant:?}");
+        for key in ["tpslMode", "slOrderType", "tpOrderType"] {
+            assert!(row.get(key).is_none(), "{variant:?}: {key} in {row}");
+        }
+    }
+
+    let mut h = ready(Variant::Linear);
+    let mut markets = h.engine.store().markets().to_vec();
+    let market = markets.iter_mut().find(|m| m.symbol == "BTCUSDT").unwrap();
+    market.precision.amount = 1.;
+    market.limits.amount.max = 5.;
+    market.limits.amount.min = 1.;
+    h.engine.store_mut().set_markets(markets);
+    let mut opts = order("BTCUSDT", 26.);
+    opts.stop_loss = Some(90.);
+    opts.attached_stop_scope = Some(AttachedStopScope::Position);
+    place(&mut h, 912, vec![opts]);
+    resolve_mode(&mut h, "BTCUSDT");
+    let rows = sent_rows(&mut h, "/v5/order/create-batch");
+    let bracketed: Vec<_> = rows
+        .iter()
+        .map(|row| row.get("stopLoss").and_then(|v| v.as_str()))
+        .collect();
+    let mut expected = vec![None; rows.len()];
+    expected[0] = Some("90");
+    *expected.last_mut().unwrap() = Some("90");
+    assert_eq!(bracketed, expected);
+    assert!(rows.iter().all(|row| row.get("tpslMode").is_none()));
+}
+
+#[test]
+fn order_scoped_or_unscoped_attached_stop_stays_partial() {
+    for scope in [None, Some(AttachedStopScope::Order)] {
+        let mut h = ready(Variant::Linear);
+        let mut opts = order("BTCUSDT", 1.);
+        opts.stop_loss = Some(90.);
+        opts.attached_stop_scope = scope;
+        place(&mut h, 913, vec![opts]);
+        resolve_mode(&mut h, "BTCUSDT");
+        let rows = sent_rows(&mut h, "/v5/order/create");
+        assert_eq!(rows[0]["tpslMode"], "Partial", "{scope:?}");
+        assert_eq!(rows[0]["slOrderType"], "Market", "{scope:?}");
+    }
+}
+
+#[test]
+fn hyro_attached_stop_ignores_the_requested_scope() {
+    // Hyro ignores tpslMode and always applies the attached stop Full (TEAL-478).
+    for scope in [
+        None,
+        Some(AttachedStopScope::Position),
+        Some(AttachedStopScope::Order),
+    ] {
+        let mut h = ready(Variant::Hyrotrader);
+        let mut opts = order("BTCUSDT", 1.);
+        opts.stop_loss = Some(90.);
+        opts.attached_stop_scope = scope;
+        place(&mut h, 914, vec![opts]);
+        let rows = sent_rows(&mut h, "/v5/order/create");
+        assert_eq!(rows[0]["stopLoss"], "90", "{scope:?}");
+        assert!(rows[0].get("tpslMode").is_none(), "{scope:?}");
     }
 }
 
@@ -1585,6 +1686,28 @@ fn cancel_all_omitting_a_stop_the_venue_already_removed_succeeds_after_the_read(
     assert!(!h.notices.iter().any(|n| matches!(n, safe_cex_engine::Notice::Event(event) if event.code == "order.outcome_unknown")));
 }
 
+/// Another market's order drops only that market from the list: this cancel is still answered.
+#[test]
+fn cancel_all_is_confirmed_by_a_read_refused_for_another_market() {
+    let mut h = cancel_all_omitting_a_stop(94);
+    h.message(
+        "/v5/private",
+        r#"{"topic":"order","data":[{"category":"linear","symbol":"ETHUSDT","orderId":"other","orderStatus":"New","orderType":"Limit","side":"Buy","price":"99","qty":"1","cumExecQty":"0","leavesQty":"1"}]}"#,
+    );
+    assert!(
+        h.engine.store().order("other").is_some(),
+        "the other market is listed"
+    );
+    h.respond("settleCoin=USDT&limit=50", 200, EMPTY);
+    h.respond("settleCoin=USDC&limit=50", 200, EMPTY);
+    h.advance(0.0);
+    assert_eq!(h.result(94), Some(&Ok("[]".into())));
+    assert!(
+        h.engine.store().order("other").is_some(),
+        "its market was refused"
+    );
+}
+
 #[test]
 fn cancel_all_omitting_a_stop_the_venue_still_lists_names_it() {
     let mut h = cancel_all_omitting_a_stop(97);
@@ -1639,9 +1762,9 @@ fn cancel_all_failed_read_retains_unknown_scope_and_warning() {
     let error = applied_failure(&h, 998);
     assert_eq!(error.outcome, Some(Outcome::Unknown));
     assert!(
-        error
-            .message
-            .contains("The outcome is unknown. Check Open Orders")
+        error.message.contains(
+            "We couldn’t confirm this change. Check your open orders before trying again."
+        )
     );
     let rows = error.elements.as_ref().expect("cancel-all scope journal");
     assert_eq!(rows.len(), 1);
@@ -1763,6 +1886,10 @@ fn hyro_trailing_stop_noop_succeeds_and_definitive_rejection_allows_retry() {
         r#"{"retCode":110001,"retMsg":"position not exists"}"#,
     );
     assert!(h.result(2).unwrap().is_err());
+    // 110001 names a missing position here, not an order already gone (ENQ).
+    assert!(h.notices.iter().any(|notice| matches!(notice,
+        safe_cex_engine::Notice::CommandFailed { command: 2, error } if error.cause_code.is_none()
+    )));
     place(&mut h, 3, vec![opts]);
     h.await_request("/v5/position/trading-stop");
     assert!(h.has_request("/v5/position/trading-stop"));
@@ -1770,6 +1897,26 @@ fn hyro_trailing_stop_noop_succeeds_and_definitive_rejection_allows_retry() {
         h.progress.is_empty(),
         "locally allocated links are not transmitted by position-stop writes"
     );
+}
+
+/// Answers the order census an amend ack asks for, once its replica delay has passed:
+/// `row` under USDT, nothing else.
+fn answer_order_census(h: &mut Harness, row: &str) {
+    h.advance(250.0);
+    while h.has_request("/v5/order/realtime?category=linear&settleCoin=USDT") {
+        h.respond(
+            "/v5/order/realtime?category=linear&settleCoin=USDT",
+            200,
+            &format!(r#"{{"retCode":0,"result":{{"list":[{row}],"nextPageCursor":""}}}}"#),
+        );
+    }
+    while h.has_request("/v5/order/realtime?category=linear&settleCoin=USDC") {
+        h.respond(
+            "/v5/order/realtime?category=linear&settleCoin=USDC",
+            200,
+            r#"{"retCode":0,"result":{"list":[],"nextPageCursor":""}}"#,
+        );
+    }
 }
 
 #[test]
@@ -1789,6 +1936,12 @@ fn demo_limit_ack_and_amend_publish_without_private_events_but_markets_do_not() 
         "/v5/order/amend",
         200,
         r#"{"retCode":0,"result":{"orderId":"local"}}"#,
+    );
+    // The amend ack is only "accepted" (TEAL-226): the census it asks for moves the row.
+    assert_eq!(h.engine.store().order("local").unwrap().price, 100.0);
+    answer_order_census(
+        &mut h,
+        r#"{"category":"linear","symbol":"BTCUSDT","orderId":"local","orderStatus":"New","orderType":"Limit","side":"Buy","price":"101","qty":"2","cumExecQty":"0","leavesQty":"2"}"#,
     );
     let row = h.engine.store().order("local").unwrap();
     assert_eq!((row.price, row.amount, row.remaining), (101.0, 2.0, 2.0));
@@ -3602,11 +3755,32 @@ fn managed_single_target_only_requests_accept_the_existing_returned_client_ident
         );
         assert!(h.result(110).unwrap().is_ok(), "{mode}");
         assert!(!h.unknown.contains(&110));
-        let order = h.engine.store().order(target).unwrap();
         if mode == "cancel" {
+            let order = h.engine.store().order(target).unwrap();
             assert_eq!(order.status, safe_cex_engine::model::OrderStatus::Canceled);
         } else {
-            assert_eq!(order.price, 110.);
+            // The amend ack moves nothing (TEAL-226); the census it asks for does.
+            assert_ne!(
+                h.engine.store().order(target).unwrap().price,
+                110.,
+                "{mode}"
+            );
+            let field = if mode == "attached" {
+                r#""price":"100","stopLoss":"110""#
+            } else {
+                r#""price":"110""#
+            };
+            answer_order_census(
+                &mut h,
+                &format!(
+                    r#"{{"category":"linear","symbol":"BTCUSDT","orderId":"parent","orderStatus":"New","orderType":"Limit","side":"Buy",{field},"qty":"1","leavesQty":"1"}}"#
+                ),
+            );
+            assert_eq!(
+                h.engine.store().order(target).unwrap().price,
+                110.,
+                "{mode}"
+            );
         }
     }
 }
@@ -4238,7 +4412,7 @@ fn hyro_lost_ack_reports_to_each_observer_before_its_terminal() {
         error: "lost",
     });
     let expected = format!(
-        "The outcome is unknown. Check Open Orders. HyroTrader order outcome is unknown (orderLinkId {id}). Reconcile before placing a replacement: lost"
+        "HyroTrader didn’t confirm order {id}: lost. Check your open orders before placing a replacement."
     );
     for command in [91, 92] {
         let notices: Vec<_> = h
@@ -4293,19 +4467,24 @@ fn hyro_recv_window_refusal_resend_uses_bybit_clock() {
     );
 }
 
-/// An order the store has lost is still cancelled, by the id and symbol given.
+fn cancel_named(h: &mut Harness, command: u32, id: &str, symbol: &str, own_orders: bool) {
+    h.command(Command::CancelOrdersWithSymbols {
+        command,
+        orders: vec![safe_cex_engine::model::CancelOrderRef {
+            id: id.into(),
+            symbol: symbol.into(),
+        }],
+        own_orders,
+    });
+}
+
+/// An algo's own order the store has lost is still cancelled, by the id and symbol given.
 #[test]
 fn cancel_orders_with_symbols_cancels_an_order_the_store_has_lost() {
     for variant in [Variant::Linear, Variant::Hyrotrader] {
         let mut h = ready(variant);
         h.requests.clear();
-        h.command(Command::CancelOrdersWithSymbols {
-            command: 130,
-            orders: vec![safe_cex_engine::model::CancelOrderRef {
-                id: "any".into(),
-                symbol: "BTCUSDT".into(),
-            }],
-        });
+        cancel_named(&mut h, 130, "any", "BTCUSDT", true);
         assert!(
             h.requests.iter().any(|r| r.url.contains("/v5/order/cancel")
                 && r.body
@@ -4314,6 +4493,56 @@ fn cancel_orders_with_symbols_cancels_an_order_the_store_has_lost() {
             "{variant:?}: {:?}",
             h.paths()
         );
+    }
+}
+
+/// Only an algo naming its own order proves the symbol (TEAL-25). Any other caller
+/// could name the wrong one, and 110001 there would read as cancelled while the order
+/// rests on its real symbol, so a rowless id is refused before sending. HyroTrader
+/// shares the plan.
+#[test]
+fn a_rowless_id_another_caller_names_is_refused_unsent() {
+    for variant in [Variant::Linear, Variant::Hyrotrader] {
+        let mut h = ready(variant);
+        h.requests.clear();
+        cancel_named(&mut h, 131, "stranger", "BTCUSDT", false);
+        assert!(!h.has_request("/v5/order/cancel"), "{variant:?}");
+        let refusal = h.result(131).unwrap().as_ref().unwrap_err();
+        let wording = if h.engine.store().loaded().orders {
+            "Order stranger isn’t among your open orders"
+        } else {
+            "Open orders are still loading, so order stranger wasn’t cancelled"
+        };
+        assert!(refusal.contains(wording), "{refusal}");
+        assert_eq!(
+            outcome(&h, 131),
+            Some(safe_cex_engine::Outcome::NotSent),
+            "{variant:?}"
+        );
+    }
+}
+
+/// A listed row's own symbol routes its cancel, whoever names it.
+#[test]
+fn a_named_cancel_of_a_listed_row_goes_by_that_row() {
+    let row = r#"{"category":"linear","symbol":"BTCUSDT","orderId":"live","orderStatus":"New","orderType":"Limit","side":"Buy","price":"100","qty":"1","cumExecQty":"0","leavesQty":"1"}"#;
+    for variant in [Variant::Linear, Variant::Hyrotrader] {
+        for own_orders in [true, false] {
+            let mut h = ready(variant);
+            h.message(
+                "/v5/private",
+                &format!(r#"{{"topic":"order","data":[{row}]}}"#),
+            );
+            assert!(h.engine.store().order("live").is_some(), "{variant:?}");
+            h.requests.clear();
+            cancel_named(&mut h, 132, "live", "ETHUSDT", own_orders);
+            let cancel = h.take("/v5/order/cancel");
+            let body = cancel.body.as_deref().unwrap_or_default();
+            assert!(
+                body.contains("live") && body.contains("BTCUSDT") && !body.contains("ETHUSDT"),
+                "{variant:?} {own_orders}: {body}"
+            );
+        }
     }
 }
 
@@ -4566,7 +4795,7 @@ fn a_position_stop_quantity_rounding_to_zero_is_refused() {
             .unwrap()
             .as_ref()
             .unwrap_err()
-            .contains("below the BTCUSDT size step"),
+            .contains("below Bybit's smallest order step of 0.001 BTC"),
         "{:?}",
         h.result(1)
     );
@@ -4777,7 +5006,10 @@ fn cancel_unknown_pair() -> Harness {
 fn applied_cancel_unknown_has_actionable_guidance_and_native_diagnostics() {
     let h = cancel_unknown_pair();
     let error = spot_parity_error(&h, 120);
-    assert_eq!(error.message, "The outcome is unknown. Check Open Orders");
+    assert_eq!(
+        error.message,
+        "We couldn’t confirm this change. Check your open orders before trying again."
+    );
     assert_eq!(error.venue_code.as_deref(), Some("10016"));
     assert_eq!(
         error.venue_message.as_deref(),
@@ -4807,7 +5039,7 @@ fn applied_cancel_unknown_emits_one_bounded_outcome_event() {
     assert_eq!(events[0].level, safe_cex_engine::Level::Warn);
     assert_eq!(
         events[0].message,
-        "The outcome is unknown. Check Open Orders"
+        "We couldn’t confirm this change. Check your open orders before trying again."
     );
     assert_eq!(
         events[0].fields,
@@ -5062,9 +5294,9 @@ fn cancel_journal_terminal_case(failure: &str) {
         let error = spot_parity_error(&h, 124);
         assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Timeout));
         assert_eq!(
-            error
-                .message
-                .starts_with("The outcome is unknown. Check Open Orders"),
+            error.message.starts_with(
+                "We couldn’t confirm this change. Check your open orders before trying again."
+            ),
             failure == "timeout",
             "whole-Plan expiry must own the seal; call timeout remains venue-presented"
         );
@@ -5395,7 +5627,7 @@ fn an_unknown_inverse_placement_reconciles_on_the_inverse_category_and_releases(
     place(&mut h, 2, vec![order("BTCUSD", 10.0)]);
     assert!(
         h.result(2)
-            .is_some_and(|r| r.as_ref().is_err_and(|e| e.contains("uncertain"))),
+            .is_some_and(|r| r.as_ref().is_err_and(|e| e.contains("confirm"))),
         "{:?}",
         h.result(2)
     );
@@ -7470,7 +7702,7 @@ fn spot_ts_parity_definite_lot_refusal_finishes_order_then_stops_batch() {
 #[test]
 fn spot_ts_parity_unknown_stops_lots_and_batch_with_canonical_evidence() {
     // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at reference/bybit/bybitspot.exchange.ts:844-856.
-    const ENGINE_UNKNOWN_TEXT: &str = "The outcome is unknown. Check Open Orders";
+    const ENGINE_UNKNOWN_TEXT: &str = "The exchange reply didn’t confirm this change. Check your open orders before trying again.";
     for status in [Some(200), Some(503), None] {
         let mut h = spot_split_plan_market("0.01", "1190");
         place(
@@ -7504,7 +7736,16 @@ fn spot_ts_parity_unknown_stops_lots_and_batch_with_canonical_evidence() {
         );
         let error = spot_parity_error(&h, 195);
         assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
-        assert!(error.message.contains(ENGINE_UNKNOWN_TEXT), "{error:?}");
+        assert!(
+            error
+                .message
+                .contains(if status.is_some_and(|status| status >= 500) {
+                    ENGINE_UNKNOWN_TEXT
+                } else {
+                    support::ENGINE_UNKNOWN_TEXT
+                }),
+            "{error:?}"
+        );
         assert_eq!(error.partial.as_ref().unwrap().order_ids, ["placed-prefix"]);
         assert!(h.unknown.contains(&195));
     }
@@ -7784,9 +8025,9 @@ fn write_pacing_prevents_a_spot_burst_and_keeps_rate_limit_unknown() {
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
     assert_eq!(error.venue_code.as_deref(), Some("10018"));
     assert!(
-        error
-            .message
-            .contains("The outcome is unknown. Check Open Orders")
+        error.message.contains(
+            "We couldn’t confirm this change. Check your open orders before trying again."
+        )
     );
     h.advance(2000.0);
     assert!(
@@ -7830,6 +8071,50 @@ fn write_pacing_is_shared_by_concurrent_scaled_commands() {
 #[test]
 fn local_demo_write_pacing_is_shared_by_concurrent_scaled_commands() {
     assert_write_pacing_is_shared_by_concurrent_scaled_commands(Variant::Demo);
+}
+
+// AGT-124: Bybit charges a batch by its order count, so a one-order batch costs
+// one tenth of the ten-order floor; the shared 200ms single-write floor remains.
+#[test]
+fn single_order_batches_pace_at_the_single_write_floor() {
+    let mut h = ready(Variant::Linear);
+    for (command, symbol) in [(7100, "BTCUSDT"), (7101, "ETHUSDT")] {
+        place(&mut h, command, vec![order(symbol, 0.1)]);
+    }
+    resolve_mode(&mut h, "BTCUSDT");
+    resolve_mode(&mut h, "ETHUSDT");
+    let first = h.take("/v5/order/create-batch");
+    let payload: serde_json::Value = serde_json::from_str(body(&first)).unwrap();
+    assert_eq!(payload["request"].as_array().unwrap().len(), 1);
+    assert!(!h.has_request("/v5/order/create-batch"));
+    h.advance(199.0);
+    assert!(!h.has_request("/v5/order/create-batch"));
+    h.advance(1.0);
+    assert!(h.has_request("/v5/order/create-batch"));
+    let second = h.take("/v5/order/create-batch");
+    let payload: serde_json::Value = serde_json::from_str(body(&second)).unwrap();
+    assert_eq!(payload["request"][0]["symbol"], "ETHUSDT");
+}
+
+// A full batch still owns the whole ten-order budget against any later batch.
+#[test]
+fn a_full_batch_still_holds_a_later_single_order_batch_for_its_floor() {
+    let mut h = ready(Variant::Linear);
+    place(&mut h, 7200, vec![order("BTCUSDT", 0.1); 10]);
+    place(&mut h, 7201, vec![order("ETHUSDT", 0.1)]);
+    resolve_mode(&mut h, "BTCUSDT");
+    resolve_mode(&mut h, "ETHUSDT");
+    let first = h.take("/v5/order/create-batch");
+    let payload: serde_json::Value = serde_json::from_str(body(&first)).unwrap();
+    assert_eq!(payload["request"].as_array().unwrap().len(), 10);
+    h.advance(1199.0);
+    assert!(!h.has_request("/v5/order/create-batch"));
+    h.advance(1.0);
+    assert!(h.has_request("/v5/order/create-batch"));
+    let second = h.take("/v5/order/create-batch");
+    let payload: serde_json::Value = serde_json::from_str(body(&second)).unwrap();
+    assert_eq!(payload["request"].as_array().unwrap().len(), 1);
+    assert_eq!(payload["request"][0]["symbol"], "ETHUSDT");
 }
 
 // Exact native 10006 proves non-placement; transport status or contradictory IDs do not.
@@ -7887,7 +8172,7 @@ fn native_uid_limit_is_rejected_after_managed_http_end_without_resend() {
         );
         assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
         assert_eq!(error.venue_code.as_deref(), Some("10006"));
-        assert!(!error.message.contains("The outcome is unknown"));
+        assert!(!error.message.contains("We couldn’t confirm this change"));
         assert_eq!(
             h.notices
                 .iter()
@@ -7988,7 +8273,7 @@ fn assert_malformed_uid_refusal_stays_unknown(payload: &str) {
             Some(safe_cex_engine::Outcome::Unknown),
             "{variant:?}/{payload}"
         );
-        assert!(error.message.contains("The outcome is unknown"));
+        assert!(error.message.contains("We couldn’t confirm this change"));
         h.advance(2000.0);
         assert!(!h.has_request("/v5/order/create"));
         assert!(!h.has_request("/v5/order/create-batch"));
@@ -8056,8 +8341,462 @@ fn native_uid_limit_batch_preserves_accepted_ids_without_unknown_or_resend() {
     assert_eq!((partial.total, partial.failed_index), (Some(2), Some(1)));
     assert!(!h.unknown.contains(&9108));
     assert_eq!(error.venue_code.as_deref(), Some("10006"));
-    assert!(!error.message.contains("The outcome is unknown"));
+    assert!(!error.message.contains("We couldn’t confirm this change"));
     assert!(h.engine.store().order("accepted").is_some());
     h.advance(2000.0);
     assert!(!h.has_request("/v5/order/create"));
+}
+
+// AGT-115, live on Bybit 2026-11-21: a trailing stop carrying legs went to trading-stop
+// with only its distance. Planning now refuses the whole batch before any write, on every
+// variant; account.rs pins the position-stop case and the create path that keeps legs.
+#[test]
+fn a_trailing_entry_with_attached_legs_is_refused_before_any_write() {
+    for (variant, symbol, venue) in [
+        (Variant::Linear, "BTCUSDT", "Bybit"),
+        (Variant::Inverse, "BTCUSD", "Bybit"),
+        (Variant::Demo, "BTCUSDT", "Bybit"),
+        (Variant::Hyrotrader, "BTCUSDT", "HyroTrader"),
+    ] {
+        for (stop_loss, take_profit) in [
+            (Some(90.0), None),
+            (None, Some(110.0)),
+            (Some(0.0), Some(110.0)),
+        ] {
+            let mut h = ready(variant);
+            let mut trailing = order(symbol, 1.0);
+            trailing.kind = OrderType::TrailingStopLoss;
+            trailing.side = OrderSide::Sell;
+            trailing.price = Some(5.0);
+            trailing.stop_loss = stop_loss;
+            trailing.take_profit = take_profit;
+            place(&mut h, 1, vec![order(symbol, 1.0), trailing]);
+            // Only the position-mode read may precede planning.
+            if h.has_request("/v5/position/list") {
+                let mode = h.take("/v5/position/list");
+                h.reply(
+                    mode.id,
+                    200,
+                    &format!(r#"{{"retCode":0,"result":{{"list":[{{"symbol":"{symbol}","positionIdx":0}}]}}}}"#),
+                );
+            }
+            assert!(
+                h.requests
+                    .iter()
+                    .all(|r| r.method == safe_cex_engine::Method::Get),
+                "{variant:?}: {:?}",
+                h.paths()
+            );
+            assert_eq!(
+                h.result(1),
+                Some(&Err(safe_cex_engine::model::stop_entry_legs_refusal(venue))),
+                "{variant:?}"
+            );
+            assert_eq!(outcome(&h, 1), Some(safe_cex_engine::Outcome::NotSent));
+        }
+    }
+}
+
+/// A lost-ack link read that matches a live stop priced at zero proves
+/// nothing: it must not be published as the recovered order (review of #3838;
+/// pins `valid_hyro_mapped` in `hyro.rs`).
+#[test]
+fn hyro_lost_ack_match_priced_at_zero_is_not_published() {
+    let mut h = ready(Variant::Hyrotrader);
+    place(&mut h, 1, vec![order("BTCUSDT", 1.0)]);
+    let create = h.take("/v5/order/create");
+    let id = link(&create);
+    h.reply(
+        create.id,
+        409,
+        r#"{"retCode":110072,"retMsg":"duplicate orderLinkId"}"#,
+    );
+    h.respond(
+        "/v5/order/realtime",
+        200,
+        &format!(
+            r#"{{"retCode":0,"result":{{"list":[{{"symbol":"BTCUSDT","orderId":"recovered","orderLinkId":"{id}","orderStatus":"Untriggered","orderType":"Market","stopOrderType":"Stop","createType":"CreateByStopOrder","side":"Buy","price":"0","triggerPrice":"0","qty":"1","cumExecQty":"0","leavesQty":"1"}}],"nextPageCursor":""}}}}"#
+        ),
+    );
+    assert!(h.engine.store().order("recovered").is_none());
+}
+
+/// Hyro's CORS preflight (live 2026-11-28) allows only Content-Type and the
+/// four X-BAPI headers, so a browser refuses any Hyro request that carries
+/// Bybit's broker `X-Referer` (TEAL-22). Public reads and signed writes omit it.
+#[test]
+fn hyro_public_reads_and_signed_writes_carry_no_broker_referer() {
+    let h = Harness::started(options(Variant::Hyrotrader));
+    let instruments = h
+        .requests
+        .iter()
+        .find(|r| r.url.contains("/v5/market/instruments-info"))
+        .expect("public instruments read");
+    assert_eq!(Harness::header(instruments, "X-Referer"), None);
+
+    let mut h = ready(Variant::Hyrotrader);
+    place(&mut h, 1, vec![order("BTCUSDT", 1.0)]);
+    let create = h.take("/v5/order/create");
+    assert!(Harness::header(&create, "X-BAPI-SIGN").is_some());
+    assert_eq!(Harness::header(&create, "X-Referer"), None);
+    assert_eq!(
+        Harness::header(&create, "Content-Type").as_deref(),
+        Some("application/json")
+    );
+}
+
+#[test]
+fn bybit_public_reads_and_signed_writes_keep_the_broker_referer() {
+    let h = Harness::started(options(Variant::Linear));
+    let instruments = h
+        .requests
+        .iter()
+        .find(|r| r.url.contains("/v5/market/instruments-info"))
+        .expect("public instruments read");
+    assert_eq!(
+        Harness::header(instruments, "X-Referer").as_deref(),
+        Some("Tealstreet")
+    );
+
+    let mut h = ready(Variant::Linear);
+    place(&mut h, 1, vec![order("BTCUSDT", 1.0)]);
+    // Bybit resolves the symbol's position mode before its first write.
+    resolve_mode(&mut h, "BTCUSDT");
+    let create = h.take("/v5/order/create");
+    assert_eq!(
+        Harness::header(&create, "X-Referer").as_deref(),
+        Some("Tealstreet")
+    );
+}
+
+fn minimum_harness() -> Harness {
+    let instruments =
+        support::INSTRUMENTS.replacen("\"minOrderQty\":\"0.001\"", "\"minOrderQty\":\"0.01\"", 1);
+    ready_listing_with_instruments(options(Variant::Linear), EMPTY, Some(instruments))
+}
+
+fn refusal(h: &Harness, command: u32) -> &str {
+    assert_eq!(outcome(h, command), Some(safe_cex_engine::Outcome::NotSent));
+    h.result(command).unwrap().as_ref().unwrap_err()
+}
+
+// A rounded size below max(qtyStep, minOrderQty) is refused by the engine before any
+// request; Bybit would answer "orderQty will be truncated to zero" (TEALSTREET-MOBILE-33).
+#[test]
+fn an_order_below_the_minimum_quantity_is_refused_before_any_request() {
+    for (kind, amount) in [
+        (OrderType::Limit, 0.005),
+        (OrderType::Market, 0.0003),
+        (OrderType::Conditional, 0.009),
+    ] {
+        let mut h = minimum_harness();
+        let mut opts = order("BTCUSDT", amount);
+        opts.kind = kind;
+        if kind == OrderType::Conditional {
+            opts.trigger_price = Some(90.0);
+        }
+        place(&mut h, 1, vec![opts]);
+        assert_eq!(
+            refusal(&h, 1),
+            format!("Order size {amount} BTC is below Bybit's minimum of 0.01 BTC."),
+            "{kind:?}"
+        );
+        assert!(
+            h.paths().iter().all(|path| !path.contains("/v5/")),
+            "{kind:?}: {:?}",
+            h.paths()
+        );
+    }
+    // At the minimum, and rounding up to it, the order is sent unchanged.
+    for amount in [0.01, 0.0095] {
+        let mut h = minimum_harness();
+        place(&mut h, 1, vec![order("BTCUSDT", amount)]);
+        resolve_mode(&mut h, "BTCUSDT");
+        let create = h.take("/v5/order/create");
+        assert!(
+            body(&create).contains("\"qty\":\"0.01\""),
+            "{amount}: {}",
+            body(&create)
+        );
+    }
+}
+
+// The engine holds a reduce-only close only to one qtyStep and leaves the minimum to
+// the venue; Bybit's own lot plan still refuses a derivative lot below minOrderQty.
+#[test]
+fn a_reduce_only_order_below_the_minimum_is_left_to_bybit_unless_it_rounds_to_zero() {
+    let mut close = order("BTCUSDT", 0.005);
+    close.reduce_only = Some(true);
+    let mut h = minimum_harness();
+    place(&mut h, 1, vec![close.clone()]);
+    resolve_mode(&mut h, "BTCUSDT");
+    assert_eq!(
+        h.result(1).unwrap().as_ref().unwrap_err(),
+        "Order split contains a lot below the market minimum"
+    );
+
+    let mut h = minimum_harness();
+    close.amount = 0.0003;
+    place(&mut h, 1, vec![close]);
+    assert_eq!(
+        refusal(&h, 1),
+        "Order size 0.0003 BTC is below Bybit's smallest order step of 0.001 BTC."
+    );
+    assert!(!h.has_request("/v5/order/create"));
+}
+
+#[test]
+fn an_amend_below_the_minimum_quantity_is_refused_before_any_request() {
+    let mut h = ready(Variant::Demo);
+    place(&mut h, 1, vec![order("BTCUSDT", 1.0)]);
+    resolve_mode(&mut h, "BTCUSDT");
+    h.respond(
+        "/v5/order/create-batch",
+        200,
+        r#"{"retCode":0,"result":{"list":[{"orderId":"local"}]},"retExtInfo":{"list":[{"code":0,"msg":"OK"}]}}"#,
+    );
+    h.command(Command::AmendOrder {
+        command: 2,
+        id: "local".into(),
+        price: Some(101.0),
+        amount: Some(0.0004),
+    });
+    assert_eq!(
+        refusal(&h, 2),
+        "Order size 0.0004 BTC is below Bybit's minimum of 0.001 BTC."
+    );
+    assert!(!h.has_request("/v5/order/amend"));
+    assert_eq!(h.engine.store().order("local").unwrap().amount, 1.0);
+}
+
+// Inverse sizes are USD contracts with qtyStep = minOrderQty = 1. TS
+// (bybitinverse.exchange.ts:1628-1650) rounded and raised a size under 0.5 to one
+// contract; the engine now refuses it, so the raise is reached only by closing rows
+// and mixed batches. A size of 0.5 or more still rounds to one contract and is sent.
+#[test]
+fn an_inverse_size_under_half_a_contract_is_refused_instead_of_raised_to_one() {
+    let mut h = ready(Variant::Inverse);
+    place(&mut h, 1, vec![order("BTCUSD", 0.4)]);
+    assert_eq!(
+        refusal(&h, 1),
+        "Order size 0.4 contracts is below Bybit's minimum of 1 contract."
+    );
+    assert!(!h.has_request("/v5/order/"), "{:?}", h.paths());
+
+    let mut close = order("BTCUSD", 0.4);
+    close.reduce_only = Some(true);
+    place(&mut h, 2, vec![close]);
+    assert_eq!(
+        refusal(&h, 2),
+        "Order size 0.4 contracts is below Bybit's smallest order step of 1 contract."
+    );
+
+    let mut h = ready(Variant::Inverse);
+    place(&mut h, 1, vec![order("BTCUSD", 0.6)]);
+    let mode = h.take("/v5/position/list");
+    h.reply(
+        mode.id,
+        200,
+        r#"{"retCode":0,"result":{"list":[{"symbol":"BTCUSD","positionIdx":0}]}}"#,
+    );
+    let sent = h.take("/v5/order/create");
+    assert!(body(&sent).contains("\"qty\":\"1\""), "{}", body(&sent));
+}
+
+/// One resting `o1` BTCUSDT limit, as an order frame carries it; `extra` is spliced in.
+fn resting_o1(price: &str, extra: &str) -> String {
+    format!(
+        r#"{{"category":"linear","symbol":"BTCUSDT","orderId":"o1","orderStatus":"New","orderType":"Limit","side":"Buy","price":"{price}","qty":"1","cumExecQty":"0","leavesQty":"1"{extra}}}"#
+    )
+}
+
+/// A ready account whose startup census listed `o1` (`extra` spliced in), so no
+/// census is in flight, with `o1` also on the stream.
+fn ready_with_o1(variant: Variant, extra: &str) -> Harness {
+    let row = resting_o1("100", extra);
+    let mut h = ready_listing(
+        options(variant),
+        &format!(r#"{{"retCode":0,"result":{{"list":[{row}],"nextPageCursor":""}}}}"#),
+    );
+    h.message(
+        "/v5/private",
+        &format!(r#"{{"topic":"order","data":[{row}]}}"#),
+    );
+    h.requests.clear();
+    h
+}
+
+fn amend_o1(h: &mut Harness, command: u32, price: f64) {
+    h.command(Command::AmendOrder {
+        command,
+        id: "o1".into(),
+        price: Some(price),
+        amount: None,
+    });
+    if h.has_request("/v5/position/list") {
+        resolve_mode(h, "BTCUSDT");
+    }
+    let request = h.take("/v5/order/amend");
+    h.reply(
+        request.id,
+        200,
+        r#"{"retCode":0,"retMsg":"OK","result":{"orderId":"o1","orderLinkId":""}}"#,
+    );
+    assert!(h.result(command).unwrap().is_ok(), "{command}");
+}
+
+const CENSUS: &str = "/v5/order/realtime?category=linear&settleCoin=USDT";
+
+/// TEAL-226: an amend ack is only "accepted". On every variant it answers the
+/// command, moves nothing, and asks for the order census (a snapshot on Hyro)
+/// once the replica lag a write can leave has passed.
+#[test]
+fn an_amend_ack_answers_the_command_but_never_moves_the_row() {
+    for variant in [Variant::Linear, Variant::Demo, Variant::Hyrotrader] {
+        let mut h = ready_with_o1(variant, "");
+        amend_o1(&mut h, 7, 101.0);
+        let price = h.engine.store().order("o1").unwrap().price;
+        assert_eq!(price, 100.0, "{variant:?}");
+        assert!(!h.has_request(CENSUS), "{variant:?}: {:?}", h.paths());
+        h.advance(250.0);
+        assert!(h.has_request(CENSUS), "{variant:?}: {:?}", h.paths());
+    }
+}
+
+#[test]
+fn the_census_an_amend_asks_for_lands_the_row_and_its_legs() {
+    let stop = |level: &str| format!(r#","stopLoss":"{level}","slTriggerBy":"MarkPrice""#);
+    let mut h = ready_with_o1(Variant::Demo, &stop("90"));
+    amend_o1(&mut h, 7, 101.0);
+    assert_eq!(h.engine.store().order("o1__stop_loss").unwrap().price, 90.0);
+    answer_order_census(&mut h, &resting_o1("101", &stop("95")));
+    assert_eq!(h.engine.store().order("o1").unwrap().price, 101.0);
+    assert_eq!(h.engine.store().order("o1__stop_loss").unwrap().price, 95.0);
+}
+
+#[test]
+fn an_amend_burst_costs_at_most_two_censuses() {
+    let mut h = ready_with_o1(Variant::Linear, "");
+    let census = |h: &Harness| h.requests.iter().filter(|r| r.url.contains(CENSUS)).count();
+    let answer = |h: &mut Harness, price: &str| {
+        let row = resting_o1(price, "");
+        h.respond(
+            CENSUS,
+            200,
+            &format!(r#"{{"retCode":0,"result":{{"list":[{row}],"nextPageCursor":""}}}}"#),
+        );
+        while h.has_request("settleCoin=USDC") {
+            h.respond(
+                "settleCoin=USDC",
+                200,
+                r#"{"retCode":0,"result":{"list":[],"nextPageCursor":""}}"#,
+            );
+        }
+    };
+    // The 200 ms write pacing spaces the acks; each pushes both censuses past it.
+    let start = h.now;
+    for (command, price) in (10..15).zip([101.0, 102.0, 103.0, 104.0, 105.0]) {
+        amend_o1(&mut h, command, price);
+        assert_eq!(census(&h), 0, "{command}: {:?}", h.paths());
+    }
+    assert!(h.now - start >= 250.0, "the burst outlasts one delay");
+    let last = h.now;
+    h.advance(250.0);
+    assert_eq!(census(&h), 1, "{:?}", h.paths());
+    answer(&mut h, "105");
+    h.advance(last + 2_000.0 - h.now - 1.0);
+    assert_eq!(census(&h), 0, "{:?}", h.paths());
+    h.advance(1.0);
+    assert_eq!(census(&h), 1, "the confirming census: {:?}", h.paths());
+    answer(&mut h, "105");
+    h.advance(10_000.0);
+    assert_eq!(census(&h), 0, "no third read: {:?}", h.paths());
+    assert_eq!(h.engine.store().order("o1").unwrap().price, 105.0);
+}
+
+#[test]
+fn the_confirming_census_removes_a_cleared_stop_a_lagging_one_still_showed() {
+    let stop = r#","stopLoss":"90","slTriggerBy":"MarkPrice""#;
+    for variant in [Variant::Linear, Variant::Demo] {
+        let mut h = ready_with_o1(variant, stop);
+        h.command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["o1__stop_loss".into()],
+        });
+        let request = h.take("/v5/order/amend");
+        h.reply(
+            request.id,
+            200,
+            r#"{"retCode":0,"retMsg":"OK","result":{"orderId":"o1","orderLinkId":""}}"#,
+        );
+        // The first census reads a replica that has not applied the clear.
+        answer_order_census(&mut h, &resting_o1("100", stop));
+        assert!(
+            h.engine.store().order("o1__stop_loss").is_some(),
+            "{variant:?}"
+        );
+        h.advance(1_750.0);
+        assert!(h.has_request(CENSUS), "{variant:?}: {:?}", h.paths());
+        answer_order_census(&mut h, &resting_o1("100", r#","stopLoss":"""#));
+        assert!(
+            h.engine.store().order("o1__stop_loss").is_none(),
+            "{variant:?}"
+        );
+    }
+}
+
+#[test]
+fn a_clearing_frame_leaves_the_leg_for_the_census() {
+    let stop = r#","stopLoss":"90","slTriggerBy":"MarkPrice""#;
+    let mut h = ready_with_o1(Variant::Linear, stop);
+    h.command(Command::CancelOrders {
+        command: 7,
+        ids: vec!["o1__stop_loss".into()],
+    });
+    let request = h.take("/v5/order/amend");
+    h.reply(
+        request.id,
+        200,
+        r#"{"retCode":0,"retMsg":"OK","result":{"orderId":"o1","orderLinkId":""}}"#,
+    );
+    // Frames only add or update rows (unchanged from master): a delayed one cannot
+    // remove a newer leg, so the census the ack asks for removes it.
+    h.message(
+        "/v5/private",
+        &format!(
+            r#"{{"topic":"order","data":[{}]}}"#,
+            resting_o1("100", r#","stopLoss":"""#)
+        ),
+    );
+    assert!(h.engine.store().order("o1__stop_loss").is_some());
+    answer_order_census(&mut h, &resting_o1("100", r#","stopLoss":"""#));
+    assert!(h.engine.store().order("o1__stop_loss").is_none());
+}
+
+/// TEAL-1015: a released cancel the host refused before its send is not sent, though its
+/// error still names the row that stopped it.
+#[test]
+fn a_released_cancel_that_never_left_the_host_is_not_sent() {
+    let mut h = ready(Variant::Linear);
+    h.message(
+        "/v5/private",
+        r#"{"topic":"order","data":[{"category":"linear","symbol":"BTCUSDT","orderId":"old","positionIdx":0,"orderType":"Market","stopOrderType":"StopLoss","tpslMode":"Full","createType":"CreateByStopLoss","side":"Sell","orderStatus":"Untriggered","price":"0","qty":"0","cumExecQty":"0","leavesQty":"0","triggerPrice":"90","triggerBy":"MarkPrice","reduceOnly":true,"closeOnTrigger":true}]}"#,
+    );
+    h.command(Command::CancelOrders {
+        command: 91,
+        ids: vec!["old".into()],
+    });
+    let cancel = h.take("/v5/order/cancel");
+    h.engine.http_not_sent(
+        h.now,
+        cancel.id,
+        safe_cex_engine::request_context::Error::Revoked,
+        safe_cex_engine::VenueError::new("refused before send"),
+    );
+    h.advance(1.);
+    assert_eq!(outcome(&h, 91), Some(safe_cex_engine::Outcome::NotSent));
+    let partial = applied_failure(&h, 91).partial.as_ref().expect("counts");
+    assert!(partial.order_ids.is_empty(), "no order is claimed");
+    assert_eq!((partial.total, partial.failed_index), (Some(1), Some(0)));
+    assert!(!h.has_request("/v5/order/cancel"), "never sent again");
 }

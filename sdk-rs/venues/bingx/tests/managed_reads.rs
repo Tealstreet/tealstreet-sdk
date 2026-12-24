@@ -49,10 +49,7 @@ fn assert_prepared_read(mut engine: Engine<Bingx>, identity_read: bool) {
     let (preparation, request) = prepares[0];
     assert_eq!(
         request.headers,
-        vec![
-            ("X-SOURCE-KEY", "Tealstreet".into()),
-            ("Content-Type", "application/json, charset=utf-8".into()),
-        ]
+        vec![("X-SOURCE-KEY", "Tealstreet".into()),]
     );
     assert!(request.signer_headers.is_empty());
     assert!(!request.url.contains("timestamp="));
@@ -384,6 +381,8 @@ fn candle_market() -> safe_cex_engine::model::Market {
         is_spot: None,
         is_perpetual: Some(true),
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     }
@@ -801,10 +800,7 @@ fn metadata_preparation(secondary: bool) {
     );
     assert_eq!(
         request.headers,
-        vec![
-            ("X-SOURCE-KEY", "Tealstreet".into()),
-            ("Content-Type", "application/json, charset=utf-8".into()),
-        ]
+        vec![("X-SOURCE-KEY", "Tealstreet".into()),]
     );
     assert!(request.signer_headers.is_empty());
     assert!(

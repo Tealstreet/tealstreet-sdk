@@ -11,7 +11,30 @@ use support::Options;
 const EMPTY: &str = r#"{"retCode":0,"retMsg":"OK","result":{"list":[],"nextPageCursor":""}}"#;
 const OPTION: &str = "BTC-25DEC26-100000-C-USDT";
 const OPTIONS: &str = r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"symbol":"BTC-25DEC26-100000-C-USDT","status":"Trading","baseCoin":"BTC","quoteCoin":"USDT","settleCoin":"USDT","optionsType":"Call","deliveryTime":"1798185600000","lotSizeFilter":{"qtyStep":"0.01","minOrderQty":"0.01","maxOrderQty":"100"},"priceFilter":{"tickSize":"5","minPrice":"5"}},{"symbol":"ETH-25DEC26-3000-P-USDT","status":"Trading","baseCoin":"ETH","quoteCoin":"USDT","settleCoin":"USDT","optionsType":"Put","deliveryTime":"1798185600000","lotSizeFilter":{"qtyStep":"0.1","minOrderQty":"0.1","maxOrderQty":"100"},"priceFilter":{"tickSize":"0.5","minPrice":"0.5"}}],"nextPageCursor":""}}"#;
-const QUOTE: &str = r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"symbol":"BTC-25DEC26-100000-C-USDT","bid1Price":"1000","ask1Price":"1010","markPrice":"1005","lastPrice":"1000","markIv":"0.5","bid1Iv":"0.49","ask1Iv":"0.51","underlyingPrice":"99000","delta":"0.4","gamma":"0.01","vega":"12","theta":"-8"}]}}"#;
+const QUOTE: &str = r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"symbol":"BTC-25DEC26-100000-C-USDT","bid1Price":"1000","bid1Size":"1.5","ask1Price":"1010","ask1Size":"2","markPrice":"1005","indexPrice":"98950","lastPrice":"1000","markIv":"0.5","bid1Iv":"0.49","ask1Iv":"0","underlyingPrice":"99000","openInterest":"12","volume24h":"3","turnover24h":"297000","change24h":"-0.05","delta":"0.4","gamma":"0.01","vega":"12","theta":"-8"}]}}"#;
+
+#[test]
+fn unified_inverse_public_pnl_uses_mark_and_preserves_coin_pnl() {
+    let mut h = ready(true);
+    h.message("/private", r#"{"topic":"position","data":[{"category":"inverse","symbol":"BTCUSD","positionIdx":0,"side":"Buy","size":"1000","avgPrice":"49000","markPrice":"50000","positionValue":"0.02","leverage":"10","unrealisedPnl":"-0.002"}]}"#);
+    let mut tickers = h.engine.store().tickers().to_vec();
+    let ticker = tickers.iter_mut().find(|t| t.symbol == "BTCUSD").unwrap();
+    ticker.mark = 60_000.0;
+    ticker.last = 90_000.0;
+    h.engine.store_mut().set_tickers(tickers);
+    let store = h.engine.store();
+    let index = store
+        .positions()
+        .iter()
+        .position(|p| p.symbol == "BTCUSD")
+        .unwrap();
+    assert_eq!(store.public_unrealized_pnl(index), Some(-120.0));
+    assert_eq!(store.public_positions()[index].unrealized_pnl, -120.0);
+    assert_eq!(
+        store.position_output_extras(index).unwrap()[1],
+        Some(-0.002)
+    );
+}
 
 #[test]
 fn after_failure_option_rejection_keeps_the_later_option() {
@@ -132,6 +155,10 @@ fn respond(h: &mut Harness, path: &str, category: &str, extra: Option<&str>, bod
 }
 
 fn ready(private: bool) -> Harness {
+    ready_with(private, OPTIONS)
+}
+
+fn ready_with(private: bool, option_catalogue: &str) -> Harness {
     let mut h = Harness::started(options(private));
     if private {
         h.respond("/v5/account/info", 200, support::ACCOUNT_INFO);
@@ -148,7 +175,7 @@ fn ready(private: bool) -> Harness {
             respond(&mut h, "fee-rate", category, None, EMPTY);
         }
     }
-    respond(&mut h, "instruments-info", "option", None, OPTIONS);
+    respond(&mut h, "instruments-info", "option", None, option_catalogue);
     respond(
         &mut h,
         "instruments-info",
@@ -163,7 +190,10 @@ fn ready(private: bool) -> Harness {
     );
     respond(&mut h, "instruments-info", "linear", None, &linear);
     assert!(h.engine.store().loaded().markets);
-    assert_eq!(h.engine.store().markets().len(), 6);
+    assert_eq!(
+        h.engine.store().markets().len(),
+        4 + option_catalogue.matches("\"optionsType\"").count()
+    );
     respond(&mut h, "tickers", "option", Some("baseCoin=ETH"), EMPTY);
     respond(
         &mut h,
@@ -220,6 +250,7 @@ fn order(symbol: &str, amount: f64) -> PlaceOrderOpts {
         max_slippage_pct: None,
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
+        attached_stop_scope: None,
     }
 }
 
@@ -247,7 +278,19 @@ fn discovery_is_atomic_across_categories_and_preserves_classification_and_option
     assert_eq!(product.kind, ProductKind::Call);
     assert_eq!(product.strike, Some(100000.0));
     assert_eq!(product.settlement_asset.as_deref(), Some("USDT"));
+    assert_eq!(product.chain.as_deref(), Some("BTCUSDT"));
+    assert_eq!(product.index.as_deref(), Some("BTCUSDT"));
+    assert_eq!(product.settlement_price, None);
     assert_eq!(store.market(OPTION).unwrap().limits.leverage.max, 1.0);
+    assert_eq!(store.market(OPTION).unwrap().is_inverse, Some(false));
+    assert!(
+        store
+            .derivative_products()
+            .unwrap()
+            .iter()
+            .filter(|row| row.kind == ProductKind::Future)
+            .all(|row| row.chain.is_none() && row.index.is_none())
+    );
     assert_eq!(store.market("BTCUSD").unwrap().is_inverse, Some(true));
     assert!(
         h.sent_on("public/option")
@@ -268,6 +311,7 @@ fn native_options_chain_expiries_greeks_and_iv_order_keep_their_wire_contract() 
         command: 51,
         query: OptionChainQuery {
             underlying: "BTC".into(),
+            chain: None,
             expiry: None,
             right: Some(OptionRight::Call),
             strike_min: Some(90000.0),
@@ -279,22 +323,46 @@ fn native_options_chain_expiries_greeks_and_iv_order_keep_their_wire_contract() 
         serde_json::from_str(h.result(51).unwrap().as_ref().unwrap()).unwrap();
     assert_eq!(chain.len(), 1);
     assert_eq!(chain[0]["market"]["option"]["right"], "call");
-    assert_eq!(chain[0]["quote"]["greeks"]["delta"], 0.4);
-    h.command(Command::FetchOptionExpiries {
-        command: 52,
-        underlying: "BTC".into(),
-    });
-    assert_eq!(h.result(52).unwrap().as_ref().unwrap(), "[1798185600000.0]");
+    assert_eq!(chain[0]["market"]["option"]["chain"], "BTCUSDT");
+    assert_eq!(chain[0]["market"]["option"]["index"], "BTCUSDT");
+    assert!(chain[0]["market"]["option"]["settlementPrice"].is_null());
+    assert_eq!(chain[0]["market"]["isInverse"], false);
+    // A chain row is a market and an ordinary ticker carrying `option`.
+    assert!(chain[0].get("quote").is_none());
+    assert_eq!(
+        chain[0]["ticker"],
+        serde_json::json!({
+            "id":"BTC-25DEC26-100000-C-USDT", "symbol":"BTC-25DEC26-100000-C-USDT",
+            "bid":1000.0, "ask":1010.0, "last":1000.0, "mark":1005.0, "index":98950.0,
+            "percentage":-5.0, "openInterest":12.0, "fundingRate":0.0, "fundingTime":0.0,
+            "volume":3.0, "quoteVolume":297000.0,
+            "option":{
+                // Bybit's "0" ask IV is no quote, never a zero volatility.
+                "markIv":0.5, "bidIv":0.49, "askIv":null, "bidSize":1.5, "askSize":2.0,
+                "underlyingPrice":99000.0, "forwardPrice":null, "minPrice":null, "maxPrice":null,
+                "greeks":{"delta":0.4, "gamma":0.01, "vega":12.0, "theta":-8.0, "rho":null,
+                    "convention":"bsQuote",
+                    "units":"Black-Scholes per 1 unit of the underlying, in the premium asset: vega per 1 vol point, theta per calendar day"}
+            }
+        })
+    );
+    h.command(Command::FetchOptionChains { command: 52 });
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(h.result(52).unwrap().as_ref().unwrap()).unwrap(),
+        serde_json::json!([
+            {"chain":"BTCUSDT","underlying":"BTC","index":"BTCUSDT","premiumAsset":"USDT","settleAsset":"USDT","expiries":[1798185600000.0]},
+            {"chain":"ETHUSDT","underlying":"ETH","index":"ETHUSDT","premiumAsset":"USDT","settleAsset":"USDT","expiries":[1798185600000.0]},
+        ])
+    );
     h.command(Command::FetchAccountGreeks { command: 53 });
     let request = h.take("/v5/asset/coin-greeks");
     assert!(Harness::header(&request, "X-BAPI-SIGN").is_some());
     h.reply(request.id, 200, r#"{"retCode":0,"result":{"list":[{"baseCoin":"BTC","totalDelta":"1","totalGamma":"2","totalVega":"3","totalTheta":"-4"}]}}"#);
-    assert!(
-        h.result(53)
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .contains("\"theta\":-4.0")
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(h.result(53).unwrap().as_ref().unwrap()).unwrap(),
+        serde_json::json!([{"underlying":"BTC", "delta":1.0, "gamma":2.0, "vega":3.0, "theta":-4.0,
+            "rho":null, "convention":"unmeasured",
+            "units":"As /v5/asset/coin-greeks reports them; scale not measured"}])
     );
     let mut opts = order(OPTION, 0.12);
     opts.price = None;
@@ -368,14 +436,14 @@ fn malformed_option_stream_greeks_preserve_proven_position_and_frame_values() {
             assert_eq!(values, [0.4, 0.01, 12.0, -8.0]);
         }
     }
-    // Empty optional values follow REST policy: absent gamma is represented as 0.
+    // An empty greek is unpublished: unknown, never zero.
     h.message(
         "/private",
         &message(&row.replace(r#""gamma":"0.01""#, r#""gamma":"""#)),
     );
     assert_eq!(
         h.engine.store().position_greeks().unwrap()[0].greeks.gamma,
-        0.0
+        None
     );
     h.message("/private", &message(row));
     assert_eq!(h.engine.store().position_greeks().unwrap(), greeks);
@@ -412,7 +480,12 @@ fn category_snapshots_and_private_rows_preserve_siblings_and_native_inverse_sizi
     assert_eq!(inverse.notional, 1000.0);
     assert!((inverse.contracts - 0.01500002).abs() < 0.000001);
     let greek = &h.engine.store().position_greeks().unwrap()[0];
-    assert_eq!(greek.greeks.delta, 0.4);
+    assert_eq!(greek.greeks.delta, Some(0.4));
+    assert_eq!(
+        greek.greeks.convention,
+        safe_cex_engine::model::GreekConvention::Unmeasured,
+        "position totals are not the measured per-unit figures"
+    );
     let opts = order("BTCUSD", 42.6);
     h.command(Command::PlaceOrders {
         command: 71,
@@ -443,6 +516,65 @@ fn product_toggles_are_disabled_on_demo_and_standalone_variants() {
             );
         }
     }
+}
+
+#[test]
+fn the_option_record_follows_the_toggle_and_refuses_triggers_before_any_write() {
+    use safe_cex_engine::model::TimeInForce;
+    use safe_cex_engine::{ErrorKind, Notice, OptionGreeksSource, OptionRfq, Outcome, Venue};
+    let mut demo = options(false);
+    demo.variant = Variant::Demo;
+    assert!(
+        Harness::started(demo)
+            .engine
+            .venue()
+            .capabilities()
+            .options
+            .is_none()
+    );
+    let mut h = ready(true);
+    let record = h.engine.venue().capabilities().options.expect("options on");
+    assert!(record.chain && record.iv_orders && record.market_orders);
+    assert_eq!(record.account_greeks, OptionGreeksSource::Venue);
+    assert!(!record.trigger_orders);
+    assert!(record.resting_reduce_only && record.native_amend);
+    assert_eq!(
+        record.time_in_force,
+        [
+            TimeInForce::GoodTillCancel,
+            TimeInForce::ImmediateOrCancel,
+            TimeInForce::FillOrKill,
+            TimeInForce::PostOnly
+        ]
+    );
+    assert_eq!(record.rfq, OptionRfq::None);
+    let trigger = PlaceOrderOpts {
+        trigger_price: Some(900.0),
+        ..order(OPTION, 1.0)
+    };
+    h.command(Command::PlaceOrders {
+        command: 91,
+        orders: vec![order("BTCUSDT", 1.0), trigger],
+    });
+    let error = h
+        .notices
+        .iter()
+        .find_map(|notice| match notice {
+            Notice::CommandFailed { command: 91, error } => Some(error),
+            _ => None,
+        })
+        .expect("refused");
+    assert_eq!(
+        error.message,
+        "Bybit options accept no trigger, stop-loss or take-profit order"
+    );
+    assert_eq!(error.kind, Some(ErrorKind::Unsupported));
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert!(
+        h.requests
+            .iter()
+            .all(|request| request.method != safe_cex_engine::Method::Post)
+    );
 }
 
 #[test]
@@ -552,6 +684,7 @@ fn malformed_option_queries_fail_instead_of_succeeding_with_partial_rows() {
         command: 102,
         query: OptionChainQuery {
             underlying: "BTC".into(),
+            chain: None,
             expiry: None,
             right: None,
             strike_min: None,
@@ -1060,7 +1193,7 @@ fn unidentified_rest_neighbor_preserves_exactly_one_fresh_option_greek_and_remov
         let greeks = h.engine.store().position_greeks().unwrap();
         assert_eq!(greeks.len(), usize::from(!close));
         if !close {
-            assert_eq!(greeks[0].greeks.delta, 0.7);
+            assert_eq!(greeks[0].greeks.delta, Some(0.7));
         }
     }
 }
@@ -1218,6 +1351,23 @@ fn option_orders_run_on_the_ordinary_plan_with_a_native_window() {
     assert!(create.body.unwrap().contains("\"category\":\"option\""));
 }
 
+/// An option PostOnly create carries `timeInForce` PostOnly, the request Bybit
+/// accepted live on mainnet (TEAL-446).
+#[test]
+fn an_option_post_only_create_sends_post_only() {
+    let mut h = ready(true);
+    let mut opts = order(OPTION, 0.01);
+    opts.time_in_force = Some(safe_cex_engine::model::TimeInForce::PostOnly);
+    opts.client_order_id = Some("option-post-only".into());
+    h.command(Command::PlaceOrders {
+        command: 83,
+        orders: vec![opts],
+    });
+    let body = h.take("/v5/order/create").body.unwrap();
+    assert!(body.contains("\"category\":\"option\""));
+    assert!(body.contains("\"timeInForce\":\"PostOnly\""));
+}
+
 /// O2 (D4): independent option creates keep the accepted one's ID when a
 /// later one is refused, as ordinary batches do.
 #[test]
@@ -1298,6 +1448,44 @@ fn an_absent_option_cancel_fences_and_reads_instead_of_cancelling_locally() {
     assert!(h.has_request("/v5/order/realtime"), "one reconcile read");
 }
 
+/// TEAL-934: a market one product's read left out stays fenced when another
+/// product's read is the last to land and releases the account's fences.
+#[test]
+fn another_products_refused_market_stays_fenced() {
+    let mut h = ready(true);
+    while h.has_request("/v5/order/realtime") {
+        h.respond("/v5/order/realtime", 200, EMPTY);
+    }
+    h.message("/private", r#"{"topic":"position","data":[{"category":"inverse","symbol":"BTCUSD","side":"Buy","size":"1000","avgPrice":"50000","unrealisedPnl":"0.01","leverage":"10","positionIdx":0}]}"#);
+    h.advance(5_000.0);
+    h.command(Command::PlaceOrders {
+        command: 87,
+        orders: vec![order("BTCUSD", 1000.0)],
+    });
+    let create = h.take("/v5/order/create-batch");
+    h.event(Event::HttpFailed {
+        request: create.id,
+        error: "connection reset",
+    });
+    h.advance(1.0);
+    h.message(
+        "/private",
+        r#"{"topic":"order","data":[{"category":"inverse","symbol":"BTCUSD","orderId":"other","side":"Buy","orderType":"Limit","orderStatus":"New","price":"50000","qty":"100","leavesQty":"100","cumExecQty":"0"}]}"#,
+    );
+    respond(&mut h, "/v5/order/realtime", "inverse", None, EMPTY);
+    while h.has_request("/v5/order/realtime") {
+        h.respond("/v5/order/realtime", 200, EMPTY);
+    }
+    h.advance(5_000.0);
+    h.command(Command::PlaceOrders {
+        command: 88,
+        orders: vec![order("BTCUSD", 1000.0)],
+    });
+    h.advance(5_000.0);
+    assert!(!h.has_request("/v5/order/create-batch"), "{:?}", h.paths());
+    assert!(failed(&h, 88).message.contains("earlier order"));
+}
+
 /// O5: an option has no leverage setting, and the refusal says so.
 #[test]
 fn option_leverage_is_refused_as_an_option_setting() {
@@ -1347,6 +1535,7 @@ fn option_queries_are_managed_command_reads() {
         command: 91,
         query: OptionChainQuery {
             underlying: "BTC".into(),
+            chain: None,
             expiry: None,
             right: None,
             strike_min: None,
@@ -1362,16 +1551,136 @@ fn option_queries_are_managed_command_reads() {
     assert!(Harness::header(&greeks, "X-BAPI-SIGN").is_some());
 }
 
-/// Q2: option expiries are answered from the catalogue only under the
+/// An underlying listed in two chains (USDT and USDC settled) needs the query to
+/// name one; the refusal precedes any request.
+#[test]
+fn an_option_chain_query_naming_no_chain_of_several_is_refused_before_sending() {
+    let usdc = r#"{"symbol":"BTC-25DEC26-100000-C","status":"Trading","baseCoin":"BTC","quoteCoin":"USDC","settleCoin":"USDC","optionsType":"Call","deliveryTime":"1798185600000","lotSizeFilter":{"qtyStep":"0.01","minOrderQty":"0.01","maxOrderQty":"100"},"priceFilter":{"tickSize":"5","minPrice":"5"}}"#;
+    let catalogue = OPTIONS.replacen(r#""list":["#, &format!(r#""list":[{usdc},"#), 1);
+    let mut h = ready_with(true, &catalogue);
+    h.command(Command::FetchOptionChains { command: 60 });
+    let chains: Vec<serde_json::Value> =
+        serde_json::from_str(h.result(60).unwrap().as_ref().unwrap()).unwrap();
+    assert_eq!(
+        chains
+            .iter()
+            .map(|c| c["chain"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["BTCUSDC", "BTCUSDT", "ETHUSDT"]
+    );
+    h.requests.clear();
+    h.command(Command::FetchOptionChain {
+        command: 61,
+        query: OptionChainQuery {
+            underlying: "BTC".into(),
+            chain: None,
+            expiry: None,
+            right: None,
+            strike_min: None,
+            strike_max: None,
+        },
+    });
+    let error = failed(&h, 61);
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::InvalidInput));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert!(
+        error.message.contains("BTCUSDC, BTCUSDT"),
+        "{}",
+        error.message
+    );
+    assert!(!h.has_request("/v5/market/tickers"), "nothing is sent");
+    h.command(Command::FetchOptionChain {
+        command: 62,
+        query: OptionChainQuery {
+            underlying: "BTC".into(),
+            chain: Some("BTCUSDC".into()),
+            expiry: None,
+            right: None,
+            strike_min: None,
+            strike_max: None,
+        },
+    });
+    let quotes = QUOTE.replace("BTC-25DEC26-100000-C-USDT", "BTC-25DEC26-100000-C");
+    respond(&mut h, "tickers", "option", Some("baseCoin=BTC"), &quotes);
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(h.result(62).unwrap().as_ref().unwrap()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["market"]["symbol"], "BTC-25DEC26-100000-C");
+    assert_eq!(rows[0]["market"]["option"]["chain"], "BTCUSDC");
+    assert_eq!(rows[0]["market"]["option"]["settleAsset"], "USDC");
+}
+
+/// An unqualified query resolves to the underlying's sole chain at admission, so a
+/// chain a refresh lists while the read is in flight cannot widen its answer.
+#[test]
+fn an_option_chain_query_keeps_its_admitted_chain_across_a_refresh() {
+    let usdc = r#"{"symbol":"BTC-25DEC26-100000-C","status":"Trading","baseCoin":"BTC","quoteCoin":"USDC","settleCoin":"USDC","optionsType":"Call","deliveryTime":"1798185600000","lotSizeFilter":{"qtyStep":"0.01","minOrderQty":"0.01","maxOrderQty":"100"},"priceFilter":{"tickSize":"5","minPrice":"5"}}"#;
+    let mut h = ready(false);
+    h.command(Command::FetchOptionChain {
+        command: 63,
+        query: OptionChainQuery {
+            underlying: "BTC".into(),
+            chain: None,
+            expiry: None,
+            right: None,
+            strike_min: None,
+            strike_max: None,
+        },
+    });
+    let chain = h.take("/v5/market/tickers");
+    h.command(Command::Venue {
+        command: 64,
+        action: safe_cex_engine::VenueAction::RefreshMarkets,
+    });
+    for category in ["linear", "inverse"] {
+        respond(
+            &mut h,
+            "instruments-info",
+            category,
+            Some("status=PreLaunch"),
+            EMPTY,
+        );
+    }
+    respond(
+        &mut h,
+        "instruments-info",
+        "linear",
+        None,
+        support::INSTRUMENTS,
+    );
+    respond(
+        &mut h,
+        "instruments-info",
+        "inverse",
+        None,
+        &inverse_instruments().replace(r#""category":"linear""#, r#""category":"inverse""#),
+    );
+    let catalogue = OPTIONS.replacen(r#""list":["#, &format!(r#""list":[{usdc},"#), 1);
+    respond(&mut h, "instruments-info", "option", None, &catalogue);
+    assert!(h.result(64).unwrap().is_ok());
+    let usdc_quote = QUOTE
+        .replace("BTC-25DEC26-100000-C-USDT", "BTC-25DEC26-100000-C")
+        .replace(r#"{"retCode":0,"retMsg":"OK","result":{"list":["#, "")
+        .replace("]}}", "");
+    let quotes = QUOTE.replacen(r#""list":["#, &format!(r#""list":[{usdc_quote},"#), 1);
+    h.reply(chain.id, 200, &quotes);
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(h.result(63).unwrap().as_ref().unwrap()).unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["market"]["option"]["chain"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["BTCUSDT"]
+    );
+}
+
+/// Q2: option chains are answered from the catalogue only under the
 /// command's own admitted authority.
 #[test]
-fn option_expiries_need_command_authority() {
+fn option_chains_need_command_authority() {
     let mut h = ready(true);
     support::park_owners(&mut h);
-    h.command(Command::FetchOptionExpiries {
-        command: 93,
-        underlying: "BTC".into(),
-    });
+    h.command(Command::FetchOptionChains { command: 93 });
     let error = failed(&h, 93);
     assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Internal));
     assert_eq!(h.done.iter().filter(|(id, _)| *id == 93).count(), 1);
@@ -1425,6 +1734,7 @@ fn an_option_chain_read_expires_as_a_timeout() {
         command: 94,
         query: OptionChainQuery {
             underlying: "BTC".into(),
+            chain: None,
             expiry: None,
             right: None,
             strike_min: None,
@@ -1580,6 +1890,360 @@ fn pin_option_capability_and_missing_price_refuse_before_any_io() {
         assert!(
             h.requests.is_empty(),
             "preflight must precede reads and writes"
+        );
+    }
+}
+
+#[test]
+fn total_and_pnl_cover_the_same_rows_with_options_and_inverse_open() {
+    let mut h = ready(true);
+    for category in ["option", "inverse", "linear"] {
+        while h.requests.iter().any(|request| {
+            request.url.contains("order/realtime")
+                && request.url.contains(&format!("category={category}"))
+        }) {
+            respond(&mut h, "order/realtime", category, None, EMPTY);
+        }
+        while h.requests.iter().any(|request| {
+            request.url.contains("position/list")
+                && request.url.contains(&format!("category={category}"))
+        }) {
+            respond(&mut h, "position/list", category, None, EMPTY);
+        }
+    }
+    h.message("/private", r#"{"topic":"position","data":[{"category":"linear","symbol":"BTCUSDT","side":"Buy","size":"1","avgPrice":"50000","positionValue":"50000","unrealisedPnl":"2","leverage":"10","positionIdx":0},{"category":"inverse","symbol":"BTCUSD","side":"Buy","size":"1000","avgPrice":"50000","unrealisedPnl":"0.01","leverage":"10","positionIdx":0},{"category":"option","symbol":"BTC-25DEC26-100000-C-USDT","side":"Buy","size":"0.2","avgPrice":"1000","positionValue":"200","unrealisedPnl":"3","delta":"0.4","gamma":"0.01","vega":"12","theta":"-8"}]}"#);
+    // Bybit's own perpetual PnL leaves the option out; equity already counts it.
+    h.message("/private", r#"{"topic":"wallet","data":[{"accountType":"UNIFIED","totalEquity":"1000","totalWalletBalance":"990","totalMarginBalance":"997","totalAvailableBalance":"900","totalInitialMargin":"0","totalMaintenanceMargin":"0","totalPerpUPL":"2","coin":[{"coin":"USDT","equity":"1000","walletBalance":"990","usdValue":"1000"}]}]}"#);
+    let balance = h.engine.store().balance();
+    assert!(
+        (balance.total + balance.upnl - 1000.0).abs() < 1e-9,
+        "{balance:?}"
+    );
+}
+
+/// An inverse frame between a refused auth and its clock read's answer selects
+/// inverse; the verified read still belongs to the private socket's primary
+/// category, so the unrecognised refusal of the re-auth on Bybit's clock is the
+/// key's refusal.
+#[test]
+fn a_clock_read_settled_after_other_product_traffic_verifies_the_private_auth() {
+    use safe_cex_engine::log::{Level, code};
+    const REFUSED: &str = r#"{"success":false,"ret_msg":"Request not authorized","op":"auth"}"#;
+    let events = |h: &Harness, wanted: &str| {
+        h.notices
+            .iter()
+            .filter_map(|notice| match notice {
+                safe_cex_engine::Notice::Event(event) if event.code == wanted => {
+                    Some(event.clone())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut h = ready(true);
+    let mut refused = h.socket("/private").unwrap();
+    h.event(Event::WsClosed {
+        socket: refused,
+        code: 1006,
+    });
+    for attempt in 1..=2 {
+        for _ in 0..60 {
+            if h.socket("/private") != Some(refused) {
+                break;
+            }
+            h.advance(1_000.0);
+        }
+        refused = h.socket("/private").unwrap();
+        h.event(Event::WsOpened { socket: refused });
+        h.message("/private", REFUSED);
+        if attempt == 2 {
+            break;
+        }
+        assert!(events(&h, code::AUTH_REJECTED).is_empty());
+        let read = h.take("/v5/market/time");
+        h.message(
+            "public/inverse",
+            r#"{"topic":"tickers.BTCUSD","type":"delta","data":{"symbol":"BTCUSD","lastPrice":"70001"}}"#,
+        );
+        h.reply(
+            read.id,
+            200,
+            &format!(
+                r#"{{"retCode":0,"retMsg":"OK","result":{{"timeSecond":"{}"}},"retExtInfo":{{}},"time":{}}}"#,
+                (h.now / 1000.0).floor(),
+                h.now
+            ),
+        );
+    }
+    let rejected = events(&h, code::AUTH_REJECTED);
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    assert_eq!(rejected[0].level, Level::Error);
+    assert_eq!(events(&h, code::STREAM_UNAVAILABLE).len(), 1);
+}
+
+const PUT: &str = "ETH-25DEC26-3000-P-USDT";
+
+/// The topics live on the socket whose URL contains `path`, replaying what it sent.
+fn live_topics(h: &Harness, path: &str) -> std::collections::BTreeSet<String> {
+    let mut live = std::collections::BTreeSet::new();
+    for text in h.sent_on(path) {
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let topics = message["args"].as_array().into_iter().flatten();
+        for topic in topics.filter_map(serde_json::Value::as_str) {
+            match message["op"].as_str() {
+                Some("subscribe") => live.insert(topic.to_owned()),
+                Some("unsubscribe") => live.remove(topic),
+                _ => false,
+            };
+        }
+    }
+    live
+}
+
+fn option_tickers(h: &mut Harness) -> Vec<String> {
+    h.advance(1_000.0);
+    live_topics(h, "public/option")
+        .into_iter()
+        .filter(|topic| topic.starts_with("tickers."))
+        .collect()
+}
+
+fn ticker_symbols(h: &mut Harness, symbols: &[&str]) {
+    h.command(Command::SetTickerSymbols {
+        symbols: symbols.iter().map(|symbol| (*symbol).into()).collect(),
+    });
+}
+
+#[test]
+fn option_tickers_stream_only_for_requested_options_and_perp_tickers_never_move() {
+    let mut h = ready(false);
+    assert!(
+        option_tickers(&mut h).is_empty(),
+        "nothing held, worked or on screen: no option streams"
+    );
+    let linear = live_topics(&h, "public/linear");
+    assert!(linear.contains("tickers.BTCUSDT") && linear.contains("tickers.ETHUSDT"));
+    let perp_traffic = (h.sent_on("public/linear"), h.sent_on("public/inverse"));
+
+    ticker_symbols(&mut h, &[OPTION, "BTCUSDT"]);
+    assert_eq!(option_tickers(&mut h), [format!("tickers.{OPTION}")]);
+    ticker_symbols(&mut h, &[PUT, "UNLISTED-25DEC26-1-C-USDT"]);
+    assert_eq!(
+        option_tickers(&mut h),
+        [format!("tickers.{PUT}")],
+        "a view that moves on releases its old rows; an unlisted symbol never subscribes"
+    );
+    ticker_symbols(&mut h, &[]);
+    assert!(option_tickers(&mut h).is_empty());
+    assert_eq!(
+        (h.sent_on("public/linear"), h.sent_on("public/inverse")),
+        perp_traffic,
+        "the requested set never subscribes or drops a perp ticker"
+    );
+}
+
+#[test]
+fn held_and_working_options_stream_without_a_view_until_they_close() {
+    let mut h = ready(true);
+    for category in ["option", "inverse", "linear"] {
+        for path in ["order/realtime", "position/list"] {
+            while h.requests.iter().any(|request| {
+                request.url.contains(path) && request.url.contains(&format!("category={category}"))
+            }) {
+                respond(&mut h, path, category, None, EMPTY);
+            }
+        }
+    }
+    assert!(option_tickers(&mut h).is_empty());
+    h.message(
+        "/private",
+        &format!(
+            r#"{{"topic":"position","data":[{{"category":"option","symbol":"{PUT}","side":"Buy","size":"0.2","avgPrice":"50","positionValue":"10","unrealisedPnl":"0"}}]}}"#
+        ),
+    );
+    assert_eq!(option_tickers(&mut h), [format!("tickers.{PUT}")]);
+    h.message("/private", EXISTING_OPTION);
+    assert_eq!(
+        option_tickers(&mut h),
+        [format!("tickers.{OPTION}"), format!("tickers.{PUT}")]
+    );
+    h.message(
+        "/private",
+        &EXISTING_OPTION.replace(r#""orderStatus":"New""#, r#""orderStatus":"Cancelled""#),
+    );
+    h.message(
+        "/private",
+        &format!(
+            r#"{{"topic":"position","data":[{{"category":"option","symbol":"{PUT}","side":"","size":"0","avgPrice":"0","positionValue":"0","unrealisedPnl":"0"}}]}}"#
+        ),
+    );
+    assert!(
+        option_tickers(&mut h).is_empty(),
+        "a cancelled order and a closed position stop streaming"
+    );
+}
+
+#[test]
+fn an_open_option_book_streams_its_ticker_and_shares_rows_with_the_view() {
+    let mut h = ready(false);
+    ticker_symbols(&mut h, &[OPTION]);
+    h.command(Command::SubscribeOrderBook { symbol: PUT.into() });
+    assert_eq!(
+        option_tickers(&mut h),
+        [format!("tickers.{OPTION}"), format!("tickers.{PUT}")]
+    );
+    h.command(Command::UnsubscribeOrderBook { symbol: PUT.into() });
+    assert_eq!(option_tickers(&mut h), [format!("tickers.{OPTION}")]);
+}
+
+#[test]
+fn a_closed_option_book_leaves_no_stale_set_to_hide_a_later_request() {
+    let mut h = ready(false);
+    h.command(Command::SubscribeOrderBook { symbol: PUT.into() });
+    ticker_symbols(&mut h, &[]);
+    assert_eq!(option_tickers(&mut h), [format!("tickers.{PUT}")]);
+    h.command(Command::UnsubscribeOrderBook { symbol: PUT.into() });
+    assert!(option_tickers(&mut h).is_empty());
+    ticker_symbols(&mut h, &[PUT]);
+    assert_eq!(
+        option_tickers(&mut h),
+        [format!("tickers.{PUT}")],
+        "the view's request streams although the book once named the same option"
+    );
+}
+
+#[test]
+fn a_reconnected_option_feed_resubscribes_only_its_interest() {
+    let mut h = ready(false);
+    ticker_symbols(&mut h, &[PUT]);
+    assert_eq!(option_tickers(&mut h), [format!("tickers.{PUT}")]);
+    let old = h.socket("public/option").unwrap();
+    h.event(Event::WsClosed {
+        socket: old,
+        code: 1006,
+    });
+    for _ in 0..60 {
+        if h.socket("public/option") != Some(old) {
+            break;
+        }
+        h.advance(1_000.0);
+    }
+    let fresh = h.socket("public/option").unwrap();
+    assert_ne!(fresh, old);
+    h.event(Event::WsOpened { socket: fresh });
+    assert_eq!(option_tickers(&mut h), [format!("tickers.{PUT}")]);
+}
+
+#[test]
+fn degraded_option_catalog_cannot_shorten_an_account_orders_proof() {
+    use safe_cex_engine::wire::{section, sections};
+    let mut h = Harness::started(options(true));
+    h.respond("/v5/account/info", 200, support::ACCOUNT_INFO);
+    let failed = h
+        .requests
+        .iter()
+        .position(|r| r.url.contains("instruments-info") && r.url.contains("category=option"))
+        .unwrap();
+    let failed = h.requests.remove(failed);
+    h.reply(failed.id, 503, "upstream unavailable");
+    while h.has_request("/v5/order/realtime") {
+        h.respond("/v5/order/realtime", 200, EMPTY);
+    }
+    h.command(Command::Venue {
+        command: 90,
+        action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+            symbols: None,
+            token: "01234567-89ab-4def-8123-456789abcdef-000000000001".into(),
+        },
+    });
+    for category in ["linear", "inverse"] {
+        while h.requests.iter().any(|r| {
+            r.url.contains("/v5/order/realtime") && r.url.contains(&format!("category={category}"))
+        }) {
+            respond(&mut h, "/v5/order/realtime", category, None, EMPTY);
+        }
+    }
+    assert!(
+        h.requests
+            .iter()
+            .any(|r| r.url.contains("/v5/order/realtime") && r.url.contains("category=option"))
+    );
+    assert!(
+        !sections(h.engine.snapshot_frame(h.now))
+            .any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+    );
+    while h.has_request("/v5/order/realtime") {
+        h.respond("/v5/order/realtime", 200, EMPTY);
+    }
+    assert!(
+        sections(h.engine.snapshot_frame(h.now))
+            .any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+    );
+}
+
+#[test]
+fn disabled_option_symbol_cannot_receive_an_orders_read_token() {
+    let mut options = options(true);
+    options.enable_option_markets = false;
+    let mut h = Harness::started(options);
+    h.command(Command::Venue {
+        command: 90,
+        action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+            symbols: Some(vec![OPTION.into()]),
+            token: "01234567-89ab-4def-8123-456789abcdef-000000000001".into(),
+        },
+    });
+    assert_eq!(
+        failed(&h, 90).kind,
+        Some(safe_cex_engine::ErrorKind::Unsupported)
+    );
+}
+
+#[test]
+fn invalid_orders_response_categories_cannot_complete_account_proof() {
+    use safe_cex_engine::wire::{section, sections};
+    for option_body in [
+        r#"{"retCode":0,"retMsg":"OK","result":{"category":"linear","list":[]}}"#,
+        r#"{"retCode":0,"retMsg":"OK","result":{"category":null,"list":[]}}"#,
+        r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"category":"linear","symbol":"BTCUSDT","orderId":"other","orderStatus":"New","orderType":"Limit","side":"Buy","price":"100","qty":"1"}]}}"#,
+        r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"category":null,"symbol":"BTCUSDT","orderId":"other","orderStatus":"New","orderType":"Limit","side":"Buy","price":"100","qty":"1"}]}}"#,
+        r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"symbol":"BTCUSDT","orderId":"other","orderStatus":"New","orderType":"Limit","side":"Buy","price":"100","qty":"1"}]}}"#,
+        r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"category":"option","symbol":"BTCUSDT","orderId":"other","orderStatus":"New","orderType":"Limit","side":"Buy","price":"100","qty":"1"}]}}"#,
+        r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"symbol":"BTCUSDT","orderId":"other","orderStatus":"New","qty":{}}]}}"#,
+        r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"symbol":"BTC\u0055SDT","orderId":"other","orderStatus":"New","qty":{}}]}}"#,
+    ] {
+        let mut h = ready(true);
+        while h.has_request("/v5/order/realtime") {
+            h.respond("/v5/order/realtime", 200, EMPTY);
+        }
+        h.message("/private", EXISTING_OPTION);
+        assert!(h.engine.store().order("existing-option").is_some());
+        h.command(Command::Venue {
+            command: 90,
+            action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+                symbols: None,
+                token: "01234567-89ab-4def-8123-456789abcdef-000000000001".into(),
+            },
+        });
+        for category in ["linear", "inverse", "option"] {
+            let body = if category == "option" {
+                option_body
+            } else {
+                EMPTY
+            };
+            while h.requests.iter().any(|r| {
+                r.url.contains("/v5/order/realtime")
+                    && r.url.contains(&format!("category={category}"))
+            }) {
+                respond(&mut h, "/v5/order/realtime", category, None, body);
+            }
+        }
+        assert!(h.engine.store().order("existing-option").is_some());
+        assert!(
+            !sections(h.engine.snapshot_frame(h.now))
+                .any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
         );
     }
 }

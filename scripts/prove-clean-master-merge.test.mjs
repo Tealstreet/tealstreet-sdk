@@ -4,6 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { execute, main, proveMerge, prOnlyDiff } from './prove-clean-master-merge.mjs';
+import { isolateGitEnvironment } from './git-fixture-isolation.cjs';
+
+isolateGitEnvironment();
 
 test('canonical PR diff preserves non-UTF8 bytes, context, modes and binary blob IDs', () => {
     const patch = (ids, starts, mode = '100644') =>

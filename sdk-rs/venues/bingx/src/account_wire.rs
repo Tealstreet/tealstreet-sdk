@@ -37,16 +37,33 @@ pub fn identifier<'de, D: Deserializer<'de>>(d: D) -> Result<Str<'de>, D::Error>
 
 /// Real rows send "" for a protection that is not set.
 fn protection<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Protection>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Field {
-        Set(Protection),
-        Other(serde::de::IgnoredAny),
+    struct Field;
+    impl<'de> serde::de::Visitor<'de> for Field {
+        type Value = Option<Protection>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a protection object, empty string or null")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+            Protection::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Some)
+        }
+        fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
+            if text.is_empty() {
+                Ok(None)
+            } else {
+                Err(E::custom("invalid protection"))
+            }
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
     }
-    Ok(match Field::deserialize(d)? {
-        Field::Set(protection) => Some(protection),
-        Field::Other(_) => None,
-    })
+    d.deserialize_any(Field)
+}
+
+pub fn optional_boolean<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    #[derive(Deserialize)]
+    struct Value(#[serde(deserialize_with = "boolean")] bool);
+    Ok(Option::<Value>::deserialize(d)?.map(|value| value.0))
 }
 
 pub fn boolean<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
@@ -60,11 +77,17 @@ pub fn boolean<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     match Bool::deserialize(d)? {
         Bool::Bare(b) => Ok(b),
         Bool::Null(()) => Ok(false),
-        Bool::Text(s) => match s.as_ref() {
-            "true" => Ok(true),
-            "false" | "" => Ok(false),
-            _ => Err(serde::de::Error::custom("invalid boolean")),
-        },
+        Bool::Text(s) => {
+            boolean_text(s.as_ref()).ok_or_else(|| serde::de::Error::custom("invalid boolean"))
+        }
+    }
+}
+
+pub(super) fn boolean_text(text: &str) -> Option<bool> {
+    match text {
+        "true" => Some(true),
+        "false" | "" => Some(false),
+        _ => None,
     }
 }
 
@@ -216,10 +239,15 @@ pub struct NativeOrder<'a> {
     pub last_price: f64,
     #[serde(default, alias = "ap", deserialize_with = "number_or_zero")]
     pub avg_price: f64,
-    #[serde(default, alias = "R", alias = "ro", deserialize_with = "boolean")]
-    pub reduce_only: bool,
-    #[serde(default, alias = "cp", deserialize_with = "boolean")]
-    pub close_position: bool,
+    #[serde(
+        default,
+        alias = "R",
+        alias = "ro",
+        deserialize_with = "optional_boolean"
+    )]
+    pub reduce_only: Option<bool>,
+    #[serde(default, alias = "cp", deserialize_with = "optional_boolean")]
+    pub close_position: Option<bool>,
     #[serde(default)]
     #[serde(borrow)]
     pub stop_guaranteed: Option<&'a serde_json::value::RawValue>,
@@ -229,7 +257,7 @@ pub struct NativeOrder<'a> {
     #[serde(default)]
     #[serde(borrow)]
     pub position_id: Option<&'a serde_json::value::RawValue>,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, alias = "li")]
     pub parent_order_id: Option<Str<'a>>,
     #[serde(default, borrow)]
     pub group_id: Option<Str<'a>>,
@@ -380,6 +408,34 @@ pub struct PositionIntent<'a> {
 #[cfg(test)]
 mod native_order_tests {
     use super::*;
+
+    #[test]
+    fn boolean_wire_keeps_its_exact_existing_scalar_contract() {
+        #[derive(Deserialize)]
+        struct Flag(#[serde(deserialize_with = "boolean")] bool);
+        for (raw, expected) in [
+            ("true", true),
+            ("false", false),
+            ("null", false),
+            (r#""true""#, true),
+            (r#""false""#, false),
+            (r#""""#, false),
+        ] {
+            assert_eq!(serde_json::from_str::<Flag>(raw).unwrap().0, expected);
+        }
+        for raw in [
+            "0",
+            "1",
+            "-1",
+            "1.5",
+            "[]",
+            "{}",
+            r#""TRUE""#,
+            r#"" false ""#,
+        ] {
+            assert!(serde_json::from_str::<Flag>(raw).is_err());
+        }
+    }
 
     #[test]
     fn a_row_without_time_in_force_is_complete() {

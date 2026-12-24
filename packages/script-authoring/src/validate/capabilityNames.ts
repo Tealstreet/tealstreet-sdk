@@ -22,6 +22,7 @@ export const WRITE_METHOD_NAMES = [
   'cancelOrder',
   'cancelOrders',
   'updateOrder',
+  'amendEntryStop',
   'closePosition',
   'setLeverage',
   'setPositionMode',

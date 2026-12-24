@@ -1,12 +1,14 @@
+import type { StoreData } from '../generated/StoreData';
 import type { Market } from '../types';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { BlofinExchange } from './reference/blofin/blofin.exchange';
-import { DefaultStore } from '../store/store.base';
 import { ENDPOINTS } from '../exchanges/blofin/blofin.types';
-import { createPositionId } from '../utils/createPositionId';
+import { FrameStore } from '../store/frameStore';
 import { MarginType, OrderSide, OrderType, PositionMode, PositionSide } from '../types';
+import { createPositionId } from '../utils/createPositionId';
+import { applyReferenceFixture } from './cutover/referenceFixture';
+import { BlofinExchange } from './reference/blofin/blofin.exchange';
 
 const createAPIMock = vi.fn();
 
@@ -15,7 +17,7 @@ vi.mock('./reference/blofin/blofin.api', () => ({
 }));
 
 const makeExchange = () => {
-  const store = new DefaultStore();
+  const store = new FrameStore();
   const exchange = new BlofinExchange(
     'blofin' as any,
     {
@@ -28,11 +30,15 @@ const makeExchange = () => {
   return { exchange, store };
 };
 
-const seedMarkets = (store: DefaultStore, markets: Market[]) => {
-  store.update({
-    markets,
-    loaded: { ...store.loaded, markets: true },
-  });
+const seedMarkets = (store: FrameStore, markets: Market[]) => {
+  applyReferenceFixture(
+    store,
+    {
+      markets,
+      loaded: { ...store.loaded, markets: true },
+    },
+    store.markets.map((row) => row.symbol),
+  );
 };
 
 const RAW_BTC_INSTRUMENT = {
@@ -117,6 +123,7 @@ describe('Blofin contract scaling regression', () => {
   it('keeps public orderbook amounts in native contracts for downstream display conversion', () => {
     const { exchange, store } = makeExchange();
     const btcMarket = {
+      reduceOnlyMarket: true,
       id: 'BTC-USDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -264,6 +271,7 @@ describe('Blofin contract scaling regression', () => {
   it('stores fetched position mode metadata for flat-symbol margin controls', async () => {
     const { exchange, store } = makeExchange();
     const btcMarket = {
+      reduceOnlyMarket: true,
       id: 'BTC-USDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -309,32 +317,36 @@ describe('Blofin contract scaling regression', () => {
 
   it('commits successful position mode changes without waiting for slow refetches', async () => {
     const { exchange, store } = makeExchange();
-    store.update({
-      fetchedLeverage: {
-        ARBUSDT: {
-          buyLeverage: 75,
-          sellLeverage: 75,
-          marginType: MarginType.Cross,
-          positionMode: PositionMode.OneWay,
+    applyReferenceFixture(
+      store,
+      {
+        fetchedLeverage: {
+          ARBUSDT: {
+            buyLeverage: 75,
+            sellLeverage: 75,
+            marginType: MarginType.Cross,
+            positionMode: PositionMode.OneWay,
+          },
         },
+        positions: [
+          {
+            id: createPositionId('ARBUSDT', PositionSide.Long, PositionMode.OneWay),
+            symbol: 'ARBUSDT',
+            side: PositionSide.Long,
+            entryPrice: 0,
+            notional: 0,
+            leverage: 75,
+            liquidationPrice: null,
+            marginType: MarginType.Cross,
+            positionMode: PositionMode.OneWay,
+            unrealizedPnl: 0,
+            contracts: 0,
+            info: {},
+          },
+        ],
       },
-      positions: [
-        {
-          id: createPositionId('ARBUSDT', PositionSide.Long, PositionMode.OneWay),
-          symbol: 'ARBUSDT',
-          side: PositionSide.Long,
-          entryPrice: 0,
-          notional: 0,
-          leverage: 75,
-          liquidationPrice: 0,
-          marginType: MarginType.Cross,
-          positionMode: PositionMode.OneWay,
-          unrealizedPnl: 0,
-          contracts: 0,
-          info: {},
-        },
-      ],
-    });
+      store.markets.map((row) => row.symbol),
+    );
     const post = vi.fn().mockResolvedValue({
       data: {
         code: '0',
@@ -378,7 +390,7 @@ describe('Blofin contract scaling regression', () => {
       entryPrice: 0,
       notional: 0,
       leverage: 75,
-      liquidationPrice: 0,
+      liquidationPrice: null,
       marginType: MarginType.Cross,
       positionMode: PositionMode.OneWay,
       unrealizedPnl: 0,
@@ -391,23 +403,27 @@ describe('Blofin contract scaling regression', () => {
       symbol: 'SOLUSDT',
       contracts: 1,
     };
-    store.update({
-      fetchedLeverage: {
-        ARBUSDT: {
-          buyLeverage: 75,
-          sellLeverage: 75,
-          marginType: MarginType.Cross,
-          positionMode: PositionMode.OneWay,
+    applyReferenceFixture(
+      store,
+      {
+        fetchedLeverage: {
+          ARBUSDT: {
+            buyLeverage: 75,
+            sellLeverage: 75,
+            marginType: MarginType.Cross,
+            positionMode: PositionMode.OneWay,
+          },
+          SOLUSDT: {
+            buyLeverage: 20,
+            sellLeverage: 20,
+            marginType: MarginType.Cross,
+            positionMode: PositionMode.OneWay,
+          },
         },
-        SOLUSDT: {
-          buyLeverage: 20,
-          sellLeverage: 20,
-          marginType: MarginType.Cross,
-          positionMode: PositionMode.OneWay,
-        },
+        positions: [flatArbPosition, openSolPosition],
       },
-      positions: [flatArbPosition, openSolPosition],
-    });
+      store.markets.map((row) => row.symbol),
+    );
     const post = vi.fn().mockResolvedValue({
       data: {
         code: '0',
@@ -557,14 +573,12 @@ describe('Blofin contract scaling regression', () => {
 
   it('returns an actionable error for unsupported multi-trade TP/SL placement', async () => {
     const { exchange } = makeExchange();
-    const post = vi
-      .fn()
-      .mockResolvedValue({
-        data: {
-          code: '102143',
-          msg: 'Please select a position when Reduce Only is enabled in Multi-Trade mode.',
-        },
-      });
+    const post = vi.fn().mockResolvedValue({
+      data: {
+        code: '102143',
+        msg: 'Please select a position when Reduce Only is enabled in Multi-Trade mode.',
+      },
+    });
     const emitAndLogError = vi.spyOn(exchange, 'emitAndLogError');
     exchange.xhr = { post } as any;
 
@@ -592,6 +606,7 @@ describe('Blofin contract scaling regression', () => {
   it('maps positions from native contracts to base using contractSize', () => {
     const { exchange, store } = makeExchange();
     const btcMarket = {
+      reduceOnlyMarket: true,
       id: 'BTC-USDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -628,6 +643,7 @@ describe('Blofin contract scaling regression', () => {
     const { exchange, store } = makeExchange();
     seedMarkets(store, [
       {
+        reduceOnlyMarket: true,
         id: 'BTC-USDT',
         symbol: 'BTCUSDT',
         base: 'BTC',
@@ -650,13 +666,34 @@ describe('Blofin contract scaling regression', () => {
       marginMode: 'cross',
       liquidationPrice: '30000',
     };
-    store.addOrUpdatePositionsFull(exchange.mapPositions([raw] as any));
-    store.addOrUpdatePositionsFull([]);
+    (() => {
+      const incoming: StoreData['positions'] = exchange.mapPositions([raw] as any);
+      return applyReferenceFixture(
+        store,
+        { positions: incoming.map((row) => ({ ...store.positions.find((old) => old.id === row.id), ...row })) },
+        store.markets.map((row) => row.symbol),
+      );
+    })();
+    (() => {
+      const incoming: StoreData['positions'] = [];
+      return applyReferenceFixture(
+        store,
+        { positions: incoming.map((row) => ({ ...store.positions.find((old) => old.id === row.id), ...row })) },
+        store.markets.map((row) => row.symbol),
+      );
+    })();
     expect(store.positions).toEqual([]);
     expect(Object.values(store.positionSettings)[0]).toMatchObject({ leverage: 50, marginType: MarginType.Cross });
     const reopened = exchange.mapPositions([{ ...raw, leverage: '' }] as any);
     expect(reopened[0].leverage).toBe(50);
-    store.addOrUpdatePositionsFull(reopened);
+    (() => {
+      const incoming: StoreData['positions'] = reopened;
+      return applyReferenceFixture(
+        store,
+        { positions: incoming.map((row) => ({ ...store.positions.find((old) => old.id === row.id), ...row })) },
+        store.markets.map((row) => row.symbol),
+      );
+    })();
     expect(store.positions).toHaveLength(1);
     expect(store.positions[0].contracts).toBeCloseTo(0.2);
   });
@@ -664,6 +701,7 @@ describe('Blofin contract scaling regression', () => {
   it('preserves liquidation price when Blofin sends a blank position field', () => {
     const { exchange, store } = makeExchange();
     const btcMarket = {
+      reduceOnlyMarket: true,
       id: 'BTC-USDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -675,24 +713,28 @@ describe('Blofin contract scaling regression', () => {
       info: { contractValue: 0.001, lotSize: 0.1, minSize: 0.1 },
     } satisfies Market;
     seedMarkets(store, [btcMarket]);
-    store.update({
-      positions: [
-        {
-          id: createPositionId('BTCUSDT', PositionSide.Long, PositionMode.OneWay),
-          symbol: 'BTCUSDT',
-          side: PositionSide.Long,
-          entryPrice: 49000,
-          notional: 10000,
-          leverage: 50,
-          unrealizedPnl: 0,
-          contracts: 0.2,
-          liquidationPrice: 30000,
-          marginType: MarginType.Cross,
-          positionMode: PositionMode.OneWay,
-          info: {},
-        },
-      ],
-    });
+    applyReferenceFixture(
+      store,
+      {
+        positions: [
+          {
+            id: createPositionId('BTCUSDT', PositionSide.Long, PositionMode.OneWay),
+            symbol: 'BTCUSDT',
+            side: PositionSide.Long,
+            entryPrice: 49000,
+            notional: 10000,
+            leverage: 50,
+            unrealizedPnl: 0,
+            contracts: 0.2,
+            liquidationPrice: 30000,
+            marginType: MarginType.Cross,
+            positionMode: PositionMode.OneWay,
+            info: {},
+          },
+        ],
+      },
+      store.markets.map((row) => row.symbol),
+    );
 
     const positions = exchange.mapPositions([
       {
@@ -714,6 +756,7 @@ describe('Blofin contract scaling regression', () => {
   it('maps order remaining in base and preserves native remaining in extra', () => {
     const { exchange, store } = makeExchange();
     const btcMarket = {
+      reduceOnlyMarket: true,
       id: 'BTC-USDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -751,6 +794,7 @@ describe('Blofin contract scaling regression', () => {
   it('ignores non-swap private order rows that collide with swap market ids', () => {
     const { exchange, store } = makeExchange();
     const btcMarket = {
+      reduceOnlyMarket: true,
       id: 'BTC-USDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -785,6 +829,7 @@ describe('Blofin contract scaling regression', () => {
   it('ignores non-swap private position rows that collide with swap market ids', () => {
     const { exchange, store } = makeExchange();
     const btcMarket = {
+      reduceOnlyMarket: true,
       id: 'BTC-USDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -818,6 +863,7 @@ describe('Blofin contract scaling regression', () => {
   it('uses native contracts when moving unfilled limit order price', async () => {
     const { exchange, store } = makeExchange();
     const btcMarket = {
+      reduceOnlyMarket: true,
       id: 'BTC-USDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -847,7 +893,11 @@ describe('Blofin contract scaling regression', () => {
     expect(orders[0].amount).toBeCloseTo(1.011, 10);
     expect(orders[0].extra?.remainingNative).toBeCloseTo(101.1, 10);
 
-    store.update({ orders });
+    applyReferenceFixture(
+      store,
+      { orders },
+      store.markets.map((row) => row.symbol),
+    );
 
     vi.spyOn(exchange, 'cancelOrders').mockResolvedValue(undefined);
     const placeOrderSpy = vi.spyOn(exchange, 'placeOrder').mockResolvedValue(['o-2']);
@@ -872,6 +922,7 @@ describe('Blofin contract scaling regression', () => {
     vi.useFakeTimers();
     const { exchange, store } = makeExchange();
     const btcMarket = {
+      reduceOnlyMarket: true,
       id: 'BTC-USDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -922,6 +973,7 @@ describe('Blofin contract scaling regression', () => {
     const { exchange, store } = makeExchange();
     seedMarkets(store, [
       {
+        reduceOnlyMarket: true,
         id: 'BTC-USDT',
         symbol: 'BTCUSDT',
         base: 'BTC',
@@ -970,6 +1022,7 @@ describe('Blofin contract scaling regression', () => {
   it('does not duplicate virtual SL when both normal and algo records carry slTriggerPrice', () => {
     const { exchange, store } = makeExchange();
     const btcMarket = {
+      reduceOnlyMarket: true,
       id: 'BTC-USDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -1028,6 +1081,7 @@ describe('Blofin contract scaling regression', () => {
   it('does not emit a duplicate main Limit when an algo record echoes orderCategory=normal', () => {
     const { exchange, store } = makeExchange();
     const btcMarket = {
+      reduceOnlyMarket: true,
       id: 'BTC-USDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -1182,6 +1236,7 @@ describe('Blofin contract scaling regression', () => {
   it('synthesizes fallback TP/SL virtual orders from normal order records when no algo records exist', () => {
     const { exchange, store } = makeExchange();
     const arbMarket = {
+      reduceOnlyMarket: true,
       id: 'ARB-USDT',
       symbol: 'ARBUSDT',
       base: 'ARB',
@@ -1225,6 +1280,7 @@ describe('Blofin contract scaling regression', () => {
   it('does not synthesize normal fallback TP/SL when linked algo records already exist', () => {
     const { exchange, store } = makeExchange();
     const arbMarket = {
+      reduceOnlyMarket: true,
       id: 'ARB-USDT',
       symbol: 'ARBUSDT',
       base: 'ARB',

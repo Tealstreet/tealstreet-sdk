@@ -55,6 +55,8 @@ fn seeded(primary: bool, secondary: bool) -> TestEngine {
         is_spot: None,
         is_perpetual: None,
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     }]);
@@ -230,6 +232,7 @@ fn opt(id: &str) -> PlaceOrderOpts {
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
         implied_volatility: None,
+        attached_stop_scope: None,
     }
 }
 fn value(r: &HttpRequest, key: &str) -> String {
@@ -354,6 +357,40 @@ fn credentialed_candles_wait_for_route_preparation() {
     let mut e = seeded(true, true);
     let a = at(&mut e, NOW, Event::Command(candles(10)));
     prepared(&a, "kline/list");
+}
+
+#[test]
+fn candle_http_rate_limits_keep_their_typed_backpressure() {
+    for credentialed in [false, true] {
+        let mut engine = seeded(credentialed, false);
+        let actions = at(&mut engine, NOW, Event::Command(candles(10)));
+        let actions = release(&mut engine, NOW, actions);
+        let request = requests(&actions)
+            .into_iter()
+            .find(|request| request.url.contains("kline"))
+            .unwrap();
+        let actions = reply(&mut engine, NOW + 1., &request, 429, "Too many requests");
+        let error = actions
+            .iter()
+            .find_map(|action| match action {
+                Action::Notice(Notice::CommandFailed { command: 10, error }) => Some(error),
+                _ => None,
+            })
+            .expect("one candle refusal");
+        assert_eq!(error.kind, Some(ErrorKind::RateLimited));
+        assert!(error.retry_after_ms.is_some_and(|delay| delay > 0.));
+        let actions = at(&mut engine, NOW + 2., Event::Command(candles(11)));
+        assert!(requests(&actions).is_empty());
+        let error = actions
+            .iter()
+            .find_map(|action| match action {
+                Action::Notice(Notice::CommandFailed { command: 11, error }) => Some(error),
+                _ => None,
+            })
+            .expect("one paused candle refusal");
+        assert_eq!(error.kind, Some(ErrorKind::RateLimited));
+        assert!(error.retry_after_ms.is_some_and(|delay| delay > 0.));
+    }
 }
 #[test]
 fn signed_history_waits_for_route_preparation() {
@@ -1145,9 +1182,94 @@ fn unsupported_trading_keeps_native_thirty_two_job_precedence() {
     assert_refusal(
         &output,
         950,
-        "Phemex too many active trading commands",
-        None,
+        "Too many requests are in progress for Phemex trading. Your request was not sent. Try again shortly.",
+        Some(ErrorKind::RateLimited),
     );
+}
+
+#[test]
+fn full_trading_table_refuses_placement_without_dispatch() {
+    for symbol in ["BTCUSDT", "ETHUSDT"] {
+        let (mut e, _) = started();
+        let btc = e.store().market("BTCUSDT").unwrap().clone();
+        let eth = Market {
+            id: "ETH/USDT:USDT".into(),
+            symbol: "ETHUSDT".into(),
+            base: "ETH".into(),
+            ..btc.clone()
+        };
+        e.store_mut().set_markets(vec![btc, eth]);
+        let mut first = None;
+        for i in 0..32 {
+            let output = at(
+                &mut e,
+                NOW + 10. + i as f64,
+                Event::Command(Command::PlaceOrders {
+                    command: 900 + i,
+                    orders: vec![opt(&format!("held-{i}"))],
+                }),
+            );
+            prepared(&output, "/g-orders/create");
+            if i == 0 {
+                first = output.into_iter().find_map(|action| match action {
+                    Action::ManagedHttp(action) => match *action {
+                        HttpAction::Prepare {
+                            preparation,
+                            request,
+                            ..
+                        } if request.url.contains("/g-orders/create") => Some(preparation),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+            }
+        }
+        let placement = |command| Command::PlaceOrders {
+            command,
+            orders: vec![PlaceOrderOpts {
+                symbol: symbol.into(),
+                ..opt("refused-placement")
+            }],
+        };
+        let output = at(&mut e, NOW + 50., Event::Command(placement(950)));
+        assert_refusal(
+            &output,
+            950,
+            "Too many requests are in progress for Phemex trading. Your request was not sent. Try again shortly.",
+            Some(ErrorKind::RateLimited),
+        );
+        assert_eq!(
+            terminal(&output, 950)[0].as_ref().unwrap_err().cause_code,
+            Some(safe_cex_engine::error::ErrorCause::PhemexTradingCapacity)
+        );
+        assert!(
+            !output
+                .iter()
+                .any(|action| matches!(action, Action::SetTimer { .. }))
+        );
+
+        e.http_preparation_failed(
+            NOW + 51.,
+            first.unwrap(),
+            safe_cex_engine::request_context::Error::Invalid,
+            safe_cex_engine::VenueError::new("Fixture route refused before sending"),
+        );
+        e.prepare_dispatch(NOW + 51.);
+        let settled: Vec<_> = e.drain_actions().collect();
+        assert!(terminal(&settled, 950).is_empty());
+        assert!(!settled.iter().any(|action| matches!(action,
+            Action::ManagedHttp(action) if matches!(action.as_ref(),
+                HttpAction::Prepare { request, .. } if e.http_command_owner(request.id) == Some(950))
+        )));
+        let retry = at(&mut e, NOW + 52., Event::Command(placement(951)));
+        let path = if symbol == "BTCUSDT" {
+            "/g-orders/create"
+        } else {
+            "/g-accounts/accountPositions"
+        };
+        prepared(&retry, path);
+        assert_eq!(e.http_command_owner(capture(&retry, path).id), Some(951));
+    }
 }
 #[test]
 fn retired_place_settles_from_the_immediate_reconcile_hook_once() {
@@ -1217,6 +1339,41 @@ fn retired_place_settles_from_the_immediate_reconcile_hook_once() {
         Action::ClearTimer { timer } if *timer == owed[0]
     )));
     assert!(terminal(&again, 870).is_empty());
+}
+/// A native replace sealed Unknown before the venue sees its reply may still have
+/// moved the order: its symbol owes an open-orders read after the signed expiry.
+#[test]
+fn retired_native_replace_owes_a_post_expiry_open_orders_read() {
+    let (mut e, _) = started();
+    let mut resting = cached_order("old-live");
+    resting.time_in_force = Some(TimeInForce::GoodTillCancel);
+    e.store_mut().upsert_order(resting);
+    let output = at(
+        &mut e,
+        NOW + 10.,
+        Event::Command(Command::AmendOrder {
+            command: 872,
+            id: "old-live".into(),
+            price: Some(67900.),
+            amount: None,
+        }),
+    );
+    let output = release(&mut e, NOW + 10., output);
+    let request = wire(&output, "g-orders/replace");
+    let failed = reply(&mut e, NOW + 11., &request, 408, "{}");
+    assert_eq!(
+        terminal(&failed, 872)[0].as_ref().unwrap_err().outcome,
+        Some(Outcome::Unknown)
+    );
+    let expiry = value_header(&request, "x-phemex-request-expiry")
+        .parse::<f64>()
+        .unwrap()
+        * 1000.;
+    assert!(
+        failed.iter().any(|action| matches!(action,
+            Action::SetTimer { at_ms, .. } if *at_ms == expiry + 5000.)),
+        "the post-expiry open-orders read is owed"
+    );
 }
 #[test]
 fn retired_cancel_restores_unchanged_canceling_row_before_next_command() {

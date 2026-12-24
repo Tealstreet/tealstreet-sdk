@@ -23,6 +23,7 @@ const createMockWorkerContext = () =>
 
 // Mock market
 const createMockMarket = (): Market => ({
+  reduceOnlyMarket: false,
   id: 'BTCUSDT',
   symbol: 'BTCUSDT',
   base: 'BTC',

@@ -15,6 +15,13 @@ Refusal text explains server-only DELEGATED execution, an unsupported frame-fed
 operation without a source route, unverified page support, or failed page-engine
 initialization; it never recommends changing signing mode or turning cloud off.
 It retains `unsupported` / `notSent` without adding a retry or fallback.
+Page writes also wait for the page engine's own native MARKETS readiness;
+source STATUS/market evidence cannot stand in for its independent instrument
+read. Page frames wake that bounded wait without publishing into the source
+FrameStore. Owner admission is rechecked after the wait. `frameFedReady`
+resolves false for refused/unsupported/failed private page construction and
+true after initialization, allowing metadata-independent signing immediately.
+Manual writes separately await its catalogue; public mirrors need no engine.
 Account reads retain their source bridge. See `packages/safe-cex/CLAUDE.md` →
 "Rust main-thread trading".
 
@@ -231,6 +238,8 @@ silently and must be checked explicitly when adding support.
 `WORKER_READ_METHODS` classifies venue effects, including reads that refresh worker
 state. Keep `refreshAccountSettings` and `refreshAccountOrders` there so derived
 DELEGATED catalogs bypass write admission; `stopAccountAlgos` remains a write.
+`stopAcceptingNewOrders` is there too: it sends nothing to the venue. A mirror closes its own
+admission and forwards it, so the worker's engine refuses placements and amends as well.
 
 Key methods exchanges typically override:
 
@@ -455,6 +464,12 @@ resetting the store and removes the remaining exchange-level lifecycle,
 market-change, signer-status, log, and Grafana listeners. Consumers may retain
 an emitter reference, but a disposed exchange must not keep its store callback
 or notify those listeners after teardown.
+
+Main-thread frame recovery captures its exchange instance. Its rejection handler
+checks that instance's `isDisposed` before logging: retiring account A can reject
+an in-flight snapshot read after account B becomes current in the same realm.
+Drop that stale error instead of reporting it through the realm's current sink;
+live-instance failures still report normally.
 
 ### Reconnect caps are streak-scoped, not lifetime
 
@@ -1667,3 +1682,9 @@ still emit their single exchange error event.
 Rust algo actions use `EngineHost.checkAlgosForExecution`, not the observational
 `runsRustAlgos`/`algosRunning` getters. Status reads and disposal do not manufacture
 engine deaths; action admission retains strict ownership retirement.
+
+## Notification wording compatibility
+
+User-visible messages use plain language without changing typed outcomes or retries.
+Signing failures now say that signing is unavailable; the unsent-error recognizer
+still accepts the historical wording documented above during mixed-version rollouts.

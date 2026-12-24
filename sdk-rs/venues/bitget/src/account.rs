@@ -25,10 +25,14 @@ use std::collections::{HashMap, HashSet};
 /// Private REST pause after a 418/429 that carries no usable `Retry-After`.
 /// While the private stream is live, REST re-reads the account only this often.
 const SAFETY_RECONCILE_MS: f64 = 60_000.0;
+/// The retry of a failed order list while `loaded.orders_stale`.
+const ORDERS_RELIST_MS: f64 = 10_000.0;
 const REST_PAUSE_MS: f64 = 30_000.0;
 /// How soon `readPositions` tries again after a read the stream's guards overrode.
 const FRESH_POSITIONS_RETRY_MS: f64 = 1_000.0;
 const FRESH_PAUSED: &str = "Bitget private reads are rate limited";
+/// Expired-timestamp logins in a row that are `auth.rejected` whatever the clock reads did.
+const UNVERIFIED_EXPIRED_LOGINS: u8 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum OrderSource {
@@ -156,6 +160,11 @@ pub(crate) struct Closable {
     pub locked: f64,
 }
 
+pub(crate) struct AuthClock {
+    context: safe_cex_engine::request_context::Context,
+    waiting: Option<safe_cex_engine::SocketId>,
+}
+
 #[derive(Default)]
 pub struct Account {
     pub(crate) supervisor: Supervisor,
@@ -182,6 +191,12 @@ pub struct Account {
     unanswered_closes: u8,
     /// Every route was refused: the private socket stops, as TS #8093.
     pub route_exhausted: bool,
+    /// `30014` login refusals since the last accepted login.
+    expired_logins: u8,
+    /// The login in flight was signed after a clock read answered with Bitget's time.
+    login_clock_verified: bool,
+    /// The last clock read answered; the next login sent is signed on Bitget's time.
+    clock_answered: bool,
     poll: Option<TimerId>,
     /// Backs off the settings probe that gates private startup; transient failures never end it.
     probe: safe_cex_engine::startup::Backoff<()>,
@@ -335,7 +350,7 @@ impl BitgetFutures {
         let context = match cx.http_context(Scope::Background, policy) {
             Ok(context) => context,
             Err(reason) => {
-                return self.account_sign_failed(cx, request, &reason.venue_error().message);
+                return self.account_sign_failed(cx, request, reason.venue_error());
             }
         };
         let recipe = sign::Http::new(identity, path.clone());
@@ -365,7 +380,7 @@ impl BitgetFutures {
                 } = pending
                 {
                     let _ = cx.finish_http_context(&context);
-                    self.account_sign_failed(cx, request, &reason.venue_error().message);
+                    self.account_sign_failed(cx, request, reason.venue_error());
                 }
             }
         }
@@ -415,6 +430,20 @@ impl BitgetFutures {
         if std::mem::replace(&mut self.account.position_connection_seen, true) {
             self.reset_position_connection();
         }
+        if let Some(clock) = &mut self.auth_clock {
+            clock.waiting = Some(socket);
+        } else {
+            self.send_private_login(cx, socket);
+        }
+        self.refresh_positions(cx);
+        self.refresh_balance(cx);
+        self.refresh_orders(cx, false);
+    }
+
+    fn send_private_login(&mut self, cx: &mut Cx<'_, Pending>, socket: safe_cex_engine::SocketId) {
+        // A REST 40008 can sample the clock while an older login is in flight: only a login
+        // sent after the answer counts as signed on Bitget's time.
+        self.account.login_clock_verified = std::mem::take(&mut self.account.clock_answered);
         if let Some(identity) = self.options.credentials.clone() {
             cx.send_signed(
                 socket,
@@ -430,9 +459,72 @@ impl BitgetFutures {
                 )),
             );
         }
-        self.refresh_positions(cx);
-        self.refresh_balance(cx);
-        self.refresh_orders(cx, false);
+    }
+
+    pub(crate) fn read_auth_clock(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.auth_clock.is_some() {
+            return;
+        }
+        let policy = safe_cex_engine::request_context::Policy {
+            timeout_ms: 5_000,
+            ..crate::read_policy(None)
+        };
+        let Ok(context) = cx.http_context(Scope::Background, policy) else {
+            return;
+        };
+        if cx
+            .request_managed_with_headers(
+                context.clone(),
+                None,
+                Method::Get,
+                format!("{}/api/v2/public/time", paths::REST),
+                crate::CHANNEL,
+                None,
+                Pending::AuthClock(context.clone()),
+            )
+            .is_err()
+        {
+            let _ = cx.finish_http_context(&context);
+            return;
+        }
+        self.auth_clock = Some(AuthClock {
+            context,
+            waiting: None,
+        });
+    }
+
+    pub(crate) fn settle_auth_clock(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        context: safe_cex_engine::request_context::Context,
+        response: Option<Response<'_>>,
+    ) {
+        let Some(clock) = self
+            .auth_clock
+            .take_if(|clock| clock.context.owner() == context.owner())
+        else {
+            let _ = cx.finish_http_context(&context);
+            return;
+        };
+        let mut answered = false;
+        if cx
+            .validate_background_read_http_delivery(&clock.context)
+            .is_ok()
+            && let Some(server) = response.and_then(auth_server_time)
+        {
+            cx.observe_protocol_time(server);
+            answered = true;
+        }
+        self.account.clock_answered = answered;
+        let _ = cx.finish_http_context(&clock.context);
+        if let Some(socket) = clock.waiting.filter(|socket| {
+            self.sockets[3].socket == Some(*socket)
+                && self.sockets[3].open
+                && !self.account.authenticated
+                && !self.account.startup_rejected
+        }) {
+            self.send_private_login(cx, socket);
+        }
     }
 
     fn private_subscribe(&self, cx: &mut Cx<'_, Pending>) {
@@ -761,7 +853,9 @@ impl BitgetFutures {
         }
         // An owed full census (an Unknown write, a refresh ask) is never answered
         // by the safety read's normal page alone, which proves no cover.
-        let virtual_only = virtual_only && !self.account.orders_dirty;
+        // Stop orders missed during a stream gap are only in the full read.
+        let virtual_only =
+            virtual_only && !self.account.orders_dirty && !cx.store.loaded().orders_stale;
         self.account.orders_in_flight = true;
         self.account.orders_dirty = false;
         self.order_page(
@@ -855,6 +949,7 @@ impl BitgetFutures {
                 read,
                 ..
             } => {
+                cx.store.invalidate_positions();
                 match serde_json::from_str::<PositionRow>(item)
                     .map_err(|_| "malformed record".to_owned())
                     .and_then(|row| {
@@ -1103,8 +1198,17 @@ impl BitgetFutures {
                         rows.push(current.clone());
                     }
                 }
-                cx.store
-                    .set_positions(rows.into_iter().filter(|p| p.contracts > 0.0).collect());
+                cx.store.set_positions(
+                    rows.into_iter()
+                        .filter(|p| p.contracts != 0.0 || p.notional != 0.0)
+                        .collect(),
+                );
+                // A position message since this read's cut, even an empty one, supersedes it:
+                // like a held read, it neither proves absence nor answers; the next read can.
+                let superseded = cut.ordinal != self.account.position_ordinal;
+                cx.store.reconcile_positions(
+                    skipped.rejected() == 0 && conflicts.is_empty() && !stream_held && !superseded,
+                );
                 // Only this read's own admitted rows that every later filter kept carry a
                 // split, and only onto that same occurrence; a duplicated identity keeps none.
                 for (index, admitted) in admitted {
@@ -1124,7 +1228,12 @@ impl BitgetFutures {
                     self.commit_closable(&admitted, split);
                 }
                 self.prune_closable(cx);
-                self.settle_fresh_positions(cx, read, skipped.rejected() != 0, stream_held);
+                self.settle_fresh_positions(
+                    cx,
+                    read,
+                    skipped.rejected() != 0,
+                    stream_held || superseded,
+                );
             }
             Request::Balance {
                 row,
@@ -1413,6 +1522,11 @@ impl BitgetFutures {
     fn account_refused(&mut self, cx: &mut Cx<'_, Pending>, request: Request, error: VenueError) {
         if matches!(&request, Request::Orders(_)) {
             self.cancel_check_unproven(cx, "read-failed");
+            // Nothing else lists orders after a stream gap before the safety reconcile.
+            if cx.store.loaded().orders_stale {
+                self.account.last_account_read_at =
+                    Some(cx.now - SAFETY_RECONCILE_MS + ORDERS_RELIST_MS);
+            }
         }
         self.clear_in_flight(&request);
         cx.retried_failure_error("bitget.account:870", &error);
@@ -1482,16 +1596,23 @@ impl BitgetFutures {
         self.refresh_positions(cx);
     }
 
+    /// Also every preparation failure (the engine's default routes it here). Only
+    /// a transport kind is kept, so a relay timeout reads as one; any other kind
+    /// stays untyped as before and never counts as auth evidence.
     pub(crate) fn account_sign_failed(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         request: Request,
-        error: &str,
+        error: VenueError,
     ) {
+        let error = match error.kind {
+            Some(ErrorKind::Timeout | ErrorKind::Network) => error,
+            _ => VenueError::new(error.message),
+        };
         match request {
             // Provider refusal is not transport evidence for Classic fallback.
-            Request::Probe => self.probe_failed(cx, error, 0.0),
-            request => self.account_failed(cx, request, error),
+            Request::Probe => self.probe_failed(cx, &error.message, 0.0),
+            request => self.account_refused(cx, request, error),
         }
     }
 
@@ -2317,9 +2438,42 @@ impl BitgetFutures {
     }
 
     pub(crate) fn private_message(&mut self, cx: &mut Cx<'_, Pending>, text: &str) {
+        // Only the channel identifies a position message: an unreadable unrelated
+        // argument field must not skip the population fence below.
+        #[derive(Deserialize)]
+        struct Channel<'a> {
+            #[serde(default, borrow)]
+            channel: Option<std::borrow::Cow<'a, str>>,
+            #[serde(default, borrow)]
+            topic: Option<std::borrow::Cow<'a, str>>,
+        }
+        #[derive(Deserialize)]
+        struct Topic<'a> {
+            #[serde(borrow)]
+            arg: Channel<'a>,
+        }
+        let position_message = self.account.authenticated
+            && serde_json::from_str::<Topic<'_>>(text).is_ok_and(|message| {
+                [message.arg.topic, message.arg.channel]
+                    .iter()
+                    .flatten()
+                    .any(|name| matches!(name.as_ref(), "position" | "positions"))
+            });
+        if position_message {
+            cx.store.invalidate_positions();
+            self.account.position_ordinal = self.account.position_ordinal.saturating_add(1);
+        }
         let Ok(header) = serde_json::from_str::<Message<'_, IgnoredAny>>(text) else {
+            if position_message {
+                self.owe_position_repair(cx);
+            }
             return;
         };
+        if !header.event.is_empty() && crate::wire::planned_reconnect(&header.msg) {
+            // The route answered, so this close is not a silent pre-login drop.
+            self.account.login_answered = true;
+            return self.planned_reconnect(cx, 3);
+        }
         // Bitget answers a refused login with `event: "error"` and a 300xx code.
         let refused = header.event == "error" && !self.account.authenticated;
         if refused || header.event == "login" {
@@ -2334,6 +2488,8 @@ impl BitgetFutures {
                 self.account.unanswered_closes = 0;
                 self.account.route_refusals = 0;
                 self.account.route_refused = None;
+                self.account.expired_logins = 0;
+                self.account.login_clock_verified = false;
                 self.account.supervisor.authenticated(cx);
                 self.private_subscribe(cx);
             } else {
@@ -2350,11 +2506,38 @@ impl BitgetFutures {
                         rejection("API key login", code, &header.msg, ErrorKind::AuthInvalid);
                     return self.reject_startup(cx, error, true);
                 }
-                cx.notice(
-                    Level::Error,
-                    code::AUTH_REJECTED,
-                    format!("Bitget private WS login failed: {}", header.msg),
-                );
+                let expired = !self.account.authenticated && expired_login_clock(text);
+                // A login signed before a sleep or a frozen page lapses (TEALSTREET-NEXT-ES0): it is
+                // `auth.rejected` only once one signed on Bitget's own time lapses too, or the third.
+                let verified = std::mem::take(&mut self.account.login_clock_verified);
+                if expired {
+                    let expired_logins = &mut self.account.expired_logins;
+                    *expired_logins = expired_logins.saturating_add(1);
+                }
+                let expired_logins = self.account.expired_logins;
+                if expired
+                    && !(expired_logins > 1 && verified)
+                    && expired_logins < UNVERIFIED_EXPIRED_LOGINS
+                {
+                    cx.notice(
+                        Level::Warn,
+                        code::STREAM_UNAVAILABLE,
+                        format!(
+                            "Bitget private WS login timestamp expired; re-reading the clock: {}",
+                            header.msg
+                        ),
+                    );
+                } else {
+                    let mut error =
+                        VenueError::new(format!("Bitget private WS login failed: {}", header.msg));
+                    if let Some(code) = code {
+                        error = error.venue_code(safe_cex_engine::num::format(code));
+                    }
+                    cx.notice_error(Level::Error, code::AUTH_REJECTED, &error);
+                }
+                if expired {
+                    self.read_auth_clock(cx);
+                }
                 if let Some(socket) = self.sockets[3].socket {
                     cx.close(socket);
                     self.disconnected(cx, 3);
@@ -2375,9 +2558,11 @@ impl BitgetFutures {
                 let Ok(message) =
                     serde_json::from_str::<Message<'_, &serde_json::value::RawValue>>(text)
                 else {
+                    self.owe_position_repair(cx);
                     return;
                 };
                 let Some(rows) = message.data else {
+                    self.owe_position_repair(cx);
                     return;
                 };
                 let empty = rows.is_empty();
@@ -2452,7 +2637,6 @@ impl BitgetFutures {
                     })
                     .cloned()
                     .collect();
-                self.account.position_ordinal = self.account.position_ordinal.saturating_add(1);
                 let observation = PositionCut {
                     epoch: self.account.position_epoch,
                     ordinal: self.account.position_ordinal,
@@ -2547,6 +2731,23 @@ impl BitgetFutures {
                     let Some(order) = orders.first() else {
                         continue;
                     };
+                    // post_only_cancel: native cancelReason on the private order channel.
+                    // https://www.bitget.com/api-doc/contract/websocket/private/Orders-Channel
+                    if raw.cancel_reason == "post_only_cancel"
+                        && order.status == OrderStatus::Canceled
+                        && !self
+                            .account
+                            .terminal
+                            .get(&order.id)
+                            .is_some_and(|until| *until > cx.now)
+                    {
+                        let error = VenueError::post_only_refused(
+                            "Bitget post-only order cancelled",
+                            raw.cancel_reason.as_ref(),
+                        )
+                        .venue_code("post_only_cancel");
+                        cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
+                    }
                     useful = true;
                     let status = raw_status(&raw);
                     let explicit_fill = matches!(
@@ -2668,7 +2869,7 @@ impl BitgetFutures {
                         };
                         if self.remember_execution(format!("{}:{execution}", row.symbol)) {
                             cx.fill(Fill {
-                                id: None,
+                                id: Some(execution.into_owned()),
                                 order_id: order.into_owned(),
                                 symbol: row.symbol.into_owned(),
                                 side,
@@ -2798,7 +2999,7 @@ impl BitgetFutures {
             return;
         }
         cx.fill(Fill {
-            id: None,
+            id: (raw.base_volume.0.is_some() && !execution.is_empty()).then_some(execution),
             order_id: order.id.clone(),
             symbol: order.symbol.clone(),
             side: order.side,
@@ -2879,17 +3080,29 @@ impl BitgetFutures {
 
     /// TP/SL legs preset on an order do not outlive it on the venue.
     fn end_preset_children(&mut self, cx: &mut Cx<'_, Pending>, parent: &str) {
+        let of_parent = |o: &Order| is_preset_child(o) && o.parent_id.as_deref() == Some(parent);
         let children: Vec<_> = cx
             .store
             .orders()
             .iter()
-            .filter(|o| is_preset_child(o) && o.parent_id.as_deref() == Some(parent))
+            .filter(|o| of_parent(o))
             .map(|o| o.id.clone())
+            .collect();
+        // A snapshot-dropped leg's kept copy, proven by its derived id and its parent.
+        let kept: Vec<_> = ["__stop_loss", "__take_profit"]
+            .into_iter()
+            .map(|suffix| format!("{parent}{suffix}"))
+            .filter(|id| cx.store.lost_order(id).is_some_and(of_parent))
             .collect();
         for id in children {
             self.account.terminal.insert(id.clone(), cx.now + 10_000.0);
             self.account.opened.remove(&id);
             cx.store.set_order_status(&id, OrderStatus::Canceled);
+        }
+        for id in kept {
+            self.account.terminal.insert(id.clone(), cx.now + 10_000.0);
+            self.account.opened.remove(&id);
+            cx.store.forget_lost_orders(&[id.as_str()]);
         }
     }
 
@@ -2971,13 +3184,19 @@ impl BitgetFutures {
                 let reconcile = self
                     .account
                     .last_account_read_at
-                    .is_none_or(|at| cx.now - at >= SAFETY_RECONCILE_MS);
+                    .is_none_or(|at| cx.now - at >= SAFETY_RECONCILE_MS)
+                    // A rate-limit pause sends nothing: keep the turn for after it.
+                    && cx.now >= self.account.rest_paused_until;
                 if reconcile || cx.store.positions().iter().any(|p| p.contracts > 0.0) {
                     self.refresh_positions(cx);
                 }
                 if reconcile {
                     self.account.last_account_read_at = Some(cx.now);
                     self.refresh_balance(cx);
+                    // A list in flight was asked for before the stream came back.
+                    if cx.store.loaded().orders_stale && self.account.orders_in_flight {
+                        self.account.orders_dirty = true;
+                    }
                     self.refresh_orders(cx, !self.account.uta);
                 }
             } else {
@@ -3187,7 +3406,10 @@ impl BitgetFutures {
             raw.available,
         ])
         .ok_or("Bitget position has no size")?;
-        if cx.store.market(&symbol).is_none() || native_contracts < 0.0 {
+        if cx.store.market(&symbol).is_none()
+            || native_contracts < 0.0
+            || (native_contracts == 0.0 && raw.locked.get() != 0.0)
+        {
             return Err("invalid Bitget position symbol/size".into());
         }
         let side = if matches!(
@@ -3342,7 +3564,11 @@ impl BitgetFutures {
                 (raw.side.as_ref(), protected),
                 ("sell", "long") | ("buy", "short")
             );
-        let amount = if raw.tpsl_mode == "full" {
+        // A whole-position TP/SL closes whatever is open when it triggers: it holds no size, even
+        // when its row reports the current position size (AGT-70).
+        let amount = if raw.tpsl_mode == "full"
+            || matches!(plan_type(&raw.plan_type), Some("pos_loss" | "pos_profit"))
+        {
             0.0
         } else {
             first(&[raw.size, raw.sz, raw.qty, raw.amount]).unwrap_or(0.0)
@@ -3604,7 +3830,7 @@ pub(crate) fn is_algo(kind: OrderType) -> bool {
         OrderType::StopLoss | OrderType::TakeProfit | OrderType::TrailingStopLoss
     )
 }
-fn execution_price(row: &OrderRow<'_>, classic: bool) -> Option<f64> {
+pub(crate) fn execution_price(row: &OrderRow<'_>, classic: bool) -> Option<f64> {
     match row.execute_price {
         ExecutionPrice::Value(price) if price.is_finite() && price >= 0.0 => Some(price),
         // Only explicit Classic TPSL market rows prove that blank means market.
@@ -3666,7 +3892,7 @@ fn order_row_symbol(store: &safe_cex_engine::Store, item: &str) -> String {
 }
 
 /// A leg mapped from a limit row's preset TP/SL, unlike a strategy order's legs, which set a trigger.
-fn is_preset_child(order: &Order) -> bool {
+pub(crate) fn is_preset_child(order: &Order) -> bool {
     order.parent_id.is_some() && order.trigger_type.is_none()
 }
 
@@ -3785,11 +4011,14 @@ fn trailing_state(raw: &OrderRow<'_>) -> Option<(String, f64)> {
 }
 
 /// Bitget key refusals no retry can fix (REST common codes): empty or invalid
-/// key/passphrase, missing key, permission or IP, wrong environment. 40009 (bad
-/// signature) is final only after one re-signed resend; others stay transient.
+/// key/passphrase, missing key, permission or IP, wrong environment (40099, a
+/// demo-trading key on live). 40009 (bad signature) is final only after one
+/// re-signed resend; others stay transient. A fractional code matches none, as
+/// in `trading::native_code`.
 fn key_rejection(code: f64, msg: &str) -> Option<ErrorKind> {
-    match code as i64 {
-        40001 | 40006 | 40009 | 40011 | 40012 | 40037 => Some(ErrorKind::AuthInvalid),
+    let code = if code.fract() == 0.0 { code as i64 } else { 0 };
+    match code {
+        40001 | 40006 | 40009 | 40011 | 40012 | 40037 | 40099 => Some(ErrorKind::AuthInvalid),
         40014 | 40018 => Some(ErrorKind::AuthPermission),
         _ if msg
             .to_ascii_lowercase()
@@ -3821,6 +4050,57 @@ fn socket_key_rejection(text: &str) -> Option<f64> {
         "30012" => Some(30012.0),
         _ => None,
     }
+}
+
+/// A REST `40008` "Request timestamp expired": signed on a clock Bitget no longer accepts.
+pub(crate) fn expired_request_clock(response: &Response<'_>) -> bool {
+    #[derive(Deserialize)]
+    struct Header<'a> {
+        #[serde(borrow)]
+        code: &'a serde_json::value::RawValue,
+    }
+    serde_json::from_str::<Header<'_>>(response.body)
+        .is_ok_and(|header| matches!(header.code.get(), "40008" | r#""40008""#))
+}
+
+fn expired_login_clock(text: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Header<'a> {
+        #[serde(borrow)]
+        code: &'a serde_json::value::RawValue,
+    }
+    serde_json::from_str::<Header<'_>>(text)
+        .is_ok_and(|header| matches!(header.code.get(), "30014" | r#""30014""#))
+}
+
+fn auth_server_time(response: Response<'_>) -> Option<f64> {
+    #[derive(Deserialize)]
+    struct ClockData {
+        #[serde(rename = "serverTime")]
+        server_time: String,
+    }
+    #[derive(Deserialize)]
+    struct ClockReply<'a> {
+        #[serde(borrow)]
+        code: &'a serde_json::value::RawValue,
+        data: ClockData,
+    }
+    if response.status != 200 {
+        return None;
+    }
+    let reply = serde_json::from_str::<ClockReply<'_>>(response.body).ok()?;
+    if !matches!(reply.code.get(), r#""00000""# | r#""0""# | "0")
+        || !reply.data.server_time.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let server = reply.data.server_time.parse::<u64>().ok()? as f64;
+    let receipt = safe_cex_engine::signing::SignReceipt {
+        nonce: None,
+        stamp_ms: Some(server),
+        expiry_ms: None,
+    };
+    (server > 0. && receipt.validate().is_ok()).then_some(server)
 }
 
 fn rejection(which: &str, code: f64, msg: &str, kind: ErrorKind) -> VenueError {
@@ -3900,6 +4180,13 @@ mod secondary_policy_tests {
 mod key_refusal_tests {
     use super::*;
     use safe_cex_engine::classify::{Intent, Native, NativeCode, Verdict};
+
+    #[test]
+    fn a_fractional_code_is_not_a_key_refusal() {
+        assert_eq!(key_rejection(40099.0, ""), Some(ErrorKind::AuthInvalid));
+        assert_eq!(key_rejection(40099.5, ""), None);
+        assert_eq!(key_rejection(40006.25, ""), None);
+    }
 
     /// A write and a read refused with the same key code carry the same kind;
     /// 40009 keeps its one re-signed resend first.

@@ -6,6 +6,187 @@ const REJECTED: &str = r#"{"event":"auth","success":false,"message":"bad key"}"#
 const ACCEPTED: &str = r#"{"event":"auth","success":true}"#;
 const PONG: &str = r#"{"event":"pong"}"#;
 
+fn auth_reply_actions(frame: &str) -> Vec<Action> {
+    let (mut engine, socket, now, _) = started();
+    engine.store_mut().set_balance(Balance {
+        total: 42.0,
+        ..Default::default()
+    });
+    engine.handle(
+        now + 1.0,
+        Event::WsMessage {
+            socket,
+            text: frame,
+        },
+    );
+    assert_eq!(engine.store().balance().total, 42.0);
+    engine.drain_actions().collect()
+}
+
+fn auth_notice(actions: &[Action]) -> &safe_cex_engine::LogEvent {
+    actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Notice(safe_cex_engine::Notice::Event(event))
+                if event.code == safe_cex_engine::log::code::AUTH_REJECTED =>
+            {
+                Some(event)
+            }
+            _ => None,
+        })
+        .expect("auth refusal notice")
+}
+
+#[test]
+fn code_less_signature_error_has_a_closed_reason_without_inventing_a_code() {
+    let actions =
+        auth_reply_actions(r#"{"event":"auth","success":false,"errorMsg":"signature error"}"#);
+    let event = auth_notice(&actions);
+    assert_eq!(
+        event.message,
+        "WOO X private websocket authentication failed: invalid signature"
+    );
+    assert!(
+        event
+            .fields
+            .contains(&("venueMessage", "invalid signature".into()))
+    );
+    assert!(event.fields.contains(&("kind", "authInvalid".into())));
+    assert!(event.fields.iter().all(|(key, _)| *key != "venueCode"));
+}
+
+#[test]
+fn signature_error_keeps_supplied_unknown_code_and_numeric_status() {
+    let actions = auth_reply_actions(
+        r#"{"event":"auth","success":false,"errorMsg":"signature error","code":"-9999","status":"401"}"#,
+    );
+    let event = auth_notice(&actions);
+    assert_eq!(
+        event.message,
+        "WOO X private websocket authentication failed (WOO code -9999) (status 401): invalid signature"
+    );
+    assert!(event.fields.contains(&("venueCode", "-9999".into())));
+    assert!(
+        event
+            .fields
+            .contains(&("venueMessage", "invalid signature".into()))
+    );
+}
+
+#[test]
+fn recognized_numeric_auth_reason_takes_precedence_over_message_class() {
+    for (code, reason) in [
+        (-1001, "invalid API key or signature format"),
+        (
+            -1002,
+            "unauthorized: invalid key, insufficient permission, expired or revoked key",
+        ),
+        (-1003, "rate limit exceeded"),
+        (-1000, "unknown venue error"),
+        (-1011, "venue RPC connection unavailable"),
+        (-1012, "venue RPC request rejected"),
+    ] {
+        let frame = serde_json::json!({"event":"auth","success":false,"code":code,"status":401,"errorMsg":"signature error"}).to_string();
+        let actions = auth_reply_actions(&frame);
+        let event = auth_notice(&actions);
+        assert!(event.message.ends_with(reason), "{event:?}");
+        assert!(
+            event
+                .fields
+                .contains(&("venueCode", code.to_string().into()))
+        );
+        assert!(event.message.contains("status 401"));
+    }
+}
+
+#[test]
+fn unknown_or_non_text_error_messages_stay_generic_and_private() {
+    for error in [
+        serde_json::json!("Signature error"),
+        serde_json::json!("signature error "),
+        serde_json::json!("signature error private-marker"),
+        serde_json::json!("IP not allowed private-marker"),
+        serde_json::json!({"private-marker": "signature error"}),
+        serde_json::json!(["signature error"]),
+        serde_json::json!(123),
+        serde_json::json!(false),
+        serde_json::Value::Null,
+    ] {
+        let frame = serde_json::json!({"event":"auth","success":false,"errorMsg":error,
+            "message":"private-marker", "params":{"apikey":"private-marker","sign":"private-marker"}}).to_string();
+        let actions = auth_reply_actions(&frame);
+        let event = auth_notice(&actions);
+        assert_eq!(
+            event.message,
+            "WOO X private websocket authentication failed: unclassified auth refusal"
+        );
+        assert!(!format!("{actions:?}").contains("private-marker"));
+    }
+}
+
+#[test]
+fn malformed_message_field_does_not_discard_existing_numeric_evidence() {
+    for error in [
+        serde_json::json!({"private-marker":true}),
+        serde_json::json!([1, 2]),
+        serde_json::json!(false),
+    ] {
+        let frame = serde_json::json!({"event":"auth","success":false,"errorMsg":error,"code":-1002,"status":403}).to_string();
+        let actions = auth_reply_actions(&frame);
+        let event = auth_notice(&actions);
+        assert!(event.message.ends_with(
+            "unauthorized: invalid key, insufficient permission, expired or revoked key"
+        ));
+        assert!(event.message.contains("status 403"));
+        assert!(event.fields.contains(&("venueCode", "-1002".into())));
+        assert!(!format!("{actions:?}").contains("private-marker"));
+    }
+}
+
+#[test]
+fn duplicate_message_does_not_change_authentication_or_numeric_evidence() {
+    let actions = auth_reply_actions(
+        r#"{"event":"auth","success":false,"code":-1002,"status":403,"errorMsg":"signature error","errorMsg":"private-marker"}"#,
+    );
+    let event = auth_notice(&actions);
+    assert!(
+        event.message.ends_with(
+            "unauthorized: invalid key, insufficient permission, expired or revoked key"
+        )
+    );
+    assert!(!format!("{actions:?}").contains("private-marker"));
+    let accepted = auth_reply_actions(ACCEPTED);
+    let duplicated = auth_reply_actions(
+        r#"{"event":"auth","success":true,"errorMsg":"signature error","errorMsg":null}"#,
+    );
+    assert_eq!(format!("{accepted:?}"), format!("{duplicated:?}"));
+}
+
+#[test]
+fn message_class_changes_neither_rejection_actions_nor_success_admission() {
+    let non_diagnostics = |actions: Vec<Action>| {
+        format!(
+            "{:?}",
+            actions
+                .into_iter()
+                .filter(|action| !matches!(action, Action::Notice(_)))
+                .collect::<Vec<_>>()
+        )
+    };
+    assert_eq!(
+        non_diagnostics(auth_reply_actions(REJECTED)),
+        non_diagnostics(auth_reply_actions(
+            r#"{"event":"auth","success":false,"errorMsg":"signature error"}"#
+        ))
+    );
+    assert_eq!(
+        non_diagnostics(auth_reply_actions(ACCEPTED)),
+        non_diagnostics(auth_reply_actions(
+            r#"{"event":"auth","success":true,"errorMsg":{"private-marker":true}}"#
+        ))
+    );
+}
+
 #[test]
 fn rejected_login_keeps_only_vendor_code_status_and_closed_reason() {
     let (mut engine, socket, now, _) = started();
@@ -393,4 +574,100 @@ fn private_connection_that_never_opens_is_closed_and_backed_off() {
             .any(|a| matches!(a, Action::WsClose { socket: s } if *s == socket))
     );
     assert!(actions.iter().any(|a| matches!(a, Action::SetTimer { at_ms, .. } if (now + 10_750.0..=now + 11_000.0).contains(at_ms))));
+}
+
+/// TEAL-192: WOO's refusal of a malformed or skewed auth stamp, captured live.
+#[test]
+fn timestamp_invalid_has_a_closed_reason() {
+    let actions = auth_reply_actions(
+        r#"{"event":"auth","success":false,"ts":1796170850215,"errorMsg":"timestamp invalid"}"#,
+    );
+    let event = auth_notice(&actions);
+    assert_eq!(
+        event.message,
+        "WOO X private websocket authentication failed: timestamp rejected (check this device's clock)"
+    );
+    assert!(event.fields.iter().all(|(key, _)| *key != "venueCode"));
+}
+
+fn stream_unavailable(actions: &[Action]) -> Vec<&safe_cex_engine::LogEvent> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Notice(safe_cex_engine::Notice::Event(event))
+                if event.code == safe_cex_engine::log::code::STREAM_UNAVAILABLE =>
+            {
+                Some(event)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// TEAL-192: an auth refusal no closed reason covers means WOO changed something
+/// under us. It is reported once at error level, with closed fields only, so it
+/// can't go silent again; a key problem with a closed reason stays `auth.rejected`.
+#[test]
+fn an_unclassified_auth_refusal_is_reported_once_at_error_level() {
+    let (mut e, mut socket, mut now, _) = started();
+    let unknown = r#"{"event":"auth","success":false,"errorMsg":"something new secret-marker"}"#;
+    let mut reports = 0;
+    for round in 0..2 {
+        now += 1.0;
+        e.handle(
+            now,
+            Event::WsMessage {
+                socket,
+                text: unknown,
+            },
+        );
+        let actions: Vec<_> = e.drain_actions().collect();
+        let events = stream_unavailable(&actions);
+        for event in &events {
+            assert_eq!(event.level, safe_cex_engine::Level::Error);
+            assert!(!event.message.contains("secret-marker"));
+            assert!(
+                event.fields.contains(&("kind", "internal".into())),
+                "{:?}",
+                event.fields
+            );
+            assert!(
+                event
+                    .fields
+                    .iter()
+                    .all(|(_, value)| !format!("{value:?}").contains("secret-marker"))
+            );
+        }
+        reports += events.len();
+        if round == 1 {
+            break;
+        }
+        let (retry, at) = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::SetTimer { timer, at_ms } if *at_ms > now => Some((*timer, *at_ms)),
+                _ => None,
+            })
+            .expect("retry");
+        e.handle(at, Event::TimerFired { timer: retry });
+        socket = e
+            .drain_actions()
+            .find_map(|a| match a {
+                Action::WsConnect {
+                    socket,
+                    channel: Some(SocketChannel::Private),
+                    ..
+                } => Some(socket),
+                _ => None,
+            })
+            .expect("private retry");
+        now = at + 1.0;
+        e.handle(now, Event::WsOpened { socket });
+        e.drain_actions().for_each(drop);
+    }
+    assert_eq!(reports, 1);
+
+    let actions =
+        auth_reply_actions(r#"{"event":"auth","success":false,"errorMsg":"signature error"}"#);
+    assert!(stream_unavailable(&actions).is_empty());
 }

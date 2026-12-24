@@ -20,6 +20,18 @@ use std::collections::HashMap;
 
 const PAGE: usize = 100;
 const RECENT_MS: f64 = 6.0 * 24.0 * 3_600_000.0;
+const ORDER_RECENT_MS: f64 = 7.0 * 24.0 * 3_600_000.0;
+const CANCELED_ORDER_RETENTION_MS: f64 = 2.0 * 3_600_000.0;
+const ORDERS_RECENT: &str = "/api/v5/trade/orders-history";
+const ORDERS_ARCHIVE: &str = "/api/v5/trade/orders-history-archive";
+const FILLS_RECENT: &str = "/api/v5/trade/fills";
+const FILLS_ARCHIVE: &str = "/api/v5/trade/fills-history";
+/// Pages per source, as for orders: a window past it is reported `pageBudget`.
+const PAGE_CAP: usize = 50;
+const PAGE_PACING_MS: f64 = 100.0;
+/// fills-history allows 10 requests per 2 s per user; fills allows 60.
+const FILLS_ARCHIVE_PACING_MS: f64 = 250.0;
+const LEG_TIMEOUT_MS: f64 = 20_000.0;
 
 #[derive(Default)]
 pub struct HistoryState {
@@ -36,12 +48,13 @@ pub struct Request {
     instrument: Option<String>,
     inst_type: &'static str,
     next_type: bool,
+    archive_orders: bool,
     order_id: Option<String>,
     income_kind: Option<String>,
     from: Option<f64>,
     to: Option<f64>,
     limit: usize,
-    /// A window with no limit: a full fills page flags incomplete, nothing truncates.
+    /// A window with no limit: fills page through it by bill id, nothing truncates.
     open_window: bool,
     pages: usize,
     rows_seen: usize,
@@ -95,7 +108,6 @@ fn found(order: Order, info: Option<&RawValue>) -> Result<String, String> {
     .map_err(|e| e.to_string())
 }
 const UNKNOWN: &str = r#"{"found":false,"definitive":false}"#;
-const ABSENT: &str = r#"{"found":false,"definitive":true}"#;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -141,6 +153,16 @@ struct HistoricalOrder {
     created_time: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     updated_time: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    realized_pnl: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fees: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fee_asset: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rebate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rebate_asset: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -216,6 +238,9 @@ struct OrderRow<'a> {
     pos_side: &'a str,
     c_time: &'a str,
     u_time: &'a str,
+    fee: Option<&'a str>,
+    fee_ccy: Option<&'a str>,
+    pnl: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -265,9 +290,9 @@ fn fill_bound(value: Option<f64>) -> Option<f64> {
 }
 fn fill_seconds(value: f64) -> f64 {
     if value > 1_000_000_000_000.0 {
-        (value / 1000.0).floor()
+        value / 1000.0
     } else {
-        value.floor()
+        value
     }
 }
 fn positive(value: &str) -> Option<f64> {
@@ -372,6 +397,19 @@ impl Request {
         }
     }
     fn finish(mut self, cx: &mut Cx<'_, Pending>) {
+        // Retention can expire while pages are in flight. Use the completion
+        // clock so an admission-time boundary cannot become a false success.
+        if self.lookup.is_none()
+            && matches!(self.rows, Rows::Orders(_))
+            && self
+                .from
+                .is_none_or(|from| from <= cx.protocol_now() - CANCELED_ORDER_RETENTION_MS)
+        {
+            self.completion.incomplete(
+                safe_cex_engine::history::IncompleteReason::RetentionLimit,
+                "OKX order history is incomplete: unfilled canceled orders are retained for only two hours and are absent from the archive",
+            );
+        }
         let json = match &mut self.rows {
             Rows::Fills(rows) => {
                 rows.sort_by(|a, b| b.timestamp.total_cmp(&a.timestamp));
@@ -451,7 +489,7 @@ impl Okx {
                 to_ms,
                 limit,
             } => (
-                "/api/v5/trade/fills",
+                FILLS_RECENT,
                 symbol,
                 order_id,
                 None,
@@ -466,7 +504,7 @@ impl Okx {
                 to_ms,
                 limit,
             } => (
-                "/api/v5/trade/orders-history",
+                ORDERS_RECENT,
                 symbol,
                 None,
                 None,
@@ -516,6 +554,8 @@ impl Okx {
             || from.zip(to).is_some_and(|(from, to)| from > to)
         {
             Some(Err("invalid OKX history time bounds"))
+        } else if symbol.is_some() && instrument.is_none() && matches!(rows, Rows::Orders(_)) {
+            Some(Err("OKX order history has an unresolved historical market"))
         } else if symbol.is_some() && instrument.is_none() {
             Some(Ok("[]"))
         } else {
@@ -575,6 +615,10 @@ impl Okx {
                 return;
             }
         };
+        // Select the archive once; all its pages retain the admitted read root.
+        let now = cx.protocol_now();
+        let archive_orders = matches!(rows, Rows::Orders(_))
+            && from.is_some_and(|from| from < now - ORDER_RECENT_MS);
         self.history_request(
             cx,
             Request {
@@ -587,6 +631,7 @@ impl Okx {
                 instrument,
                 inst_type,
                 next_type,
+                archive_orders,
                 order_id,
                 income_kind,
                 from,
@@ -711,6 +756,7 @@ impl Okx {
             instrument: Some(instrument),
             inst_type: "SWAP",
             next_type: false,
+            archive_orders: false,
             order_id: None,
             income_kind: None,
             from: None,
@@ -744,8 +790,10 @@ impl Okx {
         let result = (|| {
             let envelope: crate::wire::Envelope<'_> = serde_json::from_str(response.body)
                 .map_err(|e| format!("Malformed OKX lookup: {e}"))?;
+            // "Order does not exist" is never absence: OKX says an accepted order "may not
+            // entered matching engine" yet and bounds that only by an `expTime` we don't send.
             if envelope.code == "51603" && (200..300).contains(&response.status) {
-                return Ok(ABSENT.into());
+                return Ok(UNKNOWN.into());
             }
             if envelope.code != "0" {
                 return Err(format!("OKX {}: {}", envelope.code, envelope.msg));
@@ -932,6 +980,7 @@ impl Okx {
                     r.invalid = true;
                     return;
                 };
+                r.cursor(row.bill_id);
                 let Some(m) = cx
                     .store
                     .market_by_id(row.inst_id)
@@ -968,7 +1017,12 @@ impl Okx {
                 let id = text(row.trade_id).or_else(|| text(row.bill_id));
                 let timestamp = fill_seconds(time);
                 let key = id.as_ref().map(|id| format!("id:{id}")).unwrap_or_else(|| {
-                    format!("{}:{timestamp}:{price}:{qty}:{}", order_id, row.side)
+                    // Keep the existing fallback identity at whole-second precision.
+                    let identity_timestamp = timestamp.floor();
+                    format!(
+                        "{}:{identity_timestamp}:{price}:{qty}:{}",
+                        order_id, row.side
+                    )
                 });
                 let execution = Execution {
                     id,
@@ -980,7 +1034,7 @@ impl Okx {
                     side: row.side.into(),
                     commission: {
                         let value = first(&[row.fee, row.fill_fee]);
-                        parse_decimal(if value.is_empty() { "0" } else { value }).map(f64::abs)
+                        parse_decimal(if value.is_empty() { "0" } else { value }).map(|fee| -fee)
                     },
                     commission_asset: text(first(&[row.fee_ccy, row.ccy])),
                     position_side: (!row.pos_side.is_empty()).then(|| hedge(row.pos_side)),
@@ -998,19 +1052,28 @@ impl Okx {
                     return;
                 };
                 r.cursor(row.ord_id);
-                let Some(m) = cx.store.market_by_id(row.inst_id) else {
-                    return;
-                };
                 let Some(time) = positive(row.c_time) else {
                     return;
                 };
-                if row.ord_id.is_empty()
-                    || !matches!(row.side, "buy" | "sell")
-                    || !r.within(time)
-                    || r.symbol.as_deref().is_some_and(|s| s != m.symbol)
-                {
+                if row.ord_id.is_empty() || !matches!(row.side, "buy" | "sell") || !r.within(time) {
                     return;
                 }
+                let Some(m) = cx.store.market_by_id(row.inst_id) else {
+                    if r.instrument.as_deref().is_none_or(|id| id == row.inst_id) {
+                        r.completion.incomplete(
+                            safe_cex_engine::history::IncompleteReason::CoverageGap,
+                            "OKX order history has an unresolved historical market; contract metadata is unavailable",
+                        );
+                    }
+                    return;
+                };
+                if r.symbol.as_deref().is_some_and(|s| s != m.symbol) {
+                    return;
+                }
+                // Derivative fee is a signed aggregate: negative charge, positive credit.
+                // Preserve the reported total in its direction; do not infer gross fee/rebate splits.
+                let fee = row.fee.and_then(parse_decimal);
+                let rebate = fee.filter(|value| *value > 0.0);
                 let order = HistoricalOrder {
                     id: row.ord_id.into(),
                     symbol: m.symbol.clone(),
@@ -1050,9 +1113,19 @@ impl Okx {
                     position_side: hedge(row.pos_side),
                     created_time: time,
                     updated_time: positive(row.u_time),
+                    // Native order pnl excludes fees; it is not position-history net realizedPnl.
+                    realized_pnl: row.pnl.and_then(parse_decimal),
+                    fees: fee.filter(|value| *value <= 0.0).map(f64::abs),
+                    fee_asset: row.fee_ccy.and_then(text),
+                    rebate,
+                    rebate_asset: rebate.and(row.fee_ccy).and_then(text),
                 };
                 if let Rows::Orders(rows) = &mut r.rows {
-                    Request::put(&mut r.indices, rows, row.ord_id.into(), order);
+                    // A duplicate archive row must not overwrite the recent endpoint's
+                    // authoritative state (especially an unfilled cancellation).
+                    if r.endpoint != ORDERS_ARCHIVE || !r.indices.contains_key(row.ord_id) {
+                        Request::put(&mut r.indices, rows, row.ord_id.into(), order);
+                    }
                 }
             }
             Rows::Income(_) => {
@@ -1174,23 +1247,37 @@ impl Okx {
         }
         r.rows_seen += r.count;
         if matches!(r.rows, Rows::Fills(_)) {
-            if r.endpoint == "/api/v5/trade/fills" && r.count < r.limit {
-                r.endpoint = "/api/v5/trade/fills-history";
-                self.history_request(cx, r);
-            } else {
-                // Each endpoint is read for one page; a full one may hide more rows.
-                if r.open_window && r.count >= r.limit {
-                    r.completion.incomplete(
-                        safe_cex_engine::history::IncompleteReason::PageFull,
-                        "history is INCOMPLETE: OKX fills read one page and it was full",
-                    );
+            let recent = r.endpoint == FILLS_RECENT;
+            if r.open_window && r.count >= r.limit {
+                let pacing = if recent {
+                    PAGE_PACING_MS
+                } else {
+                    FILLS_ARCHIVE_PACING_MS
+                };
+                self.next_page(cx, r, PAGE_CAP, pacing);
+            } else if recent && r.count < r.limit {
+                // Both endpoints serve the same bills. A window continues below the
+                // recent endpoint's oldest one; a limited read keeps its single page.
+                r.after = if r.open_window {
+                    match (r.oldest.take(), r.after.take()) {
+                        (Some(a), Some(b)) => Some(if id_cmp(&a, &b).is_lt() { a } else { b }),
+                        (a, b) => a.or(b),
+                    }
+                } else {
+                    None
+                };
+                r.endpoint = FILLS_ARCHIVE;
+                r.pages = 0;
+                if let Some(r) = self.within_root_wait(cx, r, 0.0) {
+                    self.history_request(cx, r);
                 }
+            } else {
                 r.finish(cx);
             }
             return;
         }
         let (cap, enough) = match &r.rows {
-            Rows::Orders(_) => (50, false),
+            Rows::Orders(_) => (PAGE_CAP, false),
             Rows::Income(_) => (200, r.rows_seen >= r.limit),
             Rows::Trades(_) => {
                 r.finish(cx);
@@ -1209,9 +1296,33 @@ impl Okx {
                 self.history_request(cx, r);
                 return;
             }
+            if r.archive_orders {
+                r.archive_orders = false;
+                r.endpoint = ORDERS_ARCHIVE;
+                r.inst_type = r
+                    .instrument
+                    .as_deref()
+                    .map_or("SWAP", |id| self.instrument_type(id));
+                r.next_type = self.options.eea && r.instrument.is_none();
+                r.after = None;
+                r.oldest = None;
+                r.pages = 0;
+                r.rows_seen = 0;
+                // Both sources share the original root/deadline and the existing
+                // 100ms history continuation pacing.
+                let timer = cx.set_timer(PAGE_PACING_MS);
+                self.history.delayed.push((timer, r));
+                return;
+            }
             r.finish(cx);
             return;
         }
+        self.next_page(cx, r, cap, PAGE_PACING_MS);
+    }
+
+    /// Queues the page below the smallest id seen, unless the source's page
+    /// budget is spent or the cursor did not advance; either ends the read incomplete.
+    fn next_page(&mut self, cx: &mut Cx<'_, Pending>, mut r: Request, cap: usize, pacing_ms: f64) {
         if r.pages >= cap {
             if self.options.eea && r.instrument.is_none() {
                 let _ = cx.fail_context(
@@ -1247,16 +1358,50 @@ impl Okx {
             r.finish(cx);
             return;
         }
+        let mut r = if matches!(r.rows, Rows::Fills(_)) {
+            let Some(r) = self.within_root_wait(cx, r, pacing_ms) else {
+                return;
+            };
+            r
+        } else {
+            r
+        };
         r.after = r.oldest.take();
-        let timer = cx.set_timer(100.0);
+        let timer = cx.set_timer(pacing_ms);
         self.history.delayed.push((timer, r));
+    }
+
+    /// A later fills page must reach its own leg timeout before the root's wait
+    /// ends, so a slow walk stops `requestBudget` with its rows instead of timing out.
+    fn within_root_wait(
+        &self,
+        cx: &mut Cx<'_, Pending>,
+        mut r: Request,
+        delay_ms: f64,
+    ) -> Option<Request> {
+        if cx.now + delay_ms + LEG_TIMEOUT_MS < r.root().deadline() {
+            return Some(r);
+        }
+        if self.options.eea && r.instrument.is_none() {
+            let _ = cx.fail_context(
+                r.root(),
+                "OKX composite history ran out of request time; incomplete source",
+            );
+            return None;
+        }
+        r.completion.incomplete(
+            safe_cex_engine::history::IncompleteReason::RequestBudget,
+            "OKX history ran out of request time; older rows were not fetched",
+        );
+        r.finish(cx);
+        None
     }
 
     /// A failed page never claims absence. With accepted rows a query returns
     /// them plus one incomplete marker; with none it rejects. Lookups and EEA
     /// composite reads stay strict, as their caps and stalls are.
     pub(crate) fn history_failed(
-        &mut self,
+        &self,
         cx: &mut Cx<'_, Pending>,
         mut r: Request,
         error: impl Into<safe_cex_engine::VenueError>,
@@ -1281,12 +1426,19 @@ impl Okx {
         );
         r.finish(cx);
     }
+    /// A page that was never sent fails strictly until rows are accepted; after
+    /// that it ends the read `laterPageFailed`, as a failed later response does.
     pub(crate) fn history_sign_failed(
+        &self,
         cx: &mut Cx<'_, Pending>,
         r: Request,
         error: safe_cex_engine::VenueError,
     ) {
-        let _ = cx.fail_context(r.root(), error);
+        if r.accepted == 0 || r.is_lookup() || (self.options.eea && r.instrument.is_none()) {
+            let _ = cx.fail_context(r.root(), error);
+            return;
+        }
+        self.history_failed(cx, r, error);
     }
     pub(crate) fn retire_history(&mut self, owner: Owner) {
         self.history
@@ -1298,7 +1450,7 @@ impl Okx {
             root.leg(
                 cx,
                 ReadLegPolicy {
-                    timeout_ms: 20_000,
+                    timeout_ms: LEG_TIMEOUT_MS as u32,
                     pacing: None,
                 },
             )
@@ -1309,7 +1461,7 @@ impl Okx {
                 Policy {
                     operation: Operation::Read,
                     credential: None,
-                    timeout_ms: 20_000,
+                    timeout_ms: LEG_TIMEOUT_MS as u32,
                     pacing: None,
                     retry: RetryPolicy::Never,
                 },
@@ -1382,7 +1534,7 @@ impl Okx {
             Ok(id) if streamed && public => cx.stream_response(id, ArrayAt::EnvelopeField("data")),
             Ok(_) => {}
             Err((Pending::History(read), error)) => {
-                Self::history_sign_failed(cx, *read, error.read_venue_error())
+                self.history_sign_failed(cx, *read, error.read_venue_error())
             }
             Err(_) => unreachable!("history submission retains its pending"),
         }

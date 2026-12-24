@@ -1,10 +1,88 @@
 # safe-cex Rust engine
 
+Protective-amend guards that end before a mutation carry the closed cause
+`PROTECTIVE_AMEND_REFUSED` with `notSent`. This includes a changed original,
+missing protected side, crossed trigger or stale reference (TEALSTREET-NEXT-EQT,
+EQQ, EYP, EZN), an OKX stop that changed while its native parameters were read
+(FAH), a Bybit Partial stop no longer open when its edit is planned (FAV), and
+Hyperliquid's refusal of linked TP/SL edits it cannot carry (DZG). The cause survives worker command classification and diagnostic
+tags; a typed `order.rejected` notice is a warning. Command completion and journal
+projection drop it for any other outcome, protection loss/restoration, partial
+counts/IDs or any element that was not `notSent`, so those failures keep their existing severity.
+Hosts should show an eligible refusal as a warning and leave the command terminal;
+the cause grants no retry or permission to bypass a guard.
+
 One exchange engine for the browser worker and Cloudflare Workers
 (WebAssembly) and for servers (native). The design, the gates and the banned
 patterns are in [`docs/plans/RUST_REWRITE.md`](../docs/plans/RUST_REWRITE.md).
 
+The WASM host declarations import shared native capability types from
+`hosts/wasm/js/capabilities.d.mts`. The wire reader re-exports those same types.
+Keep the host's declaration graph independent of the wire reader's SDK store
+projections so standalone Workers consumers do not inherit browser SDK sources.
+`hosts/wasm/js/write-plan-contract.test.mjs` checks that boundary with strict
+NodeNext declarations and no skipped library checks.
+
+Completed market and ticker snapshots release unused parser growth capacity
+before the store builds lookup tables and native UI frames. Live recovery can
+still append an omitted ticker. Keeping the unused catalogue slots through frame
+projection raises the WASM memory high-water mark, which cannot shrink afterward.
+
+Lost-order cancel routing keeps the latest 64 dropped open rows for one day.
+An account reset keeps its previous open rows separately until a valid `ORDERS`
+section confirms which were dropped. These candidates cannot evict confirmed
+lost copies, even across unreadable snapshots. Candidate storage is bounded by
+the largest reset batch still pending, and all copies expire after one day.
+Capacity eviction leaves one timestamp for the same retention window, so venues
+can refuse a cancel that could also cancel an evicted, now-hidden sibling.
+
+Venue-reported positive position leverage is authoritative. Market settings,
+including successful settings writes, only fill unknown position leverage;
+they cannot confirm a new leverage for an existing position. Fills retain each
+hedged side's leverage and the selected margin-mode boundary.
+
+Position population proof and the venue rejection audit are documented in
+[`POSITION_COMPLETENESS.md`](POSITION_COMPLETENESS.md). Consumers must require
+`loaded.positionsComplete` before interpreting an empty table as flat.
+
+`loaded.ordersStale` (STATUS loaded bit 6) means a socket that carries account
+orders closed or reopened, and the account has not been listed whole since.
+`loaded.orders` stays true and the last rows stay visible, so reads and cancels
+keep working. A writer that acts on a missing order, as automatic stop loss does,
+must wait for it to clear, with a limit: some venues list orders again slowly, or
+not at all after a failed read. An older source never sends the bit.
+
+- `set_orders` and `commit_orders_snapshot` end a gap, so call them only with the
+  whole account's orders. For one part, or rows kept after a failed or discarded
+  read, use `set_orders_part` / `commit_orders_snapshot_part`.
+- `commit_orders_read` ends a gap once every key of its account scope was read by
+  requests sent after it, with no market refused and no row unreadable.
+  `set_orders_loaded` never does.
+- A Business socket counts only where `Venue::business_carries_orders` says so
+  (OKX stop orders).
+- On venues without `commit_orders_read`, a list asked for before the reopen and
+  answered after it still ends the gap. So does a list with an unreadable row, on
+  most of them: a clear flag does not prove that an order nobody could read is absent.
+- A list read while the socket is still down clears the flag until the socket
+  reopens.
+
 ## Crates
+
+### Hosted account stop diagnostics
+
+The hosted server's `op:error` keeps `data[0]` as `"account stopped"` and adds
+`data[1].reason`: `resume-expired`, `removed`, `replaced`, `crashed` or `unknown`.
+The actor's first recorded disposal owns the reason, so later cleanup cannot
+relabel it. Resume grace expiry records `resume-expired`; page removal/orphaning
+and explicit DELEGATED release record `removed`; settings/public-data rebuilds and concurrent replacement
+record `replaced`; repeated signer failures and unexpected actor termination
+record `crashed`. An absent or unclassified cause records `unknown`.
+
+A planned drain still uses the existing `moving` envelope only when both the
+actor's first cause and the active user/box drain prove that move. Other errors
+keep their original envelope. Reasons are diagnostic only: the 60-second resume
+window, ownership, signing and teardown behavior are unchanged. Consumers must
+keep unknown or absent reasons observable as errors.
 
 ### Host ownership observation and teardown
 
@@ -51,6 +129,47 @@ EIP-712 venues encode their fixed domain and message words locally. Shared crypt
 combines their hashes with the EIP-191 `0x1901` prefix and signs the digest; the
 dynamic ABI parser is used only by independent tests.
 
+## Position unrealized PnL (TEAL-146)
+
+Public `Position.unrealizedPnl` is USD-valued on inverse markets. The engine's
+output boundary converts settle-coin PnL at a finite positive ticker mark and
+preserves the coin amount in `extra.unrealizedPnlNative`. Before that mark is
+available it retains the snapshot's `abs(notional) / abs(contracts)` valuation;
+if neither valuation is usable, the existing numeric display default is zero.
+Zero native PnL needs no price. A last trade or entry price never overrides a
+valid mark. Changes to that market's mark republish position output even if
+the private position row has not changed.
+
+| SDK product                                                                                           | Venue PnL field and unit                                  | Conversion owner                                                                                  |
+| ----------------------------------------------------------------------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Bybit inverse perpetuals and dated futures (`bybitinverse`, plus `bybit` with `enableInverseMarkets`) | `unrealisedPnl`, settle coin                              | Engine output; internal positions and balance calculations retain native inputs                   |
+| Binance COIN-M perpetuals and delivery futures (`binanceinverse`, `Variant::CoinM`)                   | REST `unRealizedProfit`, private stream `up`, margin coin | Engine output                                                                                     |
+| Bitget Classic COIN-FUTURES (`bitgetinverse`)                                                         | `unrealizedPL`, margin coin                               | Engine output; inverse UTA remains unsupported                                                    |
+| OKX inverse swaps and supported EEA X-Perps (`okx`, `okxdemo`, `okxeu`, `okxeudemo`)                            | `upl`, settlement currency                                | OKX's mapper already converts base-coin `upl` at mark; engine output passes its USD value through |
+
+The other current discovery paths do not expose inverse positions: Kraken lists
+only `PF_` products (excluding `PI_`/`FI_` inverse contracts); KuCoin selects
+USDT-settled, non-expiring futures; Phemex selects USDT/USDC `PerpetualV2`.
+Binance PM uses the USD-M catalogue. Other venue mappers do not set inverse
+market metadata. These exclusions do not claim those exchanges lack inverse
+products.
+
+`Store::public_positions`, binary position frames, host display projections and
+algo snapshots share this output policy. Frame-fed consumers already receive
+USD PnL and republish it unchanged, even with a local catalogue and a different
+mark. Do not multiply the public field by a price again. OKX's converted PnL
+must not be labeled as a native coin amount.
+
+NX's `UnrealizedPnlColumn` already reads the public USD field directly and uses
+the native extra only for its coin tooltip. No NX consumer conversion is needed.
+The mobile inverse-placeholder removal remains a consumer follow-up after its
+SDK/host version includes this contract.
+
+The historical `parity/MANIFEST-SPEC.md` was removed with the old JS-emulating
+port in `e3c58fb1eb`. Its representation and deliberate-divergence decisions
+do not require a second currency field here: AGT-391 already established this
+USD/native pair. The retained TS references mirror the mark-first policy.
+
 ## Commands
 
 From `sdk-rs/`, with the toolchain pinned by `rust-toolchain.toml`:
@@ -81,6 +200,27 @@ the typed write handoff and consume its single-use binding through
 `Engine::claim_websocket_write` immediately before the physical send. The shared
 write lifecycle reports transport-neutral timeout and unproven-outcome errors.
 
+## Journal-only Unknown telemetry
+
+Sometimes only the write journal makes a command Unknown: a released, answered
+write is refused with a granted resend, and that resend is never released. In
+that case the engine reports exactly one `order.outcome_unknown` event. It names
+the released write's request and HTTP status, and uses the venue's
+`unknown_outcome_telemetry` projection, or a closed default (`command`,
+`outcome`, `request`, `status`). It is published at `drain_actions` only for a
+terminal Unknown.
+
+The journal can also project Unknown over a terminal the venue failed without
+`Outcome::Unknown`: an accepted ID over the retained-ID field budget, an
+unproven row, or inherited uncertainty. That report names the latest released
+write and its status, if one was answered. It is published only for a venue with
+its own `unknown_outcome_telemetry` projection. If the venue emitted its own `order.outcome_unknown` for that
+command, the engine adds nothing. Attribution uses the event's `command` field
+(a number, or a decimal suffix such as `asterdex.7`), or otherwise the delivery's
+command. Engine-owned sources (transport loss, unproven replies) are recorded
+with or without a hook, so the journal never names a write in their place. They
+are still published only through a venue hook.
+
 ## Bybit ticker reference freshness
 
 Bybit derivatives omit unchanged fields from ticker deltas. Only references
@@ -90,6 +230,17 @@ untyped ticker frames, and explicitly unknown references retire that proof.
 REST seeds and other symbols' traffic cannot supply it. The protective-amend
 freshness limit remains five seconds without confirmation; unknown prices stay
 unknown. Spot, options and Hyro retain their existing snapshot/observation rules.
+
+## Ticker reference seen-times across table replacement
+
+`Store::reference_seen_at` dates a symbol's last, mark and index price on the
+engine host clock; protective-edit freshness gates read it. `Store::set_tickers`
+replaces the table but keeps a surviving symbol's seen and observed times for each
+of those prices whose value is bitwise unchanged (AGT-55). Market rediscovery
+carries existing rows, so re-dating them passed a stale mark as fresh. New symbols
+and changed values are stamped now. A REST refresh that returns an identical
+price is therefore not a new observation; a venue that genuinely re-read it
+reports that with `observe_ticker_fields`.
 
 ## Browser request-failure diagnostics
 
@@ -102,6 +253,25 @@ fixed API vocabulary survives, all other segments become `:segment`, at most eig
 segments plus `:more`. Origins, queries, fragments, bodies and headers are excluded.
 The SDK adds the actual venue; consumers may retain a bounded recent breadcrumb.
 These diagnostics neither retry requests nor add a second user-facing error.
+The same event carries closed preparation-stage and route-kind labels, an encoded
+standard/tunnel error class (`syntax_error` denotes SyntaxError), and prepare versus
+budget-wait durations capped at one hour. The routing adapter reports actual await
+stages; missing provider observations stay unknown. Wire time is excluded. No raw
+error name, input, account identity, credential or URL enters these fields.
+
+Post-release JS HTTP failures retain a closed cause label in the existing engine
+error string (timeout, disconnect, direct-fetch, response-decode, aborted, disposed,
+tunnel or unknown). Raw errors, configs, URLs and nested causes never cross that
+boundary; group failures are classified only after every physical handoff.
+This diagnostic summary does not alter native error kind, retry or owner policy.
+
+Hyperliquid `/info` quota admission tags a proven pre-send deadline refusal with
+closed cause `info_admission` and fixed title `HTTP admission deadline expired`.
+It retains Timeout/NotSent and the original deadline, budget, retry and delivery.
+Generic relay readiness failures and errors after handoff keep their existing paths;
+`phase=preparing` alone does not prove an admission failure. The host copies only
+allowlisted `info_*` admission facts (bounded counts and milliseconds, closed class,
+stage and storage labels) from the refusal into its `http.request_failed` fields.
 
 ## Startup discovery deadlines
 
@@ -140,7 +310,12 @@ from wasm; engine issuance retains numeric bounded deadlines. TS conservatively
 labels non-GET methods `orderWrite` regardless of hints while honoring the
 explicit remaining engine deadline. Labels grant no send or retry authority.
 Timeouts name class, budget and elapsed milliseconds, including host diagnostics
-when engine expiry wins the timer race. HOW readiness remains capped at 30 s
+when engine expiry wins the timer race. A read's expiry also gives the venue's
+`request.failed` report `kind=timeout` when the venue attached none, so hosts
+handle it as a transient read failure instead of an unclassified error; write
+expiries stay unclassified and visible. Note `class=orderRead` covers every
+credentialed background read and command reads such as candles, not only open
+orders. HOW readiness remains capped at 30 s
 inside the same original deadline. Legacy GET paths use exact catalogue/history/
 order components; unknown paths use the 20 s read default and non-GET requests
 conservatively use the short write default. Explicit transport deadlines win.
@@ -174,6 +349,20 @@ stream and full raw-ID comparisons are retained. Production crypto globals are
 never patched, and signing stays cryptographic unless a test explicitly supplies
 its separate source. Test fixtures deliberately inject both sources through the
 `test-support` feature; production constructors have no implicit seeded mode.
+
+## Builder-fee exemption (TEAL-571)
+
+The registry resolves `EngineOptions::builder_fee_exempt` (`builderFeeExempt`, default false)
+with the venue and effective account mode using the `builderFee` table in
+`construction-rules.json`. Web approval callers use the same table. LOCAL, COSIGNED and
+DELEGATED engines share the trading policy. Public-only engines have no builder fees.
+
+The decision covers Hyperliquid (including spot), Lighter (including Robinhood),
+AsterDEX V3 and GRVT. Venue adapters consume it before assembling orders or requesting
+approval. Orderly broker identity, Paradex partner data and Derive referral attribution
+are separate venue fields. Hosted servers take the exemption from the verified proxy
+token (`hosts/server/DESIGN.md`, Authentication). `registry/tests/builder_fee_policy.rs`
+covers the decision matrix.
 
 ## Account transport routing
 
@@ -294,6 +483,11 @@ also accepts legacy revision 0/1, including revision 1 with or without financial
 tails. SDK event `id` uses execution identity when present, while `orderId`
 retains attribution. Account snapshots never consume these events. Synthetic or
 cumulative-order fills do not invent execution IDs or financial values.
+A venue whose live row is one execution passes that row's native trade/execution
+ID as `Fill.id` (AGT-83), so equal partial fills of one order stay distinct from
+a replay; host and algo consumers attribute fills by `order_id` only. Where the
+TypeScript reference emits the order ID instead, the replay gate's
+`executionId` divergence is declared in `harness/accepted-differences.json`.
 
 Financial conventions remain those of each live venue event. Hyperliquid close
 events report net realized PnL (`closedPnl - fee`) and the execution fee; opening
@@ -309,3 +503,95 @@ generation fences. Core preserves captured slot/scope through streamed and
 buffered continuations, suppresses recovery on missing lists, and emits ordered
 `Notice::AccountAuth` context to the host. Public/unsigned/trading requests remain
 untagged; generic HTTP or business success is not credential evidence.
+
+
+## Expected order refusal causes (TEAL-208)
+
+`VenueError.causeCode` adds two closed values without changing `kind`, `outcome`,
+legacy message text, or the meaning of `venueCode`:
+
+- `REDUCE_ONLY_NO_POSITION`: native evidence says there is no position to close.
+- `POST_ONLY_WOULD_TAKE`: native evidence says post-only would take liquidity.
+
+The optional field reaches WASM `done.detail`, `ExchangeError`, worker command
+serialization, and the public error-event classification. Background
+`order.rejected` events carry it in `fields.causeCode`. The host declaration
+exports `OrderRefusalCause`; TS command classification accepts only those two
+values. Unknown codes remain untyped, even if their messages contain those words.
+The UI chooses warning colour; SDK error levels and write authority stay unchanged.
+
+No-position command mappings cover OKX 51169, Bitget Classic 22002/31008 and UTA
+25227/25601, BingX 101205, Bitunix 30004/30018, GRVT's captured 2400,
+KuCoin's captured 300009, and Paradex REDUCE_ONLY_NO_POSITION. The existing exact
+captured text/status guards on GRVT and KuCoin remain in force. Post-only mappings
+cover Binance -5022 placements, BingX 101215, BloFin 102060 amends, Crypto.com
+43005, Coinbase derivatives 11054, Hyperliquid BadAloPx rows and Kraken
+postWouldExecute sends. Native post-only cancellations also carry the cause for
+Bybit EC_PostOnlyWillTakeLiquidity, Bitget post_only_cancel, OKX cancelSource 31,
+Lighter canceled-post-only, Paradex POST_ONLY_WOULD_CROSS and Backpack PostOnlyTaker.
+Backpack StopWithoutPosition carries the no-position cause.
+
+BingX 109420 reports absent position state without proving pre-execution refusal;
+it retains its Unknown outcome, stops later serial writes and stays untyped.
+
+Broader reduce-only refusals (including Binance/Aster -2022, Bybit 110017,
+Phemex 11011, Hyperliquid ReduceOnly, Lighter canceled-reduce-only and WOO's
+insufficient-position refusal) do not establish an absent position and stay
+untyped. A replacement that loses the original, an uncertain command or a
+partially effective command must retain error presentation; the engine clears
+expected-refusal causes when aggregating such commands. Per-element evidence is
+retained so consumers can still inspect individual refusals.
+
+The published WEEX and Orderly error tables contain no dedicated codes for either
+case; their command errors stay untyped. Backpack's REST error schema likewise
+has no documented dedicated code, so its new mapping uses documented stream
+expiry reasons only. No speculative code or message-substring mapping is added.
+
+## Independent cascade cleanup (TEAL-362)
+
+After a venue proves an entry cancelled without a fill, managed cascade calls can
+opt in through `Venue::independent_write_plans` and use
+`Cx::plan_independent_writes` on the exact delivered context. This retains the
+original command and journal. The first activation fixes a maximum of 120 physical
+attempts and a deadline no later than 120 seconds or the original command bound;
+repeated activation cannot replenish either. New calls inherit the deadline.
+
+A transport failure or unproven HTTP envelope records the original Unknown attempt
+before the failure callback. Only that failed leg is retired. A fresh sibling read
+or cancel may continue, while the uncertain cancel's context and resend authority
+remain revoked. Streamed Plans retain these journal rows rather than compacting
+them. Ordinary dependent writes keep their existing stop behavior.
+
+Binance, OKX, BingX, AsterDEX and Backpack use this scope for managed cascades.
+GRVT and WOO retain their native journals and signing/session codecs. Their
+cancellation queues admit an engine-owned native cleanup lease during original
+Cancel dispatch. Every physical request consumes a fixed credit and is attributed
+to that exact owner. The same absolute deadline bounds queued, HTTP, signing,
+login and pacing waits; completion revokes the lease and retires its requests.
+Draining a native cleanup packet produces `Action::BoundedHttp` with its absolute
+engine-clock deadline, including after signing. Native transports must support
+`request_bounded`; browser hosts require prepare/bind/dispatch support and recheck
+the deadline after preparation and immediately before dispatch. Native final sends
+check both the engine clock and the monotonic timeout, including queued HOW sends.
+Unsupported transports refuse the packet. Ordinary native HTTP keeps its existing contract.
+Every venue retains its entry-fill, link, side and protection checks. At the
+cleanup deadline the engine drains active calls through native failure reporting,
+then seals once with per-leg manual-check warnings. Confirmed sibling cleanup
+removes only that sibling's warning, never the original Unknown outcome.
+
+## Diagnostic copies
+
+`safe_cex_engine::diagnostic` is the shared native text policy for journals,
+error formatting, hosted notices and telemetry. It removes credential fields,
+URL queries, long opaque tokens and private-key PEM text before clipping;
+quoted values and nested JSON receive the same bounded inspection. JSON parse
+failures and unsupported encoded text are omitted. Inputs over
+64 KiB or beyond sixteen inspection levels are omitted. Closed signer timeout
+and unmatched-response records retain their existing request-ID hash role;
+admission-refusal records retain validated server-issued attempt IDs or null.
+Legacy error wrappers retain validated numeric, hex and UUID reconciliation IDs.
+Credential-bearing Debug forms omit field values. Diagnostic serialization
+scrubs native error text without mutating engine errors or live signing/transport data.
+Browser error text continues through the caller's TypeScript diagnostic redactor;
+the native text inspector is not linked into WASM.
+The hosted server reports panic locations without forwarding panic payloads.

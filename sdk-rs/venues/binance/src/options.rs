@@ -12,6 +12,25 @@ use safe_cex_engine::{Cx, ErrorKind, Level, Response, TimerId, VenueError};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
+/// Binance European Options orders, from `POST /eapi/v1/order`
+/// (developers.binance.com/docs/derivatives/option/trade/New-Order): `type` LIMIT
+/// only, with a price; `timeInForce` GTC, IOC or FOK plus the `postOnly` flag;
+/// `reduceOnly` with no time-in-force condition; no trigger, take-profit,
+/// stop-loss or implied-volatility parameter. eapi has no modify endpoint, so
+/// an amend cancels and places. Account greeks come from `/eapi/v1/marginAccount`.
+pub(crate) const OPTION_CAPABILITIES: safe_cex_engine::OptionCapabilities =
+    safe_cex_engine::OptionCapabilities {
+        chain: true,
+        account_greeks: safe_cex_engine::OptionGreeksSource::Venue,
+        iv_orders: false,
+        market_orders: false,
+        trigger_orders: false,
+        resting_reduce_only: true,
+        native_amend: false,
+        time_in_force: &safe_cex_engine::OptionCapabilities::EVERY_TIME_IN_FORCE,
+        rfq: safe_cex_engine::OptionRfq::None,
+    };
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Kind {
     Markets,
@@ -180,6 +199,11 @@ fn option_market(
         premium_asset: Some(row.quote_asset.clone()),
         style: Some("european".into()),
         settlement: Some("cash".into()),
+        // Binance names a chain, and the index it settles against, by its underlying (`BTCUSDT`).
+        chain: Some(contract.underlying.clone()),
+        index: Some(contract.underlying.clone()),
+        // The catalogue lists trading options only; none has settled.
+        settlement_price: None,
     };
     let market = Market {
         id: row.symbol.clone(),
@@ -207,10 +231,12 @@ fn option_market(
         },
         contract_size: Some(1.),
         is_expiring: Some(true),
-        is_inverse: None,
+        is_inverse: Some(false),
         is_spot: None,
         is_perpetual: None,
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     };
@@ -672,12 +698,13 @@ impl BinanceFutures {
                 cx.store.set_currency_balances(currencies);
             }
             Kind::Positions => {
+                cx.store.invalidate_positions();
                 let rows: Vec<PositionRow> =
                     serde_json::from_str(body).map_err(|_| error("Malformed option positions"))?;
                 let mut positions = Vec::new();
                 for row in rows {
                     let quantity = finite(&row.quantity)?;
-                    if quantity == 0. {
+                    if quantity == 0. && finite(&row.mark_value)? == 0. {
                         continue;
                     }
                     if cx.store.market(&row.symbol).is_none() {
@@ -732,13 +759,17 @@ impl BinanceFutures {
                     })
                     .collect();
                 cx.store.set_positions(positions);
+                cx.store.reconcile_positions(true);
                 cx.store.set_settings(settings);
             }
             Kind::Orders => {
                 let rows: Vec<OrderRow> =
                     serde_json::from_str(body).map_err(|_| error("Malformed option orders"))?;
+                // The cover never speaks for a contract this client does not carry; a row
+                // naming none might be on a carried one, so it still fails the read.
                 let orders = rows
                     .into_iter()
+                    .filter(|r| r.symbol.is_empty() || cx.store.market(&r.symbol).is_some())
                     .map(|r| r.order(cx.now))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut seen = HashSet::new();
@@ -770,14 +801,20 @@ impl BinanceFutures {
                     .token
                     .take()
                     .ok_or_else(|| error("Missing order snapshot token"))?;
+                // Every row above mapped, so a read no row changed under covers the account.
+                let scope = safe_cex_engine::order_read_cover::OrderReadScope::Account {
+                    key: "options",
+                    account: &["options"],
+                };
                 // The token spans the entire response; no older read can clear a new mark.
                 if cx.store.orders_snapshot_current(&token)
                     && !self.option_state.orders_owed
-                    && cx.store.commit_orders_snapshot([token], |_| {
-                        self.account.observe_snapshot_orders(&orders);
-                        orders
-                    })
+                    && cx
+                        .orders_read_refusals(scope, |_| true, &orders)
+                        .is_some_and(|refused| refused.is_empty())
                 {
+                    self.account.observe_snapshot_orders(&orders);
+                    let _ = cx.commit_orders_read(scope, |_| true, orders, &[]);
                     cx.orders_reconciled_since(None, request.read_epoch);
                 }
             }

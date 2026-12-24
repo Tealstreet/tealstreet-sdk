@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 use safe_cex_engine::Engine;
 use safe_cex_engine::model::*;
 use safe_cex_engine::{Action, Command, Event, HttpRequest, Method, Notice, Response, SocketId};
@@ -124,6 +125,19 @@ impl H {
         self.event(Event::WsOpened { socket });
         self.event(Event::WsMessage { socket, text });
     }
+    fn balance_read(&mut self) -> Option<HttpRequest> {
+        let i = self
+            .http
+            .iter()
+            .position(|r| r.url.contains("/balance-allowance?"))?;
+        Some(self.http.remove(i))
+    }
+    /// Answers an amend's balance read with ample funds.
+    fn fund(&mut self) {
+        while let Some(read) = self.balance_read() {
+            self.respond(read, 200, r#"{"balance":"1000000000","allowances":{}}"#);
+        }
+    }
     fn writes(&self) -> usize {
         self.http
             .iter()
@@ -162,10 +176,100 @@ fn replace(h: &mut H, command: u32) {
         price: Some(0.6),
         amount: None,
     });
+    h.fund();
     h.response("/order", 200, r#"{"canceled":["o1"],"not_canceled":{}}"#);
 }
 fn ack(id: &str) -> String {
     json!({"success":true,"orderID":id,"status":"live","errorMsg":""}).to_string()
+}
+
+#[test]
+fn unknown_hook_native_projection_is_once_and_nx_closed() {
+    for (status, body, count) in [
+        (200, "not json", 1),
+        (503, r#"{"error":"unavailable"}"#, 1),
+        (200, r#"{"success":false,"errorMsg":"refused"}"#, 0),
+    ] {
+        let mut h = H::new();
+        h.command(Command::PlaceOrders {
+            command: 93,
+            orders: vec![order()],
+        });
+        let request = h.take("/order");
+        h.respond(request.clone(), status, body);
+        let events: Vec<_> = h
+            .events
+            .iter()
+            .filter(|e| e.code == "order.outcome_unknown")
+            .collect();
+        assert_eq!(events.len(), count);
+        assert_eq!(h.failures.len(), 1);
+        if let Some(event) = events.first() {
+            assert!(
+                event
+                    .fields
+                    .contains(&("request", request.id.0.to_string().into()))
+            );
+            assert!(event.fields.contains(&("status", status.into())));
+            let keys: Vec<_> = event.fields.iter().map(|(key, _)| *key).collect();
+            assert_eq!(
+                keys,
+                [
+                    "command",
+                    "outcome",
+                    "placedOrderIds",
+                    "unknownIndices",
+                    "request",
+                    "status"
+                ]
+            );
+        }
+        assert_eq!(h.writes(), 0);
+        h.respond(request, status, body);
+        assert_eq!(
+            h.events
+                .iter()
+                .filter(|e| e.code == "order.outcome_unknown")
+                .count(),
+            count
+        );
+    }
+}
+
+#[test]
+fn unknown_hook_native_transport_omits_status_and_hex_ids_stay_in_the_journal() {
+    let mut h = H::new();
+    let native_id = format!("0x{}", "ab".repeat(32));
+    h.command(Command::PlaceOrders {
+        command: 94,
+        orders: vec![order(), order()],
+    });
+    h.response("/order", 200, &ack(&native_id));
+    let request = h.take("/order");
+    h.event(Event::HttpFailed {
+        request: request.id,
+        error: "SYNTHETIC transport loss",
+    });
+    assert_eq!(
+        h.failures[0].partial.as_ref().unwrap().order_ids,
+        [native_id]
+    );
+    let events: Vec<_> = h
+        .events
+        .iter()
+        .filter(|e| e.code == "order.outcome_unknown")
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].fields.len(), 5);
+    assert!(events[0].fields.contains(&("placedOrderIds", "".into())));
+    assert!(events[0].fields.contains(&("unknownIndices", "1".into())));
+    assert!(
+        events[0]
+            .fields
+            .contains(&("request", request.id.0.to_string().into()))
+    );
+    assert!(!events[0].fields.iter().any(|(key, _)| *key == "status"));
+    assert_eq!(h.writes(), 0);
 }
 
 #[test]
@@ -366,26 +470,22 @@ fn oversized_native_unknown_has_one_report_and_indexed_outcomes_without_resend()
                 events[0]
                     .fields
                     .iter()
-                    .any(|(key, value)| *key == "placedCount" && *value == (index as f64).into())
+                    .any(|(key, value)| *key == "placedOrderIds" && value.as_str() == Some(""))
+            );
+            assert!(events[0].fields.iter().any(|(key, value)| *key == "request"
+                && value.as_str() == Some(request.id.0.to_string().as_str())));
+            assert!(
+                events[0]
+                    .fields
+                    .iter()
+                    .any(|(key, value)| *key == "command" && value.as_str() == Some("command.91"))
             );
             assert!(
                 events[0]
                     .fields
                     .iter()
-                    .any(|(key, value)| *key == "unknownRequest"
-                        && value.as_str() == Some("place election-Yes"))
-            );
-            assert!(
-                events[0]
-                    .fields
-                    .iter()
-                    .any(|(key, value)| *key == "command" && *value == 91u32.into())
-            );
-            assert!(
-                events[0]
-                    .fields
-                    .iter()
-                    .any(|(key, value)| *key == "elementIndex" && *value == (index as f64).into())
+                    .any(|(key, value)| *key == "unknownIndices"
+                        && value.as_str() == Some(index.to_string().as_str()))
             );
             assert_eq!(h.writes(), 0);
             let original = error.clone();
@@ -482,12 +582,15 @@ fn dispatched_ambiguous_writes_are_unknown_without_resend_or_replacement() {
                     command: 91,
                     ids: vec!["o1".into()],
                 }),
-                "amend-cancel" => h.command(Command::AmendOrder {
-                    command: 91,
-                    id: "o1".into(),
-                    price: Some(0.6),
-                    amount: None,
-                }),
+                "amend-cancel" => {
+                    h.command(Command::AmendOrder {
+                        command: 91,
+                        id: "o1".into(),
+                        price: Some(0.6),
+                        amount: None,
+                    });
+                    h.fund();
+                }
                 "replacement" => {
                     replace(&mut h, 91);
                     h.response("/data/order/o1", 200, &detail("o1", "CANCELED", 4.));
@@ -537,11 +640,16 @@ fn dispatched_ambiguous_writes_are_unknown_without_resend_or_replacement() {
             );
             let text = error.legacy_text().to_ascii_lowercase();
             assert!(
-                text.contains("unknown") && text.contains("check open orders"),
+                text.contains("confirm")
+                    && text
+                        .to_ascii_lowercase()
+                        .replace("check your open orders", "check open orders")
+                        .contains("check open orders"),
                 "{text}"
             );
             assert!(
-                !text.contains("refused") && !text.contains("order is gone"),
+                !text.contains("refused")
+                    && !text.contains("order was cancelled and its replacement was declined"),
                 "{text}"
             );
             assert!(
@@ -805,7 +913,10 @@ fn a_limit_whose_replacement_is_refused_says_the_order_is_gone() {
     h.response("/data/order/o1", 200, &detail("o1", "CANCELED", 4.0));
     h.response("/order", 400, r#"{"error":"not enough balance"}"#);
     let error = h.done.last().unwrap().1.clone().unwrap_err();
-    assert!(error.contains("order is gone"), "{error}");
+    assert!(
+        error.contains("order was cancelled and its replacement was declined"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -825,6 +936,7 @@ fn amend_preflight_and_conflicting_mutations_fail_before_cancel() {
         price: Some(0.6),
         amount: None,
     });
+    h.fund();
     assert_eq!(h.writes(), 1);
     h.command(Command::CancelOrders {
         command: 3,
@@ -908,6 +1020,7 @@ fn ambiguous_cancel_failure_is_not_retried_and_unlocks_the_old_order() {
         price: Some(0.6),
         amount: None,
     });
+    h.fund();
     let request = h.take("/order");
     h.event(Event::HttpFailed {
         request: request.id,
@@ -1028,7 +1141,7 @@ fn partial_batch_errors_return_every_acknowledged_id_for_network_and_venue_failu
         assert_eq!(result["totalOrderCount"], 2);
         assert_eq!(result["failedOrderIndex"], 1);
         assert!(result["message"].as_str().unwrap().contains(if network {
-            "outcome is unknown. Check Open Orders"
+            "We couldn’t confirm this change. Check your open orders before trying again."
         } else {
             "insufficient"
         }));
@@ -1320,6 +1433,7 @@ fn final_missing_or_null_matched_size_never_proves_zero_fills() {
             price: Some(0.6),
             amount: None,
         });
+        h.fund();
         h.response(
             "/order",
             200,
@@ -1558,12 +1672,84 @@ fn cancellation_with_symbol_uses_native_id_without_store_lookup() {
             id: "unseen".into(),
             symbol: "unknown".into(),
         }],
+        own_orders: true,
     });
     let request = h.take("/orders");
     assert_eq!(request.method, Method::Delete);
     assert_eq!(request.body.as_deref(), Some(r#"["unseen"]"#));
     h.respond(request, 200, r#"{"canceled":["unseen"],"not_canceled":{}}"#);
     assert!(matches!(&h.done[..], [(91, Ok(_))]));
+}
+#[test]
+fn rowless_named_cancel_requires_algo_ownership_before_any_write() {
+    for ids in [vec!["unseen"], vec!["o1", "unseen"], vec!["unseen", "o1"]] {
+        let mut h = H::new();
+        h.command(Command::CancelOrdersWithSymbols {
+            command: 93,
+            orders: ids
+                .iter()
+                .map(|id| CancelOrderRef {
+                    id: (*id).into(),
+                    symbol: "wrong-market".into(),
+                })
+                .collect(),
+            own_orders: false,
+        });
+        assert_eq!(h.writes(), 0);
+        assert!(matches!(&h.done[..], [(93, Err(_))]), "{:?}", h.done);
+        let [error] = h.failures.as_slice() else {
+            panic!("{:?}", h.failures)
+        };
+        assert!(
+            error.message.contains("Order unseen not found"),
+            "{error:?}"
+        );
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+        assert!(h.e.store().order("o1").is_some());
+    }
+}
+
+#[test]
+fn listed_named_cancel_succeeds_for_either_caller() {
+    for own_orders in [false, true] {
+        let mut h = H::new();
+        h.command(Command::CancelOrdersWithSymbols {
+            command: 94,
+            orders: vec![CancelOrderRef {
+                id: "o1".into(),
+                symbol: "wrong-market".into(),
+            }],
+            own_orders,
+        });
+        let request = h.take("/orders");
+        assert_eq!(request.method, Method::Delete);
+        assert_eq!(request.body.as_deref(), Some(r#"["o1"]"#));
+        h.respond(request, 200, r#"{"canceled":["o1"],"not_canceled":{}}"#);
+        assert!(matches!(&h.done[..], [(94, Ok(_))]));
+        assert!(h.e.store().order("o1").is_none());
+    }
+}
+
+// An algo's own rowless cancel retains the venue's unknown-order refusal.
+#[test]
+fn a_rowless_named_cancels_not_found_answer_fails_never_cancelled() {
+    let mut h = H::new();
+    h.command(Command::CancelOrdersWithSymbols {
+        command: 92,
+        orders: vec![CancelOrderRef {
+            id: "unseen".into(),
+            symbol: "wrong-market".into(),
+        }],
+        own_orders: true,
+    });
+    let request = h.take("/orders");
+    assert_eq!(request.body.as_deref(), Some(r#"["unseen"]"#));
+    h.respond(
+        request,
+        200,
+        r#"{"canceled":[],"not_canceled":{"unseen":"Order not found or already canceled"}}"#,
+    );
+    assert!(matches!(&h.done[..], [(92, Err(_))]), "{:?}", h.done);
 }
 
 #[test]
@@ -1620,7 +1806,7 @@ fn write_failures_preserve_definitive_text_and_separate_ambiguous_diagnostics() 
         if matches!(status, 408 | 429 | 500..) {
             assert_eq!(
                 h.done,
-                [(9, Err("The outcome is unknown. Check Open Orders".into()))]
+                [(9, Err("We couldn’t confirm this change. Check your open orders before trying again.".into()))]
             );
             assert_eq!(error.venue_message.as_deref(), Some(text.as_str()));
         } else if status != 200 || text.starts_with("Polymarket placement") {
@@ -1643,7 +1829,7 @@ fn write_failures_preserve_definitive_text_and_separate_ambiguous_diagnostics() 
     );
     assert_eq!(
         h.failures[0].message,
-        "The outcome is unknown. Check Open Orders"
+        "We couldn’t confirm this change. Check your open orders before trying again."
     );
     assert_eq!(
         h.failures[0].venue_message.as_deref(),
@@ -1680,7 +1866,10 @@ fn failures_after_an_effective_step_are_never_rejected_or_not_sent() {
     let [error] = h.failures.as_slice() else {
         panic!("{:?}", h.failures);
     };
-    assert_eq!(error.message, "Polymarket market is inactive");
+    assert_eq!(
+        error.message,
+        "Your election-Yes order was cancelled and its replacement was declined: Polymarket market is inactive"
+    );
     assert_eq!(error.outcome, None);
     assert_ne!(error.outcome, Some(Outcome::Unknown));
 }
@@ -1710,7 +1899,11 @@ fn aggregation_normalizes_transport_unknown_warning() {
     );
     let text = error.legacy_text().to_ascii_lowercase();
     assert!(
-        text.contains("unknown") && text.contains("check open orders"),
+        text.contains("confirm")
+            && text
+                .to_ascii_lowercase()
+                .replace("check your open orders", "check open orders")
+                .contains("check open orders"),
         "{error:?}"
     );
     assert!(!text.contains("connection reset"), "{text}");
@@ -1752,10 +1945,282 @@ fn aggregation_keeps_unknown_warning_and_stops_after_a_refusal() {
         assert_eq!(error.partial.as_ref().unwrap().order_ids, ["accepted"]);
         let text = error.legacy_text().to_ascii_lowercase();
         assert!(
-            text.contains("unknown") && text.contains("check open orders"),
+            text.contains("confirm")
+                && text
+                    .to_ascii_lowercase()
+                    .replace("check your open orders", "check open orders")
+                    .contains("check open orders"),
             "{error:?}"
         );
         assert!(!text.contains("refused"), "{text}");
         assert_eq!(h.writes(), 0, "no resend or third placement");
     }
+}
+
+#[test]
+fn review_a_size_that_rounds_to_the_minimum_at_two_decimals_is_sent() {
+    // precision.amount is a decimal count (2), not a 2-share step: 4.999 -> 5.00 shares.
+    let mut h = H::new();
+    let mut input = order();
+    input.amount = 4.999;
+    h.command(Command::PlaceOrders {
+        command: 1,
+        orders: vec![input],
+    });
+    assert!(h.done.is_empty(), "refused: {:?}", h.done);
+    assert_eq!(h.writes(), 1);
+    let request = h.take("/order");
+    let body: Value = serde_json::from_str(request.body.as_ref().unwrap()).unwrap();
+    assert_eq!(body["order"]["takerAmount"], "5000000");
+}
+
+fn amend(h: &mut H, command: u32, id: &str, price: Option<f64>, amount: Option<f64>) {
+    h.command(Command::AmendOrder {
+        command,
+        id: id.into(),
+        price,
+        amount,
+    });
+}
+
+fn not_sent(h: &H) -> &safe_cex_engine::VenueError {
+    let error = h.failures.last().expect("a failure");
+    assert_eq!(
+        error.outcome,
+        Some(safe_cex_engine::Outcome::NotSent),
+        "{error:?}"
+    );
+    error
+}
+
+#[test]
+fn an_amend_whose_known_fills_leave_less_than_the_minimum_is_not_sent() {
+    // o1 is 10 shares with 2 filled: 6 in total re-places 4, under the minimum of 5.
+    let mut h = H::new();
+    amend(&mut h, 1, "o1", Some(0.4), Some(6.0));
+    assert_eq!(h.writes(), 0, "{:?}", h.http);
+    assert_eq!(
+        not_sent(&h).message,
+        "Your election-Yes order was not changed: its unfilled 4 shares are below Polymarket's minimum of 5"
+    );
+    assert_eq!(h.e.store().order("o1").unwrap().status, OrderStatus::Open);
+    // The order stays usable: the lock is released.
+    amend(&mut h, 2, "o1", Some(0.4), None);
+    assert_eq!(h.writes(), 1);
+}
+
+#[test]
+fn a_price_move_of_a_mostly_filled_order_is_not_sent_below_the_minimum() {
+    let mut h = H::new();
+    h.e.store_mut().set_orders(vec![]);
+    h.command(Command::PlaceOrders {
+        command: 1,
+        orders: vec![order()],
+    });
+    h.response("/order", 200, &ack("p1"));
+    one_share_execution_of(&mut h, "p1", 6.0);
+    amend(&mut h, 2, "p1", Some(0.4), None);
+    assert_eq!(h.writes(), 0, "{:?}", h.http);
+    assert_eq!(
+        not_sent(&h).message,
+        "Your election-Yes order was not changed: its unfilled 4 shares are below Polymarket's minimum of 5"
+    );
+}
+
+fn one_share_execution_of(h: &mut H, id: &str, size: f64) {
+    h.ws(&json!({"event_type":"trade","id":"fill-p1","taker_order_id":id,"asset_id":"1","side":"BUY","size":size.to_string(),"price":"0.5","status":"MATCHED","owner":"api-test","trader_side":"TAKER"}).to_string());
+}
+
+#[test]
+fn a_move_that_needs_no_more_than_the_order_holds_reads_no_balance() {
+    // o1 holds 8 unfilled shares at 0.5 (4 pUSD); at 0.4 they need 3.2.
+    let mut h = H::new();
+    amend(&mut h, 1, "o1", Some(0.4), None);
+    assert!(h.balance_read().is_none());
+    assert_eq!(h.writes(), 1);
+    assert_eq!(h.take("/order").method, Method::Delete);
+}
+
+#[test]
+fn a_buy_replacement_the_free_balance_cannot_cover_is_not_sent() {
+    // 1998 unfilled shares at 0.9 need 1798.2 pUSD; the wallet holds 1000.
+    let mut h = H::new();
+    amend(&mut h, 1, "o1", Some(0.9), Some(2000.0));
+    assert_eq!(
+        h.writes(),
+        0,
+        "nothing is cancelled before the balance read"
+    );
+    let read = h.balance_read().expect("balance read");
+    assert_eq!(read.method, Method::Get);
+    assert!(
+        read.url
+            .ends_with("/balance-allowance?asset_type=COLLATERAL&signature_type=0"),
+        "{}",
+        read.url
+    );
+    h.respond(read, 200, r#"{"balance":"1000000000","allowances":{}}"#);
+    assert_eq!(h.writes(), 0, "{:?}", h.http);
+    assert_eq!(
+        not_sent(&h).message,
+        "Your election-Yes order was not changed: its replacement needs 1798.2 pUSD and 1000 is free"
+    );
+    assert_eq!(h.e.store().order("o1").unwrap().status, OrderStatus::Open);
+}
+
+#[test]
+fn other_open_buys_hold_their_share_of_the_balance() {
+    // 1000 pUSD less p1's 5 leaves 995; 1990 unfilled shares at 0.5 need 995 and fit,
+    // 1992 need 996 and do not.
+    for (amount, fits) in [(1992.0, true), (1994.0, false)] {
+        let mut h = H::new();
+        h.command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![order()],
+        });
+        h.response("/order", 200, &ack("p1"));
+        amend(&mut h, 2, "o1", None, Some(amount));
+        let read = h.balance_read().expect("balance read");
+        h.respond(read, 200, r#"{"balance":"1000000000"}"#);
+        if fits {
+            assert_eq!(h.writes(), 1, "{amount}: {:?}", h.done);
+            assert_eq!(h.take("/order").method, Method::Delete);
+        } else {
+            assert_eq!(h.writes(), 0, "{amount}");
+            assert_eq!(
+                not_sent(&h).message,
+                "Your election-Yes order was not changed: its replacement needs 996 pUSD and 995 is free"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_sell_replacement_reads_its_own_token_balance() {
+    for (balance, fits) in [("25000000", true), ("15000000", false)] {
+        let mut h = H::new();
+        let mut sell = order();
+        sell.side = OrderSide::Sell;
+        h.command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![sell],
+        });
+        h.response("/order", 200, &ack("s1"));
+        amend(&mut h, 2, "s1", None, Some(20.0));
+        assert_eq!(h.writes(), 0);
+        let read = h.balance_read().expect("balance read");
+        assert!(
+            read.url
+                .ends_with("/balance-allowance?asset_type=CONDITIONAL&token_id=1&signature_type=0"),
+            "{}",
+            read.url
+        );
+        h.respond(read, 200, &json!({ "balance": balance }).to_string());
+        if fits {
+            assert_eq!(h.writes(), 1, "{balance}: {:?}", h.done);
+            assert_eq!(h.take("/order").method, Method::Delete);
+        } else {
+            assert_eq!(h.writes(), 0);
+            assert_eq!(
+                not_sent(&h).message,
+                "Your election-Yes order was not changed: its replacement needs 20 shares and 15 are free"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unreadable_balance_leaves_the_order_unchanged() {
+    for answer in [
+        Some((500, r#"{"error":"unavailable"}"#)),
+        Some((200, r#"{"error":"invalid"}"#)),
+        Some((200, r#"{"balance":"-1"}"#)),
+        Some((200, "{}")),
+        None,
+    ] {
+        let mut h = H::new();
+        amend(&mut h, 1, "o1", Some(0.9), Some(2000.0));
+        let read = h.balance_read().expect("balance read");
+        match answer {
+            Some((status, body)) => h.respond(read, status, body),
+            None => h.event(Event::HttpFailed {
+                request: read.id,
+                error: "lost",
+            }),
+        }
+        assert_eq!(h.writes(), 0, "{answer:?}");
+        assert_eq!(
+            not_sent(&h).message,
+            "Your election-Yes order was not changed: Polymarket's balance couldn't be read. Try again.",
+            "{answer:?}"
+        );
+        assert!(h.diagnostics.is_empty(), "{answer:?}");
+        assert!(
+            !h.events.iter().any(|e| e.code == "order.outcome_unknown"),
+            "{answer:?}"
+        );
+        amend(&mut h, 2, "o1", Some(0.4), None);
+        assert_eq!(h.writes(), 1, "{answer:?}: the lock is released");
+    }
+}
+
+#[test]
+fn fills_after_the_check_that_leave_less_than_the_minimum_say_the_order_is_gone() {
+    let mut h = H::new();
+    replace(&mut h, 1);
+    h.response("/data/order/o1", 200, &detail("o1", "CANCELED", 6.0));
+    assert_eq!(h.writes(), 0);
+    let error = h.failures.last().unwrap();
+    assert!(
+        error
+            .message
+            .starts_with("Your election-Yes order was cancelled and its replacement was declined"),
+        "{error:?}"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_write_refused_before_the_host_sends_it_reports_what_already_happened() {
+    let mut h = H::new();
+    h.command(Command::PlaceOrders {
+        command: 51,
+        orders: vec![order()],
+    });
+    let write = h.take("/order");
+    assert_eq!(h.e.http_write_commands(write.id), [51]);
+    h.e.legacy_http_not_sent(
+        h.now,
+        write.id,
+        safe_cex_engine::request_context::Error::Revoked,
+        safe_cex_engine::VenueError::new("The command ran out of time."),
+    );
+    h.collect();
+    assert_eq!(h.failures.len(), 1);
+    assert_eq!(
+        h.failures[0].outcome,
+        Some(safe_cex_engine::Outcome::NotSent)
+    );
+
+    // The cancel landed, so refusing the replacement leaves no order.
+    h.failures.clear();
+    replace(&mut h, 52);
+    h.response("/data/order/o1", 200, &detail("o1", "CANCELED", 2.0));
+    h.fund();
+    let place = h.take("/order");
+    assert_eq!(place.method, Method::Post);
+    h.e.legacy_http_not_sent(
+        h.now,
+        place.id,
+        safe_cex_engine::request_context::Error::Revoked,
+        safe_cex_engine::VenueError::new("The command ran out of time."),
+    );
+    h.collect();
+    assert_eq!(h.writes(), 0);
+    assert_eq!(h.failures.len(), 1);
+    assert_ne!(
+        h.failures[0].outcome,
+        Some(safe_cex_engine::Outcome::NotSent),
+        "the cancel took effect"
+    );
 }

@@ -9,6 +9,7 @@ mod read;
 pub mod sign;
 mod socket_codec;
 mod trading;
+mod unknown_outcome;
 
 use read::Split;
 use safe_cex_engine::book::Book;
@@ -75,6 +76,24 @@ struct Envelope<'a> {
     code: Option<Code>,
     #[serde(borrow, default)]
     msg: std::borrow::Cow<'a, str>,
+    /// ApeX's symbolic name for the refusal; code 3 alone covers several reasons.
+    /// Any other JSON type is ignored so it never costs the code and message.
+    #[serde(borrow, default)]
+    key: Option<EnvelopeKey<'a>>,
+}
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum EnvelopeKey<'a> {
+    Text(#[serde(borrow)] std::borrow::Cow<'a, str>),
+    Other(serde::de::IgnoredAny),
+}
+impl Envelope<'_> {
+    fn key(&self) -> Option<&str> {
+        match &self.key {
+            Some(EnvelopeKey::Text(key)) => Some(key),
+            _ => None,
+        }
+    }
 }
 
 /// The venue may refuse with an empty `msg`; the user is never shown nothing.
@@ -204,6 +223,18 @@ impl ApexOmni {
 }
 
 impl Venue for ApexOmni {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
+    fn display_name(&self) -> Option<&str> {
+        Some("ApeX")
+    }
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(unknown_outcome::telemetry)
+    }
+
     fn managed_sockets() -> bool {
         true
     }
@@ -312,13 +343,14 @@ impl Venue for ApexOmni {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
-        true
-    }
     /// The engine asks once per uncertain seal and re-asks while fenced; the fresh
     /// orders read reports through `orders_reconciled` after publication.
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
         self.reconcile_uncertain_placement(cx);
+    }
+    // Every published open-orders read commits its cover (`commit_orders`).
+    fn refreshes_orders(&self) -> bool {
+        true
     }
 
     type Pending = Pending;
@@ -333,11 +365,13 @@ impl Venue for ApexOmni {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             fill_history_time: safe_cex_engine::FillHistoryTime::SecondsOrMilliseconds,
             account: safe_cex_engine::AccountLookup::Query,
             order_history: false,
             income_history: false,
             fresh_positions: true,
+            order_read_covers: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

@@ -60,7 +60,15 @@ hyrotraderMode?: "demo" | "production",
 /**
  * @ts-mutable
  */
-kucoinBroker?: { partner: string, brokerKey: string, brokerName: string, verify?: boolean, }, }, remoteSigner?: RemoteSigner, transport?: TransportProvider, payloadSigner?: PayloadSigner, hostedMode?: boolean, externalPublicData?: { 
+kucoinBroker?: { partner: string, brokerKey: string, brokerName: string, verify?: boolean, }, 
+/**
+ * @ts-mutable
+ */
+okxBrokerId?: string, 
+/**
+ * @ts-mutable
+ */
+blofinBrokerId?: string, }, remoteSigner?: RemoteSigner, transport?: TransportProvider, payloadSigner?: PayloadSigner, hostedMode?: boolean, externalPublicData?: { 
 /**
  * @ts-mutable
  */

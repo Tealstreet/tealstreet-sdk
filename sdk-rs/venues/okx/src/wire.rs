@@ -253,6 +253,7 @@ pub struct PositionRow<'a> {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct OrderRow<'a> {
+    pub cancel_source: &'a str,
     pub inst_type: &'a str,
     pub inst_id: &'a str,
     pub ord_id: &'a str,
@@ -272,6 +273,7 @@ pub struct OrderRow<'a> {
     pub fill_sz: &'a str,
     pub fill_time: &'a str,
     pub u_time: &'a str,
+    pub c_time: &'a str,
     pub trade_id: &'a str,
     pub trigger_px: &'a str,
     pub trigger_px_type: &'a str,

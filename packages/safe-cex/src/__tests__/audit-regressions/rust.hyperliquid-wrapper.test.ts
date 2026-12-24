@@ -1,4 +1,3 @@
-import { installNativeStartupFrames } from './rust.native-startup.fixtures';
 import type { WasmEngineLike } from '@tealstreet/safe-cex-wasm/host';
 import type { WasmEngineModule } from '../../exchanges/rust/rust.exchange';
 import type { ExchangeOptions, Market, Order, PlaceOrderOpts } from '../../types';
@@ -7,13 +6,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { replacementClientOrderIdOf } from '../../exchanges/clientOrderId';
 import { isRustVenue, RustEngineExchange, setWasmEngineLoader } from '../../exchanges/rust/rust.exchange';
-import { DefaultStore } from '../../store/store.base';
+import { FrameStore } from '../../store/frameStore';
 import { OrderSide, OrderStatus, OrderType } from '../../types';
-import { engineCapabilities } from '../fixtures/engineCapabilities';
 import { consumerFrame } from '../cutover/consumerFrame';
+import { nativeFixture } from '../cutover/nativeFixture';
+import { engineCapabilities } from '../fixtures/engineCapabilities';
+import { installNativeStartupFrames } from './rust.native-startup.fixtures';
 
 const CLOID = '0x0123456789abcdef0123456789abcdef';
 const MARKET: Market = {
+  reduceOnlyMarket: false,
   id: 'BTC',
   symbol: 'BTC-PERP',
   base: 'BTC',
@@ -62,13 +64,17 @@ const fixture = (options: Partial<ExchangeOptions> = {}) => {
       commands.push(command);
       return JSON.stringify([{ op: 'done', command: command.command, result: JSON.stringify(result(command)) }]);
     },
-    takeFrame: () => new Uint8Array(consumerFrame({
-      loaded: { markets: true, tickers: true, balance: true, orders: true, positions: true },
-    })),
+    takeFrame: () =>
+      new Uint8Array(
+        consumerFrame({
+          loaded: { markets: true, tickers: true, balance: true, orders: true, positions: true },
+        }),
+      ),
     snapshotFrame: () => new Uint8Array(),
     wsOpen: noActions,
     wsMessage: noActions,
-    wsClose: noActions, wsRouteExhausted: noActions,
+    wsClose: noActions,
+    wsRouteExhausted: noActions,
     httpStart: noActions,
     httpChunk: noActions,
     httpEnd: noActions,
@@ -80,12 +86,17 @@ const fixture = (options: Partial<ExchangeOptions> = {}) => {
   });
   const load = vi.fn(async () => ({ WasmEngine: construct as unknown as WasmEngineModule['WasmEngine'] }));
   setWasmEngineLoader(load);
-  const store = new DefaultStore();
+  const store = new FrameStore();
   installNativeStartupFrames(engine, store);
-  store.update({
-    markets: [MARKET],
-    loaded: { markets: true, tickers: true, balance: true, orders: true, positions: true },
-  });
+  store.apply(
+    nativeFixture(
+      {
+        markets: [MARKET],
+        loaded: { markets: true, tickers: true, balance: true, orders: true, positions: true },
+      },
+      store.markets.map((row) => row.symbol),
+    ),
+  );
   const exchange = new RustEngineExchange(
     'hyperliquid',
     { key: 'api-wallet', secret: 'private-key', ...options },
@@ -155,6 +166,17 @@ describe('Rust Hyperliquid wrapper', () => {
     expect(json).not.toContain('private-key');
     expect(exchange.options).not.toHaveProperty('secret');
     expect(JSON.parse(capsule!)).toEqual({ primary: { secret: 'private-key', secretEncoding: 'hex' } });
+  });
+
+  it.each([
+    { options: { builderFeeExempt: true }, expected: true },
+    { options: { builderFeeExempt: false }, expected: false },
+    { options: {}, expected: false },
+  ])('forwards the one builder-fee switch into the engine JSON: %j', async ({ options, expected }) => {
+    const { exchange, construct } = setup({ applicationId: 'master-wallet', ...options });
+    await exchange.start();
+    const [, json] = construct.mock.calls[0];
+    expect(JSON.parse(json).builderFeeExempt).toBe(expected);
   });
 
   it.each([
@@ -274,5 +296,4 @@ describe('Rust Hyperliquid wrapper', () => {
     await exchange.start();
     expect(JSON.parse(construct.mock.calls[0][1]).hyperliquidFastBook).toBe(fast === true);
   });
-
 });

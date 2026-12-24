@@ -20,7 +20,7 @@ export class TwapInstance {
   private timerId: NodeJS.Timeout | undefined;
   private readonly updateStateCallback: (state: TwapState) => void;
   readonly exchange: Exchange;
-  private ctx: Worker;
+  private ctx: Pick<Worker, 'postMessage'>;
   private trackedChaserOrderIds: string[] = [];
   private trackedLimitOrderIds: string[] = [];
   /** Per-slice timeout timers used by `twap chase` policy enforcement.
@@ -29,7 +29,7 @@ export class TwapInstance {
 
   constructor(
     exchange: Exchange,
-    ctx: Worker,
+    ctx: Pick<Worker, 'postMessage'>,
     options: TwapOptions,
     updateStateCallback: (state: TwapState) => void,
     state?: TwapState,
@@ -170,9 +170,20 @@ export class TwapInstance {
         amount,
         reduceOnly: Boolean(this.options.reduceOnly),
       });
-    } catch {
+    } catch (error) {
       // Best-effort fallback; TWAP itself stays alive for the next slice.
+      this.reportBlocked(error);
     }
+  }
+
+  /** The exchange leaves a blocked placement (ORDER_FENCED) to its caller; every other failure is already an error. */
+  private reportBlocked(error: unknown): void {
+    if ((error as { causeCode?: unknown } | undefined)?.causeCode !== 'ORDER_FENCED') return;
+    if (this.exchange.options?.callerReportsPlacementFailures) return;
+    this.exchange.emitter.emit(
+      'error',
+      `TWAP ${this.options.activeMarket.symbol} order was not sent: ${(error as Error).message}`,
+    );
   }
 
   private scheduleSliceTimeout(chaserId: string, _orderSize: number): void {
@@ -238,6 +249,7 @@ export class TwapInstance {
           `TWAP ${this.options.activeMarket.symbol} slice failed: ${(error as Error)?.message ?? error}`,
           LogSeverity.Error,
         );
+        this.reportBlocked(error);
       }
       // terminate() can run while the placement above is awaiting a reply.
       // Its continuation must not schedule another slice on the old exchange.

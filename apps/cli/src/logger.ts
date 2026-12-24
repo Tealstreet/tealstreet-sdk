@@ -8,6 +8,8 @@ import { G, terminalText } from './console-glyphs';
 import { describeCause, terminalErrorText } from './error-cause';
 import { classifyLog, isOperational } from './log-classify';
 import { setStatus } from './status-line';
+import { altScreenWatchShowing } from './utils/watch-mode';
+import type { WatchMessageType } from './watch-messages';
 
 const LOG_DIR = () => getStorageDir();
 const LOG_FILE = () => path.join(LOG_DIR(), 'cli.log');
@@ -103,12 +105,11 @@ function shouldRateLimit(): boolean {
     if (!rateLimitWarningShown) {
       rateLimitWarningShown = true;
       // Use original console to avoid recursion
-      writeAbovePrompt(() =>
-        originalConsoleWarn(
-          `\x1b[33m${G.warn}\x1b[0m`,
-          'Some output hidden (too many messages). Check log file for details.',
-        ),
-      );
+      const hidden = 'Some output hidden (too many messages). Check log file for details.';
+      writeAbovePrompt(() => originalConsoleWarn(`\x1b[33m${G.warn}\x1b[0m`, hidden), {
+        type: 'warning',
+        text: hidden,
+      });
     }
     return true;
   }
@@ -239,6 +240,8 @@ const originalConsoleDebug = console.debug;
 interface PromptController {
   getReadline: () => readline.Interface | null;
   isMonitorMode: () => boolean;
+  /** Keeps a line printed while a watch shows the alternate screen, which would discard it (TEAL-53). */
+  keepWatchMessage?: (type: WatchMessageType, text: string) => void;
 }
 let promptController: PromptController | null = null;
 export function setPromptController(controller: PromptController | null): void {
@@ -249,11 +252,17 @@ export function setPromptController(controller: PromptController | null): void {
  * Run `writeFn` (which prints one line to the terminal) without corrupting an
  * active readline prompt: clear the current input line, print, then redraw the
  * prompt WITH the user's typed buffer + cursor restored. Falls through to a
- * plain write when there's no active prompt or we're in a raw-mode watch screen
- * (where readline isn't driving the line).
+ * plain write when there's no active prompt. While a REPL watch shows the
+ * alternate screen the line becomes `watchMessage` instead: shown in the view,
+ * printed to scrollback on exit.
  */
-export function writeAbovePrompt(writeFn: () => void): void {
+export function writeAbovePrompt(writeFn: () => void, watchMessage?: { type: WatchMessageType; text: string }): void {
   const rl = promptController?.getReadline();
+  const keep = promptController?.keepWatchMessage;
+  if (watchMessage && keep && altScreenWatchShowing()) {
+    keep(watchMessage.type, watchMessage.text);
+    return;
+  }
   if (!rl || promptController?.isMonitorMode()) {
     writeFn();
     return;
@@ -312,6 +321,24 @@ function shouldSuppressLog(args: unknown[]): boolean {
   return isOperational(String(args[0]));
 }
 
+function writeInfoToTerminal(args: unknown[]): void {
+  const terminalArgs = args.map((arg) => (typeof arg === 'string' ? terminalText(arg) : arg));
+  writeAbovePrompt(() => (stdoutReservedForJson ? originalConsoleError : originalConsoleLog)(...terminalArgs), {
+    type: 'info',
+    text: terminalText(args.map(formatForLog).join(' ')),
+  });
+}
+
+// Output a subcommand prints because the user asked for it. Logged like
+// console.log but exempt from the dedup and rate limit meant for exchange noise,
+// which dropped repeated lines and whole entries from `account list`/`tasks list`.
+export function printOutput(...args: unknown[]): void {
+  const message = args.map(formatForLog).join(' ');
+  logger.info(message);
+  consoleTap?.('info', message);
+  writeInfoToTerminal(args);
+}
+
 export function interceptConsole(): void {
   // Prevent double interception
   if (intercepted) return;
@@ -336,8 +363,7 @@ export function interceptConsole(): void {
     if (isDuplicateMessage(message)) return;
     if (shouldRateLimit()) return;
 
-    const terminalArgs = args.map((arg) => (typeof arg === 'string' ? terminalText(arg) : arg));
-    writeAbovePrompt(() => (stdoutReservedForJson ? originalConsoleError : originalConsoleLog)(...terminalArgs));
+    writeInfoToTerminal(args);
   };
   console.log = handleInfoLog;
   console.info = handleInfoLog;
@@ -365,7 +391,10 @@ export function interceptConsole(): void {
     if (shouldRateLimit()) return;
 
     // Format with red X like watch mode
-    writeAbovePrompt(() => originalConsoleError(`\x1b[31m${G.error}\x1b[0m`, terminalText(cleanMessage)));
+    writeAbovePrompt(() => originalConsoleError(`\x1b[31m${G.error}\x1b[0m`, terminalText(cleanMessage)), {
+      type: 'error',
+      text: terminalText(cleanMessage),
+    });
     setStatus(cleanMessage, classifyLog(cleanMessage, 'error'));
   };
 
@@ -384,7 +413,10 @@ export function interceptConsole(): void {
     // Apply rate limiting
     if (shouldRateLimit()) return;
 
-    writeAbovePrompt(() => originalConsoleWarn(`\x1b[33m${G.warn}\x1b[0m`, terminalText(cleanMessage)));
+    writeAbovePrompt(() => originalConsoleWarn(`\x1b[33m${G.warn}\x1b[0m`, terminalText(cleanMessage)), {
+      type: 'warning',
+      text: terminalText(cleanMessage),
+    });
     setStatus(cleanMessage, classifyLog(cleanMessage, 'warn'));
   };
 

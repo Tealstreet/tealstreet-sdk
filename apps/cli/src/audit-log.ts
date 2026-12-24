@@ -16,6 +16,8 @@ import {
   writeFileSync,
 } from 'fs';
 import { join } from 'path';
+// The package index loads all of cli-core; tests reload this module per case.
+import { parseArgs } from '@tealstreet/cli-core/src/commands/parseArgs';
 import { logger } from './logger';
 
 /**
@@ -316,6 +318,8 @@ export const AUDIT_WRITE_HEADS = new Set([
   'mv',
   'leverage',
   'lev',
+  'marginmode',
+  'mmode',
   'scale',
   'swarm',
   'chase',
@@ -369,8 +373,10 @@ export function recordWriteOp(
   result: { handled?: boolean; success?: boolean; error?: string; data?: { orderIds?: string[] } },
 ): void {
   if (!result.handled || !isAuditEnabled()) return;
-  const head = command.trim().split(/\s+/)[0]?.toLowerCase() ?? '';
+  const [head = '', mode = ''] = parseArgs(command.trim())._.map((token) => token.toLowerCase());
   if (!AUDIT_WRITE_HEADS.has(head)) return;
+  // `marginmode [SYMBOL]` is a read; only a named mode switches.
+  if ((head === 'marginmode' || head === 'mmode') && mode !== 'cross' && mode !== 'isolated') return;
   const orderIds = result.data?.orderIds;
   if (orderIds?.length) rememberOrderLineage(orderIds, command, account || 'unknown');
   appendAuditEntry({

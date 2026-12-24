@@ -2,10 +2,14 @@
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod activity;
 mod algo_commands;
 mod capabilities;
 mod chart;
 mod configuration;
+#[cfg(not(target_arch = "wasm32"))]
+mod deadline;
 mod display;
 pub use algo_commands::{AlgoReply, AlgoRequest};
 pub mod native;
@@ -22,11 +26,19 @@ pub const MAX_PARALLEL: usize = 32;
 /// The runtime projects its engine store into the existing TS store shape.
 /// `call` routes through the server's engine-backed callMethod translator.
 pub trait Host {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn activity(&mut self, _state: Value) {}
+    #[cfg(not(target_arch = "wasm32"))]
+    fn deadline_expired(&self) -> bool {
+        false
+    }
     fn snapshot(&self) -> Value;
     fn call(&mut self, token: u64, method: &str, args: Value) -> Result<(), Value>;
     fn emit(&mut self, op: &str, data: Value);
     fn algo(&mut self, _request: AlgoRequest) -> Result<AlgoReply, Value> {
-        Err(json!({"message":"Hosted algo runtime unavailable","outcome":"notSent"}))
+        Err(
+            json!({"message":"Automated orders aren’t available on this server","outcome":"notSent"}),
+        )
     }
     fn random(&mut self) -> Result<f64, String> {
         Err("Random distribution unavailable".into())
@@ -48,6 +60,8 @@ pub trait Host {
 #[derive(Default)]
 pub struct Exec {
     next: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    activities: activity::Activities,
     chains: HashMap<u64, Chain>,
     pending: HashMap<u64, Pending>,
     disposed: bool,
@@ -61,6 +75,8 @@ struct Chain {
     last: Option<Value>,
 }
 struct Pending {
+    #[cfg(not(target_arch = "wasm32"))]
+    activity: (u64, usize),
     chain: Option<u64>,
     req_id: Option<Value>,
     success: String,
@@ -75,6 +91,104 @@ struct Pending {
     current_place: bool,
     native_summary: bool,
     failure_context: Option<String>,
+    unconfirmed_cancel: Option<UnconfirmedCancel>,
+}
+impl Pending {
+    fn success_message(&self) -> String {
+        let summary = if self.failed > 0 {
+            self.failure_summary.as_ref().unwrap_or(&self.success)
+        } else {
+            &self.success
+        };
+        summary
+            .replace(
+                "{ids}",
+                &self
+                    .order_ids
+                    .as_ref()
+                    .map(|ids| ids.join(","))
+                    .unwrap_or_default(),
+            )
+            .replace("{ok}", &self.succeeded.to_string())
+            .replace("{failed}", &self.failed.to_string())
+    }
+}
+
+/// Old stops whose cancel failed or went unanswered; their replacement is still placed.
+struct UnconfirmedCancel {
+    error: Value,
+    order: Value,
+    stops: Vec<Value>,
+}
+impl UnconfirmedCancel {
+    fn context(&self, placed: bool, store: &Value) -> String {
+        let symbol = self.order["symbol"].as_str().unwrap_or("unknown symbol");
+        let open: Vec<_> = self
+            .stops
+            .iter()
+            .filter(|stop| rows(store, "orders").iter().any(|o| o["id"] == stop["id"]))
+            .map(|stop| {
+                format!(
+                    "{} ({})",
+                    placement::n(stop, "price"),
+                    stop["id"].as_str().unwrap_or("?")
+                )
+            })
+            .collect();
+        let open = if open.is_empty() {
+            "No old stop is listed as open now, check your open orders".into()
+        } else {
+            format!("Old stops still listed as open: {}", open.join(", "))
+        };
+        let kind = if self.order["type"] == "take_profit_market" {
+            "take-profit"
+        } else {
+            "stop"
+        };
+        if placed {
+            format!(
+                "{symbol}: new {kind} placed at {}, but cancelling the old stops was not confirmed. {open}",
+                placement::n(&self.order, "price")
+            )
+        } else {
+            format!(
+                "{symbol}: cancelling the old stops was not confirmed, and neither was the new {kind}. {open}"
+            )
+        }
+    }
+}
+/// What one error proves about its call: `notSent` and `rejected` only when no part of it
+/// took effect or is unsettled.
+fn call_outcome(error: &Value) -> &'static str {
+    let effects = error["partialOrderIds"]
+        .as_array()
+        .is_some_and(|ids| !ids.is_empty())
+        || error["partialOrderCount"].as_u64().is_some_and(|n| n > 0)
+        || error["protection"].is_string()
+        || error["elements"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["status"] != "notSent"));
+    match error["outcome"].as_str() {
+        Some("notSent") if !effects => "notSent",
+        Some("rejected") if !effects => "rejected",
+        _ => "unknown",
+    }
+}
+/// Definite only when neither call can still take effect, so a caller may retry.
+fn combined_outcome(errors: &[&Value]) -> &'static str {
+    if errors.iter().all(|e| e["outcome"] == "notSent") {
+        "notSent"
+    } else if errors
+        .iter()
+        .all(|e| e["outcome"] == "notSent" || e["outcome"] == "rejected")
+    {
+        "rejected"
+    } else {
+        "unknown"
+    }
+}
+fn message_of(error: &Value) -> &str {
+    error["message"].as_str().unwrap_or("Command failed")
 }
 enum Evaluation {
     Done(Value),
@@ -108,7 +222,10 @@ enum Evaluation {
 enum Action {
     Buy(placement::Placement),
     Order(Value),
-    Replacement(Value),
+    Replacement {
+        order: Value,
+        stops: Vec<Value>,
+    },
     Amend {
         order: Value,
         price: f64,
@@ -119,11 +236,17 @@ enum Action {
     },
     Call(&'static str, Value),
 }
+/// `placeOrder` for a stop whose predecessor was just cancelled: the host waits out the
+/// block an "order not found" cancel leaves on the symbol (TEAL-929).
+pub(crate) const PLACE_REPLACEMENT: &str = "placeReplacement";
+const UNPROTECTED: &str = "position unprotected; no stop is in place";
+const MAYBE_UNPROTECTED: &str =
+    "the position may be unprotected, check your open orders for a new stop";
 impl Action {
     fn failure_context(&self) -> Option<String> {
-        if let Self::Replacement(order) = self {
+        if let Self::Replacement { order, .. } = self {
             Some(format!(
-                "{}: stop-loss removed, replacement not confirmed — position unprotected; no stop is in place",
+                "{}: stop-loss removed, replacement not confirmed — {UNPROTECTED}",
                 order["symbol"].as_str().unwrap_or("unknown symbol")
             ))
         } else {
@@ -133,8 +256,12 @@ impl Action {
     fn prepare(self, store: &Value) -> Result<(&'static str, Value), String> {
         match self {
             Self::Buy(spec) => Ok(("placeOrder", json!([spec.prepare(store)?]))),
-            Self::Order(order) | Self::Replacement(order) => Ok((
+            Self::Order(order) => Ok((
                 "placeOrder",
+                json!([placement::prepare_order(order, store)?]),
+            )),
+            Self::Replacement { order, .. } => Ok((
+                PLACE_REPLACEMENT,
                 json!([placement::prepare_order(order, store)?]),
             )),
             Self::Call(method, args) => Ok((method, args)),
@@ -155,6 +282,8 @@ impl Action {
 }
 
 struct Swarm {
+    #[cfg(not(target_arch = "wasm32"))]
+    activity: (u64, usize),
     chain: Option<u64>,
     req_id: Option<Value>,
     symbol: String,
@@ -168,6 +297,17 @@ impl Exec {
         if self.disposed {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let id = self.id();
+        #[cfg(not(target_arch = "wasm32"))]
+        let total = payload["command"]
+            .as_str()
+            .unwrap_or("")
+            .split(';')
+            .filter(|s| !s.trim().is_empty())
+            .count();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.activities.start(id, total, host);
         let req_id = payload.get("reqId").cloned();
         let Some(object) = payload.as_object() else {
             log(host, &req_id, "Invalid command payload.");
@@ -176,6 +316,8 @@ impl Exec {
                 &req_id,
                 json!({"handled":false,"success":false,"error":"Invalid command payload."}),
             );
+            #[cfg(not(target_arch = "wasm32"))]
+            self.activities.dispatched(id, true, host);
             return;
         };
         let Some(command) = object.get("command").and_then(Value::as_str) else {
@@ -186,10 +328,14 @@ impl Exec {
                 &req_id,
                 json!({"handled":true,"success":false,"error":message}),
             );
+            #[cfg(not(target_arch = "wasm32"))]
+            self.activities.dispatched(id, true, host);
             return;
         };
         if command.len() > MAX_COMMAND_BYTES {
             resource_refusal(host, &req_id);
+            #[cfg(not(target_arch = "wasm32"))]
+            self.activities.dispatched(id, true, host);
             return;
         }
         let steps: VecDeque<String> = command
@@ -207,8 +353,11 @@ impl Exec {
             .max(host.parallel_in_flight());
         if steps.len() > MAX_STEPS || parallel + in_flight > MAX_PARALLEL {
             resource_refusal(host, &req_id);
+            #[cfg(not(target_arch = "wasm32"))]
+            self.activities.dispatched(id, true, host);
             return;
         }
+        #[cfg(target_arch = "wasm32")]
         let id = self.id();
         self.chains.insert(
             id,
@@ -243,8 +392,9 @@ impl Exec {
             if let Some(summary) = value["summary"].as_str() {
                 pending.success = summary.into();
             } else {
-                result =
-                    Err(json!({"message":"Invalid native command result","outcome":"unknown"}));
+                result = Err(
+                    json!({"message":"The server reply didn’t confirm this action. Check your open orders before trying again.","outcome":"unknown"}),
+                );
             }
         }
         if let Ok(value) = &result
@@ -255,17 +405,35 @@ impl Exec {
                     ids.extend(returned.iter().map(|v| v.as_str().unwrap().to_string()));
                 }
             } else {
-                result = Err(json!({"message":"Invalid placement result","outcome":"unknown"}));
+                result = Err(
+                    json!({"message":"The exchange reply didn’t confirm this order. Check your open orders before trying again.","outcome":"unknown"}),
+                );
             }
         }
         if let Some((group, index)) = pending.group {
             self.complete_swarm(group, index, result, host);
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if host.deadline_expired() {
+            self.complete_expired(pending, result, host);
+            return;
+        }
         if result.is_ok() {
             pending.succeeded += 1;
         } else {
             pending.failed += 1;
+        }
+        // A failed cancel may have removed some stops, so the replacement still goes out.
+        if let (Err(error), Some(Action::Replacement { order, stops })) =
+            (&result, pending.actions.front())
+        {
+            pending.unconfirmed_cancel = Some(UnconfirmedCancel {
+                error: error.clone(),
+                order: order.clone(),
+                stops: stops.clone(),
+            });
+            result = Ok(Value::Null);
         }
         if result.is_ok() || pending.attempt_all {
             if let Err(error) = &result {
@@ -282,6 +450,10 @@ impl Exec {
                 pending.failure_context = action.failure_context();
                 match action.prepare(&host.snapshot()) {
                     Ok((method, args)) => {
+                        // Report the rounded order that is sent, not the raw one.
+                        if let Some(cancel) = pending.unconfirmed_cancel.as_mut() {
+                            cancel.order = args[0].clone();
+                        }
                         self.issue(pending, method, args, host);
                         return;
                     }
@@ -299,24 +471,33 @@ impl Exec {
                 result = Ok(Value::Null);
             }
         }
+        // An unknown replacement may be resting, so its absence is not claimed.
+        if let (Err(error), Some(context)) = (&result, pending.failure_context.as_mut())
+            && combined_outcome(&[error]) == "unknown"
+        {
+            *context = context.replace(UNPROTECTED, MAYBE_UNPROTECTED);
+        }
+        if let Some(cancel) = pending.unconfirmed_cancel.take() {
+            pending.failure_context = Some(cancel.context(result.is_ok(), &host.snapshot()));
+            let mut message = message_of(&cancel.error).to_string();
+            let mut outcome = "unknown";
+            // Keeps one error's venue details, the placement's when it failed.
+            let mut details = cancel.error.clone();
+            if let Err(error) = result {
+                message = format!("{message}; {}", message_of(&error));
+                outcome = combined_outcome(&[&cancel.error, &error]);
+                details = error;
+            }
+            if !details.is_object() {
+                details = json!({});
+            }
+            details["message"] = json!(message);
+            details["outcome"] = json!(outcome);
+            result = Err(details);
+        }
         let result = match result {
             Ok(_) => {
-                let summary = if pending.failed > 0 {
-                    pending.failure_summary.as_ref().unwrap_or(&pending.success)
-                } else {
-                    &pending.success
-                };
-                let message = summary
-                    .replace(
-                        "{ids}",
-                        &pending
-                            .order_ids
-                            .as_ref()
-                            .map(|ids| ids.join(","))
-                            .unwrap_or_default(),
-                    )
-                    .replace("{ok}", &pending.succeeded.to_string())
-                    .replace("{failed}", &pending.failed.to_string());
+                let message = pending.success_message();
                 if pending.native_summary {
                     log(host, &pending.req_id, &message);
                 } else {
@@ -351,6 +532,12 @@ impl Exec {
                 json!({"handled":true,"success":false,"error":message,"errorReported":true,"errorDetails":error})
             }
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        self.activities.complete(
+            pending.activity,
+            result["success"] == false || pending.failed > 0,
+            host,
+        );
         if let Some(id) = pending.chain {
             if let Some(chain) = self.chains.get_mut(&id) {
                 let mut result = result;
@@ -364,9 +551,11 @@ impl Exec {
     }
 
     fn issue(&mut self, mut pending: Pending, method: &str, args: Value, host: &mut impl Host) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.activities.context(pending.activity, &args, true, host);
         let token = self.id();
         let parallel = pending.parallel;
-        pending.current_place = matches!(method, "placeOrder" | "placeOrders");
+        pending.current_place = matches!(method, "placeOrder" | "placeOrders" | PLACE_REPLACEMENT);
         self.pending.insert(token, pending);
         if let Err(error) = host.call_scoped(token, method, args, parallel) {
             self.complete(token, Err(error), host);
@@ -391,48 +580,62 @@ impl Exec {
             return;
         }
         let group = self.swarms.remove(&id).unwrap();
-        let mut ids = Vec::new();
-        let mut successes = 0;
-        let mut failures = 0;
-        let mut first_error = None;
-        for result in group.results.into_iter().flatten() {
-            match result {
-                Ok(value) => {
-                    successes += 1;
-                    ids.extend(value.as_array().unwrap().iter().cloned());
-                }
-                Err(error) => {
-                    failures += 1;
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                }
-            }
-        }
-        let result = if successes > 0 {
-            log(
-                host,
+        let settled = swarm::settle(group.results.into_iter().flatten().collect());
+        #[cfg(not(target_arch = "wasm32"))]
+        if host.deadline_expired() {
+            let nothing_sent =
+                settled.nothing_sent() && self.only_step_begun(group.activity, group.chain);
+            self.finish_expired(
+                group.activity,
+                group.chain,
                 &group.req_id,
-                &if failures == 0 {
-                    format!(
-                        "Swarm placed: {successes} {} {} order(s)",
-                        group.symbol, group.side
-                    )
-                } else {
-                    format!("Swarm partial: {successes} placed, {failures} failed")
+                deadline::ExpiredOutcome {
+                    message: settled.expired_message(),
+                    completed: settled.error.is_none(),
+                    order_ids: settled.ids,
+                    error: settled.error,
+                    nothing_sent,
                 },
+                host,
             );
-            json!({"handled":true,"success":true,"data":{"orderIds":ids}})
+            return;
+        }
+        let summary = settled.summary(&group.symbol, &group.side);
+        log(host, &group.req_id, &summary);
+        #[cfg(not(target_arch = "wasm32"))]
+        let failed = settled.error.is_some();
+        // A macro button reads no reply, so an order that may be live is also an `error` event.
+        let unconfirmed = settled.unconfirmed > 0;
+        if unconfirmed {
+            host.emit("error", json!(summary));
+        }
+        let mut result = if settled.placed > 0 && !unconfirmed {
+            json!({"handled":true,"success":true})
         } else {
-            log(host, &group.req_id, "Swarm: all orders failed to place");
-            json!({"handled":true,"success":false,"error":"Swarm: all orders failed to place","errorDetails":first_error})
+            json!({"handled":true,"success":false,"error":summary})
         };
+        if unconfirmed {
+            result["errorReported"] = json!(true);
+        }
+        if settled.placed > 0 {
+            result["data"] = json!({"orderIds":settled.ids});
+        }
+        if let Some(error) = settled.error {
+            result["errorDetails"] = error;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.activities.complete(group.activity, failed, host);
         if let Some(chain) = group.chain {
             if let Some(chain) = self.chains.get_mut(&chain) {
                 chain.last = Some(result);
             }
             self.drive(chain, host);
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn abandon_activity(&mut self, host: &mut impl Host) {
+        self.activities.abandon(host);
     }
 
     /// The owning socket's close disposes its scope; issued writes are not resent.
@@ -454,6 +657,8 @@ impl Exec {
     fn drive(&mut self, id: u64, host: &mut impl Host) {
         while let Some(mut chain) = self.chains.remove(&id) {
             let Some(text) = chain.steps.pop_front() else {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.activities.dispatched(id, false, host);
                 reply(
                     host,
                     &chain.req_id,
@@ -473,9 +678,16 @@ impl Exec {
                     Some("wait" | "sleep")
                 );
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            let step = self
+                .activities
+                .begin(id, text, &chain.symbol, &host.snapshot(), host);
             let action = evaluate(&chain.symbol, text, &host.snapshot(), &chain.req_id, host);
             match action {
                 Evaluation::Text { message, result } => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.activities
+                        .complete((id, step), result["success"] == false, host);
                     log(host, &chain.req_id, &message);
                     if !parallel {
                         chain.last = Some(result);
@@ -483,6 +695,9 @@ impl Exec {
                     self.chains.insert(id, chain);
                 }
                 Evaluation::Done(mut result) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.activities
+                        .complete((id, step), result["success"] == false, host);
                     if !parallel {
                         if chain.wait_barrier && result["success"] == false {
                             stop_wait_chain(&mut chain, &mut result, host);
@@ -508,6 +723,8 @@ impl Exec {
                         .expect("placement parser returns at least one");
                     let order = first.prepare(&host.snapshot());
                     let pending = Pending {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        activity: (id, step),
                         chain: (!parallel).then_some(id),
                         req_id: chain.req_id.clone(),
                         success: if placements.is_empty() {
@@ -526,6 +743,7 @@ impl Exec {
                         current_place: false,
                         native_summary: false,
                         failure_context: None,
+                        unconfirmed_cancel: None,
                     };
                     self.chains.insert(id, chain);
                     match order {
@@ -561,6 +779,8 @@ impl Exec {
                             &chain.req_id,
                             "EXEC command exceeds native resource limits",
                         );
+                        #[cfg(not(target_arch = "wasm32"))]
+                        self.activities.complete((id, step), true, host);
                         self.chains.insert(id, chain);
                         continue;
                     }
@@ -569,6 +789,8 @@ impl Exec {
                     self.swarms.insert(
                         group,
                         Swarm {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            activity: (id, step),
                             chain: (!parallel).then_some(id),
                             req_id: req_id.clone(),
                             symbol,
@@ -579,6 +801,8 @@ impl Exec {
                     self.chains.insert(id, chain);
                     for (index, order) in orders.into_iter().enumerate() {
                         let pending = Pending {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            activity: (id, step),
                             chain: None,
                             req_id: req_id.clone(),
                             success: String::new(),
@@ -593,6 +817,7 @@ impl Exec {
                             current_place: false,
                             native_summary: false,
                             failure_context: None,
+                            unconfirmed_cancel: None,
                         };
                         self.issue(pending, "placeOrder", json!([order]), host);
                     }
@@ -602,6 +827,8 @@ impl Exec {
                 }
                 Evaluation::Batch { orders, success } => {
                     let pending = Pending {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        activity: (id, step),
                         chain: (!parallel).then_some(id),
                         req_id: chain.req_id.clone(),
                         success,
@@ -616,6 +843,7 @@ impl Exec {
                         current_place: false,
                         native_summary: false,
                         failure_context: None,
+                        unconfirmed_cancel: None,
                     };
                     self.chains.insert(id, chain);
                     self.issue(pending, "placeOrders", json!([orders]), host);
@@ -630,6 +858,8 @@ impl Exec {
                     failure_summary,
                 } => {
                     let Some(first) = actions.pop_front() else {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        self.activities.complete((id, step), false, host);
                         log(host, &chain.req_id, &success.replace("{ok}", "0"));
                         if !parallel {
                             chain.last = Some(json!({"handled":true,"success":true}));
@@ -638,6 +868,8 @@ impl Exec {
                         continue;
                     };
                     let pending = Pending {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        activity: (id, step),
                         chain: (!parallel).then_some(id),
                         req_id: chain.req_id.clone(),
                         success,
@@ -652,6 +884,7 @@ impl Exec {
                         current_place: false,
                         native_summary: false,
                         failure_context: None,
+                        unconfirmed_cancel: None,
                     };
                     self.chains.insert(id, chain);
                     let mut pending = pending;
@@ -681,6 +914,8 @@ impl Exec {
                     self.pending.insert(
                         token,
                         Pending {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            activity: (id, step),
                             chain: (!parallel).then_some(id),
                             req_id: chain.req_id.clone(),
                             success,
@@ -695,9 +930,12 @@ impl Exec {
                             current_place: false,
                             native_summary: matches!(method, "nuke" | "fetchOHLCV"),
                             failure_context: None,
+                            unconfirmed_cancel: None,
                         },
                     );
                     self.chains.insert(id, chain);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.activities.context((id, step), &args, false, host);
                     match host.call_scoped(token, method, args, parallel) {
                         Ok(()) if !parallel => return,
                         Ok(()) => {}

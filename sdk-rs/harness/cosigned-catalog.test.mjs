@@ -22,7 +22,8 @@ const catalogFiles = readdirSync(directory).map(name => {
 
 // Census of the Hosted helper and its remaining live-test hold. Cover ALL
 // declarations below, so a blocked/disabled venue cannot disappear from review.
-const awaitingLiveTest = new Set(['paradex']);
+// Derive (SDK #4169) holds for the same reason: its COSIGNED proof awaits a funded live test.
+const awaitingLiveTest = new Set(['paradex', 'derive']);
 
 function exactNames(names) {
   assert(Array.isArray(names) && names.length > 0, 'expected a nonempty venue list');
@@ -97,7 +98,11 @@ function catalog(files) {
       .map(match => JSON.parse(match[0]));
     assert.equal(new Set(keys).size, keys.length, 'duplicate record field');
     if (entry.status === 'ready') {
-      assert.deepEqual(Object.keys(entry).sort(), ['probeTests', 'sessionTests', 'status']);
+      const fields = ['probeTests', 'sessionTests', 'status'];
+      if (Object.hasOwn(entry, 'excludedShapes')) fields.push('excludedShapes');
+      assert.deepEqual(Object.keys(entry).sort(), fields.sort());
+      if (venue === 'asterdex') assert.deepEqual(entry.excludedShapes, ['v3']);
+      else assert(!Object.hasOwn(entry, 'excludedShapes'), `${venue}: unknown excludedShapes`);
       for (const field of ['probeTests', 'sessionTests']) {
         assert.equal(typeof entry[field], 'string', `missing ${field}`);
         assert.match(entry[field], /^src\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.rs$/);
@@ -158,18 +163,18 @@ test('every declared remoteSigning venue has an exact proof or a reason', () => 
   accounted(declared, ready, excluded);
 });
 
-test('production cohort reproduces the 41 / 40 / 33 census without hiding disabled venues', () => {
-  assert.equal(declared.size, 41);
+test('production cohort reproduces the 42 / 40 / 35 census without hiding disabled venues', () => {
+  assert.equal(declared.size, 42);
   // NX #9737 removed the origin gate after SDK #3567/#3570 supplied origins.
-  // Retain all seven disabled metadata entries in the declared accounting.
+  // Retain all five disabled metadata entries in the declared accounting.
   assert.equal(helperEligible.size, 40);
-  assert.equal(productionOffered.size, 33);
-  for (const venue of ['hyrotrader', 'binanceoptions']) {
-    assert(helperEligible.has(venue), `${venue}: live origin must remain in review`);
-    assert(!productionOffered.has(venue), `${venue}: disabled metadata must remain disabled`);
-  }
+  assert.equal(productionOffered.size, 35);
+  assert(helperEligible.has('binanceoptions'), 'binanceoptions: live origin must remain in review');
+  assert(!productionOffered.has('binanceoptions'), 'binanceoptions: disabled metadata must remain disabled');
+  // AGT-240 (2026-11-25) enabled HyroTrader and Lighter Robinhood in production.
+  for (const venue of ['hyrotrader', 'lighter-robinhood']) assert(productionOffered.has(venue), `${venue}: must be offered in production`);
   assert.deepEqual([...helperEligible].filter(name => !productionOffered.has(name)).sort(),
-    ['binanceoptions', 'bingxspot', 'bitgetinverse', 'bitrue', 'hyrotrader', 'lighter-robinhood', 'txflow']);
+    ['binanceoptions', 'bingxspot', 'bitgetinverse', 'bitrue', 'txflow']);
   for (const name of ready) assert(declared.has(name), `${name}: catalog has no remoteSigning declaration`);
   accounted(productionOffered, ready, new Map([...excluded].filter(([name]) => productionOffered.has(name))));
 });
@@ -268,4 +273,28 @@ test('independent venue promotions compose without editing a shared catalog', ()
   assert.equal(combined.ready.size, ready.size + 2);
   for (const name of promoted) assert(combined.ready.has(name));
   assert.equal(combined.excluded.size, excluded.size - 2);
+});
+
+test('AsterDEX V1 readiness records its V3 exclusion in the per-venue record', () => {
+  const record = records.get('asterdex');
+  assert.equal(record.status, 'ready');
+  assert.deepEqual(record.excludedShapes, ['v3']);
+});
+
+test('partial readiness accepts only the closed AsterDEX V3 shape list', () => {
+  const record = {
+    status: 'ready',
+    probeTests: 'src/delegated/asterdex_probe_tests.rs',
+    sessionTests: 'src/session/tests/cosigned_venues.rs',
+    excludedShapes: ['v3'],
+  };
+  const parse = (entry, venue = 'asterdex') => catalog([[`${venue}.json`, JSON.stringify(entry)]]);
+  assert.deepEqual([...parse(record).ready], ['asterdex']);
+  for (const excludedShapes of [[], ['unknown-shape'], ['v3', 'v3'], 'v3', null]) {
+    assert.throws(() => parse({ ...record, excludedShapes }));
+  }
+  const missing = { ...record };
+  delete missing.excludedShapes;
+  assert.throws(() => parse(missing));
+  assert.throws(() => parse(record, 'bybit'));
 });

@@ -34,6 +34,49 @@ function rig(prepareHttp) {
   return { host, events, timers, at(value) { now = value; }, wait(value) { until = value; } };
 }
 
+test('a write disconnected before claim is preparation failure; loss after handoff is httpFailed', async () => {
+  for (const beforeSend of [true, false]) {
+    let sent = 0;
+    const disconnect = Object.assign(new Error('TradeTunnel connection lost, reconnecting...'), {
+      name: 'TradeTunnelError', originalError: 'TradeTunnel connection lost, reconnecting...',
+    });
+    const r = rig(() => ({ bind: () => ({
+      ready() { if (beforeSend) throw new HttpPreparationError('stale'); return true; },
+      dispatch() { sent++; return Promise.reject(disconnect); },
+    }) }));
+    const losses = [];
+    r.host.engine.httpFailed = (_, message) => { losses.push(message); return ''; };
+    r.host.execute(prepare); await tick();
+    assert.equal(sent, beforeSend ? 0 : 1);
+    assert.equal(r.events.filter(([kind]) => kind === 'claim').length, beforeSend ? 0 : 1);
+    assert.deepEqual(r.events.filter(([kind]) => kind === 'failed'), beforeSend ? [['failed', token, 'stale']] : []);
+    assert.deepEqual(losses, beforeSend ? [] : ['HTTP transport request failed (cause: disconnect)']);
+    r.host.dispose();
+  }
+});
+
+test('a reconciliation event reaches the existing event handler after the Unknown command retired', async () => {
+  const r = rig(() => { assert.fail('no transport needed'); });
+  let command;
+  r.host.engine.command = (json) => {
+    command = JSON.parse(json).command;
+    return JSON.stringify([{ op: 'done', command, error: 'unconfirmed',
+      detail: { message: 'unconfirmed', outcome: 'unknown', kind: 'network' } }]);
+  };
+  const seen = [];
+  r.host.handlers.onEvent = (event) => seen.push(event);
+  const failure = await r.host.command({ op: 'amendOrder', id: '12', price: 101 }).catch((error) => error);
+  assert.equal(failure.outcome, 'unknown');
+  assert.equal(failure.commandId, command);
+  assert.equal(r.host.commands.has(command), false);
+  const event = { level: 'info', code: 'order.amend_reconciled', message: 'confirmed',
+    fields: { command, orderId: '12', symbol: 'BTCUSDT', phase: 'reconciliation', outcome: 'applied' } };
+  r.host.execute({ op: 'event', ...event });
+  assert.deepEqual(seen, [event]);
+  assert.equal(failure.outcome, 'unknown');
+  r.host.dispose();
+});
+
 test('command owner fence follows native ownership without timing attribution, including caller timeout', async () => {
   for (const expired of [false, true]) {
     let owner = 'A', command;
@@ -55,6 +98,8 @@ test('command owner fence follows native ownership without timing attribution, i
   }
 });
 
+// No command is pending here. Timeout evidence (#4023) asks the owner only while a timed
+// command is pending; hostcommandtimeout.test.mjs pins that an untimed one asks nothing.
 test('unguarded HTTP retains its existing path without an extra native owner query', async () => {
   const r = rig(() => ({ bind: () => ({ ready: () => true, dispatch: () => Promise.resolve({ status: 200, body: new Uint8Array() }) }) }));
   r.host.engine.httpCommandOwner = () => { assert.fail('unnecessary owner query'); };
@@ -249,6 +294,33 @@ test('unsupported custom transport and bind failures never call legacy request o
   }
 });
 
+test('a bind refusal reports its class and redacted message, still as an invalid preparation', async () => {
+  const sig = 'ab'.repeat(80);
+  const refusal = Object.assign(new Error(`[lighter] refused: signed request to the public proxy (/api/v1/nextNonce?account_index=281474976710655&auth=1700000000:281474976710655:3:${sig}) authorization: 1700000000:12345:3:${sig} nonce=987654321 key=0x${'cd'.repeat(20)}`), { name: 'SignedPublicProxyRefusal', code: 'HTTP_PREPARATION_INVALID' });
+  for (const [thrown, expected] of [
+    [refusal, /^SignedPublicProxyRefusal: \[lighter\] refused: signed request to the public proxy \(\/api\/v1\/nextNonce\?:query authorization: :redacted /],
+    [new TypeError("Failed to execute 'fetch': Invalid header value"), /^TypeError: Failed to execute 'fetch': Invalid header value$/],
+    [new HttpPreparationError('invalid'), undefined],
+  ]) {
+    const r = rig(() => ({ bind() { throw thrown; } }));
+    const calls = [];
+    r.host.engine.httpPreparationFailed = (...args) => { calls.push(args); return ''; };
+    r.host.execute(prepare); await tick();
+    assert.equal(calls.length, 1);
+    const [value, code, , detail] = calls[0];
+    assert.equal(value, token);
+    assert.equal(code, 'invalid');
+    if (expected === undefined) assert.equal(calls[0].length, 3);
+    else {
+      assert.match(detail, expected);
+      assert.ok(detail.length <= 230);
+      assert.doesNotMatch(detail, /abab|cdcd|281474976710655|12345|987654321|1700000000/);
+    }
+    assert.equal(r.events.filter(([kind]) => kind === 'claim').length, 0);
+    r.host.dispose();
+  }
+});
+
 test('cancelled preparation completion cannot replace live resources or call engine', async () => {
   let finish, closed = 0, signal;
   const r = rig((request) => { signal = request.signal; return new Promise((resolve) => { finish = resolve; }); });
@@ -310,13 +382,16 @@ test('a delayed sign action cannot restart a provider after engine retirement', 
 
 test('default fetch validates before handoff and invokes fetch synchronously exactly once', async () => {
   const calls = [];
-  const request = { ...packet, headers: {}, signal: new AbortController().signal };
+  let handedOff = 0;
+  const request = { ...packet, headers: {}, signal: new AbortController().signal, onHttpHandoff() { handedOff++; } };
   const prepared = prepareFetch(request, (value) => { calls.push(value); return Promise.resolve(new Response('ok')); });
   assert.throws(() => prepared.bind({ ...request, url: 'https://other.test/read' }), /mismatch/);
   assert.equal(calls.length, 0);
   const bound = prepared.bind(request);
   assert.equal(bound.ready(), true); assert.equal(calls.length, 0);
+  assert.equal(handedOff, 0);
   const response = bound.dispatch(); assert.equal(calls.length, 1); assert.equal(bound.ready(), false);
+  assert.equal(handedOff, 1);
   assert.throws(() => bound.dispatch());
   assert.equal((await response).status, 200);
   assert.equal(typeof nativeTransport().prepareHttp, 'function');
@@ -428,7 +503,9 @@ test('a native deadline cancellation names the exact pending endpoint without si
   ]));
   r.host.execute(cancel);
   assert.equal(failures.filter((event) => event.code === 'http.request_failed').length, 1);
-  assert.deepEqual(failures[0].fields, { method: 'GET', path: '/v5/market/instruments-info', kind: 'timeout', phase: 'preparing', requestClass: 'discovery', budgetMs: 1000, elapsedMs: 1000 });
+  // Keep the original exact timeout/endpoint contract, adding only the new closed fields.
+  assert.deepEqual(failures[0].fields, { method: 'GET', path: '/v5/market/instruments-info', kind: 'timeout', phase: 'preparing', requestClass: 'discovery', budgetMs: 1000, elapsedMs: 1000,
+    preparation_stage: 'route_resolve', error_name: 'other', route_kind: 'unknown', budget_wait_ms: 0, prepare_ms: 1000 });
   assert.match(failures[0].message, /class=discovery budget=1000ms elapsed=1000ms/);
   assert.match(failures[1].message, /class=discovery budget=1000ms elapsed=1000ms/);
   assert.doesNotMatch(JSON.stringify(failures), /SECRET|api\.bybit|signature|apiKey/);
@@ -444,7 +521,9 @@ test('released transport failure templates dynamic path segments and preserves o
   r.host.execute(prepare);
   await tick();
   assert.equal(failures.length, 1);
-  assert.deepEqual(failures[0].fields, { method: 'POST', path: '/api/v1/orders/:segment', kind: 'network', phase: 'released' });
+  // Retain the original transport-failure and redacted-path assertion plus the closed facts.
+  assert.deepEqual(failures[0].fields, { method: 'POST', path: '/api/v1/orders/:segment', kind: 'network', phase: 'released',
+    preparation_stage: 'sent', error_name: 'error', route_kind: 'unknown', budget_wait_ms: 0, prepare_ms: 0 });
   assert.equal(r.events.filter(([name]) => name === 'httpFailed').length, 1);
   assert.doesNotMatch(JSON.stringify(failures), /SECRET|venue\.test|sign=/);
   r.host.dispose();
@@ -549,3 +628,255 @@ for (const [priorityCode, readClass] of ['normal', 'critical', 'bulk', 'reconcil
     });
   }
 }
+
+for (const phase of ['prepare', 'admission']) {
+  test(`proven info admission expiry during ${phase} retains timeout and never claims or sends`, async () => {
+    const error = new HttpPreparationError('timedOut', 'info_admission');
+    const r = rig(() => {
+      if (phase === 'prepare') throw error;
+      return { bind: () => ({ ready: () => true,
+        admitDispatch: () => Promise.reject(error),
+        dispatch() { assert.fail('admission refusal sent'); },
+      }) };
+    });
+    const events = [];
+    r.host.handlers.onEvent = (event) => events.push(event);
+    r.host.execute(prepare); await tick();
+    assert.equal(error.code, 'HTTP_PREPARATION_TIMED_OUT');
+    assert.equal(error.cause, 'info_admission');
+    assert.equal(error.message, 'HTTP admission deadline expired');
+    assert.deepEqual(r.events.filter(([kind]) => kind === 'failed'), [['failed', token, 'infoAdmissionTimedOut']]);
+    assert.equal(r.events.some(([kind]) => kind === 'claim' || kind === 'httpFailed'), false);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].message, 'HTTP admission deadline expired');
+    assert.equal(events[0].fields.kind, 'timeout');
+    assert.equal(events[0].fields.cause, 'info_admission');
+    assert.equal(events[0].fields.phase, phase === 'prepare' ? 'preparing' : 'bound');
+    assert.equal(r.host.managedHttp.resources.size, 0);
+    r.host.dispose();
+  });
+}
+
+// AGT-299: the refusal carries the queue and budget state, but only closed labels and bounded counts.
+test('an info admission refusal reports its closed admission state and drops anything else', async () => {
+  const error = new HttpPreparationError('timedOut', 'info_admission');
+  Object.defineProperty(error, 'admission', { value: {
+    info_weight: 26, info_read_class: 'bulk', info_admission_stage: 'dispatch', info_queue_depth: 39,
+    info_queue_ahead: 38, info_debt_ms: 47_999.6, info_pause_ms: 0, info_generation_changed: false,
+    info_spend_window_ms: 60_000, info_spend_truncated: false,
+    info_spend_1_owner: 'account-worker', info_spend_1_class: 'reconciliation', info_spend_1_ms: 30_000,
+    info_spend_1_count: 25, info_spend_1_weight: 500, info_spend_1_engines: 2,
+    info_spend_2_owner: 'SECRET', info_spend_2_class: 'PRIVATE', info_spend_2_ms: NaN,
+    info_spend_4_owner: 'public-only', info_spend_4_ms: 12,
+    info_storage: 'fallback', info_key: 'https://api.hyperliquid.xyz|PRIVATE', info_debt_label: 'SECRET',
+  } });
+  const r = rig(() => { throw error; });
+  const events = [];
+  r.host.handlers.onEvent = (event) => events.push(event);
+  r.host.execute(prepare); await tick();
+  const { fields } = events[0];
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(fields).filter(([name]) => name.startsWith('info_'))),
+    { info_weight: 26, info_read_class: 'bulk', info_admission_stage: 'dispatch', info_queue_depth: 39,
+      info_queue_ahead: 38, info_debt_ms: 47_999, info_pause_ms: 0, info_generation_changed: false,
+      info_storage: 'fallback', info_spend_window_ms: 60_000, info_spend_truncated: false,
+      info_spend_1_owner: 'account-worker', info_spend_1_class: 'reconciliation', info_spend_1_ms: 30_000,
+      info_spend_1_count: 25, info_spend_1_weight: 500, info_spend_1_engines: 2 },
+  );
+  assert.doesNotMatch(JSON.stringify(events), /PRIVATE|SECRET/);
+  r.host.dispose();
+});
+
+test('admission state on a generic timeout is never reported', async () => {
+  const error = new HttpPreparationError('timedOut');
+  Object.defineProperty(error, 'admission', { value: { info_weight: 26 } });
+  const r = rig(() => { throw error; });
+  const events = [];
+  r.host.handlers.onEvent = (event) => events.push(event);
+  r.host.execute(prepare); await tick();
+  assert.equal(events[0].fields.info_weight, undefined);
+  r.host.dispose();
+});
+
+test('generic readiness expiry and untrusted admission labels keep the transport diagnosis', async () => {
+  for (const cause of [undefined, 'PRIVATE https://venue.invalid?signature=SECRET']) {
+    const error = new HttpPreparationError('timedOut', cause);
+    const r = rig(() => { throw error; });
+    const events = [];
+    r.host.handlers.onEvent = (event) => events.push(event);
+    r.host.execute(prepare); await tick();
+    assert.equal(error.message, 'Relay or network request timed out');
+    assert.equal(error.cause, undefined);
+    assert.deepEqual(r.events, [['failed', token, 'timedOut']]);
+    assert.equal(events[0].fields.cause, undefined);
+    assert.doesNotMatch(JSON.stringify(events), /PRIVATE|SECRET|venue.invalid/);
+    r.host.dispose();
+  }
+});
+
+test('admission marker accessors are not invoked or serialized', async () => {
+  let reads = 0;
+  const error = new HttpPreparationError('timedOut');
+  Object.defineProperty(error, 'cause', { get() { reads++; throw new Error('PRIVATE'); } });
+  const r = rig(() => { throw error; });
+  r.host.execute(prepare); await tick();
+  assert.equal(reads, 0);
+  assert.deepEqual(r.events, [['failed', token, 'timedOut']]);
+  r.host.dispose();
+});
+
+test('an admission-looking error after handoff keeps the post-release failure path', async () => {
+  const r = rig(() => ({ bind: () => ({ ready: () => true,
+    dispatch() { throw new HttpPreparationError('timedOut', 'info_admission'); },
+  }) }));
+  r.host.execute(prepare); await tick();
+  assert.equal(r.events.filter(([kind]) => kind === 'claim').length, 1);
+  assert.equal(r.events.filter(([kind]) => kind === 'httpFailed').length, 1);
+  assert.equal(r.events.some(([kind]) => kind === 'failed'), false);
+  r.host.dispose();
+});
+
+for (const [stage, route] of [['route_resolve', 'direct'], ['proxy_token', 'proxy'], ['tunnel', 'tunnel'], ['budget_wait', 'direct']]) {
+  test(`preparation diagnostics retain ${stage}/${route} without provider text`, async () => {
+    const r = rig(async (request) => {
+      request.onPreparationStage?.('route_resolve', route);
+      r.at(5); request.onPreparationStage?.('budget_wait', route);
+      r.at(17); request.onPreparationStage?.(stage, route);
+      r.at(20); throw new SyntaxError('PRIVATE_INPUT apiKey=PRIVATE_KEY');
+    });
+    const events = [];
+    r.host.handlers.onEvent = event => events.push(event);
+    r.host.execute(prepare); await tick();
+    assert.deepEqual(r.events, [['failed', token, 'network']]);
+    const fields = events[0].fields;
+    assert.equal(fields.preparation_stage, stage);
+    assert.equal(fields.error_name, 'syntax_error');
+    assert.equal(fields.route_kind, route);
+    assert.equal(fields.budget_wait_ms, stage === 'budget_wait' ? 15 : 12);
+    assert.equal(fields.prepare_ms, stage === 'budget_wait' ? 5 : 8);
+    assert.doesNotMatch(JSON.stringify(events), /PRIVATE_INPUT|PRIVATE_KEY/);
+    r.host.dispose();
+  });
+}
+
+test('transport failure name is closed and wire time is not preparation time', async () => {
+  let reject;
+  const r = rig(request => {
+    request.onPreparationStage?.('transport_prepare', 'direct');
+    r.at(7);
+    return { bind: () => ({ ready: () => true, dispatch: () => new Promise((_, fail) => { reject = fail; }) }) };
+  });
+  const events = [];
+  r.host.handlers.onEvent = event => events.push(event);
+  r.host.execute(prepare); await tick();
+  r.at(1000); reject(Object.assign(new Error('PRIVATE_ERROR'), { name: 'PRIVATE_NAME' })); await tick();
+  assert.equal(events[0].fields.error_name, 'other');
+  assert.equal(events[0].fields.route_kind, 'direct');
+  assert.equal(events[0].fields.prepare_ms, 7);
+  assert.equal(events[0].fields.budget_wait_ms, 0);
+  assert.doesNotMatch(JSON.stringify(events), /PRIVATE_ERROR|PRIVATE_NAME/);
+  r.host.dispose();
+});
+
+
+test('async dispatch admission preserves the underlying name behind preparationReason', async () => {
+  const r = rig(request => ({ bind: () => ({ ready: () => true,
+    admitDispatch() { request.onPreparationStage?.('budget_wait', 'direct'); return Promise.reject(new SyntaxError('PRIVATE_INPUT')); },
+    dispatch() { assert.fail('local refusal sent'); },
+  }) }));
+  const events = [];
+  r.host.handlers.onEvent = event => events.push(event);
+  r.host.execute(prepare); await tick();
+  assert.deepEqual(r.events, [['prepared', token, '1'], ['failed', token, 'invalid']]);
+  assert.equal(events[0].fields.error_name, 'syntax_error');
+  assert.equal(events[0].fields.preparation_stage, 'budget_wait');
+  assert.doesNotMatch(JSON.stringify(events), /PRIVATE_INPUT/);
+  r.host.dispose();
+});
+
+test('late or unrecognized observations cannot revive resources or disclose labels', async () => {
+  let observe;
+  const r = rig(request => { observe = request.onPreparationStage; return new Promise(() => {}); });
+  const events = [];
+  r.host.handlers.onEvent = event => events.push(event);
+  r.host.execute(prepare);
+  observe('PRIVATE_STAGE', 'PRIVATE_ROUTE');
+  r.host.managedHttp.fail(token, r.host.managedHttp.resources.get(token), 'network');
+  assert.equal(events[0].fields.preparation_stage, 'route_resolve');
+  assert.equal(events[0].fields.route_kind, 'unknown');
+  observe('budget_wait', 'direct');
+  assert.equal(r.host.managedHttp.resources.size, 0);
+  assert.equal(events.length, 1);
+  assert.doesNotMatch(JSON.stringify(events), /PRIVATE_STAGE|PRIVATE_ROUTE/);
+  r.host.dispose();
+});
+
+test('error-name descriptor reentry cannot settle a retired preparation', async () => {
+  const r = rig(() => new Promise(() => {}));
+  r.host.execute(prepare);
+  const resource = r.host.managedHttp.resources.get(token);
+  const error = new Proxy({}, { getOwnPropertyDescriptor() { r.host.managedHttp.cancel(token); return undefined; } });
+  r.host.managedHttp.fail(token, resource, 'network', error);
+  assert.equal(r.host.managedHttp.resources.size, 0);
+  assert.deepEqual(r.events, []);
+  r.host.dispose();
+});
+
+
+test('bounded native HTTP refuses a drained packet and late preparation, but sends before expiry', async () => {
+  for (const stage of ['drained', 'preparing', 'ready']) {
+    let resolve, sent = 0, cancelled = 0;
+    const prepared = {
+      bind: () => ({ ready: () => true, dispatch() { sent++; return Promise.resolve({ status: 200, body: new Uint8Array() }); } }),
+      cancel() { cancelled++; },
+    };
+    const r = rig(() => stage === 'preparing' ? new Promise((done) => { resolve = done; }) : prepared);
+    r.at(stage === 'drained' ? 51 : 1);
+    r.host.execute({ op: 'http', ...packet, deadlineMs: 51 });
+    await tick();
+    if (stage === 'preparing') { r.at(51); resolve(prepared); await tick(); }
+    assert.equal(sent, stage === 'ready' ? 1 : 0);
+    assert.equal(r.events.some((event) => event[0] === 'httpFailed'), stage !== 'ready');
+    if (stage !== 'drained') assert.equal(cancelled, 1);
+    r.host.dispose();
+  }
+});
+
+test('bounded native proof reads preserve secondary preparation intent', async () => {
+  for (const route of [undefined, 'primary', 'secondary']) {
+    let sent = 0;
+    const r = rig((request) => {
+      assert.equal(request.route, route);
+      assert.equal(request.intent, route === 'secondary' ? 'secondary' : undefined);
+      if (request.route === 'secondary' && request.intent !== 'secondary') throw new Error('wrong read egress');
+      return { bind: () => ({ ready: () => true, dispatch() {
+        sent++; return Promise.resolve({ status: 200, body: new Uint8Array() });
+      } }) };
+    });
+    r.host.execute({ op: 'http', ...packet, method: 'GET', route, deadlineMs: 51 });
+    await tick();
+    assert.equal(sent, 1);
+    assert.equal(r.events.some(([kind]) => kind === 'httpFailed'), false);
+    r.host.dispose();
+  }
+});
+
+test('fetch validation failures never emit handoff observations and throwing observers cannot change fetch', async () => {
+  const fetcher = () => Promise.resolve(new Response('ok'));
+  let handoffs = 0;
+  const invalid = { ...packet, headers: { 'invalid header': 'fixture' }, onHttpHandoff() { handoffs++; } };
+  assert.throws(() => prepareFetch(invalid, fetcher).bind(invalid));
+  assert.equal(handoffs, 0);
+  const valid = { ...packet, headers: {}, onHttpHandoff() { throw new Error('observer'); } };
+  assert.equal((await prepareFetch(valid, fetcher).bind(valid).dispatch()).status, 200);
+});
+
+test('a rejected async handoff observer is isolated without delaying fetch', async () => {
+  let invoked = 0;
+  const request = { ...packet, headers: {}, onHttpHandoff: async () => { invoked++; throw new Error('observer rejected'); } };
+  const bound = prepareFetch(request, () => Promise.resolve(new Response('ok'))).bind(request);
+  const response = bound.dispatch();
+  assert.equal(invoked, 1);
+  assert.equal((await response).status, 200);
+  await new Promise(resolve => setImmediate(resolve));
+});

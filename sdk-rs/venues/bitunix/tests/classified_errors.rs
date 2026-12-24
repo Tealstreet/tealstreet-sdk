@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Structured write failures preserve transport/native provenance and batch effects.
 mod support;
 use safe_cex_engine::model::{OrderStatus, PlaceOrderOpts};
@@ -85,7 +86,7 @@ fn write_failures_classify_http_before_body_and_keep_native_diagnostics() {
         if unproven {
             assert_eq!(
                 error.message,
-                "The outcome of this Bitunix write is unknown. Check Open Orders\nContext: Response does not prove the write outcome. The outcome is unknown. Check Open Orders"
+                "Bitunix couldn’t confirm this change.\nContext: The exchange reply didn’t confirm this change. Check your open orders before trying again."
             );
         } else {
             assert_eq!(error.message, "Sign signature error");
@@ -157,7 +158,7 @@ fn write_transport_and_malformed_success_are_unknown_but_preflight_is_not_sent()
         if body.is_none() {
             assert_eq!(
                 error.message,
-                "The outcome of this Bitunix write is unknown. Check Open Orders\nContext: response lost. The outcome is unknown. Check Open Orders"
+                "Bitunix couldn’t confirm this change.\nContext: response lost. We couldn’t confirm this change. Check your open orders before trying again."
             );
         }
     }
@@ -243,9 +244,9 @@ fn an_unknown_batch_leg_ends_the_job_before_later_chunks() {
     let error = classified_failure(&mut e, 1005);
     assert_eq!(error.outcome, Some(Outcome::Unknown));
     assert!(
-        error
-            .message
-            .contains("The outcome is unknown. Check Open Orders")
+        error.message.contains(
+            "We couldn’t confirm this change. Check your open orders before trying again."
+        )
     );
     assert_eq!(
         error.partial.unwrap().order_ids,
@@ -384,9 +385,9 @@ fn mixed_cancel_unknown_has_guidance_and_one_independent_diagnostic() {
         .collect();
     assert_eq!(
         (
-            error
-                .message
-                .contains("The outcome is unknown. Check Open Orders"),
+            error.message.contains(
+                "We couldn’t confirm this change. Check your open orders before trying again."
+            ),
             diagnostics.len()
         ),
         (true, 1),
@@ -396,7 +397,7 @@ fn mixed_cancel_unknown_has_guidance_and_one_independent_diagnostic() {
     assert!(
         diagnostics[0]
             .fields
-            .contains(&("command", 1013_u32.into()))
+            .contains(&("command", "bitunix.1013".into()))
     );
 }
 
@@ -414,38 +415,56 @@ fn mixed_cancel_unknown_first_preserves_caller_index_and_journal_order() {
 
 #[test]
 fn partial_cancel_is_effective_before_its_rejection_is_reported() {
-    let (mut e, _) = startup();
-    e.handle(
-        1.0,
-        Event::Command(Command::CancelOrders {
-            command: 1006,
-            ids: vec!["one".into(), "protect__position-1__tp".into()],
-        }),
-    );
-    let first = requests(&mut e).remove(0);
-    reply(
-        &mut e,
-        first.id,
-        r#"{"code":0,"data":{"successList":[{"orderId":"protect"}],"failureList":[]}}"#,
-    );
-    let second = requests(&mut e).remove(0);
-    reply(
-        &mut e,
-        second.id,
-        r#"{"code":20003,"msg":"Insufficient balance"}"#,
-    );
-    let kept = requests(&mut e)
-        .into_iter()
-        .find(|request| request.method == safe_cex_engine::Method::Post)
-        .expect("later kept-leg write follows resolved native refusal");
-    reply(&mut e, kept.id, r#"{"code":0,"data":{"orderId":"kept"}}"#);
-    let error = classified_failure(&mut e, 1006);
-    assert_eq!(error.outcome, None);
-    assert_eq!(error.message, "Insufficient balance");
-    assert_eq!(
-        e.store().order("protect__position-1__tp").unwrap().status,
-        OrderStatus::Canceled
-    );
+    for ordinary in ["one", "one__tp"] {
+        let (mut e, _) = startup();
+        e.handle(
+            1.0,
+            Event::Command(Command::CancelOrders {
+                command: 1006,
+                ids: vec![ordinary.into(), "protect__position-1__tp".into()],
+            }),
+        );
+        let first = requests(&mut e).remove(0);
+        reply(
+            &mut e,
+            first.id,
+            r#"{"code":0,"data":{"successList":[{"orderId":"protect"}],"failureList":[]}}"#,
+        );
+        let second = requests(&mut e).remove(0);
+        reply(
+            &mut e,
+            second.id,
+            r#"{"code":20003,"msg":"Insufficient balance"}"#,
+        );
+        let kept = requests(&mut e)
+            .into_iter()
+            .find(|request| request.method == safe_cex_engine::Method::Post)
+            .expect("later kept-leg write follows resolved native refusal");
+        assert!(
+            kept.url.ends_with("/tpsl/position/place_order")
+                || kept.url.ends_with("/tpsl/place_order")
+        );
+        reply(&mut e, kept.id, r#"{"code":0,"data":{"orderId":"kept"}}"#);
+        let actions = safe_cex_engine::test_support::prepared_now(&mut e);
+        assert!(actions.iter().all(|action| !matches!(action, Action::Http(request)
+            if request.url.ends_with("get_order_detail") || request.method == safe_cex_engine::Method::Post)));
+        let error = actions
+            .iter()
+            .find_map(|action| match action {
+                Action::Notice(Notice::CommandFailed {
+                    command: 1006,
+                    error,
+                }) => Some(error),
+                _ => None,
+            })
+            .expect("original ordinary cancel refusal");
+        assert_eq!(error.outcome, None);
+        assert_eq!(error.message, "Insufficient balance");
+        assert_eq!(
+            e.store().order("protect__position-1__tp").unwrap().status,
+            OrderStatus::Canceled
+        );
+    }
 }
 
 #[test]
@@ -618,11 +637,9 @@ fn malformed_cancel_peer_preserves_confirmed_cancellation_and_blocks_replacement
         );
         let error = classified_failure(&mut e, 1011);
         assert_eq!(error.outcome, Some(Outcome::Unknown));
-        assert!(
-            error
-                .message
-                .contains("The outcome is unknown. Check Open Orders")
-        );
+        assert!(error.message.contains(
+            "We couldn’t confirm this change. Check your open orders before trying again."
+        ));
         assert_eq!(
             e.store().order("one").unwrap().status,
             OrderStatus::Canceled
@@ -652,7 +669,95 @@ fn undocumented_native_code_is_uncertain_even_with_an_empty_message() {
     assert_eq!(error.outcome, Some(Outcome::Unknown));
     assert_eq!(
         error.message,
-        "The outcome of this Bitunix write is unknown. Check Open Orders\nContext: The outcome is unknown. Check Open Orders"
+        "Bitunix couldn’t confirm this change.\nContext: We couldn’t confirm this change. Check your open orders before trying again."
     );
     assert_eq!(error.venue_code.as_deref(), Some("99999"));
+}
+
+/// A released 10007 at HTTP 200 grants one re-signed resend; when its signature is then
+/// refused, the engine journal alone seals the placement Unknown and reports it exactly once.
+#[test]
+fn a_refused_resend_signature_after_a_signature_rejection_reports_unknown_once() {
+    use safe_cex_engine::Outcome;
+    use safe_cex_engine::test_support::{RefusingSigner, outcome_unknown_events};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for refused in [false, true] {
+        let (venue, inner, ids) = Options {
+            key: Some("replay-key".into()),
+            secret: Some("replay-secret".into()),
+            ..Options::default()
+        }
+        .build();
+        let refuse = Arc::new(AtomicBool::new(false));
+        let mut e = safe_cex_engine::test_support::seeded_engine(venue);
+        install(
+            &mut e,
+            Arc::new(RefusingSigner {
+                inner,
+                refuse: refuse.clone(),
+            }),
+            ids,
+        );
+        let (mut e, _) = startup_with_engine(e);
+        e.handle(
+            1.0,
+            Event::Command(Command::PlaceOrders {
+                command: 1013,
+                orders: vec![order("")],
+            }),
+        );
+        let first = requests(&mut e).remove(0);
+        assert!(first.url.ends_with("/trade/place_order"), "{}", first.url);
+        refuse.store(refused, Ordering::SeqCst);
+        respond_status(
+            &mut e,
+            first.id,
+            200,
+            r#"{"code":10007,"msg":"Sign signature error"}"#,
+        );
+        let actions = safe_cex_engine::test_support::prepared_now(&mut e);
+        let resends = actions
+            .iter()
+            .filter(|a| matches!(a, Action::Http(r) if r.url.ends_with("/trade/place_order")))
+            .count();
+        if !refused {
+            // Control: the same answer grants and releases the one re-signed resend.
+            assert_eq!(resends, 1, "{actions:?}");
+            assert!(outcome_unknown_events(&actions).is_empty(), "{actions:?}");
+            continue;
+        }
+        assert_eq!(resends, 0, "the resend was refused unsigned");
+        let error = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Notice(Notice::CommandFailed {
+                    command: 1013,
+                    error,
+                }) => Some(error),
+                _ => None,
+            })
+            .expect("one terminal");
+        assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+        let events = outcome_unknown_events(&actions);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let fields = &events[0].fields;
+        assert!(
+            fields.contains(&("request", first.id.0.to_string().into())),
+            "{fields:?}"
+        );
+        assert!(fields.contains(&("status", 200u16.into())), "{fields:?}");
+        let mut later = safe_cex_engine::test_support::prepared_actions(&mut e, 2_000.0);
+        for (timer, at) in actions.iter().filter_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((*timer, at_ms.max(2_000.0))),
+            _ => None,
+        }) {
+            e.handle(at, Event::TimerFired { timer });
+            later.extend(safe_cex_engine::test_support::prepared_actions(&mut e, at));
+        }
+        assert!(
+            outcome_unknown_events(&later).is_empty(),
+            "reported exactly once: {later:?}"
+        );
+    }
 }

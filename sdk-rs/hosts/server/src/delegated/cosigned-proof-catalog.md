@@ -32,6 +32,12 @@ in that directory.
 These references track coverage; they never substitute for running the real
 positive, wrong-key, replay, foreign-socket and ownership controls.
 
+AsterDEX's ready record additionally requires `"excludedShapes": ["v3"]`:
+only V1 is proved, and wallet-shaped init remains refused before probe IO.
+This optional ready-record field accepts only the known AsterDEX `v3` shape;
+unknown, empty, duplicate, null or foreign-venue lists are rejected. Other ready
+records omit it. Shapes do not add venues to the declared census.
+
 Files are closed JSON objects: no comments, duplicate fields, unknown keys,
 missing sources or simultaneous readiness/exclusion. Proof paths must stay in
 this crate's `src/` and identify existing Rust tests. Every declared venue must
@@ -51,9 +57,11 @@ node --test sdk-rs/harness/cosigned-catalog.test.mjs
 
 The accounting guard also removes a stale origin filter: NX #9737 removed that
 gate after SDK #3567/#3570 supplied HyroTrader/Binance Options origins. Both
-remain metadata-disabled and unproved. The census is 41 declared, 40 helper
-eligible and 33 production offered. The seven disabled helper entries stay
-visible. This guard correction does not admit either venue.
+remain metadata-disabled and unproved. The census is 42 declared, 40 helper
+eligible and 35 production offered. The five disabled helper entries stay
+visible. This guard correction does not admit either venue. Derive (SDK #4169)
+declares remote signing but, like Paradex, awaits a funded live test, so it
+counts as declared and not helper eligible.
 
 The records and generator live entirely in the server crate, which the canonical
 beta-WASM input walk excludes. The guard is an exempt harness test. This layout

@@ -1,4 +1,11 @@
-import { requestFailureFields } from './request-failure.mjs';
+import { requestFailureFields, transportFailureMessage } from './request-failure.mjs';
+// Marks a dispatched response handled at handoff: a later host failure can skip
+// `receive`, and the engine's cancel then rejects the response with nobody listening.
+export function observeResponse(response) {
+  void Promise.resolve(response).catch(() => {});
+  return response;
+}
+
 // Group resources are built and checked before the shared synchronous claim.
 export function bindGroup(manager, action, reason) {
   const { host } = manager;
@@ -31,19 +38,19 @@ export function bindGroup(manager, action, reason) {
       if (resource.bound?.admitDispatch) { failGroup(manager, members, 'unsupported'); return; }
       if (!resource.bound || typeof resource.bound.ready !== 'function' || typeof resource.bound.dispatch !== 'function') throw new Error('Invalid bound HTTP group resource');
     }
-  } catch (error) { const code = reason(error, 'invalid'); failGroup(manager, members, code === 'stale' ? 'invalid' : code); return; }
+  } catch (error) { const code = reason(error, 'invalid'); failGroup(manager, members, code === 'stale' ? 'invalid' : code, error); return; }
   const group = { permit: action.permit, entries, bounds: new Float64Array(entries.length),
     notifications: Array.from({ length: 256 }, () => ({ callback: undefined, value: undefined })),
     notificationCount: 0, notificationFatal: false, notificationError: new Error('HTTP group transport notification cannot be retained') };
   claimGroup(manager, group);
 }
 
-function failGroup(manager, members, code) {
+function failGroup(manager, members, code, error) {
   const { host } = manager;
   const member = members.find((member) => typeof member.preparation === 'string');
   if (!member) throw new Error('Invalid HTTP group failure token');
   const resource = manager.resources.get(member.preparation);
-  if (resource) manager.fail(member.preparation, resource, code);
+  if (resource) manager.fail(member.preparation, resource, code, error);
   else host.run(host.invoke(host.engine.httpPreparationFailed, member.preparation, code, host.transport.now()));
 }
 
@@ -92,8 +99,12 @@ function claimGroup(manager, group) {
             manager.assertCurrent(entry.resource);
             const sendBefore = bounds[i];
             if (!Number.isFinite(rawNow) || !Number.isFinite(sendBefore) || rawNow >= sendBefore) entry.failed = true;
-            else entry.response = entry.resource.bound.dispatch();
-          } catch { entry.failed = true; }
+            else {
+              // Before dispatch: a dispatch that throws may already have handed the request off.
+              try { host.noteSend('http', entry.resource.owner); } catch { /* Evidence cannot change the claim. */ }
+              entry.response = observeResponse(entry.resource.bound.dispatch());
+            }
+          } catch (error) { entry.failed = true; entry.error = error; }
         }
       }
     }
@@ -142,7 +153,11 @@ function claimGroup(manager, group) {
   // All synchronous handoffs precede every engine failure/response callback.
   for (const entry of group.entries) {
     if (entry.failed) {
-      manager.post(() => host.run(host.invoke(host.engine.httpFailed, entry.request, 'HTTP transport request failed', host.transport.now())));
+      // Inspect thrown values only after every synchronous physical handoff.
+      const message = transportFailureMessage(entry.error);
+      entry.error = undefined;
+      if (!manager.live(entry.token, entry.resource)) continue;
+      manager.post(() => host.run(host.invoke(host.engine.httpFailed, entry.request, message, host.transport.now())));
       manager.cancel(entry.token);
     } else void manager.receive(entry.token, entry.resource, entry.request, entry.response);
   }

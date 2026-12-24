@@ -4,6 +4,9 @@ const { mkdtempSync, readFileSync, writeFileSync, mkdirSync, existsSync, rmSync 
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const test = require('node:test');
+const { isolateGitEnvironment } = require('../../scripts/git-fixture-isolation.cjs');
+
+isolateGitEnvironment();
 
 test('the workflow scans the intended history and propagates failures', async (t) => {
   const source = readFileSync(join(__dirname, '../workflows/ci.yml'), 'utf8');

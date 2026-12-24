@@ -1511,6 +1511,10 @@ derivatives and spot:
 
 ### TP/SL as Position Stops
 
+The linear/demo and inverse replay references match native normalization:
+`closeOnTrigger` implies reduce-only, while `close` requires Full mode or zero
+quantity. Hyro retains its existing close-on-trigger mapping.
+
 When a full-sized position exists on the opposite side, `StopLoss` and `TakeProfit` orders are placed via `SET_TRADING_STOP` endpoint instead of `CREATE_ORDER`. This endpoint:
 
 - Does NOT return an `orderId` (returns empty array)
@@ -1540,7 +1544,8 @@ For inverse perpetuals (`BybitInverseExchange`):
 - Amounts are rounded to integers with `Math.round()` and floored with `Math.floor()` for API strings
 - Position `contracts` field is converted from USD to BTC: `contractsNative / referencePrice` (8 decimal precision)
 - `extra.contractsNative` stores the raw USD contract count
-- `extra.unrealizedPnlNative` stores PnL in native currency (BTC for inverse)
+- `extra.unrealizedPnlNative` stores PnL in native currency (BTC for inverse); `unrealizedPnl` is its USD value at
+  `notional / contracts` (AGT-391)
 
 ### Batch Order Cancellation
 
@@ -2048,7 +2053,13 @@ known TS defects and live-connectivity limits are recorded in
 `docs/plans/BYBIT_VARIANTS_PORT.md` and
 `docs/plans/RUST_PRODUCT_SEMANTICS.md`.
 
-Rust Partial position TP/SL edits preserve the owner-selected TS cancel/recreate
+Rust non-Hyro linear-category Market Partial position TP/SL price-only edits that keep
+the same kind first use native `/v5/order/amend`, with tick rounding and no
+cancel/recreate unless a clean 2xx `110060` refuses it (TEAL-312). See the
+[write-plan contract](../../../../../sdk-rs/venues/bybit/write-plan.md) for
+eligibility, refusal handling and release checks.
+
+Other Partial edits and that fallback retain the owner-selected TS cancel/recreate
 semantics: the raw requested price against mark selects SL or TP while keeping
 Buy/Sell. A replacement uses trading-stop directly, native total quantity and
 the new leg's default trigger when flipping type. The cancellation must prove

@@ -98,7 +98,7 @@ type OrderMeta = (
     Order,
     String,
     String,
-    bool,
+    Option<bool>,
     String,
     Option<crate::trading::protection::Original>,
 );
@@ -144,6 +144,10 @@ pub struct Account {
     balance_revision: u64,
     orders_in_flight: Option<u64>,
     source_orders_owed: bool,
+    /// A streamed open order lacked attachment proof while a read older than it was in flight.
+    attachment_proof_owed: bool,
+    /// This account's signing clock against BingX (`crate::clock`).
+    pub(crate) clock: crate::clock::State,
     positions_in_flight: Option<u64>,
     /// Numbers every positions read, so `readPositions` can name one it may trust.
     positions_read: u32,
@@ -163,6 +167,8 @@ pub struct Account {
     retained_terminals: VecDeque<String>,
     retained_executions: VecDeque<String>,
     observations: Vec<OrderMeta>,
+    protection_evidence: HashMap<String, bool>,
+    terminal_evidence: Vec<String>,
     // Markets whose contract rows were malformed; their rows are reported once.
     skipped_markets: HashSet<String>,
     reported_markets: HashSet<String>,
@@ -480,6 +486,14 @@ impl Account {
         }
         true
     }
+    pub fn drain_protection_evidence(&mut self) -> impl Iterator<Item = (String, bool)> + '_ {
+        self.protection_evidence.drain()
+    }
+
+    pub fn drain_terminal_evidence(&mut self) -> impl Iterator<Item = String> + '_ {
+        self.terminal_evidence.drain(..)
+    }
+
     pub fn drain_order_meta(&mut self) -> impl Iterator<Item = OrderMeta> + '_ {
         self.observations.drain(..)
     }
@@ -716,6 +730,19 @@ impl Account {
             .then_some(PrimaryReason::PostUnknownOrderRead);
         self.start_order_read(cx, credentials, primary);
     }
+    /// A streamed open order has no REST proof of absent TP/SL, which fences its
+    /// price moves; read now rather than at the host-scaled poll (TEALSTREET-NEXT-F51).
+    pub(crate) fn read_attachment_proof(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        credentials: &Credentials,
+    ) {
+        if self.orders_in_flight.is_some() {
+            self.attachment_proof_owed = true;
+        } else {
+            self.fetch_orders(cx, credentials);
+        }
+    }
     /// The snapshot that clears an uncertain-write fence is Primary-signed, so a
     /// read key can never be the read that proves the trading account's orders.
     pub(crate) fn reconcile_orders(&mut self, cx: &mut Cx<'_, Pending>, credentials: &Credentials) {
@@ -740,6 +767,7 @@ impl Account {
         credentials: &Credentials,
         primary: Option<PrimaryReason>,
     ) {
+        self.attachment_proof_owed = false;
         let Some(owner) = self.orders_read_sequence.checked_add(1) else {
             cx.notice(
                 Level::Warn,
@@ -1090,14 +1118,17 @@ impl Account {
                 ..
             } => {
                 let Ok(row) = serde_json::from_str::<PositionRow<'_>>(item) else {
+                    cx.store.invalidate_positions();
                     skipped.push(position_identity(item, mode(cx)));
                     return;
                 };
                 let symbol = row.symbol.replace('-', "");
                 if self.untracked_market(cx, &symbol) {
-                    if row.position_amt != 0.0 {
+                    if row.position_amt != 0.0 || row.unrealized_profit != 0.0 {
+                        cx.store.invalidate_positions();
                         // Ruled: one unreadable market must not hide every other position.
                         if self.skipped_markets.contains(&symbol) {
+                            skipped.push(symbol.clone());
                             cx.notice(
                                 Level::Warn,
                                 code::ROW_SKIPPED,
@@ -1157,7 +1188,7 @@ impl Account {
                         }
                     }
                 }
-                if row.position_amt == 0.0 {
+                if row.position_amt == 0.0 && row.unrealized_profit == 0.0 {
                     return;
                 }
                 let notional = row.position_amt.abs() * row.avg_price + row.unrealized_profit;
@@ -1193,6 +1224,15 @@ impl Account {
                 issues,
                 ..
             } => {
+                if let Some(evidence) = open_order::protection_evidence(item)
+                    && evidence.linked
+                {
+                    self.protection_evidence
+                        .insert(evidence.id.into_owned(), true);
+                    for parent in evidence.parents {
+                        self.protection_evidence.insert(parent, true);
+                    }
+                }
                 let open_order::Parsed {
                     order,
                     metadata: meta,
@@ -1452,7 +1492,10 @@ impl Account {
                         .positions()
                         .iter()
                         .filter(|p| {
-                            (unidentified || skipped.contains(&p.id) || skipped.contains(&p.symbol))
+                            (unidentified
+                                || skipped.contains(&p.id)
+                                || skipped.contains(&p.symbol)
+                                || unlisted.contains(&p.symbol))
                                 && !rows.iter().any(|row| row.id == p.id)
                         })
                         .cloned()
@@ -1463,6 +1506,8 @@ impl Account {
                     });
                     rows.extend(kept);
                     cx.store.set_positions(rows);
+                    cx.store
+                        .reconcile_positions(!rejected && unlisted.is_empty());
                     if !settings.is_empty() {
                         self.settings_changed();
                     }
@@ -1490,7 +1535,7 @@ impl Account {
                 snapshot,
                 read_epoch,
                 mut rows,
-                metas,
+                mut metas,
                 skipped,
                 unproven,
                 issues,
@@ -1524,6 +1569,17 @@ impl Account {
                     .cloned()
                     .collect();
                 let kept_ids: Vec<String> = kept.iter().map(|order| order.id.clone()).collect();
+                // The amendment metadata copy keeps the same id as the stored row.
+                for row in rows
+                    .iter_mut()
+                    .chain(metas.iter_mut().map(|meta| &mut meta.0))
+                {
+                    let known = cx
+                        .store
+                        .order(&row.id)
+                        .and_then(|o| o.client_order_id.clone());
+                    keep_client_order_id(row, known.as_deref());
+                }
                 let fresh: Vec<Order> = rows.clone();
                 rows.extend(kept);
                 // Rows and venue-side order state change together, only for the
@@ -1571,7 +1627,9 @@ impl Account {
                 }
             }
         }
-        if self.source_orders_owed && self.orders_in_flight.is_none() {
+        if (self.source_orders_owed || self.attachment_proof_owed)
+            && self.orders_in_flight.is_none()
+        {
             self.fetch_orders(cx, credentials);
         }
     }
@@ -1614,6 +1672,8 @@ impl Account {
         typed: Option<&VenueError>,
         credentials: &Credentials,
     ) {
+        // Only this failure may carry the resend clock note; never a later one.
+        let clock_detail = self.clock.detail.take();
         if matches!(&request,Request::ListenKey{epoch}|Request::Keepalive{epoch} if *epoch!=self.epoch)
         {
             return;
@@ -1646,10 +1706,13 @@ impl Account {
         if let Some(error) = typed.filter(|error| error.kind == Some(ErrorKind::RateLimited)) {
             cx.retried_failure_error("bingx.account:private", error);
         } else {
-            cx.retried_failure(
-                "bingx.account:private",
-                format!("BingX private request failed: {error}"),
-            );
+            let message = format!("BingX private request failed: {error}");
+            match clock_detail {
+                Some(detail) => {
+                    cx.retried_failure_detail("bingx.account:private", &message, &detail)
+                }
+                None => cx.retried_failure("bingx.account:private", message),
+            }
         }
         match request {
             Request::ListenKey { .. } => {
@@ -1691,9 +1754,56 @@ impl Account {
         if text == "Pong" {
             return;
         }
+        #[derive(serde::Deserialize)]
+        struct Row<'a> {
+            #[serde(borrow)]
+            o: &'a serde_json::value::RawValue,
+        }
+        let evidence = text
+            .contains("TRADE_UPDATE")
+            .then(|| {
+                serde_json::from_str::<Row<'_>>(text)
+                    .ok()
+                    .and_then(|row| open_order::protection_evidence(row.o.get()))
+            })
+            .flatten();
+        if let Some(evidence) = evidence.as_ref()
+            && evidence.linked
+        {
+            self.protection_evidence
+                .insert(evidence.id.to_string(), true);
+            for parent in &evidence.parents {
+                self.protection_evidence.insert(parent.clone(), true);
+            }
+        }
         let Ok(event) = serde_json::from_str::<UserEvent<'_>>(text) else {
+            #[derive(serde::Deserialize)]
+            struct Kind<'a> {
+                e: &'a str,
+            }
+            if serde_json::from_str::<Kind<'_>>(text).is_ok_and(|event| event.e == "ACCOUNT_UPDATE")
+            {
+                cx.store.invalidate_positions();
+                self.bump_positions();
+                self.fetch_positions(cx, credentials);
+            }
             // An order event we cannot read may be a fill: only a fresh read shows what changed.
             if text.contains("TRADE_UPDATE") {
+                self.bump_orders(cx.store);
+                if let Some(evidence) = evidence {
+                    self.protection_evidence
+                        .entry(evidence.id.to_string())
+                        .or_insert(false);
+                    if self.terminal_orders.contains_key(evidence.id.as_ref()) {
+                        self.terminal_evidence.push(evidence.id.into_owned());
+                    }
+                } else {
+                    for order in cx.store.orders() {
+                        self.protection_evidence
+                            .entry(order.id.clone())
+                            .or_insert(false);
+                    }
+                }
                 cx.notice(
                     Level::Warn,
                     code::STREAM_MALFORMED,
@@ -1743,6 +1853,7 @@ impl Account {
                     }
                 }
                 if let Some((rows, balances)) = selected {
+                    cx.store.invalidate_positions();
                     self.bump_positions();
                     for raw in rows {
                         if balances
@@ -1881,7 +1992,8 @@ impl Account {
             // A stream row is authoritative even when its terminal row has
             // since disappeared from the latest open-order snapshot.
             if native.complete_metadata() {
-                self.observations.push(observation(order.clone(), native));
+                self.observations
+                    .push(observation(order.clone(), native, true));
             }
             cx.store.upsert_order(order);
         }
@@ -1895,6 +2007,31 @@ impl Account {
         };
         if !matches!(native.side.as_ref(), "BUY" | "SELL") || native.symbol.is_empty() {
             return;
+        }
+        self.bump_orders(cx.store);
+        if !native.complete_metadata()
+            || native.quantity.is_none_or(|quantity| quantity <= 0.0)
+            || native.filled.is_none_or(|filled| {
+                filled < 0.0 || native.quantity.is_some_and(|quantity| filled > quantity)
+            })
+            || (native.kind == "LIMIT" && native.price <= 0.0)
+        {
+            self.protection_evidence
+                .entry(id.to_owned())
+                .or_insert(false);
+        }
+        if native_protection(&native) {
+            self.protection_evidence.insert(id.to_owned(), true);
+            if let Some(parent) = native
+                .parent_order_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+            {
+                self.protection_evidence.insert(parent.to_owned(), true);
+            }
+        }
+        if self.terminal_orders.contains_key(id) {
+            self.terminal_evidence.push(id.to_owned());
         }
         let symbol = native.symbol.replace('-', "");
         let filled = native.filled.unwrap_or(0.0);
@@ -1950,14 +2087,18 @@ impl Account {
                 native.price
             };
             let Ok(progress) = ObservedProgress::new(previous, native.filled) else {
+                self.protection_evidence
+                    .entry(id.to_owned())
+                    .or_insert(false);
                 return;
             };
             let Ok(prepared) = progress.prepare_capped(last, price) else {
+                self.protection_evidence
+                    .entry(id.to_owned())
+                    .or_insert(false);
                 return;
             };
-            // Financial preparation is pure: invalid evidence consumes no ID,
-            // revision, quantity, terminal state or repair scheduling.
-            self.bump_orders(cx.store);
+            // Financial rejection consumes no fill identity, quantity or terminal state.
             if let Some(identity) = identity {
                 self.first_execution(identity);
             }
@@ -1966,7 +2107,8 @@ impl Account {
                 let delivery = prepared.delivery();
                 emitted = delivery.amount();
                 cx.fill(Fill {
-                    id: None,
+                    id: (native.last_quantity > 0.0 && !native.trade_id.is_empty())
+                        .then(|| native.trade_id.to_string()),
                     order_id: id.to_owned(),
                     symbol: symbol.clone(),
                     side: order_side(&native.side),
@@ -1977,8 +2119,6 @@ impl Account {
                 self.schedule_repair(cx);
             }
             self.record_cumulative(id, effective_filled);
-        } else {
-            self.bump_orders(cx.store);
         }
         if matches!(
             native.status.as_deref(),
@@ -1986,6 +2126,7 @@ impl Account {
         ) {
             self.record_cumulative(id, effective_filled);
             self.record_terminal(id);
+            self.terminal_evidence.push(id.to_owned());
         }
         if native.filled.is_some()
             && filled > previous + emitted
@@ -1994,6 +2135,9 @@ impl Account {
             self.covered_history.insert(id.to_owned());
         }
         let Some(mut order) = map_order(&native, cx) else {
+            self.protection_evidence
+                .entry(id.to_owned())
+                .or_insert(false);
             return;
         };
         order.filled = effective_filled.max(cx.store.order(id).map_or(0.0, |order| order.filled));
@@ -2001,8 +2145,17 @@ impl Account {
             order.filled = order.filled.max(order.amount);
         }
         order.remaining = (order.amount - order.filled).max(0.0);
+        // Before the metadata copy, so amendment metadata matches the stored row.
+        if order.status == OrderStatus::Open && order.kind != OrderType::Market {
+            let known = cx
+                .store
+                .order(&order.id)
+                .and_then(|o| o.client_order_id.clone());
+            keep_client_order_id(&mut order, known.as_deref());
+        }
         if native.complete_metadata() {
-            self.observations.push(observation(order.clone(), &native));
+            self.observations
+                .push(observation(order.clone(), &native, false));
         }
         if order.status == OrderStatus::Open && order.kind != OrderType::Market {
             let existing = cx.store.order(&order.id);
@@ -2106,35 +2259,66 @@ impl Account {
     }
 }
 
-fn observation(order: Order, native: &NativeOrder<'_>) -> OrderMeta {
-    let original = original_protection(native);
-    (
-        order,
-        if (native.stop_guaranteed.is_some()
+fn observation(order: Order, native: &NativeOrder<'_>, rest: bool) -> OrderMeta {
+    let original = rest.then(|| original_protection(native)).flatten();
+    let supported = !(!native.complete_metadata()
+        || ((native.stop_guaranteed.is_some()
             || native.price_protect.is_some()
             || native.position_id.is_some())
             && matches!(
                 native.kind.as_ref(),
                 "STOP_MARKET" | "TAKE_PROFIT_MARKET" | "TRIGGER_MARKET"
             )
-            && original.is_none()
-        {
-            String::new()
-        } else {
+            && original.is_none()));
+    (
+        order,
+        if supported {
             native.kind.to_string()
+        } else {
+            String::new()
         },
         native.position_side.to_string(),
-        native
-            .take_profit
-            .as_ref()
-            .is_some_and(Protection::meaningful)
-            || native
-                .stop_loss
-                .as_ref()
-                .is_some_and(Protection::meaningful),
+        if native_protection(native) {
+            Some(true)
+        } else {
+            (rest && supported).then_some(false)
+        },
         native.status.as_deref().unwrap_or_default().to_owned(),
         original,
     )
+}
+
+/// Whether one REST order row is `id` and, under the open-orders rule, proves it
+/// carried no TP/SL, parent or group.
+pub(crate) fn proves_unprotected(item: &str, id: &str, cx: &Cx<'_, crate::Pending>) -> bool {
+    open_order::protection_evidence(item)
+        .is_some_and(|evidence| !evidence.linked && evidence.id == id)
+        && open_order::parse(item, cx)
+            .is_ok_and(|parsed| parsed.order.id == id && parsed.fields.is_empty())
+        // Not `observation`'s attachment: replaying a stop's native flags needs it
+        // still open, but the source a re-read returns is CANCELLED (F94).
+        && serde_json::from_str::<NativeOrder<'_>>(item).is_ok_and(|native| {
+            native.id() == Some(id)
+                && native.complete_metadata()
+                && !native_protection(&native)
+                && map_order(&native, cx).is_some()
+        })
+}
+
+fn native_protection(native: &NativeOrder<'_>) -> bool {
+    native
+        .parent_order_id
+        .as_deref()
+        .is_some_and(|id| !id.is_empty())
+        || native.group_id.as_deref().is_some_and(|id| !id.is_empty())
+        || native
+            .take_profit
+            .as_ref()
+            .is_some_and(Protection::meaningful)
+        || native
+            .stop_loss
+            .as_ref()
+            .is_some_and(Protection::meaningful)
 }
 
 fn original_protection(native: &NativeOrder<'_>) -> Option<crate::trading::protection::Original> {
@@ -2160,12 +2344,17 @@ fn original_protection(native: &NativeOrder<'_>) -> Option<crate::trading::prote
     {
         return None;
     }
-    let quantity = native.quantity.filter(|q| q.is_finite() && *q > 0.0)?;
     let stop = matches!(
         native.kind.as_ref(),
         "STOP_MARKET" | "TAKE_PROFIT_MARKET" | "TRIGGER_MARKET"
     );
-    if !stop && !(native.kind == "LIMIT" && native.reduce_only) {
+    // A full-position stop reads quantity 0 and closes whatever the position holds (F51).
+    let full = matches!(native.kind.as_ref(), "STOP_MARKET" | "TAKE_PROFIT_MARKET")
+        && native.close_position == Some(true);
+    let quantity = native
+        .quantity
+        .filter(|q| q.is_finite() && (*q > 0.0 || (full && *q == 0.0)))?;
+    if !stop && !(native.kind == "LIMIT" && native.reduce_only == Some(true)) {
         return None;
     }
     let (price, stop_price, working_type, time_in_force) = if stop {
@@ -2222,9 +2411,9 @@ fn original_protection(native: &NativeOrder<'_>) -> Option<crate::trading::prote
         stop_price,
         working_type,
         time_in_force,
-        close_position: native.close_position,
-        reduce_only: (native.position_side == "BOTH" && !native.close_position)
-            .then_some(native.reduce_only),
+        close_position: native.close_position.unwrap_or(false),
+        reduce_only: (native.position_side == "BOTH" && native.close_position != Some(true))
+            .then_some(native.reduce_only.unwrap_or(false)),
         client_order_id: (!stop)
             .then(|| native.client_order_id.as_deref().map(str::to_owned))
             .flatten(),
@@ -2234,12 +2423,28 @@ fn original_protection(native: &NativeOrder<'_>) -> Option<crate::trading::prote
     })
 }
 
+/// A BingX order's client ID never changes, so a row that omits the optional
+/// field, or sends it empty, keeps the one already known; a bracket entry's
+/// link lives there (TEAL-179).
+fn keep_client_order_id(order: &mut Order, known: Option<&str>) {
+    if order
+        .client_order_id
+        .as_deref()
+        .is_none_or(|id| id.trim().is_empty())
+        && let Some(known) = known.filter(|id| !id.trim().is_empty())
+    {
+        order.client_order_id = Some(known.to_owned());
+    }
+}
+
 pub(crate) fn map_order(native: &NativeOrder<'_>, cx: &Cx<'_, Pending>) -> Option<Order> {
     if !matches!(native.side.as_ref(), "BUY" | "SELL") || native.symbol.is_empty() {
         return None;
     }
     let id = native.id()?;
-    let quantity = native.quantity.or(native.close_position.then_some(0.0))?;
+    let quantity = native
+        .quantity
+        .or((native.close_position == Some(true)).then_some(0.0))?;
     let mut kind = order_type(&native.kind)?;
     let symbol = native.symbol.replace('-', "");
     let side = order_side(&native.side);
@@ -2287,7 +2492,12 @@ pub(crate) fn map_order(native: &NativeOrder<'_>, cx: &Cx<'_, Pending>) -> Optio
     };
     Some(Order {
         id: id.to_owned(),
-        parent_id: None,
+        parent_id: native
+            .parent_order_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .or_else(|| existing.and_then(|o| o.parent_id.clone())),
         status,
         symbol,
         kind,
@@ -2296,8 +2506,12 @@ pub(crate) fn map_order(native: &NativeOrder<'_>, cx: &Cx<'_, Pending>) -> Optio
         amount: quantity,
         filled,
         remaining: (quantity - filled).max(0.0),
-        reduce_only: native.reduce_only,
-        close: Some(native.close_position),
+        reduce_only: native
+            .reduce_only
+            .unwrap_or_else(|| existing.is_some_and(|o| o.reduce_only)),
+        close: native
+            .close_position
+            .or_else(|| existing.and_then(|o| o.close)),
         client_order_id: native.client_order_id.as_deref().map(str::to_owned),
         time_in_force: tif,
         last_update: cx.now,

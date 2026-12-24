@@ -2,12 +2,14 @@ import { formatPrice } from '@tealstreet/utils/src/formatting/formatPrice';
 import { OrderSide, OrderStatus, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { ChaserOrderInstance } from '@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderInstance';
 import { chaserOrderManagerInstance } from '@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderManager';
+import { gateCliAlgoStart } from '../../order/enforcedRisk/gate';
 import type { Exchange } from '@tealstreet/safe-cex/src/exchanges/base';
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import type { ExchangeLike } from '../../types';
 import { formatOrderBaseSize } from '../../utils/formatBaseSize';
 import { GREEN, RED, YELLOW, CYAN, RESET, DIM, BOLD } from './colors';
+import { isOptionMarket, optionRefusal } from '../../order/optionMarket';
 
 /**
  * Chase watch mode parameters - returned when watch mode is requested
@@ -276,8 +278,7 @@ export function formatAllChasersStatus(priceHistoryMap?: Map<string, number[]>):
 
   for (const instance of activeChasers) {
     const priceHistory = priceHistoryMap?.get(instance.id);
-    // Cast to ExchangeLike - Exchange has all the required properties
-    output += formatChaserStatus(instance, instance.exchange as unknown as ExchangeLike, priceHistory) + '\n';
+    output += formatChaserStatus(instance, instance.exchange, priceHistory) + '\n';
     output += `───────────────────────────────────────────────────────────────────────────────\n`;
   }
 
@@ -326,6 +327,9 @@ export class ChaseCommand extends TradingBaseCommand {
     reduceOnly: boolean,
     terminate?: import('@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderOptions').ChaserTerminate,
   ): Promise<string> {
+    if (isOptionMarket(exchange.store?.markets?.find((market) => market.symbol === symbol))) {
+      throw new Error(optionRefusal('Chase', symbol));
+    }
     const size = this.parseSizeAndConvertIfUsd(
       exchange,
       symbol,
@@ -337,10 +341,12 @@ export class ChaseCommand extends TradingBaseCommand {
       reduceOnly ? 'position' : 'balance',
     );
     if (!reduceOnly) this.enforceFatfinger(ctx, symbol, size);
-    // ChaserOrderInstance requires the full Exchange type - cast through unknown
-    const instance = new ChaserOrderInstance(exchange as unknown as Exchange, {
+    // Enforced risk mode gates the whole chase at start, capped to fit (Sam, 2026-12-13)
+    const admitted = gateCliAlgoStart(exchange, { symbol, side, nativeSize: size, reduceOnly, kind: 'chase' });
+    // The legacy chaser consumes the full runtime exchange behind this command port.
+    const instance = new ChaserOrderInstance(exchange as Exchange, {
       symbol,
-      size,
+      size: admitted,
       side,
       maxAttempts: 1000,
       reduceOnly,

@@ -27,7 +27,7 @@ use safe_cex_engine::{
     num,
 };
 use serde::{Serialize, de::IgnoredAny};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use wire::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -48,6 +48,7 @@ pub struct Options {
 }
 
 pub enum Pending {
+    AuthClock(Context),
     Identity(Context),
     Leverage(leverage::Read),
     History(Box<history::Request>),
@@ -87,6 +88,8 @@ pub enum Discovered {
 }
 
 const DISCOVERY_HEADERS: &[(&str, &str)] = &[("X-CHANNEL-API-CODE", "Tealstreet")];
+// Classic V2 bounds the encoded subscription, not the number of instruments.
+const MAX_PUBLIC_SUBSCRIPTION_BYTES: usize = 4096;
 
 fn discovery_context(pending: &Pending) -> Option<&Context> {
     match pending {
@@ -136,6 +139,7 @@ pub struct BitgetFutures {
     options: Options,
     discovery: PublicRetries,
     account: account::Account,
+    auth_clock: Option<account::AuthClock>,
     trading: trading::Trading,
     telemetry: telemetry::Telemetry,
     history: history::History,
@@ -146,6 +150,8 @@ pub struct BitgetFutures {
     candles: HashMap<(String, Interval), usize>,
     /// Topics Bitget answered with event:error, by (channel, instId): retries made, pending timer.
     refused_topics: HashMap<(String, String), (u32, Option<TimerId>)>,
+    /// Exact native missing ticker topics retired for this engine's lifetime.
+    refused_ticker_topics: HashSet<String>,
     /// When an unreadable public message was last logged; at most one per minute.
     public_parse_logged_at: Option<f64>,
     order_caps: HashMap<String, OrderCaps>,
@@ -262,6 +268,7 @@ impl BitgetFutures {
             options,
             discovery: Default::default(),
             account: account::Account::new(),
+            auth_clock: None,
             trading: trading::Trading::default(),
             telemetry: telemetry::Telemetry::default(),
             history: history::History::default(),
@@ -271,6 +278,7 @@ impl BitgetFutures {
             books: HashMap::new(),
             candles: HashMap::new(),
             refused_topics: HashMap::new(),
+            refused_ticker_topics: HashSet::new(),
             public_parse_logged_at: None,
             order_caps: HashMap::new(),
         }
@@ -487,27 +495,53 @@ impl BitgetFutures {
             channel: &'a str,
             inst_id: &'a str,
         }
-        #[derive(Serialize)]
-        struct Subscription<'a> {
-            op: &'a str,
-            args: Vec<Topic<'a>>,
-        }
         let product = self.product().to_uppercase();
-        for chunk in topics.chunks(100) {
-            let args = chunk
-                .iter()
-                .map(|(channel, symbol)| Topic {
-                    inst_type: &product,
-                    channel,
-                    inst_id: symbol,
-                })
-                .collect();
-            cx.send(
-                socket,
-                ControlFrame::subscription(
-                    serde_json::to_string(&Subscription { op, args }).expect("subscription"),
-                ),
-            );
+        let prefix = format!(
+            r#"{{"op":{},"args":["#,
+            serde_json::to_string(op).expect("subscription operation")
+        );
+        let mut payload = prefix.clone();
+        let overhead = (prefix.len() + 2).max(r#"{"op":"unsubscribe","args":[]}"#.len());
+        for (channel, symbol) in topics {
+            if op == "subscribe"
+                && channel == "ticker"
+                && self.refused_ticker_topics.contains(symbol)
+            {
+                continue;
+            }
+            let topic = serde_json::to_string(&Topic {
+                inst_type: &product,
+                channel,
+                inst_id: symbol,
+            })
+            .expect("subscription topic");
+            // A topic must also fit its later unsubscribe, whose envelope is
+            // two bytes longer. Never send an unencodable catalogue ID or let
+            // it prevent the remaining valid topics from being subscribed.
+            if overhead + topic.len() > MAX_PUBLIC_SUBSCRIPTION_BYTES {
+                cx.notice(
+                    Level::Error,
+                    code::SUBSCRIPTION_REJECTED,
+                    "Bitget public subscription topic exceeds 4096 bytes; not sent",
+                );
+                continue;
+            }
+            let separator = usize::from(payload.len() > prefix.len());
+            if payload.len() + separator + topic.len() + 2 > MAX_PUBLIC_SUBSCRIPTION_BYTES {
+                payload.push_str("]}");
+                cx.send(
+                    socket,
+                    ControlFrame::subscription(std::mem::replace(&mut payload, prefix.clone())),
+                );
+            }
+            if payload.len() > prefix.len() {
+                payload.push(',');
+            }
+            payload.push_str(&topic);
+        }
+        if payload.len() > prefix.len() {
+            payload.push_str("]}");
+            cx.send(socket, ControlFrame::subscription(payload));
         }
     }
 
@@ -529,7 +563,59 @@ impl BitgetFutures {
         }
     }
 
-    fn public_message(&mut self, cx: &mut Cx<'_, Pending>, text: &str) {
+    fn known_ticker_refusal(
+        &self,
+        cx: &Cx<'_, Pending>,
+        message: &PublicMessage<'_>,
+        text: &str,
+    ) -> bool {
+        #[derive(serde::Deserialize)]
+        struct Refusal<'a> {
+            #[serde(borrow)]
+            code: Option<&'a serde_json::value::RawValue>,
+            #[serde(borrow)]
+            arg: ProductArgument<'a>,
+        }
+        #[derive(serde::Deserialize)]
+        struct ProductArgument<'a> {
+            #[serde(rename = "instType")]
+            product: &'a str,
+        }
+        let symbol = message.arg.inst_id.as_ref();
+        if message.arg.channel != "ticker" || cx.store.market(symbol).is_none() {
+            return false;
+        }
+        let product = self.product().to_uppercase();
+        let Some(native) = message.msg.strip_suffix(" doesn't exist") else {
+            return false;
+        };
+        let topic = format!("instType:{product},channel:ticker,instId:{symbol}");
+        if native != symbol && native != topic && native != format!("{topic},precision:null") {
+            return false;
+        }
+        serde_json::from_str::<Refusal<'_>>(text).is_ok_and(|refusal| {
+            refusal.arg.product == product
+                && refusal
+                    .code
+                    .is_some_and(|code| matches!(code.get(), "30001" | r#""30001""#))
+        })
+    }
+
+    /// Bitget's planned-maintenance notice: retire the socket and redial it
+    /// under the supervisor's backoff. A reconnect that fails still reports.
+    pub(crate) fn planned_reconnect(&mut self, cx: &mut Cx<'_, Pending>, index: usize) {
+        cx.notice(
+            Level::Info,
+            code::WS_DISCONNECTED,
+            "Bitget is upgrading its service; reconnecting",
+        );
+        if let Some(socket) = self.sockets[index].socket {
+            cx.close(socket);
+        }
+        self.disconnected(cx, index);
+    }
+
+    fn public_message(&mut self, cx: &mut Cx<'_, Pending>, index: usize, text: &str) {
         let message = match serde_json::from_str::<PublicMessage<'_>>(text) {
             Ok(message) => message,
             Err(error) => {
@@ -560,10 +646,26 @@ impl BitgetFutures {
             }
         };
         if message.event == "error" {
+            if wire::planned_reconnect(&message.msg) {
+                return self.planned_reconnect(cx, index);
+            }
             let topic = (
                 message.arg.channel.to_string(),
                 message.arg.inst_id.to_string(),
             );
+            if self.known_ticker_refusal(cx, &message, text) {
+                if let Some((_, Some(timer))) = self.refused_topics.remove(&topic) {
+                    cx.clear_timer(timer);
+                }
+                if self.refused_ticker_topics.insert(topic.1) {
+                    cx.notice(
+                        Level::Warn,
+                        code::SUBSCRIPTION_REJECTED,
+                        "Bitget ticker subscription refused for a known market",
+                    );
+                }
+                return;
+            }
             let retry = (!topic.0.is_empty() && !topic.1.is_empty())
                 .then(|| {
                     self.refused_topics
@@ -760,6 +862,8 @@ fn market(row: &Contract<'_>) -> Market {
         is_spot: None,
         is_perpetual: None,
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: true,
         taker_fee: None,
         maker_fee: None,
     }
@@ -806,6 +910,42 @@ fn candle(row: &CandleRow) -> Candle {
 }
 
 impl Venue for BitgetFutures {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
+    /// `minTradeUSDT`. Coin-margined sizes are not dollar contracts, so it is not applied there.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum {
+            value: if self.inverse() {
+                0.0
+            } else {
+                self.trading
+                    .min_order_value
+                    .get(&market.symbol)
+                    .copied()
+                    .unwrap_or(0.0)
+            },
+            ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        }
+    }
+
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(telemetry::engine_unknown_outcome)
+    }
+
+    fn display_name(&self) -> Option<&str> {
+        Some("Bitget")
+    }
+    /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
+    fn answers_cancel_with_symbols(&self) -> bool {
+        true
+    }
     fn http_release_veto(
         &self,
         store: &safe_cex_engine::Store,
@@ -816,6 +956,7 @@ impl Venue for BitgetFutures {
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             position_history: safe_cex_engine::PositionHistory::FillsAccount,
             cancel_all: safe_cex_engine::CancelAll::EachPlacedSymbol,
             quantity_units: if self.inverse() {
@@ -899,9 +1040,6 @@ impl Venue for BitgetFutures {
     // reconcile_uncertain reads the orders at once; the engine re-asks until a
     // fresh read clears the fence.
     fn fence_uncertain_placements(&self) -> bool {
-        true
-    }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
         true
     }
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
@@ -1050,7 +1188,7 @@ impl Venue for BitgetFutures {
             self.private_message(cx, text);
             self.account_mode_event(cx);
         } else {
-            self.public_message(cx, text);
+            self.public_message(cx, index, text);
         }
     }
     #[inline]
@@ -1071,7 +1209,7 @@ impl Venue for BitgetFutures {
     }
     fn on_item(&mut self, cx: &mut Cx<'_, Pending>, pending: &mut Pending, item: &str) {
         match pending {
-            Pending::Identity(_) | Pending::Leverage(_) => {}
+            Pending::AuthClock(_) | Pending::Identity(_) | Pending::Leverage(_) => {}
             Pending::History(request) => self.query_item(cx, request, item),
             Pending::Trade(_) => {}
             Pending::Account {
@@ -1106,6 +1244,13 @@ impl Venue for BitgetFutures {
                                 self.trading
                                     .min_order_value
                                     .insert(row.symbol.to_string(), row.min_trade_usdt.get());
+                                self.trading.price_limits.insert(
+                                    row.symbol.to_string(),
+                                    (
+                                        row.buy_limit_price_ratio.get(),
+                                        row.sell_limit_price_ratio.get(),
+                                    ),
+                                );
                                 let mut mapped = market(&row);
                                 if self.inverse() {
                                     if row.min_lever.get() == 0.0 {
@@ -1167,6 +1312,14 @@ impl Venue for BitgetFutures {
         }
     }
     fn on_response(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, response: Response<'_>) {
+        if let Pending::AuthClock(context) = pending {
+            return self.settle_auth_clock(cx, context, Some(response));
+        }
+        // Only a WS 30014 used to sample Bitget's clock, so REST kept signing on a drifted one
+        // for minutes and the next login expired too (TEALSTREET-NEXT-F6P).
+        if account::expired_request_clock(&response) {
+            self.read_auth_clock(cx);
+        }
         if let Pending::Identity(root) = pending {
             self.identity_response(cx, &root, response);
             return;
@@ -1362,6 +1515,7 @@ impl Venue for BitgetFutures {
         error: safe_cex_engine::VenueError,
     ) {
         cx.with_startup_request_failure(pending, error, |cx, pending, error| match pending {
+            Pending::AuthClock(context) => self.settle_auth_clock(cx, context, None),
             Pending::Identity(root) | Pending::Candles { root, .. } => {
                 let _ = cx.fail_context(&root, error);
             }
@@ -1376,7 +1530,7 @@ impl Venue for BitgetFutures {
             } => {
                 let _ = cx.finish_http_context(&context);
                 if generation == self.account.generation {
-                    self.account_sign_failed(cx, request, &error.message);
+                    self.account_sign_failed(cx, request, error);
                     self.wake_trading(cx);
                 }
             }
@@ -1399,7 +1553,7 @@ impl Venue for BitgetFutures {
             Pending::Identity(root) if deadline => self.identity_failed(cx, &root, error),
             Pending::Leverage(read) => self.leverage_failed(cx, read, error),
             Pending::History(request) => self.query_http_failed(cx, *request, error),
-            Pending::Trade(request) => self.trade_call_failed(cx, *request, error, true),
+            Pending::Trade(request) => self.trade_http_failed(cx, *request, error),
             pending @ Pending::Discovery { .. } => self.discovery_failed(cx, &pending, error),
             pending => self.on_request_failed(cx, pending, &error.message),
         }
@@ -1415,6 +1569,7 @@ impl Venue for BitgetFutures {
             return;
         }
         match pending {
+            Pending::AuthClock(context) => self.settle_auth_clock(cx, context, None),
             Pending::History(mut request) => {
                 if request.delivered(cx) {
                     self.query_failed(cx, *request, error);

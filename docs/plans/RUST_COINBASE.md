@@ -194,8 +194,8 @@ when their following phase consumes them. No replay or live private gate claimed
 
 ### Phase 3 checkpoint
 
-Native placement, exact caller IDs, confirmed INTX cancellation before replacement,
-proof-checked spot edits, per-ID cancellation and fixed account settings are wired.
+Native placement, exact caller IDs, confirmed INTX cancellation before replacement
+(since removed: INTX amends use drb `private/edit`, TEAL-248), proof-checked spot edits, per-ID cancellation and fixed account settings are wired.
 Placement amounts retain venue units (CFM contracts); store orders retain base units.
 The optional engine account identity exposes only the selected portfolio.
 

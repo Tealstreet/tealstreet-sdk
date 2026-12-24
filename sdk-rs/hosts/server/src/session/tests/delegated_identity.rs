@@ -64,7 +64,7 @@ async fn snapshot(session: &mut Session, sent: &mut crate::out::Receiver, label:
     })
     .await
     .expect("account loads before the socket releases its held snapshot");
-    assert!(session.resnapshot(label).await);
+    assert!(session.resnapshot(label, None).await);
     frame(sent, "frame").await
 }
 
@@ -226,15 +226,17 @@ async fn parked_aliases_require_fresh_admission_under_the_same_verified_user() {
     )
     .await;
     let account = original.joined["first"].account.clone();
-    let resume = original.resume_id.clone();
+    let (resume, proof) = (original.resume_id.clone(), original.resume_proof.clone());
     original.close();
     let (mut foreign, _sent) = user_session(f.registry.clone(), "bob");
     foreign.identity.resume_from = Some(resume.clone());
     foreign.open().await;
+    foreign.present_resume_proof(&proof).await;
     assert!(foreign.joined.is_empty());
     let (mut resumed, _sent) = user_session(f.registry.clone(), "alice");
     resumed.identity.resume_from = Some(resume);
     resumed.open().await;
+    resumed.present_resume_proof(&proof).await;
     assert!(
         resumed.joined.is_empty(),
         "DELEGATED cannot resume without a fresh handover"
@@ -434,6 +436,21 @@ async fn replaced_identity_releases_only_its_label(keep_alias: bool, keep_other:
     other.close();
     assert!(!f.registry.holds(&previous, socket));
     assert!(!f.registry.holds(&current, socket));
+    assert!(
+        current.has_parked_holders(),
+        "DELEGATED retains its resident after disconnect"
+    );
+    assert_eq!(
+        f.registry.account_count(),
+        1 + usize::from(keep_alias || keep_other)
+    );
+    if keep_alias || keep_other {
+        assert!(previous.has_parked_holders());
+        f.registry
+            .dispose(&previous, crate::accounts::Disposal::PageDisposed);
+    }
+    f.registry
+        .dispose(&current, crate::accounts::Disposal::PageDisposed);
     assert_eq!(f.registry.account_count(), 0);
 }
 

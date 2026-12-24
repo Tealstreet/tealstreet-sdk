@@ -1,9 +1,15 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { mkdtempSync } from 'node:fs';
+import { afterAll, afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
 import ts from 'typescript';
-import { deferred, evaluate, parsedSource, sessionFixture, sourceFunction } from './deferred-test.fixture';
+import {
+  deferred,
+  evaluate,
+  parsedSource,
+  removeTempConfigRoots,
+  sessionFixture,
+  sourceFunction,
+  tempConfigRoot,
+} from './deferred-test.fixture';
 import type { RelaySocket } from '@tealstreet/cli-core';
 vi.mock('./logger', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -17,10 +23,11 @@ vi.mock('./auth', () => ({ getProxyTokenFromConfig: () => 'synthetic-fixture' })
 vi.mock('./updater', () => ({ getCurrentVersion: () => '0.0.0' }));
 beforeEach(() => {
   vi.resetModules();
-  const root = mkdtempSync(join(tmpdir(), 'cli-owner-output-'));
+  const root = tempConfigRoot('cli-owner-output-');
   vi.stubEnv('TEALSTREET_CONFIG_DIR', root);
   vi.stubEnv('TEALSTREET_CONFIG_FILE', join(root, 'config.json'));
 });
+afterAll(removeTempConfigRoots);
 afterEach(async () => {
   const { stopWebhookRelay } = await import('./listener/webhook-relay');
   stopWebhookRelay();
@@ -110,6 +117,10 @@ it.each(['same', 'B'])('rebinds footer state while its renderer is waiting for a
   b.footer = { segments: [{ type: 'text', text: 'B-note' }] };
   config.saveConfig(b);
   login('A');
+  const { WatchMessages } = await import('./watch-messages');
+  const watchMessages = new WatchMessages();
+  watchMessages.add('fill', 'A-fill');
+  const replayed = vi.fn();
   const source = parsedSource('repl.ts'),
     callback = source.statements.find(
       (node) => ts.isExpressionStatement(node) && node.expression.getText(source).startsWith('onStorageOwnerChange('),
@@ -119,7 +130,7 @@ it.each(['same', 'B'])('rebinds footer state while its renderer is waiting for a
     ...storage,
     session: { currentExchange: null, currentAccountName: 'Main', currentSymbol: 'BTCUSDT' },
     connectionStates: new Map(),
-    stopMonitorFn: null,
+    stopMonitorFn: () => replayed(watchMessages.drain()),
     connectionMonitor: null,
     networkMonitor: null,
     rlInstance: null,
@@ -130,7 +141,7 @@ it.each(['same', 'B'])('rebinds footer state while its renderer is waiting for a
     setFooterRenderer() {},
     loadConfig: config.loadConfig,
     DEFAULT_SEGMENTS: [],
-    watchMessageBuffer: ['A-fill'],
+    watchMessages,
     footerSegments: [{ type: 'text', text: 'A-note' }],
     renderFooter: (segments: unknown) => segments,
     buildFooterState: () => ({}),
@@ -139,7 +150,13 @@ it.each(['same', 'B'])('rebinds footer state while its renderer is waiting for a
   if (change === 'B') login('B');
   const render = evaluate<() => unknown>(`${sourceFunction('repl.ts', 'footerRenderer')}\nfooterRenderer;`, scope);
   expect(render()).toEqual([{ type: 'text', text: change === 'same' ? 'A-note' : 'B-note' }]);
-  expect(scope.watchMessageBuffer).toEqual(change === 'same' ? ['A-fill'] : []);
+  if (change === 'same') {
+    expect(watchMessages.format()).toContain('A-fill');
+    expect(replayed).not.toHaveBeenCalled();
+  } else {
+    expect(watchMessages.format()).toBe('');
+    expect(replayed).toHaveBeenCalledExactlyOnceWith('');
+  }
 });
 it.each(['same', 'B', 'away and back'])('keeps capture completion in its own buffer: %s', async (change) => {
   const { login } = await sessionFixture();

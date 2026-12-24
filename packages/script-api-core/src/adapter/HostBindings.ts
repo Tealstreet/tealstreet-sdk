@@ -6,15 +6,22 @@ import type {
   Order,
   OrderBook,
   PlaceOrderOpts,
+  Position,
   PositionSide,
   Ticker,
   Timeframe,
   UpdateOrderOpts,
 } from '@tealstreet/safe-cex/src/types';
-import type { Store } from '@tealstreet/safe-cex/src/store/store.interface';
+import type { StoreData } from '@tealstreet/safe-cex/src/generated/StoreData';
 import type { CommandOutcome } from '@tealstreet/safe-cex/src/commandOutcome';
 
-import type { HistoricalPosition, PrintKind, RunCommandResult } from '../api/CoreApi.types';
+import type {
+  ClosePositionResult,
+  HistoricalPosition,
+  OpeningOrderSizing,
+  PrintKind,
+  RunCommandResult,
+} from '../api/CoreApi.types';
 import type { MaybePromise } from './AdapterContext';
 
 /**
@@ -53,7 +60,9 @@ import type { MaybePromise } from './AdapterContext';
  */
 export interface HostExchange {
   readonly name?: ExchangeName;
-  readonly store?: Store;
+  /** Native proof used when an existing batch acknowledgement must split a one-way market flip. */
+  readonly capabilities?: { readonly enforcesReduceOnly?: boolean };
+  readonly store?: StoreData;
   readonly fetchOHLCV?: (opts: {
     readonly symbol: string;
     readonly interval: Timeframe;
@@ -94,10 +103,47 @@ export interface HostWriteEvent {
   readonly totalOrderCount?: number;
 }
 
+/**
+ * The host's enforced-risk admission of one `placeOrder` / `placeOrders` call (TEAL-462). `orders` is what to
+ * send, one per order asked for and in the same order: an opening order too big for the max loss is sized
+ * down, never silently (`sizing` says what and why). The body reserves synchronously before waiting for
+ * an acknowledgement, and settles with the send's outcome.
+ */
+export interface HostOpeningAdmission {
+  readonly orders: readonly PlaceOrderOpts[];
+  readonly sizing?: readonly OpeningOrderSizing[];
+  /** Shared acknowledgement for opening parts only; closes dispatch without waiting for it. */
+  readonly beforeSend?: () => Promise<void>;
+  readonly reserve: () => (outcome: { readonly ids?: readonly string[]; readonly error?: unknown }) => void;
+}
+
+/** Admission of one opening part, independently settled even when another part fails. */
+export interface HostAcknowledgedOpening {
+  readonly order: PlaceOrderOpts;
+  readonly sizing?: OpeningOrderSizing;
+  readonly reserve: HostOpeningAdmission['reserve'];
+  /** Reject to withhold only this opening. No order writes belong in this callback. */
+  readonly beforeSend: (signal: AbortSignal) => Promise<void>;
+}
+
+/** Per-opening admission and settlement, selected synchronously for the captured account. */
+export interface HostOpeningOrderPolicy {
+  /** Proven support for sending a one-way market close as a venue reduce-only order. */
+  readonly reduceOnlyMarket: (symbol: string) => boolean;
+  /** Defaults to 5 seconds. Expiry withholds the opening and aborts its acknowledgement signal. */
+  readonly timeoutMs?: number;
+  /**
+   * One admission per opening part, in order. Closers have already dispatched: these parts must be
+   * priced as openings, never reclassified as closes against a position snapshot that still lags them.
+   */
+  readonly admit: (orders: readonly PlaceOrderOpts[]) => readonly HostAcknowledgedOpening[];
+}
+
 export interface HostBindings {
   // ── Where the host keeps things ────────────────────────────────────────
+  /** Stable identity for this account's connection; replacement returns a new object. */
   getExchange(account: string): HostExchange | undefined;
-  getStore(account: string): Store | undefined;
+  getStore(account: string): StoreData | undefined;
   /** Host-owned optimistic ids and wake/account lifetime checks, after shared rounding. */
   submitOrderAmend?(account: string, options: UpdateOrderOpts): Promise<unknown>;
 
@@ -150,6 +196,18 @@ export interface HostBindings {
   findMarket?(symbol: string, account: string): Market | undefined;
   /** Tickers for the clamp's reference price, when not on the store. */
   findTicker?(symbol: string, account: string): Ticker | undefined;
+  /**
+   * Enforced risk mode's send-time gate for a program's orders (TEAL-462): custom scripts, hotkey scripts, a
+   * module's `api.exchange` and the Agent executor. Called with the prepared, clamped orders, after the last
+   * await and right before the send. Every entry point caps (Sam, 2026-12-11): an opening order too big for
+   * the max loss is sized down to the largest size that fits, and the host throws only when that is zero or
+   * below the market minimum. Undefined when the mode does not govern the orders; reduce-only and closing
+   * orders pass unchanged. A host without the mode omits it (mobile keeps no risk settings); the standalone CLI binds
+   * its own gate (TEAL-471).
+   */
+  admitOpeningOrders?(account: string, orders: readonly PlaceOrderOpts[]): HostOpeningAdmission | undefined;
+  /** Select synchronously. Undefined (including mode OFF) retains the existing admission path. */
+  openingOrderPolicy?(account: string): HostOpeningOrderPolicy | undefined;
 
   /**
    * When set, EVERY write refuses with this message and nothing reaches a
@@ -170,6 +228,15 @@ export interface HostBindings {
    * That is a real position in the venn diagram, not a gap.
    */
   readonly writesRefusedReason?: string;
+
+  /** Host close policy, once per batch. Execute supplied candidates sequentially,
+   *  at most once; propagate failures without retrying unknown outcomes.
+   *  Custom hotkey scripts omit this binding. */
+  runPositionCloses?(
+    account: string,
+    positions: readonly Position[],
+    execute: (position: Position) => Promise<readonly string[]>,
+  ): Promise<ClosePositionResult>;
 
   // ── Side channels ──────────────────────────────────────────────────────
   print?(text: string, kind: PrintKind): MaybePromise<void>;

@@ -7,6 +7,37 @@ pub type Str<'a> = Cow<'a, str>;
 
 pub use safe_cex_engine::de::{number, optional_number};
 
+pub(super) fn http_failure(class: &'static str, response: safe_cex_engine::Response<'_>) -> String {
+    let mut message = format!("MEXC HTTP {}", response.status);
+    let code = http_venue_code(response.body);
+    if response.status != 425 && code.is_none() {
+        return message;
+    }
+    message.push_str(" requestClass=");
+    message.push_str(class);
+    if let Some(code) = code {
+        message.push_str(&format!(" venueCode={code}"));
+    }
+    message
+}
+
+/// The numeric `code` of a non-200 MEXC object envelope. Its free text never leaves.
+pub(super) fn http_venue_code(body: &str) -> Option<u64> {
+    if !body.trim_ascii_start().starts_with('{') {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct Code {
+        #[serde(default, deserialize_with = "optional_number")]
+        code: Option<f64>,
+    }
+    serde_json::from_str::<Code>(body)
+        .ok()
+        .and_then(|envelope| envelope.code)
+        .filter(|code| code.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(code))
+        .map(|code| code as u64)
+}
+
 // TS public mappers use toNumber(value, fallback); private financial rows remain strict.
 fn public_optional_number<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
     #[derive(Deserialize)]
@@ -132,6 +163,10 @@ pub struct Contract<'a> {
     pub maker_fee_rate: f64,
     #[serde(default, deserialize_with = "number")]
     pub taker_fee_rate: f64,
+    #[serde(default, deserialize_with = "number")]
+    pub bid_limit_price_rate: f64,
+    #[serde(default, deserialize_with = "number")]
+    pub ask_limit_price_rate: f64,
 }
 
 #[derive(Deserialize)]

@@ -6,9 +6,11 @@ use crate::delegated::probe::{ProbeRefusal, RefusalStage};
 use crate::envelope::{self, AccountMsg, Inbound, InitPayload};
 use crate::methods::{self, Plan};
 use crate::out::Out;
+use crate::publication::Preferences;
 use crate::state::{Log, Metrics};
 use safe_cex_algo_twap::{PersistedTwap, TwapStatus};
 use safe_cex_engine::capabilities::CancelAll;
+use safe_cex_engine::store_frame_wire::delta::SectionDeltas;
 use safe_cex_native::{AccountHandle, ClientLink, Outgoing, SocketSummary};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -16,13 +18,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::task::JoinHandle;
 
+pub(crate) mod bounds;
+mod history_completeness;
 mod order_actions;
-mod order_frames;
+pub(crate) mod order_frames;
 mod settings;
+#[cfg(test)]
+use bounds::EARLY_TOPICS;
+use bounds::{SESSION_LABELS, SESSION_NAME_BYTES};
+use history_completeness::HistoryCompleteness;
+pub(crate) use order_frames::strip_roles;
+
+#[cfg(test)]
+mod history_completeness_tests;
 
 #[derive(Clone, Copy)]
 pub(super) enum OrderReceipt {
-    Placement(u64),
+    /// `caller_id` is whether the submit carried a caller venue ID (AGT-110).
+    Placement { seq: u64, caller_id: bool },
     Action {
         seq: u64,
         kind: &'static str,
@@ -39,6 +52,10 @@ pub struct Identity {
     pub token: Option<(String, u64)>,
     pub resume_from: Option<String>,
     pub resumable: bool,
+    /// The verified proxy token's `builderFeeExempt` claim; never from init fields.
+    pub builder_fee_exempt: bool,
+    /// The verified proxy token's `blofinBrokerId` claim (TEAL-634); never from init fields.
+    pub blofin_broker_id: Option<String>,
 }
 
 /// One engine command waiting on its done notice.
@@ -48,21 +65,35 @@ struct Pending {
     reply: methods::Reply,
     /// A cancel-all fanned out over symbols: one shared outcome for the group.
     group: Option<Arc<Mutex<Group>>>,
-    /// The engine said this history read returned only part of the window.
-    incomplete: bool,
+    /// Cold detail is allocated only after an explicit incomplete-read notice.
+    incomplete: Option<Box<HistoryCompleteness>>,
     /// Order-affecting commands are logged with their result when they settle.
     audit: Option<Audit>,
+    /// Tells the account's resident Auto SL how the whole orders this placed ended.
+    whole_orders: Option<crate::resident_auto_stop::WholeOrdersWatch>,
 }
 
 struct Audit {
     who: crate::audit::Who,
     origin: String,
     fields: serde_json::Map<String, Value>,
+    stages: crate::audit::Stages,
 }
 
 struct Group {
     remaining: usize,
     failures: Vec<String>,
+    unknown_cause: Result<Option<String>, ()>,
+}
+
+impl Group {
+    fn new(remaining: usize) -> Self {
+        Self {
+            remaining,
+            failures: Vec::new(),
+            unknown_cause: Ok(None),
+        }
+    }
 }
 
 /// One joined client of an account. Dropping its `ClientLink` (by aborting the
@@ -73,6 +104,8 @@ struct Client {
     pending: Arc<Mutex<HashMap<u32, Pending>>>,
     /// After a re-snapshot the old client only finishes its pending replies.
     draining: Arc<AtomicBool>,
+    /// This connection's interval and ticker selection; never shared with another holder.
+    publication: tokio::sync::watch::Sender<Preferences>,
 }
 
 /// Subscribers one socket can stack on a book or candle key before extras stop counting.
@@ -103,7 +136,14 @@ pub struct Session {
     metrics: Arc<Metrics>,
     identity: Identity,
     pub socket: u64,
+    sign_responses: crate::signing_diagnostics::ReplyMisses,
     pub resume_id: String,
+    /// In-band companion to `resume_id` for DELEGATED claims (AGT-54) and every resume (TEAL-376).
+    resume_proof: String,
+    /// A presented resume waits for the socket's first frame, which must carry the parking proof.
+    resume_pending: bool,
+    /// The session the URL named, once its in-band proof has matched.
+    proven_resume: Option<String>,
     out: Out,
     joined: HashMap<String, Joined>,
     /// Current fallback reply registration, independent of live account authority.
@@ -118,12 +158,16 @@ pub struct Session {
     rejoined_at: HashMap<String, std::time::Instant>,
     /// Told when a resume of this session's id takes it over.
     taken_over: Arc<tokio::sync::Notify>,
+    /// Marks this socket's builds builder-fee exempt while the session lives.
+    _builder_fee_exempt: Option<crate::accounts::BuilderFeeExemptSocket>,
+    _blofin_broker: Option<crate::accounts::BlofinBrokerSocket>,
     /// Settings refusals already sent per account and registration, so backoff
     /// retries are quiet; cleared before an init proceeds to account obtain.
     refused: HashMap<String, RefusalNotifications>,
     /// Chart and book subscriptions that arrived before their account joined,
     /// applied at join: the page sends them whenever its chart asks.
     early: HashMap<String, Vec<Topic>>,
+    early_journal: bounds::EarlyJournal,
     /// Moved off a draining box: its accounts are released, never parked here.
     moved: bool,
     /// Captured at connection creation; deployments drain/restart to change it.
@@ -133,6 +177,8 @@ pub struct Session {
     next_verification: u64,
     verified: tokio::sync::mpsc::UnboundedSender<JoinCompletion>,
     verified_rx: Option<tokio::sync::mpsc::UnboundedReceiver<JoinCompletion>>,
+    /// Arrival of the socket frame being handled, for order audit stages.
+    frame_received: Option<std::time::Instant>,
 }
 
 struct PendingVerification {
@@ -179,10 +225,6 @@ struct Topic {
     reset: bool,
 }
 
-/// Per account; a page re-sends its live topics on every init, so this only
-/// needs to outlast one join.
-const EARLY_TOPICS: usize = 64;
-
 /// A page that cannot keep up is re-snapshotted at most this often.
 const REJOIN_AFTER_DROP_MIN: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -199,6 +241,9 @@ pub const SNAPSHOT_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_s
 const SNAPSHOT_HOLD_CHECK: std::time::Duration = std::time::Duration::from_millis(250);
 /// How long a hold's load check may wait on the engine; a miss is retried next hold tick.
 const HOLD_LOAD_CHECK: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Connection-local, like `set-publish-interval`: it selects this socket's ticker rows only.
+const SET_ACTIVE_TICKER_SYMBOLS: &str = "set-active-ticker-symbols";
 
 const PUBLIC_OPS: [&str; 5] = [
     "sendSnapshot",
@@ -255,6 +300,13 @@ impl Session {
             registry.user_connected(user, identity.chat_handle.as_ref());
         }
         let socket = registry.next_id();
+        let builder_fee_exempt = (identity.builder_fee_exempt && identity.user.is_some())
+            .then(|| crate::accounts::BuilderFeeExemptSocket::mark(&registry, socket));
+        let blofin_broker = identity
+            .user
+            .as_ref()
+            .and(identity.blofin_broker_id.clone())
+            .map(|id| crate::accounts::BlofinBrokerSocket::mark(&registry, socket, id));
         let (loaded, loaded_rx) = tokio::sync::mpsc::unbounded_channel();
         let (dropped, dropped_rx) = tokio::sync::mpsc::unbounded_channel();
         let (verified, verified_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -267,7 +319,11 @@ impl Session {
             metrics,
             identity,
             socket,
+            sign_responses: crate::signing_diagnostics::ReplyMisses::new(socket),
             resume_id: crate::accounts::resume_id(),
+            resume_proof: crate::accounts::resume_id(),
+            resume_pending: false,
+            proven_resume: None,
             out,
             joined: HashMap::new(),
             registration_outputs: HashMap::new(),
@@ -277,8 +333,11 @@ impl Session {
             dropped_rx: Some(dropped_rx),
             rejoined_at: HashMap::new(),
             taken_over: Arc::new(tokio::sync::Notify::new()),
+            _builder_fee_exempt: builder_fee_exempt,
+            _blofin_broker: blofin_broker,
             refused: HashMap::new(),
             early: HashMap::new(),
+            early_journal: bounds::EarlyJournal::default(),
             moved: false,
             order_frames_enabled: crate::order_contract::runtime_enabled(),
             handovers: crate::delegated::Handovers::default(),
@@ -286,7 +345,15 @@ impl Session {
             next_verification: 0,
             verified,
             verified_rx: Some(verified_rx),
+            frame_received: None,
         }
+    }
+
+    /// The user is being moved off this box: nothing resumes onto this socket.
+    fn draining_closed(&self) -> bool {
+        self.user_socket
+            .as_ref()
+            .is_some_and(crate::user_drain::Socket::should_close)
     }
 
     fn router_fenced(&self) -> bool {
@@ -312,11 +379,7 @@ impl Session {
     /// Whether a drain moves this socket now: break-glass moves every socket,
     /// a waiting drain only one whose accounts run no chase or TWAP.
     pub fn drain_close(&mut self) -> Option<Close> {
-        let user_moves = self.router_fenced()
-            || self
-                .user_socket
-                .as_ref()
-                .is_some_and(crate::user_drain::Socket::should_close);
+        let user_moves = self.router_fenced() || self.draining_closed();
         let moves = user_moves
             || match self.registry.drain_state() {
                 crate::accounts::Drain::Off => false,
@@ -335,11 +398,7 @@ impl Session {
         if self.router_fenced() {
             return true;
         }
-        if self
-            .user_socket
-            .as_ref()
-            .is_some_and(crate::user_drain::Socket::should_close)
-        {
+        if self.draining_closed() {
             return true;
         }
         match self.registry.drain_state() {
@@ -476,7 +535,7 @@ impl Session {
         };
         self.cancel_verification(&completed.account_name);
         if self.token_expired() {
-            self.drop_early(&completed.account_name, "admission expired");
+            self.drop_early(&completed.account_name);
             out.send(envelope::error(
                 Some(&completed.account_name),
                 crate::auth::TOKEN_EXPIRED,
@@ -488,13 +547,27 @@ impl Session {
             return Err(Close::Moved);
         }
         if !self.admission_token_valid() {
-            self.drop_early(&completed.account_name, "verification refused");
-            out.send(envelope::init_unverified(&completed.account_name, false));
+            self.drop_early(&completed.account_name);
+            out.send(envelope::init_unverified(
+                &completed.account_name,
+                false,
+                envelope::InitRefusalReasonClass::Unknown,
+                ProbeRefusal::INVALID
+                    .at(RefusalStage::Authentication)
+                    .into(),
+            ));
             return Ok(());
         }
         if let Some(probe) = completed.probe {
             let requested_mode = envelope::AccountSigningMode::requested(&probe.init);
+            let interval = probe.init.publication().expect("validated init");
             let candidate = completed.candidate.ok();
+            // Retire before minting, as the other joins do: a fresh resident asks the
+            // device to sign while it is built, and a later retire drops that request (TEAL-965).
+            let joined_before = self.joined.contains_key(&completed.account_name);
+            if !joined_before {
+                self.out.retire_account(&completed.account_name);
+            }
             out = out.account(&completed.account_name);
             let account = match probe.permit {
                 Ok(permit) => self
@@ -516,20 +589,24 @@ impl Session {
             match account {
                 Ok(account) => {
                     self.metrics.note_init();
-                    if self
-                        .joined
-                        .get(&completed.account_name)
-                        .is_none_or(|joined| !Arc::ptr_eq(&joined.account, &account))
+                    if joined_before
+                        && self
+                            .joined
+                            .get(&completed.account_name)
+                            .is_none_or(|joined| !Arc::ptr_eq(&joined.account, &account))
                     {
                         self.out.retire_account(&completed.account_name);
                     }
                     out = out.account(&completed.account_name);
-                    account.hold_registration(
-                        self.socket,
-                        out.outbox(),
-                        self.identity.token.clone(),
+                    if !self.commit_join_hold(
+                        &account,
+                        &out,
                         &completed.account_name,
-                    );
+                        requested_mode,
+                    ) {
+                        return Ok(());
+                    }
+                    account.auto_stop_holders_changed();
                     if let Some(joined) = self.joined.get_mut(&completed.account_name)
                         && Arc::ptr_eq(&joined.account, &account)
                     {
@@ -537,7 +614,14 @@ impl Session {
                         let previous = std::mem::replace(&mut joined.out, out.clone());
                         previous.retire_order_receipts();
                         previous.finish_registration(&out);
-                        self.resnapshot(&completed.account_name).await;
+                        if self
+                            .resnapshot(&completed.account_name, Some(interval.clone()))
+                            .await
+                        {
+                            self.apply_early(&completed.account_name);
+                        } else {
+                            self.drop_early(&completed.account_name);
+                        }
                     } else {
                         if let Some(previous) = self.joined.remove(&completed.account_name) {
                             previous.out.retire_registration();
@@ -550,17 +634,24 @@ impl Session {
                                 Disposal::SettingsChanged,
                             );
                         }
-                        self.join(account, out.clone(), requested_mode).await;
+                        self.join(account, out.clone(), requested_mode, interval)
+                            .await;
                     }
                     if self.joined.contains_key(&completed.account_name) {
-                        self.joined[&completed.account_name]
+                        let confirmed = self.joined[&completed.account_name]
                             .account
                             .confirm_signing_mode(
                                 self.socket,
                                 &completed.account_name,
                                 requested_mode,
                                 out.outbox(),
+                                out.instance_id(),
                             );
+                        if !confirmed && requested_mode == envelope::AccountSigningMode::Delegated {
+                            let account = self.joined[&completed.account_name].account.clone();
+                            self.drop_unconfirmed_join(&completed.account_name, &account);
+                            return Ok(());
+                        }
                         if self.joined[&completed.account_name]
                             .account
                             .delegated()
@@ -577,6 +668,8 @@ impl Session {
                             self.user(),
                             &completed.account_name,
                             &out,
+                            // The verified init's own choice, not a later init's.
+                            probe.init.server_notices_per_device == Some(true),
                         );
                         if let Some(kept) = self.registry.take_notice(
                             self.user(),
@@ -592,22 +685,43 @@ impl Session {
                 }
                 Err(refusal) => {
                     if let Some(diagnostic) = &probe.diagnostic {
-                        diagnostic.refused(refusal);
+                        diagnostic.refused(refusal.clone());
                     }
-                    self.drop_early(&completed.account_name, "verification refused");
-                    out.send(if refusal.unavailable {
+                    self.drop_early(&completed.account_name);
+                    out.send(if let Some(conflict) = refusal.settings {
+                        envelope::init_settings_conflict(
+                            &completed.account_name,
+                            conflict,
+                            refusal.stage,
+                        )
+                    } else if let Some(reason) = refusal.resident_limit {
+                        envelope::init_resident_refused(&completed.account_name, reason)
+                    } else if refusal.unavailable {
                         envelope::init_proof_unavailable(&completed.account_name)
+                    } else if refusal.released {
+                        envelope::delegated_released(&completed.account_name)
                     } else {
                         match refusal.transition {
                             Some(reason) => envelope::init_mode_transition_refused(
                                 &completed.account_name,
                                 reason,
                                 requested_mode,
-                                envelope::AccountSigningMode::Cosigned,
+                                // An in-place-only release left the DELEGATED resident as it was.
+                                if reason == envelope::ModeTransitionRefusal::Changed {
+                                    envelope::AccountSigningMode::Delegated
+                                } else {
+                                    envelope::AccountSigningMode::Cosigned
+                                },
                             ),
                             None => envelope::init_unverified(
                                 &completed.account_name,
                                 refusal.transient,
+                                envelope::InitRefusalReasonClass::from_error(
+                                    &probe.init.exchange_name,
+                                    refusal.error_kind,
+                                    refusal.venue_code,
+                                ),
+                                refusal.into(),
                             ),
                         }
                     });
@@ -617,10 +731,17 @@ impl Session {
         }
         // Opening-only test completions do not carry venue verification.
         let transient = completed.candidate.is_ok();
-        self.drop_early(&completed.account_name, "verification refused");
+        self.drop_early(&completed.account_name);
         out.send(envelope::init_unverified(
             &completed.account_name,
             transient,
+            envelope::InitRefusalReasonClass::Unknown,
+            ProbeRefusal {
+                transient,
+                ..ProbeRefusal::INVALID
+            }
+            .at(RefusalStage::HandoverOpen)
+            .into(),
         ));
         Ok(())
     }
@@ -643,7 +764,18 @@ impl Session {
             self.handovers
                 .refusal_context(&init.account_name, &init.exchange_name)
         });
+        if delegated && self.registry.delegated_barred(self.user(), &init) {
+            self.handovers.forget(&init.account_name);
+            self.drop_early(&init.account_name);
+            self.handover_out(&init.account_name)
+                .send(envelope::delegated_released(&init.account_name));
+            return;
+        }
         let mut signing_mode_reason = None;
+        // An unready COSIGNED venue keeps its typed proof-unavailable refusal below,
+        // even when its init also lacks canonical identity facts.
+        let proof_unavailable =
+            !delegated && !self.registry.cosigned_proof_ready(self.user(), &init);
         let refusal_kind = if !self.admission_token_valid() {
             Some(RefusalStage::Authentication)
         } else if delegated && !crate::delegated::enabled(&init.exchange_name) {
@@ -657,7 +789,11 @@ impl Session {
                 !matches!(
                     reason,
                     crate::accounts::SigningModeRefusalReason::ResidentModeConflict
-                )
+                ) && !(proof_unavailable
+                    && matches!(
+                        reason,
+                        crate::accounts::SigningModeRefusalReason::InvalidIdentity
+                    ))
             })
         {
             signing_mode_reason = Some(reason);
@@ -674,7 +810,7 @@ impl Session {
                 }
             }
             self.handovers.forget(&init.account_name);
-            self.drop_early(&init.account_name, "delegated init refused");
+            self.drop_early(&init.account_name);
             if signing_mode_reason.is_some() {
                 self.handover_out(&init.account_name)
                     .send(envelope::init_signing_mode_refused(&init.account_name));
@@ -682,7 +818,7 @@ impl Session {
                 self.handover_out(&init.account_name)
                     .send(envelope::init_proof_unavailable(&init.account_name));
             } else {
-                self.refuse_handover(&init.account_name, false);
+                self.refuse_handover(&init.account_name, ProbeRefusal::INVALID.at(kind));
             }
             return;
         }
@@ -691,26 +827,36 @@ impl Session {
                 diagnostic.refused(ProbeRefusal::TRANSIENT.at(RefusalStage::Capacity));
             }
             self.handovers.forget(&init.account_name);
-            self.drop_early(&init.account_name, "verification capacity reached");
-            self.refuse_handover(&init.account_name, true);
+            self.drop_early(&init.account_name);
+            self.refuse_handover(
+                &init.account_name,
+                ProbeRefusal::TRANSIENT.at(RefusalStage::Capacity),
+            );
             return;
         }
-        // CDP's hosted JWT setup and venue proof are not implemented yet.
-        if (!delegated && !self.registry.cosigned_proof_ready(self.user(), &init))
-            || cdp_unavailable
-        {
+        // DELEGATED CDP handover remains separate from COSIGNED JWT proof readiness.
+        if proof_unavailable || cdp_unavailable {
             self.handovers.forget(&init.account_name);
-            self.drop_early(&init.account_name, "proof unavailable");
+            self.drop_early(&init.account_name);
             self.handover_out(&init.account_name)
                 .send(envelope::init_proof_unavailable(&init.account_name));
             return;
         }
         if delegated {
+            self.registry.interruptions.deliver_waiting_for_key(
+                self.user(),
+                &init.account_name,
+                &self.handover_out(&init.account_name),
+                init.server_notices_per_device == Some(true),
+            );
             self.open_probed_handover(init);
         } else if init.sealed.is_some() {
             self.handovers.forget(&init.account_name);
-            self.drop_early(&init.account_name, "verification refused");
-            self.refuse_handover(&init.account_name, false);
+            self.drop_early(&init.account_name);
+            self.refuse_handover(
+                &init.account_name,
+                ProbeRefusal::INVALID.at(RefusalStage::HandoverOpen),
+            );
         } else {
             self.handovers.forget(&init.account_name);
             self.open_probed_cosigned(init);
@@ -718,10 +864,13 @@ impl Session {
     }
 
     fn open_probed_cosigned(&mut self, init: InitPayload) {
+        let diagnostic = self
+            .handovers
+            .refusal_context(&init.account_name, &init.exchange_name);
         let permit = self.registry.probe_permit(self.user(), &init);
         let out = self.handover_out(&init.account_name);
         let (signing_out, lifetime) = out.isolated();
-        let link = safe_cex_remote_signer::SignerLink::new(self.socket, signing_out.outbox());
+        let link = crate::signing_diagnostics::link(self.socket, signing_out.outbox());
         let registry = self.registry.clone();
         let user = self.user().to_owned();
         let token = self.identity.token.clone();
@@ -743,7 +892,7 @@ impl Session {
                     Some(ProbedInit {
                         init,
                         permit,
-                        diagnostic: None,
+                        diagnostic: Some(diagnostic),
                     }),
                 )
             },
@@ -757,18 +906,21 @@ impl Session {
         let permit = match self.registry.probe_permit(self.user(), &init) {
             Ok(permit) => permit,
             Err(refusal) => {
-                diagnostic.refused(refusal.at(RefusalStage::Permit));
+                diagnostic.refused(refusal.clone().at(RefusalStage::Permit));
                 self.handovers.forget(&init.account_name);
-                self.drop_early(&init.account_name, "verification refused");
-                self.refuse_handover(&init.account_name, refusal.transient);
+                self.drop_early(&init.account_name);
+                self.refuse_handover(&init.account_name, refusal.at(RefusalStage::Permit));
                 return;
             }
         };
         let Some(sealed) = init.sealed.take() else {
             diagnostic.refused(ProbeRefusal::INVALID.at(RefusalStage::MissingHandover));
             self.handovers.forget(&init.account_name);
-            self.drop_early(&init.account_name, "delegated init refused");
-            self.refuse_handover(&init.account_name, false);
+            self.drop_early(&init.account_name);
+            self.refuse_handover(
+                &init.account_name,
+                ProbeRefusal::INVALID.at(RefusalStage::MissingHandover),
+            );
             return;
         };
         let opening =
@@ -779,8 +931,11 @@ impl Session {
                 Ok(opening) => opening,
                 Err(_) => {
                     diagnostic.refused(ProbeRefusal::INVALID.at(RefusalStage::HandoverAttempt));
-                    self.drop_early(&init.account_name, "delegated init refused");
-                    self.refuse_handover(&init.account_name, false);
+                    self.drop_early(&init.account_name);
+                    self.refuse_handover(
+                        &init.account_name,
+                        ProbeRefusal::INVALID.at(RefusalStage::HandoverAttempt),
+                    );
                     return;
                 }
             };
@@ -822,8 +977,11 @@ impl Session {
     fn open_handover(&mut self, mut init: InitPayload) {
         let Some(sealed) = init.sealed.take() else {
             self.handovers.forget(&init.account_name);
-            self.drop_early(&init.account_name, "delegated init refused");
-            self.refuse_handover(&init.account_name, false);
+            self.drop_early(&init.account_name);
+            self.refuse_handover(
+                &init.account_name,
+                ProbeRefusal::INVALID.at(RefusalStage::MissingHandover),
+            );
             return;
         };
         let opening =
@@ -833,8 +991,11 @@ impl Session {
             {
                 Ok(opening) => opening,
                 Err(_) => {
-                    self.drop_early(&init.account_name, "delegated init refused");
-                    self.refuse_handover(&init.account_name, false);
+                    self.drop_early(&init.account_name);
+                    self.refuse_handover(
+                        &init.account_name,
+                        ProbeRefusal::INVALID.at(RefusalStage::HandoverAttempt),
+                    );
                     return;
                 }
             };
@@ -876,7 +1037,7 @@ impl Session {
         ));
         self.rejoined_at
             .insert(name.to_owned(), std::time::Instant::now());
-        self.resnapshot(name).await;
+        self.resnapshot(name, None).await;
     }
 
     /// A held client's account loaded: its client gets a full snapshot now.
@@ -886,7 +1047,7 @@ impl Session {
             .get(name)
             .is_some_and(|joined| joined.client.id == client)
         {
-            self.resnapshot(name).await;
+            self.resnapshot(name, None).await;
         }
     }
 
@@ -900,6 +1061,11 @@ impl Session {
             .map(|name| self.account_out(&name))
             .unwrap_or_else(|| self.out.clone());
         let _ = out.send(text);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn out_for_test(&self, name: &str) -> Out {
+        self.out.account(name)
     }
 
     fn account_out(&self, name: &str) -> Out {
@@ -922,9 +1088,20 @@ impl Session {
             .unwrap_or_else(|| self.account_out(name))
     }
 
-    fn refuse_handover(&self, name: &str, transient: bool) {
-        self.handover_out(name)
-            .send(envelope::init_unverified(name, transient));
+    fn refuse_handover(&self, name: &str, refusal: ProbeRefusal) {
+        let frame = if let Some(reason) = refusal.resident_limit {
+            envelope::init_resident_refused(name, reason)
+        } else if let Some(conflict) = refusal.settings {
+            envelope::init_settings_conflict(name, conflict, refusal.stage)
+        } else {
+            envelope::init_unverified(
+                name,
+                refusal.transient,
+                envelope::InitRefusalReasonClass::Unknown,
+                refusal.into(),
+            )
+        };
+        self.handover_out(name).send(frame);
     }
 
     /// Exercise the trusted construction entry point from this authenticated
@@ -956,20 +1133,52 @@ impl Session {
             self.send(envelope::session(&self.resume_id, false));
             return;
         }
-        if self
-            .user_socket
-            .as_ref()
-            .is_some_and(crate::user_drain::Socket::should_close)
-        {
+        if self.draining_closed() {
             self.send(envelope::session(&self.resume_id, false));
             return;
         }
+        if let Some(user) = &self.identity.user {
+            self.taken_over =
+                self.registry
+                    .open_session(&self.resume_id, user, &self.resume_proof, self.socket);
+        }
+        if self.identity.user.is_some() && self.identity.resume_from.is_some() {
+            // The resume id rides the URL; resuming waits for the first frame's in-band proof.
+            self.resume_pending = true;
+            return;
+        }
+        self.send(envelope::session_with_delegated(
+            &self.resume_id,
+            false,
+            &self.resume_proof,
+            &[],
+        ));
+    }
+
+    /// A presented resume's first frame, as the client sends it: the parking session's proof.
+    #[cfg(test)]
+    pub(crate) async fn present_resume_proof(&mut self, proof: &str) {
+        let frame = serde_json::json!({"t": "resume", "d": {"resumeProof": proof}});
+        self.handle(&frame.to_string()).await.unwrap();
+    }
+
+    /// The first frame after a presented resume. Only the parking session's in-band proof
+    /// resumes it or takes it over; anything else leaves it alone (TEAL-376).
+    async fn finish_resume(&mut self, proof: Option<&str>) {
         let mut resumed = false;
+        self.proven_resume = self
+            .identity
+            .resume_from
+            .clone()
+            .filter(|from| self.registry.resume_proven(from, self.user(), proof));
         if let (Some(from), Some(user), Some(token)) = (
-            self.identity.resume_from.clone(),
+            self.proven_resume.clone(),
             self.identity.user.clone(),
             self.identity.token.clone(),
-        ) {
+        ) && self.admission_token_valid()
+            && !self.router_fenced()
+            && !self.draining_closed()
+        {
             let outputs = Arc::new(Mutex::new(HashMap::<String, Out>::new()));
             let (routes, socket_out) = (outputs.clone(), self.out.clone());
             let outbox = move |name: &str| {
@@ -986,10 +1195,12 @@ impl Session {
             // Not parked yet: the old socket dropped without a close frame. Close it now.
             if accounts.is_empty()
                 && !self.token_expired()
-                && let Some(parked) = self.registry.take_over(&from, &user)
+                && let Some(parked) = self.registry.take_over(&from, &user, proof)
             {
                 let _ = tokio::time::timeout(TAKEOVER_WAIT, parked).await;
-                if self.admission_token_valid() {
+                // A fence or user drain may have landed during the wait.
+                if self.admission_token_valid() && !self.router_fenced() && !self.draining_closed()
+                {
                     accounts = self
                         .registry
                         .resume(&from, &user, self.socket, token, &outbox);
@@ -1022,29 +1233,192 @@ impl Session {
                     } else {
                         out.with_account_label(&label)
                     };
-                    self.join(account.clone(), out, envelope::AccountSigningMode::Cosigned)
-                        .await;
+                    self.join(
+                        account.clone(),
+                        out,
+                        envelope::AccountSigningMode::Cosigned,
+                        Preferences::default(),
+                    )
+                    .await;
                 }
             }
         }
-        if let Some(user) = &self.identity.user {
-            self.taken_over = self.registry.open_session(&self.resume_id, user);
+        let delegated = match (&self.identity.resume_from, &self.identity.user) {
+            (Some(from), Some(user)) if self.admission_token_valid() => {
+                self.registry.delegated_resumable(from, user, self.socket)
+            }
+            _ => Vec::new(),
+        };
+        self.send(envelope::session_with_delegated(
+            &self.resume_id,
+            resumed,
+            &self.resume_proof,
+            &delegated,
+        ));
+    }
+
+    /// AGT-54: a `resume` init claims this socket's parked DELEGATED label and
+    /// its resident signer without a handover or probe. Any refusal is
+    /// transient and tells the client to fall back to the ordinary handover.
+    async fn resume_delegated(&mut self, init: InitPayload, out: Out, interval: Preferences) {
+        let name = init.account_name.clone();
+        self.handovers.forget(&name);
+        let claimed = match (&self.identity.resume_from, &self.identity.token) {
+            (Some(from), Some(token))
+                if self.admission_token_valid()
+                    && !self.router_fenced()
+                    && !self.joined.contains_key(&name)
+                    && init.sealed.is_none()
+                    && crate::delegated::enabled(&init.exchange_name) =>
+            {
+                // Retire before minting: the claimed holder keeps this exact output,
+                // so later notices (algo errors, stop replay) reach this socket.
+                self.out.retire_account(&name);
+                let out = out.account(&name);
+                self.registry
+                    .resume_delegated(
+                        from,
+                        self.user(),
+                        self.socket,
+                        token.clone(),
+                        &init,
+                        out.outbox(),
+                    )
+                    .map(|account| (account, out))
+            }
+            _ => None,
+        };
+        let Some((account, out)) = claimed else {
+            Log::info(&format!(
+                "delegated resume {name} socket {}: unavailable, handover required",
+                self.socket
+            ));
+            self.drop_early(&name);
+            // A Cosigned choice (release or in-place return) barred it: say so, not "retry".
+            out.account(&name)
+                .send(if self.registry.delegated_bar_set(self.user(), &init) {
+                    envelope::delegated_released(&name)
+                } else {
+                    envelope::init_resume_unavailable(&name)
+                });
+            return;
+        };
+        Log::info(&format!(
+            "delegated resume {name} socket {}: resident signer kept",
+            self.socket
+        ));
+        self.metrics.note_init();
+        let mode = envelope::AccountSigningMode::Delegated;
+        self.join(account, out.clone(), mode, interval).await;
+        let Some(joined) = self.joined.get(&name) else {
+            return;
+        };
+        let account = joined.account.clone();
+        if !account.confirm_signing_mode(self.socket, &name, mode, out.outbox(), out.instance_id())
+        {
+            self.drop_unconfirmed_join(&name, &account);
+            return;
         }
-        self.send(envelope::session(&self.resume_id, resumed));
+        self.registry.interruptions.delegated_status(
+            self.user(),
+            &name,
+            &out,
+            crate::interruption::DelegatedKeyStatus::KeyAvailable,
+        );
+        self.registry.interruptions.deliver(
+            self.user(),
+            &name,
+            &out,
+            init.server_notices_per_device == Some(true),
+        );
+        if let Some(kept) = self.registry.take_notice(
+            self.user(),
+            account.registry_name(),
+            &account.fingerprint,
+            self.identity.resume_from.as_deref(),
+        ) {
+            for frame in kept.frames(&name) {
+                out.send(frame);
+            }
+        }
     }
 
     pub async fn handle(&mut self, text: &str) -> Result<(), Close> {
+        self.frame_received = Some(std::time::Instant::now());
+        if std::mem::take(&mut self.resume_pending) {
+            let resume = envelope::resume_frame(text);
+            self.finish_resume(resume.as_ref().and_then(Option::as_deref))
+                .await;
+            if resume.is_some() {
+                self.frame_received = None;
+                return Ok(());
+            }
+        }
+        let handled = self.handle_frame(text).await;
+        self.frame_received = None;
+        handled
+    }
+
+    async fn handle_frame(&mut self, text: &str) -> Result<(), Close> {
         if self.token_expired() {
             // Refusal does not shorten TOKEN_GRACE. Init replies keep the
             // request's registration without changing the current holder.
             let name = envelope::account_name(text);
             let out = match serde_json::from_str::<Inbound>(text) {
                 Ok(Inbound::Init(init)) => self.out.with_instance_id(init.instance_id.as_deref()),
+                Ok(Inbound::Msg(msg))
+                    if msg.op == "set-publish-interval" || msg.op == SET_ACTIVE_TICKER_SYMBOLS =>
+                {
+                    let out = msg
+                        .account_name
+                        .as_deref()
+                        .map(|name| self.account_out(name))
+                        .unwrap_or_else(|| self.out.clone());
+                    let refused = if msg.op == SET_ACTIVE_TICKER_SYMBOLS {
+                        envelope::active_ticker_symbols_refused
+                    } else {
+                        envelope::publish_interval_refused
+                    };
+                    out.send(refused(msg.account_name.as_deref(), "auth_expired", false));
+                    return Ok(());
+                }
+                Ok(Inbound::OrderSubmit(submit))
+                    if self.identity.user.is_some()
+                        && text.len() <= crate::order_contract::SUBMIT_MAX =>
+                {
+                    self.refuse_expired_order(
+                        &submit.account_name,
+                        submit.instance_id.as_deref(),
+                        &submit.intent_id,
+                        submit.seq,
+                        false,
+                    );
+                    return Ok(());
+                }
+                Ok(Inbound::OrderAction(request))
+                    if self.identity.user.is_some()
+                        && text.len() <= crate::order_contract::SUBMIT_MAX =>
+                {
+                    self.refuse_expired_order(
+                        &request.account_name,
+                        request.instance_id.as_deref(),
+                        &request.intent_id,
+                        request.seq,
+                        true,
+                    );
+                    return Ok(());
+                }
                 Ok(Inbound::Msg(AccountMsg {
                     op,
                     account_name: Some(name),
                     data,
                 })) if op == "callMethod" => {
+                    if let Some(method) = data["method"]
+                        .as_str()
+                        .filter(|method| crate::audit::ORDER_METHODS.contains(method))
+                    {
+                        self.audit_order_refusal(&name, method, crate::auth::TOKEN_EXPIRED);
+                    }
                     self.reply_failure(
                         &name,
                         &data.get("requestId").cloned().unwrap_or(Value::Null),
@@ -1053,6 +1427,28 @@ impl Session {
                         Some("notSent"),
                     );
                     return Ok(());
+                }
+                Ok(
+                    message @ (Inbound::OrderSubmit(_)
+                    | Inbound::OrderAction(_)
+                    | Inbound::OrderCancelQueued(_)
+                    | Inbound::OrderActionCancelQueued(_)),
+                ) => {
+                    let op = match message {
+                        Inbound::OrderSubmit(_) => "order.submit",
+                        Inbound::OrderAction(_) => "order.action",
+                        Inbound::OrderCancelQueued(_) => "order.cancelQueued",
+                        Inbound::OrderActionCancelQueued(_) => "order.actionCancelQueued",
+                        _ => "order.action",
+                    };
+                    self.audit_order_refusal(
+                        name.as_deref().unwrap_or(""),
+                        op,
+                        crate::auth::TOKEN_EXPIRED,
+                    );
+                    name.as_deref()
+                        .map(|name| self.account_out(name))
+                        .unwrap_or_else(|| self.out.clone())
                 }
                 _ => name
                     .as_deref()
@@ -1069,12 +1465,18 @@ impl Session {
                     .is_some_and(|kind| kind.starts_with("order."))
             {
                 if self.identity.user.is_none() {
+                    self.audit_order_refusal("", "order.action", "Unauthenticated order rejected");
                     return Err(Close::Policy("Unauthenticated order rejected"));
                 }
                 let name = frame["d"]["accountName"].as_str();
                 let out = name
                     .map(|name| self.handover_out(name))
                     .unwrap_or_else(|| self.out.clone());
+                self.audit_order_refusal(
+                    name.unwrap_or(""),
+                    "order.action",
+                    "not sent: invalid order frame",
+                );
                 out.send(envelope::error(name, "not sent: invalid order frame"));
             }
             Log::warn("invalid envelope");
@@ -1084,9 +1486,19 @@ impl Session {
         match message {
             Inbound::OrderAction(request) => {
                 if !authenticated {
+                    self.audit_order_refusal(
+                        &request.account_name,
+                        "order.action",
+                        "Unauthenticated order rejected",
+                    );
                     return Err(Close::Policy("Unauthenticated order rejected"));
                 }
                 if text.len() > crate::order_contract::SUBMIT_MAX {
+                    self.audit_order_refusal(
+                        &request.account_name,
+                        "order.action",
+                        "not sent: action exceeds size limit",
+                    );
                     self.handover_out(&request.account_name)
                         .send(envelope::error(
                             Some(&request.account_name),
@@ -1098,9 +1510,19 @@ impl Session {
             }
             Inbound::OrderActionCancelQueued(cancel) => {
                 if !authenticated {
+                    self.audit_order_refusal(
+                        &cancel.account_name,
+                        "order.actionCancelQueued",
+                        "Unauthenticated order rejected",
+                    );
                     return Err(Close::Policy("Unauthenticated order rejected"));
                 }
                 if text.len() > crate::order_contract::ACK_MAX {
+                    self.audit_order_refusal(
+                        &cancel.account_name,
+                        "order.actionCancelQueued",
+                        "not sent: action queue cancellation exceeds size limit",
+                    );
                     self.handover_out(&cancel.account_name)
                         .send(envelope::error(
                             Some(&cancel.account_name),
@@ -1112,9 +1534,19 @@ impl Session {
             }
             Inbound::OrderSubmit(submit) => {
                 if !authenticated {
+                    self.audit_order_refusal(
+                        &submit.account_name,
+                        "order.submit",
+                        "Unauthenticated order rejected",
+                    );
                     return Err(Close::Policy("Unauthenticated order rejected"));
                 }
                 if text.len() > crate::order_contract::SUBMIT_MAX {
+                    self.audit_order_refusal(
+                        &submit.account_name,
+                        "order.submit",
+                        "not sent: submit exceeds size limit",
+                    );
                     self.handover_out(&submit.account_name)
                         .send(envelope::error(
                             Some(&submit.account_name),
@@ -1126,6 +1558,11 @@ impl Session {
             }
             Inbound::OrderCancelQueued(cancel) => {
                 if !authenticated {
+                    self.audit_order_refusal(
+                        &cancel.account_name,
+                        "order.cancelQueued",
+                        "Unauthenticated order rejected",
+                    );
                     return Err(Close::Policy("Unauthenticated order rejected"));
                 }
                 self.order_cancel_queued(cancel);
@@ -1138,10 +1575,19 @@ impl Session {
                 self.reset_settings(request);
             }
             Inbound::Msg(msg) => {
+                if msg.op == "set-publish-interval" {
+                    self.set_publish_interval(msg);
+                    return Ok(());
+                }
+                if msg.op == SET_ACTIVE_TICKER_SYMBOLS {
+                    self.set_active_ticker_symbols(msg);
+                    return Ok(());
+                }
                 if !authenticated
                     && !(msg.account_name.as_deref() == Some(PUBLIC_ACCOUNT)
                         && PUBLIC_OPS.contains(&msg.op.as_str()))
                 {
+                    self.audit_legacy_order_refusal(&msg, "Unauthenticated order rejected");
                     return Err(Close::Policy(
                         "Unauthenticated exchange-server message rejected",
                     ));
@@ -1173,24 +1619,32 @@ impl Session {
                     if let Some(link) = &joined.account.link
                         && link.resolve(self.socket, response.clone())
                     {
-                        break;
+                        return Ok(());
                     }
                 }
+                self.sign_responses.unmatched(&response);
             }
             Inbound::Dispose { account_name } => {
-                if self.pending_verifications.contains_key(&account_name) {
-                    self.drop_early(&account_name, "account disposed during verification");
+                if account_name.len() > SESSION_NAME_BYTES {
+                    self.refuse_session(&account_name, envelope::SessionRefusal::NameTooLong);
+                    return Ok(());
                 }
+                self.forget_disposed();
+                if !self.joined.contains_key(&account_name)
+                    && !self.dispose_unresumed(&account_name)
+                {
+                    self.refuse_session(&account_name, envelope::SessionRefusal::NotAdmitted);
+                }
+                self.drop_early(&account_name);
                 self.cancel_verification(&account_name);
                 self.handovers.forget(&account_name);
-                Log::info(&format!(
-                    "dispose request {account_name} socket {} session {}",
-                    self.socket,
-                    self.resume_id_prefix()
-                ));
                 self.registration_outputs.remove(&account_name);
                 self.out.retire_account(&account_name);
                 if let Some(joined) = self.joined.remove(&account_name) {
+                    Log::info(&format!(
+                        "dispose admitted label {account_name} socket {}",
+                        self.socket
+                    ));
                     self.metrics.note_dispose();
                     self.leave(joined, Disposal::PageDisposed);
                 }
@@ -1233,8 +1687,53 @@ impl Session {
         Ok(())
     }
 
+    /// A `dispose` for a label the session this socket proved still holds, because the
+    /// resume found that session already resumed, or still open. False when it holds none.
+    fn dispose_unresumed(&self, name: &str) -> bool {
+        let Some(from) = self.proven_resume.as_deref() else {
+            return false;
+        };
+        let released = self.identity.resumable
+            && self.identity.user.is_some()
+            && self
+                .registry
+                .release_unresumed_label(from, self.user(), self.socket, name);
+        if released {
+            Log::info(&format!(
+                "dispose label {name} of the session socket {} could not resume",
+                self.socket
+            ));
+            self.metrics.note_dispose();
+        }
+        released
+    }
+
+    fn refuse_delegated_not_offered(&mut self, name: &str) {
+        self.handovers.forget(name);
+        self.drop_early(name);
+        self.handover_out(name)
+            .send(envelope::delegated_not_offered(name));
+    }
+
+    /// An init's settings as this socket's user may choose them.
+    fn permitted_settings(&self, mut init: InitPayload) -> InitPayload {
+        if crate::auth::is_flowstack_user(self.user()) {
+            init.drop_client_broker();
+        }
+        init
+    }
+
     async fn init(&mut self, init: InitPayload) -> Result<(), Close> {
+        let init = self.permitted_settings(init);
         let out = self.out.with_instance_id(init.instance_id.as_deref());
+        if init.account_name.len() > SESSION_NAME_BYTES {
+            out.send(envelope::session_refused(
+                None,
+                envelope::SessionRefusal::NameTooLong,
+                true,
+            ));
+            return Ok(());
+        }
         let out = if crate::accounts::identity::enabled(&init) {
             out.with_account_label(&init.account_name)
         } else {
@@ -1262,6 +1761,49 @@ impl Session {
             self.moved = true;
             return Err(Close::Moved);
         }
+        let interval = match init.publication() {
+            Ok(preferences) => preferences,
+            Err(refusal) => {
+                out.send(refusal(Some(&init.account_name), true));
+                return Ok(());
+            }
+        };
+        // Refuse before routing can erase the classification or a rebuild can
+        // dispose a live account with the same saved name.
+        if safe_cex_venues::ConstructionContext::Hosted
+            .validate_venue(&init.exchange_name)
+            .is_err()
+        {
+            self.cancel_verification(&init.account_name);
+            self.handovers.forget(&init.account_name);
+            self.drop_early(&init.account_name);
+            out.send(envelope::init_unsupported(
+                &init.account_name,
+                &init.exchange_name,
+            ));
+            return Ok(());
+        }
+        // Before any proof or slot, for every init: private, public-only, join and resume.
+        if let Some(refusal) = self
+            .registry
+            .exchange_refusal(self.user(), &init.exchange_name)
+        {
+            self.cancel_verification(&init.account_name);
+            self.handovers.forget(&init.account_name);
+            self.drop_early(&init.account_name);
+            out.send(envelope::exchange_not_offered(&init.account_name, &refusal));
+            return Ok(());
+        }
+        if !self.registration_outputs.contains_key(&init.account_name)
+            && self.registration_outputs.len() >= SESSION_LABELS
+        {
+            out.send(envelope::session_refused(
+                Some(&init.account_name),
+                envelope::SessionRefusal::RegistrationLimit,
+                true,
+            ));
+            return Ok(());
+        }
         self.registration_outputs
             .insert(init.account_name.clone(), out.clone());
         Log::info(&format!(
@@ -1272,29 +1814,25 @@ impl Session {
             self.resume_id_prefix()
         ));
         self.cancel_verification(&init.account_name);
-        // Refuse before routing can erase the classification or a rebuild can
-        // dispose a live account with the same saved name.
-        if safe_cex_venues::ConstructionContext::Hosted
-            .validate_venue(&init.exchange_name)
-            .is_err()
-        {
-            self.handovers.forget(&init.account_name);
-            self.drop_early(&init.account_name, "unsupported venue");
-            out.account(&init.account_name)
-                .send(envelope::init_unsupported(
-                    &init.account_name,
-                    &init.exchange_name,
-                ));
-            return Ok(());
-        }
         if init.signing_mode.as_deref() == Some("delegated") {
-            self.admission_init(init);
+            if crate::auth::is_flowstack_user(self.user()) {
+                self.refuse_delegated_not_offered(&init.account_name);
+                return Ok(());
+            }
+            if init.resume == Some(true) {
+                self.resume_delegated(init, out, interval).await;
+            } else {
+                self.admission_init(init);
+            }
             return Ok(());
         }
         self.handovers.forget(&init.account_name);
         if init.sealed.is_some() {
-            self.drop_early(&init.account_name, "sealed init requires delegated signing");
-            self.refuse_handover(&init.account_name, false);
+            self.drop_early(&init.account_name);
+            self.refuse_handover(
+                &init.account_name,
+                ProbeRefusal::INVALID.at(RefusalStage::SigningMode),
+            );
             return Ok(());
         }
         self.forget_disposed();
@@ -1310,8 +1848,12 @@ impl Session {
         }
         let requested_mode = envelope::AccountSigningMode::requested(&init);
         let fingerprint = init.fingerprint();
+        // #3535: passphrase normalization is safe only because this snapshot path
+        // reuses the proved account/provider and never installs or forwards init credentials.
         let snapshot_only = self.joined.get(&init.account_name).is_some_and(|joined| {
-            joined.admitted_mode == requested_mode
+            // An explicit release must prove possession and reach `release_delegated`.
+            !(init.release_delegated == Some(true) && joined.account.delegated().is_some())
+                && joined.admitted_mode == requested_mode
                 && joined.account.matches_init(self.user(), &init)
                 && (joined.account.fingerprint == fingerprint
                     || joined.account.delegated().is_some()
@@ -1323,8 +1865,11 @@ impl Session {
         let admission_enabled = self.registry.private_join_requires_proof();
         if !public_only && admission_enabled {
             if !self.admission_token_valid() {
-                self.drop_early(&init.account_name, "verification refused");
-                self.refuse_handover(&init.account_name, false);
+                self.drop_early(&init.account_name);
+                self.refuse_handover(
+                    &init.account_name,
+                    ProbeRefusal::INVALID.at(RefusalStage::Authentication),
+                );
                 return Ok(());
             }
             if !snapshot_only {
@@ -1339,7 +1884,7 @@ impl Session {
         {
             out.account(&init.account_name)
                 .send(envelope::init_refused(&init.account_name, &refusal));
-            self.drop_early(&init.account_name, "init refused for signing mode");
+            self.drop_early(&init.account_name);
             return Ok(());
         }
         if snapshot_only {
@@ -1350,23 +1895,78 @@ impl Session {
             previous.retire_order_receipts();
             let account = joined.account.clone();
             if account.link.is_some() {
-                account.hold_registration(
+                let stood_down = account.note_auto_stop_stand_down(
+                    self.socket,
+                    &init.account_name,
+                    init.auto_stop_stands_down,
+                    requested_mode,
+                );
+                if account.hold_registration(
                     self.socket,
                     out.outbox(),
                     self.identity.token.clone(),
                     &init.account_name,
-                );
+                    requested_mode,
+                ) == crate::accounts::HoldOutcome::Held
+                {
+                    account.auto_stop_holders_changed();
+                } else {
+                    // a refused re-init leaves the socket's existing hold counted as it was
+                    account.restore_auto_stop_stand_down(
+                        self.socket,
+                        &init.account_name,
+                        stood_down,
+                    );
+                }
             } else {
+                // a re-init may flip `autoStopStandsDown`: the resident re-reads it and answers
+                account.note_auto_stop_stand_down(
+                    self.socket,
+                    &init.account_name,
+                    init.auto_stop_stands_down,
+                    requested_mode,
+                );
                 account.update_reply_outbox(self.socket, out.outbox(), &init.account_name);
+                account.auto_stop_holders_changed();
             }
             previous.finish_registration(&out);
-            self.resnapshot(&init.account_name).await;
+            if self
+                .resnapshot(&init.account_name, Some(interval.clone()))
+                .await
+            {
+                self.apply_early(&init.account_name);
+            } else {
+                self.drop_early(&init.account_name);
+            }
+            // An NX reload re-inits on this socket under a new `instanceId` (#3864):
+            // the algo host must attribute this socket's sends and Pongs to it.
+            if previous.instance_id() != out.instance_id()
+                && let Some(algos) = &account.algos
+            {
+                let _ = algos.send(crate::algos::AlgoInput::Joined {
+                    socket: self.socket,
+                    device: out.instance_id().map(Arc::from),
+                    replaces: Some(crate::algos::Reinit {
+                        previous: previous.instance_id().map(Arc::from),
+                    }),
+                    outbox: out.outbox(),
+                    delivery: out.delivery(),
+                });
+            }
             if !account.is_public() {
                 account.confirm_signing_mode(
                     self.socket,
                     &init.account_name,
                     envelope::AccountSigningMode::requested(&init),
                     out.outbox(),
+                    out.instance_id(),
+                );
+                // A resumed socket's re-init: a notice lost with the old socket still reaches it.
+                self.registry.interruptions.deliver(
+                    self.user(),
+                    &init.account_name,
+                    &out,
+                    init.server_notices_per_device == Some(true),
                 );
             }
             return Ok(());
@@ -1385,7 +1985,7 @@ impl Session {
                 out.account(&init.account_name)
                     .send(envelope::init_refused(&init.account_name, &refusal));
             }
-            self.drop_early(&init.account_name, "init refused for other settings");
+            self.drop_early(&init.account_name);
             return Ok(());
         }
         self.refused.remove(&init.account_name);
@@ -1422,11 +2022,15 @@ impl Session {
             Ok(account) => {
                 self.metrics.note_init();
                 let private = !account.is_public();
-                self.join(account, out.clone(), requested_mode).await;
+                self.join(account, out.clone(), requested_mode, interval)
+                    .await;
                 if private && self.joined.contains_key(&init.account_name) {
-                    self.registry
-                        .interruptions
-                        .deliver(self.user(), &init.account_name, &out);
+                    self.registry.interruptions.deliver(
+                        self.user(),
+                        &init.account_name,
+                        &out,
+                        init.server_notices_per_device == Some(true),
+                    );
                 }
                 // Algos stopped while no browser was attached: say why.
                 // Chases that ended while it was gone are told as their replayed ends.
@@ -1452,8 +2056,19 @@ impl Session {
             }
             Err(error) => {
                 Log::warn(&format!("init {} refused: {error}", init.account_name));
-                self.drop_early(&init.account_name, "init refused");
-                out.send(envelope::error(Some(&init.account_name), &error));
+                self.drop_early(&init.account_name);
+                out.send(if error == crate::admission_fairness::BUSY {
+                    envelope::init_unverified(
+                        &init.account_name,
+                        true,
+                        envelope::InitRefusalReasonClass::Unknown,
+                        ProbeRefusal::CAPACITY.into(),
+                    )
+                } else if let Some(reason) = envelope::ResidentRefusal::from_message(&error) {
+                    envelope::init_resident_refused(&init.account_name, reason)
+                } else {
+                    envelope::error(Some(&init.account_name), &error)
+                });
             }
         }
         Ok(())
@@ -1464,12 +2079,19 @@ impl Session {
         account: Arc<Account>,
         out: Out,
         admitted_mode: envelope::AccountSigningMode,
+        interval: Preferences,
     ) {
         let name = out.account_label(&account.name).to_owned();
-        match self.client(&account, out.clone()).await {
+        match self.client(&account, out.clone(), interval).await {
             Ok(client) => {
                 if let Some(algos) = &account.algos {
-                    let _ = algos.send(crate::algos::AlgoInput::Joined);
+                    let _ = algos.send(crate::algos::AlgoInput::Joined {
+                        socket: self.socket,
+                        device: out.instance_id().map(Arc::from),
+                        replaces: None,
+                        outbox: out.outbox(),
+                        delivery: out.delivery(),
+                    });
                 }
                 self.joined.insert(
                     name.clone(),
@@ -1486,7 +2108,7 @@ impl Session {
                 self.apply_early(&name);
             }
             Err(error) => {
-                self.drop_early(&name, "account did not join");
+                self.drop_early(&name);
                 self.account_stop_error(&account, error, &out);
                 self.registry
                     .release_label(&account, self.socket, &name, Disposal::JoinFailed);
@@ -1494,9 +2116,17 @@ impl Session {
         }
     }
 
-    async fn client(&self, account: &Arc<Account>, out: Out) -> Result<Client, &'static str> {
+    async fn client(
+        &self,
+        account: &Arc<Account>,
+        out: Out,
+        interval: Preferences,
+    ) -> Result<Client, &'static str> {
         crate::auth::Verifier::check_expiry(self.token_expires_at_ms(), now_ms())?;
         let id = self.registry.next_id();
+        account
+            .handle
+            .configure_store_frames(&account.name, &account.venue);
         let link = account.handle.join(id, true).await?;
         if self.token_expired() {
             account.handle.leave(id);
@@ -1508,40 +2138,46 @@ impl Session {
             client: id,
             loaded: self.loaded.clone(),
         });
+        let (publication, publish_rx) = tokio::sync::watch::channel(interval);
         let pump = tokio::spawn(pump(
             link,
             id,
             self.dropped.clone(),
             account.handle.clone(),
+            account.name.clone(),
             out.account_label(&account.name).to_owned(),
             out,
             pending.clone(),
             draining.clone(),
             hold,
+            publish_rx,
         ));
         Ok(Client {
             id,
             pump,
             pending,
             draining,
+            publication,
         })
     }
 
     /// A new client on the same account takes a full snapshot (seq 1); the old
     /// one stops forwarding frames and leaves once its replies are in. False when
     /// no new client could join.
-    async fn resnapshot(&mut self, name: &str) -> bool {
+    async fn resnapshot(&mut self, name: &str, requested_interval: Option<Preferences>) -> bool {
         if self.token_expired() {
             return false;
         }
-        let Some((account, out)) = self
-            .joined
-            .get(name)
-            .map(|joined| (joined.account.clone(), joined.out.clone()))
-        else {
+        let Some((account, out, interval)) = self.joined.get(name).map(|joined| {
+            (
+                joined.account.clone(),
+                joined.out.clone(),
+                requested_interval.unwrap_or_else(|| joined.client.publication.borrow().clone()),
+            )
+        }) else {
             return false;
         };
-        match self.client(&account, out.clone()).await {
+        match self.client(&account, out.clone(), interval).await {
             Ok(client) => {
                 let joined = self.joined.get_mut(name).unwrap();
                 // Before the old client leaves, so the venue never unsubscribes in between.
@@ -1577,6 +2213,8 @@ impl Session {
             && self.registry.planned_move(&account.user)
         {
             envelope::moving(&account.name, error)
+        } else if error == "account stopped" {
+            envelope::account_stopped(&account.name, account.stop_reason())
         } else {
             envelope::error(Some(&account.name), error)
         };
@@ -1590,6 +2228,56 @@ impl Session {
         Self::leave_engine(joined);
         self.registry
             .release_label(&account, self.socket, &label, disposal);
+    }
+
+    /// A DELEGATED join whose confirmation did not commit (an in-place return released it,
+    /// or its token expired during the join) leaves no key status, replay, join or hold.
+    /// Released like a closed socket: a last DELEGATED holder arms retention (AGT-383).
+    fn drop_unconfirmed_join(&mut self, name: &str, account: &Arc<Account>) {
+        if self
+            .joined
+            .get(name)
+            .is_some_and(|joined| Arc::ptr_eq(&joined.account, account))
+            && let Some(joined) = self.joined.remove(name)
+        {
+            Self::leave_engine(joined);
+        }
+        self.registry
+            .release_label(account, self.socket, name, Disposal::SocketClosed);
+    }
+
+    /// The session's own hold after a verified join (obtain already held for the probe's
+    /// output). False when refused: the refusal is sent, and obtain's hold is released with
+    /// the join, so a refused or released DELEGATED join never pins the account (AGT-383).
+    pub(crate) fn commit_join_hold(
+        &mut self,
+        account: &Arc<Account>,
+        out: &Out,
+        name: &str,
+        requested_mode: envelope::AccountSigningMode,
+    ) -> bool {
+        let refusal = match account.hold_registration(
+            self.socket,
+            out.outbox(),
+            self.identity.token.clone(),
+            name,
+            requested_mode,
+        ) {
+            crate::accounts::HoldOutcome::Held => return true,
+            // An in-place return to COSIGNED (AGT-383) landed after the join.
+            crate::accounts::HoldOutcome::Released => {
+                self.drop_early(name);
+                envelope::delegated_released(name)
+            }
+            // The DELEGATED account stopped or lost its key after the join.
+            crate::accounts::HoldOutcome::Refused => {
+                self.drop_early(name);
+                envelope::account_stopped(name, account.stop_reason())
+            }
+        };
+        self.drop_unconfirmed_join(name, account);
+        out.send(refusal);
+        false
     }
 
     fn leave_engine(joined: Joined) {
@@ -1608,7 +2296,10 @@ impl Session {
         let gone: Vec<String> = self
             .joined
             .iter()
-            .filter(|(_, joined)| !registry.holds(&joined.account, socket))
+            .filter(|(_, joined)| {
+                let label = joined.out.account_label(&joined.account.name);
+                !registry.holds_label(&joined.account, socket, label)
+            })
             .map(|(name, _)| name.clone())
             .collect();
         for name in gone {
@@ -1618,12 +2309,103 @@ impl Session {
         }
     }
 
+    fn set_publish_interval(&self, msg: AccountMsg) {
+        let name = msg.account_name.as_deref();
+        let out = name
+            .map(|name| self.account_out(name))
+            .unwrap_or_else(|| self.out.clone());
+        let joined = name.and_then(|name| self.joined.get(name));
+        let Some(joined) = joined.filter(|joined| {
+            self.registry.holds(&joined.account, self.socket)
+                && !joined.client.draining.load(Ordering::Relaxed)
+                && !self.pending_verifications.contains_key(name.unwrap())
+        }) else {
+            out.send(envelope::publish_interval_refused(
+                name,
+                "not_admitted",
+                false,
+            ));
+            return;
+        };
+        let Some(interval) =
+            envelope::RequestedInterval::parse(&msg.data["publishIntervalMs"]).millis()
+        else {
+            out.send(envelope::publish_interval_refused(
+                name,
+                "invalid_publish_interval",
+                false,
+            ));
+            return;
+        };
+        joined
+            .client
+            .publication
+            .send_modify(|preferences| preferences.interval = interval);
+    }
+
+    fn set_active_ticker_symbols(&self, msg: AccountMsg) {
+        let name = msg.account_name.as_deref();
+        let out = name
+            .map(|name| self.account_out(name))
+            .unwrap_or_else(|| self.out.clone());
+        let joined = name.and_then(|name| self.joined.get(name));
+        let Some(joined) = joined.filter(|joined| {
+            self.registry.holds(&joined.account, self.socket)
+                && !joined.client.draining.load(Ordering::Relaxed)
+                && !self.pending_verifications.contains_key(name.unwrap())
+        }) else {
+            out.send(envelope::active_ticker_symbols_refused(
+                name,
+                "not_admitted",
+                false,
+            ));
+            return;
+        };
+        let Some(tickers) =
+            envelope::RequestedTickers::parse(&msg.data["activeTickerSymbols"]).selection()
+        else {
+            out.send(envelope::active_ticker_symbols_refused(
+                name,
+                "invalid_active_ticker_symbols",
+                false,
+            ));
+            return;
+        };
+        joined
+            .client
+            .publication
+            .send_modify(|preferences| preferences.tickers = tickers);
+    }
+
     async fn msg(&mut self, msg: AccountMsg) {
+        if let Some(name) = msg.account_name.as_deref() {
+            if name.len() > SESSION_NAME_BYTES {
+                self.refuse_session(name, envelope::SessionRefusal::NameTooLong);
+                return;
+            }
+            if let Some(reason) = Self::topic_refusal(&msg) {
+                self.refuse_session(name, reason);
+                return;
+            }
+        }
+        if msg.op == "set-publish-interval" {
+            self.set_publish_interval(msg);
+            return;
+        }
+        if msg.op == SET_ACTIVE_TICKER_SYMBOLS {
+            self.set_active_ticker_symbols(msg);
+            return;
+        }
         let Some(name) = msg.account_name.clone() else {
+            self.audit_legacy_order_refusal(&msg, "account_missing");
             return;
         };
         if msg.op == "delegated-key-req" {
             self.cancel_verification(&name);
+            if crate::auth::is_flowstack_user(self.user()) {
+                self.refuse_delegated_not_offered(&name);
+                return;
+            }
             let venue = self.handover_venue(&name, &msg.data);
             if let Some(venue) = venue
                 .as_ref()
@@ -1635,8 +2417,8 @@ impl Session {
                     .refusal_context(&name, venue.as_deref().unwrap_or_default())
                     .refused(ProbeRefusal::INVALID.at(RefusalStage::VenuePolicy));
                 self.handovers.forget(&name);
-                self.drop_early(&name, "delegated init refused");
-                self.refuse_handover(&name, false);
+                self.drop_early(&name);
+                self.refuse_handover(&name, ProbeRefusal::INVALID.at(RefusalStage::VenuePolicy));
             }
             return;
         }
@@ -1658,9 +2440,18 @@ impl Session {
             ));
             return;
         }
+        self.forget_disposed();
+        let topic = Self::topic_of(&msg);
+        if let Some(topic) = topic.clone()
+            && (self.pending_verifications.contains_key(&name) || !self.joined.contains_key(&name))
+        {
+            self.queue_early(&name, topic);
+            return;
+        }
         if let Some(pending) = self.pending_verifications.get(&name) {
             let out = pending.out.clone();
             if msg.op == "callMethod" {
+                self.audit_legacy_order_refusal(&msg, "pending_verification");
                 out.send(envelope::msg(
                     &name,
                     "callMethod:done",
@@ -1675,14 +2466,6 @@ impl Session {
             }
             return;
         }
-        self.forget_disposed();
-        let topic = Self::topic_of(&msg);
-        if !self.joined.contains_key(&name)
-            && let Some(topic) = topic.clone()
-        {
-            self.queue_early(&name, topic);
-            return;
-        }
         // It only acks, and the page waits on it: answer it joined or not.
         if msg.op == "updatePositions" && !self.joined.contains_key(&name) {
             self.send(envelope::msg(
@@ -1695,6 +2478,7 @@ impl Session {
         if !self.joined.contains_key(&name) {
             Log::warn(&format!("no joined account for op {}", msg.op));
             if msg.op == "callMethod" {
+                self.audit_legacy_order_refusal(&msg, "account_missing");
                 self.reply_failure(
                     &name,
                     &msg.data.get("requestId").cloned().unwrap_or(Value::Null),
@@ -1709,8 +2493,8 @@ impl Session {
                 self.send(envelope::error(
                     Some(&name),
                     &format!(
-                        "{} was not run: this account is not connected yet. Try again once it has loaded",
-                        msg.op
+                        "{} wasn’t possible: this account isn’t connected yet. Try again once it has loaded.",
+                        algo_action_label(&msg.op)
                     ),
                 ));
             }
@@ -1728,7 +2512,7 @@ impl Session {
             .map(str::to_owned);
         match (msg.op.as_str(), symbol, interval) {
             ("sendSnapshot", _, _) => {
-                self.resnapshot(&name).await;
+                self.resnapshot(&name, None).await;
             }
             _ if topic.is_some() => self.apply_topic(&name, topic.as_ref().unwrap()),
             ("callMethod", _, _) => self.call(&name, msg.data).await,
@@ -1740,15 +2524,21 @@ impl Session {
             )),
             (op, _, _)
                 if self.joined[&name].account.delegated().is_some()
-                    && (matches!(op, "exec" | "chaser:start" | "twap:start" | "twap:resume")
-                        || op == "twap:state"
-                            && msg.data.as_array().is_some_and(|rows| {
-                                rows.iter().any(|row| {
-                                    serde_json::from_value::<PersistedTwap>(row.clone()).is_ok_and(
-                                        |entry| entry.state.status == TwapStatus::Running,
-                                    )
-                                })
-                            })) =>
+                    && (matches!(
+                        op,
+                        "exec"
+                            | "chaser:start"
+                            | "chaser:amend"
+                            | "twap:start"
+                            | "twap:amend"
+                            | "twap:resume"
+                    ) || op == "twap:state"
+                        && msg.data.as_array().is_some_and(|rows| {
+                            rows.iter().any(|row| {
+                                serde_json::from_value::<PersistedTwap>(row.clone())
+                                    .is_ok_and(|entry| entry.state.status == TwapStatus::Running)
+                            })
+                        })) =>
             {
                 let message = format!(
                     "DelegatedActionUnavailable: DELEGATED {op} is unavailable; only place and reduce-only close are enabled"
@@ -1824,14 +2614,23 @@ impl Session {
     async fn apply_settings(&mut self, name: &str, data: Value) {
         let out = self.account_out(name);
         let request_id = data.get("requestId").cloned().unwrap_or(Value::Null);
+        let interval = self.joined[name].client.publication.borrow().clone();
         let result = match serde_json::from_value::<InitPayload>(data["settings"].clone()) {
             Ok(init) if init.account_name == name => {
+                let init = self.permitted_settings(init);
                 let joined = &self.joined[name];
                 let account = joined.account.clone();
                 let admitted_mode = joined.admitted_mode;
-                self.settings_change(init, account)
-                    .await
-                    .map(|account| (account, admitted_mode))
+                match self
+                    .registry
+                    .exchange_refusal(self.user(), &init.exchange_name)
+                {
+                    Some(refusal) => Err(refusal),
+                    None => self
+                        .settings_change(init, account)
+                        .await
+                        .map(|account| (account, admitted_mode)),
+                }
             }
             _ => Err("Apply settings requires settings for this account label".into()),
         };
@@ -1848,7 +2647,8 @@ impl Session {
                     *fallback = replacement.clone();
                 }
                 account.update_reply_outbox(self.socket, replacement.outbox(), name);
-                self.join(account, replacement, admitted_mode).await;
+                self.join(account, replacement, admitted_mode, interval)
+                    .await;
                 if self.joined.contains_key(name) {
                     Ok(())
                 } else {
@@ -1895,8 +2695,8 @@ impl Session {
             }
             Err(_) => {
                 diagnostic.refused(ProbeRefusal::INVALID.at(RefusalStage::KeyOffer));
-                self.drop_early(name, "delegated init refused");
-                self.refuse_handover(name, false);
+                self.drop_early(name);
+                self.refuse_handover(name, ProbeRefusal::INVALID.at(RefusalStage::KeyOffer));
             }
         }
     }
@@ -1929,29 +2729,6 @@ impl Session {
             topic.interval.as_deref().unwrap_or("-"),
             self.socket
         )
-    }
-
-    fn queue_early(&mut self, name: &str, topic: Topic) {
-        Log::info(&self.topic_line("subscription queued until join", name, &topic));
-        let queue = self.early.entry(name.to_owned()).or_default();
-        queue.push(topic);
-        if queue.len() > EARLY_TOPICS {
-            let oldest = queue.remove(0);
-            Log::warn(&self.topic_line("subscription dropped: early queue full", name, &oldest));
-        }
-    }
-
-    fn apply_early(&mut self, name: &str) {
-        for topic in self.early.remove(name).unwrap_or_default() {
-            Log::info(&self.topic_line("subscription applied at join", name, &topic));
-            self.apply_topic(name, &topic);
-        }
-    }
-
-    fn drop_early(&mut self, name: &str, reason: &str) {
-        for topic in self.early.remove(name).unwrap_or_default() {
-            Log::warn(&self.topic_line(&format!("subscription dropped: {reason}"), name, &topic));
-        }
     }
 
     fn apply_topic(&mut self, name: &str, topic: &Topic) {
@@ -2069,6 +2846,9 @@ impl Session {
             Some(Value::Array(args)) => args.clone(),
             None | Some(Value::Null) => Vec::new(),
             Some(_) => {
+                if order_frame.is_none() && crate::audit::ORDER_METHODS.contains(&method.as_str()) {
+                    self.audit_order_refusal(name, &method, "not sent: invalid parameters");
+                }
                 self.call_failure(
                     name,
                     &request_id,
@@ -2111,6 +2891,31 @@ impl Session {
         } else {
             Vec::new()
         };
+        // A protective row's amend may complete as a position setting naming no
+        // order (Bybit trading-stop). Capture the target's shape before dispatch.
+        let protective_amend = match (order_frame, args.first()) {
+            (Some(OrderReceipt::Action { kind: "amend", .. }), Some(request)) => {
+                let id = request["order"]["id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                account
+                    .handle
+                    .read(move |store| {
+                        store.order(&id).is_some_and(|order| {
+                            matches!(
+                                order.kind,
+                                safe_cex_engine::model::OrderType::StopLoss
+                                    | safe_cex_engine::model::OrderType::TakeProfit
+                                    | safe_cex_engine::model::OrderType::TrailingStopLoss
+                            )
+                        })
+                    })
+                    .await
+                    .unwrap_or(false)
+            }
+            _ => false,
+        };
         if let Some(OrderReceipt::Action {
             seq,
             kind,
@@ -2123,13 +2928,16 @@ impl Session {
             )
             .check()
         {
+            // 116aeae12 proves expiry here precedes every native command.
+            // Later per-leg guards retain uncertainty after possible effects.
+            audit_preflight(&account, self.socket, &method, &args, message);
             crate::order_actions::settle(
                 &dispatch_out,
                 name,
                 &request_id,
                 seq,
                 kind,
-                Err(json!({"message":message,"outcome":"unknown"})),
+                Err(json!({"message":message,"outcome":"notSent"})),
             );
             return;
         }
@@ -2177,6 +2985,9 @@ impl Session {
             Ok(plans) => plans,
             Err(refused) => {
                 if crate::audit::ORDER_METHODS.contains(&method.as_str()) {
+                    if order_frame.is_none() {
+                        self.audit_order_refusal(name, &method, &refused.message);
+                    }
                     let who = audit_who(&account);
                     let origin = format!("socket:{}", self.socket);
                     let fields = crate::audit::refused_call(&method, &args);
@@ -2206,13 +3017,16 @@ impl Session {
             )
             .check()
         {
+            // 116aeae12 proves expiry here precedes every native command.
+            // Later per-leg guards retain uncertainty after possible effects.
+            audit_preflight(&account, self.socket, &method, &args, message);
             crate::order_actions::settle(
                 &dispatch_out,
                 name,
                 &request_id,
                 seq,
                 kind,
-                Err(json!({"message":message,"outcome":"unknown"})),
+                Err(json!({"message":message,"outcome":"notSent"})),
             );
             return;
         }
@@ -2223,27 +3037,33 @@ impl Session {
                 if let Plan::Command { reply, command } | Plan::AfterLoad { reply, command } = plan
                 {
                     *reply = match receipt {
-                        OrderReceipt::Placement(seq) => methods::Reply::Intent {
-                            client_order_id: request_id.as_str().unwrap_or_default().to_owned(),
+                        OrderReceipt::Placement { seq, .. } => methods::Reply::Intent {
+                            client_order_id: command["orders"]
+                                .as_array()
+                                .filter(|orders| orders.len() == 1)
+                                .and_then(|orders| orders[0]["clientOrderId"].as_str())
+                                .map(str::to_owned),
                             seq,
+                            protective_legs: crate::order_contract::bracket_protective_legs(
+                                &account.venue,
+                                command,
+                            ),
                         },
                         OrderReceipt::Action { seq, kind, .. } => methods::Reply::Action {
                             seq,
                             kind,
                             unit: matches!(reply, methods::Reply::Unit),
-                            idless_protection: kind == "place"
-                                && crate::full_writes::protection_only(command),
+                            idless_protection: match kind {
+                                "place" => crate::full_writes::protection_only(command),
+                                "amend" => protective_amend,
+                                _ => false,
+                            },
                         },
                     };
                 }
             }
         }
-        let group = (plans.len() > 1).then(|| {
-            Arc::new(Mutex::new(Group {
-                remaining: plans.len(),
-                failures: Vec::new(),
-            }))
-        });
+        let group = (plans.len() > 1).then(|| Arc::new(Mutex::new(Group::new(plans.len()))));
         for plan in plans {
             match plan {
                 Plan::Reply(result) => {
@@ -2350,7 +3170,7 @@ impl Session {
                     });
                 }
                 Plan::Resnapshot(result) => {
-                    if self.resnapshot(name).await {
+                    if self.resnapshot(name, None).await {
                         self.send(envelope::msg(
                             name,
                             "callMethod:done",
@@ -2464,15 +3284,16 @@ impl Session {
             method: method.to_owned(),
             reply,
             group: group.clone(),
-            incomplete: false,
+            incomplete: None,
             audit: None,
+            whole_orders: None,
         };
         if !self.joined[name].account.running.io_allowed() {
             self.command_failure(
                 name,
                 completion,
                 "ServerDraining",
-                "Router lease expired; no new work was sent",
+                "The server connection expired; no new orders were sent",
                 Some("notSent"),
                 order_frame,
             );
@@ -2507,6 +3328,7 @@ impl Session {
             ),
             _ => None,
         };
+        let frame_received = self.frame_received;
         let joined = self.joined.get_mut(name).unwrap();
         joined.account.placed.record_command(&command);
         let Some(id) = joined.next_command.checked_add(1) else {
@@ -2526,15 +3348,34 @@ impl Session {
             who: audit_who(&joined.account),
             origin: format!("socket:{}/client:{}", self.socket, joined.client.id),
             fields,
+            stages: crate::audit::Stages {
+                received: frame_received,
+                admitted: Some(std::time::Instant::now()),
+                ..Default::default()
+            },
         });
         completion.audit = audit;
+        completion.whole_orders = joined.account.watch_whole_orders(&command);
         joined.client.pending.lock().unwrap().insert(id, completion);
         let (client, handle) = (joined.client.id, joined.account.handle.clone());
         let (pending, out, name) = (joined.client.pending.clone(), out, name.to_owned());
         let waiter =
             after_load.then(|| (handle.clone(), pending.clone(), out.clone(), name.clone()));
+        let refusal_venue = joined.account.venue.clone();
+        let refusal_op = method.to_owned();
+        let audit_refusal = crate::audit::ORDER_METHODS.contains(&method);
+        let grouped = group.is_some();
+        let load_refusal = (refusal_venue.clone(), refusal_op.clone());
         let send = move || {
             if let Err(message) = crate::auth::Verifier::check_expiry(expires_at_ms, now_ms()) {
+                if audit_refusal {
+                    crate::audit::command_refused(
+                        Some(&refusal_venue),
+                        &refusal_op,
+                        message,
+                        grouped,
+                    );
+                }
                 if let Some(entry) = pending.lock().unwrap().remove(&id) {
                     settle(
                         &out,
@@ -2550,6 +3391,14 @@ impl Session {
             if let Some(guard) = &action_guard
                 && let Err(message) = guard.check()
             {
+                if audit_refusal {
+                    crate::audit::command_refused(
+                        Some(&refusal_venue),
+                        &refusal_op,
+                        message,
+                        grouped,
+                    );
+                }
                 if let Some(entry) = pending.lock().unwrap().remove(&id) {
                     settle(
                         &out,
@@ -2560,6 +3409,15 @@ impl Session {
                 }
                 return;
             }
+            // Stamped before handoff: the engine may complete before input returns.
+            if let Some(audit) = pending
+                .lock()
+                .unwrap()
+                .get_mut(&id)
+                .and_then(|entry| entry.audit.as_mut())
+            {
+                audit.stages.queued = Some(std::time::Instant::now());
+            }
             let failure = match handle.input(client, &command.to_string()) {
                 Ok(true) => None,
                 // Not queued, so not submitted: a definite failure, never retried.
@@ -2567,10 +3425,30 @@ impl Session {
                 Err(refused) => Some(refused.notice.to_string()),
             };
             if let Some(message) = failure
-                && let Some(pending) = pending.lock().unwrap().remove(&id)
+                && let Some(mut pending) = pending.lock().unwrap().remove(&id)
             {
+                // The queue refused it, so it was never queued.
+                if let Some(audit) = pending.audit.as_mut() {
+                    audit.stages.queued = None;
+                }
+                if audit_refusal
+                    && !matches!(
+                        pending.reply,
+                        methods::Reply::Intent { .. } | methods::Reply::Action { .. }
+                    )
+                {
+                    crate::audit::command_refused(
+                        Some(&refusal_venue),
+                        &refusal_op,
+                        &message,
+                        grouped,
+                    );
+                }
                 let mut detail = failure_detail("Error", &message, false);
-                if matches!(pending.reply, methods::Reply::Action { .. }) {
+                if matches!(
+                    pending.reply,
+                    methods::Reply::Intent { .. } | methods::Reply::Action { .. }
+                ) {
                     detail["outcome"] = "notSent".into();
                 }
                 settle(&out, &name, pending, Err(detail));
@@ -2584,6 +3462,14 @@ impl Session {
             match methods::until_account_loaded(&handle, methods::READ_WAIT).await {
                 Ok(()) => send(),
                 Err(refused) => {
+                    if audit_refusal {
+                        crate::audit::command_refused(
+                            Some(&load_refusal.0),
+                            &load_refusal.1,
+                            &refused.message,
+                            grouped,
+                        );
+                    }
                     if let Some(entry) = pending.lock().unwrap().remove(&id) {
                         settle(
                             &out,
@@ -2606,7 +3492,25 @@ impl Session {
         outcome: Option<&str>,
         order_frame: Option<OrderReceipt>,
     ) {
+        if order_frame.is_none() && crate::audit::ORDER_METHODS.contains(&pending.method.as_str()) {
+            crate::audit::command_refused(
+                self.joined
+                    .get(name)
+                    .map(|joined| joined.account.venue.as_str()),
+                &pending.method,
+                message,
+                pending.group.is_some(),
+            );
+        }
         if pending.group.is_some() && matches!(pending.reply, methods::Reply::Action { .. }) {
+            crate::audit::command_refused(
+                self.joined
+                    .get(name)
+                    .map(|joined| joined.account.venue.as_str()),
+                &pending.method,
+                message,
+                pending.group.is_some(),
+            );
             // This proves only one leg was not dispatched. Another leg may be
             // in flight: count every leg and let the group settle as unknown.
             settle(
@@ -2651,6 +3555,7 @@ impl Session {
 
     /// On close: park private accounts for resumable sockets, release the rest.
     pub fn close(mut self) {
+        self.early_journal.flush(self.socket);
         self.pending_verifications.clear();
         let disposal = if self.moved && self.registry.planned_move(self.user()) {
             Disposal::Moving
@@ -2678,6 +3583,8 @@ impl Session {
         }
         if let Some(user) = &self.identity.user {
             self.registry.park(self.resume_id.clone(), user, parked);
+            self.registry
+                .bind_resume_proof(&self.resume_id, &self.resume_proof);
             self.registry.session_closed(&self.resume_id);
         }
     }
@@ -2724,6 +3631,18 @@ const WRITE_METHODS: [&str; 9] = [
     "setAllLeverage",
 ];
 
+fn audit_preflight(account: &Account, socket: u64, method: &str, args: &[Value], message: &str) {
+    crate::audit::pre_dispatch_refused(Some(&account.venue), method, message);
+    let mut fields = crate::audit::refused_call(method, args);
+    fields.insert("stage".into(), "preflight".into());
+    crate::audit::log(
+        &audit_who(account),
+        &format!("socket:{socket}/preflight"),
+        &fields,
+        crate::audit::result(&Err(json!({"message":message,"outcome":"notSent"}))),
+    );
+}
+
 fn audit_who(account: &Account) -> crate::audit::Who {
     crate::audit::Who {
         user: account.user.clone(),
@@ -2744,15 +3663,66 @@ fn after_load_pool<'a>(
     }
 }
 
-fn settle(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>) {
-    if let Some(audit) = &pending.audit {
-        crate::audit::log(
-            &audit.who,
-            &audit.origin,
-            &audit.fields,
-            crate::audit::result(&outcome),
-        );
+/// TS: not mayHaveTakenEffect.
+fn proven_no_effect(error: &Value) -> bool {
+    error["outcome"] == "notSent"
+        || (error["outcome"] == "rejected"
+            && !error["partial"].is_object()
+            && error["partialOrderIds"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+            && error["partialOrderCount"]
+                .as_u64()
+                .is_none_or(|kept| kept == 0))
+}
+
+fn settle(out: &Out, name: &str, mut pending: Pending, outcome: Result<Value, Value>) {
+    if let Some(watch) = pending.whole_orders.take() {
+        match &outcome {
+            Ok(ids) => watch.answered(ids),
+            Err(error) if proven_no_effect(error) => watch.had_no_effect(),
+            Err(_) => {}
+        }
     }
+    let audit = pending.audit.take().map(|mut audit| {
+        if let Err(error) = &outcome
+            && error["outcome"] == "notSent"
+        {
+            crate::audit::command_refused(
+                Some(&audit.who.venue),
+                &pending.method,
+                error["message"].as_str().unwrap_or(""),
+                pending.group.is_some(),
+            );
+        }
+        if matches!(
+            pending.reply,
+            methods::Reply::Intent { .. } | methods::Reply::Action { .. }
+        ) && let Ok(value) = &outcome
+        {
+            audit.fields.insert(
+                "result_shape".into(),
+                crate::audit::result_shape(value).into(),
+            );
+        }
+        (audit, crate::audit::result(&outcome))
+    });
+    // Logged after the reply so `replied` is when the frame reached the socket writer.
+    let replied = reply(out, name, pending, outcome);
+    if let Some((mut audit, result)) = audit {
+        if replied {
+            audit.stages.replied = Some(std::time::Instant::now());
+        }
+        if let Some(offsets) = audit.stages.offsets() {
+            audit.fields.insert("stages_us".into(), offsets);
+        }
+        crate::audit::log(&audit.who, &audit.origin, &audit.fields, result);
+    }
+}
+
+/// Sends the command's reply; `false` when a grouped leg leaves it to a later
+/// leg or the output did not take the frame.
+fn reply(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>) -> bool {
     let outcome = match &pending.group {
         None => outcome,
         Some(group) => {
@@ -2762,14 +3732,21 @@ fn settle(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>
                 group
                     .failures
                     .push(error["message"].as_str().unwrap_or("failed").to_owned());
+                if let Some(code) = crate::order_contract::unknown_cause(error) {
+                    match &group.unknown_cause {
+                        Ok(None) => group.unknown_cause = Ok(Some(code.to_owned())),
+                        Ok(Some(previous)) if previous != code => group.unknown_cause = Err(()),
+                        _ => {}
+                    }
+                }
             }
             if group.remaining > 0 {
-                return;
+                return false;
             }
             if group.failures.is_empty() {
                 Ok(Value::Null)
             } else {
-                Err(failure_detail(
+                let mut detail = failure_detail(
                     "Error",
                     &format!(
                         "{name} {} failed: {}",
@@ -2781,7 +3758,14 @@ fn settle(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>
                         group.failures.join("; ")
                     ),
                     false,
-                ))
+                );
+                if matches!(pending.reply, methods::Reply::Action { .. })
+                    && let Ok(Some(code)) = &group.unknown_cause
+                {
+                    detail["outcome"] = "unknown".into();
+                    detail["causeCode"] = code.as_str().into();
+                }
+                Err(detail)
             }
         }
     };
@@ -2804,23 +3788,23 @@ fn settle(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>
                 value
             }
         });
-        crate::order_actions::settle(out, name, &pending.request_id, *seq, kind, outcome);
-        return;
+        return crate::order_actions::settle(out, name, &pending.request_id, *seq, kind, outcome);
     }
     if let methods::Reply::Intent {
         client_order_id,
         seq,
+        protective_legs,
     } = &pending.reply
     {
-        order_frames::settle_intent(
+        return order_frames::settle_intent(
             out,
             name,
             &pending.request_id,
-            client_order_id,
+            client_order_id.as_deref(),
             *seq,
+            *protective_legs,
             outcome,
         );
-        return;
     }
     let data = match outcome {
         Ok(result) => {
@@ -2836,18 +3820,16 @@ fn settle(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>
             };
             let mut data =
                 json!({"requestId": pending.request_id, "success": true, "result": result});
-            if pending.incomplete {
-                data["completeness"] = json!({"incomplete": true});
+            if let Some(completeness) = pending.incomplete {
+                data["completeness"] = json!(completeness);
             }
             data
         }
         Err(detail) => json!({"requestId": pending.request_id, "success": false, "result": detail}),
     };
-    let _ = out.send(envelope::msg(name, "callMethod:done", data));
+    out.send(envelope::msg(name, "callMethod:done", data))
 }
 
-/// How often a client's `store.socketHealth` is re-derived, as the browser engine's sync.
-const SOCKET_HEALTH_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 /// Last-message times alone change on every frame; they go out at most this often.
 const SOCKET_HEALTH_TIMES_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -2891,7 +3873,7 @@ pub fn socket_health(summary: SocketSummary) -> Value {
 
 /// Forwards one client's account output: frames as base64 SCXF with a per-client
 /// seq (the first frame is the snapshot), notices as the existing msg ops, and
-/// `store.socketHealth`, which frames do not carry, once the snapshot is out.
+/// native store sections carried by that same SCXF stream.
 /// Where a private account's pump reports that its held snapshot may go.
 struct Hold {
     client: u64,
@@ -2924,51 +3906,82 @@ async fn release_hold(
     }
 }
 
+/// Sends each frame with the next seq. A negotiated connection's native sections
+/// go as patches against what this pump last sent it (TEAL-406); a new pump, as
+/// every re-snapshot is, starts from whole sections.
+fn publish_frames(
+    out: &Out,
+    name: &str,
+    seq: &mut u64,
+    deltas: &mut Option<SectionDeltas>,
+    frames: Vec<Arc<[u8]>>,
+) -> bool {
+    for bytes in frames {
+        *seq += 1;
+        let rewritten = deltas.as_mut().and_then(|deltas| deltas.rewrite(&bytes));
+        let bytes = rewritten.as_deref().unwrap_or(&bytes);
+        if !out.send(envelope::frame(name, *seq, *seq == 1, bytes)) {
+            return false;
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn pump(
     mut link: ClientLink,
     client: u64,
     dropped: tokio::sync::mpsc::UnboundedSender<(String, u64)>,
     handle: AccountHandle,
+    source_name: String,
     name: String,
     out: Out,
     pending: Arc<Mutex<HashMap<u32, Pending>>>,
     draining: Arc<AtomicBool>,
     mut hold: Option<Hold>,
+    mut publication: tokio::sync::watch::Receiver<Preferences>,
 ) {
     // Set while frames are withheld: when holding began.
     let mut held: Option<std::time::Instant> = None;
     let mut seq = 0u64;
-    let mut health_tick = tokio::time::interval(SOCKET_HEALTH_EVERY);
+    let mut deltas = publication.borrow().section_deltas.then(SectionDeltas::new);
+    let mut publisher = crate::publication::Publisher::new(
+        publication.borrow().interval,
+        safe_cex_native::ServerConfig::default().max_frame_bytes,
+    );
+    let mut configuration_open = true;
     let mut hold_tick = tokio::time::interval(SNAPSHOT_HOLD_CHECK);
-    let mut sent_health = (Value::Null, std::time::Instant::now());
-    let report_health = |sent: &mut (Value, std::time::Instant)| {
-        let sockets = handle.socket_health();
-        let health = socket_health(sockets.summary(now_ms()));
-        if !socket_health_due(&sent.0, &health, sent.1.elapsed()) {
-            return true;
-        }
-        // The host tracker's own view, on every state change: whether a private
-        // socket was ever seen opening and taking a frame.
-        if socket_health_due(&sent.0, &health, std::time::Duration::ZERO) {
-            Log::info(&format!(
-                "{name} socketHealth privateInitialized={} privateHealthy={} publicInitialized={} tracker public={:?} business={:?} private={:?}",
-                health["privateInitialized"],
-                health["privateHealthy"],
-                health["publicInitialized"],
-                sockets.public,
-                sockets.business,
-                sockets.private,
-            ));
-        }
-        *sent = (health.clone(), std::time::Instant::now());
-        out.send(envelope::msg(
-            &name,
-            "store",
-            json!({"socketHealth": health}),
-        ))
-    };
     loop {
+        // Service cadence after each received item, even with a permanently ready inbox.
+        // The preceding item's private sections/notices have already been sent.
+        if !draining.load(Ordering::Relaxed) {
+            let preferences = publication.borrow_and_update().clone();
+            let ready = publisher
+                .set_interval(preferences.interval)
+                .and_then(|mut frames| {
+                    frames.extend(publisher.set_tickers(preferences.tickers)?);
+                    if publisher
+                        .deadline()
+                        .is_some_and(|at| at <= tokio::time::Instant::now())
+                    {
+                        frames.extend(publisher.flush()?);
+                    }
+                    Ok(frames)
+                });
+            match ready {
+                Ok(frames) => {
+                    if !publish_frames(&out, &name, &mut seq, &mut deltas, frames) {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    Log::warn("public publication baseline unavailable; requesting snapshot");
+                    let _ = dropped.send((name.clone(), client));
+                    break;
+                }
+            }
+        }
+        let deadline = publisher.deadline();
         let item = tokio::select! {
             item = link.outgoing.recv() => match item {
                 Some(item) => item,
@@ -2980,16 +3993,18 @@ async fn pump(
                     break;
                 }
             },
+            changed = publication.changed(), if configuration_open => {
+                if changed.is_err() { configuration_open = false; }
+                continue;
+            }
+            _ = async { match deadline { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending::<()>().await } }, if !draining.load(Ordering::Relaxed) => {
+                continue;
+            }
             _ = hold_tick.tick(), if held.is_some() && hold.is_some() => {
                 release_hold(&handle, &name, &mut hold, held.expect("holding")).await;
                 continue;
             }
-            _ = health_tick.tick() => {
-                if seq > 0 && !draining.load(Ordering::Relaxed) && !report_health(&mut sent_health) {
-                    break;
-                }
-                continue;
-            }
+
         };
         match item {
             Outgoing::Frame(bytes) => {
@@ -3010,12 +4025,24 @@ async fn pump(
                 if held.is_some() {
                     continue;
                 }
-                seq += 1;
-                if !out.send(envelope::frame(&name, seq, seq == 1, &bytes)) {
-                    break;
-                }
-                if seq == 1 && !report_health(&mut sent_health) {
-                    break;
+                // Relabel native UI sections before cadence splits/coalesces public data.
+                let bytes = if source_name == name {
+                    bytes
+                } else {
+                    safe_cex_store_frames::with_account_label(&bytes, &name).into()
+                };
+                let initial = seq == 0;
+                match publisher.receive(bytes, initial) {
+                    Ok(frames) => {
+                        if !publish_frames(&out, &name, &mut seq, &mut deltas, frames) {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        Log::warn("public publication baseline invalid; requesting snapshot");
+                        let _ = dropped.send((name.clone(), client));
+                        break;
+                    }
                 }
             }
             Outgoing::Text(text) => {
@@ -3069,25 +4096,42 @@ fn notice_to_msg(
     // As the SDK bridge: a partial history read is answered with its rows and a
     // positive `completeness` marker, never as complete.
     if kind == "event" && notice["code"] == "history.incomplete" {
-        let owner = notice["fields"]["command"]
-            .as_u64()
-            .and_then(|id| u32::try_from(id).ok());
+        let owner = history_completeness::command_owner(&notice["fields"]["command"]);
         if let Some(id) = owner
             && let Some(waiting) = pending.lock().unwrap().get_mut(&id)
         {
-            waiting.incomplete = true;
+            waiting.incomplete = Some(Box::new(HistoryCompleteness::from_fields(
+                &notice["fields"],
+            )));
         }
     }
     let command = notice["command"]
         .as_u64()
         .and_then(|id| u32::try_from(id).ok());
+    // A native write identity is released immediately before that write's I/O.
+    if kind == "commandProgress"
+        && let Some(id) = command
+        && let Some(audit) = pending
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .and_then(|waiting| waiting.audit.as_mut())
+    {
+        audit
+            .stages
+            .sent
+            .get_or_insert_with(std::time::Instant::now);
+    }
     // Only completions settle a request; other notices leave it waiting.
     let settles = matches!(kind, "done" | "error");
     let waiting = command
         .filter(|_| settles)
         .and_then(|id| pending.lock().unwrap().remove(&id));
     match (kind, waiting) {
-        ("done", Some(pending)) => {
+        ("done", Some(mut pending)) => {
+            if let Some(audit) = pending.audit.as_mut() {
+                audit.stages.responded = Some(std::time::Instant::now());
+            }
             let outcome = match (
                 notice.get("result").and_then(Value::as_str),
                 notice.get("error"),
@@ -3127,6 +4171,8 @@ fn notice_to_msg(
             let _ = out.send(envelope::msg(name, "engine-event", notice.clone()));
             if notice["code"] == "order.rejected" && notice["level"] == "error" {
                 let _ = out.send(envelope::msg(name, "error", json!([notice["message"]])));
+            } else if notice["code"] == "order.partially_filled" {
+                let _ = out.send(envelope::msg(name, "warning", json!([notice["message"]])));
             }
         }
         ("deactivate", _) => {
@@ -3184,12 +4230,14 @@ pub fn unauthenticated_init_refusal(init: &InitPayload) -> Option<&'static str> 
         init.enable_spot_markets.is_some(),
         init.enable_inverse_markets.is_some(),
         init.enable_option_markets.is_some(),
+        init.okx_broker_id.is_some(),
     ];
     present
         .contains(&true)
         .then_some("Unauthenticated public Bybit init cannot include account or routing fields")
 }
 
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3197,12 +4245,20 @@ mod tests {
 
     mod apexomni_batch_bridge;
     mod apply_settings;
+    mod audit_stages;
     mod backpack_local_proof;
+    mod cosigned_coinbase;
     mod cosigned_venues;
     mod delegated_probe;
+    mod grvt_proof;
+    mod hyperliquid_local_proof;
+    mod lighter_local_proof;
     mod local_proof;
     mod paradex_local_proof;
     mod provider_handover_refusals;
+    mod publish_interval;
+    mod session_bounds;
+    mod signing_diagnostics;
     mod token_expiry;
 
     fn synthetic_candidate() -> crate::delegated::Credentials {
@@ -3278,6 +4334,8 @@ mod tests {
                 token: None,
                 resume_from: None,
                 resumable: false,
+                builder_fee_exempt: false,
+                blofin_broker_id: None,
             },
             out,
         );
@@ -3322,12 +4380,15 @@ mod tests {
         let (mut session, mut sent) = user_session(registry.clone(), "a");
         let mut verified = session.take_verified();
         session.handle(r#"{"t":"msg","d":{"op":"subscribeOHLCV","accountName":"acct","data":{"symbol":"BTCUSDT","interval":"1"}}}"#).await.unwrap();
-        assert_eq!(session.early["acct"].len(), 1);
+        assert!(session.early.is_empty());
+        let refusal: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(refusal["d"]["data"][1]["reason"], "not-admitted");
         let (release, wait) = tokio::sync::oneshot::channel();
         session.start_verification("acct".into(), async move {
             wait.await.unwrap();
             Ok(synthetic_candidate())
         });
+        session.msg(chart_subscribe("subscribeOHLCV")).await;
         for (op, data) in [
             (
                 "callMethod",
@@ -3344,6 +4405,10 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            if op == "subscribeOrderBook" {
+                assert!(sent.try_recv().is_err());
+                continue;
+            }
             let frame: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
             if op == "callMethod" {
                 assert_eq!(frame["d"]["op"], "callMethod:done");
@@ -3357,8 +4422,8 @@ mod tests {
         assert!(session.joined.is_empty());
         assert_eq!(
             session.early["acct"].len(),
-            1,
-            "pre-init topics wait for the verification outcome"
+            2,
+            "pending-init topics wait for the verification outcome"
         );
         session.handle(r#"{"t":"ping"}"#).await.unwrap();
         let pong: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
@@ -3443,6 +4508,8 @@ mod tests {
             .await
             .unwrap();
         tokio::task::yield_now().await;
+        let refusal: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(refusal["d"]["data"][1]["reason"], "not-admitted");
         assert!(
             release.send(()).is_err(),
             "dispose aborted the pending await"
@@ -3453,6 +4520,8 @@ mod tests {
             .handle(r#"{"t":"dispose","d":{"accountName":"acct"}}"#)
             .await
             .unwrap();
+        let refusal: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(refusal["d"]["data"][1]["reason"], "not-admitted");
         session.verification_completed(stale).await.unwrap();
         assert!(sent.try_recv().is_err());
         let (release, wait) = tokio::sync::oneshot::channel();
@@ -3476,6 +4545,7 @@ mod tests {
                     &registry,
                     link,
                     acct_init().fingerprint(),
+                    Some(&acct_init()),
                 );
                 let (mut session, mut sent) = user_session(registry.clone(), "u");
                 let before = account.fingerprint.clone();
@@ -3536,11 +4606,12 @@ mod tests {
     mod delegated_instance_id;
     mod delegated_venue_admission;
     mod instance_id;
+    mod offline_removal;
 
     const WEB_CHASE: &str = r#"{"symbol":"BTCUSDT","size":0.01,"side":"buy","maxAttempts":1000,"reduceOnly":false,"delay":500,"origin":"web"}"#;
     const WEB_TWAP: &str = r#"{"accountName":"acct","activeMarket":{"id":"BTCUSDT","symbol":"BTCUSDT","base":"BTC","quote":"USDT","active":true,"precision":{"amount":0.001,"price":0.1},"limits":{"amount":{"min":0.001,"max":1000},"leverage":{"min":1,"max":100}},"isPerpetual":true},"size":0.1,"duration":600,"ordersCount":10,"side":"buy","chaserDelay":500,"reduceOnly":false,"randomnessPercentage":0,"useLimitOrders":false,"useChaserOrders":false,"origin":"web"}"#;
 
-    // Legacy session fixtures use an unflagged venue; enabled Bybit has its own suite.
+    // Session lifecycle fixtures use Bybit inverse; proof-ready Bybit has its own suite.
     fn acct_init() -> InitPayload {
         InitPayload {
             account_name: "acct".into(),
@@ -3576,6 +4647,8 @@ mod tests {
             token: Some(("test-token".into(), u64::MAX)),
             resume_from: None,
             resumable: true,
+            builder_fee_exempt: false,
+            blofin_broker_id: None,
         };
         let session = Session::new(
             registry.clone(),
@@ -3598,6 +4671,8 @@ mod tests {
             token: None,
             resume_from: None,
             resumable: false,
+            builder_fee_exempt: false,
+            blofin_broker_id: None,
         };
         let public = Session::new(registry.clone(), Arc::new(Metrics::default()), public, out);
         assert_eq!(
@@ -3614,9 +4689,294 @@ mod tests {
             token: Some(("t".into(), u64::MAX)),
             resume_from: None,
             resumable: true,
+            builder_fee_exempt: false,
+            blofin_broker_id: None,
         };
         let session = Session::new(registry, Arc::new(Metrics::default()), identity, out);
         (session, sent)
+    }
+
+    #[tokio::test]
+    async fn only_a_flowstack_socket_loses_its_own_broker_and_builder_choice() {
+        let registry = crate::accounts::tests::registry();
+        let chosen = |venue: &str| InitPayload {
+            exchange_name: venue.into(),
+            hyperliquid_builder: Some(envelope::HyperliquidBuilder {
+                address: format!("0x{}", "1".repeat(40)),
+                fee_tenths_bps: 50.0,
+            }),
+            okx_broker_id: Some("SyntheticSub1".into()),
+            ..acct_init()
+        };
+        let (flowstack, _sent) = user_session(registry.clone(), "fs:app:u");
+        let (tealstreet, _sent) = user_session(registry.clone(), "u");
+        for (venue, field) in [("hyperliquid", "hyperliquidBuilder"), ("okx", "extra")] {
+            let options = |session: &Session| {
+                let init = session.permitted_settings(chosen(venue));
+                crate::accounts::engine_options(&init, false)
+            };
+            let kept = options(&flowstack);
+            assert!(kept.get(field).is_none(), "{venue}");
+            assert_eq!(kept["brokerAttribution"], true);
+            assert!(options(&tealstreet).get(field).is_some(), "{venue}");
+        }
+    }
+
+    /// The first refusal reason and whether a handover key was offered.
+    fn delegated_answer(sent: &mut crate::out::Receiver) -> (Option<String>, bool) {
+        let (mut reason, mut offered) = (None, false);
+        while let Ok(frame) = sent.try_recv() {
+            let frame: Value = serde_json::from_str(&frame).unwrap();
+            offered |= frame["d"]["op"] == "delegated-key";
+            if frame["d"]["op"] == "error" {
+                reason = reason.or(frame["d"]["data"][1]["reason"].as_str().map(str::to_owned));
+            }
+        }
+        (reason, offered)
+    }
+
+    #[tokio::test]
+    async fn a_flowstack_user_is_refused_every_delegated_request() {
+        let registry = crate::accounts::tests::registry();
+        let key_req = r#"{"t":"msg","d":{"op":"delegated-key-req","accountName":"acct","data":{"exchangeName":"hyperliquid"}}}"#;
+        let init = |extra: Value| {
+            let mut data = json!({"accountName": "acct", "exchangeName": "hyperliquid", "key": "k",
+                "signingMode": "delegated"});
+            data.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            json!({"t": "init", "d": data}).to_string()
+        };
+        let requests = [
+            key_req.to_owned(),
+            init(json!({})),
+            init(json!({"claimDelegated": true})),
+            init(json!({"resume": true, "resumeProof": "p"})),
+        ];
+        let not_offered = Some("delegated_not_offered".to_owned());
+        let (mut flowstack, mut sent) = user_session(registry.clone(), "fs:app:u");
+        for request in &requests {
+            flowstack.handle(request).await.unwrap();
+            let answer = delegated_answer(&mut sent);
+            assert_eq!(answer, (not_offered.clone(), false), "{request}");
+        }
+        assert_eq!(registry.account_count(), 0);
+        // Tealstreet's users are offered the handover key as before.
+        let (mut tealstreet, mut sent) = user_session(registry.clone(), "u");
+        tealstreet.handle(key_req).await.unwrap();
+        assert_eq!(delegated_answer(&mut sent), (None, true));
+        for request in &requests[1..] {
+            tealstreet.handle(request).await.unwrap();
+            assert_ne!(delegated_answer(&mut sent).0, not_offered, "{request}");
+        }
+        flowstack.close();
+        tealstreet.close();
+    }
+
+    fn hyperliquid_init() -> InitPayload {
+        InitPayload {
+            exchange_name: "hyperliquid".into(),
+            key: format!("0x{}", "1".repeat(40)),
+            hyperliquid_signer_address: Some(format!("0x{}", "2".repeat(40))),
+            ..acct_init()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_flowstack_user_opens_hyperliquid_accounts_only() {
+        let refused = Some("exchange_not_offered".to_owned());
+        // With the possession proof on, a private refusal must come before it starts.
+        let mut registry = Registry::new(
+            crate::threads::EngineThreads::start(1).unwrap(),
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_secs(60),
+        );
+        crate::accounts::testing::set_join_admission(&mut registry, true);
+        let registry = Arc::new(registry);
+        let (mut flowstack, mut sent) = user_session(registry.clone(), "fs:app:u");
+        let (mut tealstreet, mut teal_sent) = user_session(registry.clone(), "u");
+        let public = |init: InitPayload| InitPayload {
+            public_only: Some(true),
+            ..init
+        };
+        for init in [
+            acct_init(),
+            public(acct_init()),
+            InitPayload {
+                resume: Some(true),
+                ..acct_init()
+            },
+            InitPayload {
+                signing_mode: Some("delegated".into()),
+                ..acct_init()
+            },
+        ] {
+            flowstack.init(init).await.unwrap();
+            assert_eq!(delegated_answer(&mut sent).0, refused);
+            assert!(flowstack.pending_verifications.is_empty(), "no proof began");
+        }
+        assert_eq!(registry.account_count(), 0);
+        flowstack.init(public(hyperliquid_init())).await.unwrap();
+        assert_eq!(delegated_answer(&mut sent).0, None);
+        assert_eq!(registry.account_count(), 1);
+        // Moving that account to another exchange is refused, and leaves it running.
+        let settings = json!({"accountName": "acct", "exchangeName": "bybit", "publicOnly": true});
+        flowstack
+            .apply_settings("acct", json!({"requestId": 1, "settings": settings}))
+            .await;
+        let mut answered = false;
+        while let Ok(frame) = sent.try_recv() {
+            answered |= format!("{frame:?}").contains("This app supports Hyperliquid only");
+        }
+        assert!(answered);
+        assert_eq!(flowstack.joined["acct"].account.venue, "hyperliquid");
+        // Tealstreet's users open any exchange, as before.
+        tealstreet.init(public(acct_init())).await.unwrap();
+        assert_ne!(delegated_answer(&mut teal_sent).0, refused);
+        assert_eq!(registry.account_count(), 2);
+        flowstack.close();
+        tealstreet.close();
+    }
+
+    #[tokio::test]
+    async fn a_flowstack_user_still_opens_a_cosigned_account() {
+        let registry = crate::accounts::tests::registry();
+        let (mut session, mut sent) = user_session(registry.clone(), "fs:app:u");
+        for mode in [None, Some("cosigned".to_owned())] {
+            session
+                .init(InitPayload {
+                    signing_mode: mode,
+                    ..hyperliquid_init()
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(delegated_answer(&mut sent).0, None);
+        assert_eq!(registry.account_count(), 1);
+        assert!(session.joined["acct"].account.delegated().is_none());
+        session.close();
+    }
+
+    #[tokio::test]
+    async fn the_registry_itself_installs_no_flowstack_key() {
+        let registry = crate::accounts::tests::registry();
+        let pair = || crate::delegated::DelegatedPair::new("k".into(), "s".into(), None);
+        let init = InitPayload {
+            signing_mode: Some("delegated".into()),
+            exchange_name: "bybit".into(),
+            ..acct_init()
+        };
+        let open = |user: &'static str| {
+            registry.obtain_delegated(user, &init, 1, None, Arc::new(|_| true), pair())
+        };
+        assert_eq!(
+            open("fs:app:u").await.err().as_deref(),
+            Some(envelope::DELEGATED_NOT_OFFERED)
+        );
+        assert_ne!(
+            open("u").await.err().as_deref(),
+            Some(envelope::DELEGATED_NOT_OFFERED)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_flowstack_init_over_the_cap_gets_the_typed_refusal() {
+        let mut registry = Registry::new(
+            crate::threads::EngineThreads::start(1).unwrap(),
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_secs(60),
+        )
+        .with_flowstack_limits(crate::config::FlowstackLimits {
+            per_box: 1,
+            per_app: 1,
+            per_user: 1,
+            ..Default::default()
+        });
+        crate::accounts::testing::set_join_admission(&mut registry, false);
+        let registry = Arc::new(registry);
+        let public = |name: &str| InitPayload {
+            account_name: name.into(),
+            public_only: Some(true),
+            ..hyperliquid_init()
+        };
+        let (mut session, mut sent) = user_session(registry.clone(), "fs:app:u");
+        session.init(public("one")).await.unwrap();
+        while sent.try_recv().is_ok() {}
+        session.init(public("two")).await.unwrap();
+        let mut refused = false;
+        while let Ok(frame) = sent.try_recv() {
+            refused |= format!("{frame:?}").contains("flowstack-user-limit");
+        }
+        assert!(refused);
+        assert_eq!(registry.account_count(), 1);
+        session.close();
+    }
+
+    #[tokio::test]
+    async fn an_exempt_proxy_token_marks_only_its_own_session_while_it_lives() {
+        let registry = crate::accounts::tests::registry();
+        let session = |user: Option<&str>, exempt: bool| {
+            let (out, _, _) = Out::channel(8);
+            let identity = Identity {
+                user: user.map(str::to_owned),
+                chat_handle: None,
+                token: user.map(|_| ("t".into(), u64::MAX)),
+                resume_from: None,
+                resumable: false,
+                builder_fee_exempt: exempt,
+                blofin_broker_id: None,
+            };
+            Session::new(
+                registry.clone(),
+                Arc::new(Metrics::default()),
+                identity,
+                out,
+            )
+        };
+        let exempt = session(Some("u"), true);
+        let plain = session(Some("u"), false);
+        let public = session(None, true);
+        assert!(registry.builder_fee_exempt(exempt.socket));
+        assert!(!registry.builder_fee_exempt(plain.socket));
+        assert!(!registry.builder_fee_exempt(public.socket));
+        let socket = exempt.socket;
+        drop(exempt);
+        assert!(!registry.builder_fee_exempt(socket));
+    }
+
+    #[tokio::test]
+    async fn a_proxy_token_broker_id_marks_only_its_own_authenticated_session_while_it_lives() {
+        let registry = crate::accounts::tests::registry();
+        let session = |user: Option<&str>, broker: Option<&str>| {
+            let (out, _, _) = Out::channel(8);
+            let identity = Identity {
+                user: user.map(str::to_owned),
+                chat_handle: None,
+                token: user.map(|_| ("t".into(), u64::MAX)),
+                resume_from: None,
+                resumable: false,
+                builder_fee_exempt: false,
+                blofin_broker_id: broker.map(str::to_owned),
+            };
+            Session::new(
+                registry.clone(),
+                Arc::new(Metrics::default()),
+                identity,
+                out,
+            )
+        };
+        let routed = session(Some("u"), Some("SyntheticAffil02"));
+        let plain = session(Some("u"), None);
+        let public = session(None, Some("SyntheticAffil02"));
+        assert_eq!(
+            registry.blofin_broker_id(routed.socket).as_deref(),
+            Some("SyntheticAffil02")
+        );
+        assert_eq!(registry.blofin_broker_id(plain.socket), None);
+        assert_eq!(registry.blofin_broker_id(public.socket), None);
+        let socket = routed.socket;
+        drop(routed);
+        assert_eq!(registry.blofin_broker_id(socket), None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3631,11 +4991,7 @@ mod tests {
                 session.init(first.clone()).await.unwrap();
                 assert!(Arc::ptr_eq(&session.joined["acct"].account, &account_a));
                 while sent.try_recv().is_ok() {}
-                let old_update = envelope::msg(
-                    "acct",
-                    "store",
-                    json!({"balance":{"info":{"syntheticOwner":"A"}}}),
-                );
+                let old_update = envelope::msg("acct", "log", json!({"syntheticOwner":"A"}));
                 account_a.notify(old_update.clone());
                 assert_eq!(
                     sent.try_recv().unwrap(),
@@ -3664,11 +5020,7 @@ mod tests {
                     !old_callback(old_update.clone()),
                     "late A callback cannot adopt B's generation"
                 );
-                let new_update = envelope::msg(
-                    "acct",
-                    "store",
-                    json!({"balance":{"info":{"syntheticOwner":"B"}}}),
-                );
+                let new_update = envelope::msg("acct", "log", json!({"syntheticOwner":"B"}));
                 account_b.notify(new_update.clone());
                 let mut queued = Vec::new();
                 while let Ok(text) = sent.try_recv() {
@@ -3688,7 +5040,7 @@ mod tests {
         tokio::task::LocalSet::new().run_until(async {
             let registry = crate::accounts::tests::registry();
             let first = acct_init();
-            let (account_a, inbox) = crate::accounts::testing::account_on(
+            let (mut account_a, inbox) = crate::accounts::testing::account_on(
                 crate::accounts::testing::HeldLoad {
                     placed: Arc::default(), load_after_ms: None, ticker: false,
                 },
@@ -3697,6 +5049,7 @@ mod tests {
                 first.fingerprint(), Arc::default(),
             );
             drop(inbox);
+            crate::accounts::testing::bind_identity(&mut account_a, &first);
             crate::accounts::testing::register(&registry, &account_a);
             let (mut session, mut sent) = user_session(registry.clone(), "u");
             session.init(first.clone()).await.unwrap();
@@ -3982,7 +5335,7 @@ mod tests {
             ..acct_init()
         };
         let account_a = if held_load {
-            let (account, inbox) = crate::accounts::testing::account_on(
+            let (mut account, inbox) = crate::accounts::testing::account_on(
                 crate::accounts::testing::HeldLoad {
                     placed: Arc::default(),
                     load_after_ms: None,
@@ -3997,6 +5350,7 @@ mod tests {
                 Arc::default(),
             );
             drop(inbox);
+            crate::accounts::testing::bind_identity(&mut account, &first);
             crate::accounts::tests::register(&registry, &account);
             account
         } else {
@@ -4012,6 +5366,7 @@ mod tests {
             session.take_dropped()
         };
         session.init(first.clone()).await.unwrap();
+        assert!(Arc::ptr_eq(&session.joined["acct"].account, &account_a));
         let client_a = session.joined["acct"].client.id;
         if held_load {
             let mut hold = Some(Hold {
@@ -4137,8 +5492,12 @@ mod tests {
     ) -> (Arc<Account>, Session, crate::out::Receiver) {
         let init = acct_init();
         let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
-        let account =
-            crate::accounts::tests::held_account_counted(registry, link, init.fingerprint());
+        let account = crate::accounts::tests::held_account_counted(
+            registry,
+            link,
+            init.fingerprint(),
+            Some(&init),
+        );
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let (mut session, sent) = user_session(registry.clone(), "u");
         assert!(session.init(init).await.is_ok());
@@ -4159,8 +5518,8 @@ mod tests {
                 let mut chase = Value::Null;
                 while let Ok(frame) = sent.try_recv() {
                     let frame: Value = serde_json::from_str(&frame).unwrap();
-                    if frame["d"]["op"] == "store"
-                        && let Some(row) = frame["d"]["data"]["activeChasers"].get(0)
+                    if let Some(rows) = crate::accounts::testing::native_frame_data(&frame)
+                        && let Some(row) = rows["activeChasers"].get(0)
                     {
                         chase = row["id"].clone();
                     }
@@ -4195,6 +5554,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn registry_disposal_reasons_reach_account_stopped_frames() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for (disposal, reason) in [
+                    (Disposal::NoBrowser, "resume-expired"),
+                    (Disposal::PageDisposed, "removed"),
+                    (Disposal::Orphaned, "removed"),
+                    (Disposal::ModeReleased, "removed"),
+                    (Disposal::SettingsChanged, "replaced"),
+                    (Disposal::PublicData, "replaced"),
+                    (Disposal::Replaced, "replaced"),
+                    (Disposal::SignerFailures, "crashed"),
+                    (Disposal::SocketClosed, "unknown"),
+                    (Disposal::JoinFailed, "unknown"),
+                    (Disposal::NoClient48h, "unknown"),
+                    (Disposal::ProxyTokenExpired, "unknown"),
+                    (Disposal::Moving, "unknown"),
+                ] {
+                    let registry = crate::accounts::tests::registry();
+                    let account =
+                        crate::accounts::testing::trading_account(&registry, "u", &acct_init());
+                    registry.dispose(&account, disposal);
+                    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                        while account.handle.join(99_997, true).await.is_ok() {
+                            account.handle.leave(99_997);
+                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                        }
+                    })
+                    .await
+                    .expect("the disposed actor ended");
+                    let (mut late, mut frames) = user_session(registry, "u");
+                    late.join(
+                        account,
+                        late.out.clone(),
+                        envelope::AccountSigningMode::Cosigned,
+                        Preferences::default(),
+                    )
+                    .await;
+                    let frame: Value = serde_json::from_str(&frames.recv().await.unwrap()).unwrap();
+                    assert_eq!(frame["t"], "msg");
+                    assert_eq!(frame["d"]["op"], "error");
+                    assert_eq!(frame["d"]["accountName"], "acct");
+                    assert_eq!(
+                        frame["d"]["data"],
+                        json!(["account stopped", {"reason":reason}]),
+                        "{disposal:?}: {frame}"
+                    );
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn absent_stop_cause_is_unknown_and_other_errors_stay_unchanged() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let account =
+                    crate::accounts::testing::trading_account(&registry, "u", &acct_init());
+                assert_eq!(account.handle.disposal_cause(), None);
+                let (session, mut frames) = user_session(registry.clone(), "u");
+                registry.start_user_drain("u", crate::user_drain::DEFAULT_CAP_MS);
+                session.account_stop_error(&account, "account stopped", &session.out);
+                let frame: Value = serde_json::from_str(&frames.recv().await.unwrap()).unwrap();
+                assert_eq!(
+                    frame["d"]["data"],
+                    json!(["account stopped", {"reason":"unknown"}])
+                );
+                session.account_stop_error(&account, "another error", &session.out);
+                let frame: Value = serde_json::from_str(&frames.recv().await.unwrap()).unwrap();
+                assert_eq!(frame["d"]["data"], json!(["another error"]));
+                account.handle.dispose();
+            })
+            .await;
+    }
+
+    #[tokio::test]
     async fn review_3086_crash_before_drain_close_is_not_a_planned_move() {
         tokio::task::LocalSet::new().run_until(async {
             for mode in ["user", "box"] {
@@ -4221,17 +5657,17 @@ mod tests {
                 let (mut late, mut frames) = user_session(registry, "u");
                 // Keep this stopped-actor fixture's original non-DELEGATED admission.
                 late.join(
-                    account, late.out.clone(), envelope::AccountSigningMode::Cosigned,
+                    account, late.out.clone(), envelope::AccountSigningMode::Cosigned, Preferences::default(),
                 ).await;
                 let frame: Value = serde_json::from_str(&frames.recv().await.unwrap()).unwrap();
-                assert_eq!(frame["d"]["data"], json!(["account stopped"]),
+                assert_eq!(frame["d"]["data"], json!(["account stopped", {"reason":"unknown"}]),
                     "{mode}: closing a draining session must not relabel an earlier actor crash: {frame}");
             }
         }).await;
     }
 
     #[tokio::test]
-    async fn planned_move_stop_errors_carry_the_reason_but_real_actor_stops_do_not() {
+    async fn planned_move_stop_errors_keep_the_moving_reason() {
         tokio::task::LocalSet::new()
             .run_until(async {
                 for mode in ["user", "box", "crash", "crash_during_drain"] {
@@ -4269,6 +5705,7 @@ mod tests {
                         account,
                         late.out.clone(),
                         envelope::AccountSigningMode::Cosigned,
+                        Preferences::default(),
                     )
                     .await;
                     let frame: Value = serde_json::from_str(&frames.recv().await.unwrap()).unwrap();
@@ -4279,7 +5716,7 @@ mod tests {
                     } else {
                         assert_eq!(
                             frame["d"]["data"],
-                            json!(["account stopped"]),
+                            json!(["account stopped", {"reason":"unknown"}]),
                             "{mode}: {frame}"
                         );
                     }
@@ -4297,6 +5734,41 @@ mod tests {
         assert_eq!(idle.drain_close(), Some(Close::Moved));
         assert_eq!(Close::Moved.code(), 4100);
         assert_eq!(Close::Moved.reason(), "draining: reconnect");
+    }
+
+    /// A second tab's init takes signing; the first tab only holds the account.
+    /// A chase's end reaches both, not only the signing tab.
+    #[tokio::test(start_paused = true)]
+    async fn a_chase_end_reaches_a_tab_that_does_not_sign() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let (account, _first, mut first_sent) = chasing_session(&registry).await;
+                let (mut second, mut second_sent) = user_session(registry.clone(), "u");
+                assert!(second.init(acct_init()).await.is_ok());
+                let signer = crate::accounts::tests::signing(&account);
+                assert_eq!(signer, Some(second.socket), "the newest init signs");
+                let mut ended = registry.watch_algos_ended();
+                while first_sent.try_recv().is_ok() {}
+                while second_sent.try_recv().is_ok() {}
+                algo_op(&account, "chaser:terminateAll", "{}");
+                tokio::time::timeout(std::time::Duration::from_secs(60), ended.changed())
+                    .await
+                    .expect("the chase ends")
+                    .unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                let ends = |sent: &mut crate::out::Receiver| {
+                    let mut count = 0;
+                    while let Ok(frame) = sent.try_recv() {
+                        let frame: Value = serde_json::from_str(&frame).unwrap();
+                        count += usize::from(frame["d"]["op"] == "chaser:complete");
+                    }
+                    count
+                };
+                assert_eq!(ends(&mut second_sent), 1, "the signing tab");
+                assert_eq!(ends(&mut first_sent), 1, "the tab that does not sign");
+            })
+            .await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -4414,6 +5886,8 @@ mod tests {
             token: Some(("t".into(), u64::MAX)),
             resume_from: None,
             resumable: false,
+            builder_fee_exempt: false,
+            blofin_broker_id: None,
         };
         Session::new(registry, Arc::new(Metrics::default()), identity, out)
     }
@@ -4437,11 +5911,13 @@ mod tests {
                     let account = crate::accounts::tests::held_account_running_algos(
                         link,
                         init.fingerprint(),
+                        Some(&init),
                     );
                     crate::accounts::tests::register(&registry, &account);
                     settle().await;
                     let (mut session, _sent) = sign_silent_session(registry);
                     if early {
+                        session.start_verification("acct".into(), std::future::pending());
                         session.msg(chart_subscribe("subscribeOHLCV")).await;
                         assert!(!session.joined.contains_key("acct"));
                         assert_eq!(session.early["acct"].len(), 1);
@@ -4481,8 +5957,11 @@ mod tests {
                     ..InitPayload::default()
                 };
                 let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
-                let account =
-                    crate::accounts::tests::held_account_running_algos(link, init.fingerprint());
+                let account = crate::accounts::tests::held_account_running_algos(
+                    link,
+                    init.fingerprint(),
+                    Some(&init),
+                );
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
                 let (mut session, _sent) = sign_silent_session(registry);
@@ -4523,8 +6002,11 @@ mod tests {
                     ..InitPayload::default()
                 };
                 let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
-                let account =
-                    crate::accounts::tests::held_account_running_algos(link, init.fingerprint());
+                let account = crate::accounts::tests::held_account_running_algos(
+                    link,
+                    init.fingerprint(),
+                    Some(&init),
+                );
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
                 let (mut session, _sent) = sign_silent_session(registry.clone());
@@ -4541,7 +6023,7 @@ mod tests {
                 let recorded = |key: &str| {
                     !registry.allow_repair(
                         &account.user,
-                        &account.name,
+                        account.registry_name(),
                         key,
                         std::time::Instant::now(),
                     )
@@ -4554,7 +6036,7 @@ mod tests {
                 session.msg(candle("subscribeOHLCV", true)).await;
                 assert!(recorded(&key), "the reset of a held topic was repaired");
                 let later = std::time::Instant::now() + crate::accounts::REPAIR_EVERY;
-                assert!(registry.allow_repair(&account.user, &account.name, &key, later));
+                assert!(registry.allow_repair(&account.user, account.registry_name(), &key, later));
                 assert!(
                     registry.allow_repair(&account.user, "other", &key, std::time::Instant::now()),
                     "another account's same topic has its own window"
@@ -4566,10 +6048,11 @@ mod tests {
     #[tokio::test]
     async fn an_early_subscribe_whose_account_never_joins_is_dropped_not_kept() {
         let mut session = early_session(crate::accounts::tests::registry());
+        session.start_verification("acct".into(), std::future::pending());
         session.msg(chart_subscribe("subscribeOHLCV")).await;
         session.msg(chart_subscribe("unsubscribeOHLCV")).await;
         assert_eq!(session.early["acct"].len(), 2);
-        session.drop_early("acct", "init refused");
+        session.drop_early("acct");
         assert!(!session.early.contains_key("acct"));
         for _ in 0..(EARLY_TOPICS + 5) {
             session.msg(chart_subscribe("subscribeOHLCV")).await;
@@ -4607,17 +6090,36 @@ mod tests {
                 let account = crate::accounts::tests::held_account_running_algos(
                     link.clone(),
                     init.fingerprint(),
+                    Some(&init),
                 );
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
-                // Delivered and answered by a later frame: nothing to replay.
+                // Socket 7 as `http.rs` serves it: a numbered queue, proved by its Pongs.
+                let (tab, mut tab_sent, _) = Out::channel(64);
+                crate::accounts::tests::hold_live(&account, 7, tab.outbox());
+                account
+                    .algos
+                    .as_ref()
+                    .unwrap()
+                    .send(crate::algos::AlgoInput::Joined {
+                        socket: 7,
+                        device: None,
+                        replaces: None,
+                        outbox: tab.outbox(),
+                        delivery: tab.delivery(),
+                    })
+                    .unwrap();
+                let pong = |delivery: &crate::out::Delivery| delivery.ponged(&delivery.ping());
+                // Delivered and answered by a Pong to a later Ping: nothing to replay.
                 refuse(&account);
                 settle().await;
-                link.heard(7);
+                while tab_sent.try_recv().is_ok() {}
+                pong(&tab.delivery());
                 // Into a dead socket that still looks live, then parked: both unheard.
                 refuse(&account);
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 refuse(&account);
                 settle().await;
 
@@ -4628,10 +6130,13 @@ mod tests {
                     token: Some(("t".into(), u64::MAX)),
                     resume_from: Some("r1".into()),
                     resumable: true,
+                    builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 };
                 let mut session =
                     Session::new(registry, Arc::new(Metrics::default()), identity, out);
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 settle().await;
                 let mut errors = Vec::new();
                 let mut resumed = false;
@@ -4657,14 +6162,45 @@ mod tests {
                     "shown even with the reconnect still settling: {errors:?}"
                 );
 
-                // Once a frame shows this socket got them, a re-join has nothing to say.
-                session.heard();
+                // Once a Pong shows this socket got them, a same-socket re-join has nothing
+                // to say. Socket 7 left with no instanceId, so another bare socket still
+                // gets a duplicate: bare clients cannot be told apart.
+                pong(&session.out.delivery());
+                let other = Arc::new(Mutex::new(Vec::<String>::new()));
+                let record = other.clone();
+                account
+                    .algos
+                    .as_ref()
+                    .unwrap()
+                    .send(crate::algos::AlgoInput::Joined {
+                        socket: 99,
+                        device: None,
+                        replaces: None,
+                        outbox: Arc::new(move |frame| {
+                            record.lock().unwrap().push(frame);
+                            true
+                        }),
+                        delivery: Default::default(),
+                    })
+                    .unwrap();
+                settle().await;
+                assert_eq!(
+                    other.lock().unwrap().len(),
+                    2,
+                    "the two kept errors, again: {other:?}"
+                );
                 let joined = || {
                     account
                         .algos
                         .as_ref()
                         .unwrap()
-                        .send(crate::algos::AlgoInput::Joined)
+                        .send(crate::algos::AlgoInput::Joined {
+                            socket: session.socket,
+                            device: None,
+                            replaces: None,
+                            outbox: session.out.outbox(),
+                            delivery: session.out.delivery(),
+                        })
                         .unwrap();
                 };
                 joined();
@@ -4675,8 +6211,8 @@ mod tests {
                 // An error answered on this socket stays answered on a same-socket re-join.
                 refuse(&account);
                 settle().await;
-                session.heard();
                 while sent.try_recv().is_ok() {}
+                pong(&session.out.delivery());
                 joined();
                 settle().await;
                 while let Ok(frame) = sent.try_recv() {
@@ -4703,11 +6239,12 @@ mod tests {
                 let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
                 let account = crate::accounts::tests::held_account_running_algos(
                     link,
-                    init.fingerprint(),
+                    init.fingerprint(), Some(&init),
                 );
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 let (out, mut sent, _) = Out::channel(64);
                 let identity = Identity {
                     user: Some("u".into()),
@@ -4715,10 +6252,13 @@ mod tests {
                     token: Some(("t".into(), u64::MAX)),
                     resume_from: Some("r1".into()),
                     resumable: true,
+                    builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 };
                 let mut session =
                     Session::new(registry.clone(), Arc::new(Metrics::default()), identity, out);
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 settle().await;
                 session.handle(r#"{"t":"ping"}"#).await.ok();
                 settle().await;
@@ -4770,6 +6310,8 @@ mod tests {
             token: Some(("t".into(), u64::MAX)),
             resume_from: None,
             resumable: true,
+            builder_fee_exempt: false,
+            blofin_broker_id: None,
         };
         let mut session = Session::new(registry, Arc::new(Metrics::default()), identity, out);
         session
@@ -4783,7 +6325,7 @@ mod tests {
         assert!(
             frames
                 .iter()
-                .any(|f| f.contains("chaser:start was not run") && f.contains("acct")),
+                .any(|f| f.contains("Starting the chase wasn’t possible") && f.contains("acct")),
             "{frames:?}"
         );
     }
@@ -4801,8 +6343,11 @@ mod tests {
                     ..InitPayload::default()
                 };
                 let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
-                let account =
-                    crate::accounts::tests::held_account_running_algos(link, init.fingerprint());
+                let account = crate::accounts::tests::held_account_running_algos(
+                    link,
+                    init.fingerprint(),
+                    Some(&init),
+                );
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
                 let (mut session, _sent) = sign_silent_session(registry);
@@ -4827,6 +6372,8 @@ mod tests {
             token: Some(("t".into(), u64::MAX)),
             resume_from: Some("r1".into()),
             resumable: true,
+            builder_fee_exempt: false,
+            blofin_broker_id: None,
         };
         let session = Session::new(registry, Arc::new(Metrics::default()), identity, out);
         (session, sent)
@@ -4847,8 +6394,10 @@ mod tests {
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 let (mut session, mut sent) = sign_silent_session(registry);
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 settle().await;
                 while sent.try_recv().is_ok() {}
 
@@ -4891,8 +6440,10 @@ mod tests {
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 let (mut session, mut sent) = sign_silent_session(registry);
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 settle().await;
                 while sent.try_recv().is_ok() {}
                 session.handle(NUKE_CALL).await.ok();
@@ -4931,6 +6482,7 @@ mod tests {
                 let account = crate::accounts::tests::held_account_running_algos(
                     link.clone(),
                     init.fingerprint(),
+                    Some(&init),
                 );
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
@@ -4949,6 +6501,7 @@ mod tests {
                 refuse();
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 let frames = Arc::new(Mutex::new(Vec::<String>::new()));
                 let record = frames.clone();
                 let outbox: Outbox = Arc::new(move |frame| {
@@ -4969,7 +6522,15 @@ mod tests {
                         .count()
                 };
                 assert_eq!(errors(), 1, "the new error went straight to the new socket");
-                algos.send(crate::algos::AlgoInput::Joined).unwrap();
+                algos
+                    .send(crate::algos::AlgoInput::Joined {
+                        socket: 8,
+                        device: None,
+                        replaces: None,
+                        outbox: outbox.clone(),
+                        delivery: Default::default(),
+                    })
+                    .unwrap();
                 settle().await;
                 assert_eq!(
                     errors(),
@@ -4998,6 +6559,7 @@ mod tests {
                 let account = crate::accounts::tests::held_account_running_algos(
                     link.clone(),
                     init.fingerprint(),
+                    Some(&init),
                 );
                 crate::accounts::tests::register(&registry, &account);
                 let second = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -5040,6 +6602,7 @@ mod tests {
                 );
                 // Its drop is seen: signing hands over, which attaches and marks it heard.
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 assert_eq!(crate::accounts::tests::signing(&account), Some(3));
                 // Raised with the tab parked: only the second device can be told now.
                 refuse();
@@ -5054,10 +6617,13 @@ mod tests {
                     token: Some(("t".into(), u64::MAX)),
                     resume_from: Some("r1".into()),
                     resumable: true,
+                    builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 };
                 let mut session =
                     Session::new(registry, Arc::new(Metrics::default()), identity, out);
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 settle().await;
                 let mut replayed = 0;
                 while let Ok(frame) = sent.try_recv() {
@@ -5091,6 +6657,7 @@ mod tests {
                 let account = crate::accounts::tests::held_account_running_algos(
                     link.clone(),
                     init.fingerprint(),
+                    Some(&init),
                 );
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
@@ -5108,12 +6675,15 @@ mod tests {
                     .unwrap();
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 let resume = |from: &str| Identity {
                     user: Some("u".into()),
                     chat_handle: None,
                     token: Some(("t".into(), u64::MAX)),
                     resume_from: Some(from.into()),
                     resumable: true,
+                    builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 };
                 let errors = |sent: &mut crate::out::Receiver| {
                     let mut count = 0;
@@ -5130,14 +6700,16 @@ mod tests {
                     out,
                 );
                 first.open().await;
+                first.present_resume_proof("proof-r1").await;
                 settle().await;
                 assert_eq!(errors(&mut sent), 1, "replayed to the first resume");
-                let dead = first.resume_id.clone();
+                let (dead, dead_proof) = (first.resume_id.clone(), first.resume_proof.clone());
                 first.close();
                 let (out, mut sent, _) = Out::channel(64);
                 let mut second =
                     Session::new(registry, Arc::new(Metrics::default()), resume(&dead), out);
                 second.open().await;
+                second.present_resume_proof(&dead_proof).await;
                 settle().await;
                 assert_eq!(errors(&mut sent), 1, "no frame came back: replayed again");
             })
@@ -5159,7 +6731,7 @@ mod tests {
                 };
                 let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
                 let (account, _algos) =
-                    crate::accounts::tests::held_account_with(Some(link), init.fingerprint());
+                    crate::accounts::tests::held_account_for_init(Some(link), &init);
                 crate::accounts::tests::register(&registry, &account);
                 (registry.keep_notice(&account, "r1"))("Chase on BTCUSDT stopped".into());
                 let wire = format!(
@@ -5174,6 +6746,8 @@ mod tests {
                         token: Some(("t".into(), u64::MAX)),
                         resume_from: from.map(str::to_owned),
                         resumable: from.is_some(),
+                        builder_fee_exempt: false,
+                        blofin_broker_id: None,
                     };
                     let mut session = Session::new(
                         registry.clone(),
@@ -5217,24 +6791,35 @@ mod tests {
                 };
                 let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
                 let (account, _algos) =
-                    crate::accounts::tests::held_account_with(Some(link), init.fingerprint());
+                    crate::accounts::tests::held_account_for_init(Some(link), &init);
                 crate::accounts::tests::register(&registry, &account);
-                let end = r#"{"t":"msg","d":{"op":"chaser:complete","data":{"id":"c1","filled":0.001,"replayed":true}}}"#;
+                let end = envelope::msg(
+                    "acct",
+                    "chaser:complete",
+                    json!({"id":"c1","filled":0.001,"replayed":true}),
+                );
                 (registry.keep_notice(&account, "r1"))(crate::algos::Kept {
                     notices: Vec::new(),
-                    ends: vec![end.to_owned()],
+                    ends: vec![end.clone()],
                 });
                 let (out, mut sent, _) = Out::channel(64);
                 let identity = Identity {
                     user: Some("u".into()),
-            chat_handle: None,
+                    chat_handle: None,
                     token: Some(("t".into(), u64::MAX)),
                     resume_from: Some("r1".into()),
                     resumable: true,
+                    builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 };
-                let mut session =
-                    Session::new(registry.clone(), Arc::new(Metrics::default()), identity, out);
+                let mut session = Session::new(
+                    registry.clone(),
+                    Arc::new(Metrics::default()),
+                    identity,
+                    out,
+                );
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 let wire = format!(
                     r#"{{"t":"init","d":{}}}"#,
                     serde_json::to_string(&init).unwrap()
@@ -5244,7 +6829,11 @@ mod tests {
                 while let Ok(frame) = sent.try_recv() {
                     frames.push(frame);
                 }
-                assert_eq!(frames.iter().filter(|frame| *frame == end).count(), 1, "{frames:?}");
+                assert_eq!(
+                    frames.iter().filter(|frame| *frame == &end).count(),
+                    1,
+                    "{frames:?}"
+                );
                 assert!(
                     !frames.iter().any(|frame| frame.contains(r#""op":"error""#)),
                     "{frames:?}"
@@ -5268,8 +6857,7 @@ mod tests {
                 let (mut chase, mut twap) = (Value::Null, Value::Null);
                 while let Ok(frame) = sent.try_recv() {
                     let frame: Value = serde_json::from_str(&frame).unwrap();
-                    let rows = &frame["d"]["data"];
-                    if frame["d"]["op"] == "store" {
+                    if let Some(rows) = crate::accounts::testing::native_frame_data(&frame) {
                         if let Some(row) = rows["activeChasers"].get(0) {
                             chase = row["id"].clone();
                         }
@@ -5293,7 +6881,7 @@ mod tests {
                 let init = acct_init();
                 let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
                 let (rebuilt, _algos) =
-                    crate::accounts::tests::held_account_with(Some(link), init.fingerprint());
+                    crate::accounts::tests::held_account_for_init(Some(link), &init);
                 crate::accounts::tests::register(&registry, &rebuilt);
                 let (out, mut sent, _) = Out::channel(256);
                 let identity = Identity {
@@ -5302,6 +6890,8 @@ mod tests {
                     token: Some(("t".into(), u64::MAX)),
                     resume_from: Some(owner),
                     resumable: true,
+                    builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 };
                 let mut next = Session::new(
                     registry.clone(),
@@ -5367,7 +6957,7 @@ mod tests {
                 };
                 let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
                 let (account, _algos) =
-                    crate::accounts::tests::held_account_with(Some(link), init.fingerprint());
+                    crate::accounts::tests::held_account_for_init(Some(link), &init);
                 crate::accounts::tests::register(&registry, &account);
                 let (out, mut sent, _) = Out::channel(64);
                 let identity = Identity {
@@ -5376,6 +6966,8 @@ mod tests {
                     token: Some(("t".into(), u64::MAX)),
                     resume_from: None,
                     resumable: false,
+                    builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 };
                 let mut session = Session::new(registry, Arc::new(Metrics::default()), identity, out);
                 let other = InitPayload {
@@ -5467,10 +7059,12 @@ mod tests {
                     dropped,
                     handle,
                     "acct".into(),
+                    "acct".into(),
                     out,
                     Arc::default(),
                     Arc::default(),
                     Some(Hold { client: 1, loaded }),
+                    tokio::sync::watch::channel(Preferences::default()).1,
                 ));
                 let mut accepted = 0;
                 for _ in 0..100 {
@@ -5496,6 +7090,8 @@ mod tests {
             token: Some(("t".into(), u64::MAX)),
             resume_from: None,
             resumable: false,
+            builder_fee_exempt: false,
+            blofin_broker_id: None,
         };
         let mut session = Session::new(
             crate::accounts::tests::registry(),
@@ -5609,6 +7205,8 @@ mod tests {
                     is_spot: None,
                     is_perpetual: Some(true),
                     is_read_only: None,
+                    isolated_only: None,
+                    reduce_only_market: false,
                     taker_fee: None,
                     maker_fee: None,
                 }]);
@@ -5718,10 +7316,12 @@ mod tests {
                 dropped,
                 handle.clone(),
                 "acct".into(),
+                "acct".into(),
                 out,
                 Arc::default(),
                 Arc::default(),
                 Some(Hold { client, loaded }),
+                tokio::sync::watch::channel(Preferences::default()).1,
             ));
             (sent, task)
         }
@@ -5887,6 +7487,8 @@ mod tests {
                     is_spot: None,
                     is_perpetual: Some(true),
                     is_read_only: None,
+                    isolated_only: None,
+                    reduce_only_market: false,
                     taker_fee: None,
                     maker_fee: None,
                 }]);
@@ -5968,10 +7570,12 @@ mod tests {
                         dropped,
                         handle.clone(),
                         "acct".into(),
+                        "acct".into(),
                         out,
                         Arc::default(),
                         Arc::default(),
                         Some(Hold { client: 1, loaded }),
+                        tokio::sync::watch::channel(Preferences::default()).1,
                     ));
                     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                     while let Ok(text) = sent.try_recv() {
@@ -6043,6 +7647,10 @@ mod tests {
                 enable_option_markets: Some(true),
                 ..public_init()
             },
+            InitPayload {
+                okx_broker_id: Some("9ab882ede824SUDE".into()),
+                ..public_init()
+            },
         ] {
             assert!(
                 unauthenticated_init_refusal(&venue_field).is_some(),
@@ -6069,7 +7677,16 @@ mod tests {
         assert_eq!(error["d"]["op"], "error");
         assert_eq!(error["d"]["data"], json!(["EC_PostOnlyWillTakeLiquidity"]));
 
-        // A warning, and any other code, stays on `engine-event` only.
+        // A partial market fill is a warning the user must see (TEAL-1057).
+        let partial =
+            json!({"type":"event","level":"warn","code":"order.partially_filled","message":"m"});
+        notice_to_msg(&out, "acct", &partial, &pending);
+        sent.try_recv().unwrap();
+        let warning: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(warning["d"]["op"], "warning");
+        assert_eq!(warning["d"]["data"], json!(["m"]));
+
+        // Any other warning or code stays on `engine-event` only.
         for event in [
             json!({"type":"event","level":"warn","code":"order.rejected","message":"m"}),
             json!({"type":"event","level":"error","code":"ws.closed","message":"m"}),
@@ -6078,6 +7695,25 @@ mod tests {
             sent.try_recv().unwrap();
             assert!(sent.try_recv().is_err(), "{event}");
         }
+    }
+
+    #[test]
+    fn a_mid_session_auth_expiry_keeps_the_classified_venue_reason() {
+        let (out, mut sent, _) = Out::channel(16);
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let notice = json!({
+            "type":"event", "code":"auth.rejected", "level":"error",
+            "message":"Bybit rejected the API key (33004): Your api key has expired.",
+            "fields":{"kind":"authExpired", "venueCode":"33004", "venueMessage":"Your api key has expired."},
+        });
+
+        notice_to_msg(&out, "acct", &notice, &pending);
+
+        let frame: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            frame["d"],
+            json!({"op":"engine-event", "accountName":"acct", "data":notice})
+        );
     }
 
     #[test]
@@ -6105,8 +7741,9 @@ mod tests {
                 method: "placeOrder".into(),
                 reply: methods::Reply::Result,
                 group: None,
-                incomplete: false,
+                incomplete: None,
                 audit: None,
+                whole_orders: None,
             },
         );
         notice_to_msg(&out, "acct", &json!({"type":"event","command":1}), &pending);
@@ -6142,8 +7779,9 @@ mod tests {
                 method: "fetchHistoricalFills".into(),
                 reply: methods::Reply::Result,
                 group: None,
-                incomplete: false,
+                incomplete: None,
                 audit: None,
+                whole_orders: None,
             },
         );
         let event = json!({"type":"event","level":"info","code":"history.incomplete","message":"partial","fields":{"command":3}});
@@ -6215,8 +7853,9 @@ mod tests {
                 method: "placeOrder".into(),
                 reply: methods::Reply::Result,
                 group: None,
-                incomplete: false,
+                incomplete: None,
                 audit: None,
+                whole_orders: None,
             },
         );
         let notice =
@@ -6226,6 +7865,106 @@ mod tests {
         assert_eq!(reply["d"]["data"]["success"], false);
         assert_eq!(reply["d"]["data"]["result"]["outcome"], "unknown");
         assert_eq!(reply["d"]["data"]["result"]["message"], "rejected");
+    }
+
+    /// AGT-34: a Bybit partial-stop edit sent on unconfirmed evidence is a presented
+    /// CommandFailed (native `done` + `error`), so its "second stop may exist" text is in
+    /// the action result a DELEGATED client shows, not only in a side `commandError`.
+    #[test]
+    fn a_partial_stop_edit_warning_reaches_the_action_result() {
+        let (out, mut sent, _) = Out::channel(16);
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        pending.lock().unwrap().insert(
+            4,
+            Pending {
+                request_id: json!(11),
+                method: "amendOrder".into(),
+                reply: methods::Reply::Result,
+                group: None,
+                incomplete: None,
+                audit: None,
+                whole_orders: None,
+            },
+        );
+        let message = "Your BTCUSDT edit was sent before the old stop’s cancellation was confirmed ({}). Check your open orders for a second stop.";
+        let notice =
+            json!({"type":"done","command":4,"error":message,"detail":{"kind":"rejected"}});
+        notice_to_msg(&out, "acct", &notice, &pending);
+        let reply: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(reply["d"]["data"]["success"], false);
+        assert_eq!(reply["d"]["data"]["result"]["message"], message);
+    }
+
+    /// TEAL-1060: the resident hears the ids a client's take profit was answered with, or
+    /// whether its failure proves nothing rests; a client that left before the answer proves nothing.
+    #[test]
+    fn a_clients_take_profit_tells_the_resident_its_answer() {
+        use crate::resident_auto_stop::{Input, WholeOrdersAnswer, watch_whole_orders};
+        let take_profit: safe_cex_engine::model::PlaceOrderOpts = serde_json::from_value(json!({
+            "symbol": "BTCUSDT", "type": "take_profit_market", "side": "sell", "amount": 0.0,
+            "price": 70_000.0}))
+        .unwrap();
+        let (out, _sent, _) = Out::channel(16);
+        for (notice, expected) in [
+            (
+                Some(json!({"type":"done","command":3,"result":"[\"88\",\"89\"]"})),
+                WholeOrdersAnswer::Placed(vec!["88".to_owned(), "89".to_owned()]),
+            ),
+            (
+                Some(
+                    json!({"type":"done","command":3,"error":"refused","detail":{"outcome":"notSent"}}),
+                ),
+                WholeOrdersAnswer::NoEffect,
+            ),
+            (
+                Some(
+                    json!({"type":"done","command":3,"error":"refused","detail":{"outcome":"rejected"}}),
+                ),
+                WholeOrdersAnswer::NoEffect,
+            ),
+            (
+                Some(
+                    json!({"type":"done","command":3,"error":"refused","detail":{
+                    "outcome":"rejected","partialOrderIds":["88"]}}),
+                ),
+                WholeOrdersAnswer::Unknown,
+            ),
+            (
+                Some(json!({"type":"done","command":3,"error":"no answer"})),
+                WholeOrdersAnswer::Unknown,
+            ),
+            (None, WholeOrdersAnswer::Unknown),
+        ] {
+            let (tell, told) = std::sync::mpsc::channel();
+            let watch =
+                watch_whole_orders("woo", std::slice::from_ref(&take_profit), move |input| {
+                    tell.send(input).unwrap();
+                });
+            let pending = Arc::new(Mutex::new(HashMap::from([(
+                3,
+                Pending {
+                    request_id: json!(9),
+                    method: "placeOrder".into(),
+                    reply: methods::Reply::Result,
+                    group: None,
+                    incomplete: None,
+                    audit: None,
+                    whole_orders: watch,
+                },
+            )])));
+            assert!(matches!(
+                told.try_recv().unwrap(),
+                Input::WholeOrdersSent(..)
+            ));
+            match notice {
+                Some(notice) => notice_to_msg(&out, "acct", &notice, &pending),
+                None => drop(pending),
+            }
+            let Input::WholeOrdersAnswered(_, answer) = told.try_recv().unwrap() else {
+                panic!("told of the answer");
+            };
+            assert_eq!(answer, expected);
+        }
     }
 
     #[test]
@@ -6241,8 +7980,9 @@ mod tests {
                     client_order_id: "cid-1".into(),
                 },
                 group: None,
-                incomplete: false,
+                incomplete: None,
                 audit: None,
+                whole_orders: None,
             },
         );
         let notice = json!({"type":"done","command":3,"result":"[\"o1\"]"});
@@ -6262,3 +8002,21 @@ mod delegated_writes_tests;
 #[cfg(test)]
 #[path = "session/tests/delegated_e2e.rs"]
 mod delegated_e2e;
+
+#[cfg(test)]
+#[path = "session/tests/delegated_resume.rs"]
+mod delegated_resume;
+
+/// Display names only, as the SDK's `algoActionLabel`; the op itself is unchanged.
+fn algo_action_label(op: &str) -> &'static str {
+    match op {
+        "chaser:start" => "Starting the chase",
+        "chaser:terminate" => "Stopping the chase",
+        "twap:start" => "Starting the TWAP",
+        "twap:resume" => "Resuming the TWAP",
+        "twap:pause" => "Pausing the TWAP",
+        "twap:stop" => "Stopping the TWAP",
+        "exec" => "Running this trading request",
+        _ => "This automated order request",
+    }
+}

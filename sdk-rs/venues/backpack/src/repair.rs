@@ -153,14 +153,31 @@ impl Backpack {
             ),
         }
     }
-    #[cfg(test)]
+    /// No repair grant is held or running, so an orders read has none to settle.
     pub(crate) fn repairs_is_empty(&self) -> bool {
         self.repairs.grants.is_empty() && self.repairs.active.is_empty()
+    }
+    /// A receipt only mints a repair for an order without one, or retires one whose order has
+    /// gone. Issuing it withdraws the read's answer, so a repair that just waits asks for none.
+    pub(crate) fn repairs_need_receipt(
+        &self,
+        cx: &Cx<'_, Pending>,
+        candidates: &[Repair],
+        complete: bool,
+    ) -> bool {
+        let held = |id: &str| self.repairs.grants.iter().any(|g| g.subject.key == id);
+        (self.repair_primary().is_ok() && candidates.iter().any(|new| !held(&new.old_id)))
+            || (complete
+                && self
+                    .repairs
+                    .grants
+                    .iter()
+                    .any(|grant| cx.store.order(&grant.subject.key).is_none()))
     }
     pub(crate) fn repair_snapshot(
         &mut self,
         cx: &mut Cx<'_, Pending>,
-        receipt: &SnapshotReceipt,
+        receipt: Option<&SnapshotReceipt>,
         generation: u64,
         candidates: Vec<Repair>,
         observations: Vec<Observation>,
@@ -172,13 +189,14 @@ impl Backpack {
                     .retire_repair_subject(&grant.entitlement, &grant.subject.key, Retire::Terminal)
                     .is_ok();
             let absent = complete
-                && cx
-                    .retire_repair_subject(
+                && receipt.is_some_and(|receipt| {
+                    cx.retire_repair_subject(
                         &grant.entitlement,
                         &grant.subject.key,
                         Retire::CompleteRead(receipt),
                     )
-                    .is_ok();
+                    .is_ok()
+                });
             !terminal && !absent
         });
         for grant in &mut self.repairs.grants {
@@ -214,6 +232,9 @@ impl Backpack {
                 self.repair_local_refusal(cx, reason);
                 return;
             }
+        };
+        let Some(receipt) = receipt else {
+            return;
         };
         for mut candidate in candidates {
             candidate.observe_snapshot(&observations);
@@ -266,6 +287,10 @@ impl Backpack {
                 continue;
             };
             if matches!(current.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                continue;
+            }
+            if self.account.native_attachments.contains(&candidate.old_id) {
+                candidate.uncertain = true;
                 continue;
             }
             candidate.observe(Some(current.filled), false);
@@ -346,14 +371,35 @@ impl Backpack {
             .iter()
             .filter_map(|active| {
                 let context = active.successor.as_ref()?;
-                (!active
-                    .candidate
-                    .stable_zero(cx.store.order(&active.candidate.old_id), true))
+                (self
+                    .account
+                    .native_attachments
+                    .contains(&active.candidate.old_id)
+                    || !active
+                        .candidate
+                        .stable_zero(cx.store.order(&active.candidate.old_id), true))
                 .then_some(context.clone())
             })
             .collect();
         for context in revoked {
             let _ = cx.finish_http_context(&context);
+        }
+    }
+    pub(crate) fn repair_attachment_veto(&self, request: &Request) -> Result<(), VenueError> {
+        let blocked = self
+            .repairs
+            .active
+            .iter()
+            .find(|active| active.root == request.root)
+            .is_some_and(|active| {
+                self.account
+                    .native_attachments
+                    .contains(&active.candidate.old_id)
+            });
+        if blocked {
+            Err(VenueError::new("Backpack native attached TP/SL or related order details arrived during trigger repair; the pending write was not sent. Check the order on Backpack.").outcome(safe_cex_engine::Outcome::NotSent))
+        } else {
+            Ok(())
         }
     }
     pub(crate) fn repair_reconciliation(
@@ -526,9 +572,13 @@ impl Backpack {
             Stage::Cancel => {
                 let active = &mut self.repairs.active[index];
                 active.candidate.observe(fill_proof(response.body), false);
-                let safe = active
-                    .candidate
-                    .stable_zero(cx.store.order(&active.candidate.old_id), false);
+                let safe = !self
+                    .account
+                    .native_attachments
+                    .contains(&active.candidate.old_id)
+                    && active
+                        .candidate
+                        .stable_zero(cx.store.order(&active.candidate.old_id), false);
                 let old = active.candidate.old_id.clone();
                 cx.store.invalidate_order_snapshots();
                 if self.order_stream_time(&old) == self.repairs.active[index].stream_time {
@@ -579,7 +629,12 @@ impl Backpack {
                 );
                 let mapped = serde_json::from_str::<crate::wire::OrderRow<'_>>(response.body)
                     .ok()
-                    .and_then(|row| account::order(row, cx.store).ok());
+                    .and_then(|row| {
+                        if row.attachments.linked() {
+                            self.account.native_attachments.insert(row.id.to_string());
+                        }
+                        account::order(row, cx.store).ok()
+                    });
                 cx.store.invalidate_order_snapshots();
                 if let Some(order) = mapped {
                     cx.store

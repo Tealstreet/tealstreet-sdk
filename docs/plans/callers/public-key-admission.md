@@ -1,5 +1,32 @@
 # Public-key admission helpers
 
+## Hyperliquid hosted admission
+
+Exact `hyperliquid` and `hyperliquidspot` private inits require
+`hyperliquidSignerAddress`: the public Ethereum address of the actual captured
+agent/wallet signing key. `key` remains the account/read address and cannot
+substitute for this field. Missing, malformed or zero signer addresses refuse
+before attachment. Clients must retain their original account/instance and
+dispatch the existing closed `join-proof` request through `signJoinProof`.
+There is no unsigned-read or legacy-signing fallback.
+
+The server projects the authenticated owner, mainnet/testnet, actual signer and
+`vault` (absent means main) before queueing proof. Both aliases share the
+Hyperliquid namespace. The signer metadata also participates in the captured
+init fingerprint; proof replies cannot supply or change it. This does not
+expand the existing identity-keyed account-registry rollout.
+
+COSIGNED uses a fresh server challenge and local secp256k1 EIP-712 recovery.
+DELEGATED checks the temporary protected provider against the same captured
+public facts, without asking the device to sign. Possession is distinct from
+venue authorization: existing engine startup and venue authorization checks
+retain their behavior.
+The Hyperliquid WASM family links device proof dispatch for both exact aliases;
+other family activation remains separate. Hosted callers must forward the new
+public init field before enabling these joins.
+
+## Shared primitives
+
 These helpers reuse the existing signing providers and native HTTP transport.
 They add no account registry, signer storage, engine, socket envelope, or venue
 activation. The join owner retains its existing feature gates, pacing, connection
@@ -145,18 +172,22 @@ continue to verify the domain-separated messages with the existing providers.
 
 ## Pending local verification
 
-The native server has a shared pending local-proof strategy. It uses the existing
-isolated SignerLink, one-active/four-waiting identity queue, start pacer and final
-registry attachment. Canonical public facts
-are captured by the server before queueing; a proof reply never supplies the
-expected key or a verification decision. Exact Paradex selects this strategy from
-its captured public account address and subkey public key, preserving native
-decimal/hex field spellings. The public init key must match the mode's existing
-account/subkey layout. Invalid facts refuse without selecting private startup.
-The existing device dispatcher signs the closed Stark recipe; DELEGATED verifies
-its temporary protected provider through the same strategy. Venue authorization
-remains ordinary startup's responsibility. Other venue activations must supply
-their own authoritative facts and complete device handler.
+The native server has a shared pending local-proof strategy, with exact GRVT and
+Paradex activation. It uses the existing isolated SignerLink, one-active/four-waiting
+identity queue, start pacer and final registry attachment. Canonical public facts
+are frozen from the captured credential construction before queueing; proof
+replies never supply an expected key or a verification decision. The production
+resolver selects local proof for exact GRVT using its captured
+engine-construction signer and trading-account fields, rejecting missing or
+malformed facts before the challenge. The reply cannot replace either fact.
+Its API-key login remains normal startup authorization, never scalar proof.
+Exact Paradex also selects local proof, from its captured public account address and
+subkey public key, preserving native decimal/hex field spellings. The public init
+key must match the mode's existing account/subkey layout. Invalid facts refuse
+without selecting private startup. The existing device dispatcher signs the closed
+Stark recipe; DELEGATED verifies its temporary protected provider through the same
+strategy. Venue authorization remains ordinary startup's responsibility.
+Other families retain their existing strategy and require their own activation.
 
 ## Device challenge dispatch
 
@@ -174,6 +205,10 @@ which contains only the original request ID and signature. A proof expires withi
 the original statement's 15-second budget and the existing five-second signing
 capture limit. Completion is single-use; malformed output, cancellation, expiry
 and replacement retire the capture. There is no HTTP or socket fallback.
+The device accepts a statement issued up to 5 seconds ahead of its own protocol
+clock (TEAL-842): the page's `virtualClock` ignores drift under one second, so a
+fresh challenge from a server whose clock leads the page's read as future-dated
+and its proof was refused. The server still enforces its own deadline on the reply.
 
 The SDK retains its original worker owner/generation, initialization promise and
 signing host across deferred work. An installed unbound owner refuses; callers
@@ -184,9 +219,10 @@ This handler performs no Session admission and enables no server venue. Existing
 constructor/custody and compiled-feature restrictions still apply; a generic
 method's presence is not proof of venue readiness.
 
-The reusable `hosted-join-proof` WASM feature is linked by default only in the
-Backpack candidate family (and therefore the combined build). Other standalone
-families retain their existing size-critical composition. Their activation slices
+The reusable `hosted-join-proof` WASM feature is linked by default in the
+Backpack, Lighter, GRVT and Hyperliquid families (and therefore the combined
+build). Other standalone families retain their existing size-critical composition.
+Their activation slices
 must explicitly opt into the feature and certify their own optimized size before
 shipping. This build selection does not change the server admission catalog.
 
