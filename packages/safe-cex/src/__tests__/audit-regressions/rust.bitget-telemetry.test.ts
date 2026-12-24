@@ -57,7 +57,8 @@ it.each([
     const exchange = (worker as any)._exchange as InstanceType<typeof RustEngineExchange>;
     expect(exchange).toBeInstanceOf(RustEngineExchange);
     (exchange as any).receiveEvent(event);
-    expect(exchange.bitgetAccountMode).toBe(event.code === 'bitget.account.mode' ? 'uta' : undefined);
+    // TEAL-1090: the mode comes from VENUE_STATE frames; this once-only event is telemetry.
+    expect(exchange.bitgetAccountMode).toBeUndefined();
     expect(messages.filter((m) => m.op === 'engine-event')).toEqual([{ op: 'engine-event', data: [event] }]);
     const logs = messages.filter((m) => m.op === 'log' && Array.isArray(m.data) && m.data[2]?.code === event.code);
     expect(logs).toHaveLength(1);

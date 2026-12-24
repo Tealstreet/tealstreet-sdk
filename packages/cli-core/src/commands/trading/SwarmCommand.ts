@@ -1,7 +1,7 @@
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { prepareCliOrder } from '../../order/prepareCliOrder';
-import { OrderSide, OrderType, OrderTimeInForce, type PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderType, type PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 import { adjust } from '@tealstreet/safe-cex/src/utils/safe-math';
 import { nativeAmountRules } from '@tealstreet/script-api-core/src/order/nativeAmountRules';
 import { assertCloseLikeOrderAmount } from '@tealstreet/script-api-core/src/order/orderPricing';
@@ -166,7 +166,6 @@ export class SwarmCommand extends TradingBaseCommand {
         type: OrderType.Market,
         amount,
         reduceOnly,
-        timeInForce: OrderTimeInForce.GoodTillCancel,
       });
     }
 

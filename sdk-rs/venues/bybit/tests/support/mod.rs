@@ -422,6 +422,7 @@ pub fn order() -> safe_cex_engine::model::PlaceOrderOpts {
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
         attached_stop_scope: None,
+        replaces_order_id: None,
     }
 }
 

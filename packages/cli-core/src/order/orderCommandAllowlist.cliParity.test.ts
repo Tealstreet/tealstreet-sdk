@@ -210,7 +210,7 @@ function expectedOrders(actions: ClassifiedOrderAction[], positions: Position[])
           side,
           type: price === undefined ? 'market' : 'limit',
           reduceOnly: action.reduceOnly,
-          timeInForce: action.postOnly ? 'PostOnly' : 'GoodTillCancel',
+          timeInForce: price === undefined ? undefined : action.postOnly ? 'PostOnly' : 'GoodTillCancel',
           price,
           stopLoss: action.stopLoss && resolvePrice(action.stopLoss, symbol),
           takeProfit: action.takeProfit && resolvePrice(action.takeProfit, symbol),

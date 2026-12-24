@@ -878,6 +878,7 @@ fn hyperliquid_replaces_before_cancelling() {
     let mut world = World::new();
     world.exchange = "hyperliquid".into();
     world.set_orders(vec![stop("a", 57_000.0)]);
+    world.venue = listing_venue();
     world.pass();
     assert!(matches!(
         &world.sent[..],
@@ -899,6 +900,7 @@ fn bitrue() -> World {
 #[test]
 fn bitrue_places_before_cancelling() {
     let mut world = bitrue();
+    world.venue = listing_venue();
     world.pass();
     assert!(matches!(
         &world.sent[..],
@@ -946,9 +948,10 @@ fn bitrue_says_both_stops_rest_then_retries_only_the_cancel() {
     let mut world = bitrue();
     let failed = std::rc::Rc::new(std::cell::Cell::new(false));
     let once = failed.clone();
+    let mut listing = listing_venue();
     world.venue = Box::new(move |action, orders| match action {
         Action::Cancel { .. } if !once.replace(true) => fail("cancel refused"),
-        other => ok_venue(other, orders),
+        other => listing(other, orders),
     });
     world.pass();
     assert_eq!(world.placed().len(), 1);
@@ -968,14 +971,16 @@ fn bitrue_says_both_stops_rest_then_retries_only_the_cancel() {
 #[test]
 fn bitrue_treats_a_refused_cancel_of_a_gone_stop_as_done() {
     let mut world = bitrue();
-    world.venue = Box::new(|action, orders| match action {
+    let mut listing = listing_venue();
+    world.venue = Box::new(move |action, orders| match action {
         Action::Cancel { .. } => {
-            orders.clear();
+            orders.retain(|o| o.id != "a");
             fail("order not found")
         }
-        other => ok_venue(other, orders),
+        other => listing(other, orders),
     });
     world.pass();
+    assert_eq!(world.cancelled(), ["a"]);
     assert!(world.warnings().is_empty());
 }
 
@@ -2180,68 +2185,207 @@ fn writes(world: &World) -> Vec<&'static str> {
         .collect()
 }
 
-// TEAL-898 4: a host that may never leave two stops live (the DELEGATED resident) reprices on a
-// place-then-cancel venue by cancelling first, and places only once that cancel is answered and
-// the old stop is gone from the store. A refused or unknown cancel places nothing. The control
-// is TS's order: the new stop first, then the old one cancelled.
-#[test]
-fn cancelling_first_never_places_beside_the_stop_it_reprices() {
-    for exchange in ["hyperliquid", "bitrue"] {
-        let world_with = |maintainer: MaintainerState| {
-            let mut world = World::new();
-            world.exchange = exchange.into();
-            world.maintainer = maintainer;
-            world.set_orders(vec![if exchange == "bitrue" {
-                sized("a", 1.0, 57_000.0)
-            } else {
-                stop("a", 57_000.0)
-            }]);
-            world
-        };
-        let mut control = world_with(MaintainerState::default());
-        control.pass();
-        assert_eq!(
-            writes(&control),
-            ["place", "cancel"],
-            "control on {exchange}"
-        );
+/// Hyperliquid's whole stop or Bitrue's sized one, `old` at 57,000 with the auto price at 58,000.
+fn replacing(exchange: &str, maintainer: MaintainerState) -> World {
+    let mut world = World::new();
+    world.exchange = exchange.into();
+    world.maintainer = maintainer;
+    world.set_orders(vec![on(exchange, "old", 57_000.0)]);
+    world
+}
 
-        let mut world = world_with(MaintainerState::arriving_by_id().cancelling_first());
+fn on(exchange: &str, id: &str, at: f64) -> Order {
+    if exchange == "bitrue" {
+        sized(id, 1.0, at)
+    } else {
+        stop(id, at)
+    }
+}
+
+/// Every host on both venues that place a stop before cancelling the old one.
+fn replacing_worlds() -> Vec<(&'static str, bool, World)> {
+    ["hyperliquid", "bitrue"]
+        .into_iter()
+        .flat_map(|exchange| {
+            [
+                (
+                    exchange,
+                    false,
+                    replacing(exchange, MaintainerState::default()),
+                ),
+                (exchange, true, replacing(exchange, resident())),
+            ]
+        })
+        .collect()
+}
+
+// TEAL-1087: an accepted answer does not prove the new stop rests, so the old one goes only once the
+// order list shows it, on a page and on the resident alike
+#[test]
+fn the_old_stop_goes_only_once_the_new_one_shows() {
+    for (exchange, resident, mut world) in replacing_worlds() {
         world.pass();
-        assert_eq!(writes(&world), ["cancel"], "{exchange}");
-        assert_eq!(world.cancelled(), ["a"]);
-        // still shown after its cancel was answered: nothing more until the store drops it
-        world.advance(WHOLE_PENDING_MS + 1.0);
+        assert_eq!(writes(&world), ["place"], "{exchange} {resident}");
+        world.advance(1_000.0);
         world.pass();
         assert_eq!(
             writes(&world),
-            ["cancel"],
-            "{exchange}: waits for the store"
+            ["place"],
+            "{exchange} {resident}: not shown"
         );
-        world.set_orders(Vec::new());
-        world.advance(WHOLE_PENDING_MS + 1.0);
-        world.pass();
-        assert_eq!(writes(&world), ["cancel", "place"], "{exchange}");
-        assert_eq!(world.placed()[0].0, 58_000.0);
-
-        for answer in [false, true] {
-            let mut refused = world_with(MaintainerState::arriving_by_id().cancelling_first());
-            refused.venue = Box::new(move |action, orders| match action {
-                Action::Cancel { .. } => SendResult::Failed {
-                    message: "cancel failed".into(),
-                    may_have_taken_effect: answer,
-                    fields: Default::default(),
-                },
-                other => ok_venue(other, orders),
-            });
-            refused.pass();
-            assert_eq!(writes(&refused), ["cancel"], "{exchange} unknown={answer}");
-            assert!(
-                refused.warnings()[0].text.contains("current stop is kept"),
-                "{:?}",
-                refused.warnings()
+        // listed under another id, as Hyperliquid lists what it answered with a client id
+        let shown = Order {
+            client_order_id: Some("stop".into()),
+            ..on(exchange, "venue-id", 58_000.0)
+        };
+        world.set_orders(vec![on(exchange, "old", 57_000.0), shown]);
+        if resident {
+            world.orders_stale = true;
+            world.pass();
+            assert_eq!(
+                writes(&world),
+                ["place"],
+                "an out-of-date list proves nothing"
             );
+            world.orders_stale = false;
         }
+        world.pass();
+        assert_eq!(writes(&world), ["place", "cancel"], "{exchange} {resident}");
+        assert_eq!(world.cancelled(), ["old"]);
+        assert!(world.warnings().is_empty());
+    }
+}
+
+// not shown in time: the old stop stays, one warning, nothing more for that price; a late one still settles it
+#[test]
+fn a_replacement_that_never_shows_keeps_the_old_stop_and_warns_once() {
+    for (exchange, resident, mut world) in replacing_worlds() {
+        world.pass();
+        world.advance(WHOLE_PENDING_MS + 100.0);
+        world.orders_stale = true;
+        world.pass();
+        assert!(world.warnings().is_empty(), "the list may only be behind");
+        world.orders_stale = false;
+        for _ in 0..5 {
+            world.pass();
+            world.advance(WHOLE_PENDING_MS + 100.0);
+        }
+        assert_eq!(writes(&world), ["place"], "{exchange} {resident}");
+        let said = messages::auto_stop_past(SYMBOL, PositionSide::Long, 58_000.0);
+        assert_eq!(world.warnings(), [said], "{exchange} {resident}");
+
+        world.set_orders(vec![
+            on(exchange, "old", 57_000.0),
+            on(exchange, "stop", 58_000.0),
+        ]);
+        world.pass();
+        assert_eq!(world.cancelled(), ["old"], "{exchange} {resident}");
+        world.set_orders(vec![on(exchange, "stop", 58_000.0)]);
+        world.pass();
+        assert!(
+            world
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::ClearWarning { .. }))
+        );
+    }
+}
+
+#[test]
+fn at_most_three_replacements_of_one_stop_go_unseen() {
+    for (exchange, resident, mut world) in replacing_worlds() {
+        for price in [58_000.0, 58_100.0, 58_200.0, 58_300.0, 58_400.0] {
+            world.pricing.price.set(price);
+            world.pass();
+            world.advance(WHOLE_PENDING_MS + 100.0);
+            world.pass();
+        }
+        assert_eq!(world.placed().len(), 3, "{exchange} {resident}");
+        assert!(world.cancelled().is_empty());
+    }
+}
+
+// the new stop filled or was cancelled before a refused cancel of the old one is sent again
+#[test]
+fn a_cancel_is_not_sent_again_once_the_new_stop_is_gone() {
+    for (exchange, resident, mut world) in replacing_worlds() {
+        let mut listing = listing_venue();
+        world.venue = Box::new(move |action, orders| match action {
+            Action::Cancel { .. } => fail("cancel refused"),
+            other => listing(other, orders),
+        });
+        world.pass();
+        assert_eq!(writes(&world), ["place", "cancel"], "{exchange} {resident}");
+        world.clear();
+        world.set_orders(vec![on(exchange, "old", 57_000.0)]);
+        world.advance(WHOLE_PENDING_MS + 100.0);
+        world.pass();
+        assert!(
+            !writes(&world).starts_with(&["cancel"]),
+            "{exchange} {resident}: {:?}",
+            writes(&world)
+        );
+    }
+}
+
+// a late replacement farther than both the old stop and the auto price never takes the old one's place
+#[test]
+fn a_farther_or_smaller_replacement_never_takes_the_old_stops_place() {
+    for (exchange, resident, mut world) in replacing_worlds() {
+        world.pass();
+        world.clear();
+        world.set_orders(vec![
+            on(exchange, "old", 57_000.0),
+            on(exchange, "stop", 56_000.0),
+        ]);
+        world.pass();
+        assert!(
+            !world.cancelled().contains(&"old".to_owned()),
+            "{exchange} {resident}"
+        );
+    }
+    let mut world = replacing("bitrue", resident());
+    world.pass();
+    world.set_orders(vec![
+        sized("old", 1.0, 57_000.0),
+        sized("stop", 0.4, 58_000.0),
+    ]);
+    world.pass();
+    assert!(world.cancelled().is_empty());
+}
+
+// a trader's own stop at the sent price is never taken for the resident's
+#[test]
+fn a_resident_never_takes_a_traders_stop_for_its_replacement() {
+    for exchange in ["hyperliquid", "bitrue"] {
+        let mut world = replacing(exchange, resident());
+        world.pass();
+        let theirs = untagged(on(exchange, "theirs", 58_000.0));
+        world.set_orders(vec![on(exchange, "old", 57_000.0), theirs]);
+        for _ in 0..3 {
+            world.pass();
+            world.advance(WHOLE_PENDING_MS + 100.0);
+        }
+        assert_eq!(writes(&world), ["place"], "{exchange}");
+    }
+}
+
+// an entry's attached stop resting at the sent price and size is that entry's, never the replacement
+#[test]
+fn an_entrys_attached_stop_is_never_taken_for_the_replacement() {
+    for attached in [true, false] {
+        let mut world = replacing("bitrue", MaintainerState::default());
+        // taken with no id, so its row is known by price and size alone
+        world.venue = Box::new(|_, _| SendResult::Done { ids: Vec::new() });
+        world.pass();
+        let row = Order {
+            parent_id: attached.then(|| "entry".into()),
+            ..untagged(on("bitrue", "leg", 58_000.0))
+        };
+        world.set_orders(vec![on("bitrue", "old", 57_000.0), row]);
+        world.pass();
+        let cancelled = if attached { vec![] } else { vec!["old"] };
+        assert_eq!(world.cancelled(), cancelled, "attached: {attached}");
     }
 }
 
@@ -3391,7 +3535,7 @@ fn coinbase(maintainer: MaintainerState, held: f64, stops: &[(&str, f64, f64)]) 
 }
 
 fn resident() -> MaintainerState {
-    MaintainerState::arriving_by_id().cancelling_first()
+    MaintainerState::arriving_by_id()
 }
 
 fn wrote(world: &World) -> Vec<&'static str> {
@@ -3441,15 +3585,16 @@ fn a_resident_keeps_a_coinbase_stop_its_replacement_no_longer_covers() {
         world.pass();
         assert!(world.cancelled().is_empty(), "{shown:?}");
     }
-    // one that never shows is given up after the frame wait, and placed again
+    // one that never shows is not placed again for the same price and size (TEAL-1087)
     let mut world = coinbase(resident(), 1.0, &[("old", 1.0, 57_000.0)]);
     world.pass();
     for _ in 0..3 {
         world.advance(WHOLE_PENDING_MS + 100.0);
         world.pass();
     }
-    assert!(world.placed().len() > 1);
+    assert_eq!(world.placed().len(), 1);
     assert!(world.cancelled().is_empty());
+    assert_eq!(world.warnings().len(), 1);
 }
 
 #[test]

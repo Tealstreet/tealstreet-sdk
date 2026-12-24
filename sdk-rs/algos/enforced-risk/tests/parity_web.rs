@@ -897,6 +897,9 @@ impl Replay {
                 Event::CancelPastLossCheck { k } => self
                     .timers
                     .retain(|(_, _, timer)| *timer != Timer::PastLoss(k.clone())),
+                Event::PassAgain { k } => {
+                    self.rerun.insert(k);
+                }
                 Event::CancelRecheck { k } => self
                     .timers
                     .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone())),
