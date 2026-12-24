@@ -5798,12 +5798,11 @@ local build is therefore no guide to this family's cap.
 
 ## 2026-12-23 — Paradex device join proof (#3583)
 
-Commit `8c522076aec` links the `hosted-join-proof` device recipe into the Paradex family, as GRVT, Lighter,
-Hyperliquid and Backpack already do. These are LOCAL macOS builds with the pinned Binaryen 132, not CI
-artifacts: this pull request targets #3580, so the Rust workflow has not measured it. Master `353ca45daeb`
-measured 2602444 B the same way, so the recipe adds 36,819 B. Rule 17 adds the 10,240 B reserve and rounds
-up to a KiB. Other families are unchanged.
+Commit `aadd1c77f` links the `hosted-join-proof` device recipe into the Paradex family, as GRVT, Lighter,
+Hyperliquid and Backpack already do. Measured by CI at `7eff31594c4`: Rust SDK run 51527591625, job
+159246882697 (`Rust / wasm family (paradex)`); the web, Node and replay outputs are identical. Rule 17 adds
+the 10,240 B reserve and rounds up to a KiB. Other families are unchanged.
 
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| paradex | 2639263 | 2607104 | 2650112 | 10849 | `9e3c6d4994fb661ec46d78c0d9806acf98b8412111c44e406bce38c57a7f6582` |
+| paradex | 2641155 | 2607104 | 2652160 | 11005 | `b4b20844188a1142648159db440e3161dcb50667e0c334186ed8096ec498ab63` |
