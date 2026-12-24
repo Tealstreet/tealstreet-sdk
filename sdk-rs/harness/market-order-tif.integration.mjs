@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -100,7 +100,8 @@ const wireOf = async (name, { venue: engine = name, ...entry }, tape, extra, sha
   return JSON.parse(stdout);
 };
 
-describe('market order without a time in force', { concurrency: 8 }, () => {
+const concurrency = Math.max(2, Math.floor(availableParallelism() / 2));
+describe('market order without a time in force', { concurrency }, () => {
   for (const [name, entry] of Object.entries(VENUES)) test(name, async () => {
     const tape = join(tapes, `${name.replaceAll(' ', '-')}.jsonl`);
     await run(process.execPath, [here(entry.script), ...entry.args, '--out', tape], { cwd: root });
