@@ -334,6 +334,8 @@ fn after_failed_moves(orders: Vec<Order>, size: Option<f64>) -> World {
     world.venue = Box::new(|_, _| fail("amend refused"));
     for _ in 0..6 {
         world.pass();
+        // a refused move is sent again only once its wait ends (TEAL-1176)
+        world.advance(60_000.0);
     }
     assert_eq!(retries(&mut world).last(), Some(&60_000.0));
     world

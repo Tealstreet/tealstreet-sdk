@@ -1,0 +1,249 @@
+//! A stop move the exchange refused is sent again only once its wait ends, on every pass and every
+//! exchange (TEAL-1176). A side with no stop, or a tighter price after the position grew, never waits.
+
+use super::fixtures::*;
+use super::maintainer::{Action, CONSOLIDATE_RETRY_MS, MOVE_RETRY_MAX_MS, SendResult};
+use crate::types::{Order, OrderType};
+
+const PASS_MS: f64 = 500.0;
+const MINUTES: f64 = 10.0;
+
+/// An entry auto stop loss placed and its attached stop, as the WEEX engine lists them.
+fn waiting_entry(stop_at: f64) -> Vec<Order> {
+    let entry = Order {
+        order_type: OrderType::Conditional,
+        stop_loss: Some(stop_at),
+        ..entry("55", Some("tsaslentryaaaaaaaaaaaa"))
+    };
+    let attached = Order {
+        reduce_only: true,
+        client_order_id: entry.client_order_id.clone(),
+        ..leg("55__sl", "55", stop_at)
+    };
+    vec![entry, attached]
+}
+
+fn refused(message: &str) -> SendResult {
+    SendResult::Failed {
+        message: message.into(),
+        may_have_taken_effect: false,
+        fields: Default::default(),
+    }
+}
+
+/// Ten minutes of passes: when each write naming the attached stop went out, and the world after.
+fn asked_at(orders: Vec<Order>) -> (Vec<f64>, World) {
+    let mut world = World::new();
+    world.exchange = "weex".into();
+    world.set_orders(orders);
+    world.venue = Box::new(|action, orders| match action {
+        Action::Amend { order, .. } if order.id == "55__sl" => refused("WEEX can’t move it alone"),
+        Action::Cancel { orders } if orders.iter().any(|o| o.id == "55__sl") => {
+            refused("so it wasn’t cancelled")
+        }
+        other => ok_venue(other, orders),
+    });
+    let mut at = Vec::new();
+    for tick in 0..(MINUTES * 60_000.0 / PASS_MS) as usize {
+        let before = world.sent.len();
+        world.pass();
+        for action in &world.sent[before..] {
+            let names = match action {
+                Action::Amend { order, .. } => order.id == "55__sl",
+                Action::Cancel { orders } => orders.iter().any(|o| o.id == "55__sl"),
+                Action::PlaceStop { .. } => false,
+            };
+            if names {
+                at.push(tick as f64 * PASS_MS);
+            }
+        }
+        world.advance(PASS_MS);
+    }
+    (at, world)
+}
+
+fn own_stop() -> Order {
+    Order {
+        amount: 1.0,
+        remaining: 1.0,
+        ..stop("own", 58_000.0)
+    }
+}
+
+#[test]
+fn a_refused_move_of_a_waiting_entrys_stop_is_asked_again_only_on_its_backoff() {
+    let mut orders = waiting_entry(57_000.0);
+    orders.push(own_stop());
+    let (at, world) = asked_at(orders);
+    let waits: Vec<f64> = at.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert!(at.len() > 1, "never asked again: {at:?}");
+    assert!(
+        waits.windows(2).all(|pair| pair[1] >= pair[0]),
+        "each wait is at least the last: {waits:?}"
+    );
+    assert!(waits.last() >= Some(&MOVE_RETRY_MAX_MS), "{waits:?}");
+    // The side's own stop is left alone while the entry's is refused.
+    assert!(world.sent.iter().all(|action| match action {
+        Action::Amend { order, .. } => order.id == "55__sl",
+        _ => false,
+    }));
+}
+
+#[test]
+fn a_refused_cancel_of_an_attached_stop_is_asked_again_only_on_its_backoff() {
+    // The entry just went and its stop is still listed, so consolidation folds it into the own one.
+    let mut orders = waiting_entry(58_000.0).split_off(1);
+    orders.push(own_stop());
+    let (at, _) = asked_at(orders);
+    let waits: Vec<f64> = at.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert!(at.len() > 1, "never asked again: {at:?}");
+    assert!(
+        waits.iter().all(|wait| *wait >= CONSOLIDATE_RETRY_MS)
+            && waits.windows(2).all(|pair| pair[1] >= pair[0]),
+        "{waits:?}"
+    );
+}
+
+/// A venue that refuses every write to `id` and takes the rest.
+fn refuses(id: &'static str) -> super::fixtures::VenueAnswer {
+    Box::new(move |action, orders| match action {
+        Action::Amend { order, .. } if order.id == id => refused("not now"),
+        other => ok_venue(other, orders),
+    })
+}
+
+/// The passes, of ten minutes of them, in which `world` sent anything.
+fn sent_at(world: &mut World) -> Vec<f64> {
+    let mut at = Vec::new();
+    for tick in 0..(MINUTES * 60_000.0 / PASS_MS) as usize {
+        let before = world.sent.len();
+        world.pass();
+        if world.sent.len() > before {
+            at.push(tick as f64 * PASS_MS);
+        }
+        world.advance(PASS_MS);
+    }
+    at
+}
+
+fn waits_grow(at: &[f64]) -> bool {
+    let waits: Vec<f64> = at.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    waits.windows(2).all(|pair| pair[1] >= pair[0]) && waits.last() == Some(&MOVE_RETRY_MAX_MS)
+}
+
+#[test]
+fn a_sides_own_refused_move_waits_on_every_exchange() {
+    // Hyperliquid places the new stop before it cancels the old one: that placement is the move.
+    for exchange in ["bybit", "weex", "binance", "hyperliquid"] {
+        let mut world = World::new();
+        world.exchange = exchange.into();
+        world.set_orders(vec![Order {
+            price: 57_000.0,
+            ..own_stop()
+        }]);
+        world.venue = Box::new(|_, _| refused("not now"));
+        let at = sent_at(&mut world);
+        assert!(waits_grow(&at), "{exchange}: {at:?}");
+        let said = world.warnings();
+        assert_eq!(said.len(), 1, "{exchange}: warned once, and kept: {said:?}");
+    }
+}
+
+#[test]
+fn a_held_move_is_dropped_once_the_stop_is_right_and_sent_when_its_wait_ends() {
+    let mut world = World::new();
+    world.set_orders(vec![stop("a", 57_000.0)]);
+    world.venue = refuses("a");
+    world.pass();
+    world.venue = Box::new(ok_venue);
+    world.pass();
+    assert_eq!(world.amends().len(), 1, "held");
+    world.advance(2_000.0);
+    world.pass();
+    assert_eq!(world.amends().len(), 2, "its wait is over");
+    // taken: a later move does not wait
+    world.set_orders(vec![stop("a", 58_000.0)]);
+    world.pass();
+    world.pricing.price.set(58_500.0);
+    world.pass();
+    assert_eq!(
+        world.amends().last(),
+        Some(&("a".into(), Some(58_500.0), None))
+    );
+    assert_eq!(world.amends().len(), 3);
+}
+
+#[test]
+fn a_tighter_price_is_sent_at_once_only_after_the_position_grew() {
+    for (size, price, sent) in [
+        (2.0, 58_500.0, true),
+        (2.0, 57_500.0, false),
+        (1.0, 58_500.0, false),
+        (0.5, 58_500.0, false),
+    ] {
+        let mut world = World::new();
+        world.set_orders(vec![stop("a", 57_000.0)]);
+        world.venue = refuses("a");
+        world.pass();
+        world.clear();
+        world.positions = vec![long(size)];
+        world.pricing.price.set(price);
+        world.pass();
+        assert_eq!(world.amends().len(), usize::from(sent), "{size} at {price}");
+        // refused again at that size: it waits like the first
+        world.pass();
+        assert_eq!(world.amends().len(), usize::from(sent), "{size} at {price}");
+    }
+}
+
+#[test]
+fn a_side_with_no_stop_is_protected_while_an_entrys_move_is_held() {
+    let mut world = World::new();
+    world.exchange = "weex".into();
+    let mut with_own = waiting_entry(57_000.0);
+    with_own.push(own_stop());
+    world.set_orders(with_own);
+    world.venue = refuses("55__sl");
+    world.pass();
+    assert_eq!(world.amends().len(), 1);
+    world.clear();
+    world.set_orders(waiting_entry(57_000.0));
+    world.pass();
+    assert!(world.amends().is_empty(), "held");
+    assert_eq!(world.placed().len(), 1);
+}
+
+#[test]
+fn an_entrys_held_move_never_holds_the_sides_own_stop() {
+    let mut world = World::new();
+    world.exchange = "weex".into();
+    let mut orders = waiting_entry(57_000.0);
+    orders.push(own_stop());
+    world.set_orders(orders);
+    world.venue = refuses("55__sl");
+    world.pass();
+    world.clear();
+    world.pricing.price.set(58_500.0);
+    world.pass();
+    assert_eq!(world.amends(), vec![("own".into(), Some(58_500.0), None)]);
+}
+
+#[test]
+fn a_refused_resize_waits_unless_the_position_grew_again() {
+    let mut world = World::new();
+    world.exchange = "weex".into();
+    world.set_orders(vec![own_stop()]);
+    world.positions = vec![long(2.0)];
+    world.venue = refuses("own");
+    world.pass();
+    assert_eq!(world.amends(), vec![("own".into(), None, Some(2.0))]);
+    world.pass();
+    assert_eq!(world.amends().len(), 1, "held");
+    world.positions = vec![long(3.0)];
+    world.pass();
+    assert_eq!(
+        world.amends().last(),
+        Some(&("own".into(), None, Some(3.0)))
+    );
+    assert_eq!(world.warnings().len(), 1);
+}
