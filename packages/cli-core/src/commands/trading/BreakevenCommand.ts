@@ -1,6 +1,6 @@
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
-import { failed, moveStop, named, positionStops, waitUntilListed } from '../../order/moveStop';
+import { failed, moveStop, named, positionStops, watchForListing } from '../../order/moveStop';
 import { nativeCloseSize, prepareCliOrder } from '../../order/prepareCliOrder';
 import { breakevenPrice } from '@tealstreet/script-api-core/src/order/breakevenPrice';
 import { OrderSide, OrderTimeInForce, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
@@ -150,8 +150,10 @@ export class BreakevenCommand extends TradingBaseCommand {
       const stops = positionStops(exchange, targetSymbol, orderSide);
       return stops.length ? `Your stop stays: ${named(stops)}` : 'The position has no stop loss';
     };
+    const waitForListing = watchForListing(exchange, target, covers);
+    let ids: string[];
     try {
-      await exchange.placeOrder(target);
+      ids = await exchange.placeOrder(target);
     } catch (error) {
       const why = error instanceof Error ? error.message : String(error);
       throw failed(
@@ -159,7 +161,7 @@ export class BreakevenCommand extends TradingBaseCommand {
         error,
       );
     }
-    const listed = await waitUntilListed(exchange, target, covers);
+    const listed = await waitForListing(ids);
     if (listed === 'closed') return this.closed(ctx, targetSymbol);
     const beyond = `Break-even for ${targetSymbol} is on the far side of the market, so it can't be a stop. ${protection()}.`;
     if (!listed) {

@@ -62,6 +62,7 @@ function makeExchange(
       orders,
       positions,
       hasOrdersReadCover: () => true,
+      loaded: { positions: true },
     },
     // A read that agrees with the store. Tests where the two differ replace it.
     requestOrdersRead: vi.fn(async () => 'read'),
@@ -453,6 +454,52 @@ describe('BreakevenCommand', () => {
       expect(value?.success).toBe(true);
       expect(success).toContain('position has closed');
       expect(warning).toBe('');
+    });
+
+    // A reload can drop the position's row for a moment, which must not read as closed.
+    it.each([
+      ['a fresh read still shows it', { read: 'open' }, false],
+      ['a fresh read fails', { read: 'fails' }, false],
+      ['a fresh read skipped the symbol', { read: 'skipped' }, false],
+      ['a fresh read shows it flat', { read: 'flat' }, true],
+      ['the positions are not loaded and cannot be read', { loaded: false }, false],
+    ])('says the position closed only when that is proven: %s', async (_name, { read, loaded = true }, closed) => {
+      const ex = underwater([order({ id: 'sl' })]);
+      const held = ex.store!.positions;
+      ex.store!.loaded = { positions: loaded } as never;
+      vi.mocked(ex.placeOrder!).mockImplementation(async () => {
+        ex.store!.positions = [];
+        return ['new'];
+      });
+      if (read) {
+        ex.capabilities = { freshPositions: true };
+        ex.readPositions = vi.fn(async () => {
+          if (read === 'fails') throw new Error('offline');
+          if (read === 'open') ex.store!.positions = held;
+          return { skipped: read === 'skipped' ? ['BTCUSDT'] : [] };
+        });
+      }
+      const { value, error, success } = await run(ex);
+      expect(success.includes('position has closed')).toBe(closed);
+      if (closed) expect(value?.success).toBe(true);
+      else expect(error).toMatchObject({ outcome: 'unknown' });
+    });
+
+    it.each([
+      ['its own id', 'new'],
+      ['a suffixed id', 'new_tp'],
+      ['another id', 'algo-7'],
+    ])('finds the new take profit by %s, not one that was already there', async (_name, id) => {
+      const twin = order({ id: 'old-tp', type: OrderType.TakeProfit, price: 52_000 });
+      const ex = underwater([twin]);
+      vi.mocked(ex.placeOrder!).mockResolvedValue(['new']);
+      expect((await run(ex)).error).toMatchObject({ outcome: 'unknown' });
+
+      vi.mocked(ex.placeOrder!).mockImplementation(async () => {
+        ex.store!.orders = [twin, order({ id, type: OrderType.TakeProfit, price: 52_000 })];
+        return ['new'];
+      });
+      expect((await run(ex)).value?.success).toBe(true);
     });
 
     it('is not a success until the take profit is listed', async () => {

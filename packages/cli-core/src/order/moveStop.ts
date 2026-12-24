@@ -3,6 +3,7 @@ import type { CommandOutcome, SerializedCommandError } from '@tealstreet/safe-ce
 import type { Order, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 
 import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { hasFreshPositionsRead } from './enforcedRisk/ledger';
 import { attachedLegEntry } from '@tealstreet/script-api-core/src/order/attachedLegs';
 
 /** How long an accepted stop may take to appear among the open orders, as in auto stop loss (TEAL-1087). */
@@ -36,6 +37,22 @@ const positionOpen = (exchange: ExchangeLike, { symbol, side }: PlaceOrderOpts):
   return (exchange.store?.positions ?? []).some(
     (position) => position.symbol === symbol && position.side === closes && position.contracts !== 0,
   );
+};
+
+/**
+ * The position is flat in the exchange's current list. A stored row can drop out while the store reloads, so where the
+ * exchange can be asked, only a read issued now counts; elsewhere the store must have a loaded position list.
+ */
+const positionClosed = async (exchange: ExchangeLike, order: PlaceOrderOpts): Promise<boolean> => {
+  if (positionOpen(exchange, order)) return false;
+  if (!hasFreshPositionsRead(exchange)) return exchange.store?.loaded?.positions === true;
+  try {
+    const { skipped } = await exchange.readPositions!();
+    exchange.syncAccountState?.();
+    return !skipped.includes(order.symbol) && !positionOpen(exchange, order);
+  } catch {
+    return false;
+  }
 };
 
 const until = async (exchange: ExchangeLike, deadline: number, done: () => boolean): Promise<boolean> => {
@@ -75,16 +92,14 @@ const readOpenOrders = async (
 /** `proven` when a read of the exchange's own open orders showed it, not only the engine's copy. */
 export type Listed = { order: Order; proven: boolean };
 
-/** The accepted order as the exchange lists it; `closed` when the position is gone, undefined when it never appears. */
-export const waitUntilListed = async (
-  exchange: ExchangeLike,
-  order: PlaceOrderOpts,
-  covers: (order: Order) => boolean,
-): Promise<Listed | 'closed' | undefined> => {
+/**
+ * Call before sending `order`. The returned wait takes the ids the exchange answered with and finds the order as the
+ * exchange lists it: `closed` when the position is gone, undefined when neither is confirmed in time.
+ */
+export const watchForListing = (exchange: ExchangeLike, order: PlaceOrderOpts, covers: (order: Order) => boolean) => {
   const tick = exchange.store?.markets?.find((market) => market.symbol === order.symbol)?.precision?.price ?? 0;
-  const deadline = performance.now() + LISTED_WAIT_MS;
-  const find = () =>
-    ordersOf(exchange).find(
+  const alike = () =>
+    ordersOf(exchange).filter(
       (row) =>
         row.status === OrderStatus.Open &&
         row.symbol === order.symbol &&
@@ -93,16 +108,29 @@ export const waitUntilListed = async (
         Math.abs(row.price - order.price!) <= tick / 2 &&
         covers(row),
     );
-  for (;;) {
-    const read = await readOpenOrders(exchange, order.symbol, deadline);
-    if (read === 'unsupported')
-      await until(exchange, deadline, () => Boolean(find()) || !positionOpen(exchange, order));
-    const listed = find();
-    if (listed && read !== 'late') return { order: listed, proven: read === 'read' };
-    if (!positionOpen(exchange, order)) return 'closed';
-    if (exchange.isDisposed || performance.now() >= deadline) return undefined;
-    await sleep(READ_AGAIN_MS);
-  }
+  const before = new Set(alike().map(({ id }) => id));
+
+  return async (ids: readonly string[]): Promise<Listed | 'closed' | undefined> => {
+    const deadline = performance.now() + LISTED_WAIT_MS;
+    // Some exchanges list a stop under `<id>_sl` or under a new id, so a new row of the same shape counts too.
+    const find = () => {
+      const rows = alike();
+      return (
+        rows.find((row) => ids.some((id) => row.id === id || row.id.startsWith(`${id}_`))) ??
+        rows.find((row) => !before.has(row.id))
+      );
+    };
+    for (;;) {
+      const read = await readOpenOrders(exchange, order.symbol, deadline);
+      if (read === 'unsupported')
+        await until(exchange, deadline, () => Boolean(find()) || !positionOpen(exchange, order));
+      const listed = find();
+      if (listed && read !== 'late') return { order: listed, proven: read === 'read' };
+      if (await positionClosed(exchange, order)) return 'closed';
+      if (exchange.isDisposed || performance.now() >= deadline) return undefined;
+      await sleep(READ_AGAIN_MS);
+    }
+  };
 };
 
 export const failed = (message: string, cause: unknown, outcome?: CommandOutcome): Error =>
@@ -124,20 +152,23 @@ export const moveStop = async (
 ): Promise<'moved' | 'closed'> => {
   const { symbol, price } = target;
   const covering = existing.filter(covers);
-  const inPlace = covering.some((stop) => stop.price === price);
+  const inPlace = covering.find((stop) => stop.price === price);
   const edited =
     !inPlace && editsSafely(exchange) ? (covering.find((stop) => stop.amount === 0) ?? covering[0]) : undefined;
 
+  const waitForListing = watchForListing(exchange, target, covers);
+  let ids = inPlace ? [inPlace.id] : [];
   if (!inPlace) {
     try {
-      if (edited) await exchange.updateOrder!({ order: edited, update: { price: price! } });
-      else await exchange.placeOrder!(target);
+      ids = edited
+        ? await exchange.updateOrder!({ order: edited, update: { price: price! } })
+        : await exchange.placeOrder!(target);
     } catch (error) {
       throw await refusedMove(exchange, target, error, Boolean(edited));
     }
   }
 
-  const listed = await waitUntilListed(exchange, target, covers);
+  const listed = await waitForListing(ids);
   if (listed === 'closed') return 'closed';
   if (!listed) {
     const left = positionStops(exchange, symbol, target.side);

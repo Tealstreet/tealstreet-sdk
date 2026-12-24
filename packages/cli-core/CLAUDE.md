@@ -641,8 +641,9 @@ An edit sends only the price, so the stop keeps its trigger type and its reduce-
 accepted order themselves (`publish_local_create` in `venues/bybit/src/trading.rs`). Old
 stops go only after `requestOrdersRead` + `hasOrdersReadCover`: a read sent after the
 order replaces the rows. Engines without `refreshes_orders` can't prove that, so the old
-stops stay. OKX lists a market stop with `conditionalOrderPrice: -1`; only a positive
-one is a limit.
+stops stay. The new order is found by its returned id, else as a new row of the same
+shape. "Position closed" needs a fresh `readPositions` where the venue has one. OKX lists
+a market stop with `conditionalOrderPrice: -1`; only a positive one is a limit.
 
 **Beyond the mark it adds a take profit and keeps every stop.** A take profit protects
 nothing, so it never replaces a stop.
