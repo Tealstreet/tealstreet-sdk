@@ -40,9 +40,10 @@ export const currentPositions = async (
 };
 
 /**
- * Whether a position missing from the store is really closed. Call this before sending anything, since the engine's
- * flag can clear once an order fills. The returned function resolves with the symbols the current list leaves out, or
- * undefined when nothing proves that list.
+ * Whether a position missing from the store is really closed. Without a fresh read it relies on the engine's flag as it
+ * was at this call. To learn what was open before an order, call it before sending, as a fill can clear the flag. To
+ * learn whether a listed position has gone since, call it once the row is gone. The returned function resolves with the
+ * symbols the current list leaves out, or undefined when nothing proves that list.
  */
 export const provePositions = (exchange: ExchangeLike): (() => Promise<readonly string[] | undefined>) => {
   const complete = positionsComplete(exchange);
