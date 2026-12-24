@@ -1023,6 +1023,7 @@ export const recordFill = (
     baseline: readable ? baseline : null,
     baselineAt: journal && readable ? journal.baselineAt : Math.max(journal?.baselineAt ?? -Infinity, event.heardAt),
     fills: [...(journal?.fills ?? []), ...(readable ? [fill] : [])],
+    ...(journal?.landedFills ? { landedFills: journal.landedFills } : {}),
   };
   return {
     ...state,

@@ -247,6 +247,19 @@ describe.each(DIRECTIONS)('TEAL-1150: $name, an order counts once whatever arriv
     expect(host.state()).toEqual(NO_RESERVATIONS);
   });
 
+  it('a part filled after a read landed the first part keeps both for the answer', () => {
+    const host = hostOf(direction, 0);
+    host.send('s0', 1);
+    host.fill('v0', 0.6);
+    host.read(direction.sign * 0.6, []);
+    host.fill('v0', 0.4);
+    host.frame(0.4);
+    expect(host.counted()).toBeGreaterThan(1);
+    host.ack('s0', 'v0');
+    expect(host.counted()).toBeCloseTo(1, 9);
+    expect(host.state()).toEqual(NO_RESERVATIONS);
+  });
+
   it('a fill under the id a replacing amend is answered with is the amended order’s own', () => {
     const host = hostOf(direction, 0);
     host.send('s0', 1);
