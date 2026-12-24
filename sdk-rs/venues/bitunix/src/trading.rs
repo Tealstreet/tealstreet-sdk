@@ -971,6 +971,15 @@ impl BitunixFutures {
                 }
             }
             if full {
+                // Bitunix replaces the position's own TP/SL, so its other leg must be known.
+                if self
+                    .account
+                    .native
+                    .values()
+                    .any(|n| n.position_id == position_id && self.rivals_unproven(n))
+                {
+                    return Err(unproven_pair(&o.symbol));
+                }
                 for row in cx.store.orders().iter().filter(|r| {
                     r.symbol == o.symbol && r.status == OrderStatus::Open && r.kind != o.kind
                 }) {
@@ -1413,7 +1422,8 @@ impl BitunixFutures {
             ));
         }
         let mut p = Payload::default();
-        let full = n.full_position || kept.amount == 0.0;
+        // Two unproven orders could each be the position's own: name this one by its ID.
+        let full = (n.full_position || kept.amount == 0.0) && !self.rivals_unproven(n);
         if full {
             if n.position_id.is_empty() {
                 return Err("Missing positionId for Bitunix full-position TP/SL".into());
@@ -1434,7 +1444,7 @@ impl BitunixFutures {
             } else {
                 (&n.sl_execution, n.sl_limit)
             },
-            (!full).then_some(kept.amount),
+            (!full).then_some(n.untyped_size.unwrap_or(kept.amount)),
             !full,
         )?;
         Ok((if full { AMEND_FULL } else { AMEND_TPSL }, p))
@@ -1512,7 +1522,9 @@ impl BitunixFutures {
         } else {
             None
         };
-        let full = n.full_position || o.amount == 0.0;
+        // The position endpoint names no order, so an unproven one is edited by its own ID and
+        // size: exact for both kinds, and a whole one stays whole (live 2026-12-23).
+        let full = n.untyped_size.is_none() && (n.full_position || o.amount == 0.0);
         // A LIMIT-executed TP/SL rests its limit at the old trigger: moving the trigger alone
         // would leave a stop that fires and then rests unfilled.
         if let Some(leg) = leg
@@ -1530,7 +1542,7 @@ impl BitunixFutures {
                 if leg == "tp" { "take profit" } else { "stop" }
             ));
         }
-        if (attached || full) && amount.is_some() {
+        if (attached || full || n.untyped_size.is_some()) && amount.is_some() {
             return Err(
                 "Bitunix full-position or attached TP/SL quantity cannot be amended".into(),
             );
@@ -1604,7 +1616,8 @@ impl BitunixFutures {
                                 amount.unwrap_or(row.amount)
                             } else {
                                 row.amount
-                            },
+                            }
+                            .max(meta.untyped_size.unwrap_or(0.0)),
                             m.precision.amount,
                         ),
                         "TP/SL quantity",
@@ -4153,6 +4166,12 @@ fn kept_legs(store: &safe_cex_engine::Store, entry: &str) -> Vec<String> {
         .into_iter()
         .filter(|id| kept_leg_entry(store, id) == Some(entry))
         .collect()
+}
+/// Why a write that depends on which TP/SL is the position's own is refused unsent.
+fn unproven_pair(symbol: &str) -> String {
+    format!(
+        "Bitunix doesn’t say which of your {symbol} TP/SL orders covers the whole position, so nothing was changed. Edit one of them, or cancel both its legs, then try again."
+    )
 }
 /// Why a cancel of `id` with no row or routable kept copy is refused unsent.
 fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {

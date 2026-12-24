@@ -29,15 +29,24 @@ something proves it sized:
 - another order on that position proven whole, since a position holds only one position TP/SL;
 - the position's fills. The list keeps the size the position had when the TP/SL was placed; adds,
   partial closes and edits leave it. When the row's size is not the position's size now, one
-  `/trade/get_history_trades?positionId=` read rebuilds every size it has had, and a row at none of
-  them is sized.
+  `/trade/get_history_trades?positionId=` read rebuilds every size it has had. A row at none of
+  them is sized, but only once a second read, made after a newer list, says the same: the position
+  and its fills can both be one add behind the list.
 
-The fills prove nothing when they do not add up to the position now (read again with the next order
-list), when the read fails (backed off and retried), or when the position has over 100 of them.
+The fills prove nothing when they do not add up to the position now or the read fails (both backed
+off and retried), or when the position has over 100 of them. Bitunix ignores some filters without
+saying so; were `positionId` one of them, the fills would not add up either.
 `NativeOrder.untyped_size` marks a row not yet proven either way, and it never enters
-`full_position_ids`. One case stays undecidable: an edited sized TP/SL whose size the position once
-had is listed whole until a typed push. Its price edits go to the position endpoint, which answers
-success and changes nothing, so the read-back leaves them Unknown rather than done.
+`full_position_ids`. An edited sized TP/SL whose size the position once had stays unproven until a
+typed push.
+
+A position can list several unproven rows. At most one is its own TP/SL, so only the largest is
+listed whole. `/tpsl/position/modify_order` names no order: live on 2026-12-23, an edit meant for a
+partial TP/SL moved the trader's whole stop. So every unproven row is edited through
+`/tpsl/modify_order`, with its own ID and listed size. That changes exactly that order, its push
+then gives the type, and a whole one stays whole: triggered after an add, it closed the entire
+position. With two unproven rows on a position, a new whole TP/SL is refused NotSent, since it would
+copy a leg of one of them.
 
 ## TP/SL cancel confirmation (TEAL-919)
 
@@ -74,8 +83,9 @@ read with the same limits as above, and an order missing from the list proves no
 removal says which leg the request kept. The edit restates the kept price, so it is refused
 NotSent while an edit of the same position's TP/SL is still in flight.
 
-An edited sized TP/SL that is still listed whole (above) goes to the position endpoint, which
-changes nothing: its removal ends Unknown with both legs in place.
+The only unproven order on a position (above) goes to the position endpoint too. If it was a sized
+one after all, that changes nothing and the removal ends Unknown with both legs in place. With two
+unproven orders on a position, each is named by its ID and listed size, so only it changes.
 
 ## Cancelling a dropped row (TEAL-289)
 
@@ -110,3 +120,12 @@ guessed onto a symbol. While the store's orders are unloaded the message says "O
 orders are still loading"; otherwise it says "isn’t among your open orders". Bitunix
 does not answer `CancelOrdersWithSymbols`, so the engine refuses it before it reaches
 the venue.
+
+## No causal open-orders read (TEAL-1006)
+
+`refreshes_orders` stays false. [`get_pending_orders`](https://www.bitunix.com/api-docs/futures/trade/get_pending_orders.html)
+and [`get_pending_tp_sl_order`](https://www.bitunix.com/api-docs/futures/tp_sl/get_pending_tp_sl_order.html)
+return at most 100 rows and page only by `skip`. The TP/SL list has no cursor, total or stated
+order, so nothing shows that it held still between two pages, and one symbol can hold more than
+100 orders. Such an account would never get a cover, and an uncertain-order hold would then last
+until a reload. Both lists default to 10 rows, and the account polls send no `limit`.

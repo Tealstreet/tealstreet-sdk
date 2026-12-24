@@ -1248,6 +1248,10 @@ impl AsterDex {
                         // Aster still lists an order this client holds as ended, so the list and
                         // the store disagree about that market and neither proves its absences.
                         let mut cover_unproven = unproven.clone();
+                        // The cover never speaks for a market this client does not carry.
+                        cover_unproven.retain(|symbol| {
+                            symbol.is_empty() || cx.store.market(symbol).is_some()
+                        });
                         cover_unproven.extend(
                             rows.rows()
                                 .iter()
