@@ -7,6 +7,18 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-24 — #4567 raises the Bitunix ceiling
+
+Telling a whole-position TP/SL from a sized one after a reload (TEAL-972) adds a fills read and its
+proofs, on top of the 4.7 to 4.8 KB #4568 added to every family. CI measured `d714e2fef5` at the size
+below. The review fixes after it add 122 B (2350797 to 2350919 B, both built with one local toolchain),
+so about 2349519 B in CI. The cap is rule 17 on that: plus the 10240 B reserve, rounded up to a KiB.
+The combined cap is unchanged.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitunix | [2349397](https://github.com/Tealstreet/tealstreet-sdk/commit/d714e2fef55c9b2680d33067dba68116a4fa5fe4) | 2343936 | 2360320 |
+
 ## 2026-12-24 — one-off combined ceiling for six named PRs
 
 Master `dd09eaa6e2` measures 19951785 B in [its run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136198750),

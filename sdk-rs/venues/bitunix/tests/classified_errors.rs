@@ -416,7 +416,8 @@ fn mixed_cancel_unknown_first_preserves_caller_index_and_journal_order() {
 #[test]
 fn partial_cancel_is_effective_before_its_rejection_is_reported() {
     for ordinary in ["one", "one__tp"] {
-        let (mut e, _) = startup();
+        let (mut e, socket) = startup();
+        event(&mut e, socket, TPSL_SIZED);
         e.handle(
             1.0,
             Event::Command(Command::CancelOrders {
