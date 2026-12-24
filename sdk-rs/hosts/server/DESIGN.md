@@ -1929,18 +1929,18 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   protective stop on that side is creating, updating or cancelling. **Held sides are checked again
   under the locks (Claude r5):** admission refuses a write whose side another resident on the
   account (a successor built before publication) held after the outside check, rather than
-  overwriting that hold. **No second stop on a reprice (TEAL-898 4):** Hyperliquid and Bitrue
-  reprice by placing the new stop before cancelling the old one (TS `placesBeforeCancel`); the
-  resident's maintainer (`MaintainerState::cancelling_first`) cancels the old stop first and
-  places the new one only once that cancel is answered and the store no longer shows the old stop.
-  The side is unprotected between the two, never doubled. A refused cancel keeps the old stop and
-  places nothing; an unknown one holds the side as above. An untagged placement cut short before
+  overwriting that hold. **The new stop first on a reprice (TEAL-1087,
+  replacing TEAL-898 4):** Hyperliquid, Bitrue and Coinbase reprice by placing the new stop, then
+  cancelling the old one. The resident cancels it only once a current order list shows the side
+  covered without it, at the auto price or at least as near: an accepted answer does not prove a
+  stop rests. Two reduce-only stops for a moment are chosen over none. The placement holds the side
+  until its row shows (by id, tag or client id), so while one is unseen nothing else is really sent
+  there; past 10 s the old stop stays and `auto-stop-past` or `auto-move-unanswered` is logged. A refused cancel keeps
+  both stops and is retried; an unknown one holds the side as above. An untagged placement cut short before
   its answer (its task ended mid-write) is reported as unresolved too; a tagged one is not, since
-  its tag still finds it. **Coinbase is the exception (TEAL-1103):** its engine refuses every stop
-  amend, so a stop is moved or resized by a new one, always placed first (`cancelling_first` does not
-  apply). The old one is cancelled only once a current order list shows the side covered without it.
-  Its US futures do not enforce reduce-only, so a price that crosses both in between can open the
-  opposite position: that short window is chosen over leaving no stop. A refused cancel is sent once
+  its tag still finds it. **Coinbase (TEAL-1103)** refuses every stop amend, so there a stop is
+  resized that way too. Its US futures do not enforce reduce-only, so a price that crosses both in
+  between can open the opposite position: that short window is chosen over leaving no stop. A refused cancel is sent once
   more after 1 s, then backs off with both stops resting; the engine proves no orders read, so the new
   one is never taken back. An unknown cancel holds the side and is never resent. A closed side's own
   stops are cancelled only if this resident saw it open; after a restart it logs that one is left.

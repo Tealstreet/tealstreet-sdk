@@ -3776,23 +3776,24 @@ async fn admission_refuses_a_side_held_since_the_outside_check() {
     assert_eq!(placements(true).await, (0, vec!["first-1".to_owned()]));
 }
 
-// TEAL-898 4 (Codex r5): on Hyperliquid and Bitrue the resident reprices its own stop by
-// cancelling it first, and places the new one only once the store no longer shows the old: two
-// stops are never live. The crate's `cancelling_first_never_places_beside_the_stop_it_reprices`
-// holds TS's place-then-cancel control.
+// TEAL-1087: on Hyperliquid and Bitrue the resident reprices its own stop by placing the new one
+// first, and cancels the old one only once a current order list shows the new one resting.
 #[tokio::test]
-async fn a_reprice_on_a_place_first_venue_cancels_before_it_places() {
+async fn a_reprice_on_a_place_first_venue_cancels_once_the_new_stop_shows() {
     let clock = ClockGuard::at(1_000_000.0);
     for venue in ["hyperliquid", "bitrue"] {
         clock.set(1_000_000.0);
         let (mut world, trigger) = placed_auto_1(venue).await;
-        let mut own = if venue == "bitrue" {
-            resting_stop("auto-1")
-        } else {
-            full_stop_at("auto-1", trigger)
+        let row = |id: &str, at: f64| {
+            let mut row = if venue == "bitrue" {
+                resting_stop(id)
+            } else {
+                full_stop_at(id, at)
+            };
+            row.price = at;
+            row
         };
-        own.price = trigger;
-        world.venue.store.borrow_mut().orders = vec![own];
+        world.venue.store.borrow_mut().orders = vec![row("auto-1", trigger)];
         world.settle_shown();
         world.venue.store.borrow_mut().positions[0].entry_price = 59_500.0;
         *world.venue.answer.borrow_mut() = Some(Box::new(|command| match command {
@@ -3801,14 +3802,32 @@ async fn a_reprice_on_a_place_first_venue_cancels_before_it_places() {
         }));
         clock.set(1_200_000.0);
         world.resident.round(true).await;
-        assert_eq!(world.writes(), ["place", "cancel"], "{venue}");
-        clock.set(1_400_000.0);
+        assert_eq!(world.writes(), ["place", "place"], "{venue}");
+        for at in [1_400_000.0, 1_600_000.0] {
+            clock.set(at);
+            world.resident.round(true).await;
+            assert_eq!(world.writes(), ["place", "place"], "{venue}: never listed");
+        }
+        let Some(Command::PlaceOrders { orders, .. }) = world.venue.sent.borrow().last().cloned()
+        else {
+            panic!("a placement");
+        };
+        // under the venue's own id, with the client id the resident sent
+        let mut shown = row("venue-2", orders[0].trigger_price.unwrap());
+        shown.client_order_id = orders[0].client_order_id.clone();
+        world.venue.store.borrow_mut().orders.push(shown);
+        clock.set(1_800_000.0);
         world.resident.round(true).await;
-        assert_eq!(world.writes(), ["place", "cancel"], "{venue}: still shown");
-        world.venue.store.borrow_mut().orders.clear();
-        clock.set(1_600_000.0);
-        world.resident.round(true).await;
-        assert_eq!(world.writes(), ["place", "cancel", "place"], "{venue}");
+        assert_eq!(world.writes(), ["place", "place", "cancel"], "{venue}");
+        let sent = world.venue.sent.borrow();
+        let old = match sent.last().unwrap() {
+            Command::CancelOrders { ids, .. } => ids.clone(),
+            Command::CancelOrdersWithSymbols { orders, .. } => {
+                orders.iter().map(|order| order.id.clone()).collect()
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(old, ["auto-1"], "{venue}");
     }
 }
 

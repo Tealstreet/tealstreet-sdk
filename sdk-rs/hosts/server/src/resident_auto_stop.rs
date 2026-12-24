@@ -1197,7 +1197,7 @@ impl Resident {
             stopped,
             policy: None,
             delivered: false,
-            maintainer: MaintainerState::arriving_by_id().cancelling_first(),
+            maintainer: MaintainerState::arriving_by_id(),
             rechecks: BTreeMap::new(),
             planned_held: BTreeSet::new(),
             unpriced: BTreeSet::new(),
@@ -2059,6 +2059,9 @@ impl Resident {
             }
             Event::CancelPastLossCheck { k } => {
                 self.rechecks.remove(&past_loss_key(&k));
+            }
+            Event::PassAgain { .. } => {
+                self.rechecks.insert(REPLAN_RECHECK.to_owned(), now);
             }
             Event::CancelRecheck { k } => {
                 self.rechecks.remove(&k);
