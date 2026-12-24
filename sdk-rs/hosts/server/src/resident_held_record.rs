@@ -10,6 +10,8 @@ use std::ops::Deref;
 
 use serde_json::{Value, json};
 
+use safe_cex_enforced_risk::host::closed_trade::TradeMemory;
+
 use super::{PositionSide, ScopedStop, Unresolved, engine, side_key};
 
 /// Sides kept per account. Only released ones are ever dropped to keep to it.
@@ -47,12 +49,14 @@ pub struct HeldSides {
     /// The resident's confirmed stops by id, symbol and side, for a rebuilt account's resident on this box
     /// (TEAL-871). Memory only: unlike the holds they are not recorded.
     confirmed: BTreeMap<(String, String, &'static str), ScopedStop>,
-    /// When a resident last kept `confirmed` (epoch ms): the entry outlives its accounts until
+    /// What a resident knows of the account's open trades, for a rebuilt account's too (TEAL-1071). Memory only.
+    trades: TradeMemory,
+    /// When a resident last kept `confirmed` or `trades` (epoch ms): the entry outlives its accounts until
     /// `DELEGATED_RETENTION` past it.
-    confirmed_at: f64,
+    kept_at: f64,
 }
 
-/// How long an entry with confirmed stops and nothing held is kept with no account using it: a
+/// How long an entry with confirmed stops or open trades and nothing held is kept with no account using it: a
 /// retained DELEGATED account lasts as long (`accounts::retention::DELEGATED_RETENTION`).
 const CONFIRMED_FOR_MS: f64 = 48.0 * 60.0 * 60.0 * 1000.0;
 
@@ -317,8 +321,19 @@ impl HeldSides {
             oldest.map(|key| self.confirmed.remove(&key));
         }
         if !self.confirmed.is_empty() {
-            self.confirmed_at = now;
+            self.kept_at = now;
         }
+    }
+
+    pub(super) fn trades(&self) -> &TradeMemory {
+        &self.trades
+    }
+
+    pub(super) fn keep_trades(&mut self, trades: TradeMemory, now: f64) {
+        if !trades.is_empty() {
+            self.kept_at = now;
+        }
+        self.trades = trades;
     }
 
     /// Drops a confirmed stop the trader's own replaced: a venue may list theirs under its id.
@@ -329,10 +344,11 @@ impl HeldSides {
     }
 
     /// Whether the entry carries nothing a later account needs: no hold, and no confirmed stop
-    /// kept within `CONFIRMED_FOR_MS`.
+    /// or open trade kept within `CONFIRMED_FOR_MS`.
     pub(crate) fn idle(&self, now: f64) -> bool {
         self.sides.is_empty()
-            && (self.confirmed.is_empty() || now - self.confirmed_at > CONFIRMED_FOR_MS)
+            && (self.confirmed.is_empty() && self.trades.is_empty()
+                || now - self.kept_at > CONFIRMED_FOR_MS)
     }
 
     /// The record's change count, read to republish on a change.
@@ -738,6 +754,36 @@ mod tests {
             !sides.restore(&with(json!([])), "main", NOW),
             "once: the side is already held"
         );
+    }
+
+    // TEAL-1071: what is known of the open trades is wanted as long.
+    #[test]
+    fn open_trades_outlive_their_accounts_for_a_retention_period() {
+        let mut state = safe_cex_enforced_risk::host::state::AutoStopState::new(
+            safe_cex_enforced_risk::settings::with_enforced_risk_defaults(&json!({})),
+            &json!(null),
+            &json!({ "main": { "BTCUSDT": { "long": {
+                "value": 25.0, "from": { "kind": "amount", "value": 100 },
+            } } } }),
+            &json!({}),
+        );
+        let view = safe_cex_enforced_risk::host::closed_trade::TradesView {
+            positions: &[],
+            positions_loaded: true,
+            positions_complete: false,
+            balance_loaded: true,
+            live: true,
+            positions_requested_at: None,
+            positions_undated: 0,
+            has_market: &|_| true,
+        };
+        state.follow_closed_trades("main", None, &view, NOW);
+        let mut sides = HeldSides::default();
+        sides.keep_trades(state.trade_memory(), NOW);
+        assert!(!sides.idle(NOW + CONFIRMED_FOR_MS));
+        assert!(sides.idle(NOW + CONFIRMED_FOR_MS + 1.0));
+        sides.keep_trades(TradeMemory::default(), NOW);
+        assert!(sides.idle(NOW), "none is left");
     }
 
     fn scoped(id: &str, at: f64) -> ScopedStop {

@@ -4000,6 +4000,7 @@ impl Registry {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn release_twaps_for_test(&self, user: &str, init: &InitPayload, twaps: &[&str]) {
         let name = identity::registry_name(user, init).unwrap();
         let until = tokio::time::Instant::now() + retention::DELEGATED_RETENTION;
@@ -5702,6 +5703,7 @@ pub mod testing {
     /// Whether a signature or resident write in flight holds the account's signer, which refuses
     /// a return to the browser `Busy`.
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn signer_busy(account: &Account) -> bool {
         matches!(
             account.signing.return_to_browser(0, Arc::new(|_| true)),
@@ -5711,6 +5713,7 @@ pub mod testing {
 
     /// The resident Auto SL gate the flag on gives `account`, published in `registry` (TEAL-835).
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn resident_auto_stop_gate_on(
         registry: &Registry,
         account: &Arc<Account>,

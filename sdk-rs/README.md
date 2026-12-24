@@ -231,6 +231,17 @@ REST seeds and other symbols' traffic cannot supply it. The protective-amend
 freshness limit remains five seconds without confirmation; unknown prices stay
 unknown. Spot, options and Hyro retain their existing snapshot/observation rules.
 
+## Algo store reads
+
+Algos read their own copy of an account's store. After each batch of frames the host reads
+only what changed since that copy's last read (`AlgoStore::engine_read`): the ticker rows
+that moved, and the markets with their order minimums only when the catalogue changed. A
+replaced ticker table is read whole. Every Store change to a ticker or market must
+therefore advance its revision, and `Venue::order_minimum` may read venue state only if
+that state changes together with `set_markets`, or the venue calls
+`Store::order_minimums_changed` (Bybit's refresh, which skips unchanged rows). Orders,
+positions and balances are still read whole. `cargo run --release -p safe-cex-algos --example projection_profile` times it.
+
 ## Ticker reference seen-times across table replacement
 
 `Store::reference_seen_at` dates a symbol's last, mark and index price on the

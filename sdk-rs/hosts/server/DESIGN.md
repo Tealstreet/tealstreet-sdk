@@ -1740,12 +1740,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   what it was), and any other mode clears it. The algo host reads whether any live holder
   maintains, and a count of maintaining holds ever recorded (a held socket that stops standing
   down counts too); any other live holder makes the account the client's. It never takes the TEAL-648 lease.
-- **Not on Coinbase (TEAL-1074, `refuses_stop_amends`).** Its engine refuses every stop amend and US futures do not
-  enforce reduce-only, while the maintainer resizes by amending. So the resident sends nothing there, tells a joiner
-  `client`, and logs why once per account host. A client can place a first stop, but its amends are refused too
-  (TEAL-955, `venues/coinbase/CLAUDE.md`), and with none open nothing places one. This is a defence for later: no
-  client delivers a policy yet, so the resident writes nowhere today. Remove it once the maintainer can resize on
-  Coinbase without an amend.
+- **Not on Coinbase yet (TEAL-1074, `refuses_stop_amends`).** Its engine refuses every stop amend. The maintainer replaces
+  a stop there instead (TEAL-1103), but on US futures the engine counts the old stop against the new one's reduce-only size
+  and refuses it. So the resident sends nothing there, tells a joiner `client`, and logs why once per account host. No
+  client delivers a policy yet, so the resident writes nowhere today. Remove it once a replacement gets through.
 - **Advertisement.** When the writer changes it broadcasts `msg` op `auto-stop-writer` with
   `{autoStopWriter: "resident" | "client"}` to live holders, and sends it again to each joiner
   even when it did not change: a joiner is answered as its join is taken, also while a write waits
@@ -1942,7 +1940,15 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   The side is unprotected between the two, never doubled. A refused cancel keeps the old stop and
   places nothing; an unknown one holds the side as above. An untagged placement cut short before
   its answer (its task ended mid-write) is reported as unresolved too; a tagged one is not, since
-  its tag still finds it. The algo port settles the account's pre-dispatch refusals and keeps
+  its tag still finds it. **Coinbase is the exception (TEAL-1103), once the resident may write there:** its engine refuses every stop
+  amend, so a stop is moved or resized by a new one, always placed first (`cancelling_first` does not
+  apply). The old one is cancelled only once a current order list shows the side covered without it.
+  Its US futures do not enforce reduce-only, so a price that crosses both in between can open the
+  opposite position: that short window is chosen over leaving no stop. A refused cancel is sent once
+  more after 1 s, then backs off with both stops resting; the engine proves no orders read, so the new
+  one is never taken back. An unknown cancel holds the side and is never resent. A closed side's own
+  stops are cancelled only if this resident saw it open; after a restart it logs that one is left.
+  Untested on a live account. The algo port settles the account's pre-dispatch refusals and keeps
   partial-effect evidence only for the resident's own commands, each marked for as long as the
   resident awaits its write (answered, refused before it was queued, timed out or drained on a
   rejoin), so no id stays marked for another algo's later command; other algos' answers are
@@ -2101,6 +2107,18 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   again if it sees the side flat; a trade already open on it by then reads as the marked one and is left alone
   until a page judges it or it closes. A loaded balance of no positive, finite amount does not wait: as in NX, it is
   a max loss of 0.
+- **A closed trade's max loss (TEAL-1071).** The resident follows each open trade's frozen max loss from the delivery that
+  brings it, then on every positions read and every change of rows, of what is loaded or of the private connection, writer
+  or not, and while a write of its own is out. Only proof that the trade closed ends it, never time (`closed_trade.rs`;
+  the rule and its limits are in the crate's README, "A closed trade's max loss"). After a restart or a handover that is
+  the exchange's answer or the first complete positions list asked for since. It asks with the engine's `readPositions`,
+  one read for all sides, after 15 s doubling to 5 min, only while it is the writer and only where the venue has the
+  read (`fresh_positions`; Bybit has it except on spot); a round never waits for the answer. `Store::positions_requested_at`
+  dates a complete list by the oldest request behind it, so a list built from several reads is never taken for newer than
+  it is. `Store::positions_undated` counts the lists proven over a stream, which have no date. A page may still hold the
+  ended record in its settings, so the resident drops it from each delivery that carries it unchanged. The resident of an
+  account rebuilt on this box takes that over beside the holds (`HeldSides::keep_trades`), with which trades are in
+  doubt. Neither outlives the process.
 - **Not yet.** `risk.*` events (warnings go to the journal), sizing automated openings, running
   chases/TWAPs in the book, and the store extras the CLI reads (`currency_balances`,
   `balance_info`, `contracts_native`): a percent max loss on a coin-margined or unified account can

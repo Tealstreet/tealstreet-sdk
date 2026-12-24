@@ -463,6 +463,9 @@ pub struct Market {
     pub active: bool,
     pub precision: Precision,
     pub limits: Limits,
+    /// What one unit of an order amount is worth: base, or quote on an inverse market.
+    /// Every size conversion scales by it, so a venue whose amounts are coin publishes 1
+    /// whatever contract value its own catalogue names (TEAL-1113).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub contract_size: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
