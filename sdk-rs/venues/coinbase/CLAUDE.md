@@ -144,3 +144,8 @@ parent still marks it protective. Coinbase cannot edit a stop: an amend is refus
 NotSent, so Auto SL moves one by placing the new stop and cancelling the old. DRB rows report native reduce-only
 and take a parent only from `primary_order_id`/`trigger_order_id` (OTO and
 triggered children), so a lone DRB stop has none; not yet checked live.
+
+## Order units (TEAL-1113)
+
+Only CFM futures are ordered in contracts and publish their contract size. drb, INTX and spot amounts
+are coin, so they publish `contract_size` 1; drb's own `contract_size` is the lot (`precision.amount`).
