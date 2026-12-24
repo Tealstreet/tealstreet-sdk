@@ -7,6 +7,26 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-24 — Phemex and WEEX ceilings after merges that fit alone but not together
+
+Master `dd09eaa6e2` is 770 B over on Phemex and 754 B over on WEEX in
+[its run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851). Both families have been over since `112be83ddf`. Growth since
+[`15788b04f9`](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51464994638), traced run by run:
+
+| merge | phemex B | weex B |
+| --- | ---: | ---: |
+| #4568 (swarm result) | +5123 | +5152 |
+| #4552 (TWAP refusal numbers) | -12 | -15 |
+| #4574 (late chase landings before a nuke) | +1367 | +1532 |
+
+The later merges (#4558, #4559, #4561, #4547) changed neither size. Each cap is rule 17 on master's size:
+plus the 10240 B reserve, rounded up to a KiB. Every other family passed, and its cap is unchanged.
+
+| module | `15788b04f9` B | master B | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| phemex | 2432436 | [2438914](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136200347) | 2438144 | 2449408 |
+| weex | 2303205 | [2309874](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136200289) | 2309120 | 2320384 |
+
 ## 2026-12-24 — #4568 raises five family ceilings
 
 The swarm's combined result (TEAL-1082) first added about 7.4 KB to every family. Writing it with
