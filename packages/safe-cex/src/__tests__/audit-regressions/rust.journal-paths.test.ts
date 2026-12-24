@@ -1,8 +1,8 @@
 import type { ExchangeName, Market } from '../../types';
 
-import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
 import { RustEngineExchange } from '../../exchanges/rust/rust.exchange';
 import { historyCompletenessOf, withHistoryCompleteness } from '../../historyCompleteness';
 import { mapBitunixPositionHistory } from '../../journal/bitunix.position-adapter';
@@ -258,29 +258,183 @@ describe('Rust journal paths follow the TS venue declarations', () => {
       expect(read.limit).toBeUndefined();
     });
 
-    it('keeps any other order-axis gap incomplete', async () => {
-      const { exchange } = canonical(() =>
-        withHistoryCompleteness([...legs], { incomplete: true, reason: 'pageBudget' }),
-      );
-      const records = await exchange.fetchHistoricalPositions(window);
-      expect(records).toEqual([]);
-      expect(records).toHaveProperty('incompleteReason', 'pageBudget');
+    it('waits for an order read a retry can finish, not for one that is always capped', async () => {
+      const gap = (reason: string) => () => withHistoryCompleteness([...legs], { incomplete: true, reason });
+      const passing = await canonical(gap('laterPageFailed')).exchange.fetchHistoricalPositions(window);
+      expect(passing).toEqual([]);
+      expect(passing).toHaveProperty('incompleteReason', 'laterPageFailed');
+      const capped = await canonical(gap('pageBudget')).exchange.fetchHistoricalPositions(window);
+      expect(capped).toHaveLength(1);
+      expect(historyCompletenessOf(capped)).toBeUndefined();
     });
 
-    it.each(['open', 'c1'])('searches outside the lookback for the missed order %s', async (missed) => {
+    it.each(['open', 'c1'])('searches outside the window for the missed order %s', async (missed) => {
       const { exchange } = canonical((c) =>
         retained(c.symbol ? legs.filter((order) => order.id === missed) : legs.filter((order) => order.id !== missed)),
       );
       const records = await exchange.fetchHistoricalPositions(window);
-      expect(records).toHaveLength(1);
+      expect(records).toMatchObject([{ closingOrderIds: ['c1'], openedAt: 1100 }]);
       expect(historyCompletenessOf(records)).toBeUndefined();
     });
 
-    it.each(['open', 'c1'])('stays incomplete when order %s is never found', async (missed) => {
+    it.each(['open', 'c1'])('shows the close alone when order %s is never found', async (missed) => {
       const { exchange } = canonical((c) => retained(c.symbol ? [] : legs.filter((order) => order.id !== missed)));
+      const records = await exchange.fetchHistoricalPositions(window);
+      expect(records).toMatchObject([
+        { closingOrderIds: ['c1'], positionSide: 'both', side: 'long', openedAt: undefined },
+      ]);
+      expect(historyCompletenessOf(records)).toBeUndefined();
+    });
+
+    it('waits for a leg whose search failed', async () => {
+      const { exchange } = canonical((c) => {
+        if (c.symbol) throw new ExchangeError('reset', { message: 'reset', kind: 'network' });
+        return retained([]);
+      });
       const records = await exchange.fetchHistoricalPositions(window);
       expect(records).toEqual([]);
       expect(records).toHaveProperty('incompleteReason', 'unresolvedLifecycle');
+    });
+  });
+
+  describe('TEAL-1127 history before the window', () => {
+    const HOUR = 60 * 60_000;
+    const DAY = 24 * HOUR;
+    const now = 1_795_997_100_000;
+    const from = now - 3 * DAY;
+    const to = from + HOUR;
+    type Trade = { id: string; at: number; side: 'buy' | 'sell'; qty: number; order?: string; price?: number };
+    /** Answers every axis from one list of trades, inside the range each read asks for. */
+    const bybit = (trades: Trade[], fail?: (command: Record<string, unknown>) => unknown) => {
+      const { exchange, command } = make('bybit', {});
+      (exchange as unknown as { utcNow: () => number }).utcNow = () => now;
+      let size = 0;
+      const all = trades.map((trade) => {
+        size += trade.side === 'buy' ? trade.qty : -trade.qty;
+        return { ...trade, order: trade.order ?? trade.id, price: trade.price ?? 100, after: size };
+      });
+      const reads: Array<Record<string, unknown>> = [];
+      command.mockImplementation(async (c) => {
+        reads.push(c);
+        const failure = fail?.(c);
+        if (failure !== undefined) return failure;
+        const seen = all.filter(({ at }) => at >= Number(c.from) && at <= Number(c.to));
+        switch (c.op) {
+          case 'fetchClosedPositions':
+            return seen
+              .filter(({ side }) => side === 'sell')
+              .map(({ order, at, qty }) => ({
+                ...close(order, at),
+                closedSize: String(qty),
+                closedPnl: String(10 * qty),
+              }));
+          case 'fetchOrderHistory':
+            return all
+              .filter(
+                (trade, index) => all.findIndex(({ order }) => order === trade.order) === index && seen.includes(trade),
+              )
+              .map(({ order, at }) => ({ id: order, symbol: 'BTCUSDT', positionSide: 'both', createdTime: at }));
+          case 'fetchFills':
+            return seen.map((t) => ({ ...fill(t.id, t.at, t.side, t.order, t.price), qty: t.qty }));
+          case 'fetchIncome':
+            return seen.map((t) => ({
+              tradeId: t.id,
+              symbol: 'BTCUSDT',
+              positionAfter: String(t.after),
+              executionQuantity: String(t.qty),
+              timestamp: t.at,
+              income: 0,
+              category: 'other',
+            }));
+          default:
+            return [];
+        }
+      });
+      return { exchange, reads, window: { account: 'acct', from, to } };
+    };
+    const buy = (id: string, at: number, qty = 1): Trade => ({ id, at, side: 'buy', qty });
+    const sell = (id: string, at: number, qty = 1): Trade => ({ id, at, side: 'sell', qty, price: 110 });
+
+    it('reads the window alone when nothing was open at its start', async () => {
+      const { exchange, reads, window } = bybit([buy('o', from + 1000), sell('c', from + 2000)]);
+      expect(await exchange.fetchHistoricalPositions(window)).toMatchObject([{ openedAt: from + 1000 }]);
+      expect(reads.map(({ op, symbol, from: start, to: end }) => [op, symbol, start, end])).toEqual([
+        ['fetchClosedPositions', undefined, from, to],
+        ['fetchOrderHistory', undefined, from, to],
+        ['fetchFills', undefined, from, to],
+        ['fetchIncome', undefined, from, to],
+      ]);
+    });
+
+    it('does not look back for a position that was open and stays open', async () => {
+      const { exchange, reads, window } = bybit([buy('o', from - 40 * DAY, 3), sell('c', from + 2000)]);
+      const records = await exchange.fetchHistoricalPositions(window);
+      expect(records).toMatchObject([{ closingOrderIds: ['c'], closedSize: 1, openedAt: undefined }]);
+      expect(historyCompletenessOf(records)).toBeUndefined();
+      expect(reads).toHaveLength(4);
+    });
+
+    it('finds the opening of a position held 40 days, and stops once it is flat', async () => {
+      const { exchange, reads, window } = bybit([
+        buy('old', from - 300 * DAY),
+        sell('old-close', from - 299 * DAY),
+        buy('o', from - 40 * DAY, 2),
+        sell('part', from - 20 * DAY),
+        sell('c', from + 2000),
+      ]);
+      const records = await exchange.fetchHistoricalPositions(window);
+      expect(records).toMatchObject([
+        { openedAt: from - 40 * DAY, closedSize: 2, closeCount: 2, closingOrderIds: ['c', 'part'] },
+      ]);
+      expect(historyCompletenessOf(records)).toBeUndefined();
+      const earliest = Math.min(...reads.map((read) => Number(read.from)));
+      expect(earliest).toBeLessThanOrEqual(from - 40 * DAY);
+      expect(earliest).toBeGreaterThan(from - 48 * DAY);
+      expect(reads.slice(4).every(({ symbol }) => symbol === 'BTCUSDT')).toBe(true);
+
+      // A later window in the same session re-reads only itself and the span that is still open-ended.
+      reads.length = 0;
+      await exchange.fetchHistoricalPositions({ ...window, to: to + 1 });
+      expect(reads).toHaveLength(8);
+    });
+
+    it('stops at two years and shows the close alone', async () => {
+      const { exchange, reads, window } = bybit([buy('o', now - 800 * DAY), sell('c', from + 2000)]);
+      const records = await exchange.fetchHistoricalPositions(window);
+      expect(records).toMatchObject([{ closingOrderIds: ['c'], openedAt: undefined, closedSize: 1 }]);
+      expect(historyCompletenessOf(records)).toBeUndefined();
+      expect(Math.min(...reads.map((read) => Number(read.from)))).toBe(now - 729 * DAY);
+    });
+
+    it('shows the close alone when Bybit refuses older history, and retries a passing failure', async () => {
+      const trades = [buy('o', from - 40 * DAY), sell('c', from + 2000)];
+      const refusing = (kind: 'rejected' | 'network') => (c: Record<string, unknown>) => {
+        if (c.op === 'fetchFills' && c.symbol) throw new ExchangeError('no', { message: 'no', kind });
+        return undefined;
+      };
+      const refused = bybit(trades, refusing('rejected'));
+      const records = await refused.exchange.fetchHistoricalPositions(refused.window);
+      expect(records).toMatchObject([{ closingOrderIds: ['c'], openedAt: undefined }]);
+      expect(historyCompletenessOf(records)).toBeUndefined();
+      const passing = bybit(trades, refusing('network'));
+      await expect(passing.exchange.fetchHistoricalPositions(passing.window)).rejects.toThrow('no');
+    });
+
+    it('finds the earlier position a resting order also closed', async () => {
+      const { exchange, window } = bybit(
+        [
+          buy('a', from - 2 * HOUR),
+          { ...sell('r1', from - HOUR), order: 'resting' },
+          buy('b', from + 1000),
+          { ...sell('r2', from + 2000), order: 'resting' },
+        ],
+        (c) => (c.op === 'fetchClosedPositions' ? [{ ...close('resting', from + 2000), closedSize: '2' }] : undefined),
+      );
+      const records = await exchange.fetchHistoricalPositions(window);
+      expect(records).toMatchObject([
+        { closedSize: 1, closedAt: from - HOUR, closingOrderIds: ['resting'] },
+        { closedSize: 1, closedAt: from + 2000, closingOrderIds: ['resting'] },
+      ]);
     });
   });
 
@@ -329,7 +483,7 @@ describe('Rust journal paths follow the TS venue declarations', () => {
     });
     const records = await exchange.fetchHistoricalPositions({ account: 'acct', from: 1, to: 3000 });
     expect(command).toHaveBeenCalledWith(
-      { op: 'fetchClosedPositions', symbol: undefined, from: 1 - 14 * 86400000, to: 3000 },
+      { op: 'fetchClosedPositions', symbol: undefined, from: 1, to: 3000 },
       { report: false },
     );
     expect(records.map((record) => record.positionSide)).toEqual([PositionSide.Long, PositionSide.Short]);
@@ -337,13 +491,30 @@ describe('Rust journal paths follow the TS venue declarations', () => {
     expect(records).toHaveLength(2);
   });
 
-
   it.each([{ orders: [] }, { orders: [{ id: 'known', positionSide: PositionSide.Long }] }])(
     'keeps a closed-PnL range unresolved when the order axis omits a closing order: %j',
     async ({ orders }) => {
       const rows = [
-        { symbol: 'BTCUSDT', orderId: 'known', side: 'Sell', closedSize: '1', avgEntryPrice: '100', avgExitPrice: '110', closedPnl: '10', updatedTime: '1001' },
-        { symbol: 'BTCUSDT', orderId: 'missing', side: 'Sell', closedSize: '1', avgEntryPrice: '100', avgExitPrice: '120', closedPnl: '20', updatedTime: '1002' },
+        {
+          symbol: 'BTCUSDT',
+          orderId: 'known',
+          side: 'Sell',
+          closedSize: '1',
+          avgEntryPrice: '100',
+          avgExitPrice: '110',
+          closedPnl: '10',
+          updatedTime: '1001',
+        },
+        {
+          symbol: 'BTCUSDT',
+          orderId: 'missing',
+          side: 'Sell',
+          closedSize: '1',
+          avgEntryPrice: '100',
+          avgExitPrice: '120',
+          closedPnl: '20',
+          updatedTime: '1002',
+        },
       ];
       const original = structuredClone(rows);
       const responses = { fetchClosedPositions: rows, fetchOrderHistory: orders };
@@ -680,10 +851,20 @@ describe('Rust journal paths follow the TS venue declarations', () => {
   });
 
   it('retains a positively joined one-way leg', async () => {
-    const row = { symbol: 'BTCUSDT', orderId: 'one-way', side: 'Sell', closedSize: '1', avgEntryPrice: '100', avgExitPrice: '110', closedPnl: '10', updatedTime: '1001' };
+    const row = {
+      symbol: 'BTCUSDT',
+      orderId: 'one-way',
+      side: 'Sell',
+      closedSize: '1',
+      avgEntryPrice: '100',
+      avgExitPrice: '110',
+      closedPnl: '10',
+      updatedTime: '1001',
+    };
     // Variant closed-PnL aggregate path; canonical bybit's one-way join is in bybit.lifecycles.test.ts.
     const { exchange } = make('bybitdemo', {
-      fetchClosedPositions: [row], fetchOrderHistory: [{ id: 'one-way', positionSide: 'both' }],
+      fetchClosedPositions: [row],
+      fetchOrderHistory: [{ id: 'one-way', positionSide: 'both' }],
     });
     const records = await exchange.fetchHistoricalPositions({ account: 'acct', from: 1, to: 2000 });
     expect(records).toHaveLength(1);
@@ -795,7 +976,9 @@ describe('Rust journal paths follow the TS venue declarations', () => {
     const { exchange } = make('okx', { fetchClosedPositions: [inverse] });
     exchange.store.apply(
       nativeFixture(
-        { markets: [market({ id: 'BTC-USD-SWAP', symbol: 'BTCUSD', quote: 'USD', contractSize: 100, isInverse: true })] },
+        {
+          markets: [market({ id: 'BTC-USD-SWAP', symbol: 'BTCUSD', quote: 'USD', contractSize: 100, isInverse: true })],
+        },
         exchange.store.markets.map((row) => row.symbol),
       ),
     );

@@ -343,10 +343,10 @@ describe('main-thread Rust trading routing', () => {
     expect(records.length).toBe(1);
     expect(calls).toEqual([
       { method: 'fetchEngineCapabilities', args: [] },
-      { method: 'fetchClosedPositions', args: [{ ...window, from: window.from - 14 * 86400000 }] },
-      { method: 'fetchHistoricalOrders', args: [{ ...window, from: window.from - 14 * 86400000 }] },
-      { method: 'fetchHistoricalFills', args: [{ ...window, from: window.from - 14 * 86400000 }] },
-      { method: 'fetchIncomeHistoryRange', args: [window.from - 14 * 86400000, window.to] },
+      { method: 'fetchClosedPositions', args: [window] },
+      { method: 'fetchHistoricalOrders', args: [window] },
+      { method: 'fetchHistoricalFills', args: [window] },
+      { method: 'fetchIncomeHistoryRange', args: [window.from, window.to] },
     ]);
     expect(main!.hasStarted).toBe(false);
   });

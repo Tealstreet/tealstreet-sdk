@@ -71,8 +71,8 @@ export type PositionInterval = {
    * real — but `openedAt` is a floor, not the answer.
    */
   readonly complete: boolean;
-  /** True when a single fill crossed zero, closing this position and opening the next. */
-  readonly closedByFlip: boolean;
+  /** On a closed interval: whether one fill crossed zero, closing it and opening the next. */
+  readonly closedByFlip?: boolean;
 
   /**
    * Size-weighted average price of the fills that BUILT the position, and of those that
@@ -211,7 +211,6 @@ const finish = (
   maxSize: position.maxSize,
   closedSize: position.closedSize,
   complete: position.complete,
-  closedByFlip: false,
   avgEntryPrice: position.entryQty > 0 ? position.entryNotional / position.entryQty : 0,
   avgExitPrice: position.exitQty > 0 ? position.exitNotional / position.exitQty : 0,
   // UNDEFINED when the population is mixed, not just when it is empty. A partial sum
@@ -280,7 +279,10 @@ export const reconstructPositionIntervals = (
     closingExecutionId?: string,
     flip = false,
   ) => {
-    const interval = { ...finish(position, symbol, leg, at, closingExecutionId), closedByFlip: flip };
+    const interval = {
+      ...finish(position, symbol, leg, at, closingExecutionId),
+      ...(at === undefined ? {} : { closedByFlip: flip }),
+    };
     intervals.push(interval);
     options.onInterval?.(interval, sources?.get(position) ?? []);
   };

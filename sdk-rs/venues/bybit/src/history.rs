@@ -866,7 +866,8 @@ impl BybitLinear {
                         cx,
                         VenueError::new(
                             "Bybit history pagination is incomplete or did not advance",
-                        ),
+                        )
+                        .kind(ErrorKind::Rejected),
                     );
             }
             CursorStep::Done | CursorStep::Stalled(_) => self.next_window(cx, command),
