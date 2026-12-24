@@ -359,14 +359,9 @@ fn unknown_unsupported_amend_http_503_stops_before_fallback() {
 }
 
 #[test]
-fn after_failure_fallback_places_without_an_additional_detail_gate() {
+fn after_failure_fallback_replacement_refusal_ends_without_another_write() {
     let (mut e, _) = startup();
     let replacement = fallback_to_replacement(&mut e, 999);
-    assert_eq!(
-        replacement.method,
-        safe_cex_engine::Method::Post,
-        "TS goes directly from cancellation to replacement"
-    );
     assert!(replacement.url.ends_with("/place_order"));
     reply(
         &mut e,
@@ -778,7 +773,8 @@ fn native_amend_preserves_order_identity_and_attached_siblings() {
 }
 #[test]
 fn standalone_tpsl_amend_uses_raw_id_and_preserves_sibling() {
-    let (mut e, _) = startup();
+    let (mut e, socket) = startup();
+    event(&mut e, socket, TPSL_SIZED);
     e.handle(
         1.0,
         Event::Command(Command::AmendOrder {
@@ -1001,7 +997,7 @@ fn full_tpsl_without_credentials_completes_with_error() {
 }
 
 #[test]
-fn fallback_uses_the_ts_prepared_quantity_without_a_detail_read() {
+fn fallback_places_what_a_fill_during_its_cancel_left() {
     let (mut e, s) = startup();
     e.handle(
         1.0,
@@ -1033,10 +1029,13 @@ fn fallback_uses_the_ts_prepared_quantity_without_a_detail_read() {
         cancel.id,
         r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#,
     );
+    let read = requests(&mut e).remove(0);
+    assert!(read.url.contains("get_order_detail"), "{}", read.url);
+    reply(&mut e, read.id, &final_detail("CANCELED", "2"));
     let replacement = requests(&mut e).remove(0);
     assert!(replacement.url.ends_with("place_order"));
     let b = replacement.body.as_deref().unwrap();
-    assert!(b.contains(r#""qty":"3""#));
+    assert!(b.contains(r#""qty":"1""#));
     assert!(b.contains(r#""tpPrice":"79""#));
     assert!(b.contains(r#""slPrice":"110""#));
     assert!(!b.contains(r#""clientId":"web""#));
@@ -1788,7 +1787,8 @@ fn fallback_to_replacement(e: &mut TestEngine, command: u32) -> safe_cex_engine:
     after_failure_writes(&actions)[0].clone()
 }
 
-fn fallback_to_replacement_actions(e: &mut TestEngine, command: u32) -> Vec<Action> {
+/// Drives an attached edit Bitunix refuses to the read of its cancelled order.
+fn fallback_to_fill_read(e: &mut TestEngine, command: u32) -> safe_cex_engine::HttpRequest {
     e.handle(
         1.0,
         Event::Command(Command::AmendOrder {
@@ -1805,12 +1805,113 @@ fn fallback_to_replacement_actions(e: &mut TestEngine, command: u32) -> Vec<Acti
         r#"{"code":20003,"msg":"The order does not support this operation"}"#,
     );
     let cancel = requests(e).remove(0);
+    assert!(cancel.url.ends_with("/cancel_orders"));
     reply(
         e,
         cancel.id,
         r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#,
     );
+    let read = requests(e).remove(0);
+    assert_eq!(read.method, safe_cex_engine::Method::Get, "{}", read.url);
+    assert!(read.url.contains("get_order_detail"), "{}", read.url);
+    read
+}
+fn final_detail(status: &str, filled: &str) -> String {
+    format!(
+        r#"{{"code":0,"data":{{"symbol":"BTCUSDT","orderId":"one","qty":"3","tradeQty":"{filled}","status":"{status}","orderType":"LIMIT","side":"SELL"}}}}"#
+    )
+}
+fn fallback_to_replacement_actions(e: &mut TestEngine, command: u32) -> Vec<Action> {
+    let read = fallback_to_fill_read(e, command);
+    reply(e, read.id, &final_detail("CANCELED", "1"));
     safe_cex_engine::test_support::prepared_actions(e, 100.0)
+}
+
+#[test]
+fn a_refused_attached_edit_places_only_what_had_not_filled() {
+    let (mut e, _) = startup();
+    let read = fallback_to_fill_read(&mut e, 1110);
+    reply(&mut e, read.id, &final_detail("CANCELED", "1"));
+    let replacement = requests(&mut e).remove(0);
+    assert!(replacement.url.ends_with("/place_order"));
+    let body: serde_json::Value =
+        serde_json::from_str(replacement.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["qty"], "2", "the part that filled is not placed again");
+    assert_eq!(body["tpPrice"], "79");
+}
+
+#[test]
+fn a_refused_attached_edit_places_nothing_once_its_order_has_filled() {
+    for (status, filled) in [("FILLED", "3"), ("CANCELED", "3")] {
+        let (mut e, _) = startup();
+        let read = fallback_to_fill_read(&mut e, 1111);
+        reply(&mut e, read.id, &final_detail(status, filled));
+        let (error, wrote) = failed_without_write(&mut e, 1111);
+        assert!(!wrote, "{status}");
+        assert!(
+            error.contains("Your BTCUSDT order filled before its edit; the edit was not applied"),
+            "{status}: {error}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_attached_edit_places_nothing_when_the_fill_is_not_known() {
+    // Lost, still working, unreadable, another order, and a total below a fill already seen.
+    for answer in [
+        None,
+        Some(final_detail("PART_FILLED", "1")),
+        Some(r#"{"code":0,"data":null}"#.to_owned()),
+        Some(r#"{"code":10007,"msg":"sign error"}"#.to_owned()),
+        Some(final_detail("CANCELED", "1").replace("\"one\"", "\"two\"")),
+        Some(final_detail("CANCELED", "0")),
+    ] {
+        let (mut e, s) = startup();
+        let read = fallback_to_fill_read(&mut e, 1112);
+        event(
+            &mut e,
+            s,
+            r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","side":"Sell","qty":"3","dealAmount":"1","averagePrice":"100"}}"#,
+        );
+        match &answer {
+            Some(body) => reply(&mut e, read.id, body),
+            None => e.handle(
+                0.0,
+                Event::HttpFailed {
+                    request: read.id,
+                    error: "connection reset",
+                },
+            ),
+        }
+        let actions = after_failure_actions(&mut e);
+        assert!(after_failure_writes(&actions).is_empty(), "{answer:?}");
+        let errors: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notice(Notice::CommandFailed {
+                    command: 1112,
+                    error,
+                }) => Some(error),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors.len(), 1, "{answer:?}: {actions:?}");
+        // The edit was refused but its order is cancelled: never "not sent" or "refused".
+        assert_eq!(errors[0].outcome, None, "{answer:?}");
+        let text = errors[0].legacy_text();
+        assert!(
+            text.contains("how much of your BTCUSDT order filled before it was cancelled for this edit, so the rest was not placed again"),
+            "{answer:?}: {text}"
+        );
+        assert_eq!(text.matches("Check your open orders").count(), 1, "{text}");
+        assert_eq!(
+            text.contains("may still be open"),
+            answer
+                .as_ref()
+                .is_some_and(|body| body.contains("PART_FILLED")),
+            "{text}"
+        );
+    }
 }
 
 #[test]
@@ -2078,7 +2179,7 @@ fn parity_parent_rebuild_sends_preserved_off_tick_sibling_after_cancel() {
 #[test]
 // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: bitunix | cancel-recreate-edit-fallback
 // TS packages/safe-cex/src/__tests__/reference/bitunix/bitunix.exchange.ts:1751-1815,2278-2288.
-fn parity_amend_fallback_sends_rounded_payload_directly_after_cancel() {
+fn parity_amend_fallback_sends_the_rounded_payload() {
     let (mut e, socket) = startup();
     event(
         &mut e,
@@ -2090,7 +2191,7 @@ fn parity_amend_fallback_sends_rounded_payload_directly_after_cancel() {
     assert!(replacement.url.ends_with("/place_order"));
     let body: serde_json::Value =
         serde_json::from_str(replacement.body.as_deref().unwrap()).unwrap();
-    assert_eq!(body["qty"], "3");
+    assert_eq!(body["qty"], "2");
     assert_eq!(body["slPrice"], "110");
     assert_eq!(body["tpPrice"], "79");
     reply(

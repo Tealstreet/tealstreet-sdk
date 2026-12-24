@@ -72,7 +72,7 @@ pub use safe_cex_venue_lighter::registration as lighter_registration;
 mod paradex_setup;
 #[cfg(feature = "txflow")]
 mod txflow_setup;
-#[cfg(any(feature = "phemex", feature = "okx"))]
+#[cfg(any(feature = "phemex", feature = "okx", feature = "bybit"))]
 pub use construction::HelperCapabilities;
 pub use construction::{
     BridgeConstruction, PublicMode, SetupMapping, remote_signing_policy, signer_setup_mapping,

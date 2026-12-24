@@ -416,7 +416,8 @@ fn mixed_cancel_unknown_first_preserves_caller_index_and_journal_order() {
 #[test]
 fn partial_cancel_is_effective_before_its_rejection_is_reported() {
     for ordinary in ["one", "one__tp"] {
-        let (mut e, _) = startup();
+        let (mut e, socket) = startup();
+        event(&mut e, socket, TPSL_SIZED);
         e.handle(
             1.0,
             Event::Command(Command::CancelOrders {
@@ -526,6 +527,12 @@ fn after_failure_fallback_replacement_loss_is_an_unknown_write() {
         &mut e,
         cancel.id,
         r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#,
+    );
+    let read = requests(&mut e).remove(0);
+    reply(
+        &mut e,
+        read.id,
+        r#"{"code":0,"data":{"symbol":"BTCUSDT","orderId":"one","qty":"3","tradeQty":"1","status":"CANCELED"}}"#,
     );
     let replacement = requests(&mut e).remove(0);
     assert_eq!(replacement.method, safe_cex_engine::Method::Post);

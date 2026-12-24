@@ -820,6 +820,9 @@ pub struct PlaceOrderOpts {
         skip_serializing_if = "Option::is_none"
     )]
     pub attached_stop_scope: Option<AttachedStopScope>,
+    /// The resting stop this one replaces. Only Coinbase reads it (TEAL-1122).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces_order_id: Option<String>,
 }
 
 impl PlaceOrderOpts {
@@ -847,6 +850,17 @@ impl PlaceOrderOpts {
         (self.reduce_only == Some(true) || self.close == Some(true)) && self.has_attached_legs()
     }
 
+    /// TEAL-1181: a limit order that may rest carrying a non-zero stop-loss or take-profit.
+    /// IOC and FOK never rest. A price that would cross counts too: its remainder can rest.
+    pub fn resting_entry_with_attached_legs(&self) -> bool {
+        self.kind == OrderType::Limit
+            && !matches!(
+                self.time_in_force,
+                Some(TimeInForce::ImmediateOrCancel | TimeInForce::FillOrKill)
+            )
+            && self.has_attached_legs()
+    }
+
     /// A non-zero attached stop-loss or take-profit, which split-bracket venues place as
     /// their own legs (AGT-214 names them in the write plan).
     pub fn has_attached_legs(&self) -> bool {
@@ -859,6 +873,14 @@ impl PlaceOrderOpts {
 /// AGT-120: one copy for every venue. Like [`stop_entry_legs_refusal`] it omits "nothing
 /// was sent": the outcome is `NotSent` and the app's placement toast already says so.
 pub const REDUCE_ONLY_LEGS_REFUSAL: &str = "A stop-loss or take-profit can't be attached to a reduce-only order. Place it as its own order.";
+
+/// The refusal where [`crate::Capabilities::refuses_resting_entry_legs`] holds (TEAL-1181).
+pub fn resting_entry_legs_refusal(venue: Option<&str>) -> String {
+    let venue = venue.unwrap_or("This exchange");
+    format!(
+        "{venue} can't attach a stop-loss or take-profit to a limit order that may rest. Place it after the order fills, or use a market order."
+    )
+}
 
 /// One refusal copy for every venue that cannot attach legs to a stop entry (AGT-115).
 /// It omits "nothing was sent": the outcome is `NotSent`, and the app's placement
@@ -991,6 +1013,44 @@ mod tests {
             stop_entry_legs_refusal("OKX"),
             "Attaching a stop-loss or take-profit to a stop entry isn't supported on OKX. Place the stop-loss after the entry fills."
         );
+    }
+
+    #[test]
+    fn only_a_limit_that_may_rest_with_a_non_zero_leg_is_a_resting_entry() {
+        for (kind, extra, expected) in [
+            ("limit", r#","stopLoss":1"#, true),
+            ("limit", r#","takeProfit":2"#, true),
+            (
+                "limit",
+                r#","timeInForce":"GoodTillCancel","stopLoss":1"#,
+                true,
+            ),
+            ("limit", r#","timeInForce":"PostOnly","takeProfit":2"#, true),
+            (
+                "limit",
+                r#","timeInForce":"ImmediateOrCancel","stopLoss":1"#,
+                false,
+            ),
+            (
+                "limit",
+                r#","timeInForce":"FillOrKill","stopLoss":1"#,
+                false,
+            ),
+            ("limit", r#","stopLoss":0,"takeProfit":null"#, false),
+            ("limit", "", false),
+            ("market", r#","stopLoss":1"#, false),
+        ] {
+            let order: PlaceOrderOpts = serde_json::from_str(&format!(
+                r#"{{"symbol":"BTCUSDT","type":"{kind}","side":"buy","amount":1{extra}}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                order.resting_entry_with_attached_legs(),
+                expected,
+                "{kind}{extra}"
+            );
+        }
+        assert!(resting_entry_legs_refusal(None).starts_with("This exchange can't attach"));
     }
 
     #[test]

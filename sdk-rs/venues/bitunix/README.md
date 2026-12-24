@@ -16,6 +16,52 @@ updates the baseline before the command completes. Missing, ambiguous
 or unreadable evidence leaves the command Unknown. The read never resends the
 write.
 
+## Every TP/SL closes (TEAL-1145)
+
+The TP/SL list is asked for by position and never says reduce-only, so every row on it, whole or
+sized, is listed reduce-only. Sized rows used to be listed without it. The max-loss rule then read a
+long's own stop as a resting short entry with no readable stop, and told the trader to cancel it.
+
+## Two-leg TP/SL after a reload (TEAL-972)
+
+The pending TP/SL list gives no type, and no other documented read does. A position TP/SL with
+both legs and a sized one that an edit gave a second leg list the same fields (both captured live
+2026-12-23). Listing the first as sized made Auto SL replace the trader's stop and lose the take
+profit, so an untyped row with both legs at one size is listed whole (amount 0, reduce-only) unless
+something proves it sized:
+
+- a push typed `TPSL` (a push typed `POSITION_TPSL`, or our own whole placement, proves it whole);
+- unequal leg sizes, or a leg that executes as a limit;
+- another order on that position proven whole, since a position holds only one position TP/SL;
+- the position's fills. The list keeps the size the position had when the TP/SL was placed; adds,
+  partial closes and edits leave it. When the row's size is not the position's size now, one
+  `/trade/get_history_trades?positionId=` read rebuilds every size it has had. A row at none of
+  them is sized, but only once a second read, made after a newer list, says the same: the position
+  and its fills can both be one add behind the list.
+
+The fills prove nothing when they do not add up to the position now or the read fails (both backed
+off and retried), or when the position has over 100 of them. That `positionId`
+filters is confirmed on one account; unfiltered fills would rarely add up to the position.
+`NativeOrder.untyped_size` marks a row not yet proven either way, and it never enters
+`full_position_ids`. An edited sized TP/SL whose size the position once had stays unproven until a
+typed push.
+
+A position can list several unproven rows. At most one is its own TP/SL, so only the largest is
+listed whole; of equal sizes, the older, which the list gives last (both live captures were newest
+first). That is a guess: a partial TP/SL larger or older than the position's own is listed whole
+in its place until a typed push. No write relies on it.
+
+`/tpsl/position/modify_order` names no order: live on 2026-12-23, an edit meant for a partial TP/SL
+moved the trader's whole stop. So every unproven row is edited through `/tpsl/modify_order`, with
+its own ID and listed size. In the same capture that changed exactly the order named, and its push
+gave the type. A whole one placed at half the position's later size was edited that way and then
+triggered: it closed the entire position (one observation).
+
+A new whole stop or take profit placed alone would copy the other leg from an unproven order, and
+cancelling one leg of such an order would place the other again as a kind nobody has proven. Both
+are refused NotSent. Placing both legs together copies nothing and is sent. Moving one of its legs
+brings the typed push that settles the order.
+
 ## TP/SL cancel confirmation (TEAL-919)
 
 `/tpsl/cancel_order` answers code zero with `{"orderId":"…","clientId":null}`
