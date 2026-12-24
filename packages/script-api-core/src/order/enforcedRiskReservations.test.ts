@@ -1,9 +1,12 @@
+import type { EnforcedRiskBook } from './enforcedRisk';
 import type { EnforcedRiskReservations, ReservationLeg } from './enforcedRiskReservations';
 
 import { describe, expect, it } from 'vitest';
 
-import { OrderSide, OrderStatus } from '@tealstreet/safe-cex/src/types';
-import { enforcedRiskBook } from './enforcedRisk.fixtures';
+import { OrderSide, OrderStatus, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { autoStopPrice } from './enforcedRisk';
+import { enforcedRiskBook, openPosition } from './enforcedRisk.fixtures';
+import { DEFAULT_ENFORCED_RISK_BUFFER_BPS } from './enforcedRiskSettings';
 import {
   absorbFills,
   acknowledgeSend,
@@ -75,6 +78,19 @@ const countedBeside = (state: EnforcedRiskReservations, side: OrderSide) =>
     .filter((entry) => entry.side === side)
     .reduce((total, entry) => total + entry.nativeSize, 0);
 
+const positionSideOf = ({ side }: Direction) => (side === OrderSide.Buy ? PositionSide.Long : PositionSide.Short);
+const openAt = (direction: Direction, size: number) =>
+  openPosition(positionSideOf(direction), size, PRICE, undefined, {
+    positionMode: direction.leg === 'net' ? PositionMode.OneWay : PositionMode.Hedged,
+  });
+
+/** How far from the entry Auto SL puts its stop on this book. */
+const stopDistanceOf = (direction: Direction, book: EnforcedRiskBook) => {
+  const stop = autoStopPrice(book, positionSideOf(direction));
+  if (stop.kind !== 'price') throw new Error(`no auto stop price: ${JSON.stringify(stop)}`);
+  return Math.abs(PRICE - stop.price);
+};
+
 /** The host's ledger and its store position, absorbing after every event as a host does. */
 const hostOf = ({ side, leg, sign }: Direction, held: number) => {
   let state = NO_RESERVATIONS;
@@ -118,6 +134,10 @@ const hostOf = ({ side, leg, sign }: Direction, held: number) => {
     },
     apply: (change: (current: EnforcedRiskReservations) => EnforcedRiskReservations) => settle(change(state)),
     state: () => state,
+    stopDistance: () => {
+      const book = enforcedRiskBook({ positions: [openAt({ name: '', side, leg, sign }, sign * position)] });
+      return stopDistanceOf({ name: '', side, leg, sign }, withReservations(book, state, ACCOUNT, SYMBOL));
+    },
     counted: () => sign * position + countedBeside(state, side),
   };
 };
@@ -317,17 +337,29 @@ describe.each(DIRECTIONS)('TEAL-1150: $name, nothing unproven is taken as includ
     expect(countedBeside(host.state(), direction.side)).toBe(1);
   });
 
-  it('accepted edge: an unreserved order whose frame beats its fill can stand in for a send until its frame', () => {
-    const host = hostOf(direction, 0);
-    host.send('s0', 1);
-    host.ack('s0', 'v0');
-    // another device's order of the same size lands with its fill unheard, against the ledger's premise
-    host.frame(1);
-    host.fill('v0', 1);
-    expect(host.counted()).toBe(1);
-    host.frame(1);
-    expect(host.counted()).toBe(2);
-  });
+  it.each(['frame', 'fill'] as const)(
+    "accepted edge: hidden by an unreserved order's early frame, a send tightens the stop on that very %s",
+    (way) => {
+      const host = hostOf(direction, 0);
+      host.send('s0', 0.05);
+      host.ack('s0', 'v0');
+      // another device's order of the same size lands with its fill unheard, against the ledger's premise
+      host.frame(0.05);
+      host.fill('v0', 0.05);
+      expect(host.counted()).toBe(0.05);
+      const tooFar = host.stopDistance();
+      // whichever comes first, the frame that holds both orders or the other order's fill: nothing else is waited for
+      if (way === 'frame') host.frame(0.05);
+      else host.fill('elsewhere', 0.05);
+      expect(host.counted()).toBe(0.1);
+      const right = stopDistanceOf(direction, enforcedRiskBook({ positions: [openAt(direction, 0.1)] }));
+      // a heard fill the position does not hold yet also pays the market buffer: nearer by that, never farther
+      const buffer = way === 'fill' ? (PRICE * DEFAULT_ENFORCED_RISK_BUFFER_BPS) / 10_000 : 0;
+      expect(host.stopDistance()).toBeLessThanOrEqual(right + 1e-6);
+      expect(host.stopDistance()).toBeGreaterThanOrEqual(right - buffer - 1e-6);
+      expect(right).toBeLessThan(tooFar);
+    },
+  );
 
   it('a long journal absorbs nothing while a part of the move is unexplained', () => {
     const host = hostOf(direction, 0);
