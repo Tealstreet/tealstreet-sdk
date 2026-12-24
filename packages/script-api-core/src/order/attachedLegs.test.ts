@@ -3,7 +3,7 @@ import type { Order } from '@tealstreet/safe-cex/src/types';
 import { describe, expect, it } from 'vitest';
 
 import { OrderSide, OrderStatus, OrderStopScope, OrderType } from '@tealstreet/safe-cex/src/types';
-import { attachedLegEntry, attachedStopLegOf, isAttachedOrder } from './attachedLegs';
+import { attachedLegEntry, attachedLegParent, attachedStopLegOf, isAttachedOrder } from './attachedLegs';
 
 const order = (overrides: Partial<Order>): Order =>
   ({
@@ -43,6 +43,15 @@ describe.each([
     expect(attachedStopLegOf(entry, [entry, takeProfit])).toBeUndefined();
     expect(attachedStopLegOf(entry, [entry, { ...leg, reduceOnly: true }])).toBeUndefined();
     expect(attachedStopLegOf(entry, [entry, { ...leg, amount: 0.0005 }])).toBeUndefined();
+  });
+
+  it('names the entry of a stop of any size, which is not a leg’s own rule (TEAL-1177)', () => {
+    for (const amount of [0.0005, 0.001, 0.002]) {
+      expect(attachedLegParent({ ...leg, amount }, [entry, leg])).toBe(entry);
+    }
+    expect(attachedLegEntry({ ...leg, amount: 0.002 }, [entry, leg])).toBeUndefined();
+    expect(attachedLegParent({ ...leg, side }, [entry, leg])).toBeUndefined();
+    expect(attachedLegParent({ ...leg, reduceOnly: true }, [entry, leg])).toBeUndefined();
   });
 
   it('ignores a parentId that only names a client id or the row itself', () => {

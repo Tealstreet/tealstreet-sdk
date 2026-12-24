@@ -117,6 +117,7 @@ const boundOrder = (order: OemsOrderRef): OemsOrderRef => ({
   price: num(order.price),
   reduceOnly: order.reduceOnly === true,
   ...(order.closesPosition === true ? { closesPosition: true } : {}),
+  ...(typeof order.attachedTo === 'string' ? { attachedTo: clipName(order.attachedTo) } : {}),
   ...optionFlag(order),
 });
 
@@ -134,6 +135,7 @@ const boundMarket = (market: OemsMarketRef): OemsMarketRef => ({
   symbol: clipName(market.symbol),
   account: clipName(market.account),
   lastPrice: num(market.lastPrice),
+  ...(market.markPrice === undefined ? {} : { markPrice: num(market.markPrice) }),
   amountStep: num(market.amountStep),
   priceStep: num(market.priceStep),
   minAmount: num(market.minAmount),

@@ -151,12 +151,10 @@ export interface OemsOrderRef extends OemsOrderAddress {
   readonly nativeRemaining: number | null;
   readonly price: number;
   readonly reduceOnly: boolean;
-  /**
-   * True only on a stop that can only close though its row does not say reduce-only: one on the whole
-   * position, or the leg attached to a resting entry. Absent means a stop that is not reduce-only opens a
-   * position, so raising its size is held to the fat-finger limit (TEAL-1167).
-   */
+  /** True only on a stop on the whole position, which can only close though its row may not say reduce-only. */
   readonly closesPosition?: boolean;
+  /** The id of the resting entry on the same account a stop or take profit is attached to. Absent when it is attached to none. */
+  readonly attachedTo?: string;
   /**
    * True only on an option market (a call or a put). Optional so producers
    * that predate options stay valid; absent reads as not an option. The
@@ -210,6 +208,8 @@ export interface OemsMarketRef {
   /** Last traded price. Present for symbols with no position, where there is
    *  no `markPrice` to read one from. */
   readonly lastPrice: number;
+  /** The venue's mark price. Absent when it publishes none; a consumer then reads `lastPrice`. */
+  readonly markPrice?: number;
   /** Lot step, in the venue's NATIVE units — `market.precision.amount`, which
    *  every adapter maps from the venue's own `lotSz` / `qtyStep`. */
   readonly amountStep: number;

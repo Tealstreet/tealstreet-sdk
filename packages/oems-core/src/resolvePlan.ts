@@ -1,7 +1,9 @@
 import type { OemsContext, OemsMarketRef, OemsOrderRef, OemsPositionRef } from './context.types';
 import type { OemsIntent, OemsIntentKind, OemsOrderScope, OemsPlan, OemsPositionScope } from './intent.types';
 import type { OemsWriteMethod } from './surface';
+import type { AmendTerms } from '@tealstreet/script-api-core/src/order/amendFatFinger';
 
+import { amendFatFingerProblem } from '@tealstreet/script-api-core/src/order/amendFatFinger';
 import { roundCloseSize, roundToStep } from '@tealstreet/script-api-core/src/order/rounding';
 import {
   assertCloseLikeOrderAmount,
@@ -873,40 +875,61 @@ const resolveStop = (
 };
 
 /** What earlier steps of the same plan leave an order at: a size and a price change are two steps. */
-interface PlannedOrder {
-  readonly total: number;
-  readonly price: number;
-}
-type PlannedOrders = Map<OemsOrderRef, PlannedOrder>;
+type PlannedOrders = Map<OemsOrderRef, AmendTerms>;
 
-/**
- * The host's `assertAmendWithinFatFinger`, made before the card is shown: at the send alone, the steps before a
- * refused amend have already gone (TEAL-1167). Same rule and exemptions; keep the two in step.
- */
-const amendFatFingerProblem = (
+const nativeFilledOf = (order: OemsOrderRef): number =>
+  order.remaining > 0 ? (order.filled * (order.nativeRemaining ?? Number.NaN)) / order.remaining : 0;
+
+const bookTerms = (order: OemsOrderRef, market: OemsMarketRef): AmendTerms => {
+  const total = (order.nativeRemaining ?? Number.NaN) + nativeFilledOf(order);
+  // `roundToStep` answers 0 for an unknown size, which would read as an empty order.
+  return { total: Number.isFinite(total) ? roundToStep(total, market.amountStep) : Number.NaN, price: order.price };
+};
+
+/** The entry a stop or take profit is attached to: the stricter of the book's and the plan's, as the send may see either. */
+const entryTermsOf = (
   context: OemsContext,
   market: OemsMarketRef,
   order: OemsOrderRef,
-  current: PlannedOrder,
-  next: PlannedOrder,
+  planned: PlannedOrders,
+): AmendTerms | undefined => {
+  if (order.attachedTo === undefined) return undefined;
+  const entry = context.orders.find((row) => row.account === order.account && row.id === order.attachedTo);
+  if (!entry) return { total: Number.NaN, price: Number.NaN };
+  const book = bookTerms(entry, market);
+  const plan = planned.get(entry) ?? book;
+  return { total: Math.min(book.total, plan.total), price: Math.max(book.price, plan.price) };
+};
+
+/** The host's own check, made before the card is shown: at the send alone, the steps before a refused one have gone. */
+const amendRefusal = (
+  context: OemsContext,
+  market: OemsMarketRef,
+  order: OemsOrderRef,
+  current: AmendTerms,
+  next: AmendTerms,
+  planned: PlannedOrders,
 ): string | undefined => {
-  if (!(context.fatFingerNotional > 0)) return undefined;
-  if (order.reduceOnly || order.closesPosition === true || order.type === 'take_profit_market') return undefined;
-  const isStop = order.type === 'stop_market' || order.type === 'trailing_stop_market';
-  // Moving a stop's trigger is never refused, only raising its size.
-  const raisesSize = next.total > current.total;
-  const raisesPrice = next.price > current.price && !isStop;
-  if (!raisesSize && !raisesPrice) return undefined;
-  const notional = quoteNotional(next.total, next.price, market);
-  if (!Number.isFinite(notional) || (!market.isInverse && !(next.price > 0))) {
-    return `the size or price of the ${order.symbol} order is unknown, so your fat-finger limit cannot be checked`;
-  }
-  if (notional <= context.fatFingerNotional) return undefined;
-  if (notional <= quoteNotional(current.total, current.price, market)) return undefined;
-  return (
-    `that would make the ${order.symbol} order about ${trim(notional)} notional, ` +
-    `over your ${trim(context.fatFingerNotional)} fat-finger limit`
-  );
+  const problem = amendFatFingerProblem({
+    limit: context.fatFingerNotional,
+    type: order.type,
+    reduceOnly: order.reduceOnly,
+    closesPosition: order.closesPosition === true,
+    entry: entryTermsOf(context, market, order, planned),
+    current,
+    next,
+    markPrice: (market.markPrice ?? 0) > 0 ? (market.markPrice as number) : market.lastPrice,
+    isInverse: market.isInverse,
+    notionalOf: (total, price) => quoteNotional(total, price, market),
+  });
+  if (!problem) return undefined;
+  if (problem.kind === 'overLimit')
+    return (
+      `that would make the ${order.symbol} order about ${trim(problem.notional)} notional, ` +
+      `over your ${trim(context.fatFingerNotional)} fat-finger limit`
+    );
+  const unknown = problem.kind === 'unknownSize' ? 'size' : 'price';
+  return `the ${unknown} of the ${order.symbol} order is unknown, so your fat-finger limit cannot be checked`;
 };
 
 const resolveAmend = (
@@ -960,15 +983,7 @@ const resolveAmend = (
   }
 
   let update: { price: number } | { amount: number };
-  const nativeRemaining = order.nativeRemaining ?? Number.NaN;
-  const nativeFilled = order.remaining > 0 ? (order.filled * nativeRemaining) / order.remaining : 0;
-  const current = planned.get(order) ?? {
-    // `roundToStep` answers 0 for an unknown size, which would read as an empty order.
-    total: Number.isFinite(nativeRemaining + nativeFilled)
-      ? roundToStep(nativeRemaining + nativeFilled, market.amountStep)
-      : Number.NaN,
-    price: order.price,
-  };
+  const current = planned.get(order) ?? bookTerms(order, market);
   if (hasPrice) {
     update = { price: value };
   } else {
@@ -977,6 +992,7 @@ const resolveAmend = (
       return out;
     }
     // The plan's amount is what should rest (nativeRemaining's unit); the engine's is the total.
+    const nativeFilled = nativeFilledOf(order);
     const totalProblem = nativeAmountProblem(context, market, value + nativeFilled, order);
     if (totalProblem) {
       out.reasons.push(totalProblem);
@@ -985,7 +1001,7 @@ const resolveAmend = (
     update = { amount: roundToStep(value + nativeFilled, market.amountStep) };
   }
   const next = 'price' in update ? { ...current, price: update.price } : { ...current, total: update.amount };
-  const fatFingerProblem = amendFatFingerProblem(context, market, order, current, next);
+  const fatFingerProblem = amendRefusal(context, market, order, current, next, planned);
   if (fatFingerProblem) {
     out.reasons.push(fatFingerProblem);
     return out;

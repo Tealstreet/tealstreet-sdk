@@ -36,6 +36,10 @@ host obeys, and that had already happened: the CLI adapter applied none of it.
 `downSizeReduceOrder` took a web `OpenOrder` (`Order & { account }`) and reads
 none of the extra field, so it takes `readonly Order[]` here.
 
+`amendFatFinger.ts` is the fat finger limit for one edit (TEAL-1167, TEAL-1177):
+the Agent's plan runs it before its card is shown and the web host runs it again
+on the live order as it sends. Change the rule there, never in a caller.
+
 **Held size is the larger of the TP side and the SL side, never their sum**
 (`locksPositionSize`, Bitget). Reduce-only limits and take profits fill on a
 favourable move, stops and trailing stops on an adverse one; a close order of
