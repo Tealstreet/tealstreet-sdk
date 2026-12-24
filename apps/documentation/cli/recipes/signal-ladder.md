@@ -61,7 +61,7 @@ position_ and there is no position yet while the limit is resting.
 ### `when (price >= 0.051533) (be +3%)`
 
 Move the stop to your entry once TP1 is reached, with a 3% buffer for slippage.
-[`be`](../reference/commands.md#be) cancels stop losses only — the rest of the
+[`be`](../reference/commands.md#be) replaces stop losses only — the rest of the
 ladder stays where it is.
 
 The offset is a plain direction, not a side-aware one: `+` is up the price

@@ -185,6 +185,8 @@ pub struct Running {
     lease_parked: AtomicBool,
     restores: OnceLock<crate::interruption::RestoreGuard>,
     released: OnceLock<crate::accounts::ReleasedTwapGuard>,
+    /// The page whose removal stops the account, waiting to hear how the stop ended.
+    leaving: Mutex<Option<LeavingPage>>,
     /// Set by an explicit Cosigned choice, with its deadline, before it queues `Dispose`.
     release_marked: Mutex<Option<tokio::time::Instant>>,
     unheard_budget: &'static UnheardBudget,
@@ -208,6 +210,7 @@ impl Running {
             lease_parked: AtomicBool::new(false),
             restores: OnceLock::new(),
             released: OnceLock::new(),
+            leaving: Mutex::new(None),
             release_marked: Mutex::new(None),
             unheard_budget: &UNHEARD,
             risk_revision: std::sync::atomic::AtomicU64::new(0),
@@ -252,6 +255,17 @@ impl Running {
     }
     pub(crate) fn attach_released(&self, guard: crate::accounts::ReleasedTwapGuard) {
         let _ = self.released.set(guard);
+    }
+    pub(crate) fn page_leaves(&self, page: LeavingPage) {
+        *self.leaving.lock().unwrap() = Some(page);
+    }
+    pub(crate) fn sign_stop_through(&self, link: &safe_cex_remote_signer::SignerLink) {
+        if let Some(page) = &*self.leaving.lock().unwrap() {
+            link.begin_stop(page.socket, page.outbox.clone(), SHUTDOWN_DEADLINE);
+        }
+    }
+    pub(crate) fn take_leaving(&self) -> Option<LeavingPage> {
+        self.leaving.lock().unwrap().take()
     }
     pub(crate) fn mark_released(&self, until: tokio::time::Instant) {
         *self.release_marked.lock().unwrap() = Some(until);
@@ -912,10 +926,18 @@ struct Port {
     devices: RefCell<Devices>,
     /// Errors raised so far, to tell whether a shutdown raised any.
     errors: Cell<u64>,
+    /// The account has a browser signer link (COSIGNED).
+    page_signs: bool,
     running: Arc<Running>,
     /// AGT-37 host notifications; `None` when the lane is off.
     tap: Option<Rc<crate::algo_notify::Tap>>,
+    /// The algos' own orders a stop has yet to see cancelled.
+    own_orders: stop::OwnOrders,
 }
+
+#[path = "algo_stop.rs"]
+mod stop;
+pub(crate) use stop::LeavingPage;
 
 struct PendingAlgoCommand {
     sender: oneshot::Sender<Result<String, VenueError>>,
@@ -2110,22 +2132,25 @@ pub(crate) async fn run_with_identity(
         unheard: RefCell::default(),
         devices: RefCell::default(),
         errors: Cell::new(0),
+        page_signs: link_signer.is_some(),
         running: running.clone(),
         tap: tap.clone(),
+        own_orders: stop::OwnOrders::default(),
     });
     let scope = Scope::new();
     let cx = AlgoCx::new(port.clone(), scope.clone());
     // Chase and TWAP placements are server-initiated; exec and nuke keep `cx`.
-    let tapped = |algo| match &tap {
-        Some(tap) => AlgoCx::new(
-            Rc::new(crate::algo_notify::RejectTap {
-                port: port.clone(),
+    let own_orders = Rc::new(stop::OwnOrdersPort(port.clone()));
+    let tapped = |algo| {
+        let port: Rc<dyn AccountPort> = match &tap {
+            Some(tap) => Rc::new(crate::algo_notify::RejectTap {
+                port: own_orders.clone(),
                 tap: tap.clone(),
                 algo,
             }),
-            scope.clone(),
-        ),
-        None => cx.clone(),
+            None => own_orders.clone(),
+        };
+        AlgoCx::new(port, scope.clone())
     };
     let chasers = safe_cex_chaser::ChaserFactory::new(tapped(crate::host_notify::Algo::Chase));
     let book = chasers.book();
@@ -2794,6 +2819,10 @@ pub(crate) async fn run_with_identity(
     let reason = reason.as_str();
     let (chasers, twaps) = (book.active_chasers(), twap.active_twaps(&name));
     running.record_released_twaps(&twaps);
+    let leaving = disposing.then(|| running.take_leaving()).flatten();
+    if leaving.is_some() {
+        port.own_orders.begin_stop(&chasers, &twaps, &port.store());
+    }
     if let Some(queued) = server_stopped {
         if let Some(tap) = &tap {
             tap.server_stopped(&chasers, &twaps);
@@ -2826,6 +2855,9 @@ pub(crate) async fn run_with_identity(
     let settling = async {
         twap.placements_settled().await;
         book.shutdown(reason).await;
+        if leaving.is_some() {
+            port.own_orders.cancels_answered().await;
+        }
     };
     // The main loop has ended, so the cancels' answers and the rows they close
     // must still be read here, or every drain waits out its deadline.
@@ -2925,6 +2957,9 @@ pub(crate) async fn run_with_identity(
     handle.dispose();
     if let Some(signer) = &link_signer {
         signer.mark_unavailable();
+    }
+    if let Some(page) = leaving {
+        page.stopped(port.own_orders.left(&port.store()));
     }
 }
 
@@ -3086,6 +3121,8 @@ mod tests {
     /// The algo host's port on `account`, as `run` builds it, with no tab attached.
     fn test_port(account: &crate::accounts::Account) -> Port {
         Port {
+            own_orders: stop::OwnOrders::default(),
+            page_signs: false,
             handle: account.handle.clone(),
             client: Cell::new(5),
             store: RefCell::default(),
@@ -3397,6 +3434,30 @@ mod tests {
             .await;
     }
 
+    /// TEAL-1102: EXEC trades through the plain port, whose cancels can name the user's orders.
+    #[tokio::test(flavor = "current_thread")]
+    async fn only_a_chase_or_twap_command_counts_as_its_own_order() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (account, _inbox) = test_account();
+                let port = Rc::new(test_port(&account));
+                let place = || Command::PlaceOrders {
+                    command: 1,
+                    orders: vec![
+                        serde_json::from_value(json!({"symbol":"BTCUSDT","type":"limit","side":"sell","amount":0.001,"price":70000.0}))
+                            .unwrap(),
+                    ],
+                };
+                let exec = port.command(place());
+                assert!(port.own_orders.left(&port.store()).is_empty());
+                let chase = stop::OwnOrdersPort(port.clone()).command(place());
+                assert_eq!(port.own_orders.left(&port.store()).len(), 1);
+                drop((exec, chase));
+                account.handle.dispose();
+            })
+            .await;
+    }
+
     /// TEAL-872 (Claude r1): the algo port hands a command's host authority to the account with
     /// it, so a placement whose authority already ended is never handled; its control is.
     #[tokio::test(flavor = "current_thread")]
@@ -3438,8 +3499,10 @@ mod tests {
                     unheard: RefCell::default(),
                     devices: RefCell::default(),
                     errors: Cell::new(0),
+                    page_signs: false,
                     running: account.running.clone(),
                     tap: None,
+                    own_orders: stop::OwnOrders::default(),
                 };
                 let place = |command| Command::PlaceOrders {
                     command,

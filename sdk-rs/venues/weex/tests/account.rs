@@ -508,6 +508,30 @@ fn truncated_balance_and_missing_position_quantity_preserve_last_good_state() {
     assert_eq!(e.store().positions(), positions);
 }
 
+// WEEX documents `actualPrice` as the execution price once triggered: a market stop has no limit price.
+#[test]
+fn only_a_limit_stop_has_a_conditional_order_price() {
+    for (price, actual, limit) in [
+        ("0", "0", 0.0),
+        ("0", "68850", 0.0),
+        ("68800", "0", 68800.0),
+    ] {
+        for extra in [r#""reduceOnly":true,"planType":"STOP_LOSS","#, ""] {
+            let row = format!(
+                r#"[{{"algoId":812345678901234500,"symbol":"BTCUSDT","side":"SELL","orderType":"STOP_MARKET",{extra}"algoStatus":"UNTRIGGERED","quantity":"0.01","triggerPrice":"68900","price":"{price}","actualPrice":"{actual}","updateTime":1773295700000}}]"#
+            );
+            let (mut e, actions) = started(false);
+            complete(&mut e, &actions, "[]", &row);
+            let order = e.store().order("812345678901234500").unwrap();
+            assert_eq!(
+                order.extra.as_ref().unwrap().conditional_order_price,
+                Some(limit),
+                "{row}"
+            );
+        }
+    }
+}
+
 #[test]
 fn conditional_trigger_is_distinct_from_execution_price_for_amendment() {
     let (mut e, actions) = started(false);
