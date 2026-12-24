@@ -64,8 +64,22 @@ ENFORCED_RISK_PARITY_SCALE=4                              # more cases per famil
 ENFORCED_RISK_PARITY_SEED=1                               # another draw (default 657)
 ```
 
+The oracle also reruns every case whose book has `autoStopLoss` without it
+(`parity/autoStopInvariance.ts`, TEAL-615) and fails if more than the wording
+changed, or if a flagged answer offers `addStopAt` or asks the trader for a stop.
+
 When a divergence comes from an input no host can produce, fix the generator
 and say why in a comment there. Never loosen the comparison.
+
+`autoStopOpening` also draws scaled TEAL-736 books with trader brackets or partly
+filled entries and large, sometimes multi-leg adds. A no-fit refusal names its
+bound only if even one lot per leg fails there with every bracket tightened;
+blaming the full request would misidentify a stuck bracket as an entry bound.
+Diagnostic books project reserved entry brackets too and retain reservation identity;
+admission never moves those reservations. Exact worlds accept repeated evidence of
+one resolved bracket and reject distinct alternatives. An entry shown
+only by a child stop row, or with two distinct known stops, keeps its own terms, as the
+hosts' sends price it.
 
 **The web host's oracle lives in the monorepo.** Its TypeScript (`apps/web/src/order/`) is not on this
 mirror, so `tests/parity_web.rs` runs `parity/web/oracle.ts` from an NX checkout named by
@@ -77,7 +91,7 @@ CI runs it on every SDK PR in `.github/workflows/nx-integration.yml`, against NX
 overlaid, through `harness/run-all-checks.mjs` like every CI cargo test. Elsewhere its checks are `#[ignore]`d,
 and run without `ENFORCED_RISK_NX_ROOT` they fail rather than pass. There is one test per family, and the
 maintainer family runs as four shards (`ENFORCED_RISK_PARITY_SHARD=k/n` in the oracle) so each stays under the
-120 s per-test cap. `web_families_match` holds the oracle's family list to `FAMILIES` in both directions. The
+120 s per-test cap. `web.restingEntryStop` is the same maintainer drawn around resting entries. `web.coinbaseEntryStop` holds only a first Coinbase stop beside a resting entry's to the web: how the web moves, resizes and clears a stop there without an amend (TEAL-1074) is not ported. `web_families_match` holds the oracle's family list to `FAMILIES` in both directions. The
 oracle's stderr and the full divergent cases go to files under `target/tmp/enforced-risk-web-parity/`, never to
 the log, because CI runs in a public mirror's job and the oracle is private NX code. The shared core resolves
 from the checkout that holds this crate, so that checkout needs its own `yarn install` as well as the NX one:
@@ -96,8 +110,93 @@ needs this crate imported there first, so it lands after the import (TEAL-657).
 
 `host/*_tests.rs` are functional tests ported from the web suites, each naming the TS test it comes from.
 
+### An opening is not held for its stop (TEAL-1049)
+
+`decide_enforced_risk_opening` judges a send and a preview alike, on the book with Auto SL's stops where
+they go once the order is sent, moved yet or not. A side whose first stop has not shown yet counts it as still
+to come, except where the venue's engine places none by itself (Orderly), where the trader's whole stop
+holds the slot, or while a stop's owner is unknown.
+
+A move that fails is the maintainer's to finish: it warns and emits `Event::RetryAfter`, 2 s after the first
+failure and doubling to 60 s, which a host keeps on a timer of its own: the side's other recheck can be 180 s away, and must neither hold a
+retry back nor be lost to it. A refused first stop asks for one too, as
+on the web: that pass sends nothing, since the refusal has its own backoff. The wait ends with the trade: a side seen to open or close, or a symbol with
+nothing left on it, starts over from 2 s and emits `Event::CancelRetry`; so does turning Auto SL off, which a
+host reports as it lands (`follow_move_retry_settings`). A trade
+closed and reopened too fast to be seen flat still keeps the old wait (TEAL-1063 is that gap for a refused first
+stop). Once a move lands its warning goes, and a stop still refused is warned about in its own words,
+kept on its backoff. A replacement with
+no answer warns `auto_move_unanswered` and keeps the warning until the stop rests or the side is flat.
+
+An add that needs a resting entry's attached stop moved is refused where no pass can move it (TEAL-1004), since the
+order would be out before its stop could follow. `venues::attached_stop_held_by` is script-api-core's `attachedStopHeldBy`, which
+carries each venue's reason; the `venues` and `web.attachedStopVenues` parity families fail if a copy differs.
+
+A move the venue accepted and that never shows is told as well (TEAL-1080): 15 s after the side's stop is first seen past the auto
+price with nothing left to send (`Event::CheckPastLossAfter`), it warns `auto_stop_past` and retries like a failed move.
+
+A resting entry's stop never holds up the position's own (TEAL-1076). `AutoStopState::is_resting_entry_stop` is the one test
+for such a row, not `parent_id`: KuCoin lists it as `<entry>__stop_loss` with the entry's client id, Hyperliquid as a sized stop
+with our tag that names no entry, so every own sized stop there counts while an own entry rests. The entry counts while it is
+open, creating, updating or canceling, so pass the full order list. Where `venues::leaves_entry_stops`, a pass skips the row, does the side's own stop, and
+warns only while the row sits past the auto price. Elsewhere a refused move of one is raised after the side's own stop is done.
+The "resting before this send" snapshots keep to `is_attached`: a row that names no entry outlives it, and must not be taken for
+the stop just placed.
+The reason is the venue's only where the same order goes through once those stops could move. The web applies it to a
+send no row shows yet as well, and to an order with the trader's own stop; both rest on the unported parts below.
+
+**Nothing calls `decide_enforced_risk_opening` yet.** Not ported, because they rest on the web page's own memory or I/O and no host of this crate sends openings:
+deciding on the stop where it rests after a failed move (`isStopMoveFailed`, `autoMoveStuck`), a first stop held
+back (`isFirstStopHeldBack`), the page's sends that no row shows yet (`isAutoStopSend`), an order with the
+trader's own stop (`autoStopFollows`), the 15 s answer deadline, the orders read after an unknown answer, and
+the hand-over to another session. A host that sends openings on this decision needs the first four. The first matters most:
+without it, every add after a failed or timed-out move is judged as if the stop had moved, so several adds
+together can risk many times the max loss.
+
 Host messages are `host::messages::RuntimeMessage`: the web's `trade.enforced-risk-runtime-*` key, its
 params, and the English default, so a host translates them as the web does today.
+
+### Auto SL telemetry (TEAL-631)
+
+`host::telemetry` records every Auto SL decision, write, lifecycle event, unprotected window and gate
+refusal, so a support engineer can say why a position had no stop or why an add was refused. It only
+records: nothing in it changes what the maintainer does. The maintainer emits each record as
+`Event::Record`, beside its other events, so every host reports the same records through its own
+existing diagnostic path. No host builds them.
+
+- **Shape.** An `AutoStopRecord` serializes to NX `autoStopTelemetry.ts`'s `AutoStopRecord` JSON
+  (`account`, `exchange`, `symbol`, `side`, `at`, `type`, ...). `diagnostic_line()` is the one
+  `auto-sl <type> key=value` text with dotted keys and no braces. A host logs that line.
+- **Decision.** The plan's core answer, how its price was reached (`maxLoss`, `liquidation`,
+  `venueBand`), position size and entry, max loss, committed loss (left out when unbounded), stop
+  state, buffer and stop count. A decision is recorded only when it changes: a mark tick, a
+  balance-driven max loss or a moving liquidation clamp is not a change.
+- **Writes.** Each place, replace, amend, resize and cancel is recorded as `sent`, then `acked`
+  (with ids), `rejected` or `unknown` (with `SendResult::Failed`'s `fields`: outcome, kind, SDK
+  cause code, venue code), or `accountChanged`. A refusal's backoff is recorded as `retryScheduled`.
+- **Lifecycle.** `tightened` and `loosened` (from and to), `resized`, `adopted` (a stop the
+  maintainer did not place, once, even when it leaves the maintainer's stops and comes back),
+  `stopGone` (gone without the maintainer's cancel: the venue cancelled it, it triggered or it
+  filled) and `warning`. Stops are observed only on a loaded, current order list: one still
+  loading or stale records nothing.
+- **Unprotected windows.** An open side with no working standalone loss stop starts a window with
+  its reason: the core's, `placementRejected`, `moveFailed`, `awaitingConfirmation`, `placing` or
+  `balanceUnread`.
+  It ends with `stopLive`, `flat`, `inactive`, `excluded` or `handedOver`. A window still open after
+  `UNPROTECTED_REPORT_AFTER_MS` (20 s) is recorded `overdue` once per episode, carrying its decision
+  and the last venue error. The crate has no clock: the host calls
+  `MaintainerState::check_unprotected` from its timer (`next_unprotected_overdue`), and
+  `end_unprotected_windows` when it stops maintaining an account.
+- **Gate refusals.** A failed pre-entry tighten records the refusal with its candidate decision.
+  A host's own gate records its refusals with `record_gate_refusal`.
+- **No secrets.** Venue and warning text passes `safe_cex_engine::diagnostic::scrub` and is cut to
+  300 characters before it enters a record. The account in a record is the host's label, never a
+  credential. A host's Sentry event carries closed fields only.
+
+The server's resident (`hosts/server/src/resident_auto_stop.rs`) journals every record and sends
+one `resident_auto_stop.unprotected` Sentry event per overdue window. The web keeps its own
+`autoStopTelemetry.ts` until it runs this crate's maintainer (TEAL-657), and then forwards these
+records instead.
 
 ### Auto SL add sizing
 
@@ -120,6 +219,9 @@ refuses there. A floor `noFit` is final and worded the same; without the field,
 one lot fits on the real book with its stop one tick past every entry the search walks
 past (`auto_stop_entry_prices`: working entries, extra entries and the order's legs),
 so a resting entry deeper than the order cannot hide the floor (TEAL-858).
+Where one lot fails without the floor too, `noFit` carries `blockedBy` instead (TEAL-736): the
+market or the deepest entry binds, and the two fields never appear together. The host words the
+floor first, then `blockedBy`.
 
 The seeded Auto SL parity cases explicitly use the legacy tick bound. Both
 harnesses supply a positive distance small enough to leave that bound in force.
@@ -139,6 +241,72 @@ clamps to the floor. An add that fits its max loss at the floor, but whose
 floor lies past the liquidation buffer, answers `liquidation` and is not sized
 down. An add too large for its max loss at the floor is a `noFit` first and is
 capped as usual.
+
+### A resting entry's max loss
+
+While only entries rest on a side, their own stops keep the max loss the entry was placed at; a balance
+move never amends them (TEAL-633). The rule and its cases are the web's (NX `apps/web/src/order/CLAUDE.md`):
+a side not proven flat freezes too without touching an open trade's record, a percentage max loss is read
+without the walk when the walk cannot price the entries, and an opening the live book holds, in its
+`extra_entries` or its own rows, counts as an entry until the venue's list shows it.
+`host/flat_side_tests.rs` holds the cases; the web parity never moves the balance or drops
+`positionsComplete`, so it does not.
+
+The wait on an out-of-date order list is the web's (`staleOrdersWaited`): 15 s, counted apart while the
+private connection is up and down, and started over once by an outage that long or by a drop after a
+steady minute. The host tells the connection with `note_connection`; without it the wait runs on the
+clock alone. A host that runs no round on every frame runs one when the wait ends
+(`stale_orders_wait_ends`).
+
+### A closed trade's max loss
+
+An open trade's frozen max loss ends when its position closes, so the next trade on that side is priced from its
+own balance (TEAL-1071), also on an account whose positions are never proven complete. **Only proof of a close ends
+it**: never time, what was sent from here, or a failed read. Dropping an open trade's record would freeze it again at
+another balance. The rule is the web's (`host/closed_trade.rs`, NX `autoStopClosedTrade.ts`). The proofs:
+
+- A position this host saw leaves a loaded list, whatever the order list says.
+- The exchange answers that the side is flat (`take_side_asks`, `note_side_answer`). It counts for the record it was
+  asked about, though a row shows by the time it arrives. `Open`, `Unlisted` and a failed read keep the record; the
+  host asks again after 15 s, doubling to 5 min.
+- A complete list without the side, on a live connection. A record held before this engine read its first list ends with
+  the first one asked for since, as after a restart. One that came later needs a list that lands 2 s or more after the
+  side was first seen empty, since an exchange can lag a trade that just opened, and that was asked for after the record
+  came or the row was last seen (`positions_requested_at`). A stream's list has no such date (`positions_undated`).
+
+A list whose balance is unread counts as unread: a restarted Hyperliquid engine publishes an empty one.
+
+Until a proof arrives, a side with no row is unsettled (`closed_trade_unsettled`): openings use the max loss set now.
+Its stops may move nearer, never farther, and that hold (`may_be_next_trade`) stays after a row shows, with no time
+limit, because the row may be the next trade's. A stop placed or resized meanwhile goes no farther than Auto SL's own
+nearest stop there (`held_stop_price`). With none resting, the first one takes the smaller of the frozen and the
+current max loss (`first_held_stop`), or the frozen one where no stop fits the current or where the current is a share
+of a balance that is unread or no finite number, which prices as 0. A working entry's own leg is
+not held and does not count as resting: it follows its entry. A leg that names its entry is told by that entry's row, one
+that names none (KuCoin, Hyperliquid) by `is_resting_entry_stop`. The hold outlives unread lists and, through
+`trade_memory` and `take_on_trades`, an account rebuilt on a new engine.
+
+The host calls `follow_closed_trades` when the settings arrive, before any list too, on every frame that brings a
+positions read or changes rows, what is loaded or the connection, and asks at `closed_trades_due`. Rust only, since a
+resident shares the account with a page and cannot save settings: only the writer asks the exchange, and only where the
+venue has the read; one read answers every side that waits; and a record it knows ended is dropped again from each
+delivery that still carries it. `note_auto_stop_trade` and `forget_frozen_max_loss_beyond` drop resting entries'
+records only.
+
+**Known limits**, all but the last keeping the record: a venue without the read, on an account never proven complete,
+keeps a trade that closed unwatched; the next trade there keeps its max loss, with its stop held as above. So does one
+whose next trade fills before the exchange was asked. A trade closed and reopened between two frames, or unwatched,
+looks like one trade. And the hold is memory: a host that restarts and finds the row in its first list has no doubt to
+hold on to, so that stop may then move to the record's max loss.
+
+`host/closed_trade_tests.rs` holds the web's cases and the `web.closedTrade` parity family runs both on seeded frames.
+Three scenes are scripted: the first complete list, asked for or not; a next trade held through an unread list and a
+rebuilt engine; and a next trade's first stop. Four known differences are left out. A web pass polls through an
+out-of-date order list, which this crate leaves to its host. On an unread balance the web's `noteAutoStopTrade` still
+drops an open record when its side is flat. The web cannot date a list, so for a record that came later the web
+takes any positions update, one row's too, that lands 2 s after the side was first seen empty. And a page counts a
+record from a settings read sent before its engine asked for the list. A delivery does not say when its settings were
+read, so it counts from its arrival.
 
 ### Auto SL resize amounts
 

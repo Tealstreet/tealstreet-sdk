@@ -1,3 +1,5 @@
+// The protected signer store is Linux-only, so tests that need it are Linux-only too.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 // Rule 5: display text changes; key waiting, notice ordering and owner fences stay pinned.
 use super::*;
 use crate::delegated::{DelegatedPair, prepare_delegated};
@@ -26,6 +28,7 @@ async fn rebalance_start_rejects_a_retry_bound_to_another_source_boot() {
     assert!(registry.user_drains.status("fixture")["drainId"].is_null());
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn resident_transfer_movement_guards_preserve_retained_signing_and_install_no_latch() {
     tokio::task::LocalSet::new().run_until(async {
@@ -51,6 +54,7 @@ async fn resident_transfer_movement_guards_preserve_retained_signing_and_install
     }).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn resident_transfer_movement_guards_leave_recovery_and_explicit_operator_drains_available() {
     tokio::task::LocalSet::new()
@@ -80,6 +84,7 @@ async fn resident_transfer_movement_guards_leave_recovery_and_explicit_operator_
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn resident_transfer_movement_guards_do_not_keep_an_expired_key_or_another_users_resident() {
     tokio::task::LocalSet::new()
@@ -229,6 +234,7 @@ async fn advance(duration: Duration) {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn delegated_retention_outlives_resume_grace_then_stops_and_revokes_existing_provider_clones()
 {
@@ -270,6 +276,7 @@ async fn delegated_retention_outlives_resume_grace_then_stops_and_revokes_existi
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn delegated_retention_also_covers_nonresumable_disconnects() {
     tokio::task::LocalSet::new()
@@ -293,6 +300,7 @@ async fn delegated_retention_also_covers_nonresumable_disconnects() {
 // AGT-79 replaced `delegated_removal_is_immediate_even_with_another_live_holder`:
 // a page dispose (or orphan) now detaches only its own holder, and the account stops
 // with the last live holder. The hard stops below still stop every holder.
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_page_dispose_detaches_only_its_holder_until_the_last_live_holder_leaves() {
     tokio::task::LocalSet::new()
@@ -335,6 +343,7 @@ async fn a_page_dispose_detaches_only_its_holder_until_the_last_live_holder_leav
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_parked_holder_never_keeps_a_disposed_account_resident() {
     tokio::task::LocalSet::new()
@@ -358,6 +367,7 @@ async fn a_parked_holder_never_keeps_a_disposed_account_resident() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_cosigned_holder_never_keeps_the_delegated_key_resident() {
     tokio::task::LocalSet::new()
@@ -390,6 +400,7 @@ async fn a_cosigned_holder_never_keeps_the_delegated_key_resident() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn hard_stops_still_stop_every_holder() {
     tokio::task::LocalSet::new()
@@ -420,6 +431,7 @@ async fn hard_stops_still_stop_every_holder() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_dispose_never_counts_its_own_registrations_stale_socket() {
     tokio::task::LocalSet::new()
@@ -459,6 +471,7 @@ async fn a_dispose_never_counts_its_own_registrations_stale_socket() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_stale_socket_keeps_only_its_other_registrations_labels() {
     tokio::task::LocalSet::new()
@@ -535,6 +548,7 @@ fn hold_alias(
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn disposing_every_alias_never_leaves_an_earlier_registrations_stale_socket() {
     tokio::task::LocalSet::new()
@@ -560,6 +574,7 @@ async fn disposing_every_alias_never_leaves_an_earlier_registrations_stale_socke
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_remaining_cosigned_alias_never_keeps_the_key_after_its_last_delegated_alias() {
     tokio::task::LocalSet::new()
@@ -582,6 +597,7 @@ async fn a_remaining_cosigned_alias_never_keeps_the_key_after_its_last_delegated
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_detached_label_loses_its_holder_authority_but_the_other_alias_keeps_it() {
     tokio::task::LocalSet::new()
@@ -598,6 +614,7 @@ async fn a_detached_label_loses_its_holder_authority_but_the_other_alias_keeps_i
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn an_admitted_dispose_stops_the_account_without_another_delegated_holder() {
     tokio::task::LocalSet::new()
@@ -620,6 +637,7 @@ async fn an_admitted_dispose_stops_the_account_without_another_delegated_holder(
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn admitted_reconnect_resets_retention_and_another_user_does_not() {
     tokio::task::LocalSet::new()
@@ -692,6 +710,7 @@ async fn admitted_reconnect_resets_retention_and_another_user_does_not() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn retained_jobs_still_refuse_idle_release_after_resume_grace() {
     tokio::task::LocalSet::new()
@@ -729,6 +748,7 @@ async fn retained_jobs_still_refuse_idle_release_after_resume_grace() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn last_live_holder_starts_the_clock_and_stale_account_work_is_dropped() {
     tokio::task::LocalSet::new()
@@ -760,6 +780,7 @@ async fn last_live_holder_starts_the_clock_and_stale_account_work_is_dropped() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn fresh_verified_admission_after_resume_grace_resets_retention_but_a_pending_init_does_not()
 {
@@ -852,6 +873,7 @@ async fn restart_marker_reports_waiting_for_key_and_keeps_restores_paused() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn delegated_cleanup_does_not_leave_a_copy_behind_an_old_resume_holder() {
     tokio::task::LocalSet::new()
@@ -894,6 +916,7 @@ async fn delegated_cleanup_does_not_leave_a_copy_behind_an_old_resume_holder() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn delegated_stopped_accounts_retire_without_rearming_retention() {
     tokio::task::LocalSet::new()
@@ -931,6 +954,7 @@ async fn delegated_stopped_accounts_retire_without_rearming_retention() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn stopped_delegated_resumable_holders_release_only_their_own_incarnation() {
     tokio::task::LocalSet::new()
@@ -967,6 +991,7 @@ async fn stopped_delegated_resumable_holders_release_only_their_own_incarnation(
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn retention_and_explicit_disposal_use_the_identity_key_after_alias_grace() {
     tokio::task::LocalSet::new()
@@ -1038,6 +1063,7 @@ async fn retention_and_explicit_disposal_use_the_identity_key_after_alias_grace(
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn retiring_old_settings_preserves_only_the_published_successors_resident() {
     tokio::task::LocalSet::new()
@@ -1080,6 +1106,7 @@ async fn retiring_old_settings_preserves_only_the_published_successors_resident(
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn ambiguous_retained_labels_require_an_exact_account_for_holder_release() {
     tokio::task::LocalSet::new()
@@ -1127,6 +1154,7 @@ async fn ambiguous_retained_labels_require_an_exact_account_for_holder_release()
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn rejoined_disconnected_alias_disposes_only_its_own_resident() {
     tokio::task::LocalSet::new()
@@ -1178,6 +1206,7 @@ async fn rejoined_disconnected_alias_disposes_only_its_own_resident() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn disconnected_alias_on_a_still_live_socket_can_rejoin_before_disposal() {
     tokio::task::LocalSet::new()
@@ -1210,6 +1239,7 @@ async fn disconnected_alias_on_a_still_live_socket_can_rejoin_before_disposal() 
 
 // Interim authority fence; the maintainer keeps renewal versus long-term early
 // stop undecided. A selected proxy cannot extend its socket-issued authority.
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn retained_proxy_expiry_stops_and_erases_with_a_recorded_reason() {
     tokio::task::LocalSet::new()
@@ -1242,6 +1272,7 @@ async fn retained_proxy_expiry_stops_and_erases_with_a_recorded_reason() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn direct_retention_does_not_inherit_the_socket_proxy_expiry() {
     tokio::task::LocalSet::new()
@@ -1265,6 +1296,7 @@ async fn direct_retention_does_not_inherit_the_socket_proxy_expiry() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn admitted_proxy_reconnect_replaces_the_old_expiry_without_affecting_another_user() {
     tokio::task::LocalSet::new()
@@ -1313,6 +1345,7 @@ async fn admitted_proxy_reconnect_replaces_the_old_expiry_without_affecting_anot
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn retained_proxy_without_transport_authority_stops_and_erases_immediately() {
     tokio::task::LocalSet::new().run_until(async {
@@ -1437,6 +1470,7 @@ async fn successor_publication_control(published: bool) {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn unpublished_settings_successor_cannot_clear_the_residents_retention_deadline() {
     tokio::task::LocalSet::new()
@@ -1444,6 +1478,7 @@ async fn unpublished_settings_successor_cannot_clear_the_residents_retention_dea
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn published_settings_successor_cancels_the_residents_old_retention_deadline() {
     tokio::task::LocalSet::new()
@@ -1658,7 +1693,7 @@ async fn drain_flushes_the_algo_stops_each_host_queues_after_its_dispose() {
             let delivered = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
             let transport: crate::host_notify::Transport = {
                 let delivered = delivered.clone();
-                Arc::new(move |body: Vec<u8>| {
+                Arc::new(move |_: crate::host_notify::Lane, body: Vec<u8>| {
                     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
                     delivered
                         .lock()
@@ -1827,6 +1862,7 @@ async fn joined_as(
 }
 
 // Sam 2026-11-15, "picking one switches at once": the newest explicit choice wins.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_explicit_cosigned_join_erases_the_delegated_key_and_audits_the_algo_stop() {
     tokio::task::LocalSet::new()
@@ -1874,6 +1910,7 @@ async fn an_explicit_cosigned_join_erases_the_delegated_key_and_audits_the_algo_
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_cosigned_join_without_release_still_attaches_to_the_delegated_resident() {
     tokio::task::LocalSet::new()
@@ -1896,6 +1933,7 @@ async fn a_cosigned_join_without_release_still_attaches_to_the_delegated_residen
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_release_from_a_stale_account_never_revokes_a_successor_sharing_the_resident() {
     tokio::task::LocalSet::new()
@@ -2002,6 +2040,7 @@ async fn delegated_joined_as(
 
 // Review B on #3844: a backgrounded phone is parked, so its confirmation is gone; the
 // bar must still refuse it, and lapse with the retention window it could return within.
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_release_bars_a_parked_device_until_the_retention_window_lapses() {
     tokio::task::LocalSet::new()
@@ -2029,6 +2068,7 @@ async fn a_release_bars_a_parked_device_until_the_retention_window_lapses() {
 
 // Review B on #3844: a stale device's ordinary handover must not quietly put the key back
 // on the account the user just moved to Cosigned.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_released_account_is_not_quietly_upgraded_back_to_delegated() {
     tokio::task::LocalSet::new()
@@ -2123,6 +2163,7 @@ async fn a_release_during_a_claims_proof_is_the_newer_choice_and_keeps_its_bar()
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_release_tells_every_other_delegated_registration_and_bars_its_silent_reupgrade() {
     tokio::task::LocalSet::new()
@@ -2205,6 +2246,7 @@ async fn a_release_tells_every_other_delegated_registration_and_bars_its_silent_
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_release_without_this_sockets_proof_is_refused_and_keeps_the_key() {
     tokio::task::LocalSet::new()
@@ -2228,6 +2270,7 @@ async fn a_release_without_this_sockets_proof_is_refused_and_keeps_the_key() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn another_users_release_never_touches_the_resident() {
     tokio::task::LocalSet::new()
@@ -2250,6 +2293,7 @@ async fn another_users_release_never_touches_the_resident() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_racing_release_and_plain_join_never_leave_a_delegated_key() {
     tokio::task::LocalSet::new()
@@ -2295,6 +2339,7 @@ async fn a_racing_release_and_plain_join_never_leave_a_delegated_key() {
 
 // Review B on #10541: the release stops TWAPs with no twap:complete, and the owner binding
 // survives the rebuild, so a device's saved copy would restart under Cosigned.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_twap_the_release_stopped_is_never_restored_on_the_rebuilt_account() {
     tokio::task::LocalSet::new()
@@ -2374,6 +2419,7 @@ async fn a_fenced_release_records_the_twaps_its_fence_stops() {
 
 // Review B on #3844 @d401b068: each release reset its account's single deadline, so an
 // account that keeps cycling never lapsed and its id set only grew.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_earlier_releases_twaps_lapse_on_their_own_deadline() {
     tokio::task::LocalSet::new()
@@ -2435,6 +2481,7 @@ fn the_released_twap_record_is_bounded() {
 
 // Review B on #3844 @d401b068: nothing failed if the release stopped marking `Running`.
 // The release's snapshot is stale here, so only the host's final list can record the TWAP.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_release_records_a_twap_its_snapshot_missed() {
     tokio::task::LocalSet::new()
@@ -2467,6 +2514,7 @@ async fn a_release_records_a_twap_its_snapshot_missed() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_resident_capacity_refuses_publication_without_evicting_live_accounts() {
     tokio::task::LocalSet::new()
@@ -2537,6 +2585,7 @@ fn auto_stop_gate(registry: &Registry, account: &Arc<Account>) -> crate::residen
 
 /// TEAL-835: the resident Auto SL gate follows the box flag, the resident key and publication,
 /// and holds the signer and account weakly.
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn resident_auto_stop_gate_follows_the_flag_the_resident_key_and_publication() {
     tokio::task::LocalSet::new()
@@ -2606,6 +2655,7 @@ async fn resident_auto_stop_gate_follows_the_flag_the_resident_key_and_publicati
 /// TEAL-835 (CodeRabbit r4972466793): a settings rebuild retires the old account while its
 /// successor keeps the shared resident key signing. The old algo host reads its `Dispose` only
 /// later; until then its resident must write nothing, so the fence is the retirement itself.
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_retired_resident_writes_nothing_before_its_dispose_arrives() {
     tokio::task::LocalSet::new()
@@ -2665,6 +2715,7 @@ async fn a_retired_resident_writes_nothing_before_its_dispose_arrives() {
 /// TEAL-835 (Codex 2): a resident Auto SL write holds the resident key from before it is queued
 /// until it settles, so a return to COSIGNED in place refuses Busy rather than the browser
 /// signing it; once the write settles the return is no longer held back.
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_return_to_cosigned_waits_for_a_resident_auto_stop_write() {
     tokio::task::LocalSet::new()
@@ -2696,6 +2747,7 @@ async fn a_return_to_cosigned_waits_for_a_resident_auto_stop_write() {
 /// TEAL-835 (CodeRabbit, #4417): the registry installs a replacement before it disposes the old
 /// account's holders. In that window the old resident must admit no write, though its holders
 /// are not yet disposed and the shared key still signs.
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_replaced_resident_admits_no_write_before_its_holders_are_disposed() {
     tokio::task::LocalSet::new()
@@ -2746,6 +2798,7 @@ async fn a_replaced_resident_admits_no_write_before_its_holders_are_disposed() {
 
 /// TEAL-835 (CodeRabbit, #4417): a round on a revision older than the account's newest delivered
 /// one is refused at admission, in the same locked step that queues the write.
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_round_on_an_older_revision_is_refused_at_admission() {
     tokio::task::LocalSet::new()
@@ -2779,6 +2832,7 @@ async fn a_round_on_an_older_revision_is_refused_at_admission() {
 /// account's holders lock, the locks a replacement and a delivered revision publish under, so
 /// neither can land between the admission's checks and its enqueue. And a delivery waits for an
 /// admission in progress.
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_resident_write_is_queued_under_the_locks_publication_takes() {
     tokio::task::LocalSet::new()
@@ -2821,6 +2875,7 @@ async fn a_resident_write_is_queued_under_the_locks_publication_takes() {
 
 /// TEAL-835 (Codex r2 5): a write is admitted, its signer held and the command queued in one
 /// step under the holders lock: with a client live nothing is queued, and parked it is.
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_resident_write_is_queued_only_while_no_client_holds_the_account_live() {
     tokio::task::LocalSet::new()
@@ -2847,6 +2902,7 @@ async fn a_resident_write_is_queued_only_while_no_client_holds_the_account_live(
 /// TEAL-835: with `TEALSTREET_RESIDENT_AUTO_STOP=0` a DELEGATED account's algo host runs no
 /// resident: no task holding the account, no signer reference, and a delivered policy reaches
 /// nothing. The control is the flag on, its default since Sam's 2026-12-18 decision.
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn with_the_flag_off_a_delegated_account_runs_no_resident() {
     for flag_on in [false, true] {
@@ -2907,6 +2963,7 @@ async fn with_the_flag_off_a_delegated_account_runs_no_resident() {
 /// and IO handoff, so a write already queued is fenced: it ends once a newer revision is
 /// delivered (TEAL-873), a client holds the account live or the account is retired (TEAL-874),
 /// or the resident key can no longer sign (TEAL-872). Each has its control.
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_queued_resident_write_is_fenced_by_its_authority() {
     tokio::task::LocalSet::new()
@@ -2978,6 +3035,7 @@ async fn a_queued_resident_write_is_fenced_by_its_authority() {
 /// refused: admission and the engine's claim compare against the count the settle check read,
 /// not a fresh one taken after the page came and went. The control is the same round with no
 /// page slipping in, which places.
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_maintaining_page_slipping_in_after_the_settle_check_refuses_the_write() {
     for slips in [false, true] {
@@ -3025,6 +3083,7 @@ async fn a_maintaining_page_slipping_in_after_the_settle_check_refuses_the_write
 
 /// TEAL-873 (c): the one ingress publishes a policy's revision to the account before its algo
 /// host reads it, and the resident's gate reads it from there.
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_delivered_policy_publishes_its_revision_before_the_host_reads_it() {
     tokio::task::LocalSet::new()

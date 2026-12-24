@@ -14,6 +14,7 @@ use safe_cex_algo_twap::{TwapOptions, factory::TwapFactory};
 use safe_cex_chaser::{ChaserBook, ChaserOptions};
 mod nuke;
 mod tasks;
+pub use nuke::{FreshRead, OpenRow, parse_fresh_read};
 
 /// Register once in the server's account algo registry.
 #[derive(Default)]
@@ -105,7 +106,26 @@ impl ExecFactory {
 
 /// A native host's per-intent fence, independent of shared account identity.
 #[cfg(not(target_arch = "wasm32"))]
-pub type ActionFence = Rc<dyn Fn() -> Result<(), String>>;
+pub type ActionFence = Rc<dyn Fn() -> Result<(), ActionFenceError>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub enum ActionFenceError {
+    Deadline,
+    Closed(&'static str),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ActionFenceError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Deadline => {
+                "This action expired before it could finish. Check your open orders and positions before trying again."
+            }
+            Self::Closed(message) => message,
+        }
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ExecFactory {
@@ -118,7 +138,7 @@ impl ExecFactory {
         command_port: Rc<dyn AccountPort>,
         action_fence: ActionFence,
     ) -> Result<(), String> {
-        action_fence()?;
+        action_fence().map_err(|error| error.message().to_owned())?;
         if account_cx.scope.is_disposed() {
             return Err("EXEC scope is disposed".into());
         }
@@ -216,11 +236,13 @@ impl Drop for ParallelReservation {
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl Adapter {
+    fn action_status(&self) -> Result<(), ActionFenceError> {
+        self.action_fence.as_ref().map_or(Ok(()), |fence| fence())
+    }
+
     fn check_action(&self) -> Result<(), Value> {
-        if let Some(fence) = &self.action_fence {
-            fence().map_err(|message| json!({"message":message,"outcome":"unknown"}))?;
-        }
-        Ok(())
+        self.action_status()
+            .map_err(|error| json!({"message":error.message(),"outcome":"notSent"}))
     }
 }
 
@@ -235,6 +257,11 @@ fn activity_prefix(cx: &AlgoCx) -> String {
 }
 
 impl Host for Adapter {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn deadline_expired(&self) -> bool {
+        matches!(self.action_status(), Err(ActionFenceError::Deadline))
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn activity(&mut self, state: Value) {
         let side = state["currentStepSide"]
@@ -377,8 +404,17 @@ impl Host for Adapter {
                 return;
             }
             #[cfg(not(target_arch = "wasm32"))]
-            if adapter.check_action().is_err() {
-                exec.borrow_mut().abandon_activity(&mut adapter);
+            if let Err(error) = adapter.action_status() {
+                let mut exec = exec.borrow_mut();
+                if matches!(error, ActionFenceError::Deadline) {
+                    exec.complete(
+                        token,
+                        Err(json!({"message":"The deadline passed before dispatch.","outcome":"notSent"})),
+                        &mut adapter,
+                    );
+                } else {
+                    exec.abandon_activity(&mut adapter);
+                }
                 return;
             }
             let result = if let Some(mode) = nuke_mode {
@@ -411,10 +447,10 @@ impl Host for Adapter {
             };
             drop(reservation);
             drop(nuke_guard);
-            // Completion can synchronously enter a sibling algo factory, so
-            // the action is checked again after the awaited native/wait result.
+            // A retired registration cannot publish its result. Deadline
+            // expiry still permits completion, which must stop the chain.
             #[cfg(not(target_arch = "wasm32"))]
-            if adapter.check_action().is_err() {
+            if matches!(adapter.action_status(), Err(ActionFenceError::Closed(_))) {
                 exec.borrow_mut().abandon_activity(&mut adapter);
                 return;
             }
@@ -429,7 +465,7 @@ impl Host for Adapter {
     }
     fn emit(&mut self, op: &str, data: Value) {
         #[cfg(not(target_arch = "wasm32"))]
-        if self.check_action().is_err() {
+        if matches!(self.action_status(), Err(ActionFenceError::Closed(_))) {
             return;
         }
         if !self.cx.scope.is_disposed() {

@@ -1099,6 +1099,9 @@ async fn trusted_interruption(
     crate::interruption::Marker::parse(raw, now_ms())
 }
 
+/// Flowstack's sockets may take one in this many of the box's connections.
+const FLOWSTACK_CONNECTION_SHARE: usize = 8;
+
 async fn upgrade(
     State(app): State<Arc<App>>,
     axum::Extension(access): axum::Extension<Arc<crate::access::Verifier>>,
@@ -1147,6 +1150,16 @@ async fn upgrade(
             blofin_broker_id: None,
         },
     };
+    let Ok(flowstack_socket) = app.registry.open_flowstack_socket(
+        identity.user.as_deref().unwrap_or_default(),
+        app.config.max_connections / FLOWSTACK_CONNECTION_SHARE,
+    ) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many Flowstack connections",
+        )
+            .into_response();
+    };
     let pending_socket = match identity
         .user
         .as_deref()
@@ -1187,6 +1200,7 @@ async fn upgrade(
             .max_message_size(MAX_MESSAGE_BYTES)
             .on_upgrade(move |socket| async move {
                 serve(app.clone(), identity, socket, pending_socket).await;
+                drop(flowstack_socket);
                 if let Some(ip) = public_ip {
                     let mut counts = app.public_per_ip.lock().unwrap();
                     if let Some(count) = counts.get_mut(&ip) {

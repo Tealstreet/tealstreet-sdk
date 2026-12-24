@@ -1,4 +1,5 @@
 //! In-memory venue I/O for the server's end-to-end tests. Not built in the server.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 use safe_cex_engine::{HttpRequest, Method, RequestId, SocketId};
 use safe_cex_native::{
     BoundHttp, Events, HostEvent, HttpPrepareError, HttpPrepareFuture, NetworkTransport,
@@ -564,8 +565,10 @@ impl Transport for Io {
         deadline: Option<f64>,
         class: safe_cex_engine::request_budget::RequestClass,
         startup: bool,
+        fence: Option<safe_cex_native::CommandFence>,
         e: Events,
     ) {
-        self.inner().request_account(r, deadline, class, startup, e)
+        self.inner()
+            .request_account(r, deadline, class, startup, fence, e)
     }
 }

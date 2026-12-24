@@ -27,7 +27,7 @@ fn book(side: PositionSide, entry: bool) -> Book {
         positions:vec![serde_json::from_value(json!({"symbol":"SYM","side":side,"entryPrice":100,"contracts":1,"notional":100,"extra":{"contractsNative":1}})).unwrap()],
         positions_loaded:true,
         orders:rows.into_iter().map(|row| Rc::new(serde_json::from_value(row).unwrap())).collect(),
-        native_remaining:Rc::new(|row: &Rc<Order>| row.remaining), reference_price:Some(100.0),lot_step:Some(0.25),planned_stops:None,farthest_brackets:PerSide::default(),reduce_only_market:true,attached_stop_on_resting:false,entry_stop_replacement_of:None,bracket_stop_of:Some(Rc::new(|_| Some(None))),known_stops_of:None,bracket_unread_of:None,leg_of:None,worst_fill_of:None,extra_entries:None,reservation_of:None,frozen_max_loss:None,auto_stop_max_adverse_move_bps:None,
+        native_remaining:Rc::new(|row: &Rc<Order>| row.remaining), reference_price:Some(100.0),lot_step:Some(0.25),planned_stops:None,farthest_brackets:PerSide::default(),reduce_only_market:true,attached_stop_on_resting:false,entry_stop_replacement_of:None,bracket_stop_of:Some(Rc::new(|_| Some(None))),known_stops_of:None,bracket_unread_of:None,leg_of:None,worst_fill_of:None,extra_entries:None,reservation_of:None,frozen_max_loss:None,auto_stop_max_adverse_move_bps:None,auto_stop_loss:false,
     }
 }
 
@@ -324,5 +324,78 @@ fn teal_695_uncertain_terms_and_duplicate_sends_do_not_gain_admission() {
             decide_stop_edit(&duplicate, side, &edit, AmendMode::Refuse),
             StopEditDecision::Allow(_)
         ));
+    }
+}
+
+#[test]
+fn teal_1089_a_smaller_stop_never_strands_an_entry_past_a_position_tied_stop() {
+    // The repro of #4290's review, as in enforcedRisk.flatCancels.test.ts: made smaller across its limit, `edit` can
+    // flatten the trade, and a position-tied far stop goes with it before the buy at 57,709.5 fills.
+    let decide = |side: PositionSide, scope: &str, bare_far: bool, mode| {
+        let at = |price: f64| {
+            if side == PositionSide::Long {
+                price
+            } else {
+                120_000.0 - price
+            }
+        };
+        let (entry_side, exit_side) = if side == PositionSide::Long {
+            ("buy", "sell")
+        } else {
+            ("sell", "buy")
+        };
+        let mut rows = vec![
+            json!({"id":"edit","status":"open","symbol":"SYM","type":"stop_market","side":exit_side,"price":at(58_814.0),"amount":0,"filled":0,"remaining":0,"reduceOnly":true,"lastUpdate":0,"extra":{"conditionalOrderPrice":at(58_815.0)}}),
+            json!({"id":"far","status":"open","symbol":"SYM","type":"stop_market","side":exit_side,"price":at(57_627.0),"amount":0,"filled":0,"remaining":0,"reduceOnly":true,"lastUpdate":0,"extra":{"stopScope":scope}}),
+            json!({"id":"near","status":"open","symbol":"SYM","type":"limit","side":entry_side,"price":at(59_470.5),"amount":0.004,"filled":0,"remaining":0.004,"reduceOnly":false,"lastUpdate":0}),
+        ];
+        if bare_far {
+            rows.push(json!({"id":"bare","status":"open","symbol":"SYM","type":"limit","side":entry_side,"price":at(57_709.5),"amount":0.005,"filled":0,"remaining":0.005,"reduceOnly":false,"lastUpdate":0}));
+        }
+        let mut book = book(side, false);
+        book.ctx = serde_json::from_value(json!({"market":{"symbol":"SYM","base":"BASE","quote":"USD","precision":{"price":0.01,"amount":0.001},"takerFee":0.0005},"balanceInQuote":true})).unwrap();
+        book.policy = serde_json::from_value(
+            json!({"kind":"enforced","maxLoss":{"kind":"amount","value":200},"bufferBps":5}),
+        )
+        .unwrap();
+        book.positions = vec![serde_json::from_value(json!({"symbol":"SYM","side":side,"entryPrice":60_000,"contracts":0.015,"notional":900,"extra":{"contractsNative":0.015}})).unwrap()];
+        book.orders = rows
+            .into_iter()
+            .map(|row| Rc::new(serde_json::from_value(row).unwrap()))
+            .collect();
+        book.reference_price = Some(60_000.0);
+        book.lot_step = Some(0.001);
+        let edit = StopEdit {
+            order_id: "edit".into(),
+            from_price: at(58_814.0),
+            to_price: at(58_954.0),
+            from_native_size: Some(StopSize::Whole),
+            to_native_size: Some(StopSize::Native(0.018)),
+            reduce_only: Some(true),
+        };
+        decide_stop_edit(&book, side, &edit, mode)
+    };
+    for side in [PositionSide::Long, PositionSide::Short] {
+        for mode in [AmendMode::Refuse, AmendMode::Snap] {
+            let stranding = decide(side, "position", true, mode);
+            assert!(
+                matches!(&stranding, StopEditDecision::Refuse(refuse) if refuse.reason == StopEditRefusal::BeyondLastStop
+                    && refuse.message.starts_with("Stop not made smaller. The resting entry ")
+                    && refuse.message.ends_with(" Cancel it first.")
+                    && refuse.unknown_bracket_entries.as_ref().is_some_and(|entries| entries.len() == 1 && entries[0].order_id.as_deref() == Some("bare"))),
+                "{side:?}: {stranding:?}"
+            );
+            // Controls: the far stop survives the flat, or nothing rests past it.
+            for (scope, bare_far) in [("standalone", true), ("position", false)] {
+                let safe = decide(side, scope, bare_far, mode);
+                assert!(
+                    matches!(
+                        safe,
+                        StopEditDecision::Allow(StopEditAllow { warning: None })
+                    ),
+                    "{side:?} {scope}: {safe:?}"
+                );
+            }
+        }
     }
 }

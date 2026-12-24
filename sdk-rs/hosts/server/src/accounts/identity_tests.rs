@@ -258,6 +258,7 @@ async fn expired_router_lease_removes_the_identity_keyed_actor() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn resident_copy_counts_without_a_live_or_parked_holder() {
     tokio::task::LocalSet::new()
@@ -1791,6 +1792,7 @@ async fn fixround_fatal_signer_notices_reach_each_live_alias() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn fixround_superseded_settings_keep_the_resident_account() {
     use std::future::Future;

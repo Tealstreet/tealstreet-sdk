@@ -15,7 +15,8 @@ is known, never resendable. Contradictory and unproven responses remain Unknown.
 
 A Bybit amend ack answers the command but never moves a row or removes a leg: it asks
 for an order census (a snapshot on HyroTrader), and only that census and private frames
-move rows (TEAL-226). See [`sdk-rs/venues/bybit/README.md`](README.md#amend-acknowledgements-teal-226).
+move rows (TEAL-226). A frame-fed page asks its data source for that census (TEAL-1054). "Order not modified" on a
+leg clear is done only once a by-id read of the parent shows no leg, else Unknown (TEAL-1061). See [`sdk-rs/venues/bybit/README.md`](README.md#amend-acknowledgements-teal-226).
 
 Bybit's closed later-page read diagnostics and owning-result completeness bridge
 are documented in `sdk-rs/venues/bybit/README.md` under Later-page history failure
@@ -41,3 +42,6 @@ stop covers only its own order, unless the caller sets `attachedStopScope: 'posi
 Bybit positional TP/SL uses Set Trading Stop, which has no orderLinkId field. Entry-attached SL/TP has
 no independently selectable child ID; the create-order orderLinkId belongs to the entry. Other adapters'
 protective-ID support is surveyed in packages/safe-cex/CLIENT_ORDER_IDS.md; this adapter is unchanged.
+
+A partial position-mode switch holds the new mode only on symbols that moved, and its command
+error names the kept ones. See [`README.md`](README.md#partial-position-mode-switch).

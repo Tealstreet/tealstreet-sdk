@@ -130,8 +130,8 @@ impl Harness {
     pub fn load(&mut self) {
         self.reply("get-positions", EMPTY);
         self.reply("user-balance", BALANCE);
-        self.reply("private/get-open-orders", EMPTY);
         self.reply("advanced/get-open-orders", EMPTY);
+        self.reply("private/get-open-orders", EMPTY);
     }
 }
 

@@ -664,6 +664,33 @@ fn a_builder_fee_exempt_account_places_without_a_builder_or_an_approval_read() {
 }
 
 #[test]
+fn builder_fee_exemption_omits_the_builder_on_taker_orders_and_restores_it_when_off() {
+    for exempt in [false, true] {
+        let (mut e, _) = if exempt {
+            ready_builder_fee_exempt()
+        } else {
+            ready("disabled")
+        };
+        e.handle(
+            2000.0,
+            Event::Command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![opts(
+                    r#"{"symbol":"BTC-PERP","type":"market","side":"buy","amount":1}"#,
+                )],
+            }),
+        );
+        let request = write(&mut e);
+        let action = &body(&request)["action"];
+        assert_eq!(
+            action["orders"][0]["p"], "105",
+            "marketable buy above the 100 mid"
+        );
+        assert_eq!(action.get("builder").is_none(), exempt, "{action}");
+    }
+}
+
+#[test]
 fn a_builder_fee_exempt_placement_past_the_recheck_interval_reads_no_approval() {
     let (mut e, _) = ready_builder_fee_exempt();
     e.handle(
@@ -1776,7 +1803,7 @@ fn market_entry_attaches_its_legs_under_normal_tpsl() {
         assert_eq!(wires.len(), 3, "{side}");
         assert_eq!(wires[0]["c"], CLOID);
         assert_eq!(wires[0]["p"], parent_p);
-        assert_eq!(wires[0]["t"]["limit"]["tif"], "Gtc");
+        assert_eq!(wires[0]["t"]["limit"]["tif"], "Ioc");
         assert_eq!(wires[0]["r"], false);
         for (wire, (kind, trigger)) in wires[1..].iter().zip([("sl", "80"), ("tp", "120")]) {
             assert_eq!(wire["a"], wires[0]["a"]);

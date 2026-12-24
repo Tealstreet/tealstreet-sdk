@@ -129,6 +129,14 @@ impl ProbeRefusal {
         ..Self::INVALID
     };
 
+    pub(crate) fn resident(reason: crate::envelope::ResidentRefusal) -> Self {
+        Self {
+            resident_limit: Some(reason),
+            transient: reason.transient(),
+            ..Self::INVALID
+        }
+    }
+
     pub(crate) fn settings(settings: crate::accounts::SettingsConflict) -> Self {
         Self {
             settings: Some(settings),
@@ -331,6 +339,7 @@ fn notice_refusal(text: &str) -> Option<ProbeRefusal> {
 
 #[cfg(test)]
 mod tests {
+    #![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
     use super::*;
 
     #[test]
@@ -394,6 +403,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn venue_declaration_probe_uses_the_requested_engine() {
         tokio::task::LocalSet::new()
