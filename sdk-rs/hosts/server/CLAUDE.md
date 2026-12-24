@@ -389,11 +389,23 @@ read in both modes. DELEGATED also matches the actual provider before publicatio
 rotation refuses without constructing an actor or changing a resident.
 Exact Backpack selects this strategy using its captured canonical base64
 Ed25519 API public key and authenticated owner; malformed keys refuse before
-signing, without falling back to private-startup reads. Other public-key venues
-remain unavailable unless a synthetic fixture supplies a binding. Their device
-integration and authoritative per-family facts must precede activation.
-Matching COSIGNED repeats require the same socket-admitted
-mode and identity/settings; refused proofs never change that mode. Resumed COSIGNED
+signing, without falling back to private-startup reads.
+COSIGNED Paradex selects this strategy using the captured account address and
+subkey public key, authenticated owner and network. `init.key` must be the account
+address. Missing or invalid fields refuse as `signing-mode` and a mismatched `key`
+as `unverified`, never `proof-unavailable` and never through private startup.
+Hex spellings of one account share an identity and a fingerprint, so another
+spelling attaches or resumes the same resident; attachment refuses a resident of
+another account. DELEGATED Paradex joins are unchanged.
+The prepared Paradex family links the device recipe; its real-WASM Session
+controls use SAFE_CEX_PARADEX_JOIN_WASM and explicit --ignored selection, and CI
+runs `harness/paradex-join-proof.integration.mjs` on the combined engine. This
+WASM change does not remove either separate live Hosted test gate.
+Other public-key venues remain unavailable unless a synthetic fixture supplies
+a binding; their device integration and authoritative per-family facts must
+precede activation. Matching COSIGNED repeats
+require the same socket-admitted mode and identity/settings; refused proofs never
+change that mode. Resumed COSIGNED
 accounts retain that admission provenance. The exact wire names and
 rollout boundary are in `docs/plans/callers/cosigned-join-proof.md`.
 
@@ -645,6 +657,31 @@ Rejecting that frame uses the ordinary error envelope: it supplies no proof
 about an earlier action and cannot fabricate an action refusal or negative ACK.
 See `docs/plans/callers/delegated-action-frames.md` and the shared synthetic
 `tests/data/delegated-actions-v1.json` contract.
+
+## Automation dispatch (TEAL-656)
+
+`/proof/automation/dispatch` (`src/automation.rs`) runs a router-signed trigger action on an
+existing DELEGATED resident, found by owner and account digest; it never builds or revives one.
+Access is not enough: verify the Ed25519 envelope first. The envelope and the action fingerprint
+carry `venue`; an account on another exchange is `accountNotFound` before anything runs. Markets
+come from `named_account_market`, never the closest-match `resolve_account_market`. Market,
+allowlist, size, cap, then the enforced-risk interim, in that order; placements use the socket's translator and its receipt
+builder (`intent_receipt`). Contract: `docs/plans/callers/teal-656-automation-dispatch.md`.
+One dispatch runs at a time per account, in arrival order (`src/automation_lanes.rs`). Keep the
+`Turn` with the work in `automation::Run`, not only with the route: the work outlives the route.
+Match repeats before checking expiry, by intent and never by `triggerId`: "expired" is proof of
+not sent to the router. No other order path may take a turn.
+The route skips the shared `/proof/*` limiter: each signed owner has its own rate there, and a refusal
+is a remembered `busy` receipt, never a 429. `Action` and its nested types are closed; write a kind
+without fields as `{}`, since serde lets a unit variant carry unknown fields.
+A governed order opening reads the farthest-bracket record, folding in the farthest stop it carries,
+under every label the box knows for the account (`Account::known_labels`) through the web app's
+box route, forwarding the router's envelope unchanged. It is refused `bracketUnacknowledged`
+unless every label answered (both sides), or `expired` when the envelope or intent is already dead;
+a governed chase start is refused; expiry, intent age, drain, mode and fence are checked again after the round trip
+(`src/farthest_brackets.rs`, TEAL-837). The interim refuses governed openings first, so this runs
+once TEAL-835 sizes them instead. Contract:
+`docs/plans/callers/teal-837-farthest-bracket-fold.md`.
 
 ## Algo outcome notices
 

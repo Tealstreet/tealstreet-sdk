@@ -22,7 +22,7 @@ use crate::types::{
 };
 
 type PricedAnswer = Box<dyn Fn(&Book) -> AutoStopOrRefused>;
-type VenueAnswer = Box<dyn FnMut(&Action, &mut Vec<Rc<Order>>) -> SendResult>;
+pub(super) type VenueAnswer = Box<dyn FnMut(&Action, &mut Vec<Rc<Order>>) -> SendResult>;
 
 pub const ACCOUNT: &str = "main";
 pub const SYMBOL: &str = "BTCUSDT";
@@ -365,6 +365,9 @@ impl World {
             positions_loaded: true,
             balance_loaded: self.balance_loaded,
             positions_complete: self.positions_complete,
+            positions_requested_at: None,
+            positions_undated: 0,
+            private_live: true,
             orders_loaded: true,
             orders_stale: self.orders_stale,
             account_orders_read_at: self.orders_read_at,

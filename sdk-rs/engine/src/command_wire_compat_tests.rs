@@ -40,6 +40,10 @@ mod legacy {
         SetTickerSymbols {
             symbols: Vec<String>,
         },
+        #[cfg(feature = "command-ticker-interest")]
+        SetTickerInterest {
+            symbols: Option<Vec<String>>,
+        },
         SubscribeOrderBook {
             symbol: String,
         },
@@ -288,6 +292,13 @@ mod legacy {
                     },
                 },
                 CommandIn::SetTickerSymbols { symbols } => Self::SetTickerSymbols { symbols },
+                #[cfg(feature = "command-ticker-interest")]
+                CommandIn::SetTickerInterest { symbols } => Self::SetTickerInterest {
+                    interest: symbols.map_or(
+                        crate::ticker_interest::TickerInterest::All,
+                        crate::ticker_interest::TickerInterest::Symbols,
+                    ),
+                },
                 CommandIn::SubscribeOrderBook { symbol } => Self::SubscribeOrderBook { symbol },
                 CommandIn::UnsubscribeOrderBook { symbol } => Self::UnsubscribeOrderBook { symbol },
                 CommandIn::SubscribeCandles { symbol, interval } => {
@@ -718,6 +729,14 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
             ("to", "2"),
         ],
     ];
+    #[cfg(feature = "command-ticker-interest")]
+    all.extend([
+        vec![("op", r#""setTickerInterest""#), ("symbols", "null")],
+        vec![
+            ("op", r#""setTickerInterest""#),
+            ("symbols", r#"["BTCUSDT"]"#),
+        ],
+    ]);
     #[cfg(feature = "command-options")]
     all.extend([
         vec![("op", r#""fetchOptionChain""#), ("command", "22"), ("query", r#"{"underlying":"BTC","chain":"BTCUSDT","expiry":1800000000000,"right":"put","strikeMin":90000,"strikeMax":110000}"#)],
@@ -1017,6 +1036,7 @@ fn nested_corpus(values: &[&str]) -> Vec<String> {
         ("bybitSlippageToleranceTicks", "2"),
         ("impliedVolatility", "0.5"),
         ("attachedStopScope", r#""position""#),
+        ("replacesOrderId", r#""old-stop""#),
     ];
     #[allow(unused_mut)]
     let mut nests: Vec<Nest> = vec![(
