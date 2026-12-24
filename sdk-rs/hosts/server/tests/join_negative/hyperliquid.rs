@@ -116,7 +116,8 @@ impl<const SPOT: bool, const TESTNET: bool> Venue for Hyperliquid<SPOT, TESTNET>
     }
 }
 
-#[cfg(test)]
+// Each control builds a resident on the Linux-only protected signer store.
+#[cfg(all(test, target_os = "linux"))]
 mod variant_controls {
     use super::Hyperliquid;
     use crate::join_negative::*;

@@ -143,6 +143,12 @@ fn definite_refusal(error: &VenueError) -> bool {
     error.outcome != Some(Outcome::Unknown) && error.kind != Some(ErrorKind::RateLimited)
 }
 
+fn own_reason(reason: &str) -> &str {
+    reason
+        .strip_prefix("BloFin cancellation rejected: ")
+        .unwrap_or(reason)
+}
+
 const fn refused(key: Key, kind: ErrorKind) -> Row {
     Row {
         key,
@@ -232,6 +238,14 @@ struct Job {
     /// Merges withheld at planning while the command's other orders go: every
     /// terminal of the command leads with it.
     refused: Option<String>,
+    /// Named orders to cancel: a refused one does not stop the ones after it.
+    names_cancels: bool,
+    /// Why each named order that stayed did, for every terminal of the command.
+    stayed: Vec<String>,
+    /// BloFin refused one of them, not only legs that were never sent.
+    cancel_refused: bool,
+    /// The last cancel answer found an order already gone: its put-back must not go.
+    found_gone: bool,
     /// What an early stop still owes (TEAL-868), boxed: every hosted probe's stack
     /// holds the largest venue engine, and the server suite runs near its limit.
     owed: Box<Owed>,
@@ -1178,7 +1192,7 @@ impl Job {
     /// own journal as it ends (TEAL-868): the withheld merges, each definite refusal with
     /// its reason and orders, then every order never sent. Empty for any other command.
     fn account(&self) -> Vec<String> {
-        if !self.owes() {
+        if !self.owes() && self.stayed.is_empty() {
             return Vec::new();
         }
         // A cancel command's only placements put back the other leg of an order it cancels.
@@ -1196,8 +1210,13 @@ impl Job {
             )
         };
         let mut parts: Vec<String> = self.refused.iter().cloned().collect();
+        parts.extend(self.stayed.iter().cloned());
         for failed in self.failures() {
             let reason = failed.reason.trim_end_matches('.');
+            // Already said beside the order it kept.
+            if failed.symbols.is_empty() && parts.iter().any(|p| p.contains(own_reason(reason))) {
+                continue;
+            }
             parts.push(match (failed.symbols.is_empty(), failed.sent) {
                 (true, _) => reason.to_owned(),
                 (false, true) => format!(
@@ -1245,7 +1264,7 @@ impl Job {
         let lead = first
             .into_iter()
             .chain([ending.to_owned()])
-            .filter(|message| !named(message))
+            .filter(|message| !named(message) && !self.stayed.iter().any(|s| message.contains(s)))
             .fold(String::new(), |lead, message| {
                 safe_cex_engine::error::join_note(&lead, &message)
             });
@@ -1282,6 +1301,29 @@ impl Job {
         });
         Some(safe_cex_engine::error::join_note(base, &parts.join("; ")))
     }
+    /// A definitely refused cancel leaves its order resting: its put-back is dropped, and the
+    /// command names it. Only a cancel of named orders keeps this account.
+    fn cancel_stays(&mut self, target: &Target, reason: &str) {
+        if !Blofin::skip_put_backs(self, target, reason) && self.names_cancels {
+            let reason = own_reason(reason).trim_end_matches('.');
+            self.stayed
+                .push(format!("Order {} wasn’t cancelled: {reason}.", target.id));
+        }
+        self.cancel_refused = true;
+    }
+    /// BloFin refused a whole cancel call, so every order in it stays.
+    fn whole_cancel_stays(&mut self, step: &Step, error: &VenueError) {
+        if let Effect::Cancel(targets) = &step.effect
+            && self.names_cancels
+            && definite_refusal(error)
+        {
+            // Before any put-back is settled: its own rows are the refused ones.
+            self.settle_pending(error);
+            for target in targets {
+                self.cancel_stays(target, &error.message);
+            }
+        }
+    }
     /// Names an unsent placement's symbol once, in a command that owes protection.
     fn skip(&mut self, step: &Step) {
         if !self.owes() {
@@ -1315,6 +1357,10 @@ impl Job {
             guard: None,
             kept_protection: Vec::new(),
             refused: None,
+            names_cancels: false,
+            stayed: Vec::new(),
+            cancel_refused: false,
+            found_gone: false,
             owed: Box::default(),
             restore: VecDeque::new(),
             restoring: false,
@@ -1342,6 +1388,9 @@ impl Step {
     }
     fn is_place(&self) -> bool {
         matches!(self.effect, Effect::Place { .. })
+    }
+    fn is_cancel(&self) -> bool {
+        matches!(self.effect, Effect::Cancel(_))
     }
     fn is_tpsl_place(&self) -> bool {
         matches!(self.effect, Effect::Place { family: 1, .. })
@@ -2024,6 +2073,30 @@ impl Blofin {
             });
         }
         Ok(())
+    }
+    /// The unnamed entry that a cancel of `id`, its inline leg, would end with it.
+    fn entry_it_would_end(
+        &self,
+        store: &safe_cex_engine::Store,
+        ids: &[String],
+        id: &str,
+    ) -> Option<String> {
+        let entry = match store.order(id) {
+            Some(order) => self
+                .account
+                .sources
+                .get(id)
+                .filter(|source| {
+                    matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
+                        && !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
+                        && source.tpsl_id.is_empty()
+                        && !source.order_id.is_empty()
+                })
+                .map(|source| source.order_id.clone()),
+            None if self.trading.acknowledged.contains_key(id) => None,
+            None => inline_leg_of(store, id).map(str::to_owned),
+        };
+        entry.filter(|entry| !ids.contains(entry))
     }
     fn cancel_targets(&self, cx: &Cx<'_, Pending>, ids: &[String]) -> Result<Vec<Target>, String> {
         let mut out = Vec::new();
@@ -2767,7 +2840,7 @@ impl Blofin {
     }
     /// A refused cancel row leaves its TP/SL order resting: putting its kept leg
     /// back would duplicate that protection, so the put-back is never sent.
-    fn skip_put_backs(job: &mut Job, target: &Target, message: &str) {
+    fn skip_put_backs(job: &mut Job, target: &Target, message: &str) -> bool {
         let skipped: Vec<&str> = job
             .owed
             .sibling_put_backs
@@ -2788,7 +2861,7 @@ impl Blofin {
             .partition(is_skipped);
         job.steps = kept.into();
         if dropped.is_empty() {
-            return;
+            return false;
         }
         let words = format!(
             "BloFin didn’t cancel TP/SL order {} ({message}). It is still open, so its other leg was not placed again",
@@ -2808,6 +2881,7 @@ impl Blofin {
             Some(earlier) => format!("{earlier}; {words}"),
             None => words,
         });
+        true
     }
     fn add_cancels(job: &mut Job, targets: Vec<Target>) {
         for family in 0..3 {
@@ -2956,6 +3030,7 @@ impl Blofin {
             bybit_slippage_tolerance_ticks: None,
             implied_volatility: None,
             attached_stop_scope: None,
+            replaces_order_id: None,
         };
         self.placement(cx, &raw, source, true)
     }
@@ -3171,21 +3246,32 @@ impl Blofin {
                             );
                         }
                     }
+                    job.names_cancels = true;
                     // An inline leg's native cancel target is its entry: alone, that cancel
-                    // ends the entry. No removal of only the leg is proven, so it refuses.
-                    if let Some(leg) = ids.iter().find(|id| {
-                        cx.store.order(id).is_some_and(|o| {
-                            matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit)
-                                && !matches!(o.status, OrderStatus::Closed | OrderStatus::Canceled)
-                        }) && self.account.sources.get(*id).is_some_and(|s| {
-                            s.tpsl_id.is_empty()
-                                && !s.order_id.is_empty()
-                                && !ids.contains(&s.order_id)
+                    // ends the entry. No removal of only the leg is proven, so it stays.
+                    let store = &*cx.store;
+                    let kept: Vec<(String, String)> = ids
+                        .iter()
+                        .filter_map(|id| {
+                            self.entry_it_would_end(store, &ids, id)
+                                .map(|entry| (id.clone(), entry))
                         })
-                    }) {
-                        return Err(format!(
-                            "Order {leg} is attached to its entry, so it wasn’t cancelled: BloFin would cancel the entry with it. Edit it, or cancel the entry."
-                        ));
+                        .collect();
+                    let alone = ids.iter().all(|id| kept.iter().any(|(leg, _)| leg == id));
+                    let listed = kept.iter().any(|(leg, _)| store.order(leg).is_some());
+                    if !kept.is_empty() && (!alone || listed) {
+                        let words = kept
+                            .iter()
+                            .map(|(leg, entry)| {
+                                format!("Order {leg} is attached to order {entry}, so it wasn’t cancelled: BloFin would cancel the entry with it. Edit it, or cancel the entry.")
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if alone {
+                            return Err(words);
+                        }
+                        ids.retain(|id| !kept.iter().any(|(leg, _)| leg == id));
+                        job.stayed.push(words);
                     }
                     let mut preserved = Vec::new();
                     let mut kept = Vec::new();
@@ -3252,6 +3338,10 @@ impl Blofin {
                         job.replacing_stop = None;
                         job.amend_verify = Some(verify);
                         job.steps.push_back(step);
+                    }
+                    // Every other named order had already ended: only the legs are left to answer.
+                    if job.steps.is_empty() && !job.stayed.is_empty() {
+                        return Err(job.stayed.join(" "));
                     }
                 }
                 Command::CancelSymbolOrders { symbol, .. } => {
@@ -3860,9 +3950,19 @@ impl Blofin {
         }
         let skipped = active.job.owed.put_back_skipped.take();
         let refused = active.job.owed.tpsl_refused.take();
+        if !active.job.stayed.is_empty()
+            && !active.job.cancel_refused
+            && skipped.is_none()
+            && refused.is_none()
+        {
+            let others = " Your other orders were cancelled.";
+            active.job.stayed[0].push_str(others);
+        }
+        let stayed = (!active.job.stayed.is_empty()).then(|| active.job.stayed.join(" "));
         if let Some(words) = skipped
             .into_iter()
             .chain(refused)
+            .chain(stayed)
             .reduce(|a, b| format!("{a}; {b}"))
         {
             let error = VenueError::new(words).partial_ids(&active.job.ids);
@@ -4297,6 +4397,8 @@ impl Blofin {
                 // The kept leg does not read as resting, so a refused cancel must not drop its
                 // put-back: a duplicate beats no stop, as on master (TEAL-892).
                 active.job.owed.sibling_put_backs.clear();
+                // Nor is the order then said to have stayed.
+                active.job.names_cancels = false;
                 let fallback = std::mem::take(&mut active.job.amend_fallback);
                 for step in fallback.into_iter().rev() {
                     active.job.steps.push_front(step);
@@ -4347,7 +4449,12 @@ impl Blofin {
             // A definite refusal still lets the acknowledged chunks' put-backs go (TEAL-868).
             // An Unknown never salvages: the engine also seals its write first, so this guard
             // is defence in depth.
-            if !(definite_refusal(&error) && active.job.salvage(&error)) {
+            // A refused cancel of named orders goes on: what stays is named at the end.
+            let goes_on = active.job.names_cancels
+                && !active.job.found_gone
+                && request.step.is_cancel()
+                && definite_refusal(&error);
+            if !goes_on && !(definite_refusal(&error) && active.job.salvage(&error)) {
                 active.job.report.answered(response.status);
                 return self.end(cx, active, current, error);
             }
@@ -4410,6 +4517,7 @@ impl Blofin {
                 VenueError::new(http_failure_text(response.status, detail, response.body))
             };
             self.record_failed(cx, context, &CODES, native, &mut error);
+            job.whole_cancel_stays(&request.step, &error);
             return Err(error);
         }
         let reply = match parsed {
@@ -4699,6 +4807,7 @@ impl Blofin {
                         Some(native(&reply.code, &reply.msg)),
                         &mut error,
                     );
+                    job.whole_cancel_stays(&request.step, &error);
                     return Err(error);
                 }
                 let mut matched: Vec<Option<&ResultRow<'_>>> = vec![None; targets.len()];
@@ -4763,6 +4872,7 @@ impl Blofin {
                     let replacing = !job.replacement_targets.is_empty();
                     if gone && replacing {
                         replacement_already_gone = true;
+                        job.found_gone = true;
                         // Nothing to move: the old order ended first, and no replacement goes out.
                         job.replacing_stop = None;
                         job.replacing_order = None;
@@ -4857,7 +4967,7 @@ impl Blofin {
                 }
                 job.settle_write(request.write_index, results);
                 for (target, message) in refused {
-                    Self::skip_put_backs(job, target, &message);
+                    job.cancel_stays(target, &message);
                 }
                 if unproven {
                     let message = error.clone().unwrap_or_default();

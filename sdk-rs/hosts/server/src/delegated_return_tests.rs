@@ -1054,6 +1054,7 @@ async fn a_delegated_resume_whose_token_expires_mid_join_releases_its_hold_and_a
                 out,
             );
             session.open().await;
+            session.present_resume_proof("synthetic-proof").await;
             let socket = session.socket;
             // The token lapses once the resume holds the account, while it awaits the join.
             let account = f.account.clone();
@@ -1421,6 +1422,59 @@ async fn a_referral_ask_cut_short_by_a_rejoin_ends_with_the_resident() {
                 crate::algos::ask_referrer(&port).await.is_none(),
                 "never asked while the browser signs"
             );
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+// #4501 x #4428: an alert's order arriving while the referral ask holds the switch off goes out
+// under the resident, as a hand-placed one would, since the account is still Delegated; once the
+// switch lands, an alert's next leg may not start and its authority sends nothing (not sent).
+#[tokio::test]
+async fn an_alert_order_during_the_referral_wait_is_the_residents_and_after_the_switch_not_sent() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            f.account.running.set_resident_signer(
+                resident_holder(&f.account.signing),
+                resident_authority(&f.account.signing),
+            );
+            let port = std::rc::Rc::new(crate::algos::Port::on(&f.account));
+            let asking = port.clone();
+            let ask =
+                tokio::task::spawn_local(async move { crate::algos::ask_referrer(&asking).await });
+            while !port.is_waiting() {
+                tokio::task::yield_now().await;
+            }
+            let (may_start, authority) = f.account.automation_gates(now_ms() + 60_000);
+            let authority = authority.expect("the venue fences its writes");
+            assert!(may_start(), "the account is still Delegated");
+            let guard = authority().expect("the alert's leg goes out under the resident");
+            drop(guard);
+            assert!(
+                matches!(
+                    f.account.signing.return_to_browser(9, Arc::new(|_| true)),
+                    Err(crate::envelope::ModeTransitionRefusal::Busy)
+                ),
+                "the switch still waits for the referral ask"
+            );
+
+            port.interrupt_pending();
+            ask.await
+                .unwrap()
+                .expect("asked while the resident signs")
+                .unwrap_err();
+            let (joined, _browser) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+            assert!(Arc::ptr_eq(&joined, &f.account), "returned in place");
+            assert!(!may_start(), "an alert's next leg is refused not sent");
+            assert!(
+                authority().is_none(),
+                "and one already queued sends nothing"
+            );
+            let (may_start, authority) = joined.automation_gates(now_ms() + 60_000);
+            assert!(!may_start() && authority.and_then(|authority| authority()).is_none());
             registry.dispose(&joined, Disposal::PageDisposed);
         })
         .await;

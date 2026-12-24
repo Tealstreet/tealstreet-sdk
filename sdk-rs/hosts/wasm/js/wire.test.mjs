@@ -1685,3 +1685,29 @@ test('reduce-only MARKET capability uses the fourth word and defaults false on o
     }
   }
 });
+
+// VENUE_STATE (22): a u32 length, then the venue's own bytes. Read leniently, so no venue's state can refuse a frame.
+const venueStateFrame = (state, { revision = 0, length = state.length } = {}) => {
+  const buffer = new ArrayBuffer(24 + 4 + state.length);
+  const view = new DataView(buffer);
+  view.setUint32(0, 0x46584353, true);
+  view.setUint16(4, 1, true);
+  view.setUint16(6, 1, true);
+  view.setUint16(16, SECTION.VENUE_STATE, true);
+  view.setUint16(18, revision, true);
+  view.setUint32(20, 4 + state.length, true);
+  view.setUint32(24, length, true);
+  new Uint8Array(buffer, 28).set(state);
+  return new Frame(buffer);
+};
+
+test('VENUE_STATE reads as a copy of its bytes, and as absent when malformed or another revision', () => {
+  const frame = venueStateFrame([2, 3, 9]);
+  const state = frame.venueState();
+  assert.deepEqual([...state], [2, 3, 9]);
+  new Uint8Array(frame.buffer).fill(0, 28);
+  assert.deepEqual([...state], [2, 3, 9]);
+  assert.equal(venueStateFrame([2, 3], { length: 3 }).venueState(), undefined);
+  assert.equal(venueStateFrame([2, 3], { revision: 1 }).venueState(), undefined);
+  assert.equal(stringFrame(['x']).venueState(), undefined);
+});

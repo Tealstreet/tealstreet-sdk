@@ -1,8 +1,9 @@
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { prepareCliOrder } from '../../order/prepareCliOrder';
+import { sizedStopNote, wholeStopAmount } from '../../order/wholeStop';
 import { breakevenPrice } from '@tealstreet/script-api-core/src/order/breakevenPrice';
-import { OrderSide, OrderStatus, OrderTimeInForce, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import type { CommandOutcome } from '@tealstreet/safe-cex/src/commandOutcome';
 import type { Order, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 
@@ -124,18 +125,19 @@ export class BreakevenCommand extends TradingBaseCommand {
         : OrderType.StopLoss;
 
     // Prepared before the cancel: an order we would refuse ourselves must not cost the position its stops.
-    // It carries no size to go stale: amount 0 is the whole position, resolved when the order is sent.
+    // Amount 0 is the whole position, resolved when the order is sent, so no size goes stale. Where the venue has only
+    // sized stops, a size left over from a larger position still only closes: the order is reduce-only.
     const replacement = prepareCliOrder(
       exchange,
       {
         symbol: targetSymbol,
         side: orderSide,
         type,
-        timeInForce: OrderTimeInForce.GoodTillCancel,
+        // No timeInForce: see StopCommand.
         reduceOnly: true,
         price,
         triggerPrice: price,
-        amount: 0,
+        amount: wholeStopAmount(exchange, position),
       },
       existingStops,
     );
@@ -166,8 +168,9 @@ export class BreakevenCommand extends TradingBaseCommand {
     }
     if (placeError) throw cancels ? unprotected(targetSymbol, placeError) : placeError;
 
+    const note = sizedStopNote(replacement.amount);
     const moved = price === base ? '' : ` (break-even ${base}, offset ${offsetArg})`;
-    this.printSuccess(ctx, `Stop moved to ${price}${moved}`);
+    this.printSuccess(ctx, `Stop moved to ${price}${moved}${note && `.${note}`}`);
     // An UNDERWATER position has its break-even on the far side of the mark, so
     // the order above is a take-profit and the protective stop this command
     // just cancelled has not been replaced by one. Saying "Stop moved" and

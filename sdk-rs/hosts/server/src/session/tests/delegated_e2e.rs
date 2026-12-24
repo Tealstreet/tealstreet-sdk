@@ -1,3 +1,5 @@
+// The protected signer store is Linux-only, so tests that need it are Linux-only too.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 // Rule 5: pin the refusal wording; NotSent and zero venue writes remain required.
 //! Exercises the wire handover, native probe, account admission and manual write together.
 use super::*;
@@ -206,6 +208,7 @@ pub(super) fn mock(vector: &Value) -> MockVenue {
     )
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_e2e_sealed_init_probe_admission_and_resident_signed_manual_write() {
     for vector in vectors() {
@@ -361,6 +364,7 @@ async fn delegated_refusal_case(case: &str) {
     session.close();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_e2e_wrong_pair_replay_and_disabled_venue_leave_no_account() {
     for case in ["wrong-pair", "replay", "other-venue"] {
@@ -373,6 +377,7 @@ async fn delegated_e2e_unhosted_krakenspot_refuses_without_native_setup() {
     delegated_refusal_case("other-venue").await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_e2e_bybit_declaration_off_refuses_valid_handover_without_io() {
     let vector = vectors().remove(0);

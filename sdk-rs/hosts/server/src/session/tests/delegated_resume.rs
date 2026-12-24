@@ -1,5 +1,7 @@
 //! AGT-54: a DELEGATED reconnect inside the resume grace re-attaches the resident
 //! account and signer without a fresh handover or venue probe.
+// The protected signer store is Linux-only, so tests that need it are Linux-only too.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 use super::delegated_e2e::{
     ACCOUNT, INSTANCE, USER, completed, mock, next, plaintext, sealed_init, snapshot, vectors, wire,
 };
@@ -113,6 +115,7 @@ async fn handover(
     started.elapsed()
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_resume_skips_handover_and_probe_on_reconnect() {
     let vector = vectors().remove(0);
@@ -131,12 +134,13 @@ async fn delegated_resume_skips_handover_and_probe_on_reconnect() {
     );
     let cold = handover(&mut first, &mut sent, &vector, &bytes).await;
     let account = registry.held(USER, ACCOUNT, first.socket).unwrap();
-    let parked_id = first.resume_id.clone();
+    let (parked_id, first_proof) = (first.resume_id.clone(), first.resume_proof.clone());
     first.close();
 
     // Before: today's client re-hands-over the key and the box re-runs the probe.
     let (mut second, mut sent) = resumable(registry.clone(), USER, Some(parked_id));
     second.open().await;
+    second.present_resume_proof(&first_proof).await;
     assert_eq!(
         session_frame(&mut sent).await["delegatedResume"],
         json!([ACCOUNT])
@@ -158,6 +162,7 @@ async fn delegated_resume_skips_handover_and_probe_on_reconnect() {
     // After: the resume init claims the parked label with no handover or probe.
     let (mut third, mut sent) = resumable(registry.clone(), USER, Some(parked_id));
     third.open().await;
+    third.present_resume_proof(&proof).await;
     assert_eq!(
         session_frame(&mut sent).await["delegatedResume"],
         json!([ACCOUNT])
@@ -197,6 +202,7 @@ async fn delegated_resume_skips_handover_and_probe_on_reconnect() {
     third.close();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_resume_binds_socket_owner_label_venue_and_identity() {
     let vector = vectors().remove(0);
@@ -222,6 +228,7 @@ async fn delegated_resume_binds_socket_owner_label_venue_and_identity() {
     let mallory = "synthetic-tenant:mallory";
     let (mut other, mut sent) = resumable(registry.clone(), mallory, Some(parked_id.clone()));
     other.open().await;
+    other.present_resume_proof(&proof).await;
     assert!(
         session_frame(&mut sent)
             .await
@@ -233,6 +240,7 @@ async fn delegated_resume_binds_socket_owner_label_venue_and_identity() {
 
     let (mut owner, mut sent) = resumable(registry.clone(), USER, Some(parked_id.clone()));
     owner.open().await;
+    owner.present_resume_proof(&proof).await;
     let frame = session_frame(&mut sent).await;
     assert_eq!(frame["delegatedResume"], json!([ACCOUNT]));
     assert_eq!(frame["resumeProof"], owner.resume_proof.as_str());
@@ -278,6 +286,7 @@ async fn delegated_resume_binds_socket_owner_label_venue_and_identity() {
     // A second socket presenting the already-consumed id gets nothing.
     let (mut late, mut sent) = resumable(registry.clone(), USER, Some(parked_id));
     late.open().await;
+    late.present_resume_proof(&proof).await;
     assert!(
         session_frame(&mut sent)
             .await
@@ -288,6 +297,7 @@ async fn delegated_resume_binds_socket_owner_label_venue_and_identity() {
     late.close();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_resume_after_grace_requires_a_handover() {
     let vector = vectors().remove(0);
@@ -309,6 +319,7 @@ async fn delegated_resume_after_grace_requires_a_handover() {
 
     let (mut late, mut sent) = resumable(registry.clone(), USER, Some(parked_id));
     late.open().await;
+    late.present_resume_proof(&proof).await;
     assert!(
         session_frame(&mut sent)
             .await
@@ -321,4 +332,54 @@ async fn delegated_resume_after_grace_requires_a_handover() {
     let held = registry.held(USER, ACCOUNT, late.socket).unwrap();
     assert!(Arc::ptr_eq(&account, &held));
     late.close();
+}
+
+#[tokio::test]
+async fn delegated_claim_after_the_window_is_refused_before_its_expiry_timer_runs() {
+    let vector = vectors().remove(0);
+    let bytes = plaintext(&vector);
+    let key = vector["input"]["key"].as_str().unwrap().to_owned();
+    let registry = crate::accounts::testing::e2e_registry_with_grace(
+        USER,
+        mock(&vector),
+        Duration::from_millis(200),
+    );
+    let (mut first, mut sent) = resumable(registry.clone(), USER, None);
+    first.open().await;
+    session_frame(&mut sent).await;
+    handover(&mut first, &mut sent, &vector, &bytes).await;
+    let (parked_id, proof) = (first.resume_id.clone(), first.resume_proof.clone());
+    first.close();
+
+    let (mut next, mut sent) = resumable(registry.clone(), USER, Some(parked_id.clone()));
+    next.open().await;
+    next.present_resume_proof(&proof).await;
+    assert_eq!(
+        session_frame(&mut sent).await["delegatedResume"],
+        json!([ACCOUNT])
+    );
+    // Blocks the runtime, so the grace's expiry task cannot dispose the entry first.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        registry
+            .delegated_resumable(&parked_id, USER, next.socket)
+            .is_empty(),
+        "the grace is a deadline for DELEGATED labels too"
+    );
+    let init: InitPayload = serde_json::from_value(resume_init(&key, &proof)["d"].clone()).unwrap();
+    let outbox: safe_cex_remote_signer::Outbox = Arc::new(|_| true);
+    assert!(
+        registry
+            .resume_delegated(
+                &parked_id,
+                USER,
+                next.socket,
+                ("t".into(), u64::MAX),
+                &init,
+                outbox
+            )
+            .is_none(),
+        "and for the DELEGATED claim"
+    );
+    next.close();
 }

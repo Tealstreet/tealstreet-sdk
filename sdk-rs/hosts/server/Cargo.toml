@@ -16,6 +16,7 @@ safe-cex-store-frames.workspace = true
 safe-cex-crypto = { workspace = true, features = ["admission"] }
 safe-cex-engine = { workspace = true, features = ["command-referrer"] }
 safe-cex-symbols.workspace = true
+safe-cex-position-math.workspace = true
 safe-cex-venues.workspace = true
 safe-cex-native = { workspace = true, features = ["address-nonce"] }
 safe-cex-remote-signer = { path = "../remote-signer" }

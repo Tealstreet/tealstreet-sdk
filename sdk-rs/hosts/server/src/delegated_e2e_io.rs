@@ -1,4 +1,5 @@
 //! In-memory venue I/O for the server's end-to-end tests. Not built in the server.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 use safe_cex_engine::{HttpRequest, Method, RequestId, SocketId};
 use safe_cex_native::{
     BoundHttp, Events, HostEvent, HttpPrepareError, HttpPrepareFuture, NetworkTransport,
