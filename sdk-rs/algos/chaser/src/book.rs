@@ -149,6 +149,8 @@ pub struct Progress {
 pub struct ChaserBook {
     cx: AlgoCx,
     chases: RefCell<Vec<Rc<Chase>>>,
+    /// Finished chases with an order that landed after they let go, kept for a later nuke.
+    left_resting: RefCell<Vec<Rc<Chase>>>,
     /// How recent chases ended, for a caller that waits on one (a TWAP slice).
     ended: RefCell<VecDeque<(String, Progress)>>,
     client_ids: ClientIdMinter,
@@ -287,6 +289,7 @@ impl ChaserBook {
         Rc::new(Self {
             cx,
             chases: RefCell::new(Vec::new()),
+            left_resting: RefCell::new(Vec::new()),
             ended: RefCell::new(VecDeque::new()),
             client_ids: ClientIdMinter::default(),
             next_id: Cell::new(0),
@@ -452,6 +455,10 @@ impl ChaserBook {
     /// Unknown halts relinquish orders; capacity stops still settle their siblings.
     pub fn halt_keep_order(self: &Rc<Self>, id: &str) {
         if let Some(chase) = self.find(id) {
+            // The nuke or disposal settling it cancels what it holds and what still lands.
+            if chase.taken_over() {
+                return;
+            }
             #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
             if chase.has_capacity_refused_cancel() {
                 if !chase.is_stopped() {
@@ -461,6 +468,12 @@ impl ChaserBook {
                 return;
             }
             chase.release_orders();
+            // Kept until its placement answers, so a nuke still finds it. The supervisor
+            // then finishes it, and `set_current` names what landed.
+            if chase.is_placing() {
+                chase.mark_complete(KEPT_ORDER_STOP_REASON);
+                return;
+            }
         }
         self.remove_keep_order(id);
     }
@@ -511,11 +524,17 @@ impl ChaserBook {
         stopped
     }
 
-    /// Every chase, all now stopped, and the ids of those that were running.
+    /// Every chase to settle, all now stopped, and the ids of those that were running.
     fn stop_running(&self, reason: &str) -> (Vec<Rc<Chase>>, Vec<String>) {
-        let chases = self.chases.borrow().clone();
+        let mut chases = self.chases.borrow().clone();
+        for chase in self.left_resting.take() {
+            chase.end_watch.dispose();
+            chases.push(chase);
+        }
         let mut stopped = Vec::new();
         for chase in &chases {
+            chase.take_over();
+            chase.reclaim_landed();
             if !chase.is_stopped() {
                 chase.mark_complete(reason);
                 stopped.push(chase.id.clone());
@@ -527,6 +546,7 @@ impl ChaserBook {
     fn stop_all(&self, reason: &str) -> Vec<Rc<Chase>> {
         let chases = self.chases.borrow().clone();
         for chase in &chases {
+            chase.take_over();
             if !chase.is_stopped() {
                 chase.mark_complete(reason);
                 self.warn(&format!(
@@ -550,6 +570,30 @@ impl ChaserBook {
         self.chases
             .borrow_mut()
             .retain(|other| !Rc::ptr_eq(other, chase));
+        if self.landed_rests(chase) {
+            // Only a nuke during the chase's own finish names what it had let go.
+            #[cfg(not(target_arch = "wasm32"))]
+            chase.take_released();
+            self.left_resting.borrow_mut().push(chase.clone());
+        } else {
+            chase.end_watch.dispose();
+        }
+    }
+
+    fn landed_rests(&self, chase: &Chase) -> bool {
+        let landed = chase.landed();
+        landed.iter().any(|id| !self.known_closed(chase, id))
+    }
+
+    /// Whether a finished chase's landed orders have all ended, so nothing keeps it.
+    fn forget_if_ended(&self, chase: &Rc<Chase>) -> bool {
+        let mut left = self.left_resting.borrow_mut();
+        let kept = left.iter().position(|other| Rc::ptr_eq(other, chase));
+        let Some(index) = kept.filter(|_| !self.landed_rests(chase)) else {
+            return false;
+        };
+        left.remove(index);
+        true
     }
 
     fn store(&self) -> std::cell::Ref<'_, AlgoStore> {
@@ -583,6 +627,7 @@ impl ChaserBook {
     /// order seen finished, and its size where rows are known to be in placement units.
     /// A lot venue's first row can be in base units, so its size is never taken (MEXC).
     fn observe_rows(&self, chase: &Chase) {
+        self.adopt_venue_ids(chase, chase.landed());
         let ever = chase.ever();
         let store = self.store();
         let base_rows = safe_cex_algos::base_quantity_units(&self.cx.port.capabilities())
@@ -604,8 +649,8 @@ impl ChaserBook {
         }
     }
 
-    /// Every orders frame until the completion is out, stop cancels included: a
-    /// snapshot can drop a finished row before the chase next looks.
+    /// Every orders frame until the completion is out, stop cancels included, or while the
+    /// chase is in `left_resting`: a snapshot can drop a finished row before anyone looks.
     fn spawn_end_watch(self: &Rc<Self>, chase: &Rc<Chase>) {
         let mut changes = self.cx.port.subscribe();
         let book = self.clone();
@@ -614,15 +659,33 @@ impl ChaserBook {
             while let Some(change) = changes.recv().await {
                 if change.orders {
                     book.observe_rows(&watched);
+                    if book.forget_if_ended(&watched) {
+                        break;
+                    }
                 }
             }
         });
     }
 
     fn set_current(&self, chase: &Chase, ids: Vec<String>) {
-        chase.set_current(ids);
+        let kept = chase.set_current(ids.clone());
+        if !kept {
+            chase.set_landed(ids);
+        }
         // A fill frame can beat the placement answer, before the chase knew the id.
         self.observe_rows(chase);
+        if !kept {
+            let mut open = chase.landed();
+            open.retain(|id| !self.known_closed(chase, id));
+            if !open.is_empty() {
+                self.error(&format!(
+                    "Chase stopped, but its {} order {} may still be open. {CANCEL_WAY_OUT}",
+                    chase.options.symbol,
+                    open.join(", ")
+                ));
+            }
+            chase.set_landed(open);
+        }
     }
 
     /// A stopping chase's cancel the venue refused leaves the order open: say so,
@@ -668,11 +731,10 @@ impl ChaserBook {
 
     /// A venue that answers a placement with its client id (Lighter) later shows
     /// the order under its own id; the chase follows it there.
-    fn adopt_venue_ids(&self, chase: &Chase) {
+    fn adopt_venue_ids(&self, chase: &Chase, placed: Vec<String>) {
         let adopted: Vec<(String, String)> = {
             let store = self.store();
-            chase
-                .current()
+            placed
                 .into_iter()
                 .filter_map(|placed| {
                     let row = store.orders.iter().find(|order| {
@@ -1085,7 +1147,7 @@ impl ChaserBook {
                     }
                 }
                 if change.orders {
-                    book.adopt_venue_ids(&chase);
+                    book.adopt_venue_ids(&chase, chase.current());
                     book.apply_replaced_fills(&chase);
                     if chase.placements() != placements {
                         placements = chase.placements();
@@ -1879,8 +1941,12 @@ impl ChaserBook {
         let cleanup = chase.cleanup.borrow().clone();
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(cleanup) = cleanup {
+            let released = chase.take_released();
+            for id in released.iter().filter(|id| !self.known_closed(&chase, id)) {
+                cleanup.note_left_open(&self.order_symbol(&chase, id), Some(id));
+            }
             // A placement the exchange never confirmed, or an order an earlier stop left open.
-            if chase.order_may_be_open() {
+            if chase.placement_unknown() || (chase.order_may_be_open() && released.is_empty()) {
                 cleanup.note_left_open(&chase.options.symbol, None);
             }
             let (chase, cleanup) = (&chase, &cleanup);
@@ -2205,7 +2271,6 @@ impl ChaserBook {
                 order_may_be_open: chase.order_may_be_open(),
             },
         ));
-        chase.end_watch.dispose();
     }
 
     /// What the position grew by since the chase started, as the web's fallback.

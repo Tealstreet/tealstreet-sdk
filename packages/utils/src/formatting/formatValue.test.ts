@@ -53,8 +53,10 @@ describe('formatValue', () => {
       expect(formatValue('0.001', 'BTC', false, 8)).toBe('0.00100000 BTC');
     });
 
-    it('handles NaN from invalid string input', () => {
-      expect(formatValue('invalid')).toBe('$NaN');
+    // TEAL-1017: this pinned '$NaN'; an unknown amount now shows the dash the tables use.
+    it.each(['invalid', NaN, Infinity, -Infinity])('shows a dash, with no currency, for %s', (value) => {
+      expect(formatValue(value)).toBe('—');
+      expect(formatValue(value, 'USDT', false)).toBe('—');
     });
   });
 
@@ -65,6 +67,13 @@ describe('formatValue', () => {
 
     it('handles very large numbers', () => {
       expect(formatValue(999999999999.99)).toBe('$999,999,999,999.99');
+    });
+
+    it('drops the sign when a negative amount displays as zero', () => {
+      expect(formatValue(-0, 'USD', true, 0)).toBe('$0');
+      expect(formatValue(-0.001)).toBe('$0.00');
+      expect(formatValue(-0.001, 'USDT', false)).toBe('0.00 USDT');
+      expect(formatValue(-0.005)).toBe('-$0.01');
     });
 
     it('handles zero', () => {
