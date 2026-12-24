@@ -4,9 +4,10 @@ import type { ExchangeLike } from '../types';
 import {
   deserializeCommandError,
   serializeCommandError,
-  type CommandOutcome,
   type SerializedCommandError,
 } from '@tealstreet/safe-cex/src/commandOutcome';
+import { hasFreshPositionsRead, type ReadableExchange } from './enforcedRisk/ledger';
+import { callOutcome } from './swarmOutcome';
 import { formatAmount } from '@tealstreet/script-api-core/src/order/downSizeReduceOrder';
 
 /** A full close the exchange accepted. */
@@ -20,6 +21,9 @@ export interface SentClose {
 
 const CONFIRM_TIMEOUT_MS = 5_000;
 const POLL_INTERVAL_MS = 100;
+const READ_INTERVAL_MS = 500;
+/** When a fresh read still out is given up: Bitget holds one for up to 5 s after a fill. */
+const READ_LIMIT_MS = 10_000;
 
 export const sentClose = (position: Position, orderIds: readonly string[] | undefined): SentClose => ({
   symbol: position.symbol,
@@ -28,46 +32,92 @@ export const sentClose = (position: Position, orderIds: readonly string[] | unde
   orderIds: orderIds ?? [],
 });
 
-const sizeOf = (exchange: ExchangeLike, { symbol, side }: SentClose): number =>
-  (exchange.store?.positions ?? [])
-    .filter((position) => position.symbol === symbol && position.side === side)
-    .reduce((sum, position) => sum + Math.abs(position.contracts), 0);
+type Row = Pick<Position, 'symbol' | 'side' | 'contracts'>;
 
-/** Acceptance is not a close: waits for each position to go, and returns what is still open as one error. */
+const sizeOf = (rows: readonly Row[], { symbol, side }: SentClose): number =>
+  rows
+    .filter((row) => row.symbol === symbol && row.side === side)
+    .reduce((sum, row) => sum + Math.abs(row.contracts), 0);
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/**
+ * A complete current position list, or undefined: a resync empties the store without anything closing. As nuke's
+ * `closeUntilFlat`, that is a read issued now, or the engine's own proof where the venue has no such read.
+ */
+const currentPositions = async (
+  exchange: ReadableExchange,
+  waitMs: number,
+): Promise<{ open: readonly Row[]; skipped: readonly string[] } | undefined> => {
+  if (!hasFreshPositionsRead(exchange)) {
+    const { loaded, positions } = exchange.store ?? {};
+    return loaded?.positionsComplete === true && positions ? { open: positions, skipped: [] } : undefined;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const read = (await Promise.race([
+      exchange.readPositions?.(),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), waitMs);
+      }),
+    ])) as { open?: unknown; skipped?: unknown } | undefined;
+    return Array.isArray(read?.open) && Array.isArray(read.skipped)
+      ? { open: read.open as Row[], skipped: read.skipped as string[] }
+      : undefined;
+  } catch {
+    return undefined; // A failed read proves nothing: the caller asks again, then says it could not confirm.
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+/** Acceptance is not a close: waits for proof that each position is gone, and returns the rest as one error. */
 export const confirmClosed = async (
   exchange: ExchangeLike,
   closes: readonly SentClose[],
 ): Promise<Error | undefined> => {
-  const deadline = Date.now() + CONFIRM_TIMEOUT_MS;
-  while (closes.some((close) => sizeOf(exchange, close) > 0) && Date.now() < deadline) {
-    await new Promise<void>((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+  const started = Date.now();
+  const stored = (close: SentClose) => sizeOf(exchange.store?.positions ?? [], close);
+  const proven = new Map<SentClose, number>();
+  let left = closes;
+  while (left.length > 0) {
+    const last = Date.now() - started >= CONFIRM_TIMEOUT_MS;
+    // Until the store shows them gone, a read could only repeat that they are open.
+    const looksClosed = left.every((close) => stored(close) === 0);
+    if (looksClosed || last) {
+      const current = await currentPositions(exchange, started + READ_LIMIT_MS - Date.now());
+      for (const close of left)
+        if (current && !current.skipped.includes(close.symbol)) proven.set(close, sizeOf(current.open, close));
+        else proven.delete(close);
+      left = left.filter((close) => proven.get(close) !== 0);
+    }
+    if (last || left.length === 0) break;
+    await sleep(looksClosed ? READ_INTERVAL_MS : POLL_INTERVAL_MS);
   }
+  if (left.length === 0) return undefined;
 
-  let outcome: CommandOutcome = 'rejected';
-  const open = closes.flatMap((close) => {
-    const left = sizeOf(exchange, close);
-    if (left <= 0) return [];
-    // No fill seen: the order may still be working, or our copy of the position may be behind.
-    const unseen = left >= close.before;
-    if (unseen) outcome = 'unknown';
-    const precision = exchange.store?.markets?.find((m) => m.symbol === close.symbol)?.precision?.amount ?? 0;
-    const size = `${formatAmount(left, precision)} of ${formatAmount(close.before, precision)} ${close.symbol} ${close.side}`;
-    return [
-      unseen
-        ? `The close for ${close.symbol} ${close.side} was accepted, but we haven’t seen it fill. ${size} may still be open.`
-        : `${size} is still open.`,
-    ];
+  const open = left.map((close) => {
+    const name = `${close.symbol} ${close.side}`;
+    const size = proven.get(close) ?? (stored(close) || undefined);
+    if (size === undefined) return `We couldn’t confirm that your ${name} closed. It may still be open.`;
+    const step = exchange.store?.markets?.find((m) => m.symbol === close.symbol)?.precision?.amount ?? 0;
+    // What is left can be smaller than one step: never call it 0.
+    const text = (amount: number) =>
+      Number(formatAmount(amount, step)) > 0 ? formatAmount(amount, step) : `${amount}`;
+    if (size < close.before)
+      return `Your ${name} is only partly closed: ${text(size)} of ${text(close.before)} is still open.`;
+    return `The close for ${name} was accepted, but we haven’t seen it fill. ${text(size)} may still be open.`;
   });
-  if (open.length === 0) return undefined;
   return deserializeCommandError({
     message: `${open.join(' ')} Check your positions before trying again.`,
-    outcome,
+    // Every close here was accepted, so none may read as having had no effect.
+    outcome: 'unknown',
     partialOrderIds: closes.flatMap(({ orderIds }) => [...orderIds]),
     partialOrderCount: closes.length,
   });
 };
 
-/** A sweep's refused legs and unfinished closes as one failure: `notSent` only when nothing was accepted or in doubt. */
+/** Refused legs and unfinished closes as one failure: `notSent` only when nothing was accepted or in doubt. */
 export const combineCloseFailures = (
   refused: readonly SerializedCommandError[],
   stillOpen: Error | undefined,
@@ -76,14 +126,20 @@ export const combineCloseFailures = (
   const open = stillOpen && serializeCommandError(stillOpen);
   const failures = [...refused, ...(open ? [open] : [])];
   if (failures.length === 0) return undefined;
-  const has = (outcome: CommandOutcome) => failures.some((failure) => failure.outcome === outcome);
+  const outcomes = failures.map(callOutcome);
+  const unconfirmed = refused.filter((failure) => callOutcome(failure) === 'unknown').length;
   const partialOrderIds = failures.flatMap((failure) => failure.partialOrderIds ?? []);
   return {
     message: [
-      ...(refused.length > 0 ? [`${refused.length} position(s) not closed.`] : []),
+      ...(refused.length > unconfirmed ? [`${refused.length - unconfirmed} position(s) not closed.`] : []),
+      ...(unconfirmed > 0 ? [`${unconfirmed} position(s) not confirmed and may still be open.`] : []),
       ...(open ? [open.message] : []),
     ].join(' '),
-    outcome: has('unknown') ? 'unknown' : placed > 0 || has('rejected') ? 'rejected' : 'notSent',
+    outcome: outcomes.includes('unknown')
+      ? 'unknown'
+      : placed > 0 || outcomes.includes('rejected')
+        ? 'rejected'
+        : 'notSent',
     ...(partialOrderIds.length > 0 && { partialOrderIds }),
     ...(placed > 0 && { partialOrderCount: Math.max(placed, partialOrderIds.length) }),
   };

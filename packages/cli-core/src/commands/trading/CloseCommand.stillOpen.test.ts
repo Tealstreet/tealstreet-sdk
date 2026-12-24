@@ -44,27 +44,37 @@ const fixture = ({
   mode = 'uta' as 'uta' | 'classic',
   fill = (amount: number) => amount,
   refuse = {} as Record<string, unknown>,
+  /** What a fresh read answers from the exchange's `open` rows; absent: the venue has no such read. */
+  read = undefined as undefined | ((open: ReturnType<typeof long>[]) => unknown),
+  /** The store loses its rows and its proof when the close is sent, as in a resync. */
+  resync = false,
 } = {}) => {
   const store = {
     markets: ['XLMUSDT', 'ADAUSDT'].map(market),
     tickers: ['XLMUSDT', 'ADAUSDT'].map((symbol) => ({ symbol, last: 0.12, mark: 0.12 })),
     orders,
     positions,
+    loaded: { positionsComplete: true },
   };
+  let open = positions;
   const placeOrder = vi.fn(async (order: PlaceOrderOpts) => {
     if (refuse[order.symbol]) throw refuse[order.symbol];
+    if (resync) Object.assign(store, { positions: [], loaded: { positionsComplete: false } });
     setTimeout(() => {
-      store.positions = store.positions
+      open = open
         .map((p) => (p.symbol === order.symbol ? { ...p, contracts: p.contracts - fill(order.amount) } : p))
         .filter((p) => p.contracts > 0);
+      if (!resync) store.positions = open;
     }, 50);
     return [`${order.symbol}-id`];
   });
+  const readPositions = vi.fn(async () => read?.(open));
   const exchange = {
     name: 'bitget',
     bitgetAccountMode: mode,
     store,
     placeOrder,
+    ...(read && { capabilities: { freshPositions: true }, readPositions }),
     emitter: { on: vi.fn(), off: vi.fn(), emit: vi.fn() },
   } as unknown as ExchangeLike;
   const printed: string[] = [];
@@ -78,6 +88,7 @@ const fixture = ({
   } as unknown as Parameters<typeof executeCommand>[4];
   return {
     placeOrder,
+    readPositions,
     run: async (command: string) => {
       const running = executeCommand(command, 'XLMUSDT', 'account', exchange, adapter);
       await vi.runAllTimersAsync();
@@ -106,23 +117,71 @@ describe('close claims success only when the position is gone', () => {
     expect(printed).not.toMatch(/Positions closed|Closing 1/);
     expect(result).toMatchObject({
       success: false,
-      error: expect.stringContaining('50 of 100 XLMUSDT long is still open'),
-      errorDetails: { outcome: 'rejected', partialOrderIds: ['XLMUSDT-id'], partialOrderCount: 1 },
+      error: expect.stringContaining('only partly closed: 50 of 100 is still open'),
+      errorDetails: { outcome: 'unknown', partialOrderIds: ['XLMUSDT-id'], partialOrderCount: 1 },
     });
   });
 
   it('fails when the exchange fills less than it accepted', async () => {
     const { result } = await fixture({ fill: () => 60 }).run('close');
     expect(result.success).toBe(false);
-    expect(result.error).toContain('40 of 100 XLMUSDT long is still open');
+    expect(result.error).toContain('only partly closed: 40 of 100 is still open');
   });
 
   it('is unknown, never retryable, when no fill is seen', async () => {
     const { run, placeOrder } = fixture({ fill: () => 0 });
     const { result } = await run('close');
-    expect(result.error).toContain('100 of 100 XLMUSDT long may still be open');
+    expect(result.error).toContain('we haven’t seen it fill. 100 may still be open');
     expect(result.errorDetails).toMatchObject({ outcome: 'unknown', partialOrderIds: ['XLMUSDT-id'] });
     expect(placeOrder).toHaveBeenCalledOnce();
+  });
+
+  it('never calls what is left 0, however small', async () => {
+    const { result } = await fixture({ fill: () => 99.7 }).run('close');
+    expect(result.error).toMatch(/partly closed: 0\.2\d* of 100 is still open/);
+  });
+
+  const answer = (open: unknown[]) => ({ skipped: [], open });
+  const unconfirmed = {
+    success: false,
+    error: expect.stringContaining('couldn’t confirm that your XLMUSDT long closed. It may still be open.'),
+    errorDetails: { outcome: 'unknown', partialOrderIds: ['XLMUSDT-id'] },
+  };
+
+  it.each(['close', 'close all'])('%s never takes a store emptied by a resync as closed', async (command) => {
+    const { run, placeOrder } = fixture({ resync: true, fill: () => 0 });
+    expect((await run(command)).result).toMatchObject(unconfirmed);
+    expect(placeOrder).toHaveBeenCalledOnce();
+  });
+
+  it('asks the exchange, not the emptied store, where it can', async () => {
+    const open = fixture({ resync: true, fill: () => 60, read: answer });
+    expect((await open.run('close')).result.error).toContain('partly closed: 40 of 100 is still open');
+    const gone = fixture({ resync: true, read: answer });
+    expect((await gone.run('close')).result.success).toBe(true);
+    // One read before the fill, one after: a read that still shows it open is asked again.
+    expect(gone.readPositions).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['fails', () => Promise.reject(new Error('down'))],
+    ['hangs', () => new Promise(() => undefined)],
+    ['has another shape', () => []],
+    ['skipped the symbol', () => ({ skipped: ['XLMUSDT'], open: [] })],
+  ])('is unconfirmed when the fresh read %s', async (_, read) => {
+    const { run, placeOrder } = fixture({ read });
+    expect((await run('close')).result).toMatchObject(unconfirmed);
+    expect(placeOrder).toHaveBeenCalledOnce();
+  });
+
+  it('keeps an accepted close when a later symbol is refused', async () => {
+    const { run } = fixture({
+      positions: [long('XLMUSDT'), long('ADAUSDT')],
+      refuse: { ADAUSDT: Object.assign(new Error('refused'), { outcome: 'notSent' }) },
+    });
+    const { result, printed } = await run('close XLMUSDT,ADAUSDT');
+    expect(printed).toContain('ADAUSDT: refused');
+    expect(result).toMatchObject({ success: false, errorDetails: { outcome: 'rejected', partialOrderCount: 1 } });
   });
 
   it('shows a cut partial close, and still places it', async () => {

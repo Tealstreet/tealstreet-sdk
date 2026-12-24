@@ -57,8 +57,10 @@ or on Bitunix closes entirely beside a sized stop and a reduce-only limit, and t
 venue then cancels those orders itself. One-way mode and Bitget Classic are unmeasured
 and keep the cut. The hosted twin, `full_close_ignores_resting` in
 `sdk-rs/algos/exec/src/capabilities.rs`, does not know the account mode.
-**No cut is silent**: `onLocked` fires for held size and for orders ahead alike,
-`cutText` words it, and `placeOrder`/`placeOrders` results carry it as `cut`/`cuts`.
+**In TypeScript no cut is silent**: `onLocked` fires for held size and for orders ahead
+alike, `cutText` words it, and `placeOrder`/`placeOrders` results carry it as `cut`/`cuts`.
+The hosted `clamp` (`sdk-rs/algos/exec/src/placement.rs`) still cuts without saying so, and
+hosted `close` still reports success on acceptance (TEAL-1180).
 
 **Enforced risk mode's policy is here** (TEAL-452,
 `docs/plans/ENFORCED_RISK_MODE_v1.md` in tealstreet-next):

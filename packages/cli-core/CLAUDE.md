@@ -760,10 +760,15 @@ its own extra `exec-log` because the executor line already reached the stream.
 This outer-executor contract covers errors that propagate from awaited order
 calls. Fire-and-forget nuke logs errors internally and keeps its existing result
 semantics; the outer executor cannot recover metadata it has discarded.
-A full `close` succeeds only when the position is gone (`order/confirmClosed.ts`,
-TEAL-1174): acceptance is not a close, so it waits up to 5 s for the store and otherwise
-fails naming what is still open (`unknown` when no fill was seen). A global close also
-fails when any leg was refused, `notSent` only when nothing was accepted or in doubt.
+A full `close` succeeds only when the position is proven gone (`order/confirmClosed.ts`,
+TEAL-1174): acceptance is not a close, and neither is a row missing from the store, which a
+resync also empties. The proof is nuke's: `readPositions` where the venue has it, else the
+store with `loaded.positionsComplete`. It waits 5 s, up to 10 s for a
+read still out (Bitget holds one for up to 5 s after a fill), then fails naming what is still
+open or could not be confirmed, always `unknown`: an accepted close never reads as having had
+no effect. Derive never sets `positionsComplete`, so its full closes end unconfirmed.
+A close of several positions also fails when any leg was refused, `notSent` only when nothing
+was accepted or in doubt. Hosted `close` does none of this yet (TEAL-1180).
 Every `prepareCliOrder` caller passes `cutNotice`, so a reduced order is always printed.
 Swarm returns `errorDetails` for all its orders (`order/swarmOutcome.ts`, TEAL-1082),
 the twin of `swarm::settle` in `sdk-rs/algos/exec/src/swarm.rs`: `notSent` only when

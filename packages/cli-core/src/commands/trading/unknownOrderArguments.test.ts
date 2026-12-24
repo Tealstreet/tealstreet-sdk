@@ -520,6 +520,7 @@ describe('resolved target and selector validation', () => {
     write.mockImplementation(async (order) => {
       const closed = (order as PlaceOrderOpts).side === OrderSide.Sell ? PositionSide.Long : PositionSide.Short;
       exchange.store.positions = exchange.store.positions.filter(({ side }) => side !== closed);
+      Object.assign(exchange.store, { loaded: { positionsComplete: true } });
       return ['close'];
     });
     expect((await run('close all')).success).toBe(true);

@@ -2,7 +2,7 @@ import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { combineCloseFailures, confirmClosed, sentClose, type SentClose } from '../../order/confirmClosed';
 import { nativeCloseSize, prepareCliOrder } from '../../order/prepareCliOrder';
-import { OrderSide, OrderType, PlaceOrderOpts, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderType, PlaceOrderOpts, PositionSide, type Position } from '@tealstreet/safe-cex/src/types';
 import { assertCloseLikeOrderAmount } from '@tealstreet/script-api-core/src/order/orderPricing';
 import { serializeCommandError, type SerializedCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
 import { closeSelectorOf, isSizeToken } from '../../order/orderTokens';
@@ -111,8 +111,7 @@ export class CloseCommand extends TradingBaseCommand {
     }
 
     const positions = exchange.store?.positions ?? [];
-    const fullCloses: SentClose[] = [];
-
+    const targets: Position[] = [];
     for (const symbol of possibleSymbols) {
       const symbolPositions = positions.filter(
         (position) =>
@@ -132,14 +131,23 @@ export class CloseCommand extends TradingBaseCommand {
           `Multiple positions on ${symbol} — use 'close long <size>' or 'close short <size>' to disambiguate`,
         );
       }
+      targets.push(...symbolPositions);
+    }
 
-      for (const position of symbolPositions) {
+    let placed = 0;
+    let refused: SerializedCommandError | undefined;
+    const fullCloses: SentClose[] = [];
+    for (const position of targets) {
+      const { symbol } = position;
+      let sending = false;
+      try {
         let amount: number;
         let full: number;
         if (sizeArg) {
           try {
             amount = this.parseSizeAndConvertIfUsd(exchange, symbol, sizeArg, true, position.side, 'position');
           } catch (e) {
+            if (placed > 0) throw e;
             return this.error((e as Error).message);
           }
           // Cap at the position size — `close 200%` should not flip the
@@ -160,11 +168,25 @@ export class CloseCommand extends TradingBaseCommand {
           reduceOnly: true,
         };
 
-        const orderIds = await exchange.placeOrder(prepareCliOrder(exchange, order, this.cutNotice(ctx)));
+        const prepared = prepareCliOrder(exchange, order, this.cutNotice(ctx));
+        sending = true;
+        const orderIds = await exchange.placeOrder(prepared);
+        placed++;
         if (amount >= full) fullCloses.push(sentClose(position, orderIds));
+      } catch (e) {
+        // Thrown alone, a later leg's refusal would hide the closes already accepted.
+        if (placed === 0) throw e;
+        this.printError(ctx, `${symbol}: ${(e as Error).message}`);
+        const error = serializeCommandError(e);
+        refused = { ...error, outcome: sending ? (error.outcome ?? 'unknown') : 'notSent' };
+        break;
       }
     }
     const stillOpen = await confirmClosed(exchange, fullCloses);
+    if (refused) {
+      const failure = combineCloseFailures([refused], stillOpen, placed);
+      if (failure) return { ...this.error(failure.message), errorDetails: failure };
+    }
     if (stillOpen) throw stillOpen;
 
     this.printSuccess(ctx, sizeArg ? 'Partial close placed' : 'Positions closed');
