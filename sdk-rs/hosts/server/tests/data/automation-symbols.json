@@ -1,7 +1,7 @@
 {
   "_doc": [
     "Symbols read by both sides of an automated order (TEAL-656). `market`, `exact`: the exchange server's answer (`named_market`, then an exact comparison with the allowlist).",
-    "`written`: a symbol in an alert, sent as written or refused by the router until the user maps it.",
+    "`written`: a symbol in an alert, sent as written or refused by the router until the user maps it. On Hyperliquid only the builder DEXes in `HYPERLIQUID_BUILDERS` (`symbolMapping.ts`) are sent as written.",
     "`stored`: a mapping's `to` or an allowlist entry. The router has no market list, so it refuses only what can never be exact; the web form offers exact symbols only."
   ],
   "markets": {
@@ -27,7 +27,9 @@
     { "venue": "hyperliquid", "symbol": "HYPERLIQUID:BTCUSDC.P", "market": "BTC-PERP", "router": "asWritten" },
     { "venue": "hyperliquid", "symbol": "TSLA", "market": null, "router": "asWritten" },
     { "venue": "hyperliquid", "symbol": "hyna:TSLA", "market": null, "router": "asWritten" },
-    { "venue": "hyperliquid", "symbol": "NASDAQ:TSLA", "market": null, "router": "asWritten" },
+    { "venue": "hyperliquid", "symbol": "NASDAQ:TSLA", "market": null, "router": "needsMapping" },
+    { "venue": "hyperliquid", "symbol": "HIP3NASDAQ:TSLAUSDC.P", "market": null, "router": "needsMapping" },
+    { "venue": "hyperliquid", "symbol": "newdex:TSLA", "market": null, "router": "needsMapping" },
     { "venue": "hyperliquid", "symbol": "BYBIT:TSLAUSDT.P", "market": null, "router": "needsMapping" },
     { "venue": "hyperliquid", "symbol": "KRAKEN:BTCUSD.PM", "market": null, "router": "needsMapping" },
     { "venue": "hyperliquid", "symbol": "WOONETWORK:BTCUSDT.P", "market": null, "router": "needsMapping" },
