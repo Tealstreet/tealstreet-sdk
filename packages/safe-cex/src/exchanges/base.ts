@@ -402,6 +402,8 @@ export const WORKER_OPTIONAL_METHODS = [
   // A mirror answers these from its frame-fed rails and asks the worker only for a venue read.
   'fetchSymbolMaxLeverage',
   'fetchLeverageForSymbol',
+  // Bybit and Bitget: a price their engine does not stream, read before an order uses it.
+  'fetchTicker',
   // A frame-fed main engine runs a nuke's legs itself, after the data source stops its algos.
   'stopAccountAlgos',
   // ...and asks it to re-read the settings that engine just changed.
@@ -435,6 +437,7 @@ const WORKER_READ_METHODS: ReadonlySet<string> = new Set([
   'getAccount',
   'fetchStpMode',
   'fetchLeverageForSymbol',
+  'fetchTicker',
   'fetchSymbolMaxLeverage',
   'updateSymbolMetadata',
   'fetchOrderBook',
@@ -588,6 +591,10 @@ export interface Exchange {
    * before, whatever is named.
    */
   setTickerInterest?: (interest: readonly string[] | 'all', visible?: readonly string[]) => boolean;
+  /** Rust engines only: the stored price may be old, so `fetchTicker` it before an order uses it (TEAL-943). */
+  isTickerStale?: (symbol: string) => boolean;
+  /** Rust engines only: a current price, read from the venue when nothing streams it; rejects when unreadable. */
+  fetchTicker?: (symbol: string) => Promise<Ticker>;
   listenOHLCV: (
     o: OHLCVOptions,
     c: (c: Candle) => void,

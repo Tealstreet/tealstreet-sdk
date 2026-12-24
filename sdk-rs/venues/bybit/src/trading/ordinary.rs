@@ -2036,7 +2036,7 @@ impl BybitLinear {
                     .is_some_and(|leg| matches!(leg.planned.call, Call::PartialStop { .. }))
             })
             .and_then(|flow| {
-                flow.replacement_refusal(cx.store, !self.ticker_unstreamed(flow.symbol()))
+                flow.replacement_refusal(cx.store, !self.ticker_unstreamed(cx.store, flow.symbol()))
             })
         else {
             return;
@@ -2398,7 +2398,10 @@ impl BybitLinear {
                 .partial
                 .as_ref()
                 .and_then(|flow| {
-                    flow.replacement_refusal(cx.store, !self.ticker_unstreamed(flow.symbol()))
+                    flow.replacement_refusal(
+                        cx.store,
+                        !self.ticker_unstreamed(cx.store, flow.symbol()),
+                    )
                 })
                 .unwrap_or_else(|| error.message.clone());
             let swapped = self.swap_replacement_for_put_back(cx, request.command, run, refusal);
@@ -2538,7 +2541,7 @@ impl BybitLinear {
         if let Some(flow) = &run.partial {
             match active.leg.planned.call {
                 Call::PartialStop { .. } => {
-                    flow.validate(store, !self.ticker_unstreamed(flow.symbol()))?
+                    flow.validate(store, !self.ticker_unstreamed(store, flow.symbol()))?
                 }
                 Call::RestorePartialStop { .. } => flow.validate(store, false)?,
                 _ => {}

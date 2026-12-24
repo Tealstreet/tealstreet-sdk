@@ -895,6 +895,12 @@ export class EngineHost {
     this.invoke(this.engine.setSourceClockOffset, Number.isFinite(offsetMs) ? offsetMs : undefined);
   }
 
+  /** Whether the stored price of `symbol` may be old because nothing streams it. */
+  tickerStale(symbol) {
+    if (this.disposed || typeof this.engine.tickerStale !== 'function') return false;
+    return this.invoke(this.engine.tickerStale, symbol, this.transport.now());
+  }
+
   /** Venue state to keep for `scope` (the host's account key) across an engine
    * restart, as bytes; `undefined` when the venue keeps none or the engine is gone. */
   exportRestartState(scope) {

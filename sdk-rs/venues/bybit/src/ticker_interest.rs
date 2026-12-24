@@ -13,7 +13,7 @@ use safe_cex_engine::ticker_interest::{
     StreamedTickers, TickerInterest, account_symbols, price_is_old, priced,
 };
 use safe_cex_engine::{Cx, ErrorKind, Level, Response, Store, TimerId, VenueError};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 /// How often the tickers that do not stream are read.
 const REFRESH_MS: f64 = 30_000.0;
@@ -77,16 +77,30 @@ impl BybitLinear {
 
     /// Whether a stored price can be a refresh old. Opening every market again does not
     /// end this: hundreds of subscribes are paced.
-    pub(crate) fn tickers_narrowed(&self) -> bool {
-        self.ticker_interest.narrowed
+    pub(crate) fn tickers_narrowed(&self, store: &Store) -> bool {
+        self.ticker_interest.narrowed || store.source_narrowed()
+    }
+
+    /// What a frame-fed engine may take as live; `None` while every ticker streams.
+    pub(crate) fn streamed_tickers(&self) -> Option<BTreeSet<String>> {
+        self.ticker_interest.narrowed.then(|| {
+            let products = self.products.iter().map(|product| &product.public);
+            std::iter::once(&self.public)
+                .chain(products)
+                .flat_map(|public| public.heard_tickers.iter().cloned())
+                .collect()
+        })
     }
 
     /// The stored price is not from this socket's stream, so it may be a refresh old.
-    pub(crate) fn ticker_unstreamed(&self, symbol: &str) -> bool {
+    pub(crate) fn ticker_unstreamed(&self, store: &Store, symbol: &str) -> bool {
         let category = self.category_for(symbol);
         // Options keep their own streams.
-        if !self.tickers_narrowed() || category == Category::Option {
+        if !self.tickers_narrowed(store) || category == Category::Option {
             return false;
+        }
+        if let Some(streams) = store.source_streams(symbol) {
+            return !streams;
         }
         let public = if category == self.category {
             Some(&self.public)
@@ -138,17 +152,7 @@ impl BybitLinear {
 
     /// The stored price is old and nothing streams it.
     pub(crate) fn ticker_stale(&self, store: &Store, symbol: &str, now: f64) -> bool {
-        self.ticker_unstreamed(symbol) && price_is_old(store, symbol, now)
-    }
-
-    pub(crate) fn stale_tickers(&self, store: &Store, now: f64) -> Vec<String> {
-        if !self.tickers_narrowed() {
-            return Vec::new();
-        }
-        let rows = store.tickers().iter().map(|ticker| &ticker.symbol);
-        rows.filter(|symbol| self.ticker_stale(store, symbol, now))
-            .cloned()
-            .collect()
+        self.ticker_unstreamed(store, symbol) && price_is_old(store, symbol, now)
     }
 
     /// An algo prices an order on `symbol` next. The symbol also streams for a while, so
@@ -433,7 +437,7 @@ impl BybitLinear {
             return;
         }
         self.public.heard_tickers.insert(symbol.to_owned());
-        if self.tickers_narrowed() {
+        if self.tickers_narrowed(cx.store) {
             self.reclassify_unpriced_tpsl(cx, Some(symbol));
         }
     }

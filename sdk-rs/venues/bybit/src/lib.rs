@@ -3682,6 +3682,7 @@ impl Venue for BybitLinear {
                 .trailing_profit
                 .extend(account.trailing_profit.iter().cloned());
         }
+        state.streams = self.streamed_tickers();
         Some(state.encode())
     }
 
@@ -3690,6 +3691,7 @@ impl Venue for BybitLinear {
             cx.venue_state_unreadable("Unreadable Bybit venue state from the data source");
             return;
         };
+        cx.store.set_source_streams(state.streams);
         let accounts = std::iter::once((self.category, &mut self.account)).chain(
             self.products
                 .iter_mut()
@@ -4156,8 +4158,8 @@ impl Venue for BybitLinear {
         }
     }
 
-    fn stale_tickers(&self, store: &safe_cex_engine::Store, now: f64) -> Vec<String> {
-        self.stale_tickers(store, now)
+    fn ticker_stale(&self, store: &safe_cex_engine::Store, symbol: &str, now: f64) -> bool {
+        self.ticker_stale(store, symbol, now)
     }
 
     fn on_ticker_interest(

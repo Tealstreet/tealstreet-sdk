@@ -172,6 +172,10 @@ trait AnyEngine {
     fn stale_tickers(&self, _now: f64) -> Vec<String> {
         Vec::new()
     }
+    #[cfg(feature = "ticker-interest")]
+    fn ticker_stale(&self, _symbol: &str, _now: f64) -> bool {
+        false
+    }
     /// The venue's `order_minimum` (`Engine::order_minimum`), read by the algo store projection.
     #[cfg(feature = "algos")]
     fn order_minimum(
@@ -363,6 +367,10 @@ impl<V: Venue> AnyEngine for Engine<V> {
     #[cfg(all(feature = "algos", feature = "ticker-interest"))]
     fn stale_tickers(&self, now: f64) -> Vec<String> {
         Engine::stale_tickers(self, now)
+    }
+    #[cfg(feature = "ticker-interest")]
+    fn ticker_stale(&self, symbol: &str, now: f64) -> bool {
+        Engine::ticker_stale(self, symbol, now)
     }
     #[cfg(feature = "algos")]
     fn order_minimum(
@@ -1531,6 +1539,14 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = restoreRestartState)]
     pub fn restore_restart_state(&mut self, scope: &str, record: &[u8]) -> bool {
         self.inner.restore_restart_state(scope, record)
+    }
+
+    /// Whether the stored price of `symbol` may be old because nothing streams it, so an
+    /// order must not be priced from it before `readTicker`.
+    #[cfg(feature = "ticker-interest")]
+    #[wasm_bindgen(js_name = tickerStale)]
+    pub fn ticker_stale(&self, symbol: &str, now: f64) -> bool {
+        self.inner.ticker_stale(symbol, now)
     }
 
     #[wasm_bindgen(js_name = applyFrame)]

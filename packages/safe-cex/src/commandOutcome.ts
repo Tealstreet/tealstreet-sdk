@@ -28,7 +28,7 @@ const READ_COMMANDS: ReadonlySet<string> = new Set([
   'fetchAccount', 'fetchAccountGreeks', 'fetchAccountTier', 'fetchBalanceInfo', 'fetchCandles',
   'fetchClosedPnl', 'fetchClosedPositions', 'fetchFills', 'fetchIncome', 'fetchLeverage', 'fetchMarkets',
   'fetchMaxLeverage', 'fetchOptionChain', 'fetchOptionChains', 'fetchOrderBook', 'fetchOrderHistory',
-  'fetchOrders', 'fetchPublicTrades', 'fetchStpMode', 'findOrderByClientOrderId', 'readPositions',
+  'fetchOrders', 'fetchPublicTrades', 'fetchStpMode', 'findOrderByClientOrderId', 'readPositions', 'readTicker',
   'refreshMarkets', 'refreshOrders', 'refreshSettings', 'registerCancelChecks',
 ]);
 const readCommandOf = (value: unknown): string | undefined =>
