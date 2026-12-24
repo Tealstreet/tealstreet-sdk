@@ -328,6 +328,13 @@ export type ExchangeCapabilities = Record<keyof typeof CAPABILITY_METHODS, boole
 export const enforcesReduceOnly = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
   capabilities?.enforcesReduceOnly === true;
 
+/**
+ * Whether a limit order that may rest is refused, unsent, when it carries a stop-loss or take-profit
+ * (TEAL-1181). Send it without one and place the stop after the fill. Unknown and older engines read false.
+ */
+export const refusesRestingEntryLegs = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
+  capabilities?.refusesRestingEntryLegs === true;
+
 /** Unknown and older market metadata never grants closing credit. */
 export const reduceOnlyMarket = (market: Partial<Market> | undefined): boolean => market?.reduceOnlyMarket === true;
 
@@ -575,6 +582,8 @@ export interface Exchange {
   setActiveTickerSymbols: (symbols: string[]) => void;
   /** Rust engines only: one chain view's on-screen option rows; an empty list closes the view (TEAL-429). */
   setOptionInterest?: (viewId: string, symbols: readonly string[]) => void;
+  /** Rust engines only: the symbols the host reads, or 'all' while it lists every market (TEAL-943). */
+  setTickerInterest?: (interest: readonly string[] | 'all') => void;
   listenOHLCV: (
     o: OHLCVOptions,
     c: (c: Candle) => void,

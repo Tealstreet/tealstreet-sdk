@@ -295,6 +295,13 @@ class BybitTradingMarketsRequestError extends Error {
   }
 }
 
+const HYRO_TPSL_MODE_FROM_STOP_TYPE: Record<string, string | undefined> = {
+  StopLoss: 'Full',
+  TakeProfit: 'Full',
+  PartialStopLoss: 'Partial',
+  PartialTakeProfit: 'Partial',
+};
+
 const isBybitPositionTpslMode = (mode: unknown) => typeof mode === 'string' && BYBIT_POSITION_TPSL_MODES.has(mode);
 
 /**
@@ -3862,10 +3869,12 @@ export class BybitExchange extends BaseExchange {
   }
 
   mapOrder(o: Record<string, any>) {
+    const isHyro = this.name === 'hyrotrader';
     const stopOrderType = v(o, 'stopOrderType');
     const reduceOnly = v(o, 'reduceOnly') === true || v(o, 'reduceOnly') === 'true';
     const closeOnTrigger = v(o, 'closeOnTrigger') === true || v(o, 'closeOnTrigger') === 'true';
-    const tpslMode = v(o, 'tpslMode');
+    // HyroTrader's live push has no `tpslMode`; its stop type still tells whole from sized (TEAL-972).
+    const tpslMode = v(o, 'tpslMode') || (isHyro ? HYRO_TPSL_MODE_FROM_STOP_TYPE[stopOrderType] : undefined);
     const isPositionTpslMode = isBybitPositionTpslMode(tpslMode);
     const createTypeOrderType = isPositionTpslMode
       ? POSITION_TPSL_ORDER_TYPE_FROM_CREATE_TYPE[v(o, 'createType')]
@@ -3896,7 +3905,6 @@ export class BybitExchange extends BaseExchange {
     const price = parseFloat(oPrice);
     const isInverse = isBybitInverseSymbol(o.symbol);
     const amount = (oType === 'StopLoss' || oType === 'TakeProfit') && tpslMode === 'Full' ? 0 : parseFloat(o.qty ?? 0);
-    const isHyro = this.name === 'hyrotrader';
     const scopes = bybitStopScopes(o, { isStop, isProtective: isProtectiveOrder, isHyro });
 
     const orders: Order[] = [

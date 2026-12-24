@@ -5,7 +5,9 @@ use crate::account::{Axis, NativeOrder};
 use crate::sign::Params;
 use crate::wire::Str;
 use crate::{BitunixFutures, Pending, codes, error};
-use safe_cex_engine::classify::{self, BatchItem, Intent, Native, NativeCode, Released, WriteFact};
+use safe_cex_engine::classify::{
+    self, BatchItem, Intent, Native, NativeCode, Released, SatisfiedIntent, Verdict, WriteFact,
+};
 use safe_cex_engine::credential_selection::CredentialRole;
 use safe_cex_engine::model::*;
 use safe_cex_engine::request_context::plan::{CallAuth, SerialCall, SerialPolicy, Slot};
@@ -60,6 +62,9 @@ fn unknown_inventory_row(
 struct Payload {
     #[serde(skip)]
     closing_side: Option<OrderSide>,
+    /// Its other leg comes from an order not proven to be the position's own.
+    #[serde(skip)]
+    copies_unproven: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     symbol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -373,6 +378,25 @@ fn text<T: Serialize>(v: &T) -> String {
 }
 fn empty_list() -> &'static serde_json::value::RawValue {
     serde_json::from_str("[]").expect("literal empty array")
+}
+/// A history page's `total` and rows, through the shared list and order-row decoders; one
+/// unreadable row proves nothing.
+pub(crate) fn history_rows(data: &str) -> Option<(f64, Vec<crate::wire::OrderRow<'_>>)> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct History<'a> {
+        #[serde(default)]
+        total: crate::wire::Num,
+        #[serde(borrow, alias = "tradeList")]
+        order_list: &'a serde_json::value::RawValue,
+    }
+    let history = serde_json::from_str::<History<'_>>(data).ok()?;
+    let rows = ack_rows(history.order_list).ok()?;
+    let rows: Option<Vec<_>> = rows
+        .iter()
+        .map(|raw| serde_json::from_str(raw.get()).ok())
+        .collect();
+    Some((history.total.0, rows?))
 }
 fn ack_rows(
     raw: &serde_json::value::RawValue,
@@ -963,18 +987,20 @@ impl BitunixFutures {
                 }
             }
             if full {
+                let proven = self.account.native.values().any(|n| {
+                    n.full_position && n.untyped_size.is_none() && n.position_id == position_id
+                });
                 for row in cx.store.orders().iter().filter(|r| {
                     r.symbol == o.symbol && r.status == OrderStatus::Open && r.kind != o.kind
                 }) {
-                    if self
-                        .account
-                        .native
-                        .get(&row.id)
-                        // Only the position's own full leg pairs; a partial stop keeps its size.
-                        .is_some_and(|n| {
-                            !n.attached && n.full_position && n.position_id == position_id
-                        })
-                    {
+                    // Only the position's own full leg pairs; a partial stop keeps its size.
+                    if let Some(n) = self.account.native.get(&row.id).filter(|n| {
+                        !n.attached
+                            && n.full_position
+                            && n.position_id == position_id
+                            && (n.untyped_size.is_none() || !proven)
+                    }) {
+                        p.copies_unproven |= n.untyped_size.is_some();
                         if row.kind == OrderType::StopLoss {
                             p.sl_price = Some(num::format(row.price));
                             p.sl_stop_type = Some(stop(row.trigger_type));
@@ -1078,6 +1104,20 @@ impl BitunixFutures {
                     } else {
                         plan.push((path, p));
                     }
+                }
+            }
+            // A sized order's leg must not become whole; with both legs requested, none is copied.
+            for (_, p) in plan.iter().filter(|(_, p)| p.copies_unproven) {
+                let asked = |kind| {
+                    orders.iter().any(|o| {
+                        o.kind == kind
+                            && o.amount == 0.0
+                            && Some(o.side) == p.closing_side
+                            && Some(&o.symbol) == p.symbol.as_ref()
+                    })
+                };
+                if !asked(OrderType::StopLoss) || !asked(OrderType::TakeProfit) {
+                    return Err(unproven_whole(p.symbol.as_deref().unwrap_or_default()));
                 }
             }
             let mut job = Job::default();
@@ -1406,6 +1446,14 @@ impl BitunixFutures {
         cx: &Cx<'_, Pending>,
         kept: &Order,
     ) -> Result<(&'static str, Payload), String> {
+        if self
+            .account
+            .native
+            .get(&kept.id)
+            .is_some_and(|n| n.untyped_size.is_some())
+        {
+            return Err(unproven_whole(&kept.symbol));
+        }
         let o = PlaceOrderOpts {
             symbol: kept.symbol.clone(),
             kind: kept.kind,
@@ -1428,6 +1476,7 @@ impl BitunixFutures {
             bybit_slippage_tolerance_ticks: None,
             implied_volatility: None,
             attached_stop_scope: None,
+            replaces_order_id: None,
         };
         let (path, mut p) = self
             .payloads(cx, &o)?
@@ -1484,6 +1533,7 @@ impl BitunixFutures {
             client_order_id: None,
             close: None,
             attached_stop_scope: None,
+            replaces_order_id: None,
         };
         Ok(self.payloads(cx, &o)?.into_iter().next().map(|(_, p)| p))
     }
@@ -1517,7 +1567,9 @@ impl BitunixFutures {
         } else {
             None
         };
-        let full = n.full_position || o.amount == 0.0;
+        // The position endpoint names no order, so an unproven one is edited by its own ID and
+        // size: exact for both kinds, and a whole one stays whole (live 2026-12-23).
+        let full = n.untyped_size.is_none() && (n.full_position || o.amount == 0.0);
         // A LIMIT-executed TP/SL rests its limit at the old trigger: moving the trigger alone
         // would leave a stop that fires and then rests unfilled.
         if let Some(leg) = leg
@@ -1535,7 +1587,7 @@ impl BitunixFutures {
                 if leg == "tp" { "take profit" } else { "stop" }
             ));
         }
-        if (attached || full) && amount.is_some() {
+        if (attached || full || n.untyped_size.is_some()) && amount.is_some() {
             return Err(
                 "Bitunix full-position or attached TP/SL quantity cannot be amended".into(),
             );
@@ -1609,7 +1661,8 @@ impl BitunixFutures {
                                 amount.unwrap_or(row.amount)
                             } else {
                                 row.amount
-                            },
+                            }
+                            .max(meta.untyped_size.unwrap_or(0.0)),
                             m.precision.amount,
                         ),
                         "TP/SL quantity",
@@ -2449,6 +2502,9 @@ impl BitunixFutures {
                 Err(_) if request.step.path == CANCEL_ALL && error::empty_success(&response) => {
                     ("null", None)
                 }
+                Err(error) if self.target_gone(&request, &response, &error) => {
+                    return self.cancel_gone(cx, request, &response, error);
+                }
                 Err(error) => return self.write_refused(cx, request, &response, error),
             };
         if request.step.path == FULL_TPSL || request.step.path == AMEND_FULL {
@@ -3082,6 +3138,117 @@ impl BitunixFutures {
             Err(_) => Err(None),
         }
     }
+    /// This cancel only removes: no later step of its command places anything.
+    fn only_removes(&self, command: u32) -> bool {
+        self.trading.live.get(&command).is_some_and(|live| {
+            !live.amend
+                && live.job.kept.is_none()
+                && live.job.steps.iter().all(|step| {
+                    matches!(step.call, Call::Cancel { .. } | Call::CancelSymbol { .. })
+                })
+        })
+    }
+    /// Bitunix's own cancel, as when the position closes, also ends the order. A leg to
+    /// place again still needs the requested one.
+    fn cancel_proven(&self, command: u32, status: &str) -> bool {
+        status == "CANCELED" || status == "SYSTEM_CANCELED" && self.only_removes(command)
+    }
+    fn cancel_codes(&self, command: u32) -> &'static classify::CodeTable {
+        if self.only_removes(command) {
+            &codes::BITUNIX_CANCEL
+        } else {
+            &codes::BITUNIX
+        }
+    }
+    /// The whole reply says "order not found" for a cancel of one native order.
+    fn target_gone(&self, request: &Request, response: &Response<'_>, error: &VenueError) -> bool {
+        let Call::Cancel {
+            ids,
+            protection_order_id,
+            ..
+        } = &request.step.call
+        else {
+            return false;
+        };
+        let native: HashSet<_> = ids
+            .iter()
+            .map(|id| self.account.native_order_id(id, false))
+            .collect();
+        (200..300).contains(&response.status)
+            && error
+                .venue_code
+                .as_deref()
+                .and_then(|code| code.parse().ok())
+                == Some(codes::NOT_FOUND)
+            && (protection_order_id.is_some() || native.len() == 1)
+            && self.only_removes(request.command)
+    }
+    /// Ends the command's cancel of an order Bitunix no longer has. The rows keep their status
+    /// for the order read that follows: 20007 does not say how the order ended.
+    fn cancel_gone(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        response: &Response<'_>,
+        error: VenueError,
+    ) {
+        let fact = match cx.classify_write(
+            &request.context,
+            &codes::BITUNIX_CANCEL,
+            Some(&Native {
+                code: NativeCode::Int(codes::NOT_FOUND),
+                message: "",
+            }),
+            error.message.clone(),
+        ) {
+            Ok(fact) if fact.verdict() == Verdict::Satisfied(SatisfiedIntent::Cancel) => fact,
+            _ => return self.write_refused(cx, request, response, error),
+        };
+        let Call::Cancel { ids, covered, .. } = &request.step.call else {
+            return;
+        };
+        let recorded = cx.http_write_fact(
+            &request.context,
+            WriteFact::Failed {
+                fact,
+                known_effects: false,
+            },
+            None,
+        );
+        if recorded.is_err() {
+            return;
+        }
+        let targets: Vec<_> = ids.iter().chain(covered).map(String::as_str).collect();
+        cx.store.forget_lost_orders(&targets);
+        self.report_canceled(request.command, &targets);
+        self.account.generations[2] += 1;
+        self.debounce(cx, Axis::Orders);
+        let command = request.command;
+        if let Some(live) = self.trading.live.get_mut(&command) {
+            live.current = Some((request.slot, request.context));
+        }
+        self.advance(cx, command);
+    }
+    fn report_canceled(&mut self, command: u32, ids: &[&str]) {
+        let Some(report) = self
+            .trading
+            .live
+            .get_mut(&command)
+            .and_then(|live| live.job.cancel_report.as_mut())
+        else {
+            return;
+        };
+        for id in ids {
+            report.record(
+                id,
+                ElementResult::Applied {
+                    effect: AppliedEffect::Cancel,
+                    target_order_id: Some((*id).to_owned()),
+                    position_key: None,
+                },
+            );
+        }
+    }
     fn unproven_cancel(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -3152,27 +3319,14 @@ impl BitunixFutures {
         else {
             return;
         };
-        // Rows reuse the shared list and order-row decoders; one unreadable row proves nothing.
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct History<'a> {
-            #[serde(borrow)]
-            order_list: &'a serde_json::value::RawValue,
-        }
-        let rows: Option<Vec<_>> = error::response_data(&response, false)
+        let rows = error::response_data(&response, false)
             .ok()
-            .and_then(|data| serde_json::from_str::<History<'_>>(data).ok())
-            .and_then(|history| ack_rows(history.order_list).ok())
-            .and_then(|rows| {
-                rows.iter()
-                    .map(|raw| serde_json::from_str::<crate::wire::OrderRow<'_>>(raw.get()).ok())
-                    .collect()
-            });
-        let canceled = rows.is_some_and(|rows| {
+            .and_then(history_rows);
+        let canceled = rows.is_some_and(|(_, rows)| {
             let mut rows = rows.iter().filter(|row| row.order_id == order_id.as_str());
-            rows.next()
-                .is_some_and(|row| row.symbol == symbol.as_str() && row.order_status == "CANCELED")
-                && rows.next().is_none()
+            rows.next().is_some_and(|row| {
+                row.symbol == symbol.as_str() && self.cancel_proven(command, &row.order_status)
+            }) && rows.next().is_none()
         });
         let Some(live) = self.trading.live.get_mut(&command) else {
             return;
@@ -3499,6 +3653,7 @@ impl BitunixFutures {
         if clean {
             return Self::record(cx, request, Ok(Vec::new()));
         }
+        let table = self.cancel_codes(request.command);
         let mut items: Vec<_> = if ordinary {
             targets
                 .iter()
@@ -3545,8 +3700,20 @@ impl BitunixFutures {
                     f.order_id == *raw && (!sweep || matches!(sole_answer(raw), Some(Err(_))))
                 }) {
                     let native = native(failure);
+                    let verdict = table.verdict(&native, Intent::Cancel);
+                    if matches!(verdict, Verdict::Satisfied(_)) {
+                        report.record(
+                            id,
+                            ElementResult::Applied {
+                                effect: AppliedEffect::Cancel,
+                                target_order_id: Some((*id).clone()),
+                                position_key: None,
+                            },
+                        );
+                        continue;
+                    }
                     classify::error(
-                        codes::BITUNIX.verdict(&native, Intent::Cancel),
+                        verdict,
                         Intent::Cancel,
                         Released::Response(response),
                         Some(&native),
@@ -3595,14 +3762,8 @@ impl BitunixFutures {
         } else {
             message.join_with("; ")
         };
-        match cx.http_write_applied_batch(
-            &request.context,
-            &codes::BITUNIX,
-            expected,
-            &items,
-            message,
-            None,
-        ) {
+        match cx.http_write_applied_batch(&request.context, table, expected, &items, message, None)
+        {
             Ok(WriteResult::Accepted { .. }) => Ok(()),
             Ok(
                 WriteResult::Rejected(error)
@@ -4238,6 +4399,13 @@ fn kept_legs(store: &safe_cex_engine::Store, entry: &str) -> Vec<String> {
         .into_iter()
         .filter(|id| kept_leg_entry(store, id) == Some(entry))
         .collect()
+}
+/// Why a write that would place an unproven TP/SL's leg again is refused unsent. An edit's own
+/// push names the order's type, so moving a leg settles it.
+fn unproven_whole(symbol: &str) -> String {
+    format!(
+        "Bitunix doesn’t say whether your {symbol} TP/SL covers the whole position, so nothing was changed. Move its stop or take profit and try again, or cancel both."
+    )
 }
 /// Why a cancel of `id` with no row or routable kept copy is refused unsent.
 fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {

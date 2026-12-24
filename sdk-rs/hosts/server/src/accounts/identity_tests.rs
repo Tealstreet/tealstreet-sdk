@@ -877,6 +877,40 @@ async fn labels_share_one_identity_and_release_independently() {
 }
 
 #[tokio::test]
+async fn known_labels_enumerate_every_label_has_label_answers_for() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let original = init();
+            let account = account(&registry, "u", &original);
+            let renamed = InitPayload {
+                account_name: "second label".into(),
+                ..original.clone()
+            };
+            registry
+                .obtain("u", &renamed, false, 7, None, Arc::new(|_| true))
+                .await
+                .unwrap();
+            account
+                .holders
+                .lock()
+                .unwrap()
+                .departed_labels
+                .insert("left label".into());
+            let known = account.known_labels();
+            assert_eq!(
+                known,
+                [account.name.as_str(), "left label", "second label"]
+                    .map(String::from)
+                    .into()
+            );
+            assert!(known.iter().all(|label| account.has_label(label)));
+            assert!(!account.has_label("stranger"));
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn identity_broadcast_reaches_each_label_once_and_counts_one_socket() {
     tokio::task::LocalSet::new()
         .run_until(async {

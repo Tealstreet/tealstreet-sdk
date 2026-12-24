@@ -45,7 +45,7 @@ const ACCOUNT: &str = "main";
 const SYMBOL: &str = "SYM";
 const T0: f64 = 1_765_800_000_000.0;
 /// Every family the oracle prints; one printed by only one side fails.
-const FAMILIES: [&str; 16] = [
+const FAMILIES: [&str; 17] = [
     "web.ownedRecord",
     "web.ownership",
     "web.autoStopOptionsOf",
@@ -62,6 +62,7 @@ const FAMILIES: [&str; 16] = [
     "web.maintainerBooks",
     "web.blofinSlot",
     "web.coinbaseEntryStop",
+    "web.lateReplacement",
 ];
 const MAX_REPORTED_PER_FAMILY: usize = 5;
 
@@ -384,6 +385,7 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
         | "web.restingEntryStop"
         | "web.maintainerBooks"
         | "web.blofinSlot"
+        | "web.lateReplacement"
         | "web.coinbase"
         | "web.coinbaseEntryStop" => Replay::new(input).run(),
         "web.closedTrade" => Replay::new(input).run_closed_trade(input.get("notes")),
@@ -878,9 +880,14 @@ impl Replay {
                     ("message", message_wire(&message)),
                 ])),
                 Event::RecheckAfter { k, delay_ms } => {
-                    self.timers
-                        .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone()));
-                    self.add_timer(self.now + delay_ms + 100.0, Timer::Recheck(k));
+                    let due = self.now + delay_ms + 100.0;
+                    let recheck = Timer::Recheck(k);
+                    let sooner =
+                        |(at, _, timer): &(f64, u64, Timer)| *timer == recheck && *at <= due;
+                    if !self.timers.iter().any(sooner) {
+                        self.timers.retain(|(_, _, timer)| *timer != recheck);
+                        self.add_timer(due, recheck);
+                    }
                 }
                 Event::RetryAfter { k, delay_ms } => {
                     let retry = Timer::Retry(k);
@@ -897,9 +904,9 @@ impl Replay {
                 Event::CancelPastLossCheck { k } => self
                     .timers
                     .retain(|(_, _, timer)| *timer != Timer::PastLoss(k.clone())),
-                Event::CancelRecheck { k } => self
-                    .timers
-                    .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone())),
+                Event::PassAgain { k } => {
+                    self.rerun.insert(k);
+                }
                 Event::ClearWarning { .. } | Event::NearLiquidation { .. } | Event::Record(_) => {}
             }
         }
@@ -1026,7 +1033,7 @@ struct Checked {
     reached: BTreeSet<String>,
 }
 
-/// The two sides' warnings of one instant in a fixed order: on Coinbase the web's flat side waits once more
+/// The two sides' warnings of one instant in a fixed order: on Coinbase, Bitrue and Hyperliquid the web's flat side waits once more
 /// before it warns (`clearLeftoverStops`), so its long and short can swap.
 fn warnings_by_time(output: &Wire) -> Wire {
     let Wire::Obj(fields) = output else {
@@ -1184,7 +1191,9 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
                     }
                     continue;
                 }
-                Ok(Some(actual)) if family.starts_with("web.coinbase") => {
+                Ok(Some(actual))
+                    if family.starts_with("web.coinbase") || family == "web.restingEntryStop" =>
+                {
                     let actual = warnings_by_time(&actual);
                     diff(&warnings_by_time(expected), &actual, "output")
                         .map(|found| format!("{found}\n  rust: {}", actual.to_json()))
@@ -1392,6 +1401,10 @@ web_family! {
     web_blofin_slot_0 => "web.blofinSlot", shard 0 of 2;
     web_blofin_slot_1 => "web.blofinSlot", shard 1 of 2;
     web_coinbase_entry_stop => "web.coinbaseEntryStop";
+    web_late_replacement_0 => "web.lateReplacement", shard 0 of 4;
+    web_late_replacement_1 => "web.lateReplacement", shard 1 of 4;
+    web_late_replacement_2 => "web.lateReplacement", shard 2 of 4;
+    web_late_replacement_3 => "web.lateReplacement", shard 3 of 4;
 }
 
 #[test]
