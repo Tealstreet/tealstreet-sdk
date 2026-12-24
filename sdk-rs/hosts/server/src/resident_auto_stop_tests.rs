@@ -1200,6 +1200,7 @@ async fn a_turn_off_taken_with_its_turn_on_forgets_the_moves_wait() {
         world.resident.rechecks.clear();
         world.resident.round(true).await;
         assert_eq!(wait(&world), expected);
+        clock.0.set(clock.0.get() + expected);
     }
     for (revision, on) in [(2, false), (3, true)] {
         world

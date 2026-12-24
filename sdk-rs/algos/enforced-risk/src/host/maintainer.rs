@@ -1121,12 +1121,6 @@ impl MaintainerState {
             .filter_map(|waits| waits.get(m).map(|wait| wait.retry_at))
             .chain(self.replace_retry.get(m).map(|wait| wait.retry_at))
             .chain(self.whole_pending_until.get(k).copied())
-            .chain(
-                self.move_holds
-                    .iter()
-                    .filter(|(key, _)| has_side_entry(std::iter::once(*key), k))
-                    .map(|(_, (retry_at, _))| *retry_at),
-            )
             .filter(|end| *end > now);
         let next = math_min_of(ends);
         if next.is_finite() {
@@ -4300,10 +4294,16 @@ impl SidePass {
         let Some((retry_at, refused)) = ctx.maintainer.move_holds.get(key) else {
             return false;
         };
-        if *retry_at <= ctx.now {
+        let left = *retry_at - ctx.now;
+        if left <= 0.0 {
             return false;
         }
         self.held_error.get_or_insert_with(|| refused.error.clone());
+        // a retry still set stays when it was; one an earlier wait used up is asked for again
+        ctx.maintainer.events.push(Event::RetryAfter {
+            k: self.k.clone(),
+            delay_ms: left,
+        });
         self.landed = false;
         ctx.maintainer.failed_moves.insert(self.k.clone());
         true

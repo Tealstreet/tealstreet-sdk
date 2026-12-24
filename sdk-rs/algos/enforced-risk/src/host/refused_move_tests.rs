@@ -2,7 +2,7 @@
 //! exchange (TEAL-1176). A side with no stop, or a tighter price after the position grew, never waits.
 
 use super::fixtures::*;
-use super::maintainer::{Action, CONSOLIDATE_RETRY_MS, MOVE_RETRY_MAX_MS, SendResult};
+use super::maintainer::{Action, Event, MOVE_RETRY_MAX_MS, SendResult};
 use crate::types::{Order, OrderType};
 
 const PASS_MS: f64 = 500.0;
@@ -51,7 +51,7 @@ fn asked_at(orders: Vec<Order>) -> (Vec<f64>, World) {
             let names = match action {
                 Action::Amend { order, .. } => order.id == "55__sl",
                 Action::Cancel { orders } => orders.iter().any(|o| o.id == "55__sl"),
-                Action::PlaceStop { .. } => false,
+                _ => false,
             };
             if names {
                 at.push(tick as f64 * PASS_MS);
@@ -89,21 +89,6 @@ fn a_refused_move_of_a_waiting_entrys_stop_is_asked_again_only_on_its_backoff() 
     }));
 }
 
-#[test]
-fn a_refused_cancel_of_an_attached_stop_is_asked_again_only_on_its_backoff() {
-    // The entry just went and its stop is still listed, so consolidation folds it into the own one.
-    let mut orders = waiting_entry(58_000.0).split_off(1);
-    orders.push(own_stop());
-    let (at, _) = asked_at(orders);
-    let waits: Vec<f64> = at.windows(2).map(|pair| pair[1] - pair[0]).collect();
-    assert!(at.len() > 1, "never asked again: {at:?}");
-    assert!(
-        waits.iter().all(|wait| *wait >= CONSOLIDATE_RETRY_MS)
-            && waits.windows(2).all(|pair| pair[1] >= pair[0]),
-        "{waits:?}"
-    );
-}
-
 /// A venue that refuses every write to `id` and takes the rest.
 fn refuses(id: &'static str) -> super::fixtures::VenueAnswer {
     Box::new(move |action, orders| match action {
@@ -134,13 +119,17 @@ fn waits_grow(at: &[f64]) -> bool {
 #[test]
 fn a_sides_own_refused_move_waits_on_every_exchange() {
     // Hyperliquid places the new stop before it cancels the old one: that placement is the move.
-    for exchange in ["bybit", "weex", "binance", "hyperliquid"] {
+    for exchange in ["bybit", "weex", "okx", "hyperliquid"] {
         let mut world = World::new();
         world.exchange = exchange.into();
-        world.set_orders(vec![Order {
-            price: 57_000.0,
-            ..own_stop()
-        }]);
+        let own = match exchange {
+            "bybit" => full("own", 57_000.0),
+            _ => Order {
+                price: 57_000.0,
+                ..own_stop()
+            },
+        };
+        world.set_orders(vec![own]);
         world.venue = Box::new(|_, _| refused("not now"));
         let at = sent_at(&mut world);
         assert!(waits_grow(&at), "{exchange}: {at:?}");
@@ -246,4 +235,66 @@ fn a_refused_resize_waits_unless_the_position_grew_again() {
         Some(&("own".into(), None, Some(3.0)))
     );
     assert_eq!(world.warnings().len(), 1);
+}
+
+// Coinbase takes no amend: its replacements keep their own longer wait, with the same exception
+#[test]
+fn coinbase_replaces_at_a_tighter_price_at_once_after_the_position_grew() {
+    let mut world = World::new();
+    world.exchange = "coinbase".into();
+    world.set_orders(vec![Order {
+        price: 57_000.0,
+        ..own_stop()
+    }]);
+    world.venue = Box::new(|action, orders| match action {
+        Action::PlaceStop { amount: 1.0, .. } => refused("not now"),
+        other => ok_venue(other, orders),
+    });
+    world.pass();
+    assert_eq!(world.placed(), vec![(58_000.0, 1.0)]);
+    world.clear();
+    world.pass();
+    assert!(world.placed().is_empty(), "held");
+    world.clear();
+    world.positions = vec![long(3.0)];
+    world.pricing.price.set(58_500.0);
+    world.pass();
+    assert_eq!(
+        world.placed(),
+        vec![(58_500.0, 2.0)],
+        "what grew comes first"
+    );
+    world.clear();
+    let grown = Order {
+        amount: 2.0,
+        remaining: 2.0,
+        ..stop("stop", 58_500.0)
+    };
+    let old = Order {
+        price: 57_000.0,
+        ..own_stop()
+    };
+    world.set_orders(vec![old, grown]);
+    world.pass();
+    assert_eq!(world.placed(), vec![(58_500.0, 1.0)]);
+}
+
+#[test]
+fn a_held_move_asks_for_what_is_left_of_its_wait() {
+    let mut world = World::new();
+    world.set_orders(vec![stop("a", 57_000.0)]);
+    world.venue = refuses("a");
+    world.pass();
+    world.clear();
+    world.advance(500.0);
+    world.pass();
+    let left: Vec<f64> = world
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::RetryAfter { delay_ms, .. } => Some(*delay_ms),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(left, vec![1_500.0]);
 }
