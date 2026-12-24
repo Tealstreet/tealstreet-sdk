@@ -632,10 +632,17 @@ equivalent is `be -3%`.
 mark, so exchanges refuse it often, and a cancelled stop was then gone.
 `order/moveStop.ts` edits a stop that covers the position with `updateOrder`, since
 OKX, Bitunix and the Binance family hold one whole-position stop. The engine edits in
-place or puts the old stop back. BingX does neither, so there, and where only smaller
-stops exist, the new stop goes first and the old ones are cancelled once it is listed.
-Success needs the new stop in the store's open orders, not just an accepted call. OKX
-lists a market stop with `conditionalOrderPrice: -1`; only a positive one is a limit.
+place, or cancels and places again; when it can't put the old stop back it reports
+`unprotected`, and `be` then never says the stop is unchanged. BingX never puts it
+back, so there, and where no market stop covers the position, the new stop goes first.
+An edit sends only the price, so the stop keeps its trigger type and its reduce-only flag.
+
+**A stored row is not proof that the exchange lists an order.** Bybit and MEXC add an
+accepted order themselves (`publish_local_create` in `venues/bybit/src/trading.rs`). Old
+stops go only after `requestOrdersRead` + `hasOrdersReadCover`: a read sent after the
+order replaces the rows. Engines without `refreshes_orders` can't prove that, so the old
+stops stay. OKX lists a market stop with `conditionalOrderPrice: -1`; only a positive
+one is a limit.
 
 **Beyond the mark it adds a take profit and keeps every stop.** A take profit protects
 nothing, so it never replaces a stop.

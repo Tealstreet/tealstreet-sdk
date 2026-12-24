@@ -8,6 +8,8 @@ import { attachedLegEntry } from '@tealstreet/script-api-core/src/order/attached
 /** How long an accepted stop may take to appear among the open orders, as in auto stop loss (TEAL-1087). */
 const LISTED_WAIT_MS = 10_000;
 const LISTED_POLL_MS = 100;
+/** Between two reads of the open orders, when the first one came too early to show the stop. */
+const READ_AGAIN_MS = 1_000;
 
 // BingX edits a stop by cancelling it, and never puts it back when the replacement fails (#3828).
 const editsSafely = (exchange: ExchangeLike): boolean => Boolean(exchange.updateOrder) && exchange.name !== 'bingx';
@@ -15,7 +17,7 @@ const editsSafely = (exchange: ExchangeLike): boolean => Boolean(exchange.update
 const isLive = (order: Order): boolean => order.status !== OrderStatus.Closed && order.status !== OrderStatus.Canceled;
 const ordersOf = (exchange: ExchangeLike): Order[] => exchange.store?.orders ?? [];
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
-const named = (stops: readonly Order[]): string => stops.map((stop) => `${stop.price} (${stop.id})`).join(', ');
+export const named = (stops: readonly Order[]): string => stops.map((stop) => `${stop.price} (${stop.id})`).join(', ');
 
 /** The position's own live stops. One attached to an entry that is still open protects that entry's fill, so it stays. */
 export const positionStops = (exchange: ExchangeLike, symbol: string, side: Order['side']): Order[] => {
@@ -36,16 +38,53 @@ const positionOpen = (exchange: ExchangeLike, { symbol, side }: PlaceOrderOpts):
   );
 };
 
+const until = async (exchange: ExchangeLike, deadline: number, done: () => boolean): Promise<boolean> => {
+  for (;;) {
+    exchange.syncAccountState?.();
+    if (done()) return true;
+    if (exchange.isDisposed || performance.now() >= deadline) return false;
+    await sleep(LISTED_POLL_MS);
+  }
+};
+
+/**
+ * Has the exchange list the symbol's open orders again. The engine can add an order when it is accepted, before the
+ * exchange lists it (Bybit, MEXC), so a stored row proves nothing until a read sent after it has replaced the rows.
+ * `unsupported`: this exchange's reads can't be matched to the request (Bitunix, KuCoin, MEXC, WOO).
+ */
+const readOpenOrders = async (
+  exchange: ExchangeLike,
+  symbol: string,
+  deadline: number,
+): Promise<'read' | 'unsupported' | 'late'> => {
+  if (!exchange.requestOrdersRead || !exchange.store?.hasOrdersReadCover) return 'unsupported';
+  let token: string | undefined;
+  while (token === undefined) {
+    try {
+      token = await exchange.requestOrdersRead([symbol]);
+    } catch (error) {
+      if ((error as SerializedCommandError).kind === 'unsupported') return 'unsupported';
+      if (exchange.isDisposed || performance.now() >= deadline) return 'late';
+      await sleep(LISTED_POLL_MS);
+    }
+  }
+  const covers = () => exchange.store?.hasOrdersReadCover?.(symbol, token) ?? false;
+  return (await until(exchange, deadline, covers)) ? 'read' : 'late';
+};
+
+/** `proven` when a read of the exchange's own open orders showed it, not only the engine's copy. */
+export type Listed = { order: Order; proven: boolean };
+
 /** The accepted order as the exchange lists it; `closed` when the position is gone, undefined when it never appears. */
 export const waitUntilListed = async (
   exchange: ExchangeLike,
   order: PlaceOrderOpts,
   covers: (order: Order) => boolean,
-): Promise<Order | 'closed' | undefined> => {
+): Promise<Listed | 'closed' | undefined> => {
   const tick = exchange.store?.markets?.find((market) => market.symbol === order.symbol)?.precision?.price ?? 0;
   const deadline = performance.now() + LISTED_WAIT_MS;
-  for (;;) {
-    const listed = ordersOf(exchange).find(
+  const find = () =>
+    ordersOf(exchange).find(
       (row) =>
         row.status === OrderStatus.Open &&
         row.symbol === order.symbol &&
@@ -54,23 +93,28 @@ export const waitUntilListed = async (
         Math.abs(row.price - order.price!) <= tick / 2 &&
         covers(row),
     );
-    if (listed) return listed;
+  for (;;) {
+    const read = await readOpenOrders(exchange, order.symbol, deadline);
+    if (read === 'unsupported')
+      await until(exchange, deadline, () => Boolean(find()) || !positionOpen(exchange, order));
+    const listed = find();
+    if (listed && read !== 'late') return { order: listed, proven: read === 'read' };
     if (!positionOpen(exchange, order)) return 'closed';
     if (exchange.isDisposed || performance.now() >= deadline) return undefined;
-    await sleep(LISTED_POLL_MS);
+    await sleep(READ_AGAIN_MS);
   }
 };
 
-const failed = (message: string, cause: unknown, outcome?: CommandOutcome): Error =>
+export const failed = (message: string, cause: unknown, outcome?: CommandOutcome): Error =>
   Object.assign(new Error(message), cause, outcome && { outcome });
 
 /**
- * Moves a position's stop to `target` without leaving the position bare.
+ * Moves a position's stop to `target` without cancelling anything first.
  *
  * A stop that covers the position is edited: many exchanges hold one such stop and refuse or replace a second. The
- * engine edits in place, or puts the old stop back when the new one is refused. Otherwise the new stop goes first and
- * the old ones are cancelled only once the exchange lists it. Throws unless the new stop is listed or the position
- * has closed meanwhile.
+ * engine edits in place, or cancels and places again; when it can't put the old stop back it says so, and so does the
+ * error here. Otherwise the new stop goes first, and the old ones are cancelled only once the exchange's own open
+ * orders show it. Throws unless the new stop is listed or the position has closed meanwhile.
  */
 export const moveStop = async (
   exchange: ExchangeLike,
@@ -80,14 +124,16 @@ export const moveStop = async (
 ): Promise<'moved' | 'closed'> => {
   const { symbol, price } = target;
   const covering = existing.filter(covers);
-  const edited = editsSafely(exchange) ? (covering.find((stop) => stop.amount === 0) ?? covering[0]) : undefined;
+  const inPlace = covering.some((stop) => stop.price === price);
+  const edited =
+    !inPlace && editsSafely(exchange) ? (covering.find((stop) => stop.amount === 0) ?? covering[0]) : undefined;
 
-  if (!covering.some((stop) => stop.price === price)) {
+  if (!inPlace) {
     try {
       if (edited) await exchange.updateOrder!({ order: edited, update: { price: price! } });
       else await exchange.placeOrder!(target);
     } catch (error) {
-      throw refusedMove(exchange, target, error, Boolean(edited));
+      throw await refusedMove(exchange, target, error, Boolean(edited));
     }
   }
 
@@ -97,18 +143,26 @@ export const moveStop = async (
     const left = positionStops(exchange, symbol, target.side);
     throw failed(
       left.length
-        ? `${symbol}: the exchange took the stop at ${price} but doesn't list it yet. Stops listed now: ${named(left)}. Check your open orders`
+        ? `${symbol}: the exchange took the stop at ${price} but hasn't confirmed it among its open orders. Stops last seen: ${named(left)}. Check your open orders`
         : `${symbol}: the exchange took the stop at ${price} but lists no stop, so the position may be unprotected. Check your open orders and positions`,
       undefined,
       'unknown',
     );
   }
 
-  const replaced = new Set(existing.map((stop) => stop.id));
+  // The edited stop may still be listed for a moment under its old id. The engine has already replaced it.
+  const replaced = new Set(existing.map((stop) => stop.id).filter((id) => id !== edited?.id));
   const extras = positionStops(exchange, symbol, target.side).filter(
-    (stop) => stop.id !== listed.id && replaced.has(stop.id),
+    (stop) => stop.id !== listed.order.id && replaced.has(stop.id),
   );
   if (extras.length === 0) return 'moved';
+  if (!listed.proven) {
+    throw failed(
+      `${symbol}: the exchange took the new stop at ${price}, but the CLI can't re-read its open orders to confirm that, so your old stops stay: ${named(extras)}. Check your open orders, then cancel the old stops`,
+      undefined,
+      'unknown',
+    );
+  }
   try {
     if (!exchange.cancelOrders) throw new Error('This exchange connection cannot cancel orders');
     await exchange.cancelOrders(extras);
@@ -126,28 +180,41 @@ export const moveStop = async (
 
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-/** Says what protects the position after a refused or unanswered move, from the order list and never from hope. */
-const refusedMove = (exchange: ExchangeLike, target: PlaceOrderOpts, error: unknown, edited: boolean): Error => {
+/** Says what protects the position after a refused or unanswered move, from the exchange's own list where it can. */
+const refusedMove = async (
+  exchange: ExchangeLike,
+  target: PlaceOrderOpts,
+  error: unknown,
+  edited: boolean,
+): Promise<Error> => {
   const { outcome, protection } = error as SerializedCommandError;
   const { symbol, price } = target;
+  // Nothing sent, or a new stop refused, leaves the old stops alone. Any other end may not.
+  const untouched = outcome === 'notSent' || (outcome === 'rejected' && !edited);
+  const read = untouched || (await readOpenOrders(exchange, symbol, performance.now() + LISTED_WAIT_MS)) === 'read';
   const left = positionStops(exchange, symbol, target.side);
   const why = messageOf(error);
-  if (protection === 'unprotected' && left.length === 0) {
-    return failed(`${symbol}: position unprotected; no stop is in place: ${why}`, error);
+  const now = left.length
+    ? `${read ? 'Stops the exchange lists now' : 'Stops last seen, not confirmed'}: ${named(left)}`
+    : 'No stop is listed, so the position may be unprotected';
+  if (protection === 'unprotected') {
+    return failed(
+      `${symbol}: the stop was not moved to ${price}, and your old stop may be gone, so the position may be unprotected. ${now}. Check your position now: ${why}`,
+      error,
+    );
   }
   if (outcome !== 'notSent' && outcome !== 'rejected') {
-    const now = left.length
-      ? `Stops listed now: ${named(left)}`
-      : 'No stop is listed, so the position may be unprotected';
     return failed(
       `${symbol}: moving the stop to ${price} was not confirmed. ${now}. Check your open orders: ${why}`,
       error,
     );
   }
   if (left.length === 0) {
-    const now = edited ? 'No stop is listed, so the position may be unprotected' : 'The position has no stop loss';
-    return failed(`${symbol}: the stop at ${price} was refused. ${now}: ${why}`, error);
+    const none = edited ? now : 'The position has no stop loss';
+    return failed(`${symbol}: the stop at ${price} was refused. ${none}: ${why}`, error);
   }
+  if (!read)
+    return failed(`${symbol}: the stop was not moved to ${price}. ${now}. Check your open orders: ${why}`, error);
   const kept = protection === 'restored' ? 'Your old stop was put back' : 'Your stop is unchanged';
   return failed(`${symbol}: the stop was not moved to ${price}. ${kept}: ${named(left)}. ${why}`, error);
 };

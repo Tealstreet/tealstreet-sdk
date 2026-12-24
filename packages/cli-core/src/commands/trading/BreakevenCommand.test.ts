@@ -61,7 +61,10 @@ function makeExchange(
       tickers: [{ symbol: 'BTCUSDT', last: 51_000, mark: 51_000 }],
       orders,
       positions,
+      hasOrdersReadCover: () => true,
     },
+    // A read that agrees with the store. Tests where the two differ replace it.
+    requestOrdersRead: vi.fn(async () => 'read'),
     emitter: { on: vi.fn(), off: vi.fn(), emit: vi.fn() },
     // An exchange that does what it is asked and lists the result.
     placeOrder: vi.fn(async (o: Order) => {
@@ -236,7 +239,7 @@ describe('BreakevenCommand', () => {
     it.each([
       ['never sent', refusal('notSent', { causeCode: 'PROTECTIVE_AMEND_REFUSED' }), /unchanged: 47000 \(sl\)/],
       ['refused and put back', refusal('rejected', { protection: 'restored' }), /put back: 47000 \(sl\)/],
-      ['unanswered', refusal('unknown'), /not confirmed.*listed now: 47000 \(sl\).*Check your open orders/],
+      ['unanswered', refusal('unknown'), /not confirmed.*lists now: 47000 \(sl\).*Check your open orders/],
     ])('names the stop still in place when the edit is %s', async (_name, cause, message) => {
       const ex = makeExchange([pos()], [order({ id: 'sl' })]);
       vi.mocked(ex.updateOrder!).mockRejectedValue(cause);
@@ -248,13 +251,46 @@ describe('BreakevenCommand', () => {
       expect(ex.cancelOrders).not.toHaveBeenCalled();
     });
 
-    it('says the position is unprotected when the old stop could not be put back', async () => {
-      const ex = makeExchange([pos()], [order({ id: 'sl' })]);
-      vi.mocked(ex.updateOrder!).mockImplementation(async () => {
-        ex.store.orders = [];
-        throw refusal('rejected', { protection: 'unprotected' });
+    describe('when the engine reports the position unprotected', () => {
+      const unprotected = (readable: boolean, venueLists: Order[]) => {
+        const ex = makeExchange([pos()], [order({ id: 'sl' })]);
+        // The cancelled stop is still in the store until the exchange is read again.
+        vi.mocked(ex.updateOrder!).mockRejectedValue(refusal('rejected', { protection: 'unprotected' }));
+        ex.requestOrdersRead = vi.fn(async () => {
+          if (!readable) throw refusal('notSent', { kind: 'unsupported' });
+          ex.store.orders = venueLists;
+          return 'read';
+        });
+        return run(ex);
+      };
+
+      it.each([
+        ['the exchange lists none', true, [], /No stop is listed/],
+        ['the exchange lists another', true, [order({ id: 'b', price: 46_000 })], /lists now: 46000 \(b\)/],
+        ['only a stale row is left', false, [], /last seen, not confirmed: 47000 \(sl\)/],
+      ])('never says the stop is unchanged: %s', async (_name, readable, venueLists, now) => {
+        const { error, success } = await unprotected(readable, venueLists);
+        expect(error.message).toMatch(/old stop may be gone, so the position may be unprotected/);
+        expect(error.message).toMatch(now);
+        expect(error.message).toMatch(/Check your position now: venue said no/);
+        expect(error.message).not.toMatch(/unchanged|put back/);
+        expect(success).toBe('');
       });
-      expect((await run(ex)).error.message).toMatch(/position unprotected; no stop is in place/);
+    });
+
+    it('never cancels the stop it edited, even while its old id is still listed', async () => {
+      const ex = makeExchange([pos()], [order({ id: 'sl' }), sized({ id: 'small', price: 46_000 })]);
+      vi.mocked(ex.updateOrder!).mockImplementation(async () => {
+        ex.store.orders = [...ex.store.orders, order({ id: 'replacement', price: 50_000 })];
+        return ['replacement'];
+      });
+      expect((await run(ex)).value?.success).toBe(true);
+      expect(
+        vi
+          .mocked(ex.cancelOrders!)
+          .mock.calls.flat(2)
+          .map(({ id }) => id),
+      ).toEqual(['small']);
     });
 
     it('does not report success while no stop is listed', async () => {
@@ -296,11 +332,13 @@ describe('BreakevenCommand', () => {
       expect(stopsOf(ex)).toEqual([['new', 50_000]]);
     });
 
-    it('keeps the old stops when the new one is refused', async () => {
+    it.each(['rejected', 'notSent', 'unknown'])('keeps the old stops when the new one is %s', async (outcome) => {
       const ex = makeExchange([pos()], [sized({ id: 'a' })]);
-      vi.mocked(ex.placeOrder!).mockRejectedValue(refusal('rejected'));
+      vi.mocked(ex.placeOrder!).mockRejectedValue(refusal(outcome));
       const { error } = await run(ex);
-      expect(error).toMatchObject({ outcome: 'rejected', message: expect.stringMatching(/unchanged: 47000 \(a\)/) });
+      const now = outcome === 'unknown' ? /not confirmed.*lists now: 47000 \(a\)/ : /unchanged: 47000 \(a\)/;
+      expect(error).toMatchObject({ outcome, message: expect.stringMatching(now) });
+      expect(ex.placeOrder).toHaveBeenCalledTimes(1);
       expect(ex.cancelOrders).not.toHaveBeenCalled();
     });
 
@@ -308,8 +346,52 @@ describe('BreakevenCommand', () => {
       const ex = makeExchange([pos()], [sized({ id: 'a' })]);
       vi.mocked(ex.placeOrder!).mockResolvedValue(['new']);
       const { error } = await run(ex);
-      expect(error).toMatchObject({ outcome: 'unknown', message: expect.stringMatching(/listed now: 47000 \(a\)/) });
+      expect(error).toMatchObject({ outcome: 'unknown', message: expect.stringMatching(/last seen: 47000 \(a\)/) });
       expect(ex.cancelOrders).not.toHaveBeenCalled();
+    });
+
+    // Bybit and MEXC add an accepted order to the store before the exchange lists it.
+    describe("with only the engine's own copy of the new stop", () => {
+      const reads = (answers: ('late' | 'missing' | 'listed')[]) => {
+        const ex = makeExchange([pos()], [sized({ id: 'a' })]);
+        let answer: string | undefined;
+        ex.requestOrdersRead = vi.fn(async () => {
+          answer = answers.shift() ?? answer;
+          const others = ex.store.orders.filter(({ id }: Order) => id !== 'new');
+          if (answer === 'missing') ex.store.orders = others;
+          if (answer === 'listed') ex.store.orders = [...others, order({ id: 'new', price: 50_000 })];
+          return 'read';
+        });
+        ex.store!.hasOrdersReadCover = () => answer !== 'late';
+        return ex;
+      };
+
+      it.each([['late'], ['missing']] as const)('keeps the old stops while the read is %s', async (answer) => {
+        const ex = reads([answer]);
+        const { error, success } = await run(ex);
+        expect(error).toMatchObject({ outcome: 'unknown', message: expect.stringMatching(/hasn't confirmed it/) });
+        expect(error.message).toContain('47000 (a)');
+        expect(ex.cancelOrders).not.toHaveBeenCalled();
+        expect(success).toBe('');
+      });
+
+      it('removes them once a later read lists the new one', async () => {
+        const ex = reads(['missing', 'listed']);
+        expect((await run(ex)).value?.success).toBe(true);
+        expect(ex.requestOrdersRead).toHaveBeenCalledTimes(2);
+        expect(stopsOf(ex)).toEqual([['new', 50_000]]);
+      });
+
+      it('keeps them on an exchange whose reads prove nothing', async () => {
+        const ex = makeExchange([pos()], [sized({ id: 'a' })], 'bitunix');
+        vi.mocked(ex.requestOrdersRead!).mockRejectedValue(refusal('notSent', { kind: 'unsupported' }));
+        const { error } = await run(ex);
+        expect(error).toMatchObject({
+          outcome: 'unknown',
+          message: expect.stringMatching(/old stops stay: 47000 \(a\)/),
+        });
+        expect(ex.cancelOrders).not.toHaveBeenCalled();
+      });
     });
 
     it('names an old stop that could not be cancelled', async () => {
@@ -342,7 +424,7 @@ describe('BreakevenCommand', () => {
       expect(ex.cancelOrders).not.toHaveBeenCalled();
       expect(ex.updateOrder).not.toHaveBeenCalled();
       expect(success).toContain('Take profit placed at 52000');
-      expect(warning).toContain('Your stop stays at 47000');
+      expect(warning).toContain('Your stop stays: 47000 (sl)');
     });
 
     it('says there is no stop loss when there was none', async () => {
@@ -353,7 +435,10 @@ describe('BreakevenCommand', () => {
       const ex = underwater([order({ id: 'sl' })]);
       vi.mocked(ex.placeOrder!).mockRejectedValue(refusal(outcome));
       const { error } = await run(ex);
-      expect(error).toMatchObject({ outcome, message: expect.stringMatching(/stop stays at 47000.*venue said no/) });
+      expect(error).toMatchObject({
+        outcome,
+        message: expect.stringMatching(/stop stays: 47000 \(sl\): venue said no/),
+      });
       expect(ex.cancelOrders).not.toHaveBeenCalled();
     });
 
@@ -373,10 +458,9 @@ describe('BreakevenCommand', () => {
     it('is not a success until the take profit is listed', async () => {
       const ex = underwater([order({ id: 'sl' })]);
       vi.mocked(ex.placeOrder!).mockResolvedValue(['new']);
-      const { value } = await run(ex);
-      expect(value).toMatchObject({
-        success: false,
-        error: expect.stringMatching(/doesn't list it yet.*stays at 47000/),
+      expect((await run(ex)).error).toMatchObject({
+        outcome: 'unknown',
+        message: expect.stringMatching(/hasn't confirmed it.*stays: 47000 \(sl\)/),
       });
     });
   });

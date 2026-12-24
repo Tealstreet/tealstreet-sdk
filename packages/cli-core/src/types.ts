@@ -49,9 +49,12 @@ export interface ExchangeLike {
   readonly bitgetAccountMode?: 'classic' | 'uta';
   /** Synchronize native private state before making a store-based decision. */
   syncAccountState?: () => void;
+  /** Ask the exchange for these symbols' open orders; `store.hasOrdersReadCover` tells when the answer is in. */
+  requestOrdersRead?: (symbols?: string[]) => Promise<string>;
   store?: {
     markets?: Market[];
     orders?: Order[];
+    hasOrdersReadCover?: (symbol: string, token: string) => boolean;
     positions?: Position[];
     tickers?: Ticker[];
     balance?: Balance;

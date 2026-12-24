@@ -1,6 +1,6 @@
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
-import { moveStop, positionStops, waitUntilListed } from '../../order/moveStop';
+import { failed, moveStop, named, positionStops, waitUntilListed } from '../../order/moveStop';
 import { nativeCloseSize, prepareCliOrder } from '../../order/prepareCliOrder';
 import { breakevenPrice } from '@tealstreet/script-api-core/src/order/breakevenPrice';
 import { OrderSide, OrderTimeInForce, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
@@ -148,23 +148,25 @@ export class BreakevenCommand extends TradingBaseCommand {
     // Beyond the market break-even can only be a take profit, which protects nothing: every stop stays.
     const protection = (): string => {
       const stops = positionStops(exchange, targetSymbol, orderSide);
-      return stops.length
-        ? `Your stop stays at ${stops.map((stop) => stop.price).join(', ')}.`
-        : 'The position has no stop loss.';
+      return stops.length ? `Your stop stays: ${named(stops)}` : 'The position has no stop loss';
     };
     try {
       await exchange.placeOrder(target);
     } catch (error) {
       const why = error instanceof Error ? error.message : String(error);
-      const message = `${targetSymbol}: break-even is beyond the market, and the take profit at ${target.price} was not confirmed. ${protection()} ${why}`;
-      throw Object.assign(new Error(message), error);
+      throw failed(
+        `${targetSymbol}: break-even is beyond the market, and the take profit at ${target.price} was not confirmed. ${protection()}: ${why}`,
+        error,
+      );
     }
     const listed = await waitUntilListed(exchange, target, covers);
     if (listed === 'closed') return this.closed(ctx, targetSymbol);
-    const beyond = `Break-even for ${targetSymbol} is on the far side of the market, so it can't be a stop. ${protection()}`;
+    const beyond = `Break-even for ${targetSymbol} is on the far side of the market, so it can't be a stop. ${protection()}.`;
     if (!listed) {
-      return this.error(
-        `The exchange took a take profit at ${target.price}${offset} but doesn't list it yet. ${beyond} Check your open orders.`,
+      throw failed(
+        `The exchange took a take profit at ${target.price}${offset} but hasn't confirmed it among its open orders. ${beyond} Check your open orders`,
+        undefined,
+        'unknown',
       );
     }
     this.printSuccess(ctx, `Take profit placed at ${target.price}${offset}`);

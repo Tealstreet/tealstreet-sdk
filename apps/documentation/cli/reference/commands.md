@@ -141,11 +141,29 @@ by hand as `cancel stops; stop $entry` does not do the same thing: `cancel
 stops` means "everything that is not a limit or a market", which includes every
 rung of a TP ladder. It also leaves you without a stop if the new one is refused.
 
-**Your old stop stays until the new one is in place.** A stop that covers the whole
-position is moved. If you only have smaller stops, `be` places the new one first and
-removes them once the exchange lists it. If the exchange refuses the new stop, `be`
-exits 1 and names the stop you still have. It reports "Stop moved" only after the
-exchange lists the stop at the new price.
+**`be` never cancels your old stop first.** A stop that covers the whole position is
+edited. `be` places the new stop first and then removes the old ones when:
+
+- you only have smaller stops;
+- your stop has a limit price; or
+- you trade on BingX, where an edit can lose the stop.
+
+It removes them only once the exchange's own open orders show the new stop, and only
+then says "Stop moved". `be` exits 1, and names the stops it knows of, when:
+
+- **The new stop is refused.** Your old stop stays.
+- **An edit fails halfway.** Many exchanges edit a stop by cancelling and placing it
+  again. If the old stop can't be put back, `be` says it may be gone. Check your
+  position right away.
+- **The new stop isn't confirmed within 10 seconds.** You may have both the old and new
+  stop open.
+- **The CLI can't confirm it at all.** On Bitunix, KuCoin, MEXC and WOO, `be` can't prove
+  the new stop is listed, so it keeps your smaller stops. Check, then cancel them.
+
+OKX, Binance and Bitunix hold one whole-position stop. If yours has a limit price, they
+may refuse `be` every time. Replace it with a market stop by hand.
+
+A stop attached to an entry order that hasn't filled is left alone.
 
 **If you are underwater, `be` keeps your stop and adds a take profit.** Break-even on
 a losing position sits on the far side of the market, where an order can only be a
