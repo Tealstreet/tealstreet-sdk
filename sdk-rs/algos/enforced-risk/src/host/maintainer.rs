@@ -3039,8 +3039,7 @@ impl SidePass {
         }
         if may_open && !maintainer.seen_open.contains(&k) {
             if !is_coinbase_drb_perp(view.exchange_name, &plan.market.symbol) {
-                let message =
-                    messages::auto_leftover_stop_manual(&self.symbol, self.side, first.price);
+                let message = self.leftover_manual_message(first, left.len());
                 maintainer.warn_once(&m, message, now);
             }
             return Some(PassStep::Finished);
@@ -3096,12 +3095,11 @@ impl SidePass {
             )
         {
             let reason = Param::reason(Param::Text(message));
-            let said = if cannot_amend_stops(ctx.view.exchange_name) {
-                messages::auto_leftover_stop
+            let message = if cannot_amend_stops(ctx.view.exchange_name) {
+                self.leftover_message(&left[0], left.len(), reason)
             } else {
-                messages::auto_unneeded_stop
+                messages::auto_unneeded_stop(&self.symbol, self.side, left[0].price, reason)
             };
-            let message = said(&self.symbol, self.side, left[0].price, reason);
             maintainer.warn_once(&m, message, now);
         }
         if unread {
@@ -3168,6 +3166,26 @@ impl SidePass {
         maintainer.record_retry(&k, WriteAction::Cancel, delay, now);
         maintainer.recheck_after(&k, delay);
         unread
+    }
+
+    /// Several are counted, not named: the trader told of one could miss the rest (TEAL-1074).
+    fn leftover_message(&self, first: &Order, stops: usize, reason: Param) -> RuntimeMessage {
+        let (symbol, side) = (self.symbol.as_str(), self.side);
+        if stops > 1 {
+            messages::auto_leftover_stops(symbol, side, stops, reason)
+        } else {
+            messages::auto_leftover_stop(symbol, side, first.price, reason)
+        }
+    }
+
+    /// The same for the trader to cancel.
+    fn leftover_manual_message(&self, first: &Order, stops: usize) -> RuntimeMessage {
+        let (symbol, side) = (self.symbol.as_str(), self.side);
+        if stops > 1 {
+            messages::auto_leftover_stops_manual(symbol, side, stops)
+        } else {
+            messages::auto_leftover_stop_manual(symbol, side, first.price)
+        }
     }
 
     /// TS: the `none` arm of runPasses: say why no stop is kept, naming an own stop-limit.
