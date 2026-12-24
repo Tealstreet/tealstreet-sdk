@@ -40,6 +40,8 @@ import type { OptionRight } from './generated/OptionRight';
 import type { OptionTerms } from './generated/OptionTerms';
 import type { OptionGreeks } from './generated/OptionGreeks';
 import type { GreekConvention } from './generated/GreekConvention';
+import type { OptionSettlement } from './generated/OptionSettlement';
+import type { OptionSettlementStatus } from './generated/OptionSettlementStatus';
 import type { TickerOption } from './generated/TickerOption';
 import type { Position } from './generated/Position';
 import type { ExchangeOptions } from './generated/ExchangeOptions';
@@ -53,7 +55,18 @@ import { MarginType } from './generated/MarginType';
 import { PositionMode } from './generated/PositionMode';
 import { PositionSide } from './generated/PositionSide';
 
-export type { Position, OptionGreeks, GreekConvention, Market, OptionRight, OptionTerms, Ticker, TickerOption };
+export type {
+  Position,
+  OptionGreeks,
+  GreekConvention,
+  OptionSettlement,
+  OptionSettlementStatus,
+  Market,
+  OptionRight,
+  OptionTerms,
+  Ticker,
+  TickerOption,
+};
 export type { OrderFillEvent } from './generated/OrderFillEvent';
 export type { Execution } from './generated/Execution';
 export type { PublicTrade } from './generated/PublicTrade';

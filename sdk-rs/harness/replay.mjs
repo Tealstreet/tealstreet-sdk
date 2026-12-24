@@ -560,8 +560,19 @@ function rustAccount({ markets, orders, positions, positionGreeks, balance, sett
     for (const column of POSITION_COLUMNS) {
       if (column !== 'contractsNative' && column !== 'unrealizedPnlNative') row[column] = positions[column][i];
     }
+    // As `readPositionFrame`: the frame writes an unknown notional as NaN.
+    if (Number.isNaN(row.notional)) row.notional = null;
     const greekIndex = positionGreeks && Array.from({ length: positionGreeks.count }, (_, index) => index).find((index) => positionGreeks.positionId(index) === positions.id(i));
-    if (greekIndex !== undefined) row.option = { greeks: { ...Object.fromEntries(['delta', 'gamma', 'vega', 'theta', 'rho'].map((name) => [name, Number.isNaN(positionGreeks[name][greekIndex]) ? null : positionGreeks[name][greekIndex]])), convention: positionGreeks.convention(greekIndex), units: positionGreeks.units(greekIndex) } };
+    if (greekIndex !== undefined) {
+      const known = (name) => (Number.isNaN(positionGreeks[name][greekIndex]) ? null : positionGreeks[name][greekIndex]);
+      const status = positionGreeks.settlement(greekIndex);
+      row.option = {
+        ...(positionGreeks.hasGreeks(greekIndex) && { greeks: { ...Object.fromEntries(['delta', 'gamma', 'vega', 'theta', 'rho'].map((name) => [name, known(name)])), convention: positionGreeks.convention(greekIndex), units: positionGreeks.units(greekIndex) } }),
+        markIv: known('markIv'),
+        maintenanceMargin: known('maintenanceMargin'),
+        ...(status && { settlement: { status, price: known('settlementPrice') } }),
+      };
+    }
     if (positions.contractsNative[i] !== undefined || positions.unrealizedPnlNative[i] !== undefined) {
       row.extra = { contractsNative: positions.contractsNative[i], unrealizedPnlNative: positions.unrealizedPnlNative[i] };
     }

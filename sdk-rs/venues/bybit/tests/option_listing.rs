@@ -3,7 +3,7 @@
 //! appending new rows and turning expired ones inactive in their slots, with no
 //! restart. Perp rows and the explicit `refreshMarkets` path are unchanged.
 mod support;
-use safe_cex_engine::model::OptionChainQuery;
+use safe_cex_engine::model::{OptionChainQuery, OptionSettlementStatus};
 use safe_cex_engine::{Command, Event, VenueAction};
 use support::{Harness, Options};
 
@@ -125,6 +125,12 @@ fn symbols(h: &Harness) -> Vec<String> {
         .collect()
 }
 
+fn settlement(h: &Harness) -> Option<OptionSettlementStatus> {
+    let options = h.engine.store().position_options().unwrap();
+    assert_eq!(options.len(), 1);
+    options[0].settlement.as_ref().map(|state| state.status)
+}
+
 fn active(h: &Harness, symbol: &str) -> bool {
     h.engine.store().market(symbol).unwrap().active
 }
@@ -242,7 +248,26 @@ fn a_held_expired_option_still_resolves_its_market() {
             .iter()
             .any(|product| product.market == index && product.strike == Some(100.))
     );
+    let settlement = h.engine.store().option_settlement(SOON, h.now).unwrap();
+    assert_eq!(settlement.status, OptionSettlementStatus::Pending);
     assert!(!h.deactivated);
+}
+
+#[test]
+fn a_position_awaits_settlement_on_the_venue_clock_that_expires_its_market() {
+    let mut h = ready(true);
+    let position = format!(
+        r#"{{"topic":"position","data":[{{"category":"option","symbol":"{SOON}","side":"Buy","size":"0.2","avgPrice":"10","positionValue":"2","unrealisedPnl":"0"}}]}}"#
+    );
+    h.message("/private", &position);
+    assert_eq!(settlement(&h), None, "live");
+    // Bybit's clock is past the expiry while this host's is minutes short of it.
+    let request = h.take("position/list");
+    let answered = EMPTY.replacen('{', &format!(r#"{{"time":{},"#, SOON_EXPIRY + 60_000.), 1);
+    h.reply(request.id, 200, &answered);
+    assert!(h.now < SOON_EXPIRY);
+    h.message("/private", &position);
+    assert_eq!(settlement(&h), Some(OptionSettlementStatus::Pending));
 }
 
 #[test]

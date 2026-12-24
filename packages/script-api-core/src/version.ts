@@ -55,5 +55,9 @@
  *         stop is refused; adding one is not supported.
  * 2.3.1 — `api.constants.ExchangeName` gains `paper`, matching the safe-cex
  *         ExchangeName union for the Tealstreet Demo account (TEAL-553).
+ * 2.4.0 — `Position.option` gains `markIv`, `maintenanceMargin` (each
+ *         `number | null`) and `settlement`; its greeks may be absent. An
+ *         option position's `notional` is its premium value, null when the
+ *         mark is unknown (TEAL-430).
  */
-export const CORE_API_VERSION = '2.3.1';
+export const CORE_API_VERSION = '2.4.0';

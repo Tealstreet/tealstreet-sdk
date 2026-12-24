@@ -150,7 +150,12 @@ export function normalizeAccount(account, venue, impl, venueName = venue.rust) {
     marginType: p.marginType ?? null,
     positionMode: p.positionMode ?? null,
     marginSize: Number.isFinite(p.marginSize) ? p.marginSize : null,
-    ...(venue.compareOptionTerms ? { option: p.option?.greeks ? { greeks: p.option.greeks } : null } : {}),
+    ...(venue.compareOptionTerms ? { option: p.option ? {
+      greeks: p.option.greeks ?? null,
+      markIv: p.option.markIv ?? null,
+      maintenanceMargin: p.option.maintenanceMargin ?? null,
+      settlement: p.option.settlement ?? null,
+    } : null } : {}),
   });
   const bySymbol = (a, b) => String(a.symbol ?? '').localeCompare(String(b.symbol ?? '')) || String(a.id ?? '').localeCompare(String(b.id ?? ''));
   return {
