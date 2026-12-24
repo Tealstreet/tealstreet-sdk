@@ -5788,7 +5788,131 @@ fn every_refusal_reason_is_its_text_or_its_code() {
         let (_, placed) = answer_scripted(&mut h, |_, _, _| None);
         assert_eq!(placed, ["ALT0-USDT", "ALT1-USDT"]);
         check(&h, "2", "contradicted cancel envelope");
+
+        // Amend, setting and HTTP-status refusals (TEAL-917): the reason is exact, as these
+        // messages name the code beside it.
+        let reason = |code: &str| {
+            if empty {
+                format!("code {code}")
+            } else {
+                text.to_owned()
+            }
+        };
+        let envelope = with(serde_json::json!({"code":"102014","data":null})).to_string();
+        let row = with(serde_json::json!({"orderId":"12","tpslId":"91","code":"102014"}));
+        let row = serde_json::json!({"code":"0","msg":"success","data":[row]}).to_string();
+        let refused = Some(safe_cex_engine::Outcome::Rejected);
+
+        for reply in [&envelope, &row] {
+            let mut h = limit_edit();
+            h.reply("amend-order", reply);
+            let error = h.failures.last().expect("a refused edit");
+            assert_eq!(
+                error.message,
+                format!(
+                    "Your BTCUSDT limit order is unchanged: BloFin refused the edit (102014: {})",
+                    reason("102014")
+                )
+            );
+            assert_eq!(error.outcome, refused);
+
+            // A refused TP/SL amend falls back to a cancel; refusing that ends the command,
+            // whose journal keeps the amend's own refusal.
+            let mut h = combined_leg_cancel();
+            h.reply("amend-tpsl", reply);
+            h.reply("cancel-tpsl", CANCEL_REFUSED);
+            let error = h.failures.last().expect("a refused cancel");
+            let expected = format!("BloFin TP/SL amend 102014: {}", reason("102014"));
+            assert!(
+                error.elements.as_ref().unwrap().iter().any(|row| matches!(
+                    &row.result,
+                    safe_cex_engine::write_plan::ElementResult::NotSent { error: Some(error) }
+                        if error.message == expected
+                )),
+                "{expected}: {error:?}"
+            );
+
+            let mut h = leverage_change();
+            h.reply("set-leverage", reply);
+            let error = h.failures.last().expect("a refused setting");
+            assert_eq!(
+                error.message,
+                format!(
+                    "BloFin leverage setting rejected (HTTP 200, venue code 102014): {}",
+                    reason("102014")
+                )
+            );
+            assert_eq!(error.outcome, refused);
+        }
+
+        // HTTP 403: BloFin's envelope, and a plain or empty body.
+        let plain = msg.unwrap_or_default().to_owned();
+        for (body, code) in [(&envelope, "102014"), (&plain, "403")] {
+            let mut h = limit_edit();
+            let request = h.take("amend-order");
+            h.respond_status(request, 403, body);
+            let error = h.failures.last().expect("a refused edit");
+            assert_eq!(
+                error.message,
+                format!("BloFin HTTP 403: {}", reason(code)),
+                "{body}"
+            );
+            assert_eq!(error.outcome, refused, "{body}");
+        }
     }
+}
+
+/// A price edit of a resting limit, its amend waiting for BloFin's answer.
+fn limit_edit() -> Harness {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    seed_order(&mut h, "12", "");
+    h.handle(
+        1.0,
+        Event::Command(Command::AmendOrder {
+            command: 7,
+            id: "12".into(),
+            price: Some(61000.0),
+            amount: None,
+        }),
+    );
+    h.collect();
+    h
+}
+
+/// One leg of a combined TP/SL cancelled, its amend waiting for BloFin's answer.
+fn combined_leg_cancel() -> Harness {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(COMBINED_TPSL_91);
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["91__take_profit".into()],
+        }),
+    );
+    h.collect();
+    h
+}
+
+/// A leverage change waiting for BloFin's answer.
+fn leverage_change() -> Harness {
+    let mut h = Harness::new();
+    h.seed();
+    h.handle(
+        1.0,
+        Event::Command(Command::SetLeverage {
+            command: 7,
+            symbol: "BTCUSDT".into(),
+            leverage: 30.0,
+            side: None,
+        }),
+    );
+    h.collect();
+    h
 }
 
 /// A host refusal before release names its order with a reason even when its text is

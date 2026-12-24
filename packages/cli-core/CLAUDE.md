@@ -748,9 +748,14 @@ so it cannot guarantee the user sees a re-run rejection. The worker router skips
 its own extra `exec-log` because the executor line already reached the stream.
 
 This outer-executor contract covers errors that propagate from awaited order
-calls. Commands which aggregate or log errors internally (global close, swarm,
-and fire-and-forget nuke) keep their existing result semantics; the outer
+calls. Commands which aggregate or log errors internally (global close and
+fire-and-forget nuke) keep their existing result semantics; the outer
 executor cannot recover metadata those command implementations have discarded.
+Swarm returns `errorDetails` for all its orders (`order/swarmOutcome.ts`, TEAL-1082),
+the twin of `swarm::settle` in `sdk-rs/algos/exec/src/swarm.rs`: `notSent` only when
+every order is proven not sent, `unknown` when any may be live. An unknown swarm fails even when
+other orders were accepted; it keeps and names their IDs. Change both together. `commandRouter`
+also emits an `unknown` swarm as an `error` event, because a macro button reads no reply.
 
 ## Side words and market aliases
 

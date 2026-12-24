@@ -67,6 +67,10 @@ afterEach(() => {
 });
 
 describe('exchange metadata runtime non-fallback invariants', () => {
+  it('offers Chase on the built-in demo account (TEAL-593)', () => {
+    expect(exchangeMetadata.paper.supportsChaser).toBe(true);
+  });
+
   it(
     'loads and constructs every registered exchange without starting I/O',
     async () => {

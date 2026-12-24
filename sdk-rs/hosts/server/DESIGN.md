@@ -1821,6 +1821,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   growing it (TEAL-995; it used to resend at every relist).
   One refused with the private connection down is tried again once on the reconnect, refuted or not, and
   a refusal then backs off from 10 s again, as on the web (TEAL-1060). Keeping an own whole stop ends the hold.
+  A trade closed and reopened between two views is never seen flat, so its position tells the two apart: an entry
+  that moved on a position that did not grow starts the slot clean, and a position that grew, which may be an add,
+  waits until 10 s after the last refusal at most. One reopened at the same entry and no larger still waits the
+  backoff out (TEAL-1063).
   Each refusal keeps its warning, with BloFin's reason, up while the side is held. A new read cover
   wakes a held side even if the order rows are unchanged (TEAL-969).
   A placement that is or may be resting holds its side (`Unresolved`), reserved inside the admission step before
@@ -2282,8 +2286,9 @@ stopped it); without an accepted order ID, an effect or an unsettled row they ar
 not partial evidence (`order_frames::partial_effects`), for EXEC and typed receipts.
 An EXEC command that reaches its time limit keeps `notSent` as its own outcome only when
 its first step was the only one begun, that step's one reply proves nothing was sent, and
-no earlier request in it was answered or failed. Anything else is `unknown`, always
-including a later step, an `@` step, a swarm and a nuke (`safe_cex_exec` `deadline.rs`).
+no earlier request in it was answered or failed. A swarm needs that proof from every one of
+its orders. Anything else is `unknown`, always including a later step, an `@` step and a nuke
+(`safe_cex_exec` `deadline.rs`).
 
 This deadline guard is separate from a resident write's send authority (TEAL-872):
 the authority is a revocable signing lease that only venues with fenced writes

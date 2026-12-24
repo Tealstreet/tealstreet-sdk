@@ -53,7 +53,7 @@ export const rustLicenseEntries = (repoRoot, fallbackText) => {
     const source = pkg.source.startsWith('registry+')
       ? `https://crates.io/crates/${pkg.name}/${pkg.version}`
       : pkg.source.replace(/^git\+/, '');
-    entries.push({ name: `Rust: ${pkg.name}`, version: pkg.version, license, text: `${text}\n\nSource: ${source}` });
+    entries.push({ name: `Rust: ${pkg.name}`, version: pkg.version, license, text, source });
   }
   // This is adapted source inside our own workspace rather than a Cargo crate.
   entries.push({

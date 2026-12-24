@@ -169,6 +169,23 @@ impl UnconfirmedCancel {
         }
     }
 }
+/// What one error proves about its call: `notSent` and `rejected` only when no part of it
+/// took effect or is unsettled.
+fn call_outcome(error: &Value) -> &'static str {
+    let effects = error["partialOrderIds"]
+        .as_array()
+        .is_some_and(|ids| !ids.is_empty())
+        || error["partialOrderCount"].as_u64().is_some_and(|n| n > 0)
+        || error["protection"].is_string()
+        || error["elements"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["status"] != "notSent"));
+    match error["outcome"].as_str() {
+        Some("notSent") if !effects => "notSent",
+        Some("rejected") if !effects => "rejected",
+        _ => "unknown",
+    }
+}
 /// Definite only when neither call can still take effect, so a caller may retry.
 fn combined_outcome(errors: &[&Value]) -> &'static str {
     if errors.iter().all(|e| e["outcome"] == "notSent") {
@@ -585,62 +602,51 @@ impl Exec {
             return;
         }
         let group = self.swarms.remove(&id).unwrap();
-        let mut ids = Vec::new();
-        let mut successes = 0;
-        let mut failures = 0;
-        let mut first_error = None;
-        for result in group.results.into_iter().flatten() {
-            match result {
-                Ok(value) => {
-                    successes += 1;
-                    ids.extend(value.as_array().unwrap().iter().cloned());
-                }
-                Err(error) => {
-                    failures += 1;
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                }
-            }
-        }
+        let settled = swarm::settle(group.results.into_iter().flatten().collect());
         #[cfg(not(target_arch = "wasm32"))]
         if host.deadline_expired() {
+            let nothing_sent =
+                settled.nothing_sent() && self.only_step_begun(group.activity, group.chain);
             self.finish_expired(
                 group.activity,
                 group.chain,
                 &group.req_id,
                 deadline::ExpiredOutcome {
-                    message: format!("The exchange confirmed {successes} swarm order(s). {failures} order(s) were not confirmed."),
-                    order_ids: ids,
-                    error: first_error,
-                    completed: failures == 0,
-                    // `error` is only the first slice's.
-                    nothing_sent: false,
+                    message: settled.expired_message(),
+                    completed: settled.error.is_none(),
+                    order_ids: settled.ids,
+                    error: settled.error,
+                    nothing_sent,
                 },
                 host,
             );
             return;
         }
-        let result = if successes > 0 {
-            log(
-                host,
-                &group.req_id,
-                &if failures == 0 {
-                    format!(
-                        "Swarm placed: {successes} {} {} order(s)",
-                        group.symbol, group.side
-                    )
-                } else {
-                    format!("Swarm partial: {successes} placed, {failures} failed")
-                },
-            );
-            json!({"handled":true,"success":true,"data":{"orderIds":ids}})
-        } else {
-            log(host, &group.req_id, "Swarm: all orders failed to place");
-            json!({"handled":true,"success":false,"error":"Swarm: all orders failed to place","errorDetails":first_error})
-        };
+        let summary = settled.summary(&group.symbol, &group.side);
+        log(host, &group.req_id, &summary);
         #[cfg(not(target_arch = "wasm32"))]
-        self.activities.complete(group.activity, failures > 0, host);
+        let failed = settled.error.is_some();
+        // A macro button reads no reply, so an order that may be live is also an `error` event.
+        let unconfirmed = settled.unconfirmed > 0;
+        if unconfirmed {
+            host.emit("error", json!(summary));
+        }
+        let mut result = if settled.placed > 0 && !unconfirmed {
+            json!({"handled":true,"success":true})
+        } else {
+            json!({"handled":true,"success":false,"error":summary})
+        };
+        if unconfirmed {
+            result["errorReported"] = json!(true);
+        }
+        if settled.placed > 0 {
+            result["data"] = json!({"orderIds":settled.ids});
+        }
+        if let Some(error) = settled.error {
+            result["errorDetails"] = error;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.activities.complete(group.activity, failed, host);
         if let Some(chain) = group.chain {
             if let Some(chain) = self.chains.get_mut(&chain) {
                 chain.last = Some(result);
