@@ -52,6 +52,8 @@ pub(super) struct Scene {
     pub(super) placed: Vec<f64>,
     pub(super) placed_amounts: Vec<f64>,
     pub(super) cancels: usize,
+    /// The venue refuses every cancel.
+    pub(super) cancels_refused: bool,
     pub(super) exchange: String,
 }
 
@@ -80,6 +82,7 @@ impl Scene {
             placed: Vec::new(),
             placed_amounts: Vec::new(),
             cancels: 0,
+            cancels_refused: false,
             exchange: "bybit".into(),
         };
         scene.state.mode.max_loss = percent(1.0);
@@ -223,7 +226,8 @@ impl Scene {
                     self.placed.push(*price);
                     self.placed_amounts.push(*amount);
                 }
-                self.cancels += usize::from(matches!(action, Action::Cancel { .. }));
+                let cancel = matches!(action, Action::Cancel { .. });
+                self.cancels += usize::from(cancel);
                 if let Action::Amend {
                     order,
                     price: Some(price),
@@ -235,7 +239,16 @@ impl Scene {
                     moves.set(sent);
                     self.land(&order.id, price);
                 }
-                step = self.step(|ctx| pass.resolve(ctx, SendResult::Done { ids: Vec::new() }));
+                let answer = if cancel && self.cancels_refused {
+                    SendResult::Failed {
+                        message: "cancel refused".into(),
+                        may_have_taken_effect: false,
+                        fields: Default::default(),
+                    }
+                } else {
+                    SendResult::Done { ids: Vec::new() }
+                };
+                step = self.step(|ctx| pass.resolve(ctx, answer));
             }
         }
         moves.into_inner()

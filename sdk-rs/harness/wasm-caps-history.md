@@ -5830,3 +5830,75 @@ Other families are unchanged.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | bybit | 3033815 | 3033088 | 3044352 | 10537 | `b0a32747cd99289f211b404690c4df859ac5c5c18a77aed70694a34ab5475a5e` |
+
+## 2026-12-24 — Hyperliquid edits of partly filled orders (#4655)
+
+A limit edit now reads what is left of the order before sizing it, and cuts the new order for a fill that
+lands during the edit (TEAL-1185). That puts the family 6,046 B over its cap. Measured by CI at
+`719907d7528` merged into `b2f2826cf05`: Rust SDK run 51620671163, job 159556597085
+(`Rust / wasm family (hyperliquid)`); the web, Node and replay outputs are identical. Rule 17 adds the
+10,240 B reserve and rounds up to a KiB. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| hyperliquid | 2691998 | 2685952 | 2702336 | 10338 | `f70254eab5de11de5df9b9c65f823af0291ec72b814bbcdceb008fd85728e52a` |
+
+## 2026-12-24 — TEAL-1158 Bitget kept-size read-back (#4628)
+
+Commit `8438863a959` reads a stop back after an edit of both its price and size. Measured by CI in Rust SDK run
+51592636803, job 159462476484 (`Rust / wasm family (bitget)`), 2,251 B over the cap; the web, Node and replay
+outputs are identical. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3188939 | 3186688 | 3200000 | 11061 | `c34fcd6c235d5b6f49b74f8913070e796d9ea67cc62ac37120b2c775a8cf7761` |
+
+## 2026-12-24 — Bitget after #4507, #4639 and the rest of #4628
+
+Measured by CI on head `355b9dbfbbe` merged with master `6b6237106ff`, in Rust SDK run 51620194085, job 159555322456
+(`Rust / wasm family (bitget)`), 3,357 B over the cap; the web, Node and both replay jobs give the same size. Rule 17
+adds the 10,240 B reserve and rounds up to a KiB. Other families are unchanged.
+
+This raise includes, from master `e0567c26253` at 3,178,415 B:
+
+| change | growth B |
+| --- | ---: |
+| #4507 (Bybit ticker interest; shared code), merged | +2029 |
+| #4639 (cancel the rest when one named order has to stay), merged | +4155 |
+| #4628 (read a stop back after an edit of its price and size, and accept wrapped lists) | +18758 |
+
+#4556, merged since, adds nothing. #4615, #4649 and #4652 are not included; their own CI shows +27 B, +47 B and
++13,152 B, so #4652 needs its own raise on top of this one.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3203357 | 3200000 | 3214336 | 10979 | `83f1f85455fbbb67b896a01903d353f1a32d4e8330e475d23607412f7e43029c` |
+
+## 2026-12-24 — Exchange cancel events (#4659)
+
+The engine describes an order the exchange ended by itself, and Bitget raises it (TEAL-1190). The shared
+code takes four families over their caps, by 1,937 B (BloFin) to 8,659 B (Bitget).
+Measured by CI at `3db4f01c7f`: Rust SDK run 51629605623, `Rust / wasm family` jobs 159586184876 (`bitget`), 159586185229 (`blofin`), 159586185335 (`kucoinspot`), 159586185100 (`woo`).
+The web, Node and replay outputs are identical. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
+Other families and the combined cap are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3195347 | 3186688 | 3206144 | 10797 | `873bf55117cb281648e49d941f49dbc42778a95ae6aa1da588f23e67d057a525` |
+| blofin | 2450321 | 2448384 | 2460672 | 10351 | `bad5ad306e267cc8c80984c5acaa0e996741e1d329654ff27f37125e3d0879c9` |
+| kucoinspot | 2905107 | 2900992 | 2916352 | 11245 | `60f5562cb38db5e79316e824928fe23ecec573609b319ddbc689ba119a951d14` |
+| woo | 3174756 | 3170304 | 3185664 | 10908 | `00f1b2d75f54e9b5ef5c94d212debcb58ebb6fc5828324fe561da4db28d9a88b` |
+
+## 2026-12-24 — Exchange cancel events merged with master (#4659)
+
+With master `824de05676` merged into #4659 (TEAL-1190), three families are over their caps: Bitget by 45 B,
+Coinbase by 219 B and Bitunix by 2,012 B.
+Measured by CI at `aa218db02d`: Rust SDK run 51659444463, `Rust / wasm family` jobs 159685653540 (`bitget`), 159685653626 (`bitunix`), 159685653607 (`coinbase`).
+The web, Node and replay outputs are identical. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
+Other families and the combined cap are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3214381 | 3214336 | 3225600 | 11219 | `77b022a3c74e59ddf3aa159bc1ec01b709f86f8edd4b829708a8ba20c55fb274` |
+| bitunix | 2362332 | 2360320 | 2372608 | 10276 | `1fa836f9388eca632d07e86daa3473d5bfeb5b3eba5f7be5a3bad4c8939219bb` |
+| coinbase | 2634971 | 2634752 | 2646016 | 11045 | `e78a32e571cc9612b6ca0574b85eb1df67c4e1ab665423779abdc505459e9f8e` |

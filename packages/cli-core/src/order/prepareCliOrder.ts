@@ -4,6 +4,7 @@ import type { ExchangeName, Order, PlaceOrderOpts } from '@tealstreet/safe-cex/s
 import { tradfiPreflightMessage } from '@tealstreet/safe-cex/src/instrument-class/describe';
 import { classifyMarket } from '@tealstreet/safe-cex/src/instrument-class/resolve';
 import { assertMinimumPrice, roundOrderPrice } from '@tealstreet/script-api-core/src/order/orderPricing';
+import { cutText } from '@tealstreet/script-api-core/src/order/downSizeReduceOrder';
 import { nativePositionSize, type NativeSizeInputs } from '@tealstreet/script-api-core/src/order/positionSizing';
 import { clampReduceOnlyOrder, prepareOrder } from '@tealstreet/script-api-core/src/order/prepareOrder';
 import { ScriptValidationError } from '@tealstreet/script-api-core/src/order/ScriptValidationError';
@@ -34,7 +35,9 @@ import { gateCliOrder, releaseUnsentCliOrders } from './enforcedRisk/gate';
 export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts['type']; amount: number }>(
   exchange: ExchangeLike,
   opts: T,
-  // Orders this one replaces: cancelled first, so they reserve no position size.
+  // Shown to the user: a cut order must never read as the whole one.
+  notice: (cut: string) => void,
+  // Orders this one replaces, so they reserve no position size. `be` keeps them open until this one is listed.
   replacing: readonly Order[] = [],
 ): PlaceOrderOpts => {
   const market = exchange.store?.markets?.find((m) => m.symbol === opts.symbol);
@@ -63,6 +66,7 @@ export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts
     restingOrders: (exchange.store?.orders ?? []).filter((order) => !replacing.some(({ id }) => id === order.id)),
     ticker: exchange.store?.tickers?.find((t) => t.symbol === opts.symbol),
     bitgetAccountMode: exchange.bitgetAccountMode,
+    onCut: (cut) => notice(cutText(cut, market.precision?.amount)),
   });
 
   // Enforced risk mode (TEAL-471): last, on the rounded size, so the cap is never rounded back up. The core caps
@@ -82,10 +86,11 @@ export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts
 export const prepareCliOrders = <T extends { symbol: string; type: PlaceOrderOpts['type']; amount: number }>(
   exchange: ExchangeLike,
   orders: readonly T[],
+  notice: (cut: string) => void,
 ): PlaceOrderOpts[] => {
   const prepared: PlaceOrderOpts[] = [];
   try {
-    for (const order of orders) prepared.push(prepareCliOrder(exchange, order));
+    for (const order of orders) prepared.push(prepareCliOrder(exchange, order, notice));
   } catch (error) {
     // the batch will not go, so the rungs already admitted hold nothing
     releaseUnsentCliOrders(prepared);

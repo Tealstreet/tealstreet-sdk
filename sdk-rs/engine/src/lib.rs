@@ -16,6 +16,7 @@ pub mod de;
 pub mod engine;
 pub mod entropy;
 pub mod error;
+pub mod exchange_cancel;
 pub mod execution;
 pub mod execution_group;
 #[cfg(feature = "serial-plans")]

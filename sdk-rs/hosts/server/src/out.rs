@@ -410,6 +410,15 @@ impl Out {
         self.delivery.clone()
     }
 
+    /// This registration's output, not silenced when the socket retires the account.
+    pub(crate) fn after_dispose(&self) -> Self {
+        Self {
+            owner: None,
+            pending_signs: None,
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn outbox(&self) -> safe_cex_remote_signer::Outbox {
         let out = self.clone();
         Arc::new(move |text| out.send(text))

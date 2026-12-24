@@ -165,7 +165,7 @@ impl safe_cex_engine::Venue for SharedOkxAccount {
 struct Login {
     account: Arc<Account>,
     _client: safe_cex_native::ClientLink,
-    notifier: crate::host_notify::HostNotifier,
+    notifier: Arc<crate::event_link::Outbox>,
     scope: crate::host_notify::Scope,
 }
 
@@ -201,7 +201,7 @@ async fn login(user: &str, init: &InitPayload, account: Arc<Mutex<VenueAccount>>
         Arc::default(),
         venue_account,
     );
-    let notifier = crate::host_notify::HostNotifier::unstarted();
+    let notifier = crate::event_link::Outbox::new("exchange-01");
     let scope = account.notify_scope();
     let notify = crate::algo_notify::AlgoNotify::new(
         notifier.clone(),
@@ -271,9 +271,9 @@ fn claims(login: &Login, fills: &[(&str, &str)]) -> Vec<bool> {
         .map(|(symbol, id)| {
             let key = crate::host_notify::fill_key(&login.scope, symbol, id);
             sent.iter()
-                .find(|notification| notification["fillKey"] == key.as_str())
+                .find(|notification| notification["t0"]["fillKey"] == key.as_str())
                 .unwrap_or_else(|| panic!("{symbol} {id}'s fill carries the shared key"))
-                ["placedHere"]
+                ["t0"]["placedHere"]
                 .as_bool()
                 .unwrap()
         })

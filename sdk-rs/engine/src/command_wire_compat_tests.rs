@@ -155,6 +155,10 @@ mod legacy {
         FetchBalanceInfo {
             command: u32,
         },
+        #[cfg(feature = "command-referrer")]
+        EnsureReferrer {
+            command: u32,
+        },
         RefreshSettings {
             command: u32,
             #[serde(default)]
@@ -399,6 +403,11 @@ mod legacy {
                 CommandIn::FetchBalanceInfo { command } => Self::Venue {
                     command,
                     action: crate::VenueAction::FetchBalanceInfo,
+                },
+                #[cfg(feature = "command-referrer")]
+                CommandIn::EnsureReferrer { command } => Self::Venue {
+                    command,
+                    action: crate::VenueAction::EnsureReferrer,
                 },
                 CommandIn::RefreshSettings { command, symbol } => Self::Venue {
                     command,
@@ -774,6 +783,8 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
         ("symbol", r#""BTCUSDT""#),
         ("limit", "50"),
     ]);
+    #[cfg(feature = "command-referrer")]
+    all.push(vec![("op", r#""ensureReferrer""#), ("command", "12")]);
     #[cfg(feature = "command-schedule-cancel")]
     all.push(vec![
         ("op", r#""scheduleCancel""#),

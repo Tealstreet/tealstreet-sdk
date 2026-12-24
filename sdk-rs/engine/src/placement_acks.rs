@@ -49,19 +49,24 @@ const LEG_SUFFIXES: [&str; 6] = [
 ];
 
 /// Every identity the store answers for, built once per pass: each row's id,
-/// the order its virtual leg belongs to (`{id}_sl` → `id`) and its group parent.
+/// the order its virtual leg belongs to (`{id}_sl` → `id`), its group parent and
+/// its client id.
 /// Sorted vectors rather than hashed containers keep this off the venue wasm
 /// size budget (each hashed instantiation adds code to every opted-in venue).
 struct Stored<'a>(Vec<&'a str>);
 
 impl<'a> Stored<'a> {
     fn of(store: &'a Store) -> Self {
-        let mut ids = Vec::with_capacity(store.orders().len() * 2);
+        let mut ids = Vec::with_capacity(store.orders().len() * 3);
         for order in store.orders() {
             ids.push(order.id.as_str());
             ids.push(native(&order.id));
             if let Some(parent) = order.parent_id.as_deref() {
                 ids.push(parent);
+            }
+            // A placement answered without a venue id returns its client id (TEAL-1121).
+            if let Some(client) = order.client_order_id.as_deref() {
+                ids.push(client);
             }
         }
         ids.sort_unstable();
