@@ -628,11 +628,21 @@ That sentence should have been impossible to commit.
 `be +3%` locks a little in on a long and WIDENS a short's stop; the short
 equivalent is `be -3%`.
 
-**It warns when break-even lands beyond the mark.** The order then becomes a
-take-profit and the stop this command just cancelled has no replacement, so
-reporting only "Stop moved" would claim protection the position does not have.
+**It never cancels first (TEAL-1171).** Break-even right after an entry sits at the
+mark, so exchanges refuse it often, and a cancelled stop was then gone.
+`order/moveStop.ts` edits a stop that covers the position with `updateOrder`, since
+OKX, Bitunix and the Binance family hold one whole-position stop. The engine edits in
+place or puts the old stop back. BingX does neither, so there, and where only smaller
+stops exist, the new stop goes first and the old ones are cancelled once it is listed.
+Success needs the new stop in the store's open orders, not just an accepted call. OKX
+lists a market stop with `conditionalOrderPrice: -1`; only a positive one is a limit.
 
-**It cancels stop losses only.** `cancel stops; stop $entry` is not the same
+**Beyond the mark it adds a take profit and keeps every stop.** A take profit protects
+nothing, so it never replaces a stop.
+
+**Hosted accounts differ.** `sdk-rs/algos/exec/src/protection.rs` still cancels first.
+
+**It replaces stop losses only.** `cancel stops; stop $entry` is not the same
 thing — `cancel stops` means "not a limit, not a market", which takes out every
 rung of a TP ladder.
 

@@ -136,20 +136,24 @@ little in. On a SHORT the profitable side is DOWN, so the same buffer is
 `be $entry -3%`; `be +3%` there widens the stop instead of tightening it. A bare
 `be -3%` is [refused for now](./sizing-and-prices.md#negative-offsets).
 
-**It cancels stop losses only — your take-profits are left alone.** Writing this
+**It replaces stop losses only — your take-profits are left alone.** Writing this
 by hand as `cancel stops; stop $entry` does not do the same thing: `cancel
 stops` means "everything that is not a limit or a market", which includes every
-rung of a TP ladder.
+rung of a TP ladder. It also leaves you without a stop if the new one is refused.
 
-**If cancelling an old stop fails, `be` still tries to place the new one.** It then
-reports an error that says whether the new stop was placed and which old stops
-are still listed as open, so check those before running it again.
+**Your old stop stays until the new one is in place.** A stop that covers the whole
+position is moved. If you only have smaller stops, `be` places the new one first and
+removes them once the exchange lists it. If the exchange refuses the new stop, `be`
+exits 1 and names the stop you still have. It reports "Stop moved" only after the
+exchange lists the stop at the new price.
 
-**If you are underwater, `be` warns you.** Break-even on a losing position sits
-on the far side of the market, so the order becomes a reduce-only take-profit
-rather than a stop — and the stop it replaced has already been cancelled. The
-command says so plainly when that happens; it does not report "Stop moved" and
-leave you to find out.
+**If you are underwater, `be` keeps your stop and adds a take profit.** Break-even on
+a losing position sits on the far side of the market, where an order can only be a
+take profit. `be` places that, leaves your stop where it is, and says which price it
+is at, or that you have no stop loss.
+
+Right after an entry, break-even is almost the market price, so many exchanges
+refuse the order. Run `be` again once the price has moved.
 
 **Fees are not included**, because a live position does not carry them — so
 this is break-even on price, and the round trip still costs you the taker fee.
