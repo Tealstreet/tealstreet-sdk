@@ -51,7 +51,7 @@ Moving a stop-loss or take-profit (price, size or both) re-places it with the
 `triggerBy` it rested on, read from REST `triggerBy` or stream `B`. Backpack's
 [order API](https://docs.backpack.exchange/#tag/Order) lists `MarkPrice`,
 `LastPrice` and `IndexPrice`. An order with no known source is placed on mark, the
-venue default. PARITY-EXCEPTION: legacy TS never read the source back, so it
+SDK default. PARITY-EXCEPTION: legacy TS never read the source back, so it
 re-placed every moved stop on mark.
 
 ## Limit amends (TEAL-239)
