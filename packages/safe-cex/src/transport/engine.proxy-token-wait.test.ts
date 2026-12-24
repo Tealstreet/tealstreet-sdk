@@ -31,7 +31,7 @@ afterEach(() => {
 });
 
 const proxied = (
-  respond: () => { status: number; body: Uint8Array } = () => ({ status: 200, body: text('{}') }),
+  respond: () => { status: number; headers?: string; body: Uint8Array } = () => ({ status: 200, body: text('{}') }),
   {
     exchange = 'bybit',
     url = ACCOUNT_INFO,
@@ -198,6 +198,32 @@ describe('engine proxy authorization', () => {
       expect(error.code).toBe(marked ? 'PROXY_AUTHORIZATION_REFUSED' : undefined);
       expect(raw.request).toHaveBeenCalledTimes(1);
       expect(reports).toHaveLength(1);
+    });
+
+    it('takes the edge mark alone as its refusal, naming only the fixed text', async () => {
+      setTokenRefreshFunction(async () => TOKEN);
+      const { raw, reports, order } = proxied(() => ({
+        status: 403,
+        headers: 'content-type: text/plain\nx-ts-edge-refusal: 1',
+        body: text('login refused'),
+      }));
+
+      const error = await order().catch((reason) => reason);
+      expect(error.code).toBe('PROXY_AUTHORIZATION_REFUSED');
+      expect(error.message).toContain('(HTTP 403: Invalid JWT)');
+      expect(error.message).not.toContain('login refused');
+      expect(raw.request).toHaveBeenCalledTimes(1);
+      expect(reports).toHaveLength(1);
+    });
+
+    it.each([
+      [200, 'x-ts-edge-refusal: 1'],
+      [403, 'x-ts-edge-refusal: 0'],
+      [403, 'x-other: x-ts-edge-refusal: 1'],
+    ])('leaves an answer %i with "%s" to the engine', async (status, headers) => {
+      setTokenRefreshFunction(async () => TOKEN);
+      const { order } = proxied(() => ({ status, headers, body: text('{}') }));
+      await expect(order()).resolves.toMatchObject({ status });
     });
 
     it("passes OKX's own 403 through a proxy route to the engine with its body", async () => {

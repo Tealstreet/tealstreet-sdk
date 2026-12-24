@@ -131,7 +131,7 @@ pub enum ErrorCause {
     /// after which the same order may be sent. Nothing went out.
     OrderFenced,
     /// Tealstreet's own proxy refused our login before it forwards anything, so nothing was
-    /// sent. Callers never resend the order themselves.
+    /// sent. The SDK never resends the order on its own.
     ProxyAuthorization,
     /// The Phemex trading table is full. The refused write was never dispatched.
     #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]

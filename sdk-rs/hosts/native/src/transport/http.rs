@@ -725,7 +725,8 @@ fn is_proxy_auth_refusal(body: &str) -> bool {
     message == "Authorization header is missing" || message == "Invalid JWT"
 }
 
-/// The edge's exact answers, given before it forwards anything: proof the venue got nothing.
+/// The edge's exact answers, given before it forwards anything. They stand in for its
+/// `x-ts-edge-refusal` mark until every edge sends that.
 fn edge_refused(status: u16, body: &str) -> bool {
     matches!(
         (status, body),
@@ -776,6 +777,13 @@ async fn direct_response(
     // policy), never as one the venue would classify as a refused key.
     if proxied && matches!(status, 401 | 403) {
         let headers = header_lines(&response);
+        let marked = response
+            .headers()
+            .get("x-ts-edge-refusal")
+            .is_some_and(|value| value == "1");
+        if marked {
+            return Err(SendFailure::NotSent(SendRefusal::ProxyAuthorization));
+        }
         let body = response.bytes().await.map_err(unconfirmed)?;
         let text = String::from_utf8_lossy(&body);
         if edge_refused(status, &text) {
@@ -783,8 +791,7 @@ async fn direct_response(
         }
         if is_proxy_auth_refusal(&text) {
             return Err(SendFailure::Unconfirmed(format!(
-                "Tealstreet proxy refused our proxy authorization (HTTP {status}: {})",
-                text.trim()
+                "Tealstreet proxy refused our proxy authorization (HTTP {status})"
             )));
         }
         emit_buffered(&events, request, status, headers, &body);
@@ -1335,6 +1342,11 @@ mod tests {
         for (status, body, unforwarded) in [
             ("401 Unauthorized", "Authorization header is missing", true),
             ("403 Forbidden", "Invalid JWT", true),
+            (
+                "403 Forbidden\r\nX-Ts-Edge-Refusal: 1",
+                "login refused",
+                true,
+            ),
             ("401 Unauthorized", r#"{"message":"Invalid JWT"}"#, false),
             ("403 Forbidden", "Invalid JWT\n", false),
         ] {

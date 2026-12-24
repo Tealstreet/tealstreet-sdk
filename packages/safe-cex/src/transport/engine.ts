@@ -535,7 +535,9 @@ const readBody = async (body: HttpResponse['body']): Promise<Uint8Array> => {
 };
 
 const PROXY_AUTHORIZATION_MISSING = 'Tealstreet proxy authorization missing';
-// The edge's exact answers, given before it forwards anything: proof the venue got nothing.
+// The edge marks its own refusal, given before it forwards anything. Until every edge
+// sends the mark, its exact status and text count as well.
+const EDGE_REFUSAL_MARK = /^x-ts-edge-refusal: *1\r?$/im;
 const EDGE_REFUSALS: Readonly<Record<number, string>> = {
   401: 'Authorization header is missing',
   403: 'Invalid JWT',
@@ -740,7 +742,7 @@ const httpTransport = (
   // after asking for a fresh token. Only a read is retried, by the venue's read policy.
   const checkProxyAuthorization = async (
     response: HttpResponse,
-    { write, authorized }: { write: boolean; authorized: boolean },
+    { method, write, authorized }: { method: string; write: boolean; authorized: boolean },
   ): Promise<HttpResponse> => {
     if (response.status !== 401 && response.status !== 403) {
       proxyAuthorization?.accepted();
@@ -748,14 +750,16 @@ const httpTransport = (
     }
     const body = await readBody(response.body);
     const text = new TextDecoder().decode(body);
-    if (!isTealstreetProxyAuthFailureBody(text)) return { ...response, body };
+    const marked = authorized && EDGE_REFUSAL_MARK.test(response.headers ?? '');
+    if (!marked && !isTealstreetProxyAuthFailureBody(text)) return { ...response, body };
     void withProxyTokenProvider(proxyTokenProvider, refreshProxyToken).catch(() => undefined);
-    const next = write ? 'the request is not resent' : 'retrying';
-    const message = `[${exchange}] Tealstreet proxy refused our proxy authorization (HTTP ${response.status}: ${text}); refreshing the proxy token and ${next}`;
+    const next = isGet(method) ? ' and retrying' : write ? ' and the request is not resent' : '';
+    const refusal = marked ? EDGE_REFUSALS[response.status] : text;
+    const message = `[${exchange}] Tealstreet proxy refused our proxy authorization (HTTP ${response.status}: ${refusal}); refreshing the proxy token${next}`;
     proxyAuthorization?.failed(message);
     throw Object.assign(
       new Error(message),
-      authorized && EDGE_REFUSALS[response.status] === text ? { code: 'PROXY_AUTHORIZATION_REFUSED' } : {},
+      marked || (authorized && EDGE_REFUSALS[response.status] === text) ? { code: 'PROXY_AUTHORIZATION_REFUSED' } : {},
     );
   };
   /**
@@ -1365,6 +1369,7 @@ const httpTransport = (
                     route.proxied && !tunnelAdapter
                       ? untilAborted(
                           checkProxyAuthorization(value, {
+                            method: request.method,
                             write: kind === 'orderWrite',
                             authorized: route.authorize !== undefined,
                           }),

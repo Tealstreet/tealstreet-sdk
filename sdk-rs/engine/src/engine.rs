@@ -5439,7 +5439,8 @@ pub trait Venue {
     ) {
         self.on_signing_receipt(target, release.receipt());
     }
-    /// The host proved this released request never left it (`Engine::http_not_sent`).
+    /// The host proved this released request never reached the venue: it never left the host
+    /// (`Engine::http_not_sent`), or our own proxy refused it before forwarding. Its slot is free.
     /// Undo what `on_signing_release` recorded; `on_http_preparation_failed` follows.
     fn on_release_withdrawn(&mut self, _request: RequestId, _pending: &mut Self::Pending) {}
     /// Shared dispatch signing failure, typed before transport. Composite jobs
