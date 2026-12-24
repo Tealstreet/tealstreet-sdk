@@ -128,6 +128,16 @@ stop). Once a move lands its warning goes, and a stop still refused is warned ab
 kept on its backoff. A replacement with
 no answer warns `auto_move_unanswered` and keeps the warning until the stop rests or the side is flat.
 
+**A side has one recheck, and its earliest wait wins** (`Event::RecheckAfter`, TEAL-1086). A host never lets a later one put off a
+nearer one, and nothing cancels it, since another wait may rest on it. In turn every pass, as it ends, asks again for the waits it may
+have returned on without asking (`rearm_waits`: the hold for a sent stop's row and the refusal backoffs), because a nearer wait may have
+used the recheck up. A new kind of wait asks on every pass or joins that list.
+
+Bybit refuses every move of a part-filled entry's stop until the entry fills further, completes or is cancelled (TEAL-1086).
+After that refusal the move is not sent again until the entry's filled size or status changes; the warning stays, and the side's own
+stop is still placed, moved and retried. The other half of the web's TEAL-1086, `settlesAll`, has no twin: it clears the web's records of
+stop moves in flight, and no host of this crate keeps any.
+
 An add that needs a resting entry's attached stop moved is refused where no pass can move it (TEAL-1004), since the
 order would be out before its stop could follow. `venues::attached_stop_held_by` is script-api-core's `attachedStopHeldBy`, which
 carries each venue's reason; the `venues` and `web.attachedStopVenues` parity families fail if a copy differs.
@@ -146,9 +156,19 @@ Untested on a live account.
 the order list shows the new one, by its id, its client id, or its price and size. Not shown 10 s after the send on a current
 list, the old stop stays, one warning is shown, and nothing more is sent for that price and size; a changed target may send again,
 at most `MAX_UNSEEN_REPLACEMENTS` per old stop. A late one still settles it. A new stop farther than both the old one and the auto
-price, or covering less than the smaller of the old stop and the position, never takes its place, and a cancel still owed is
-dropped if the new stop is gone. A host with `arriving_by_id` follows the same path on Coinbase too, takes a row by its price only
-when it already knows it as its own, and cancels only on a current order list (`replacement_covers`).
+price, or covering less than the smaller of the old stop and the position, never takes its place. Shown late and farther it is
+`unneeded`: never moved, counted or kept as the side's stop, and cancelled only while other listed stops, at least as near, cover
+the whole position. One right by price that rests too small counts as missed and keeps its record, or it would be sent again without
+end. No such cancel goes out on an out-of-date list; a refused one waits 2 s, doubling to 60 s, says so and
+holds up nothing else; the wait ends when the position or the side's own stops change (`side_now`, never a status). The old stop's
+own refused cancel follows the same rule (`cancel_not_taken`). One the venue answers with "no such order" warns nobody; that one, and
+one of unknown outcome, is not sent again before an account order list asked for later shows the stop (`awaits_order_list`). The
+resident's engine proves no orders read, so there only the next such list ends that wait. A cancel still owed is dropped if the new stop is gone: an open position keeps its old stop as any other, and
+a closed trade's goes through `clear_leftovers` with its guards (`owed_cancel`). Over the max lot Bitrue's engine makes several stops
+of one: all must show, their sum is compared, and they count as one when the side is sized (`engine_splits_stop`). A host with
+`arriving_by_id` follows the same path on Coinbase too, takes a row by its price only when it already knows it as its own, and
+cancels only on a current order list (`replacement_covers`). `web.lateReplacement` draws all of this: rows that land late, in parts,
+too small or never, and cancels often refused.
 
 A move the venue accepted and that never shows is told as well (TEAL-1080): 15 s after the side's stop is first seen past the auto
 price with nothing left to send (`Event::CheckPastLossAfter`), it warns `auto_stop_past` and retries like a failed move.

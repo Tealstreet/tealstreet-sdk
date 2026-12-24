@@ -738,7 +738,7 @@ All application messages are JSON text frames of the form `{"t": <type>, "d": <d
 | `sign-res`       | `{id, config?, wsAuthSignature?, error?}`, with `ts` as a sidecar | Goes to the signer (4yjlw0)                                                                                                                                                                                                                                                                                                |
 | `echo-res`       | `{id}`                                                            | Echo RTT sample                                                                                                                                                                                                                                                                                                            |
 | `ping`           | `{accounts?: string[], link?}`                                    | Replies with `pong`. Then reconciles: when `accounts` is nonempty, any server account not in that list is released like a `dispose`                                                                                                                                                                                        |
-| `dispose`        | `{accountName}`                                                   | Requires this socket's admitted label and releases its hold. A DELEGATED account keeps running only for a live DELEGATED holder of another client registration (AGT-79, `DELEGATED_RETENTION.md`). An unadmitted label receives a typed refusal; pending verification and early topics for that label are canceled locally |
+| `dispose`        | `{accountName, signStop?}`                                        | Requires this socket's admitted label and releases its hold. A DELEGATED account keeps running only for a live DELEGATED holder of another client registration (AGT-79, `DELEGATED_RETENTION.md`). An unadmitted label receives a typed refusal; pending verification and early topics for that label are canceled locally |
 | `perf`           | `{level}`                                                         | Legacy compatibility message; use `publishIntervalMs` for connection-local output pacing                                                                                                                                                                                                                                   |
 | `verbose`        | `{enabled}`                                                       | Authenticated sockets only. Diagnostics                                                                                                                                                                                                                                                                                    |
 
@@ -807,6 +807,27 @@ needs the named session's proof in the `resume` frame, as resuming it does. It
 never reaches another user's session or a DELEGATED label. Late replaced-facade disposal is
 already withheld by the worker. The other-registration DELEGATED holder rules
 remain in force.
+
+A COSIGNED page that removes an account may keep its signer for the stop: `dispose`
+with `signStop: true` (TEAL-1102). It gets exactly one answer,
+`msg {op: 'account:stopped', accountName, instanceId, data: {outcome, open}}`:
+
+- `held`: another holder keeps the account, and its algos keep running.
+- `stopped`: the last holder left and the algos have stopped. `open` lists their orders
+  with no confirmed cancel as `{symbol, side, orderId?}`; without `orderId` the
+  placement itself was never confirmed (its answer was lost, and the search for it still runs or ended within the last 60 s). A
+  cancel is confirmed when the venue accepts it; the server does not wait for the
+  order's own end, so a fill that beats an accepted cancel is not listed.
+- `unknown`: the stop ended without a result, or the algo host was already gone.
+
+Between the two, for at most the algo shutdown deadline (10 s), `SignerLink::begin_stop`
+signs only over that socket and only a cancel a chase or TWAP sends for its own order;
+EXEC, whose cancels can name the user's orders, gets none. `OwnOrdersPort` marks such a command with a `StopCancel` authority, which `sign_under` reads from
+the engine's signing lease; its `sign-req` carries `stopCancel: true`. Everything else
+the account asks for fails as suspended and is never sent. A venue that does not fence
+command writes, or a write signed outside the lease, therefore gets no signature and is
+reported in `open`. Orders the user placed are never cancelled. Without `signStop`
+nothing is answered or signed, as before.
 
 ### Connection-local publication interval
 
@@ -1952,8 +1973,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   keep that a stop was told, so a restart can tell one again. The hold ends
   once an orders read asked for 10 s or more after the answer shows no row of it, so a changed target
   can be tried: at most `MAX_UNSEEN_REPLACEMENTS` in a row, the last staying held until the side is
-  flat. A placement with no id or tag proves nothing by being absent and stays held. A refused cancel keeps
-  both stops and is retried; an unknown one holds the side as above. An untagged placement cut short before
+  flat. A placement with no id or tag proves nothing by being absent and stays held. One that shows
+  late and farther is cancelled only while a current list shows others covering the whole position; a
+  closed side's replaced stop only once the side is proven flat. A refused cancel keeps
+  both stops and is retried after 2 s, doubling to 60 s; an unknown one holds the side as above. An untagged placement cut short before
   its answer (its task ended mid-write) is reported as unresolved too; a tagged one is not, since
   its tag still finds it. **Coinbase is the exception (TEAL-1103), once the resident may write there:** its engine refuses every
   stop amend, so a stop is resized that way too. Its US futures do not enforce reduce-only, so a price
@@ -2014,7 +2037,7 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   replans at once, on the newer revision when one was delivered (#4464 second review).
   A failed move is tried again without a frame, 2 s after the first failure and doubling to 60 s
   (`Event::RetryAfter`, TEAL-1049), whatever other recheck the side has due. A trade that closes ends
-  the wait.
+  the wait. That other recheck is one a side, kept at the earliest time asked for (TEAL-1086).
   A request already claimed may still reach the wire. On a venue whose command writes the engine
   cannot fence (`Venue::fences_command_writes` false: coinbase, grvt, kraken, kucoin, mexc,
   orderly, paradex, phemex, polymarket, woo) every resident write is refused `notSent`, so the
