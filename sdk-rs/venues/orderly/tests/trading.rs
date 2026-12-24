@@ -2403,7 +2403,10 @@ fn a_refused_put_back_names_the_stop_and_take_profit_it_lost() {
         ]
     );
     let error = done(out, 1).unwrap_err();
-    assert!(error.contains("so it has no stop or take profit"), "{error}");
+    assert!(
+        error.contains("so it has no stop or take profit"),
+        "{error}"
+    );
     assert!(error.contains("trigger price refused"), "{error}");
 }
 
