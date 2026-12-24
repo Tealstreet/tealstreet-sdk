@@ -123,7 +123,7 @@ export interface EnforcedRiskReservation extends ReservationTerms {
    */
   readonly readAfter?: number;
   /**
-   * It rests with nothing filled, so an early journal (`openFillJournal`) no longer speaks for it: a move before its
+   * It rests and none of its fills was heard since it was reserved, so an early journal (`openFillJournal`) no longer speaks for it: a move before its
    * first heard fill is not its own. Cleared by that fill.
    */
   readonly restsUnfilled?: true;
