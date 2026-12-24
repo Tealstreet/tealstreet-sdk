@@ -95,6 +95,7 @@ describe('Derive stops from the CLI (TEAL-1145)', () => {
     expect(sent[0]).toMatchObject({ ...stop, ...expected, amount: '0.5' });
     expect(sent[0]).not.toHaveProperty('time_in_force');
     expect(said).toContain('It covers the 0.5 you hold now');
+    expect(said.includes('take profit order, not a stop')).toBe(expected.trigger_type === 'takeprofit');
   });
 
   it('keeps a size the trader named', async () => {

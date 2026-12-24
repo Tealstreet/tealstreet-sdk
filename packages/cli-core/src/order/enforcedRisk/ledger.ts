@@ -28,7 +28,7 @@ import {
  */
 
 /** The fresh reads the release loop needs; the Rust engine exchange implements both. */
-type ReadableExchange = ExchangeLike & {
+export type ReadableExchange = ExchangeLike & {
   refreshAccountOrders?: (symbols?: string[]) => Promise<void>;
 };
 
