@@ -2174,3 +2174,49 @@ async fn a_nuke_whose_first_close_was_lost_stays_unknown_at_its_time_limit() {
         })
         .await;
 }
+
+/// The runtime the web terminal's wasm and the hosted server both link: hotkeys, the web CLI and
+/// nuke all size a full close here, beside a limit the store still shows.
+#[tokio::test(start_paused = true)]
+async fn a_full_close_from_any_surface_is_whole_only_where_the_account_allows_it() {
+    LocalSet::new()
+        .run_until(async {
+            for (venue, unified, amount) in [
+                ("bitget", true, 0.02),
+                ("bitget", false, 0.01),
+                ("bitunix", false, 0.02),
+                ("weex", true, 0.01),
+            ] {
+                for command in ["close", "nuke pos"] {
+                    let port = Rc::new(Port::default());
+                    wait_market(&port);
+                    {
+                        let mut store = port.store.borrow_mut();
+                        store.venue = venue.into();
+                        store.unified_account = unified;
+                        let mut position = native_position("BTCUSDT");
+                        position.position_mode = Some(safe_cex_engine::model::PositionMode::Hedged);
+                        store.positions = vec![position];
+                        let mut order = native_order("BTCUSDT");
+                        order.side = safe_cex_engine::model::OrderSide::Sell;
+                        order.reduce_only = true;
+                        order.price = 1.;
+                        store.orders = vec![order];
+                    }
+                    let cx = AlgoCx::new(port.clone(), Scope::new());
+                    let request = json!({"symbol":"BTCUSDT","command":command,"reqId":"r"});
+                    ExecFactory::default()
+                        .handle("exec", &request.to_string(), &cx)
+                        .unwrap();
+                    settle_exec().await;
+                    let sent = port.commands.borrow().iter().find_map(|sent| match sent {
+                        Command::PlaceOrders { orders, .. } => Some(orders[0].amount),
+                        _ => None,
+                    });
+                    assert_eq!(sent, Some(amount), "{venue} {unified} {command}");
+                    cx.scope.dispose();
+                }
+            }
+        })
+        .await;
+}

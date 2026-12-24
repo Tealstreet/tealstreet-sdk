@@ -19,7 +19,7 @@ import { cacheEntriesDigest, runtimeFingerprint } from './cpu-runtime.mjs';
 import { loadGateLedger } from './verify-gates.mjs';
 import { readBitgetPairedEvidence } from './bitget-paired-artifacts.mjs';
 import { selectBitgetPair } from './bitget-paired-ci.mjs';
-import { RERUN_CANNOT_PASS, laggedRunnerMessage, physicalCandidateRows, relistPhysicalJob } from './physical-job.mjs';
+import { laggedRunnerMessage, measurableAttempt, physicalCandidateRows, relistPhysicalJob } from './physical-job.mjs';
 import { pairedSteadyAssessment, readBitgetSteadyCertificate, assessBitgetPairedSteady, bitgetAnchorAuthority, bitgetSteadyWarning, revalidateBitgetCpuRejection } from './bitget-paired-steady.mjs';
 import { readBitgetOracleRefusal, isBitgetOracleRefusal } from './bitget-oracle-refusal.mjs';
 
@@ -86,13 +86,14 @@ function jsonMember(entries, name) {
   return parseCohortJson(entries.get(name));
 }
 
-function makeContext(env = process.env) {
+async function makeContext(env = process.env) {
   insist(env.GITHUB_ACTIONS === 'true' && /^[1-9]\d*$/.test(env.GITHUB_RUN_ID ?? ''), 'requires original Actions attempt1');
-  insist(env.GITHUB_RUN_ATTEMPT === '1', `requires original Actions attempt1, not attempt ${env.GITHUB_RUN_ATTEMPT || 'missing'}; ${RERUN_CANNOT_PASS}`);
   insist(env.GITHUB_TOKEN && env.GITHUB_REPOSITORY, 'missing read-only Actions identity');
+  const runId = Number(env.GITHUB_RUN_ID), reader = createGithubReader({ repository: env.GITHUB_REPOSITORY, token: env.GITHUB_TOKEN });
+  const attempt = await measurableAttempt({ attempt: env.GITHUB_RUN_ATTEMPT, runId, reader });
   const checkout = spawnSync('git', ['rev-parse', '--verify', 'HEAD'], { encoding: 'utf8' });
   insist(checkout.status === 0 && /^[a-f0-9]{40}\n?$/.test(checkout.stdout), 'missing local tested checkout');
-  return { checkoutSha: checkout.stdout.trim(), root: realpathSync(process.cwd()), runId: Number(env.GITHUB_RUN_ID), reader: createGithubReader({ repository: env.GITHUB_REPOSITORY, token: env.GITHUB_TOKEN }), env };
+  return { checkoutSha: checkout.stdout.trim(), root: realpathSync(process.cwd()), runId, attempt, reader, env };
 }
 
 export async function evidenceInventory(context, refresh = false) {
@@ -171,10 +172,11 @@ async function authenticateCase(context, evidence, producer, suite) {
 }
 
 export async function currentPhysical(context, name) {
+  const { attempt = 1 } = context;
   const { run, selected } = await relistPhysicalJob(async refresh => context.inventory ? evidenceInventory(context, refresh) :
     { run: await context.reader.getRun(context.runId), jobs: await context.reader.listJobs(context.runId) }, name, { sleep: context.sleep });
-  insist(run.run_attempt === 1 && selected.length === 1 && selected[0].run_attempt === 1 && selected[0].runner_id > 0,
-    `${laggedRunnerMessage(selected)}missing unique original physical job; candidates ${physicalCandidateRows(selected)}`);
+  insist(run.run_attempt === attempt && selected.length === 1 && selected[0].run_attempt === attempt && selected[0].runner_id > 0,
+    `${laggedRunnerMessage(selected, attempt)}missing unique original physical job; candidates ${physicalCandidateRows(selected)}`);
   return { run, job: selected[0] };
 }
 
@@ -350,11 +352,10 @@ export function pairedCertificateForRuntime(paired, state, entries) {
 }
 
 async function prepareMeasurement(context, suite, destination, mode) {
-  insist(context.env.GITHUB_RUN_ATTEMPT === '1', 'first measurement cannot reuse a retry cohort');
   requireCpuRemeasureSuite(suite);
   const { run, job } = await currentPhysical(context, `Rust / replay measurement (${suite})`);
   const { prepareCollection } = await import('./cpu-collection.mjs');
-  const state = prepareCollection({ root: context.root, suite, destination, run, job, mode });
+  const state = prepareCollection({ root: context.root, suite, destination, run, job, mode, attempt: context.attempt });
   insist(context.env.GITHUB_ENV && context.env.GITHUB_PATH && context.env.GITHUB_OUTPUT, 'missing Actions output channels');
   writeFileSync(context.env.GITHUB_ENV, `CPU_COLLECTION_STATE=${state.statePath}\n`, { flag: 'a' });
   writeFileSync(context.env.GITHUB_PATH, dirname(state.nodePath) + '\n', { flag: 'a' });
@@ -659,7 +660,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     console.log(`CPU certification accepted for ${values.suite}`);
     process.exit(0);
   }
-  const context = { ...makeContext(), suite: values.suite, bindings: [] };
+  const context = { ...await makeContext(), suite: values.suite, bindings: [] };
   try {
     if (values.command === 'prepare') await prepareMeasurement(context, values.suite, resolve(values.out), values.mode);
     else if (values.command === 'collect') await collectMeasurement(context, values.suite);

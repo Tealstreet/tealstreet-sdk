@@ -327,6 +327,9 @@ registers one, so the web worker and `exchange-mcp` never gate here (web refuses
 placement. Position percentages use the same wrapper, so neither full nor
 percentage closes can turn unknown evidence into a guessed quantity.
 
+Pass a percent size its position side through `TradingBaseCommand.sizingSide`: a hedge
+account can hold both legs of a symbol, and without a side the first one listed wins.
+
 Position percentages for close-like commands use shared `roundPercentageCloseSize`:
 under 100% floors to the native step and refuses a zero result with size/step;
 100% preserves the full native size. A dollar size on a closing order (`reduce`, `close`,
@@ -651,8 +654,9 @@ order replaces the rows. Engines without `refreshes_orders` can't prove that, so
 stops stay. The new order is found only by its returned id (or `<id>_…`, as OKX lists it).
 Bybit's whole-position stop returns none; then it must be the one row that is new since the send,
 has the new price and size, and is no open entry's leg (`attachedLegEntry`). Reads are cut off at
-the 10 s limit, as the engine's own runs to 120 s. "Position closed" needs a fresh `readPositions` where the venue has one, else
-`loaded.positionsComplete`; `loaded.positions` only means a table arrived. Derive never
+the 10 s limit, as the engine's own runs to 120 s. "Position closed" needs a fresh `readPositions`
+where the venue has one, else `loaded.positionsComplete` (`order/positionProof.ts`, shared with
+`close`); `loaded.positions` only means a table arrived. Derive never
 sets that flag, so there a position that closes meanwhile ends `unknown`. OKX lists
 a market stop with `conditionalOrderPrice: -1`; only a positive one is a limit.
 
@@ -787,9 +791,22 @@ so it cannot guarantee the user sees a re-run rejection. The worker router skips
 its own extra `exec-log` because the executor line already reached the stream.
 
 This outer-executor contract covers errors that propagate from awaited order
-calls. Commands which aggregate or log errors internally (global close and
-fire-and-forget nuke) keep their existing result semantics; the outer
-executor cannot recover metadata those command implementations have discarded.
+calls. Fire-and-forget nuke logs errors internally and keeps its existing result
+semantics; the outer executor cannot recover metadata it has discarded.
+A full `close` succeeds only when the position is proven gone (`order/confirmClosed.ts`,
+TEAL-1174): acceptance is not a close, and neither is a row missing from the store, which a
+resync also empties. One rule says what the current list is, `currentPositions` in
+`order/positionProof.ts`, for `close`, its confirmation and `be`. `confirmClosed` waits 5 s, up to
+10 s for a read still out (Bitget holds one for up to 5 s after a fill), then fails naming what is
+still open or could not be confirmed, always `unknown`: an accepted close never reads as having had
+no effect. Derive never sets `positionsComplete`, so its full closes end unconfirmed.
+Listed positions are sent before the read that looks for missing ones (a partial close of one symbol
+reads first), and what it shows is closed too. When nothing is open, `close` says "No open position
+on X" and exits 0, never "Positions closed", but only on that proof. Without it, it ends `unknown`.
+A close of several positions also fails when any leg was refused, `notSent` only when nothing
+was accepted or in doubt. This is the CLI on the user's own
+machine only: the typed `close` that runs in Rust (web terminal, hosted) does none of it yet (TEAL-1180).
+Every `prepareCliOrder` caller passes `cutNotice`, so a reduced order is always printed.
 Swarm returns `errorDetails` for all its orders (`order/swarmOutcome.ts`, TEAL-1082),
 the twin of `swarm::settle` in `sdk-rs/algos/exec/src/swarm.rs`: `notSent` only when
 every order is proven not sent, `unknown` when any may be live. An unknown swarm fails even when

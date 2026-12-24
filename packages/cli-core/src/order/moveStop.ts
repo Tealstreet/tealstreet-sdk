@@ -3,7 +3,7 @@ import type { CommandOutcome, SerializedCommandError } from '@tealstreet/safe-ce
 import type { Order, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 
 import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
-import { hasFreshPositionsRead } from './enforcedRisk/ledger';
+import { answered, provePositions } from './positionProof';
 import { hasOnlySizedMarketStops } from './wholeStop';
 import { attachedLegEntry } from '@tealstreet/script-api-core/src/order/attachedLegs';
 
@@ -24,13 +24,6 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 const sameSize = (a: number, b: number): boolean => Math.abs(a - b) <= Math.max(a, b) * 1e-9;
 export const named = (stops: readonly Order[]): string => stops.map((stop) => `${stop.price} (${stop.id})`).join(', ');
 
-/** Undefined when `request` has not answered by `deadline`: the engine lets a read take minutes. */
-const answered = <T>(request: Promise<T>, deadline: number): Promise<T | undefined> =>
-  new Promise((resolve, reject) => {
-    const timer = setTimeout(() => resolve(undefined), Math.max(0, deadline - performance.now()));
-    void request.then(resolve, reject).finally(() => clearTimeout(timer));
-  });
-
 /** The position's own live stops. One attached to an entry that is still open protects that entry's fill, so it stays. */
 export const positionStops = (exchange: ExchangeLike, symbol: string, side: Order['side']): Order[] => {
   const live = ordersOf(exchange).filter(isLive);
@@ -50,20 +43,12 @@ const positionOpen = (exchange: ExchangeLike, { symbol, side }: PlaceOrderOpts):
   );
 };
 
-/**
- * The position is flat in the exchange's current list. A stored row can drop out while the store reloads, so where the
- * exchange can be asked, only a read issued now counts; elsewhere the engine must have proved its list complete, as for nuke.
- */
+/** The position is flat in the exchange's current list, not only missing from the store. */
 const positionClosed = async (exchange: ExchangeLike, order: PlaceOrderOpts): Promise<boolean> => {
   if (positionOpen(exchange, order)) return false;
-  if (!hasFreshPositionsRead(exchange)) return exchange.store?.loaded?.positionsComplete === true;
-  try {
-    const read = await answered(exchange.readPositions!(), performance.now() + LISTED_WAIT_MS);
-    exchange.syncAccountState?.();
-    return read !== undefined && !read.skipped.includes(order.symbol) && !positionOpen(exchange, order);
-  } catch {
-    return false;
-  }
+  // Not before the send: the row was listed then, and only the flag of the list that lost it proves anything.
+  const leftOut = await provePositions(exchange)();
+  return leftOut !== undefined && !leftOut.includes(order.symbol) && !positionOpen(exchange, order);
 };
 
 const until = async (exchange: ExchangeLike, deadline: number, done: () => boolean): Promise<boolean> => {
@@ -89,7 +74,7 @@ const readOpenOrders = async (
   let token: string | undefined;
   while (token === undefined) {
     try {
-      token = await answered(exchange.requestOrdersRead([symbol]), deadline);
+      token = await answered(exchange.requestOrdersRead([symbol]), deadline - performance.now());
       if (token === undefined) return 'late';
     } catch (error) {
       if ((error as SerializedCommandError).kind === 'unsupported') return 'unsupported';
