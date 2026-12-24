@@ -118,6 +118,27 @@ test('the reusable entry point binds the master push SHA and exposes no certific
   assert.match(roster, /if \[ "\$\{\{ github\.event_name \}\}" != workflow_dispatch \]; then/, 'both automatic entry points check supersession');
 });
 
+// TEAL-1123: with GitHub's default queue a newer commit's run cancelled the staged commit's waiting release.
+test('every commit and trigger waits in one release queue that never cancels a waiting run', () => {
+  const block = workflow.match(/\nconcurrency:\n((?: {2}.*\n)+)/)?.[1];
+  assert.equal(block, '  group: rust-beta-wasm-release\n  queue: max\n  cancel-in-progress: false\n');
+  assert.equal(workflow.match(/^\s*concurrency:/gm).length, 1, 'the one group covers the superseded check through publish');
+});
+
+test('the release queue cannot be the group its caller already holds', () => {
+  const group = rustWorkflow.match(/\nconcurrency:\n {2}group: \$\{\{ (.*) \}\}\n/)?.[1];
+  assert.ok(group);
+  const resolve = (event, ref) => runInNewContext(group, {
+    github: { event_name: event, ref, sha: stagedSdk },
+    format: (template, ...args) => template.replace(/\{(\d)\}/g, (_, index) => args[index]),
+  });
+  assert.equal(resolve('push', 'refs/heads/master'), `rust-refs/heads/master-${stagedSdk}`);
+  for (const event of ['push', 'workflow_dispatch', 'pull_request'])
+    assert.notEqual(resolve(event, 'refs/heads/master').toLowerCase(), 'rust-beta-wasm-release', event);
+  const caller = rustWorkflow.slice(rustWorkflow.indexOf('\n  beta-wasm-release:\n'));
+  assert.doesNotMatch(caller, /\n {4}concurrency:/, 'a job-level group on the caller could hold the queue it waits for');
+});
+
 test('the early release is eligible only for successful uncancelled master pushes, independent of CPU status', () => {
   const release = rustWorkflow.slice(rustWorkflow.indexOf('\n  beta-wasm-release:\n'));
   const expression = release.match(/\n {4}if: >-\n([\s\S]*?)\n {4}permissions:/)?.[1].trim()

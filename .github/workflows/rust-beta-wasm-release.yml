@@ -33,8 +33,12 @@ permissions:
   contents: read
   actions: read
 
+# One release at a time for every commit, so nothing newer can publish between the
+# superseded check and the tag. `queue: max` keeps up to 100 waiting runs; the
+# default keeps one, so each new arrival cancelled another commit's release.
 concurrency:
   group: rust-beta-wasm-release
+  queue: max
   cancel-in-progress: false
 
 env:

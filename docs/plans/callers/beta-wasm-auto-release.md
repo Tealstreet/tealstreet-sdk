@@ -7,8 +7,8 @@ not delay it. The guard independently requires completed, successful coverage
 for that exact master SHA; the reusable entry point cannot skip certification.
 The source must match the master push and pass the existing ancestry check.
 
-The workflow-completion trigger remains a fallback. Both paths share release
-concurrency and skip already-published input fingerprints, so a second trigger
+The workflow-completion trigger remains a fallback. Both paths share one release
+queue (below) and skip already-published input fingerprints, so a second trigger
 for the same SHA succeeds without rebuilding or replacing its release. Automatic
 cuts also skip source superseded by a newer published release, except when the
 wrapper-owned `refs/heads/copybara/sdk-import-staged` in the SDK repo names that
@@ -58,3 +58,27 @@ published no release resumes on that tag only when it is lightweight and names
 exactly `sdk_sha`; the guard never moves, recreates or deletes a tag. This takes
 effect for commits that contain the change, because the release runs the guard
 from the `sdk_sha` checkout.
+
+## Release queue
+
+All commits and all three triggers (direct call, completion fallback, manual
+dispatch) share the concurrency group `rust-beta-wasm-release` with `queue: max`
+(TEAL-1123). GitHub runs one release at a time and keeps up to
+[100 more waiting](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency),
+in the order they started waiting. The default keeps only one waiting run and
+cancels it when another arrives, which dropped staged commits' releases whenever
+merges landed close together.
+
+- The group covers the whole release, roster to publish, so the superseded check
+  cannot go stale before the tag is created. Do not key the group on the commit:
+  that would let an older commit publish after a newer one, and start 25 family
+  builds per commit at once.
+- The group must stay different from the caller's in `rust.yml`
+  (`rust-<ref>-<sha>`): a called workflow waiting on its caller's group never starts.
+- A release that builds takes about 8 minutes; a superseded or already-published
+  one takes about 1. In a burst, a commit waits for those ahead of it. A roster
+  job that stays pending is waiting its turn: leave it, do not re-run it.
+- Re-running a Rust SDK run for a commit from before this change uses that commit's
+  old workflow file, which lacks `queue: max`, so it may still cancel a waiting release.
+  The cancelled commit's completion fallback, which always uses master's file,
+  queues its release again.
