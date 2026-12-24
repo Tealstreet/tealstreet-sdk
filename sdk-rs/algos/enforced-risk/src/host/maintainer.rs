@@ -3571,8 +3571,9 @@ impl SidePass {
             Stage::AwaitUnneededRead(after) => {
                 if matches!(result, SendResult::Done { .. }) {
                     ctx.maintainer.orders_proven(&k);
-                    ctx.maintainer.pass_again(&k);
                 }
+                // every check again, on whatever the read left
+                ctx.maintainer.pass_again(&k);
                 match after {
                     Some(after) => Ok(after),
                     None => return PassStep::Finished,
