@@ -152,6 +152,12 @@ export interface OemsOrderRef extends OemsOrderAddress {
   readonly price: number;
   readonly reduceOnly: boolean;
   /**
+   * True only on a stop that can only close though its row does not say reduce-only: one on the whole
+   * position, or the leg attached to a resting entry. Absent means a stop that is not reduce-only opens a
+   * position, so raising its size is held to the fat-finger limit (TEAL-1167).
+   */
+  readonly closesPosition?: boolean;
+  /**
    * True only on an option market (a call or a put). Optional so producers
    * that predate options stay valid; absent reads as not an option. The
    * resolver refuses every option order and leaves option positions out of
