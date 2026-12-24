@@ -20,6 +20,7 @@ use safe_cex_algos::{
 use safe_cex_chaser::ChaserBook;
 use safe_cex_engine::engine::{Command, CommandId, Fill};
 use safe_cex_engine::error::VenueError;
+use safe_cex_engine::model::OrderType;
 use safe_cex_engine::{Action, Notice};
 use serde_json::Value;
 use wasm_bindgen::prelude::*;
@@ -160,7 +161,12 @@ impl Port {
             .borrow_mut()
             .retain(|symbol| algo_store.markets.contains_key(symbol));
         drop(algo_store);
-        if change.orders || change.positions || change.tickers || !change.fills.is_empty() {
+        if change.orders
+            || change.orders_read
+            || change.positions
+            || change.tickers
+            || !change.fills.is_empty()
+        {
             self.subscribers
                 .borrow_mut()
                 .retain(|tx| tx.send(change.clone()).is_ok());
@@ -748,6 +754,34 @@ impl WasmEngine {
         algos.advance(now_ms, wall_ms);
         algos.stop_all(reason.unwrap_or_else(|| "Stopped by nuke".to_owned()));
         Ok(self.algos.run(&mut *self.inner, now_ms, wall_ms))
+    }
+
+    /// `[step, minimum, contracts]` for each of `slices` orders of `symbol` now, in order units, as a
+    /// TWAP start is gated on it (`OrderMinimum::required`); `contracts` is 1 where those units are
+    /// contracts, else 0; `undefined` for an unknown market. A
+    /// `frameFed` engine has no venue rows, so its minimum may be lower than the venue's.
+    #[wasm_bindgen(js_name = sliceMinimum)]
+    pub fn slice_minimum(
+        &self,
+        symbol: &str,
+        market_order: bool,
+        reduce_only: bool,
+        slices: u32,
+    ) -> Option<Vec<f64>> {
+        let store = self.inner.store()?;
+        let market = store.market(symbol)?;
+        let kind = if market_order {
+            OrderType::Market
+        } else {
+            OrderType::Limit
+        };
+        let minimum = self.inner.order_minimum(market, kind);
+        let price = store.ticker(symbol).map_or(0.0, |ticker| ticker.last);
+        Some(vec![
+            minimum.step,
+            minimum.required(market, price, reduce_only, slices),
+            f64::from(u8::from(minimum.contracts)),
+        ])
     }
 
     /// Algos are running or still shutting down.
