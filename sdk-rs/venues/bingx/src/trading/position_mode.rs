@@ -1,6 +1,7 @@
 //! The account's position mode, as writes may trust it (TEAL-1164): an unread or
 //! refused mode is unknown, never one-way, and is read before a side is chosen.
 use super::*;
+use safe_cex_engine::model::Market;
 use safe_cex_engine::request_context::plan::{CallTerms, RetryWindow};
 use safe_cex_engine::request_context::{Operation, Policy, RetryPolicy};
 
@@ -80,19 +81,24 @@ impl Trading {
     }
 
     /// Whether `command` picks a side or reduce-only flag from a mode nobody has read,
-    /// or one the order it moves contradicts.
+    /// one the order it moves contradicts, or a one-way mode that would refuse its market.
     pub(super) fn needs_mode(&self, cx: &Cx<'_, Pending>, command: &Command) -> bool {
         let known = self.mode_known && self.mode_change != Some(false);
+        let refuses =
+            |symbol: &str| !cx.store.hedged() && cx.store.market(symbol).is_some_and(hedge_only);
         match command {
-            Command::PlaceOrders { .. } | Command::SetLeverage { .. } => !known,
+            Command::PlaceOrders { orders, .. } => {
+                !known || orders.iter().any(|order| refuses(&order.symbol))
+            }
+            Command::SetLeverage { .. } => !known,
             Command::AmendOrder {
                 id, price: Some(_), ..
             } => {
                 !known
-                    || self
-                        .observed
-                        .get(id)
-                        .is_some_and(|seen| contradicts(&seen.position_side, cx.store.hedged()))
+                    || self.observed.get(id).is_some_and(|seen| {
+                        contradicts(&seen.position_side, cx.store.hedged())
+                            || refuses(&seen.order.symbol)
+                    })
             }
             _ => false,
         }
@@ -284,6 +290,12 @@ impl Job {
     pub(super) fn mode_refusal(&self) -> Option<VenueError> {
         self.leverage.as_ref()?.refusal.clone()
     }
+}
+
+/// BingX takes API orders on a non-crypto contract (`<NAME>USD-USDT`) only in hedge mode.
+pub(super) fn hedge_only(market: &Market) -> bool {
+    let contract = market.id.split('-').next().unwrap_or(&market.base);
+    contract.to_ascii_uppercase().ends_with("USD")
 }
 
 /// An open order names BOTH exactly on a one-way account.

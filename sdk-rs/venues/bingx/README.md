@@ -175,6 +175,11 @@ answer refuses the command `notSent`. A price move also reads it when its order'
 since a wrong side would lose a stop after its cancel. Cancels, size changes and margin
 type never wait.
 
+BingX takes API orders on a non-crypto contract (`<NAME>USD-USDT`) only in hedge mode, and
+the user may have just switched on BingX's site. An order, close or price move there with a
+saved one-way mode therefore reads the mode once and is refused only on that fresh answer.
+Leverage has no such local refusal: BingX's own refusal re-reads the mode, as below.
+
 A 109400 starting "In the Hedge mode," or "In the One-way mode," proves the stored mode
 wrong, so it is unknown until read again; in a frame-fed engine that outlasts source
 frames repeating it. The refused write set nothing. Leverage sent as `BOTH` then

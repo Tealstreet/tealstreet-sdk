@@ -2226,17 +2226,7 @@ impl Trading {
         if !amount.is_finite() {
             return Err("Normalized order quantity must be finite".into());
         }
-        let contract = market
-            .id
-            .split('-')
-            .next()
-            .unwrap_or(&market.base)
-            .to_ascii_uppercase();
-        if !cx.store.hedged()
-            && contract.ends_with("USD")
-            && !contract.ends_with("USDT")
-            && !contract.ends_with("USDC")
-        {
+        if !cx.store.hedged() && position_mode::hedge_only(market) {
             return Err(
                 "BingX OpenAPI requires Hedged position mode for non-crypto symbols".into(),
             );

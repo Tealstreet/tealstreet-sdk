@@ -18,7 +18,7 @@ const OK: &str = r#"{"code":0,"msg":"","data":{}}"#;
 const HEDGE_REFUSAL: &str = r#"{"code":109400,"msg":"In the Hedge mode, the 'side' field can only be set to LONG, SHORT or ALL","data":{}}"#;
 const ONE_WAY_ORDER_REFUSAL: &str = r#"{"code":109400,"msg":"In the One-way mode, the 'PositionSide' field can only be set to BOTH.","data":{}}"#;
 const HEDGE_ORDER_REFUSAL: &str = r#"{"code":109400,"msg":"In the Hedge mode, the 'PositionSide' field can only be set to LONG or SHORT.","data":{}}"#;
-const MARKETS: &str = r#"{"code":0,"data":[{"symbol":"BTC-USDT","asset":"BTC","currency":"USDT","status":1,"quantityPrecision":4,"pricePrecision":1,"tradeMinLimit":"0.0001","maxLongLeverage":125}]}"#;
+const MARKETS: &str = r#"{"code":0,"data":[{"symbol":"BTC-USDT","asset":"BTC","currency":"USDT","status":1,"quantityPrecision":4,"pricePrecision":1,"tradeMinLimit":"0.0001","maxLongLeverage":125},{"symbol":"GOLDUSD-USDT","asset":"GOLDUSD","currency":"USDT","status":1,"quantityPrecision":4,"pricePrecision":1,"tradeMinLimit":"0.0001","maxLongLeverage":125}]}"#;
 const HEDGED_LIMIT: &str = r#"{"code":0,"data":{"orders":[{"orderId":77,"symbol":"BTC-USDT","type":"LIMIT","side":"BUY","status":"NEW","origQty":"0.2","executedQty":"0","price":"59000","positionSide":"LONG","timeInForce":"GTC"}]}}"#;
 
 struct Rig {
@@ -63,7 +63,7 @@ impl Rig {
         rig.answer("/user/auth/userDataStream", r#"{"listenKey":"key"}"#);
         rig.answer(
             "/quote/ticker",
-            r#"{"code":0,"data":[{"symbol":"BTC-USDT","lastPrice":"60000","priceChangePercent":"1","volume":"12","quoteVolume":"720000"}]}"#,
+            r#"{"code":0,"data":[{"symbol":"BTC-USDT","lastPrice":"60000","priceChangePercent":"1","volume":"12","quoteVolume":"720000"},{"symbol":"GOLDUSD-USDT","lastPrice":"4000","priceChangePercent":"1","volume":"12","quoteVolume":"48000"}]}"#,
         );
         rig.answer(
             "/quote/premiumIndex",
@@ -179,6 +179,22 @@ impl Rig {
 
 const LIMIT: &str =
     r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.01,"price":59000}"#;
+
+/// BingX takes API orders on a non-crypto market only in hedge mode.
+const NON_CRYPTO: [(&str, &str); 3] = [
+    (
+        r#"{"symbol":"GOLDUSDUSDT","type":"limit","side":"buy","amount":0.1,"price":3900}"#,
+        "LONG",
+    ),
+    (
+        r#"{"symbol":"GOLDUSDUSDT","type":"market","side":"sell","amount":0.1,"reduceOnly":true}"#,
+        "LONG",
+    ),
+    (
+        r#"{"symbol":"GOLDUSDUSDT","type":"market","side":"buy","amount":0.1,"close":true}"#,
+        "SHORT",
+    ),
+];
 
 /// A source snapshot that knows the mode as `hedged`.
 fn source_frame(hedged: bool) -> Vec<u8> {
@@ -444,6 +460,97 @@ fn a_moved_order_whose_side_contradicts_the_stored_mode_reads_it_first() {
             assert_eq!(rig.failure().outcome, Some(Outcome::NotSent));
         }
     }
+}
+
+/// Engines whose saved mode is one-way: the page's own account, then frame-fed.
+fn saved_one_way() -> [Rig; 2] {
+    let mut fed = Rig::build(true);
+    fed.engine
+        .apply_frame(fed.now, &source_frame(false), true)
+        .unwrap();
+    fed.collect();
+    [Rig::account(Some(ONE_WAY)), fed]
+}
+
+#[test]
+fn a_non_crypto_order_goes_through_when_the_saved_one_way_mode_is_really_hedge() {
+    for (order, side) in NON_CRYPTO {
+        for mut rig in saved_one_way() {
+            rig.place(1, order);
+            assert_eq!((rig.count(PLACE), rig.count(MODE)), (0, 1), "{order}");
+            rig.answer(MODE, HEDGED);
+            let sent = rig.write(PLACE, r#"{"code":0,"data":{"orderId":1}}"#);
+            assert_eq!(sent["positionSide"], side, "{sent}");
+            assert_eq!(rig.count(MODE), 0, "one read");
+            assert!(rig.done[0].is_ok(), "{:?}", rig.done);
+        }
+    }
+}
+
+#[test]
+fn a_non_crypto_order_on_a_really_one_way_account_is_refused_after_one_read() {
+    for (order, _) in NON_CRYPTO {
+        for mut rig in saved_one_way() {
+            rig.place(1, order);
+            assert_eq!(rig.count(MODE), 1, "{order}");
+            rig.answer(MODE, ONE_WAY);
+            assert_eq!((rig.count(PLACE), rig.count(MODE)), (0, 0), "{order}");
+            assert_eq!(rig.done.len(), 1);
+            let error = rig.failure();
+            assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+            assert!(error.message.contains("non-crypto"), "{error:?}");
+        }
+    }
+}
+
+#[test]
+fn a_non_crypto_order_is_refused_as_not_sent_when_the_mode_read_fails() {
+    for (order, _) in NON_CRYPTO {
+        for body in [r#"{"code":100410,"msg":"rate limited","data":{}}"#, ""] {
+            for mut rig in saved_one_way() {
+                rig.place(1, order);
+                if body.is_empty() {
+                    rig.lose(MODE);
+                } else {
+                    rig.answer(MODE, body);
+                }
+                assert_eq!((rig.count(PLACE), rig.count(MODE)), (0, 0), "{order}");
+                assert_eq!(rig.done.len(), 1);
+                let error = rig.failure();
+                assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+                assert!(error.message.contains("couldn’t be read"), "{error:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn non_crypto_leverage_goes_through_when_the_saved_one_way_mode_is_really_hedge() {
+    for mut rig in saved_one_way() {
+        rig.command(Command::SetLeverage {
+            command: 1,
+            symbol: "GOLDUSDUSDT".into(),
+            leverage: 20.,
+            side: None,
+        });
+        assert_eq!(rig.write(LEVERAGE, HEDGE_REFUSAL)["side"], "BOTH");
+        assert_eq!(rig.count(MODE), 1);
+        rig.answer(MODE, HEDGED);
+        assert_eq!(rig.write(LEVERAGE, OK)["side"], "LONG");
+        assert_eq!(rig.write(LEVERAGE, OK)["side"], "SHORT");
+        assert_eq!(rig.count(MODE), 0);
+        assert!(rig.done[0].is_ok(), "{:?}", rig.done);
+    }
+}
+
+#[test]
+fn only_a_saved_one_way_mode_on_a_non_crypto_market_is_read_again() {
+    let mut rig = Rig::account(Some(ONE_WAY));
+    rig.place(1, LIMIT);
+    assert_eq!((rig.count(PLACE), rig.count(MODE)), (1, 0));
+    let mut rig = Rig::account(Some(HEDGED));
+    rig.place(1, NON_CRYPTO[0].0);
+    assert_eq!((rig.count(PLACE), rig.count(MODE)), (1, 0));
 }
 
 #[test]
