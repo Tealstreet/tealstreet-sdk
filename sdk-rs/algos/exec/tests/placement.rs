@@ -273,6 +273,12 @@ fn a_full_market_close_is_not_cut_by_resting_orders_where_measured() {
             "{venue} {mode} {command}"
         );
     }
+    // Half a step of float noise in the position is still a full close.
+    p.store["venue"] = json!("bitunix");
+    p.store["positions"] = json!([{"symbol":"BTCUSDT","side":"long","contracts":0.0103,"positionMode":"hedged"}]);
+    p.calls.clear();
+    Exec::default().handle(&request("close"), &mut p);
+    assert_eq!(p.calls[0].2[0]["amount"], 0.01);
 }
 #[test]
 fn classified_noncrypto_refuses_and_innovation_remains_crypto() {

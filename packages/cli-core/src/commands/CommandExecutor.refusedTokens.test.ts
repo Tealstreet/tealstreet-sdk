@@ -3,6 +3,7 @@ import { executeCommand } from './CommandExecutor';
 import { MemoryPreprocessStore } from '../preprocess';
 import { fillCloses } from '../order/fillingExchange.fixtures';
 import type { CLIPlatformAdapter, ExchangeLike } from '../types';
+import type { PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 
 function exchange() {
   const called = (value: unknown) => vi.fn().mockResolvedValue(value);
@@ -88,7 +89,14 @@ function exchange() {
     setLeverage: called(undefined),
     changeMarginType: called(undefined),
   };
-  return fillCloses(mock, ['id']);
+  const exchange = fillCloses(mock, ['id']);
+  // Lists what it accepts: `be` succeeds only once its order is listed.
+  const place = exchange.placeOrder;
+  exchange.placeOrder = vi.fn(async (order: PlaceOrderOpts) => {
+    exchange.store.orders = [...exchange.store.orders, { ...order, id: 'listed', status: 'open' }] as never;
+    return place(order);
+  });
+  return exchange;
 }
 const WRITES = [
   'placeOrder',

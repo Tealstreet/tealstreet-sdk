@@ -657,7 +657,7 @@ describe('order symbol slots beat side words', () => {
   it.each(['BUY', 'buy', 'BUYUSDT', 'buyusdt', 'SELL', 'sell', 'SELLCOIN', 'sellcoin'])(
     'stops the trailing %s market instead of the focused short',
     async (alias) => {
-      const { run, exchange, placedOrders } = fixture(true);
+      const { run, exchange, placedOrders, write } = fixture(true);
       const symbol = alias.toUpperCase().endsWith('USDT') ? alias.toUpperCase() : alias.toUpperCase() + 'USDT';
       exchange.store.positions = [position('BTCUSDT', PositionSide.Short), position(symbol)];
       const result = await run(`stop at 75700 ${alias}`);
@@ -678,7 +678,7 @@ describe('order symbol slots beat side words', () => {
   it.each(['long', 'LONG', 'short', 'SHORT'])(
     'closes the trailing %s market instead of the focused position',
     async (alias) => {
-      const { run, exchange, placedOrders } = fixture(true);
+      const { run, exchange, placedOrders, write } = fixture(true);
       const symbol = alias.toUpperCase() + 'USDT';
       exchange.store.positions = [position(), position(symbol)];
       expect((await run(`close 50% ${alias}`)).success).toBe(true);
@@ -700,9 +700,15 @@ describe('order symbol slots beat side words', () => {
     'close 50% SYMBOL',
   ])('keeps the trailing side-word alias in %s', async (template) => {
     for (const alias of ['BUY', 'buy', 'SELL', 'sell', 'SELLCOIN', 'sellcoin']) {
-      const { run, exchange, placedOrders } = fixture(true);
+      const { run, exchange, placedOrders, write } = fixture(true);
       const symbol = alias.toUpperCase() + 'USDT';
       exchange.store.positions.push(position(symbol));
+      // `be` succeeds only once the exchange lists its order.
+      const listed: Order[] = exchange.store.orders;
+      write.mockImplementation(async (order) => {
+        listed.push({ ...openOrder(), ...(order as Partial<Order>), id: 'listed' });
+        return ['listed'];
+      });
       expect((await run(template.replace('SYMBOL', template.startsWith('scale ') ? symbol : alias))).success).toBe(
         true,
       );

@@ -4149,6 +4149,7 @@ dependencies = [
  "safe-cex-symbols",
  "safe-cex-venue-backpack",
  "safe-cex-venue-coinbase",
+ "safe-cex-venue-phemex",
  "safe-cex-venues",
  "sentry",
  "serde",

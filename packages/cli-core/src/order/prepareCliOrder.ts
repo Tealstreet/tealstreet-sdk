@@ -37,7 +37,7 @@ export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts
   opts: T,
   // Shown to the user: a cut order must never read as the whole one.
   notice: (cut: string) => void,
-  // Orders this one replaces: cancelled first, so they reserve no position size.
+  // Orders this one replaces, so they reserve no position size. `be` keeps them open until this one is listed.
   replacing: readonly Order[] = [],
 ): PlaceOrderOpts => {
   const market = exchange.store?.markets?.find((m) => m.symbol === opts.symbol);
