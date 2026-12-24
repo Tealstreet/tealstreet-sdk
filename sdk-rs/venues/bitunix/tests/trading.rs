@@ -773,7 +773,8 @@ fn native_amend_preserves_order_identity_and_attached_siblings() {
 }
 #[test]
 fn standalone_tpsl_amend_uses_raw_id_and_preserves_sibling() {
-    let (mut e, _) = startup();
+    let (mut e, socket) = startup();
+    event(&mut e, socket, TPSL_SIZED);
     e.handle(
         1.0,
         Event::Command(Command::AmendOrder {
