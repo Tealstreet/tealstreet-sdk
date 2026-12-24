@@ -3,7 +3,7 @@ import type { CommandOutcome, SerializedCommandError } from '@tealstreet/safe-ce
 import type { Order, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 
 import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
-import { hasFreshPositionsRead } from './enforcedRisk/ledger';
+import { provePositions } from './positionProof';
 import { hasOnlySizedMarketStops } from './wholeStop';
 import { attachedLegEntry } from '@tealstreet/script-api-core/src/order/attachedLegs';
 
@@ -42,20 +42,11 @@ const positionOpen = (exchange: ExchangeLike, { symbol, side }: PlaceOrderOpts):
   );
 };
 
-/**
- * The position is flat in the exchange's current list. A stored row can drop out while the store reloads, so where the
- * exchange can be asked, only a read issued now counts; elsewhere the engine must have proved its list complete, as for nuke.
- */
+/** The position is flat in the exchange's current list, not only missing from the store. */
 const positionClosed = async (exchange: ExchangeLike, order: PlaceOrderOpts): Promise<boolean> => {
   if (positionOpen(exchange, order)) return false;
-  if (!hasFreshPositionsRead(exchange)) return exchange.store?.loaded?.positionsComplete === true;
-  try {
-    const { skipped } = await exchange.readPositions!();
-    exchange.syncAccountState?.();
-    return !skipped.includes(order.symbol) && !positionOpen(exchange, order);
-  } catch {
-    return false;
-  }
+  const leftOut = await provePositions(exchange)();
+  return leftOut !== undefined && !leftOut.includes(order.symbol) && !positionOpen(exchange, order);
 };
 
 const until = async (exchange: ExchangeLike, deadline: number, done: () => boolean): Promise<boolean> => {

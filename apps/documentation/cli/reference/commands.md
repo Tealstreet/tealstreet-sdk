@@ -236,9 +236,13 @@ size.
 "No open positions" for the global variants. With several symbols, it closes the ones
 that are open and names the rest.
 
-**If the exchange's position list isn't complete, a position it leaves out may still be
-open.** `close` closes what is listed, then says so and exits 1, the global variants too.
-On Derive the list never counts as complete, so a full close there always ends this way.
+**If a position might be missing from the list, `close` checks before it calls anything
+closed.** That is when the one you name isn't listed, when only one side is listed in hedge
+mode, and always for the global variants. It closes what is listed first (a partial close checks
+first), asks the exchange again where it can, and closes what that shows too. If the list
+can't be confirmed, `close` says a position may still be open and exits 1, even when it closed
+others. On Derive the list never counts as complete, so every full close there, and any close with
+nothing listed, ends this way.
 
 Plain `close` closes both legs in hedge mode.
 

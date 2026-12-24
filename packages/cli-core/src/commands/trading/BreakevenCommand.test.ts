@@ -499,7 +499,7 @@ describe('BreakevenCommand', () => {
           ex.readPositions = vi.fn(async () => {
             if (read === 'fails') throw new Error('offline');
             if (read === 'open') ex.store!.positions = held;
-            return { skipped: read === 'skipped' ? ['BTCUSDT'] : [] };
+            return { skipped: read === 'skipped' ? ['BTCUSDT'] : [], open: [] };
           });
         }
         const { value, error, success } = await run(ex);

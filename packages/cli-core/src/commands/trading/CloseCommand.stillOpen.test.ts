@@ -60,6 +60,7 @@ const fixture = ({
     loaded,
   };
   let open = positions;
+  let reread = false;
   const placeOrder = vi.fn(async (order: PlaceOrderOpts) => {
     if (refuse[order.symbol]) throw refuse[order.symbol];
     if (resync) Object.assign(store, { positions: [], loaded: { positions: true, positionsComplete: false } });
@@ -67,11 +68,17 @@ const fixture = ({
       open = open
         .map((p) => (p.symbol === order.symbol ? { ...p, contracts: p.contracts - fill(order.amount) } : p))
         .filter((p) => p.contracts > 0);
-      if (!resync && !lag) store.positions = open;
+      if ((!resync || reread) && !lag) store.positions = open;
     }, 50);
     return [`${order.symbol}-id`];
   });
-  const readPositions = vi.fn(async () => read?.(open));
+  // As the engine: what a read left open is in the store when it resolves.
+  const readPositions = vi.fn(async () => {
+    const answer = (await read?.(open)) as { open?: typeof open } | undefined;
+    if (answer?.open) store.positions = answer.open;
+    reread = true;
+    return answer;
+  });
   const exchange = {
     name: 'bitget',
     bitgetAccountMode: mode,
@@ -189,7 +196,7 @@ describe('close claims success only when the position is gone', () => {
     expect((await open.run('close')).result.error).toContain('partly closed: 40 of 100 is still open');
     const gone = fixture({ resync: true, read: answer });
     expect((await gone.run('close')).result.success).toBe(true);
-    // One read before the fill, one after: a read that still shows it open is asked again.
+    // One read before the fill, for a hedge leg that may be missing, and one after it.
     expect(gone.readPositions).toHaveBeenCalledTimes(2);
   });
 
@@ -244,7 +251,6 @@ describe('close claims success only when the position is gone', () => {
   // A loaded table is not a complete one: a position missing from it may still be open.
   describe('on a list that is loaded but not proven complete', () => {
     const loaded = { positions: true, positionsComplete: false };
-    const ada = long('ADAUSDT');
 
     it.each([
       ['close', 'No open position on XLMUSDT'],
@@ -263,17 +269,11 @@ describe('close claims success only when the position is gone', () => {
       }
     });
 
-    it('does not say nothing is open when the read shows it', async () => {
-      const { run } = fixture({ positions: [], loaded, read: () => ({ skipped: [], open: [long('XLMUSDT')] }) });
-      expect((await run('close')).result.success).toBe(false);
-      expect((await run('close all')).result.success).toBe(false);
-    });
-
     it.each([
-      ['close', 'Another position on XLMUSDT may still be open'],
-      ['close all', 'Other positions may still be open'],
-      ['close longs', 'Other long positions may still be open'],
-      ['close all 50%', 'Other positions may still be open'],
+      ['close', 'Only one side is listed on XLMUSDT'],
+      ['close all', 'another position may still be open'],
+      ['close longs', 'another long position may still be open'],
+      ['close all 50%', 'another position may still be open'],
     ])('%s closes what is listed, then says others may be open', async (command, others) => {
       const { run, placeOrder } = fixture({ loaded });
       const { result } = await run(command);
@@ -288,19 +288,35 @@ describe('close claims success only when the position is gone', () => {
     it('a fresh read settles whether others are open', async () => {
       const alone = fixture({ loaded, read: answer });
       expect((await alone.run('close all')).result.success).toBe(true);
-      const { run, placeOrder } = fixture({
-        loaded,
-        read: (open) => ({ skipped: [], open: [...open, ada] }),
-      });
+      const missing = { loaded, read: (open: unknown[]) => ({ skipped: ['ADAUSDT'], open }) };
+      const { run, placeOrder } = fixture(missing);
       const { result, printed } = await run('close all');
       expect(placeOrder).toHaveBeenCalledOnce();
       expect(printed).toContain('Closed 1 open position(s)');
-      expect(result).toMatchObject({ success: false, error: expect.stringContaining('Other positions') });
-      expect(
-        (await fixture({ loaded, read: (open) => ({ skipped: [], open: [...open, ada] }) }).run('close')).result
-          .success,
-      ).toBe(true);
+      expect(result).toMatchObject({ success: false, error: expect.stringContaining('another position') });
+      expect((await fixture(missing).run('close')).result.success).toBe(true);
     });
+
+    it('names a failed close and the unproven list in one unknown result', async () => {
+      const { result, printed } = await fixture({ loaded, fill: () => 60 }).run('close all');
+      expect(printed).not.toContain('Closed 1');
+      expect(result).toMatchObject({ success: false, errorDetails: { outcome: 'unknown', partialOrderCount: 1 } });
+      expect(result.error).toContain('another position may still be open');
+      expect(result.error).toContain('40');
+      expect(result.error?.match(/Check your positions/g)).toHaveLength(1);
+    });
+  });
+
+  it('names the positions it did not try after a refused one', async () => {
+    const both = [long('XLMUSDT'), { ...long('ADAUSDT'), side: PositionSide.Short }, long('ADAUSDT')];
+    const { run, placeOrder } = fixture({
+      positions: both,
+      refuse: { ADAUSDT: Object.assign(new Error('refused'), { outcome: 'rejected' }) },
+    });
+    const { result, printed } = await run('close XLMUSDT,ADAUSDT');
+    expect(placeOrder).toHaveBeenCalledTimes(2);
+    expect(printed).toContain('ADAUSDT: not sent');
+    expect(result.error).toContain('2 position(s) not closed.');
   });
 
   it('says so when the position grew instead', async () => {

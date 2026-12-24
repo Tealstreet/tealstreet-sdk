@@ -651,7 +651,8 @@ stops go only after `requestOrdersRead` + `hasOrdersReadCover`: a read sent afte
 order replaces the rows. Engines without `refreshes_orders` can't prove that, so the old
 stops stay. The new order is found by its returned id, else as a new row of the same
 shape. "Position closed" needs a fresh `readPositions` where the venue has one, else
-`loaded.positionsComplete`; `loaded.positions` only means a table arrived. Derive never
+`loaded.positionsComplete` (`order/positionProof.ts`, shared with `close`); `loaded.positions`
+only means a table arrived. Derive never
 sets that flag, so there a position that closes meanwhile ends `unknown`. OKX lists
 a market stop with `conditionalOrderPrice: -1`; only a positive one is a limit.
 
@@ -790,15 +791,14 @@ calls. Fire-and-forget nuke logs errors internally and keeps its existing result
 semantics; the outer executor cannot recover metadata it has discarded.
 A full `close` succeeds only when the position is proven gone (`order/confirmClosed.ts`,
 TEAL-1174): acceptance is not a close, and neither is a row missing from the store, which a
-resync also empties. The proof is nuke's: `readPositions` where the venue has it, else the
-store with `loaded.positionsComplete`, synchronized before each look, where a row held when the
-close was sent has since left. It waits 5 s, up to 10 s for a
-read still out (Bitget holds one for up to 5 s after a fill), then fails naming what is still
-open or could not be confirmed, always `unknown`: an accepted close never reads as having had
+resync also empties. One rule says what the current list is, `currentPositions` in
+`order/positionProof.ts`, for `close`, its confirmation and `be`. `confirmClosed` waits 5 s, up to
+10 s for a read still out (Bitget holds one for up to 5 s after a fill), then fails naming what is
+still open or could not be confirmed, always `unknown`: an accepted close never reads as having had
 no effect. Derive never sets `positionsComplete`, so its full closes end unconfirmed.
-When nothing is open, `close` says "No open position on X" and exits 0, never "Positions closed", but only on
-proof (`noneOpen`: `positionsComplete`, else a fresh read). On a list never proven complete it closes what is
-listed, then ends `unknown`, since others may still be open. `loaded.positions` proves nothing.
+Listed positions are sent before the read that looks for missing ones (a partial close of one symbol
+reads first), and what it shows is closed too. When nothing is open, `close` says "No open position
+on X" and exits 0, never "Positions closed", but only on that proof. Without it, it ends `unknown`.
 A close of several positions also fails when any leg was refused, `notSent` only when nothing
 was accepted or in doubt. This is the CLI on the user's own
 machine only: the typed `close` that runs in Rust (web terminal, hosted) does none of it yet (TEAL-1180).

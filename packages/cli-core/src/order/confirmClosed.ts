@@ -1,12 +1,12 @@
 import type { Position, PositionSide } from '@tealstreet/safe-cex/src/types';
-import type { ExchangeLike } from '../types';
+import type { ExchangeLike, PositionList } from '../types';
 
 import {
   deserializeCommandError,
   serializeCommandError,
   type SerializedCommandError,
 } from '@tealstreet/safe-cex/src/commandOutcome';
-import { hasFreshPositionsRead, type ReadableExchange } from './enforcedRisk/ledger';
+import { currentPositions, positionsComplete, READ_LIMIT_MS } from './positionProof';
 import { callOutcome } from './swarmOutcome';
 import { formatAmount } from '@tealstreet/script-api-core/src/order/downSizeReduceOrder';
 
@@ -22,8 +22,6 @@ export interface SentClose {
 const CONFIRM_TIMEOUT_MS = 5_000;
 const POLL_INTERVAL_MS = 100;
 const READ_INTERVAL_MS = 500;
-/** When a fresh read still out is given up: Bitget holds one for up to 5 s after a fill. */
-const READ_LIMIT_MS = 10_000;
 
 export const sentClose = (position: Position, orderIds: readonly string[] | undefined): SentClose => ({
   symbol: position.symbol,
@@ -32,12 +30,26 @@ export const sentClose = (position: Position, orderIds: readonly string[] | unde
   orderIds: orderIds ?? [],
 });
 
-type Row = Pick<Position, 'symbol' | 'side' | 'contracts'>;
-
-const sizeOf = (rows: readonly Row[], { symbol, side }: SentClose): number =>
+const sizeOf = (rows: PositionList['open'], { symbol, side }: SentClose): number =>
   rows
     .filter((row) => row.symbol === symbol && row.side === side)
     .reduce((sum, row) => sum + Math.abs(row.contracts), 0);
+
+/** One leg can be two rows, such as cross and isolated: they close as one. */
+const byLeg = (sent: readonly SentClose[]): SentClose[] => {
+  const legs = new Map<string, SentClose>();
+  for (const close of sent) {
+    const key = `${close.symbol}:${close.side}`;
+    const other = legs.get(key);
+    legs.set(
+      key,
+      other
+        ? { ...other, before: other.before + close.before, orderIds: [...other.orderIds, ...close.orderIds] }
+        : close,
+    );
+  }
+  return [...legs.values()];
+};
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -50,62 +62,9 @@ const syncStore = (exchange: Pick<ExchangeLike, 'syncAccountState'>) => {
   }
 };
 
-/**
- * A complete current position list, or undefined: a resync empties the store without anything closing. As nuke's
- * `closeUntilFlat`, that is a read issued now, or the engine's own proof where the venue has no such read.
- */
-const currentPositions = async (
-  exchange: ReadableExchange,
-  waitMs: number,
-): Promise<{ open: readonly Row[]; skipped: readonly string[] } | undefined> => {
-  if (!hasFreshPositionsRead(exchange)) {
-    const { loaded, positions } = exchange.store ?? {};
-    return loaded?.positionsComplete === true && positions ? { open: positions, skipped: [] } : undefined;
-  }
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const read = (await Promise.race([
-      exchange.readPositions?.(),
-      new Promise<undefined>((resolve) => {
-        timer = setTimeout(() => resolve(undefined), waitMs);
-      }),
-    ])) as { open?: unknown; skipped?: unknown } | undefined;
-    return Array.isArray(read?.open) && Array.isArray(read.skipped)
-      ? { open: read.open as Row[], skipped: read.skipped as string[] }
-      : undefined;
-  } catch {
-    return undefined; // A failed read proves nothing: the caller asks again, then says it could not confirm.
-  } finally {
-    clearTimeout(timer);
-  }
-};
-
-/**
- * Proof that nothing in scope is open: the engine's complete list, else a read issued now. The store alone never
- * counts, since a row can drop out of a loaded list for a moment. `inScope` gets no side for a symbol a read skipped.
- */
-export const noneOpen = async (
-  exchange: ExchangeLike,
-  inScope: (symbol: string, side?: PositionSide) => boolean,
-): Promise<boolean> => {
-  syncStore(exchange);
-  const { loaded, positions = [] } = exchange.store ?? {};
-  const current =
-    loaded?.positionsComplete === true
-      ? { open: positions, skipped: [] }
-      : await currentPositions(exchange, READ_LIMIT_MS);
-  return (
-    current !== undefined &&
-    !current.skipped.some((symbol) => inScope(symbol)) &&
-    !current.open.some((row) => row.contracts !== 0 && inScope(row.symbol, row.side))
-  );
-};
-
 /** Acceptance is not a close: waits for proof that each position is gone, and returns the rest as one error. */
-export const confirmClosed = async (
-  exchange: ExchangeLike,
-  closes: readonly SentClose[],
-): Promise<Error | undefined> => {
+export const confirmClosed = async (exchange: ExchangeLike, sent: readonly SentClose[]): Promise<Error | undefined> => {
+  const closes = byLeg(sent);
   const started = Date.now();
   const stored = (close: SentClose) => sizeOf(exchange.store?.positions ?? [], close);
   const proven = new Map<SentClose, number>();
@@ -116,7 +75,11 @@ export const confirmClosed = async (
     // Until the store shows them gone, a read could only repeat that they are open.
     const looksClosed = left.every((close) => stored(close) === 0);
     if (looksClosed || last) {
-      const current = await currentPositions(exchange, started + READ_LIMIT_MS - Date.now());
+      const current = await currentPositions(
+        exchange,
+        positionsComplete(exchange),
+        started + READ_LIMIT_MS - Date.now(),
+      );
       for (const close of left)
         if (current && !current.skipped.includes(close.symbol)) proven.set(close, sizeOf(current.open, close));
         else proven.delete(close);
@@ -149,7 +112,7 @@ export const confirmClosed = async (
     // Every close here was accepted, so none may read as having had no effect.
     outcome: 'unknown',
     partialOrderIds: closes.flatMap(({ orderIds }) => [...orderIds]),
-    partialOrderCount: closes.length,
+    partialOrderCount: sent.length,
   });
 };
 
