@@ -20,9 +20,9 @@ use crate::settings::AccountPolicy;
 use crate::types::{
     AutoStopAt, AutoStopBlock, AutoStopBlockKind, AutoStopNone, AutoStopNoneReason,
     AutoStopOpening, AutoStopOpeningAt, AutoStopOpeningOptions, AutoStopOptions, AutoStopOrRefused,
-    AutoStopRefused, Book, BracketEntry, Candidate, Decision, EntryHook, GateMode, Leg, Order,
-    OrderExtra, OrderHook, OrderSide, OrderStatus, OrderStopScope, OrderType, OwnsEntryBracket,
-    OwnsStop, PositionSide, Refusal, ReservationRef, WorkingEntry,
+    AutoStopRefused, Book, BracketEntry, Candidate, Decision, EntryHook, GateMode, HostFn, Leg,
+    Order, OrderExtra, OrderHook, OrderSide, OrderStatus, OrderStopScope, OrderType,
+    OwnsEntryBracket, OwnsStop, PositionSide, Refusal, ReservationRef, WorkingEntry,
 };
 
 /// The order id `autoStopPrice` gives the whole-position stop it walks when the side has none yet.
@@ -132,6 +132,19 @@ pub fn auto_stop_price(
     side: PositionSide,
     options: &AutoStopOptions,
 ) -> AutoStopOrRefused {
+    let stop_order_id = options.stop_order_id.as_deref();
+    if let Some((book, owns_stop)) =
+        owned_stop_limits_as_market(book, side, stop_order_id, options.owns_stop.as_ref())
+    {
+        let options = AutoStopOptions {
+            owns_stop,
+            ..options.clone()
+        };
+        return match auto_stop_price(&book, side, &options) {
+            AutoStopOrRefused::Price(_) => blocked_none(AutoStopNoneReason::StopLimit, None),
+            answer => answer,
+        };
+    }
     with_no_fit_reason(
         book,
         side,
@@ -340,20 +353,6 @@ pub(crate) fn search_auto_stop(
         return SearchedAutoStop::none(Reason::Unknown);
     }
     let stop_order_id = options.stop_order_id.as_deref();
-    let owned = auto_stop_owns(book, side, stop_order_id, options.owns_stop.as_ref());
-    // The walk prices the owned stops as one market stop, while a host move changes only a trigger:
-    // a stop-limit keeps its limit (review of #4207). Unknown until the host replaces it.
-    if book.orders.iter().any(|order| {
-        owned(order)
-            && valid_price(
-                order
-                    .extra
-                    .as_ref()
-                    .and_then(|extra| extra.conditional_order_price),
-            )
-    }) {
-        return SearchedAutoStop::none(Reason::Unknown);
-    }
     let open = position.native_size > 0.0;
     // An opening is priced by the gate's own decision on `autoStopBook` (TEAL-621); with no order,
     // the walk prices the world the maintainer keeps: one whole stop at the price, every bracket there.
@@ -654,6 +653,58 @@ pub(crate) fn auto_stop_owns<'a>(
     })
 }
 
+/// TS: ownedStopLimitsAsMarket. The book once auto stop loss's own stop-limits are market stops at
+/// their triggers, with `owns_stop` asked about the rows they replaced; `None` where the side holds none.
+fn owned_stop_limits_as_market(
+    book: &Book,
+    side: PositionSide,
+    stop_order_id: Option<&str>,
+    owns_stop: Option<&OwnsStop>,
+) -> Option<(Book, Option<OwnsStop>)> {
+    let owned = auto_stop_owns(book, side, stop_order_id, owns_stop);
+    let mut originals: Vec<(Rc<Order>, Rc<Order>)> = Vec::new();
+    let orders = book
+        .orders
+        .iter()
+        .map(|order| {
+            let extra = order
+                .extra
+                .as_ref()
+                .filter(|extra| valid_price(extra.conditional_order_price) && owned(order));
+            let Some(extra) = extra else {
+                return order.clone();
+            };
+            let market = Rc::new(Order {
+                extra: Some(OrderExtra {
+                    conditional_order_price: None,
+                    ..extra.clone()
+                }),
+                ..Order::clone(order)
+            });
+            originals.push((market.clone(), order.clone()));
+            market
+        })
+        .collect();
+    if originals.is_empty() {
+        return None;
+    }
+    let owns_stop = owns_stop.map(|owns| {
+        let owns = owns.0.clone();
+        let originals = originals.clone();
+        HostFn(Rc::new(move |order: &Order| {
+            let original = originals
+                .iter()
+                .find(|(market, _)| std::ptr::eq(Rc::as_ptr(market), order));
+            owns(original.map_or(order, |(_, original)| original))
+        }) as Rc<dyn Fn(&Order) -> bool>)
+    });
+    let book = Book {
+        orders,
+        ..hooks_by_row(book, &original_of(originals))
+    };
+    Some((book, owns_stop))
+}
+
 /// TS: autoStopHeld.
 pub(crate) fn auto_stop_held(
     book: &Book,
@@ -846,6 +897,34 @@ fn remapped<T: 'static>(
     })
 }
 
+fn original_of(originals: Vec<(Rc<Order>, Rc<Order>)>) -> OriginalOf {
+    Rc::new(move |order: &Rc<Order>| {
+        originals
+            .iter()
+            .find(|(moved, _)| Rc::ptr_eq(moved, order))
+            .map_or_else(|| order.clone(), |(_, original)| original.clone())
+    })
+}
+
+/// TS: hooksByRow. The book with its row hooks asked, for a copied row, about the row it replaced.
+fn hooks_by_row(book: &Book, original: &OriginalOf) -> Book {
+    let native_remaining = {
+        let inner = book.native_remaining.clone();
+        let original = original.clone();
+        Rc::new(move |order: &Rc<Order>| inner(&original(order))) as OrderHook<f64>
+    };
+    Book {
+        native_remaining,
+        bracket_stop_of: remapped(&book.bracket_stop_of, original),
+        known_stops_of: remapped(&book.known_stops_of, original),
+        bracket_unread_of: remapped(&book.bracket_unread_of, original),
+        worst_fill_of: remapped(&book.worst_fill_of, original),
+        entry_stop_replacement_of: remapped(&book.entry_stop_replacement_of, original),
+        leg_of: remapped(&book.leg_of, original),
+        ..book.clone()
+    }
+}
+
 /// TS: autoStopTightened.
 pub(crate) fn auto_stop_tightened(
     book: &Book,
@@ -907,21 +986,11 @@ pub(crate) fn auto_stop_tightened(
     if originals.is_empty() {
         return book.clone();
     }
-    let original: OriginalOf = Rc::new(move |order: &Rc<Order>| {
-        originals
-            .iter()
-            .find(|(moved, _)| Rc::ptr_eq(moved, order))
-            .map_or_else(|| order.clone(), |(_, original)| original.clone())
-    });
+    let original = original_of(originals);
     let moved_entries = Rc::new(moved_entries);
     let is_moved_entry = {
         let moved_entries = moved_entries.clone();
         move |order: &Rc<Order>| moved_entries.iter().any(|moved| Rc::ptr_eq(moved, order))
-    };
-    let native_remaining = {
-        let inner = book.native_remaining.clone();
-        let original = original.clone();
-        Rc::new(move |order: &Rc<Order>| inner(&original(order))) as OrderHook<f64>
     };
     let bracket_stop_of =
         (book.bracket_stop_of.is_some() || !moved_entries.is_empty()).then(|| {
@@ -955,14 +1024,10 @@ pub(crate) fn auto_stop_tightened(
     });
     Book {
         orders,
-        native_remaining,
         bracket_stop_of,
         known_stops_of,
         bracket_unread_of,
-        worst_fill_of: remapped(&book.worst_fill_of, &original),
-        entry_stop_replacement_of: remapped(&book.entry_stop_replacement_of, &original),
-        leg_of: remapped(&book.leg_of, &original),
-        ..book.clone()
+        ..hooks_by_row(book, &original)
     }
 }
 
@@ -1125,6 +1190,25 @@ pub fn auto_stop_opening(
     legs: &[Leg],
     options: &AutoStopOpeningOptions,
 ) -> AutoStopOpening {
+    // a size that fits once the stop-limit is cancelled makes cancelling it the action, not a smaller
+    // order (TEAL-614)
+    let stop_order_id = options.stop_order_id.as_deref();
+    if let Some((book, owns_stop)) =
+        owned_stop_limits_as_market(book, side, stop_order_id, options.owns_stop.as_ref())
+    {
+        let options = AutoStopOpeningOptions {
+            owns_stop,
+            ..options.clone()
+        };
+        return match auto_stop_opening(&book, side, legs, &options) {
+            AutoStopOpening::Price(_) => AutoStopOpening::None(AutoStopNone {
+                reason: AutoStopNoneReason::StopLimit,
+                blocked_by: None,
+                min_stop_distance_percent: None,
+            }),
+            answer => answer,
+        };
+    }
     let requested_size = legs.iter().fold(0.0, |total, leg| total + leg.native_size);
     // the probes only ask whether a size fits; why the whole order did not is named once, below
     let at =

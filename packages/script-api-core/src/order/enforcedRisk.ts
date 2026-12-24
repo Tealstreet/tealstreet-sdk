@@ -3857,9 +3857,11 @@ export type EnforcedRiskAutoStop =
        * `unknown`: the book cannot be modelled. `pastMaxLoss`: the trade without `candidateLegs` (the position and its
        * working entries) already has no stop within its max loss, so no new size can fit. `noFit`: the trade alone
        * has one, but not with `candidateLegs` added: the order is too big. `liquidation`: only a stop at or past
-       * liquidation would cover every entry.
+       * liquidation would cover every entry. `stopLimit`: the side holds a stop-limit the host cannot move, and a market
+       * stop in its place would fit; the trader cancels it and auto stop loss places that stop (TEAL-614). A side no
+       * stop fits reports `pastMaxLoss` or `noFit` whatever stop it holds.
        */
-      readonly reason: 'notEnforced' | 'flat' | 'unknown' | 'pastMaxLoss' | 'noFit' | 'liquidation';
+      readonly reason: 'notEnforced' | 'flat' | 'unknown' | 'pastMaxLoss' | 'noFit' | 'liquidation' | 'stopLimit';
       /**
        * Why no stop fits, on `noFit` and `pastMaxLoss` (TEAL-736), where the bound is what binds: even with every stop
        * and entry bracket on the side at the nearest tick the trade loses more than the max. Absent otherwise.
@@ -3901,8 +3903,14 @@ export const autoStopPrice = (
   book: EnforcedRiskBook,
   side: PositionSide,
   options: EnforcedRiskAutoStopOptions = {},
-): EnforcedRiskAutoStop | EnforcedRiskAutoStopRefused =>
-  withNoFitReason(book, side, options, searchAutoStop(book, side, options));
+): EnforcedRiskAutoStop | EnforcedRiskAutoStopRefused => {
+  const asMarket = ownedStopLimitsAsMarket(book, side, options);
+  if (asMarket) {
+    const answer = autoStopPrice(asMarket.book, side, asMarket.options);
+    return answer.kind === 'price' ? STOP_LIMIT : answer;
+  }
+  return withNoFitReason(book, side, options, searchAutoStop(book, side, options));
+};
 
 /**
  * A `noFit` search names whose it is (TEAL-608): the trade's own (`pastMaxLoss`) when the side has no stop within its
@@ -3991,13 +3999,6 @@ const searchAutoStop = (
     (deep, price) => (isLong ? Math.min(deep, price) : Math.max(deep, price)),
     reference,
   );
-  const owned = autoStopOwns(book, side, options.stopOrderId, options.ownsStop);
-  // The walk prices the owned stops as one market stop at the price, while a host move changes only a trigger: a
-  // stop-limit would keep its limit, exit there or rest unfilled past the market (review of #4207). Unknown until
-  // the host replaces it with a market stop.
-  if (book.orders.some((order) => owned(order) && validPrice(order.extra?.conditionalOrderPrice))) {
-    return none('unknown');
-  }
   const open = position.nativeSize > 0;
   // An opening is priced by the gate's own decision on the book the gate reads once the host has tightened the side's
   // stops (`autoStopBook`, TEAL-621): its exposure split, each entry's real, unread or recorded bracket, its exact
@@ -4176,10 +4177,40 @@ const autoStopOwns = (
       order.type !== OrderType.Limit &&
       order.type !== OrderType.Market &&
       (order.reduceOnly || order.close === true || order.amount === 0) &&
-      // loss-side only, tag or not: an owned take profit's limit would otherwise read as an owned stop-limit (unknown)
+      // loss-side only, tag or not: an owned take profit's limit would otherwise read as an owned stop-limit
       !(validPrice(order.price) && !(isLong ? order.price < reference : order.price > reference)) &&
       (ownsStop === undefined || ownsStop(order)));
 };
+
+/**
+ * The book once auto stop loss's own stop-limits are market stops at their triggers, or undefined where the side holds
+ * none. A host move changes only a trigger, so a stop-limit would keep its limit, exit there or rest unfilled past the
+ * market (review of #4207): it is never priced as it rests. The trade is priced on this book instead, and a price there
+ * means cancelling the stop-limit helps (`stopLimit`, TEAL-614); every other answer is the trade's own.
+ */
+const ownedStopLimitsAsMarket = <O extends EnforcedRiskAutoStopOptions>(
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  options: O,
+): { readonly book: EnforcedRiskBook; readonly options: O } | undefined => {
+  const { ownsStop } = options;
+  const owned = autoStopOwns(book, side, options.stopOrderId, ownsStop);
+  const originals = new Map<Order, Order>();
+  const original = (order: Order) => originals.get(order) ?? order;
+  const orders = book.orders.map((order) => {
+    if (!owned(order) || !validPrice(order.extra?.conditionalOrderPrice)) return order;
+    const market = { ...order, extra: { ...order.extra, conditionalOrderPrice: undefined } };
+    originals.set(market, order);
+    return market;
+  });
+  if (originals.size === 0) return undefined;
+  return {
+    book: { ...book, orders, ...hooksByRow(book, original) },
+    options: ownsStop ? { ...options, ownsStop: (order: Order) => ownsStop(original(order)) } : options,
+  };
+};
+
+const STOP_LIMIT: Extract<EnforcedRiskAutoStop, { kind: 'none' }> = { kind: 'none', reason: 'stopLimit' };
 
 const autoStopHeld = (
   book: EnforcedRiskBook,
@@ -4293,6 +4324,27 @@ const bracketLooserOrUnshown = (book: EnforcedRiskBook, side: PositionSide, pric
   );
 };
 
+/**
+ * The book's row hooks for rows copied from it, each asked about the row it replaced. A hook the book lacks stays
+ * absent: some readers branch on whether the host supplied one.
+ */
+const hooksByRow = (book: EnforcedRiskBook, original: (order: Order) => Order) => {
+  const byRow =
+    <T>(hook: (order: Order) => T) =>
+    (order: Order) =>
+      hook(original(order));
+  const { bracketStopOf, knownStopsOf, bracketUnreadOf, worstFillOf, entryStopReplacementOf, legOf } = book;
+  return {
+    nativeRemaining: byRow(book.nativeRemaining),
+    ...(bracketStopOf ? { bracketStopOf: byRow(bracketStopOf) } : {}),
+    ...(knownStopsOf ? { knownStopsOf: byRow(knownStopsOf) } : {}),
+    ...(bracketUnreadOf ? { bracketUnreadOf: byRow(bracketUnreadOf) } : {}),
+    ...(worstFillOf ? { worstFillOf: byRow(worstFillOf) } : {}),
+    ...(entryStopReplacementOf ? { entryStopReplacementOf: byRow(entryStopReplacementOf) } : {}),
+    ...(legOf ? { legOf: byRow(legOf) } : {}),
+  };
+};
+
 const autoStopTightened = (
   book: EnforcedRiskBook,
   side: PositionSide,
@@ -4328,12 +4380,11 @@ const autoStopTightened = (
     return moved;
   });
   if (originals.size === 0) return book;
-  // a hook the book lacks stays absent: some readers branch on whether the host supplied one
-  const { bracketUnreadOf, worstFillOf, entryStopReplacementOf, legOf } = book;
+  const { bracketUnreadOf } = book;
   return {
     ...book,
     orders,
-    nativeRemaining: (order) => book.nativeRemaining(original(order)),
+    ...hooksByRow(book, original),
     ...(book.bracketStopOf || movedEntries.size > 0
       ? { bracketStopOf: (order: Order) => (movedEntries.has(order) ? price : book.bracketStopOf?.(original(order))) }
       : {}),
@@ -4343,11 +4394,6 @@ const autoStopTightened = (
     ...(bracketUnreadOf
       ? { bracketUnreadOf: (order: Order) => !movedEntries.has(order) && bracketUnreadOf(original(order)) }
       : {}),
-    ...(worstFillOf ? { worstFillOf: (order: Order) => worstFillOf(original(order)) } : {}),
-    ...(entryStopReplacementOf
-      ? { entryStopReplacementOf: (order: Order) => entryStopReplacementOf(original(order)) }
-      : {}),
-    ...(legOf ? { legOf: (order: Order) => legOf(original(order)) } : {}),
   };
 };
 
@@ -4520,8 +4566,8 @@ export const autoStopAddFloor = (book: EnforcedRiskBook, side: PositionSide) => 
  * fits the whole order (`noFit`), the largest whole-lot size that does fit, every leg scaled by the same factor. This
  * is the gate's "every entry point caps" rule (2026-12-11) for an auto stop side, where the stop moves with the size:
  * the size-down is asked of `autoStopPrice` itself, never priced by the host. A fit is monotone in size (more size
- * needs a closer stop), so the search is a bisection over lots. `liquidation` and `unknown` are not sized down: the
- * first does not depend on the order's size, the second cannot be priced at any size.
+ * needs a closer stop), so the search is a bisection over lots. `liquidation`, `stopLimit` and `unknown` are not sized
+ * down: the first two do not depend on the order's size, the last cannot be priced at any size.
  */
 export const autoStopOpening = (
   book: EnforcedRiskBook,
@@ -4529,6 +4575,12 @@ export const autoStopOpening = (
   legs: readonly EnforcedRiskLeg[],
   options: Omit<EnforcedRiskAutoStopOptions, 'candidateLegs'> = {},
 ): EnforcedRiskAutoStopOpening => {
+  // a size that fits once the stop-limit is cancelled makes cancelling it the action, not a smaller order (TEAL-614)
+  const asMarket = ownedStopLimitsAsMarket(book, side, options);
+  if (asMarket) {
+    const answer = autoStopOpening(asMarket.book, side, legs, asMarket.options);
+    return answer.kind === 'price' ? STOP_LIMIT : answer;
+  }
   const requestedSize = legs.reduce((total, leg) => total + leg.nativeSize, 0);
   // the probes only ask whether a size fits; why the whole order did not is named once, below
   const at = (candidateLegs: readonly EnforcedRiskLeg[], nearestOnly = false, fromNear = false, applyAddFloor = true) =>
@@ -6372,7 +6424,7 @@ export const decideStopEdit = (
   edit: EnforcedRiskStopEdit,
   mode: 'snap' | 'refuse',
 ): EnforcedRiskStopEditDecision => {
-  const decision = decideStopEditWithFallback(book, side, edit, mode);
+  const decision = namingStranded(book, side, edit, decideStopEditWithFallback(book, side, edit, mode));
   if (book.policy.kind !== 'enforced' || book.ctx.market.isSpot || book.ctx.market.option) return decision;
   if (
     !book.positionsLoaded ||
@@ -6454,6 +6506,65 @@ export const decideStopEdit = (
         ...(book.autoStopLoss ? { autoStop: true } : {}),
       },
     },
+  };
+};
+
+/**
+ * A smaller stop refused over the loss, naming the entries it newly strands as a closer edit does (TEAL-1089): those a
+ * walk finds beyond the last stop after the edit, beside the others or on its own, and not before it. An entry only the
+ * whole-position view finds is not named: that view may over-read it. Only the words change, and only where cancelling
+ * them lets the edit through; the fewest that do are named.
+ */
+const namingStranded = (
+  book: EnforcedRiskBook,
+  side: PositionSide,
+  edit: EnforcedRiskStopEdit,
+  decision: EnforcedRiskStopEditDecision,
+): EnforcedRiskStopEditDecision => {
+  const { policy } = book;
+  if (decision.kind !== 'refuse' || stopSizeChange(edit) !== 'smaller' || policy.kind !== 'enforced') return decision;
+  if (decision.reason !== 'exceedsMaxLoss' && decision.reason !== 'overRisked') return decision;
+  const position = sidePosition(book, side);
+  if (position === null) return decision;
+  const strandedAt = (price: number, nativeSize: EnforcedRiskStopEdit['toNativeSize']): BeyondCause[] => {
+    const walk = (excludeEntries?: ReadonlySet<EntrySource>) =>
+      modelTrade(book, side, policy, position, {
+        stopOverride: { orderId: edit.orderId, price, nativeSize },
+        ...(excludeEntries ? { excludeEntries } : {}),
+      });
+    const beyond = ({ beyondCauses = [], beyondByView = {} }: TradeModel) => {
+      const views = Object.entries(beyondByView).filter(([view]) => !view.endsWith('wholePosition'));
+      return beyondCauses.filter((cause) => views.some(([, causes]) => foundBeyond(causes, cause)));
+    };
+    const all = walk();
+    const alone = [...walkAlone(all, walk)].filter(({ cause, model }) => foundBeyond(beyond(model), cause));
+    return [...beyond(all), ...alone.map(({ cause }) => cause)];
+  };
+  const after = strandedAt(edit.toPrice, edit.toNativeSize).filter((cause) => mayRest(book, cause));
+  if (after.length === 0) return decision;
+  const before = strandedAt(edit.fromPrice, edit.fromNativeSize);
+  const stranded = after.filter(
+    (cause, k) => !foundBeyond(before, cause) && after.findIndex((other) => other.source === cause.source) === k,
+  );
+  const clears = (cancelled: ReadonlySet<EntrySource>) => {
+    const without = withoutEntries(
+      book,
+      stranded.filter((cause) => cancelled.has(cause.source)),
+    );
+    return decideStopEditWithFallback(without, side, edit, 'refuse').kind === 'allow';
+  };
+  if (stranded.length === 0 || !clears(new Set(stranded.map((cause) => cause.source)))) return decision;
+  const entries = minimalCancel(stranded, new Set(), clears).map((cause) => cause.named);
+  return {
+    kind: 'refuse',
+    reason: 'beyondLastStop',
+    maxLossPrice: null,
+    messageInfo: {
+      kind: 'stopEntriesStranded',
+      params: { action: 'makeSmaller', entries, cancel: true, pastMarket: false },
+    },
+    message: `Stop not made smaller. ${strandedEntriesText(entries)}`,
+    unknownBracketEntries: entries,
   };
 };
 
@@ -6724,7 +6835,8 @@ const decideStopEditModelled = (
     // partially stopped before, the trade's loss is already unbounded: a smaller stop can only add to it
     const beforeLoss = before.committedLoss;
     // this branch has no stranding views: a stop-limit that protected nothing before supplies no floor here, or a
-    // smaller stop moved across its limit could flatten the trade before an entry fills (TEAL-493 reviews A and B)
+    // smaller stop moved across its limit could flatten the trade before an entry fills (TEAL-493 reviews A and B). A
+    // flat that strands an entry past a position-tied stop reads unbounded in the walk itself (TEAL-575, TEAL-1089)
     const bound = before.overrideStopPriced ? boundBefore(before, -Infinity) : -Infinity;
     const fits = (model: TradeModel) =>
       !model.unknown &&

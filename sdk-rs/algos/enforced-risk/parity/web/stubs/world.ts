@@ -14,7 +14,9 @@ export interface Send {
 }
 
 /** What the venue answers the next write of a kind: ids for a placement, or an error's message and outcome. */
-export type Answer = { readonly ids?: readonly string[] } | { readonly error: string; readonly outcome: string };
+export type Answer =
+  | { readonly ids?: readonly string[] }
+  | { readonly error: string; readonly outcome: string; readonly venueCode?: string };
 
 export interface World {
   engine: { name: string; store: Record<string, unknown> & { orders: Order[] } };
@@ -46,6 +48,9 @@ export const world: World = {
 export const answered = async (kind: Send['kind'], fields: Omit<Send, 'at' | 'kind'>): Promise<string[]> => {
   world.sends.push({ at: Date.now(), kind, ...fields });
   const answer = world.answer(kind);
-  if ('error' in answer) throw Object.assign(new Error(answer.error), { outcome: answer.outcome });
+  if ('error' in answer) {
+    const { error, ...fields } = answer;
+    throw Object.assign(new Error(error), fields);
+  }
   return [...(answer.ids ?? [])];
 };

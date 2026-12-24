@@ -1738,6 +1738,12 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   what it was), and any other mode clears it. The algo host reads whether any live holder
   maintains, and a count of maintaining holds ever recorded (a held socket that stops standing
   down counts too); any other live holder makes the account the client's. It never takes the TEAL-648 lease.
+- **Not on Coinbase (TEAL-1074, `refuses_stop_amends`).** Its engine refuses every stop amend and US futures do not
+  enforce reduce-only, while the maintainer resizes by amending. So the resident sends nothing there, tells a joiner
+  `client`, and logs why once per account host. A client can place a first stop, but its amends are refused too
+  (TEAL-955, `venues/coinbase/CLAUDE.md`), and with none open nothing places one. This is a defence for later: no
+  client delivers a policy yet, so the resident writes nowhere today. Remove it once the maintainer can resize on
+  Coinbase without an amend.
 - **Advertisement.** When the writer changes it broadcasts `msg` op `auto-stop-writer` with
   `{autoStopWriter: "resident" | "client"}` to live holders, and sends it again to each joiner
   even when it did not change: a joiner is answered as its join is taken, also while a write waits
@@ -1764,6 +1770,26 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   its own stop and leaves after a write's settle check read the count, before that write's
   admission, makes admission refuse it (the count rose past the one it carries), and the settle
   starts again from the refusal, with a recheck when it ends (#4464 review J2).
+- **Risk events (TEAL-984).** A stop placement that fails sends `risk.autoStop.failed`
+  `{symbol, side, reason}` (T1 the stop price) through the account's host-notify lane
+  (`AlgoNotify::push_event`, v1 ingest; `DELEGATED_RETENTION.md` "Host notification lane"). Reasons
+  are closed: `notSent` (the engine proved it unsent), `venueRejected` (refused, no order kept) and
+  `unconfirmed` (no answer, an unreadable one, or one that may have rested: its side is held); the
+  set is closed in the events crate (`AUTO_STOP_FAILED_REASONS`, enforced by `validate`). Once per
+  position side, so a retry loop never pushes each attempt. The side is armed again when it holds
+  its maintained stop again, whoever placed it: a placement the venue acknowledges, a held placement
+  found resting, or an authoritative orders read (loaded, not stale) showing a working loss stop of
+  that side the policy owns whose id was not resting when the side alerted (a page that took the
+  account over placed it; a handover that placed none leaves the side alerted). The ids resting at
+  the alert are recorded with it, so the stop a refused move or WOO growth part leaves behind never
+  arms the side, and neither does a page's amend that keeps its id. It is also armed again when an authoritative positions read shows
+  it flat (`side_open`: a read still loading, or incomplete without the row, proves nothing)
+  (REALTIME_EVENTS_v1 §6.4). The set is in memory: a rebuilt
+  resident or a box restart may send a side's event again, under a new id. A side skipped because
+  an earlier stop may rest sends nothing more, nor does a write its authority fenced after
+  admission: a maintaining page joined, the key went back to a client, or a newer revision arrived
+  (the resident replans, and a failure then is not fenced). `risk.gate.refused` belongs to the
+  automated-opening gate (TEAL-985), which is not on this box yet.
 - **Holds.** The maintainer keeps the web's 15 s loosening hold, 30 s own-write hold and its skip
   of attached legs, against writers it cannot see (a LOCAL page).
 - **Telemetry (TEAL-631).** Every Auto SL record the crate emits (`Event::Record`: decisions,
@@ -1801,6 +1827,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   growing it (TEAL-995; it used to resend at every relist).
   One refused with the private connection down is tried again once on the reconnect, refuted or not, and
   a refusal then backs off from 10 s again, as on the web (TEAL-1060). Keeping an own whole stop ends the hold.
+  A trade closed and reopened between two views is never seen flat, so its position tells the two apart: an entry
+  that moved on a position that did not grow starts the slot clean, and a position that grew, which may be an add,
+  waits until 10 s after the last refusal at most. One reopened at the same entry and no larger still waits the
+  backoff out (TEAL-1063).
   Each refusal keeps its warning, with BloFin's reason, up while the side is held. A new read cover
   wakes a held side even if the order rows are unchanged (TEAL-969).
   A placement that is or may be resting holds its side (`Unresolved`), reserved inside the admission step before
@@ -2228,8 +2258,12 @@ orders go without a write (#3355), but not once a nuke or disposal is settling t
 (`Chase::take_over`, TEAL-1066): an order still on its way is then cancelled when it lands.
 Disposal waits only for its 10-second deadline, so an order landing after that can stay open.
 A chase let go before the nuke stays in the book until its placement answers, so the nuke
-finds it too; an order whose cancel was already unknown, or that landed before the nuke
-from a chase let go but still in the book, is named and not cancelled. With no nuke, the order that lands is named and left. `stopAlgos` settles unknown with the same words; the legacy
+finds it too; an order whose cancel was already unknown is named, not cancelled again. With no
+nuke, the order that lands is named and left, but the book remembers it until it is seen to
+end (in memory only), so a later nuke cancels it once, an algos-only stop included, even though
+the notice told the trader to cancel it themselves. Disposal does not. If a reconnect drops the
+order's row without showing its end, that nuke still tries to cancel it and, when the refusal
+proves nothing, names it as possibly open. `stopAlgos` settles unknown with the same words; the legacy
 reply, whose browser goes on to cancel, carries them as `warning`, and its audit line
 records those words instead of `ok`.
 
@@ -2262,8 +2296,9 @@ stopped it); without an accepted order ID, an effect or an unsettled row they ar
 not partial evidence (`order_frames::partial_effects`), for EXEC and typed receipts.
 An EXEC command that reaches its time limit keeps `notSent` as its own outcome only when
 its first step was the only one begun, that step's one reply proves nothing was sent, and
-no earlier request in it was answered or failed. Anything else is `unknown`, always
-including a later step, an `@` step, a swarm and a nuke (`safe_cex_exec` `deadline.rs`).
+no earlier request in it was answered or failed. A swarm needs that proof from every one of
+its orders. Anything else is `unknown`, always including a later step, an `@` step and a nuke
+(`safe_cex_exec` `deadline.rs`).
 
 This deadline guard is separate from a resident write's send authority (TEAL-872):
 the authority is a revocable signing lease that only venues with fenced writes
