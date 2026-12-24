@@ -222,8 +222,10 @@ fn closing(order: &PlaceOrderOpts) -> bool {
 /// A negative size can round or clamp to 0, so a venue must never see one.
 fn unusable(amount: f64, symbol: Option<&str>) -> Option<String> {
     let of = symbol.map_or_else(String::new, |symbol| format!(" for {symbol}"));
+    // Spelled as the TypeScript check spells it, not Rust's `inf`.
+    let shown = amount.to_string().replace("inf", "Infinity");
     (!amount.is_finite() || amount < 0.0)
-        .then(|| format!("Order size {amount}{of} is not a valid size."))
+        .then(|| format!("Order size {shown}{of} is not a valid size."))
 }
 
 /// `reason`, naming the row and saying that the valid rows beside it were not sent.
@@ -643,7 +645,8 @@ mod tests {
             (-0.0003, "-0.0003"),
             (-1.0, "-1"),
             (f64::NAN, "NaN"),
-            (f64::INFINITY, "inf"),
+            (f64::INFINITY, "Infinity"),
+            (f64::NEG_INFINITY, "-Infinity"),
         ] {
             for (symbol, kind, name) in [
                 ("BTCUSDT", "stop_market", "stop loss"),
