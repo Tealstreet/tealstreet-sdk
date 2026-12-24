@@ -59,6 +59,9 @@ before `placeOrder` on:
 
 Reduce-only orders are skipped — closing a position cannot blow it up.
 
+The limit is read in full or refused, like every [number you type](./sizing-and-prices.md#numbers):
+`fatfinger 87,500` is refused and the old limit stays.
+
 | Form                    | Effect                     |
 | ----------------------- | -------------------------- |
 | `fatfinger`             | List all configured limits |
@@ -66,9 +69,6 @@ Reduce-only orders are skipped — closing a position cannot blow it up.
 | `fatfinger 0.5 BTCUSDT` | Set on named symbol        |
 | `unfatfinger <symbol>`  | Remove for one symbol      |
 | `unfatfinger all`       | Remove every limit         |
-
-The limit is read in full or refused, like every [number you type](./sizing-and-prices.md#numbers):
-`fatfinger 87,500` is refused and the old limit stays.
 
 Persisted to `~/.tealstreet/fatfingers.json`. Source: `FatfingerCommand.ts`,
 `TradingBaseCommand.ts:enforceFatfinger`.

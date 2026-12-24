@@ -1,6 +1,6 @@
+import { parseOrderNumber } from '../order/orderNumber';
 import type { Command, CommandCategory, CommandContext, CommandResult } from './Command';
 import { CommandType, CommandAvailability } from './Command';
-import { parseOrderNumber } from '../order/orderNumber';
 
 /**
  * Abstract base class for commands - provides common functionality

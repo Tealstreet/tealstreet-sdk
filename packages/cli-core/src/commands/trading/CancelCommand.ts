@@ -1,8 +1,8 @@
+import { parseSubstitutedNumber } from '../../order/orderNumber';
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { OrderSide, OrderStatus, OrderType, type Order } from '@tealstreet/safe-cex/src/types';
 import { ID_SUFFIX_RE } from '../../preprocess/parserUtils';
-import { parseSubstitutedNumber } from '../../order/orderNumber';
 import type { ExchangeLike } from '../../types';
 
 const FILTER_KEYWORDS = [

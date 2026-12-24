@@ -1,6 +1,6 @@
+import { commaNumberHint } from '../../order/orderNumber';
 import { BaseCommand } from '../BaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
-import { commaNumberHint } from '../../order/orderNumber';
 
 /**
  * `fatfinger`                 — list all fatfinger limits
