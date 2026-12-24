@@ -21,7 +21,15 @@ const editsSafely = (exchange: ExchangeLike): boolean =>
 const isLive = (order: Order): boolean => order.status !== OrderStatus.Closed && order.status !== OrderStatus.Canceled;
 const ordersOf = (exchange: ExchangeLike): Order[] => exchange.store?.orders ?? [];
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const sameSize = (a: number, b: number): boolean => Math.abs(a - b) <= Math.max(a, b) * 1e-9;
 export const named = (stops: readonly Order[]): string => stops.map((stop) => `${stop.price} (${stop.id})`).join(', ');
+
+/** Undefined when `request` has not answered by `deadline`: the engine lets a read take minutes. */
+const answered = <T>(request: Promise<T>, deadline: number): Promise<T | undefined> =>
+  new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve(undefined), Math.max(0, deadline - performance.now()));
+    void request.then(resolve, reject).finally(() => clearTimeout(timer));
+  });
 
 /** The position's own live stops. One attached to an entry that is still open protects that entry's fill, so it stays. */
 export const positionStops = (exchange: ExchangeLike, symbol: string, side: Order['side']): Order[] => {
@@ -45,7 +53,7 @@ const positionOpen = (exchange: ExchangeLike, { symbol, side }: PlaceOrderOpts):
 /** The position is flat in the exchange's current list, not only missing from the store. */
 const positionClosed = async (exchange: ExchangeLike, order: PlaceOrderOpts): Promise<boolean> => {
   if (positionOpen(exchange, order)) return false;
-  const leftOut = await provePositions(exchange)();
+  const leftOut = await answered(provePositions(exchange)(), performance.now() + LISTED_WAIT_MS);
   return leftOut !== undefined && !leftOut.includes(order.symbol) && !positionOpen(exchange, order);
 };
 
@@ -72,7 +80,8 @@ const readOpenOrders = async (
   let token: string | undefined;
   while (token === undefined) {
     try {
-      token = await exchange.requestOrdersRead([symbol]);
+      token = await answered(exchange.requestOrdersRead([symbol]), deadline);
+      if (token === undefined) return 'late';
     } catch (error) {
       if ((error as SerializedCommandError).kind === 'unsupported') return 'unsupported';
       if (exchange.isDisposed || performance.now() >= deadline) return 'late';
@@ -86,11 +95,17 @@ const readOpenOrders = async (
 /** `proven` when a read of the exchange's own open orders showed it, not only the engine's copy. */
 export type Listed = { order: Order; proven: boolean };
 
+/** A stop with a limit price can miss a fast move, so it doesn't cover the position. OKX lists -1 for none. */
+const covers = (order: Order, size: number): boolean =>
+  !(Number(order.extra?.conditionalOrderPrice) > 0) &&
+  (order.amount === 0 || order.amount > size || sameSize(order.amount, size));
+
 /**
- * Call before sending `order`. The returned wait takes the ids the exchange answered with and finds the order as the
- * exchange lists it: `closed` when the position is gone, undefined when neither is confirmed in time.
+ * Call before sending `order`, for a position of `size`; `edited` is the order it changes. The returned wait takes
+ * the ids the exchange answered with and finds the order as the exchange lists it: `closed` when the position is
+ * gone, undefined when neither is confirmed in time.
  */
-export const watchForListing = (exchange: ExchangeLike, order: PlaceOrderOpts, covers: (order: Order) => boolean) => {
+export const watchForListing = (exchange: ExchangeLike, order: PlaceOrderOpts, size: number, edited?: Order) => {
   const tick = exchange.store?.markets?.find((market) => market.symbol === order.symbol)?.precision?.price ?? 0;
   const alike = () =>
     ordersOf(exchange).filter(
@@ -100,19 +115,24 @@ export const watchForListing = (exchange: ExchangeLike, order: PlaceOrderOpts, c
         row.side === order.side &&
         row.type === order.type &&
         Math.abs(row.price - order.price!) <= tick / 2 &&
-        covers(row),
+        covers(row, size),
     );
-  const before = new Set(alike().map(({ id }) => id));
+  const before = new Set(ordersOf(exchange).map(({ id }) => id));
+  if (edited) before.delete(edited.id);
 
   return async (ids: readonly string[]): Promise<Listed | 'closed' | undefined> => {
     const deadline = performance.now() + LISTED_WAIT_MS;
-    // Some exchanges list a stop under `<id>_sl` or under a new id, so a new row of the same shape counts too.
-    const find = () => {
+    const find = (): Order | undefined => {
       const rows = alike();
-      return (
-        rows.find((row) => ids.some((id) => row.id === id || row.id.startsWith(`${id}_`))) ??
-        rows.find((row) => !before.has(row.id))
+      // OKX lists a stop as `<id>_sl`.
+      if (ids.length) return rows.find((row) => ids.some((id) => row.id === id || row.id.startsWith(`${id}_`)));
+      // Bybit answers a whole-position stop without an id. Only a sure match counts: the old stops go on its word.
+      const live = ordersOf(exchange).filter(isLive);
+      const own = rows.filter(
+        (row) =>
+          !before.has(row.id) && !attachedLegEntry(row, live) && (row.amount === 0 || sameSize(row.amount, size)),
       );
+      return own.length === 1 ? own[0] : undefined;
     };
     for (;;) {
       const read = await readOpenOrders(exchange, order.symbol, deadline);
@@ -143,15 +163,15 @@ export const moveStop = async (
   exchange: ExchangeLike,
   target: PlaceOrderOpts,
   existing: readonly Order[],
-  covers: (order: Order) => boolean,
+  size: number,
 ): Promise<'moved' | 'accepted' | 'already' | 'closed'> => {
   const { symbol, price } = target;
-  const covering = existing.filter(covers);
+  const covering = existing.filter((stop) => covers(stop, size));
   const inPlace = covering.find((stop) => stop.price === price);
   const edited =
     !inPlace && editsSafely(exchange) ? (covering.find((stop) => stop.amount === 0) ?? covering[0]) : undefined;
 
-  const waitForListing = watchForListing(exchange, target, covers);
+  const waitForListing = watchForListing(exchange, target, size, edited);
   let ids = inPlace ? [inPlace.id] : [];
   if (!inPlace) {
     try {

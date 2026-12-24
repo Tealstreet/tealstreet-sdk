@@ -143,8 +143,13 @@ by hand as `cancel stops; stop $entry` does not do the same thing: `cancel
 stops` means "everything that is not a limit or a market", which includes every
 rung of a TP ladder. It also leaves you without a stop if the new one is refused.
 
-**`be` never cancels your old stop first.** A stop that covers the whole position is
-edited. `be` places the new stop first and then removes the old ones when:
+**On accounts the CLI trades itself, `be` never cancels your old stop first.** The rest of
+this section describes those accounts. On accounts our servers run (Hosted), `be` still
+cancels the old stop first, so you can be left without a stop if the new one is refused or
+if you are underwater. Check your stop after `be` there.
+
+A stop that covers the whole position is edited. `be` places the new stop first and then
+removes the old ones when:
 
 - you only have smaller stops;
 - your stop has a limit price; or
@@ -160,8 +165,9 @@ then says "Stop moved". `be` exits 1, and names the stops it knows of, when:
 - **An edit fails halfway.** Many exchanges edit a stop by cancelling and placing it
   again. If the old stop can't be put back, `be` says it may be gone. Check your
   position right away.
-- **The new stop isn't confirmed within 10 seconds.** You may have both the old and new
-  stop open.
+- **The new stop isn't confirmed within about 10 seconds.** Your old stops stay, so you may
+  have both the old and new stop open. `be` counts only a stop it can tell is its own,
+  not a similar one attached to an entry that hasn't filled.
 - **The CLI can't confirm it at all.** On Bitunix, KuCoin, MEXC and WOO, `be` can't prove
   the new stop is listed, so it keeps your old stops. Check, then cancel them. With no old
   stops to remove, it exits 0 and says "New stop accepted" instead of "Stop moved".
