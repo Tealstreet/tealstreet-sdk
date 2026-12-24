@@ -5832,3 +5832,27 @@ rounds up to a KiB. Other families are unchanged.
 | kucoinspot | [2901118](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51617873195/job/159547161021) | 2900992 | 2912256 | 11138 | `c228609b7526a28b54c4b5f65f8bd07bde24aa373afb66e958b0034fe50819e9` |
 | phemex | [2446977](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51617873195/job/159547160997) | 2449408 | 2457600 | 10623 | `bda5210aa7c06e472091de3cc92cbd21a2a1f66ea87700ce237924c296efdc71` |
 | woo | [3170805](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51617873195/job/159547161330) | 3170304 | 3181568 | 10763 | `afe00dd36fd6bfcc4b4886c46c3f2849460883b901f99642d6c59fed5e583971` |
+
+## 2026-12-24 — hosted break-even after #4507 (#4651)
+
+Merged with master `b1d5029370`, which includes #4507, Bitget is 3637 B, BloFin 2679 B and KuCoin 80 B over
+the cap. The other ten families still fit but have under 1 KiB left; master alone leaves each of them over
+3 KB, and `be` (TEAL-1179) takes the rest. Measured by CI at `97d37a6467` in the `Rust / wasm family` jobs
+linked below. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Bitget takes 3214336, the cap #4628
+also sets for its own growth, so the two PRs agree. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| asterdex | [2623766](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686242) | 2624512 | 2634752 | 10986 | `ce50f56efa45f664274c313f9865e1565962a29d3278a7b5e1f852cd52f08ad8` |
+| backpack | [2448697](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686293) | 2449408 | 2459648 | 10951 | `100a1fe5adee48a537ef7049862fa75f34b1b7d36746fdb61895edc6f2e3f81f` |
+| binance | [2766984](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686277) | 2767872 | 2778112 | 11128 | `314e22f638b5d6d5f3d0a8fc6274ebdc6035a55382f03d4e48d841439f3dcc19` |
+| bingx | [2635010](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686291) | 2635776 | 2646016 | 11006 | `71403b4d604974cc2b70c5dd52d53a6c1e9b4440635baacbcf1ef1fbec8f4942` |
+| bitget | [3190325](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686222) | 3186688 | 3214336 | 24011 | `356f40a90760e19623a265319a06bdb9710e54d4b976c0aa83feeab3bcf78745` |
+| bitunix | [2350621](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686332) | 2351104 | 2361344 | 10723 | `9f6f3f60f711fd7178fb06f5edd316be98fbce9855f5de5572b81227853427f0` |
+| blofin | [2451063](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686305) | 2448384 | 2461696 | 10633 | `af00f9bd31d6273803e69b440165c6e49e05066a364572021ec3ae3e258434d1` |
+| coinbase | [2634713](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686228) | 2634752 | 2644992 | 10279 | `90f16f59c87057f339b09ad261c2a4fe25fe88f57b567f83a223aa0ff23d5685` |
+| grvt | [2421825](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686317) | 2422784 | 2433024 | 11199 | `c527d1bcf21ec2c9d1abdea0887339ef969317a67952628d11ab8595978dea33` |
+| kraken | [2576702](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686431) | 2577408 | 2587648 | 10946 | `dd6f31fa9d11c3e9e288b4cc37a2e0c6786adbb03f8b99564fed47becc0dc630` |
+| kucoin | [2177104](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686389) | 2177024 | 2188288 | 11184 | `c46095c7519a09aa47c28c7d9952edf6bddf0e1bfb77823030e3874eae7282c9` |
+| lighter | [2614877](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686370) | 2615296 | 2625536 | 10659 | `ed8a95a2e2fc8fecde3e955b30f651f2c84a3a332441029927d7cfe54518c36b` |
+| okx | [2430277](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51627632808/job/159579686452) | 2430976 | 2441216 | 10939 | `d940b43c3d3b52552f5dd58dd8cee523711242ce41da39ef76e64017463c7af2` |
