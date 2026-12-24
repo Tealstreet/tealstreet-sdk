@@ -6,7 +6,6 @@ import { sizedStopNote, wholeStopAmount } from '../../order/wholeStop';
 import { breakevenPrice } from '@tealstreet/script-api-core/src/order/breakevenPrice';
 import { OrderSide, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import type { SerializedCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
-import type { Order } from '@tealstreet/safe-cex/src/types';
 
 /**
  * Move the protective stop to break-even.
@@ -137,15 +136,12 @@ export class BreakevenCommand extends TradingBaseCommand {
       existingStops,
     );
     const size = nativeCloseSize(exchange, position);
-    // A stop with a limit price can miss a fast move, so it doesn't count. OKX lists -1 for none.
-    const covers = (order: Order): boolean =>
-      !(Number(order.extra?.conditionalOrderPrice) > 0) && (order.amount === 0 || order.amount >= size * (1 - 1e-9));
     const offset = price === base ? '' : ` (break-even ${base}, offset ${offsetArg})`;
     const sized = sizedStopNote(target.amount);
     const note = sized && `.${sized}`;
 
     if (type === OrderType.StopLoss) {
-      const end = await moveStop(exchange, target, existingStops, covers);
+      const end = await moveStop(exchange, target, existingStops, size);
       if (end === 'closed') return this.closed(ctx, targetSymbol);
       const said = { moved: 'Stop moved to', accepted: 'New stop accepted at', already: 'Your stop is already at' }[
         end
@@ -159,7 +155,7 @@ export class BreakevenCommand extends TradingBaseCommand {
       const stops = positionStops(exchange, targetSymbol, orderSide);
       return stops.length ? `Your stop stays: ${named(stops)}` : 'The position has no stop loss';
     };
-    const waitForListing = watchForListing(exchange, target, covers);
+    const waitForListing = watchForListing(exchange, target, size);
     let ids: string[];
     try {
       ids = await exchange.placeOrder(target);

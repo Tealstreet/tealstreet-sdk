@@ -641,8 +641,10 @@ An edit sends only the price, so the stop keeps its trigger type and its reduce-
 accepted order themselves (`publish_local_create` in `venues/bybit/src/trading.rs`). Old
 stops go only after `requestOrdersRead` + `hasOrdersReadCover`: a read sent after the
 order replaces the rows. Engines without `refreshes_orders` can't prove that, so the old
-stops stay. The new order is found by its returned id, else as a new row of the same
-shape. "Position closed" needs a fresh `readPositions` where the venue has one, else
+stops stay. The new order is found only by its returned id (or `<id>_…`, as OKX lists it).
+Bybit's whole-position stop returns none; then it must be the one row that is new since the send,
+has the new price and size, and is no open entry's leg (`attachedLegEntry`). Reads are cut off at
+the 10 s limit, as the engine's own runs to 120 s. "Position closed" needs a fresh `readPositions` where the venue has one, else
 `loaded.positionsComplete`; `loaded.positions` only means a table arrived. Derive never
 sets that flag, so there a position that closes meanwhile ends `unknown`. OKX lists
 a market stop with `conditionalOrderPrice: -1`; only a positive one is a limit.
