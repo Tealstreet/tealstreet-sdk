@@ -1,8 +1,9 @@
 # Hyperliquid protective amendment safety
 
 SDK, NX and hosted callers retain `AmendOrder`, its original five-second
-pre-cancel bound and the returned replacement identity. All SL/TP trigger edits
-use cancel/place; Hyperliquid requires non-trigger ALO/non-executable GTC for
+pre-cancel bound and the returned replacement identity. A whole-position stop places
+its replacement first (TEAL-1158, venue README); every other SL/TP trigger edit
+uses cancel/place; Hyperliquid requires non-trigger ALO/non-executable GTC for
 modify without always_place, while always_place can place after failed cancel.
 Neither trigger modify nor always_place is emitted.
 

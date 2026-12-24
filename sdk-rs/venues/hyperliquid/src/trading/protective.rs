@@ -391,8 +391,15 @@ impl Hyperliquid {
         let Some(protected) = job.protection.as_ref() else {
             return Ok(());
         };
+        let placing = job
+            .stop_move
+            .as_ref()
+            .is_some_and(|moving| moving.placing());
+        if let (Some(moving), Effect::Cancel(_)) = (&job.stop_move, &trade.effect) {
+            return moving.cancel_veto(store);
+        }
         let restoring = protected.restoring && matches!(trade.effect, Effect::Place(_));
-        if !restoring && !matches!(trade.effect, Effect::Cancel(_)) {
+        if !restoring && !placing && !matches!(trade.effect, Effect::Cancel(_)) {
             return Ok(());
         }
         if restoring {
@@ -475,8 +482,7 @@ impl Hyperliquid {
         // original's namespace: Auto SL knows its own stop by that tag alone (TEAL-1182).
         let mut wire = p.original.clone();
         let original = Some(wire.c.as_str()).filter(|cloid| !cloid.is_empty());
-        wire.c =
-            safe_cex_engine::client_order_id::inherit_prefix(original, mint_cloid(cx)?, 10, false);
+        wire.c = keep_namespace(original, mint_cloid(cx)?);
         let mut order = p.before.clone();
         order.id.clear();
         order.status = OrderStatus::Creating;
@@ -495,6 +501,12 @@ impl Hyperliquid {
 }
 
 impl Amend {
+    /// A proven whole stop that stays a stop. Take profits were not proven to rest side by side.
+    pub(super) fn moves_whole_stop(&self) -> bool {
+        self.grouping.is_some()
+            && self.before.kind == OrderType::StopLoss
+            && self.target_kind == OrderType::StopLoss
+    }
     pub(super) fn restored_error(&self) -> Option<VenueError> {
         if !self.restoring {
             return None;
@@ -513,10 +525,20 @@ impl Amend {
 }
 impl Hyperliquid {
     pub(super) fn protective_replacement_active(&self) -> bool {
+        self.trading.active.as_ref().is_some_and(|j| {
+            j.protection.is_some()
+                && match &j.stop_move {
+                    Some(moving) => moving.placing(),
+                    None => j.effective,
+                }
+        })
+    }
+    pub(super) fn placing_stop_first(&self) -> bool {
         self.trading
             .active
             .as_ref()
-            .is_some_and(|j| j.effective && j.protection.is_some())
+            .and_then(|job| job.stop_move.as_ref())
+            .is_some_and(|moving| moving.placing())
     }
     pub(super) fn protective_trade_failure(
         &mut self,
@@ -526,6 +548,10 @@ impl Hyperliquid {
         let Some(job) = self.trading.active.as_mut() else {
             return Some(error);
         };
+        if let Some(moving) = &job.stop_move {
+            job.stop_note = moving.explain(cx.store, &mut error);
+            return Some(error);
+        }
         let Some(p) = job.protection.as_mut() else {
             return Some(error);
         };
@@ -621,7 +647,7 @@ fn has_position(store: &Store, order: &Order) -> bool {
     !order.reduce_only || closes_position(store, order)
 }
 
-fn closes_position(store: &Store, order: &Order) -> bool {
+pub(super) fn closes_position(store: &Store, order: &Order) -> bool {
     store.positions().iter().any(|p| {
         p.symbol == order.symbol
             && p.contracts > 0.

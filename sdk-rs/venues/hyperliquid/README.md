@@ -32,6 +32,20 @@ applied cancel; a plain cancel's row stays `applied`, which TWAP and the chaser 
 as gone. A failed replacement says the original "was already closed (filled or
 cancelled)", not "was cancelled" (or, for a sized stop, "was removed").
 
+**A whole-position stop moves by placing the new one first** (`trading/stop_move.rs`, TEAL-1158).
+Whole stops rest side by side on HL (live, TEAL-1182), so the old one is cancelled only
+once an order list shows the new one; `waitingForTrigger`, or an `oid` in the answer, proves nothing
+(TEAL-1087). While it waits (up to `stop_move::SHOWN_WAIT_MS`, 10 s, shared with Auto SL) the job sits
+in the queue and other trades go out. A refused new stop leaves the old one untouched. One never
+listed, or an unknown answer, keeps the old one and says both may still be open; so does a cancel
+that fails, naming both prices. If the position looks closed meanwhile, a position read issued after
+that decides: flat cancels both stops, still open cancels only the old one. Sized stops, a whole stop
+given a size and every take profit still cancel first; the put-back below serves only the last two.
+A moved stop keeps the first eight hex digits of its cloid on both paths, so Auto SL's stays Auto
+SL's, as on venues whose amend keeps the order.
+HL accepts a whole stop already past the mark and fires it at once (live 2026-12-24), so the engine's own
+crossed-trigger check is what refuses that move; HL itself refuses an off-tick price.
+
 Protective put-back kept per Sam's decision, SPLIT_PLAN_INVARIANT.md exception 2
 (doc #3355). After a definite full-position replacement refusal, master's existing
 policy attempts the captured original protection once with a fresh identity.

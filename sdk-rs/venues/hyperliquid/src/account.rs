@@ -311,6 +311,8 @@ pub struct Account {
     state_revision: HashMap<String, u64>,
     /// Numbers each dex's state reads, so `readPositions` can name one it may trust.
     state_reads: HashMap<String, u32>,
+    /// The newest position read each dex committed.
+    state_committed: HashMap<String, u32>,
     pub(crate) fresh_positions: safe_cex_engine::fresh_positions::FreshPositions,
     fresh_positions_timer: Option<TimerId>,
     /// The typed cause of the read failure being delivered, for its waiters.
@@ -2342,6 +2344,28 @@ impl Hyperliquid {
             }
         }
     }
+    /// The number of the next position read of `symbol`'s dex: one issued from now on.
+    pub(crate) fn next_state_read(&self, cx: &Cx<'_, Pending>, symbol: &str) -> u32 {
+        let dex = self.dex_of(cx, symbol);
+        self.account.state_reads.get(dex).copied().unwrap_or(0) + 1
+    }
+    pub(crate) fn state_read_committed(
+        &self,
+        cx: &Cx<'_, Pending>,
+        symbol: &str,
+        read: u32,
+    ) -> bool {
+        let dex = self.dex_of(cx, symbol);
+        self.account
+            .state_committed
+            .get(dex)
+            .is_some_and(|committed| *committed >= read)
+    }
+    /// Reads `symbol`'s dex unless a read of it is already out.
+    pub(crate) fn read_state_of(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
+        let dex = self.dex_of(cx, symbol).to_owned();
+        self.refresh_state(cx, &dex);
+    }
     fn dex_key(&self, dex: &str) -> u8 {
         self.dex_names
             .iter()
@@ -2358,6 +2382,7 @@ impl Hyperliquid {
         let key = self.dex_key(dex);
         match applied {
             StateApplied::Committed(unlisted) => {
+                self.account.state_committed.insert(dex.to_owned(), read);
                 self.account
                     .fresh_positions
                     .committed(cx, key, read, &unlisted);

@@ -110,6 +110,10 @@ fn same_kind_protection_uses_guarded_cancel_place_with_preserved_execution_seman
         ("Take Profit Limit", "120", 125., "tp"),
     ] {
         for size in ["0", "1"] {
+            // A whole stop places first: `stop_move.rs`.
+            if tag == "sl" && size == "0" {
+                continue;
+            }
             let row = order(kind, old, size);
             let (mut e, _) = setup(&row);
             let read = amend(&mut e, target, None);
@@ -336,7 +340,9 @@ fn a_put_back_stop_keeps_the_ownership_its_client_id_carried() {
         let mut row = order("Stop Market", "80", "0");
         row["cloid"] = cloid.clone();
         let (mut e, _) = setup(&row);
-        let replacement = fallback_place(&mut e, &row);
+        // Only a whole stop given a size still cancels first and can be put back.
+        let read = amend(&mut e, 75., Some(1.));
+        let replacement = replace_after_read(&mut e, &read, &row);
         reply(
             &mut e,
             &replacement,
@@ -811,7 +817,7 @@ fn restore_through_the_mark_is_placed_as_is_for_tp_and_sl_long_and_short() {
             json!({"channel":"orderUpdates","data":[{"order":row,"status":"open"}]}).to_string();
         message(&mut e, s, 1500., &frame);
         prepared_now(&mut e);
-        let read = amend(&mut e, target, None);
+        let read = amend(&mut e, target, (tag == "sl").then_some(1.));
         let replacement = replace_after_read(&mut e, &read, &row);
         reply(
             &mut e,
@@ -960,10 +966,15 @@ fn accepted_replacement_retains_price_in_both_stream_ack_orderings_without_losin
 fn review_3120_stream_before_ack_retains_accepted_trigger() {
     for full in [false, true] {
         let size = if full { "0" } else { "1" };
-        let row = order("Stop Market", "80", size);
+        let (kind, from, to) = match full {
+            true => ("Take Profit Market", "120", "125"),
+            false => ("Stop Market", "80", "75"),
+        };
+        let row = order(kind, from, size);
         let (mut e, s) = setup(&row);
-        let r = fallback_place(&mut e, &row);
-        let mut early = order("Stop Market", "75", size);
+        let read = amend(&mut e, to.parse().unwrap(), None);
+        let r = replace_after_read(&mut e, &read, &row);
+        let mut early = order(kind, to, size);
         early["oid"] = json!(12);
         early["cloid"] = action(&r)["orders"][0]["c"].clone();
         message(
@@ -979,7 +990,8 @@ fn review_3120_stream_before_ack_retains_accepted_trigger() {
         };
         reply(&mut e, &r, 200, reply_body);
         prepared_now(&mut e);
-        assert_eq!(e.store().order("12").unwrap().price, 75.);
+        let to = to.parse::<f64>().unwrap();
+        assert_eq!(e.store().order("12").unwrap().price, to);
         message(
             &mut e,
             s,
@@ -995,7 +1007,7 @@ fn review_3120_stream_before_ack_retains_accepted_trigger() {
         );
         assert_eq!(
             e.store().order("12").unwrap().price,
-            75.,
+            to,
             "accepted price must survive late original terminal and subsequent native stream"
         );
     }
@@ -1006,10 +1018,15 @@ fn terminal_replacement_stream_before_ack_is_never_resurrected() {
     for terminal in ["filled", "canceled"] {
         for full in [false, true] {
             let size = if full { "0" } else { "1" };
-            let row = order("Stop Market", "80", size);
+            let (kind, from, to) = match full {
+                true => ("Take Profit Market", "120", "125"),
+                false => ("Stop Market", "80", "75"),
+            };
+            let row = order(kind, from, size);
             let (mut e, s) = setup(&row);
-            let r = fallback_place(&mut e, &row);
-            let mut ended = order("Stop Market", "75", size);
+            let read = amend(&mut e, to.parse().unwrap(), None);
+            let r = replace_after_read(&mut e, &read, &row);
+            let mut ended = order(kind, to, size);
             ended["oid"] = json!(12);
             ended["cloid"] = action(&r)["orders"][0]["c"].clone();
             message(

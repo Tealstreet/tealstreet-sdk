@@ -81,6 +81,10 @@ own-symbol mark observed within five seconds, unchanged fills/identity, and a
 loaded live closing-side position. A veto preserves the original. The old
 pre-cancel deadline never abandons replacement after a cancel already left.
 
+A whole-position stop is the exception: its new stop goes first and the old one is
+cancelled only once an order list shows it (TEAL-1158, `sdk-rs/venues/hyperliquid/README.md`).
+The put-back below then serves whole take profits and a whole stop given a size.
+
 A documented definitive replacement refusal permits one original-parameter
 restore only for a proven full-position `isPositionTpsl` source. An unknown
 replacement never restores or resends. Partial and attached edits remain available

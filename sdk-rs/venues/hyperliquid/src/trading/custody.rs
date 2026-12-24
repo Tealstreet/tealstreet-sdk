@@ -46,6 +46,9 @@ impl Custody {
     pub(super) fn owner(&self) -> safe_cex_engine::request_context::Owner {
         self.preflight.owner()
     }
+    pub(super) fn parked(&self) -> bool {
+        self.wait.is_some()
+    }
     pub(super) fn amend_deadline(&self, now: f64) -> f64 {
         (now + AMEND_READ_MS).min(self.intent_deadline)
     }
@@ -208,7 +211,8 @@ impl Hyperliquid {
             .custody
             .as_ref()
             .unwrap();
-        if custody.wait.is_some() {
+        // A released plan has no entry until its ready callback.
+        if custody.wait.is_some() || (custody.plan.is_some() && custody.slot.is_none()) {
             return false;
         }
         if custody.plan.is_none() && !custody.ready {
@@ -646,6 +650,16 @@ impl Hyperliquid {
                 .as_ref()
                 .is_some_and(|custody| custody.intent_timer == Some(timer))
         }) {
+            // A stop move waiting for its new stop has already sent one: only its own wait ends it.
+            if let Some(job) = self
+                .trading
+                .queue
+                .get_mut(index)
+                .filter(|job| job.effective)
+            {
+                job.custody.as_mut().unwrap().intent_timer = None;
+                return true;
+            }
             let mut job = self.trading.queue.remove(index).unwrap();
             job.custody.as_mut().unwrap().intent_timer = None;
             self.finish_trade_owner(cx, &job, Err(intent_expired()), UnknownReporter::Venue);
@@ -671,10 +685,17 @@ impl Hyperliquid {
         retired: &HttpOwnerRetirement,
     ) -> Option<Preflight> {
         self.trading.queue.retain_mut(|job| {
-            let retired = job
-                .custody
-                .as_ref()
-                .is_some_and(|c| retired.matches_preflight(&c.preflight));
+            let retired = job.custody.as_ref().is_some_and(|c| {
+                retired.matches_preflight(&c.preflight)
+                    || c.plan
+                        .as_ref()
+                        .is_some_and(|plan| retired.matches_plan(plan))
+            });
+            if retired
+                && let Some(timer) = job.stop_move.as_mut().and_then(|moving| moving.end_wait())
+            {
+                self.trading.retired_intent_timers.push(timer);
+            }
             if retired && let Some(timer) = job.custody.as_mut().and_then(|c| c.intent_timer.take())
             {
                 self.trading.retired_intent_timers.push(timer);

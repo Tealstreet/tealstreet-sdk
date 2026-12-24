@@ -49,7 +49,7 @@ const ORDERS_WAIT_STEADY_MS: f64 = 60_000.0;
 /// TS: OWN_WRITE_MS.
 pub const OWN_WRITE_MS: f64 = 30_000.0;
 /// TS: WHOLE_PENDING_MS.
-pub const WHOLE_PENDING_MS: f64 = 10_000.0;
+pub const WHOLE_PENDING_MS: f64 = safe_cex_engine::stop_move::SHOWN_WAIT_MS;
 /// TS: FIRST_STOP_MAX_BACKOFF_MS.
 pub const FIRST_STOP_MAX_BACKOFF_MS: f64 = 180_000.0;
 /// TS: CONSOLIDATE_RETRY_MS.
@@ -4059,8 +4059,8 @@ impl SidePass {
     ) -> Option<Rc<Order>> {
         let (view, account) = (&ctx.view, self.account.as_str());
         let named = |o: &Order| {
-            unseen.sends.iter().flat_map(|sent| &sent.ids).any(|id| {
-                *id == o.id || (!id.is_empty() && o.client_order_id.as_deref() == Some(id))
+            unseen.sends.iter().any(|sent| {
+                safe_cex_engine::stop_move::names(&sent.ids, &o.id, o.client_order_id.as_deref())
             })
         };
         let own = ctx.maintainer.own_replacements.get(&self.k);
