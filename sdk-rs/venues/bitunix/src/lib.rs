@@ -3,6 +3,7 @@ use safe_cex_engine::ControlFrame;
 mod account;
 mod codes;
 mod error;
+mod exchange_cancel;
 mod history;
 mod recovery;
 #[cfg(test)]

@@ -1,0 +1,103 @@
+//! TEAL-1190: Bitunix names no cancel reason. Frames are its `order` channel as read live
+//! 2026-12-24, moved onto the fixture market.
+mod support;
+use safe_cex_engine::exchange_cancel::EXCHANGE_CANCEL;
+use safe_cex_engine::{Action, Command, Event, LogEvent, Notice, Value};
+use support::*;
+
+const AT_ONCE: &str = "2026-12-24T16:39:03.368036000Z";
+const LATER: &str = "2026-12-24T16:39:03.468036000Z";
+
+fn row(event: &str, tif: &str, status: &str, mtime: &str, filled: &str, more: &str) -> String {
+    format!(
+        r#"{{"ch":"order","data":{{"event":"{event}","symbol":"BTCUSDT","orderId":"77","side":"Buy","effect":"{tif}","type":"Limit","qty":"131","price":"90000","mtime":"{mtime}","orderStatus":"{status}","averagePrice":"90000","dealAmount":"{filled}","clientId":"c-77"{more}}}}}"#
+    )
+}
+
+fn created(tif: &str, more: &str) -> (TestEngine, safe_cex_engine::SocketId) {
+    let (mut e, s) = startup();
+    let created = "2026-12-24T16:39:03.367735000Z";
+    event(&mut e, s, &row("CREATE", tif, "NEW", created, "0", more));
+    assert!(e.store().order("77").is_some());
+    e.drain_actions().for_each(drop);
+    (e, s)
+}
+
+fn told(e: &mut TestEngine) -> Vec<LogEvent> {
+    e.drain_actions()
+        .filter_map(|action| match action {
+            Action::Notice(Notice::Event(event)) if event.code == "order.rejected" => Some(event),
+            _ => None,
+        })
+        .collect()
+}
+
+fn ended(tif: &str, status: &str, at: &str, filled: &str, more: &str) -> Vec<LogEvent> {
+    let (mut e, s) = created(tif, more);
+    let close = row("CLOSE", tif, status, at, filled, more);
+    event(&mut e, s, &close);
+    event(&mut e, s, &close);
+    told(&mut e)
+}
+
+fn reason(event: &LogEvent) -> Option<&Value> {
+    event
+        .fields
+        .iter()
+        .find(|(key, _)| *key == EXCHANGE_CANCEL)
+        .map(|(_, value)| value)
+}
+
+#[test]
+fn a_post_only_closed_as_it_was_created_is_told_once_as_a_likely_cause() {
+    let events = ended("POST_ONLY", "CANCELED", AT_ONCE, "0", "");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(reason(&events[0]), Some(&"postOnlyInferred".into()));
+    assert!(events[0].message.contains("probably"));
+}
+
+#[test]
+fn a_cancel_that_could_be_anyones_is_silent() {
+    assert!(ended("POST_ONLY", "CANCELED", LATER, "0", "").is_empty());
+    for tif in ["GTC", "IOC", "FOK"] {
+        assert!(ended(tif, "CANCELED", AT_ONCE, "0", "").is_empty(), "{tif}");
+    }
+    assert!(ended("GTC", "FILLED", AT_ONCE, "131", "").is_empty());
+}
+
+#[test]
+fn bitunixs_own_cancel_is_told_unless_the_order_was_meant_to_end() {
+    let events = ended("GTC", "SYSTEM_CANCELED", LATER, "31", "");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(reason(&events[0]), Some(&"other".into()));
+    let filled = |name| events[0].fields.iter().find(|(key, _)| *key == name);
+    assert_eq!(filled("filled").unwrap().1, 31.0.into());
+    assert_eq!(filled("remaining").unwrap().1, 100.0.into());
+    assert!(ended("IOC", "SYSTEM_CANCELED", LATER, "31", "").is_empty());
+    let reduce = r#","reductionOnly":true"#;
+    assert!(ended("GTC", "SYSTEM_CANCELED", LATER, "0", reduce).is_empty());
+}
+
+#[test]
+fn an_order_cancelled_from_here_is_silent() {
+    let (mut e, s) = created("GTC", "");
+    e.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 5,
+            ids: vec!["77".into()],
+        }),
+    );
+    let write = requests(&mut e).remove(0);
+    reply(
+        &mut e,
+        write.id,
+        r#"{"code":0,"data":{"successList":[{"orderId":"77"}],"failureList":[]}}"#,
+    );
+    event(
+        &mut e,
+        s,
+        &row("CLOSE", "GTC", "SYSTEM_CANCELED", LATER, "0", ""),
+    );
+    assert!(told(&mut e).is_empty());
+}

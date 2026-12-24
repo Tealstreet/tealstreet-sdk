@@ -2046,6 +2046,9 @@ impl BitunixFutures {
                         row_skipped(cx, Level::Warn, "Bitunix order event missing identity");
                         return;
                     }
+                    if !tpsl {
+                        self.note_exchange_cancel(cx, &o);
+                    }
                     // Capture the reconciled parent before CREATE can synthesize defaults.
                     let execution_parent = cx
                         .store
