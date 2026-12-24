@@ -1,6 +1,7 @@
 //! Hyperliquid perpetuals: typed, deterministic state machines without I/O.
 mod account;
 mod candle_read;
+mod exchange_cancel;
 mod history;
 pub mod sign;
 mod socket_codec;
