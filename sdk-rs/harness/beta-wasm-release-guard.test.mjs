@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import test from 'node:test';
 
-import { assertCertified, assertFreshTag, assertNotHeld, createAndVerifyTag, publishedFingerprint, supersededBy } from './beta-wasm-release-guard.mjs';
+import { assertCertified, assertFreshTag, assertNotHeld, createAndVerifyTag, fetchText, publishedFingerprint, supersededBy } from './beta-wasm-release-guard.mjs';
 
 const REPO = 'Tealstreet/tealstreet-sdk';
 const TAG = 'rust-beta-wasm-aaaaaaaaaaa';
@@ -371,4 +373,28 @@ test('an early release and its completed-workflow fallback publish the same inpu
   assert.equal(await trigger(), 'published');
   assert.equal(await trigger(), 'no-op');
   assert.equal(calls.filter(call => call.startsWith('POST ')).length, 1);
+});
+
+// TEAL-1123: releases share one queue, so a request that never ends would hold up every later release.
+test('a request that stalls before its headers or during its body fails naming itself', { timeout: 10_000 }, async () => {
+  const server = createServer((request, response) => {
+    if (request.url === '/ok') response.end('done');
+    if (request.url === '/body') response.write('partial');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    assert.deepEqual(await fetchText(`${base}/ok`), { ok: true, status: 200, text: 'done' });
+    await assert.rejects(fetchText(`${base}/headers`, {}, { timeoutMs: 200 }), /^Error: GET http\S+\/headers did not finish within 0\.2s$/);
+    await assert.rejects(fetchText(`${base}/body`, { method: 'POST' }, { timeoutMs: 200 }), /^Error: POST http\S+\/body did not finish within 0\.2s$/);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test('a failure other than the timeout keeps its own error, and every guard request has the timeout', async () => {
+  await assert.rejects(fetchText('https://example.invalid', {}, { fetchImpl: async () => { throw new Error('refused'); } }), /^Error: refused$/);
+  const source = readFileSync(new URL('./beta-wasm-release-guard.mjs', import.meta.url), 'utf8');
+  assert.equal(source.match(/\bfetch(?:Impl)?\(/g).length, 1, 'only fetchText may call fetch');
 });

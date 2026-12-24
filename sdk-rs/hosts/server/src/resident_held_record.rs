@@ -54,6 +54,8 @@ pub struct HeldSides {
     /// When a resident last kept `confirmed` or `trades` (epoch ms): the entry outlives its accounts until
     /// `DELEGATED_RETENTION` past it.
     kept_at: f64,
+    /// How many placements of a side in a row were taken and never listed, by `side_key`.
+    unlisted: BTreeMap<String, usize>,
 }
 
 /// How long an entry with confirmed stops or open trades and nothing held is kept with no account using it: a
@@ -230,6 +232,45 @@ impl HeldSides {
             .collect();
         for side in ended {
             self.release(&side, now);
+        }
+    }
+
+    /// Ends each hold whose stop a later read proves absent, so its side may be tried again. The last of
+    /// `MAX_UNSEEN_REPLACEMENTS` in a row stays held until the side is flat, and so does the first
+    /// where a second stop could open a position.
+    pub(super) fn end_unlisted(&mut self, now: f64, store: &super::AlgoStore) {
+        let absent: Vec<(String, bool, bool)> = self
+            .sides
+            .iter()
+            .filter(|(_, held)| held.did_not_land(store))
+            .map(|(side, held)| {
+                let flat = held.guards_nothing(store, super::guarded(held.side));
+                let harmless = super::enforces_reduce_only(&store.venue, &held.symbol);
+                (side.clone(), flat, harmless)
+            })
+            .collect();
+        for (side, flat, harmless) in absent {
+            let before = self.unlisted.get(&side).copied().unwrap_or(0);
+            if flat {
+                self.unlisted.remove(&side);
+            } else if harmless && before + 1 < super::MAX_UNSEEN_REPLACEMENTS {
+                self.unlisted.insert(side.clone(), before + 1);
+            } else {
+                continue;
+            }
+            self.release(&side, now);
+        }
+    }
+
+    /// Whether the last placement on `side` was taken and never listed.
+    pub(super) fn was_unlisted(&self, side: &str) -> bool {
+        self.unlisted.contains_key(side)
+    }
+
+    /// These sides show a placed stop: the next unlisted one there is the first again.
+    pub(super) fn forget_unlisted(&mut self, sides: &[String]) {
+        for side in sides {
+            self.unlisted.remove(side);
         }
     }
 
@@ -692,13 +733,51 @@ mod tests {
         let mut sides = HeldSides::default();
         sides.hold(
             key.clone(),
-            Unresolved::placed("BTCUSDT", SELL, BTreeSet::new(), Some("tsasltagged".into())),
+            Unresolved::placed(
+                "BTCUSDT",
+                SELL,
+                BTreeSet::new(),
+                Some("tsasltagged".into()),
+                1.0,
+            ),
             1_000.0,
         );
         sides.restore(&other_box(3_000.0, true, &[]), "main", NOW);
         let merged = &sides[&key];
         assert!(merged.tag.is_none());
         assert_eq!(merged.restored, Some(3_000.0));
+    }
+
+    // TEAL-1087: a second stop may open a position on Coinbase US futures, so there a read that does not
+    // show the first never frees the side; only the side being flat does
+    #[test]
+    fn an_unlisted_stop_frees_its_side_only_where_reduce_only_is_enforced() {
+        for (venue, symbol, frees) in [
+            ("hyperliquid", "BTC", true),
+            ("bitrue", "BTCUSDT", true),
+            ("coinbase", "BTC-PERP-INTX", true),
+            ("coinbase", "BIT-26DEC26-CDE", false),
+        ] {
+            let mut store = super::super::tests::long_store();
+            store.venue = venue.into();
+            store.orders.clear();
+            store.positions[0].symbol = symbol.into();
+            let key = side_key(symbol, SELL);
+            let mut sides = HeldSides::default();
+            let mut placed = Unresolved::placed(symbol, SELL, ids(&["new"]), None, 1.0);
+            placed.since = 1_000.0;
+            sides.hold(key.clone(), placed, 1_000.0);
+            store.account_orders_read_at = Some(10_999.0);
+            sides.end_unlisted(11_000.0, &store);
+            assert!(sides.contains_key(&key), "{venue} {symbol}: asked too soon");
+            store.account_orders_read_at = Some(11_000.0);
+            sides.end_unlisted(11_000.0, &store);
+            assert_eq!(sides.contains_key(&key), !frees, "{venue} {symbol}");
+            store.positions[0].contracts = 0.0;
+            store.positions[0].notional = 0.0;
+            sides.end_unlisted(12_000.0, &store);
+            assert!(!sides.contains_key(&key), "{venue} {symbol}: flat");
+        }
     }
 
     // re-dated past the release, ids could claim a stop the trader took before it

@@ -1,4 +1,6 @@
 //! Partial activation permits place/reduce-only close, never the later action set.
+// The protected signer store is Linux-only, so tests that need it are Linux-only too.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 use super::*;
 
 async fn refuses_before_native_handoff(method: &str, args: Value) {
@@ -32,6 +34,7 @@ async fn refuses_before_native_handoff(method: &str, args: Value) {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn partial_activation_amend_is_visibly_refused_before_handoff() {
     refuses_before_native_handoff(
@@ -41,6 +44,7 @@ async fn partial_activation_amend_is_visibly_refused_before_handoff() {
     .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn partial_activation_cancel_is_visibly_refused_before_handoff() {
     refuses_before_native_handoff(
@@ -50,11 +54,13 @@ async fn partial_activation_cancel_is_visibly_refused_before_handoff() {
     .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn partial_activation_cancel_all_is_visibly_refused_before_handoff() {
     refuses_before_native_handoff("cancelAllOrders", json!([])).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn partial_activation_cancel_all_refuses_without_waiting_for_a_busy_store() {
     use std::future::Future as _;
@@ -94,11 +100,13 @@ async fn partial_activation_cancel_all_refuses_without_waiting_for_a_busy_store(
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn partial_activation_nuke_is_visibly_refused_before_handoff() {
     refuses_before_native_handoff("nuke", json!([])).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn partial_activation_cannot_bypass_the_action_gate_through_exec_or_algo_start() {
     tokio::task::LocalSet::new()
@@ -218,11 +226,13 @@ async fn restore_is_refused(rows: Value) {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn partial_activation_running_restore_is_visibly_refused() {
     restore_is_refused(json!([restored_twap("running", "running", false)])).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn partial_activation_mixed_restore_is_visibly_refused() {
     restore_is_refused(json!([
@@ -232,6 +242,7 @@ async fn partial_activation_mixed_restore_is_visibly_refused() {
     .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn partial_activation_paused_restore_and_cleanup_preserve_dispatch() {
     tokio::task::LocalSet::new()
@@ -399,11 +410,13 @@ async fn native_restore_is_refused(chaser: bool) {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn partial_activation_native_market_restore_is_refused() {
     native_restore_is_refused(false).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn partial_activation_native_chaser_restore_is_refused() {
     native_restore_is_refused(true).await;
@@ -422,6 +435,7 @@ fn decoded_restored_twap(
     row
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn partial_activation_decoded_running_restore_is_visibly_refused() {
     for status in [json!("running"), json!({"running":null})] {
@@ -434,6 +448,7 @@ async fn partial_activation_decoded_running_restore_is_visibly_refused() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn partial_activation_mixed_decoded_restore_is_visibly_refused() {
     restore_is_refused(json!([
@@ -451,6 +466,7 @@ async fn partial_activation_mixed_decoded_restore_is_visibly_refused() {
     .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn partial_activation_decoded_paused_restore_preserves_dispatch() {
     tokio::task::LocalSet::new()
@@ -489,6 +505,7 @@ async fn partial_activation_decoded_paused_restore_preserves_dispatch() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn partial_activation_decoded_row_restore_is_visibly_refused() {
     let row = decoded_restored_twap(
