@@ -132,13 +132,15 @@ round trip), `draining`, `fenced`, `busy`, `unavailable`.
 3. The size cap, on the rounded order's USD notional (inverse: contracts × contract size), every
    close leg included. A buy is measured at its own price, or the last price for a market order; a
    sell at the higher of its limit and the current bid, or the last price without a bid. With neither
-   it is `sizeUnavailable`. An action that opens and names no `maxOrderUsd` is `overSizeCap`. It applies to each order by itself, never to their sum. It refuses the whole action; it never
+   it is `sizeUnavailable`. An action that opens and names no `maxOrderUsd` is `overSizeCap`: on spot every
+   buy opens, reduce-only or not, and no sell does; elsewhere every order or chase opens unless it is
+   reduce-only and the venue enforces that itself (`Capabilities::reduce_only_enforced`). A close
+   never opens. The cap applies to each order by itself, never to their sum. It refuses the whole action; it never
    shrinks, so a position larger than the cap is not closed by the automation. A linear
    market quoted in anything but a USD quote (`safe_cex_symbols::USD_QUOTES`) cannot be compared
    with it and refuses `sizeUnavailable` when a cap is set.
-4. The enforced-risk interim (§14), for openings only. A close passes; a reduce-only order or chase
-   passes where the venue enforces reduce-only itself (`Capabilities::reduce_only_enforced`) and is an
-   opening elsewhere. Spot is outside enforced risk, as for hand-placed orders. A
+4. The enforced-risk interim (§14), for the openings of step 3 outside spot. Closes pass, and so does
+   every spot order, reduce-only or not, as when placed by hand. A
    missing or older reported revision refuses `riskPolicyStale`; enforced risk on refuses
    `enforcedRiskOn`.
 5. A governed order opening (not yet reachable: step 4 refuses it) asks the farthest-bracket record
@@ -152,13 +154,16 @@ round trip), `draining`, `fenced`, `busy`, `unavailable`.
    if an earlier leg was sent. On a venue that fences its writes (`fences_command_writes`) each
    command also carries both as its send authority, so a leg queued past either is not signed.
    Every order leg and chase start also passes the user's own drain check, as hand-placed ones do
-   (`draining`), and a chase start rechecks the deadline, the resident key and the account's owner.
+   (`draining`).
+   A shutdown waits for an order already sent, within its own limit, and reports the result; a later
+   close leg is `refused`/`notSent`, and an action the host never started is `draining`. A chase start rechecks the deadline, the resident key and the account's owner.
    A chase is capped at its planning quote; it then reprices a fixed size, so its notional
    follows the market.
 
 **Interim placeholder.** The resident's reported policy comes from TEAL-656 checkbox 1 (SDK
 #4425, `Running::automation_risk_policy`). Until that lands, `reported_risk_policy` returns
-none, so every automated opening outside spot refuses `riskPolicyStale`; closes and reduce-only orders run.
+none, so every automated opening outside spot refuses `riskPolicyStale`. Closes, spot orders and reduce-only
+orders the venue itself enforces run; a reduce-only order it does not enforce is an opening and is refused.
 
 ## The exact market
 

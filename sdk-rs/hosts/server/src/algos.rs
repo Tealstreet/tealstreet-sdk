@@ -184,6 +184,8 @@ pub struct Running {
     ended: Arc<tokio::sync::watch::Sender<u64>>,
     user: OnceLock<Arc<crate::user_drain::User>>,
     work: Mutex<(Vec<crate::user_drain::Job>, usize)>,
+    /// Automations with an order handed off and no answer to their route yet (`AutomationSent`).
+    automations: AtomicUsize,
     lease: OnceLock<crate::router_lease::Permit>,
     lease_parked: AtomicBool,
     restores: OnceLock<crate::interruption::RestoreGuard>,
@@ -222,6 +224,7 @@ impl Running {
             ended,
             user: OnceLock::new(),
             work: Mutex::default(),
+            automations: AtomicUsize::new(0),
             lease: OnceLock::new(),
             lease_parked: AtomicBool::new(false),
             restores: OnceLock::new(),
@@ -377,7 +380,23 @@ impl Running {
     }
 
     pub(crate) fn jobs(&self) -> (Vec<crate::user_drain::Job>, usize) {
-        self.work.lock().unwrap().clone()
+        let (jobs, pending) = self.work.lock().unwrap().clone();
+        (jobs, pending + self.automations.load(Ordering::Acquire))
+    }
+
+    /// Whether this user or the box is draining, so no new order or job may start.
+    fn draining(&self) -> bool {
+        self.user.get().is_some_and(|user| user.admit().is_err())
+    }
+
+    /// Waits until every automation order already handed off is answered.
+    async fn automations_settled(&self) {
+        let mut ended = self.ended.subscribe();
+        while self.automations.load(Ordering::Acquire) > 0 {
+            if ended.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     pub(crate) fn refresh(&self, chases: &[ActiveChaser], twaps: &[Value], pending: usize) {
@@ -1137,7 +1156,26 @@ impl AccountPort for Port {
     }
 }
 
-/// `automation::Run`'s send gates, carried to its order legs.
+/// Counts an automation as pending work from its first order's hand-off until its route is
+/// answered, so a drain waits for it.
+struct AutomationSent(Arc<Running>);
+
+impl AutomationSent {
+    fn new(running: &Arc<Running>) -> Self {
+        running.automations.fetch_add(1, Ordering::AcqRel);
+        Self(running.clone())
+    }
+}
+
+impl Drop for AutomationSent {
+    fn drop(&mut self) {
+        self.0.automations.fetch_sub(1, Ordering::AcqRel);
+        self.0
+            .ended
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+}
+
 /// Why `may_start` said no.
 fn not_started(deadline_ms: u64) -> crate::automation::Reason {
     if crate::accounts::now_ms() >= deadline_ms {
@@ -1147,10 +1185,12 @@ fn not_started(deadline_ms: u64) -> crate::automation::Reason {
     }
 }
 
+/// `automation::Run`'s send gates, carried to its order legs.
 struct AutomationGates {
     deadline_ms: u64,
     may_start: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     authority: Option<safe_cex_engine::CommandAuthority>,
+    started: Arc<AtomicBool>,
     running: Arc<Running>,
     /// The account's automation turn, let go when the last leg settles or the task is dropped.
     _turn: std::sync::Arc<crate::automation_lanes::Turn>,
@@ -1172,36 +1212,17 @@ async fn run_automation_orders(
         deadline_ms,
         may_start,
         authority,
+        started,
         running,
         _turn,
     } = gates;
+    let mut pending = None;
     let single = orders.len() == 1;
     let intent = Value::String(intent_id.clone());
     let mut receipts = Vec::with_capacity(orders.len());
     for mut order in orders {
         let not_sent =
             |message: &str| Err(serde_json::json!({"message": message, "outcome": "notSent"}));
-        // A leg starting past the envelope's life, or once the resident key stopped signing,
-        // is not sent; earlier legs keep their outcome.
-        if !may_start() {
-            let reason = not_started(deadline_ms);
-            let message = if reason == crate::automation::Reason::Expired {
-                "not sent: the automation expired"
-            } else {
-                "not sent: the account is no longer Delegated"
-            };
-            if receipts.is_empty() {
-                let _ = reply.send(crate::automation::RunResult::Refused(reason));
-                return;
-            }
-            receipts.push(crate::session::delegated_intent_receipt(
-                &intent,
-                None,
-                0,
-                not_sent(message),
-            ));
-            continue;
-        }
         let Some(params) = order.as_object_mut() else {
             receipts.push(crate::session::delegated_intent_receipt(
                 &intent,
@@ -1269,13 +1290,19 @@ async fn run_automation_orders(
             ));
             continue;
         };
-        // Held only through the hand-off, like every hand-placed start.
+        // Every check and the hand-off run under one admission.
+        // A leg starting past the envelope's life, or once the resident key stopped signing,
+        // is not sent; earlier legs keep their outcome.
         let sent = {
             let admission = running.user.get().map(|user| user.admit());
             if matches!(admission, Some(Err(_))) {
-                None
+                Err(crate::automation::Reason::Draining)
+            } else if !may_start() {
+                Err(not_started(deadline_ms))
             } else {
-                Some(port.dispatch(
+                started.store(true, Ordering::Release);
+                pending.get_or_insert_with(|| AutomationSent::new(&running));
+                Ok(port.dispatch(
                     typed,
                     false,
                     authority.clone(),
@@ -1285,20 +1312,27 @@ async fn run_automation_orders(
                 ))
             }
         };
-        let Some(sent) = sent else {
-            if receipts.is_empty() {
-                let _ = reply.send(crate::automation::RunResult::Refused(
-                    crate::automation::Reason::Draining,
+        let sent = match sent {
+            Ok(sent) => sent,
+            Err(reason) => {
+                if receipts.is_empty() {
+                    let _ = reply.send(crate::automation::RunResult::Refused(reason));
+                    return;
+                }
+                receipts.push(crate::session::delegated_intent_receipt(
+                    &intent,
+                    None,
+                    0,
+                    not_sent(match reason {
+                        crate::automation::Reason::Draining => {
+                            "not sent: the cloud server is moving this account"
+                        }
+                        crate::automation::Reason::Expired => "not sent: the automation expired",
+                        _ => "not sent: the account is no longer Delegated",
+                    }),
                 ));
-                return;
+                continue;
             }
-            receipts.push(crate::session::delegated_intent_receipt(
-                &intent,
-                None,
-                0,
-                not_sent("not sent: the cloud server is moving this account"),
-            ));
-            continue;
         };
         let answer = match sent.await {
             Ok(text) => serde_json::from_str(&text).map_err(|_| {
@@ -2784,7 +2818,7 @@ pub(crate) async fn run_with_identity(
                 }
                 Some(AlgoInput::Automation(run)) => {
                     use crate::automation::{Reason, RunResult, Work};
-                    let crate::automation::Run { work, intent_id, deadline_ms, may_start, authority, audit, owner, turn, reply } = *run;
+                    let crate::automation::Run { work, intent_id, deadline_ms, may_start, authority, started, audit, owner, turn, reply } = *run;
                     if !running.io_allowed() {
                         let _ = reply.send(RunResult::Refused(Reason::Fenced));
                         continue;
@@ -2809,6 +2843,7 @@ pub(crate) async fn run_with_identity(
                                 let _ = reply.send(RunResult::Refused(reason));
                                 continue;
                             }
+                            started.store(true, Ordering::Release);
                             let started = serde_json::from_value::<safe_cex_chaser::ChaserOptions>(options)
                                 .map_err(|_| "The chase wasn't started".to_owned())
                                 .and_then(|options| book.start(options));
@@ -2827,7 +2862,7 @@ pub(crate) async fn run_with_identity(
                             });
                         }
                         Work::Orders(orders) => {
-                            cx.spawn(run_automation_orders(port.clone(), who.venue.clone(), orders, intent_id, AutomationGates { deadline_ms, may_start, authority, running: running.clone(), _turn: turn }, audit, reply));
+                            cx.spawn(run_automation_orders(port.clone(), who.venue.clone(), orders, intent_id, AutomationGates { deadline_ms, may_start, authority, started, running: running.clone(), _turn: turn }, audit, reply));
                         }
                         Work::Nothing => {
                             let _ = reply.send(RunResult::Orders(Vec::new()));
@@ -3066,6 +3101,9 @@ pub(crate) async fn run_with_identity(
     let settling = async {
         twap.placements_settled().await;
         book.shutdown(reason).await;
+        if running.draining() {
+            running.automations_settled().await;
+        }
         if leaving.is_some() {
             port.own_orders.cancels_answered().await;
         }
