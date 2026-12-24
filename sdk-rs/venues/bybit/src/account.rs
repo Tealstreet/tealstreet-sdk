@@ -1092,6 +1092,7 @@ pub fn map_position(
     store: &Store,
     margin_type: MarginType,
     now: f64,
+    venue_now: f64,
 ) -> MappedPosition {
     let entry_price = present(&p.avg_price)
         .or(present(&p.entry_price))
@@ -1193,7 +1194,7 @@ pub fn map_position(
             maintenance_margin: present(&p.position_mm)
                 .map(float)
                 .filter(|margin| margin.is_finite()),
-            settlement: store.option_settlement(&p.symbol, now),
+            settlement: store.option_settlement(&p.symbol, venue_now),
             mark: option_mark,
         }),
         position: Position {
@@ -1661,8 +1662,9 @@ impl BybitLinear {
         row: &PositionRow<'_>,
         store: &Store,
         now: f64,
+        venue_now: f64,
     ) -> MappedPosition {
-        let mut mapped = map_position(row, store, self.margin_type(), now);
+        let mut mapped = map_position(row, store, self.margin_type(), now, venue_now);
         if self.variant.is_hyro() {
             mapped.position.id = row.symbol.to_string();
             mapped.position.position_mode = Some(PositionMode::Oneway);
@@ -3067,7 +3069,7 @@ impl BybitLinear {
                 cx.store.invalidate_positions();
                 continue;
             }
-            let mapped = self.map_account_position(row, cx.store, cx.now);
+            let mapped = self.map_account_position(row, cx.store, cx.now, cx.protocol_now());
             let position = mapped.position;
             let mut option_rows = cx.store.position_options().unwrap_or_default().to_vec();
             option_rows.retain(|row| row.position_id != position.id);
@@ -3474,7 +3476,7 @@ impl BybitLinear {
                         self.reject_position_item(cx, rejected, item);
                     }
                 } else {
-                    rows.push(self.map_account_position(&row, cx.store, cx.now));
+                    rows.push(self.map_account_position(&row, cx.store, cx.now, cx.protocol_now()));
                 }
             }
             _ => {}
@@ -4564,7 +4566,7 @@ mod tests {
                     ..Default::default()
                 }]);
             }
-            let mapped = map_position(&native, &store, MarginType::Cross, 1000.0).position;
+            let mapped = map_position(&native, &store, MarginType::Cross, 1000.0, 1000.0).position;
             assert_eq!(mapped.contracts, 2.0);
             assert_eq!(
                 mapped.unrealized_pnl,

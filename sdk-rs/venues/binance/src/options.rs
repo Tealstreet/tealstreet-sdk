@@ -464,7 +464,7 @@ impl BinanceFutures {
             greeks,
             mark_iv: polled.and_then(|mark| mark.iv),
             maintenance_margin: None,
-            settlement: cx.store.option_settlement(&row.symbol, cx.now),
+            settlement: cx.store.option_settlement(&row.symbol, cx.protocol_now()),
             mark,
         }
     }
