@@ -759,6 +759,10 @@ export class RustEngineExchange extends BaseExchange {
   private sharedPublicFeed?: RustPublicFeedClient;
   /** Each chain view's option window, by view (TEAL-429). */
   private readonly optionViews = new Map<string, readonly string[]>();
+  /** What the host reads, once it has said; until then the engine streams every ticker. */
+  private declaredTickers?: readonly string[] | 'all';
+  private accountTickers: readonly string[] = [];
+  private stopAccountTickers?: () => void;
   /** The held and working options last named to the shared public feed. */
   private sharedHeldOptions: readonly string[] = [];
   private stopSharedHeldOptions?: () => void;
@@ -1456,27 +1460,83 @@ export class RustEngineExchange extends BaseExchange {
   /** Every open chain view's window, so a recovering worker can register them again. */
   getOptionInterest = (): Array<[viewId: string, symbols: readonly string[]]> => [...this.optionViews];
 
+  /**
+   * Streams tickers only for these symbols, beside whatever the account holds, works or
+   * runs an algo on; `'all'` streams every market, for a host with a list of them open
+   * (TEAL-943). Never called, every ticker streams. Only an engine that reads an old price
+   * again before trading on it is told (`helpers.tickerInterest`: Bybit); every other venue
+   * streams what it did before, and options follow `setOptionInterest` and active symbols.
+   */
+  setTickerInterest = (interest: readonly string[] | 'all') => {
+    const next =
+      interest === 'all'
+        ? interest
+        : [...new Set(interest.filter((symbol) => typeof symbol === 'string' && symbol.trim()))].sort();
+    // Sent every time: a worker that attached since the last call has not heard it.
+    if (this.isWorkerMirror) this.emitter.emit('ui:state', { tickerInterest: next });
+    const previous = this.declaredTickers;
+    if (previous === next || (Array.isArray(previous) && next !== 'all' && sameSymbols(previous, next))) return;
+    this.declaredTickers = next;
+    if (this.helperCapabilities.tickerInterest !== true) return;
+    this.watchAccountTickers();
+    this.sendTickerInterest();
+  };
+
+  /** What `setTickerInterest` last named; undefined while every ticker streams by default. */
+  getTickerInterest = (): readonly string[] | 'all' | undefined => this.declaredTickers;
+
+  private sendTickerInterest() {
+    if (this.declaredTickers === undefined || this.helperCapabilities.tickerInterest !== true) return;
+    const symbols =
+      this.declaredTickers === 'all' ? null : [...new Set([...this.declaredTickers, ...this.accountTickers])];
+    this.subscriptionCommand({ op: 'setTickerInterest', symbols });
+  }
+
+  /** Algos live in the host, not the venue, so a TWAP between slices is known only here. */
+  private watchAccountTickers() {
+    if (this.stopAccountTickers || this.isDisposed) return;
+    let seen: readonly unknown[] = [];
+    const sync = () => {
+      const { positions, orders, activeChasers, activeTWAPs } = this.store;
+      const slices = [positions, orders, activeChasers, activeTWAPs];
+      if (slices.every((slice, index) => slice === seen[index])) return;
+      seen = slices;
+      const symbols = new Set(this.heldSymbols());
+      for (const chaser of activeChasers) if (!chaser.isStopped) symbols.add(chaser.symbol);
+      for (const twap of activeTWAPs) if (twap.status !== 'completed' && !twap.markForCleanup) symbols.add(twap.symbol);
+      const next = [...symbols].sort();
+      if (sameSymbols(this.accountTickers, next)) return;
+      this.accountTickers = next;
+      if (this.declaredTickers !== 'all') this.sendTickerInterest();
+    };
+    this.stopAccountTickers = this.store.subscribe(sync);
+    sync();
+  }
+
   /** The active ticker symbols plus every view's option window; empty still means every ticker. */
-  private tickerInterest(): string[] {
+  private activeTickers(): string[] {
     const symbols = new Set(this.getActiveTickerSymbols());
     for (const window of this.optionViews.values()) for (const symbol of window) symbols.add(symbol);
     return [...symbols];
   }
 
-  /** Options with a position or a live order: an account on the shared feed names them itself. */
-  private heldOptions(): string[] {
-    const markets = this.store.marketsBySymbol;
+  /** Symbols with a position or a live order. */
+  private heldSymbols(): string[] {
     const held = new Set<string>();
-    for (const position of this.store.positions)
-      if (position.contracts !== 0 && markets[position.symbol]?.option) held.add(position.symbol);
+    for (const position of this.store.positions) if (position.contracts !== 0) held.add(position.symbol);
     for (const order of this.store.orders)
-      if (order.status !== OrderStatus.Closed && order.status !== OrderStatus.Canceled && markets[order.symbol]?.option)
-        held.add(order.symbol);
+      if (order.status !== OrderStatus.Closed && order.status !== OrderStatus.Canceled) held.add(order.symbol);
     return [...held].sort();
   }
 
+  /** An account on the shared feed names its own held options: that engine holds nothing. */
+  private heldOptions(): string[] {
+    const markets = this.store.marketsBySymbol;
+    return this.heldSymbols().filter((symbol) => markets[symbol]?.option);
+  }
+
   private updateTickerSymbols = () => {
-    const symbols = this.tickerInterest();
+    const symbols = this.activeTickers();
     this.sharedPublicFeed?.send({
       op: 'tickerSymbols',
       symbols: [...new Set([...symbols, ...this.sharedHeldOptions])],
@@ -1589,6 +1649,7 @@ export class RustEngineExchange extends BaseExchange {
     if (this.isDisposed || this.host !== host || this.isDelegatedMirror) return false;
     this.frameFed = true;
     host.start();
+    this.sendTickerInterest();
     const multiplier = this.options.tuning?.dataUpdateThrottleMultiplier || 1;
     this.flushTimers.push(setInterval(() => this.host?.flush(), STORE_FLUSH_MS * multiplier));
     host.flush();
@@ -2966,6 +3027,7 @@ export class RustEngineExchange extends BaseExchange {
     if (this.engineFailure) throw this.engineFailure;
     if (this.isDisposed || !this.host) throw new Error('Exchange disposed during startup');
     this.updateTickerSymbols();
+    this.sendTickerInterest();
     if (this.engineFailure) throw this.engineFailure;
     // Books, candles and fills go out at the venue's book cadence, the rest
     // at the store's, matching what the TS worker posts today.
@@ -5102,6 +5164,8 @@ export class RustEngineExchange extends BaseExchange {
     this.stopWorkerCapabilitySync = undefined;
     this.stopSharedHeldOptions?.();
     this.stopSharedHeldOptions = undefined;
+    this.stopAccountTickers?.();
+    this.stopAccountTickers = undefined;
     this.sharedPublicFeed?.dispose();
     this.sharedPublicFeed = undefined;
     this.stopInProcessFeed?.();

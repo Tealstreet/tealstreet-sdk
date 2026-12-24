@@ -75,7 +75,8 @@ stream only for interest, at the venue's own rate. No feed is slowed.
   or not a view is open. A filled or cancelled order row that lingers in the store does
   not count.
 - **Non-option tickers never read the set.** On Bybit, linear, inverse and spot ticker
-  topics are unchanged whatever the set holds.
+  topics are unchanged whatever the set holds; `setTickerInterest` narrows those
+  ([`ticker-interest.md`](ticker-interest.md)).
 - **Shared public feed.** An empty demand still means every ticker, but it never drops
   another account's named options, and a demand naming only options still wants every
   other ticker. Its engine holds no positions, so each attached account adds its own held

@@ -1025,6 +1025,7 @@ impl WeexFutures {
                             bybit_slippage_tolerance_ticks: None,
                             implied_volatility: None,
                             attached_stop_scope: None,
+                            replaces_order_id: None,
                         };
                         // WEEX has no regular-order modify: a replacement it refuses after the
                         // cancel has landed loses the order, so a band breach never cancels (TEAL-244).
