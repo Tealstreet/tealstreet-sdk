@@ -105,12 +105,13 @@ const replay = (ops: readonly Op[], from: EnforcedRiskReservations = NO_RESERVAT
 };
 
 /**
- * TEAL-1150 is not ported yet: the TS ledger keeps each fill's order id so a later answer can claim it, and Rust has
- * neither field. The draws never answer with an id a fill was heard under, so only these fields differ; drop this with
- * the port, and draw such answers.
+ * TEAL-1150 is not ported yet. Rust lacks the late claim by a fill's `orderId`, `openFillJournal` with the resting rule
+ * it needs (`restsUnfilled`, `firstFillAt`), and `landedFills`; README, "Known gap". The draws open no journal early and
+ * never answer with an id a fill was heard under, so only these fields differ and a pass says nothing about the three.
+ * Drop this with the port, and draw them.
  */
 const asRustHolds = (state: EnforcedRiskReservations) => ({
-  ...state,
+  sends: state.sends.map(({ restsUnfilled: _rests, firstFillAt: _first, ...send }) => send),
   journals: state.journals.map(({ landedFills: _landed, ...journal }) => ({
     ...journal,
     fills: journal.fills.map(({ orderId: _id, ...fill }) => fill),

@@ -44,8 +44,13 @@ than the target. Clamped targets and pre-entry tightening use tick equality.
 
 `tests/order_counted_twice.rs` pins two over-counts, each putting the stop too near. `read_store_book` reserves
 resting rows on a new ledger every pass, so a part-filled entry's filled lots count beside the position until it is
-done. `reservations.rs` lacks the TypeScript ledger's late claim of fills by order id; `parity/reservationFamilies.ts`
-drops the fields it has not ported.
+done. `reservations.rs` counts high where the TypeScript ledger settles, and `parity/reservationFamilies.ts` drops the
+fields it lacks (no Rust host runs these operations yet). Three things are not ported, and no parity draw reaches them:
+
+- **The late claim by order id** (`learnVenueIds`): a fill heard before the answer names its order is never matched to it.
+- **`openFillJournal`**, with the rule that an order resting unfilled leaves the early journal (`restsUnfilled`,
+  `firstFillAt`): Rust starts every journal at the first fill, so a position frame that beats the fill counts twice.
+- **`landedFills`**: a venue read while an answer is pending drops the fills that answer would have claimed.
 
 ## Parity: the TypeScript is the oracle
 

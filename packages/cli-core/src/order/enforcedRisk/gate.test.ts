@@ -405,6 +405,26 @@ describe('reservations price the next order beside the last', () => {
     },
   );
 
+  it('never takes a position missing from an incomplete list for one that opened when it shows', async () => {
+    const exchange = exchangeWith();
+    Object.assign(exchange.store!.loaded!, { positionsComplete: false });
+    const sent = prepareCliOrder(exchange, marketBuy(0.05));
+    await exchange.placeOrder!(sent);
+    noteCliEnforcedRiskFill(exchange, {
+      symbol: MARKET.symbol,
+      side: OrderSide.Buy,
+      price: 60_000,
+      amount: sent.amount,
+      orderId: 'venue-1',
+    } as OrderFillEvent);
+    noteCliPositions(ACCOUNT, exchange, MARKET.symbol);
+    // the row was there all along and shows now, without our fill: the order is still to land
+    exchange.store!.positions = [openPosition(PositionSide.Long, sent.amount, 60_000)];
+    Object.assign(exchange.store!.loaded!, { positionsComplete: true });
+    noteCliPositions(ACCOUNT, exchange, MARKET.symbol);
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(1);
+  });
+
   const timingOut = () =>
     exchangeWith({
       placeOrder: vi.fn(async () => {

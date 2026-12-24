@@ -1,5 +1,5 @@
 //! TEAL-1150, not fixed here: where the Rust side still counts one order more than once. Each test pins
-//! today's count beside the right one, so the fix has to change it. The TypeScript ledger's fix and its
+//! today's count beside the right one, so the fix has to change it. The last pins what is already ported. The TypeScript ledger's fix and its
 //! arrival-order tests are in `packages/script-api-core/src/order/enforcedRiskReservations.ts`.
 
 use safe_cex_enforced_risk::auto_stop_price;
@@ -121,4 +121,42 @@ fn the_ledger_counts_an_order_filled_before_its_answer_three_times() {
         .sum();
     // beside the position's 1: the send and its own fill, where nothing should be left
     assert_eq!((pending, heard), (1.0, 1.0));
+}
+
+/// A market order filled in more parts than the ledger enumerates settles from its fills, as in TypeScript, and stays
+/// held while a part of the move is unexplained.
+#[test]
+fn an_order_filled_in_twenty_parts_settles_from_its_fills() {
+    for (side, leg, sign) in [
+        ("buy", "net", 1.0),
+        ("sell", "net", -1.0),
+        ("buy", "long", 1.0),
+        ("sell", "short", 1.0),
+    ] {
+        let trade = |extra: Value| {
+            let mut all = json!({
+                "account": "main", "symbol": "SYM", "leg": leg, "side": side, "price": 100
+            });
+            let extra = extra.as_object().unwrap().clone();
+            all.as_object_mut().unwrap().extend(extra);
+            all
+        };
+        let send = trade(json!({
+            "sendId": "s0", "clientIds": [], "venueOrderIds": ["v0"], "nativeSize": 1, "marketFilled": true
+        }));
+        let mut state = reserve_send(&no_reservations(), &of(send)).unwrap();
+        for part in 0..20 {
+            let fill = trade(json!({ "nativeSize": 0.05, "orderId": "v0", "heardAt": part }));
+            state = record_fill(&state, &of(fill), Some(0.0));
+        }
+        // 19 of the parts landed, but not which: every one still counts
+        let most = absorb_fills(&state, "main", "SYM", &of(json!({ leg: sign * 0.95 })));
+        assert_eq!(most.journals[0].fills.len(), 20, "{side} {leg}");
+
+        let all = absorb_fills(&state, "main", "SYM", &of(json!({ leg: sign })));
+        assert!(
+            all.sends.is_empty() && all.journals.is_empty(),
+            "{side} {leg}"
+        );
+    }
 }

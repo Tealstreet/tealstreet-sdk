@@ -1182,11 +1182,22 @@ were bounded by the independent venue walk before refreshing the digests.
     row's id) claims it once that exact id is bound, on the same leg and side; never by size, price or
     time. A venue read keeps such fills as `landedFills` while an answer is pending. Hosts call
     `openFillJournal` beside each `reserveSend`, with the store position then (null while positions are not
-    loaded), so a frame that beats the fill is not taken for the position before it, and call `absorbFills`
-    after every fill and answer too, since no later frame need come. Unproven, both count: that puts a stop
-    too near, where the opposite would put it past the max loss. `enforcedRiskReservations.test.ts` plays
-    every arrival order. Accepted edge: an unreserved order's frame that beats its fill (against the premise
-    below) and matches a send's heard fill hides that send until its own frame arrives.
+    loaded, and for a leg that reads zero on an incomplete list: a missing row is not flat), so a frame that
+    beats the fill is not taken for the position before it, and call `absorbFills` after every fill and answer
+    too, since no later frame need come. Unproven, both count, bar the accepted edge below: that puts a stop too
+    near, where the opposite would put it past the max loss. `enforcedRiskReservations.test.ts` plays every
+    arrival order.
+    - **An order that rests leaves the early journal** (lead ruling, 2026-12-24). Once its answer, a timeout or a
+      row comes and none of its fills was heard, a send that can rest (anything but a market order with no
+      trigger) is `restsUnfilled` and judged from its first fill: a frame that beats that fill counts twice until
+      a read. An early journal every send left on the leg rests in is dropped; beside an add still in flight it
+      stays for the add, and the resting send keeps its own start (`firstFillAt`). The ledger applies this, not
+      the hosts.
+    - **Accepted edge, only for an order that fills at once** (same ruling). An unreserved order's frame that beats
+      its own fill (against the premise below) and matches our heard fill makes the count LOW by our fill, until
+      our own frame or the other order's fill. A host must not move a resting stop farther meanwhile: web
+      loosens nothing for 15 s after each opening (`enforcedRiskFirstStop.arrivalOrders.test.ts` in
+      tealstreet-next checks it). Past that, with neither having come, the stop can move farther.
   - Rule 4, `applyVenueRead`: an open-orders read issued no earlier than the send's
     `readAfter` (set by `acknowledgeSend` at the ack or timeout, at least one
     venue round trip later) that proves its order gone, applied once the
