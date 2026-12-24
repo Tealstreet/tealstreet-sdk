@@ -463,17 +463,17 @@ struct Replay {
     seq: u64,
     sends: Vec<Wire>,
     warnings: Vec<Wire>,
-    beside_take_profit: Vec<Wire>,
-    loads: Loads,
-    reads: VecDeque<Wire>,
-    asks: Vec<Wire>,
-    held: Vec<Wire>,
     /// Whether the oracle's engine proves an orders read (`proves`).
     proves: bool,
     /// Passes waiting between two sends, by side, each with the answer it goes on with.
     waiting: BTreeMap<String, (SidePass, SendResult)>,
     /// Sides a round reached while their pass waited: another pass follows it (TS `rerun`).
     rerun: BTreeSet<String>,
+    beside_take_profit: Vec<Wire>,
+    loads: Loads,
+    reads: VecDeque<Wire>,
+    asks: Vec<Wire>,
+    held: Vec<Wire>,
 }
 
 impl Replay {
@@ -507,6 +507,9 @@ impl Replay {
             seq: 0,
             sends: Vec::new(),
             warnings: Vec::new(),
+            proves: input.get("proves").is_true(),
+            waiting: BTreeMap::new(),
+            rerun: BTreeSet::new(),
             beside_take_profit: Vec::new(),
             loads: Loads {
                 positions: true,
@@ -522,9 +525,6 @@ impl Replay {
                 .map_or_else(VecDeque::new, |reads| reads.arr().iter().cloned().collect()),
             asks: Vec::new(),
             held: Vec::new(),
-            proves: input.get("proves").is_true(),
-            waiting: BTreeMap::new(),
-            rerun: BTreeSet::new(),
         }
     }
 
@@ -720,6 +720,11 @@ impl Replay {
             match timer {
                 Timer::Debounce => self.round(),
                 Timer::Recheck(_) | Timer::Retry(_) | Timer::PastLoss(_) => self.schedule(),
+                Timer::Resume(k) => {
+                    let (mut pass, result) = self.waiting.remove(&k).expect("a waiting pass");
+                    let step = self.step(&mut pass, Step::Resolve(result));
+                    self.finish_all(VecDeque::from([(k, pass, step)]));
+                }
                 Timer::Answer(ask, answer) => {
                     if self.state.note_side_answer(ACCOUNT, &ask, answer) {
                         self.schedule();
@@ -729,11 +734,6 @@ impl Replay {
                     ("at", Wire::Num(self.now)),
                     ("frozen", Wire::from_json(self.state.frozen().clone())),
                 ])),
-                Timer::Resume(k) => {
-                    let (mut pass, result) = self.waiting.remove(&k).expect("a waiting pass");
-                    let step = self.step(&mut pass, Step::Resolve(result));
-                    self.finish_all(VecDeque::from([(k, pass, step)]));
-                }
             }
         }
         self.now = limit;

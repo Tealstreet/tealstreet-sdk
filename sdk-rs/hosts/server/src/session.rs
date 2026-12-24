@@ -4255,6 +4255,7 @@ mod tests {
     mod hyperliquid_local_proof;
     mod lighter_local_proof;
     mod local_proof;
+    mod paradex_local_proof;
     mod provider_handover_refusals;
     mod publish_interval;
     mod session_bounds;

@@ -1398,6 +1398,8 @@ const closedTradeCase = async (rng: Rng) => {
   const publish = () =>
     Object.assign(engine.store, {
       loaded: { ...loaded },
+      // the web takes a loaded flag with no balance as not read (NX #12353)
+      balance: { total: balance, free: balance, used: 0, upnl: 0 },
       observationIds: { orders: 0, positions: table },
       socketHealth: { privateInitialized: true, privateHealthy: live },
     });

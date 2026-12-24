@@ -36,6 +36,7 @@ const orderFields = [
   'bybitSlippageToleranceTicks',
   'impliedVolatility',
   'attachedStopScope',
+  'replacesOrderId',
 ] as const;
 
 export function isDelegatedOrderParams(value: unknown, close = false): value is DelegatedOrderParams {
@@ -73,6 +74,7 @@ export function isDelegatedOrderParams(value: unknown, close = false): value is 
   ] as const)
     if (key in value && (typeof value[key] !== 'string' || !values.includes(value[key] as never))) return false;
   if ('clientOrderId' in value && !delegatedTarget(value.clientOrderId)) return false;
+  if ('replacesOrderId' in value && !delegatedTarget(value.replacesOrderId)) return false;
   if ('bybitBbo' in value) {
     const bbo = value.bybitBbo;
     if (

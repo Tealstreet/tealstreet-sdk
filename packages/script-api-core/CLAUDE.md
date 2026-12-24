@@ -1837,6 +1837,12 @@ consistent"; the comment on both explains which way each has to fail. The
 non-throwing one runs on every reduce-only write, so a venue missing from the
 metadata map used to fail the write rather than skip an optimisation.
 
+**A size that rounds to 0 is never sent (TEAL-1165).** Venues read 0 on a stop or take
+profit as the whole position, so `assertSendableOrderSize` judges the size as asked beside the
+rounded one: only an explicit 0 on a stop-like order passes. `prepareOrder`, the adapter's amend
+and the MCP server's `amend_order` all call it; do not add another copy. It cannot see a 0 the
+caller already rounded, so a caller must pass the raw size.
+
 ### Axis 2 — what a PUBLISHED script may call (`RUNTIME_SURFACES`)
 
 This is a **policy** set, not a capability set, and it is the one that surprises
