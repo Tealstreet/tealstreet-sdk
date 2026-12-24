@@ -2493,7 +2493,6 @@ impl PhemexPerpetuals {
     }
 
     /// The write never left the host, so it has no signature that could still land.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn trade_release_withdrawn(
         &mut self,
         id: safe_cex_engine::RequestId,

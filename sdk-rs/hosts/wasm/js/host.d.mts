@@ -643,6 +643,8 @@ export interface WasmEngineLike {
   httpChunk(request: number, data: Uint8Array, now: number): string;
   httpEnd(request: number, now: number): string;
   httpFailed(request: number, error: string, now: number): string;
+  /** Our proxy refused the login before forwarding; older engines settle it as `httpFailed`. */
+  httpProxyRefused?(request: number, error: string, now: number): string;
   /** Explicit read-route retry; older engines have no terminal route holds. */
   reconnectRoutes?(now: number): string;
   signingPending?(attempt: number): boolean;

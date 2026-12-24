@@ -2556,7 +2556,11 @@ Is requiresCors true?
   route (401 `Authorization header is missing`, 403 `Invalid JWT` for a rejected
   token, TEALSTREET-NEXT-FB9) reaches a Rust engine as a transport failure, after a
   token refresh, never as a 401/403: venues classify those as a refused key
-  (`auth.rejected`). Any other 401/403 body, and every direct route, stays the venue's. The engine transport reports either failure once per
+  (`auth.rejected`). The edge checks the login before it forwards, so its exact status and
+  body pair (`EDGE_REFUSALS`, native `edge_refused`) proves nothing was sent: a write settles
+  `notSent` with cause `PROXY_AUTHORIZATION` through `httpProxyRefused`, is never resent, and
+  stops a chaser. A mismatched pair, an engine without that export, or a grouped write stays
+  `unknown`. Any other 401/403 body, and every direct route, stays the venue's. The engine transport reports either failure once per
   outage through `createEngineTransport`'s `onProxyAuthorizationFailure`, which
   `RustEngineExchange` sends to `emitAndLogError`. A venue's own 401/403 passes through.
 - **Proxy-token freshness**: browser/worker caches and custom refresh caches

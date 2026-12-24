@@ -363,6 +363,37 @@ describe('main-thread Rust exchange trades through the worker engine', () => {
     expect(tape.writes()).toEqual([]);
   });
 
+  // TEAL-823: the proxy edge refuses our login before it forwards, so the order never left us.
+  it('reports an order our own proxy refused as not sent, sends it once and leaves the symbol free', async () => {
+    const { tape } = await start(true);
+    const answer = tape.transport.request;
+    const send = vi.spyOn(tape.transport, 'request').mockImplementation(async (request) => {
+      if (request.method !== 'POST') return answer(request);
+      throw Object.assign(new Error('Tealstreet proxy refused our proxy authorization'), {
+        code: 'PROXY_AUTHORIZATION_REFUSED',
+      });
+    });
+    const orders = () => send.mock.calls.filter(([request]) => request.method === 'POST');
+    const order = { symbol: 'BTCUSDT', type: OrderType.Limit, side: OrderSide.Buy, amount: 0.01, price: 91 };
+    await expect(main!.placeOrder(order)).rejects.toMatchObject({
+      outcome: 'notSent',
+      causeCode: 'PROXY_AUTHORIZATION',
+    });
+    expect(orders()).toHaveLength(1);
+
+    send.mockImplementation(answer);
+    await expect(main!.placeOrder(order)).resolves.toEqual(['4242']);
+
+    // Control: a loss that proves nothing stays unknown and is not resent either.
+    send.mockImplementation(async (request) => {
+      if (request.method !== 'POST') return answer(request);
+      throw new Error('connection lost');
+    });
+    const before = orders().length;
+    await expect(main!.placeOrder(order)).rejects.toMatchObject({ outcome: 'unknown' });
+    expect(orders()).toHaveLength(before + 1);
+  });
+
   it('times out an unanswered placement as an unknown outcome carrying the caller ID', async () => {
     main = new RustEngineExchange(
       'binance',

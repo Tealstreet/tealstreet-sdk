@@ -54,7 +54,15 @@ const proxied = (
     (message) => reports.push(message),
   );
   const send = () => transport.request({ method: 'GET', url, headers: {}, timeoutMs: 60_000 });
-  return { raw, reports, send };
+  const order = () =>
+    transport.request({
+      method: 'POST',
+      url: 'https://api.bybit.com/v5/order/create',
+      headers: {},
+      body: '{}',
+      timeoutMs: 60_000,
+    });
+  return { raw, reports, send, order };
 };
 
 describe('engine proxy authorization', () => {
@@ -172,6 +180,24 @@ describe('engine proxy authorization', () => {
       expect(refresh.mock.calls.length).toBeGreaterThan(1);
       // Sent once: the transport never replays it.
       expect(raw.request).toHaveBeenCalledTimes(1);
+    });
+
+    // The engine reports an order as not sent on this mark alone, so it needs the edge's exact answer.
+    it.each([
+      [401, 'Authorization header is missing', true],
+      [403, 'Invalid JWT', true],
+      [401, 'Invalid JWT', false],
+      [403, 'Authorization header is missing', false],
+    ])('an order answered %i %s is sent once and marked unforwarded: %s', async (status, body, marked) => {
+      setTokenRefreshFunction(async () => TOKEN);
+      const { raw, reports, order } = proxied(() => ({ status, body: text(body) }));
+
+      const error = await order().catch((reason) => reason);
+      expect(error).toBeInstanceOf(Error);
+      expect(error.message).toContain('the request is not resent');
+      expect(error.code).toBe(marked ? 'PROXY_AUTHORIZATION_REFUSED' : undefined);
+      expect(raw.request).toHaveBeenCalledTimes(1);
+      expect(reports).toHaveLength(1);
     });
 
     it("passes OKX's own 403 through a proxy route to the engine with its body", async () => {

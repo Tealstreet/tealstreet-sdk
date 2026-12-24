@@ -36,6 +36,12 @@ export function transportFailureMessage(error) {
   return `HTTP transport request failed (cause: ${cause})`;
 }
 
+/** Only the SDK transport's own mark, set on the proxy edge's exact refusal: nothing was forwarded. */
+export function proxyRefusedBeforeForwarding(error) {
+  try { return Object.getOwnPropertyDescriptor(error, 'code')?.value === 'PROXY_AUTHORIZATION_REFUSED'; }
+  catch { return false; }
+}
+
 
 // Encoded class names survive the canonical SyntaxError text scrub without an exemption.
 const ERROR_NAMES = new Map([

@@ -2,7 +2,9 @@
 //! reported as not sent. Anything that may have left stays unconfirmed. Real transport and
 //! loopback sockets, so "sent" means bytes that reached the other side.
 use super::*;
+use crate::{HttpRoute, RoutingPlan};
 use safe_cex_engine::classify::WriteFact;
+use safe_cex_engine::error::ErrorCause;
 use safe_cex_engine::request_context::{
     Context, Operation, Policy, ReconciliationData, RetryPolicy, Scope,
 };
@@ -111,6 +113,8 @@ enum Reply {
     Drop,
     /// Reads the request and never answers.
     Hold,
+    /// Refuses with this status line and body, as the proxy edge or the venue would.
+    Refuse(&'static str, &'static str),
 }
 
 /// A venue that counts the requests that reached it.
@@ -139,6 +143,13 @@ async fn venue(reply: Reply) -> (String, Arc<AtomicUsize>) {
                 }
                 Reply::Drop => drop(socket),
                 Reply::Hold => held.push(socket),
+                Reply::Refuse(status, body) => {
+                    let answer = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                }
             }
         }
     });
@@ -260,6 +271,85 @@ async fn a_write_lost_during_or_after_its_send_stays_unconfirmed_and_is_never_re
         assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
         assert_eq!(received.load(Ordering::SeqCst), 1);
     }
+}
+
+fn proxied() -> NetworkTransport {
+    NetworkTransport::with_routing(
+        RoutingPlan {
+            http: HttpRoute {
+                authorize: true,
+                ..HttpRoute::default()
+            },
+            ..RoutingPlan::default()
+        },
+        Arc::new(|| Box::pin(async { Ok("edge-token".to_owned()) })),
+    )
+}
+
+/// TEAL-823: the edge checks our login before it forwards, so its exact refusal proves the
+/// venue got nothing. Any other answer proves nothing. No refusal is ever sent again.
+#[tokio::test]
+async fn a_write_our_own_proxy_login_refused_is_not_sent_and_never_resent() {
+    for (status, body, outcome) in [
+        (
+            "401 Unauthorized",
+            "Authorization header is missing",
+            Outcome::NotSent,
+        ),
+        ("403 Forbidden", "Invalid JWT", Outcome::NotSent),
+        ("401 Unauthorized", "Invalid JWT", Outcome::Unknown),
+        (
+            "403 Forbidden",
+            r#"{"message":"Invalid JWT"}"#,
+            Outcome::Unknown,
+        ),
+    ] {
+        let (url, received) = venue(Reply::Refuse(status, body)).await;
+        let error = run(single(&url), proxied(), fence(usize::MAX))
+            .await
+            .unwrap_err();
+        assert_eq!(error.outcome, Some(outcome), "{status} {body}: {error:?}");
+        assert_eq!(
+            error.cause_code == Some(ErrorCause::ProxyAuthorization),
+            outcome == Outcome::NotSent,
+            "{status} {body}: {error:?}"
+        );
+        assert_eq!(received.load(Ordering::SeqCst), 1, "{status} {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_second_step_our_own_proxy_refused_keeps_the_first_steps_effect() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/order", listener.local_addr().unwrap());
+    let received = Arc::new(AtomicUsize::new(0));
+    let count = received.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut bytes = Vec::new();
+            while !bytes.windows(6).any(|end| end == b"\r\n\r\n{}") {
+                let mut next = [0; 1024];
+                match socket.read(&mut next).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => bytes.extend_from_slice(&next[..read]),
+                }
+            }
+            let answer = if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+            } else {
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 11\r\nConnection: close\r\n\r\nInvalid JWT"
+            };
+            let _ = socket.write_all(answer.as_bytes()).await;
+        }
+    });
+    let probe = TwoStep {
+        replaces: true,
+        ..single(&url)
+    };
+    let error = run(probe, proxied(), fence(usize::MAX)).await.unwrap_err();
+    assert_eq!(error.outcome, None, "{error:?}");
+    assert_eq!(error.partial.unwrap().order_ids, ["first"]);
+    assert_eq!(received.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

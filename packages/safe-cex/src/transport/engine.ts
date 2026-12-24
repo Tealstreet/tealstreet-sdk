@@ -535,6 +535,11 @@ const readBody = async (body: HttpResponse['body']): Promise<Uint8Array> => {
 };
 
 const PROXY_AUTHORIZATION_MISSING = 'Tealstreet proxy authorization missing';
+// The edge's exact answers, given before it forwards anything: proof the venue got nothing.
+const EDGE_REFUSALS: Readonly<Record<number, string>> = {
+  401: 'Authorization header is missing',
+  403: 'Invalid JWT',
+};
 
 // Hyperliquid's public API is CORS-open. Its account traffic takes the tunnel,
 // but market data must not wait on it: the TS adapter read it from a public-only instance.
@@ -731,10 +736,12 @@ const httpTransport = (
     return Boolean(token);
   };
   // The edge's 401 (no token) or 403 (rejected token, TEALSTREET-NEXT-FB9) is our
-  // authorization, not the venue's verdict: the engine would classify it as a refused
-  // key, so it fails as a transport error (retried by the venue's read policy) after
-  // asking for a fresh token. The message carries only the edge's fixed refusal text.
-  const checkProxyAuthorization = async (response: HttpResponse): Promise<HttpResponse> => {
+  // authorization, not the venue's verdict on the key, so it fails as a transport error
+  // after asking for a fresh token. Only a read is retried, by the venue's read policy.
+  const checkProxyAuthorization = async (
+    response: HttpResponse,
+    { write, authorized }: { write: boolean; authorized: boolean },
+  ): Promise<HttpResponse> => {
     if (response.status !== 401 && response.status !== 403) {
       proxyAuthorization?.accepted();
       return response;
@@ -743,9 +750,13 @@ const httpTransport = (
     const text = new TextDecoder().decode(body);
     if (!isTealstreetProxyAuthFailureBody(text)) return { ...response, body };
     void withProxyTokenProvider(proxyTokenProvider, refreshProxyToken).catch(() => undefined);
-    const message = `[${exchange}] Tealstreet proxy refused our proxy authorization (HTTP ${response.status}: ${text}); refreshing the proxy token and retrying`;
+    const next = write ? 'the request is not resent' : 'retrying';
+    const message = `[${exchange}] Tealstreet proxy refused our proxy authorization (HTTP ${response.status}: ${text}); refreshing the proxy token and ${next}`;
     proxyAuthorization?.failed(message);
-    throw new Error(message);
+    throw Object.assign(
+      new Error(message),
+      authorized && EDGE_REFUSALS[response.status] === text ? { code: 'PROXY_AUTHORIZATION_REFUSED' } : {},
+    );
   };
   /**
    * `rerouted` re-prepares an abandoned tunnel preparation on the proxy, within its original deadline.
@@ -1351,7 +1362,15 @@ const httpTransport = (
                     },
                   )
                   .then((value) =>
-                    route.proxied && !tunnelAdapter ? untilAborted(checkProxyAuthorization(value), signal) : value,
+                    route.proxied && !tunnelAdapter
+                      ? untilAborted(
+                          checkProxyAuthorization(value, {
+                            write: kind === 'orderWrite',
+                            authorized: route.authorize !== undefined,
+                          }),
+                          signal,
+                        )
+                      : value,
                   )
                   .then(async (value) => {
                     if (!cached) infoRead?.response(value.status);

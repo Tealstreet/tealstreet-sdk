@@ -2078,7 +2078,6 @@ impl Request {
         self.released_request = Some(request);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn withdraw_release(&mut self) {
         self.released_request = None;
     }

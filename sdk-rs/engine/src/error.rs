@@ -130,6 +130,9 @@ pub enum ErrorCause {
     /// Refused before entry: an earlier order on the symbol waits for a fresh orders read,
     /// after which the same order may be sent. Nothing went out.
     OrderFenced,
+    /// Tealstreet's own proxy refused our login before it forwards anything, so nothing was
+    /// sent. Callers never resend the order themselves.
+    ProxyAuthorization,
     /// The Phemex trading table is full. The refused write was never dispatched.
     #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
     PhemexTradingCapacity,
@@ -862,6 +865,12 @@ impl VenueError {
         Self::new("this venue route is unsupported by the Tealstreet relay. Change account routing or reconnect after the route is supported.")
             .kind(ErrorKind::Unsupported)
             .cause_code(ErrorCause::UnsupportedVenueRoute)
+    }
+
+    pub fn proxy_authorization() -> Self {
+        Self::new("We couldn’t send this through the Tealstreet proxy. Try again in a moment.")
+            .kind(ErrorKind::Network)
+            .cause_code(ErrorCause::ProxyAuthorization)
     }
 
     pub(crate) fn http_failure(message: &str, kind: ErrorKind) -> Self {

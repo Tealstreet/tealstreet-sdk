@@ -2303,8 +2303,7 @@ impl<V: Venue> Engine<V> {
 
     /// Take back a mutation's release so its refusal settles like one before the claim.
     /// `None` changes nothing. Spent pacing, nonces and write revisions stay spent.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn withdraw_release(&mut self, request: RequestId) -> Option<Preparation> {
+    fn withdraw_release(&mut self, request: RequestId) -> Option<Preparation> {
         let managed = self.io.core.managed_http.get_mut(&request)?;
         // A refusal before the claim ends a whole group; its siblings may have been sent.
         #[cfg(feature = "http-mutation-barriers")]
@@ -2328,6 +2327,23 @@ impl<V: Venue> Engine<V> {
             self.venue.on_release_withdrawn(request, &mut pending.value);
         }
         Some(preparation)
+    }
+
+    /// Settle a claimed write as `notSent` on the host's proof that nothing left it. `false`
+    /// changed nothing: a read, a group member or an answered write takes `Event::HttpFailed`.
+    pub fn released_write_not_sent(
+        &mut self,
+        now: f64,
+        request: RequestId,
+        reason: Error,
+        error: VenueError,
+    ) -> bool {
+        self.assert_live();
+        let Some(preparation) = self.withdraw_release(request) else {
+            return false;
+        };
+        self.http_preparation_failed(now, preparation, reason, error);
+        true
     }
 
     /// Fail the attempts a Session retire fenced, each through the common
