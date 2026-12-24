@@ -536,6 +536,8 @@ account_catalog! {
     AlgoStarted = "algo.started" { t0: AlgoStartedT0, t1: AlgoStartedT1 },
     AlgoStopped = "algo.stopped" { t0: AlgoStoppedT0, t1: AlgoStoppedT1 },
     RiskAutoStopFailed = "risk.autoStop.failed" { t0: RiskAutoStopFailedT0, t1: RiskAutoStopFailedT1 },
+    RiskAutoStopPaused = "risk.autoStop.paused" { t0: RiskAutoStopPausedT0 },
+    RiskAutoStopResumed = "risk.autoStop.resumed" { t0: RiskAutoStopResumedT0 },
     RiskGateRefused = "risk.gate.refused" { t0: RiskGateRefusedT0, t1: RiskGateRefusedT1 },
     AccountKeyRefused = "account.keyRefused" { t0: KeyRefusedT0 },
     ShutdownWarning = "delegated.shutdownWarning" { t0: ShutdownT0 },
@@ -582,6 +584,8 @@ impl AccountBody {
             Self::Fill { .. }
             | Self::OrderRejected { .. }
             | Self::RiskAutoStopFailed { .. }
+            | Self::RiskAutoStopPaused { .. }
+            | Self::RiskAutoStopResumed { .. }
             | Self::AccountKeyRefused { .. }
             | Self::TriggerExecuted { .. }
             | Self::TriggerRefused { .. } => true,
@@ -629,6 +633,8 @@ impl AccountBody {
             Self::RiskAutoStopFailed { t1, .. } => strip(t1),
             Self::RiskGateRefused { t1, .. } => strip(t1),
             Self::OrderCancelled { .. }
+            | Self::RiskAutoStopPaused { .. }
+            | Self::RiskAutoStopResumed { .. }
             | Self::AccountKeyRefused { .. }
             | Self::ShutdownWarning { .. }
             | Self::Shutdown { .. }
@@ -1015,6 +1021,33 @@ pub const AUTO_STOP_FAILED_REASONS: [&str; 3] = [
 #[serde(rename_all = "camelCase")]
 pub struct RiskAutoStopFailedT1 {
     pub stop_price: Option<f64>,
+}
+
+/// `risk.autoStop.paused`: Auto SL has stopped updating this side's stop for a while, and why.
+/// `risk.autoStop.resumed` for the same side follows once it updates it again (TEAL-935).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct RiskAutoStopPausedT0 {
+    pub symbol: String,
+    pub side: PositionSide,
+    /// Closed (`AUTO_STOP_PAUSE_REASONS`, `validate` refuses any other).
+    pub reason: ReasonCode,
+}
+
+/// `risk.autoStop.paused`: the venue's open-order list can't be confirmed current, so a stop
+/// placed or moved now might duplicate or miss one already there.
+pub const AUTO_STOP_ORDERS_UNCONFIRMED: &str = "ordersUnconfirmed";
+/// The closed set of `risk.autoStop.paused` reasons; consumers' copy keys on these.
+pub const AUTO_STOP_PAUSE_REASONS: [&str; 1] = [AUTO_STOP_ORDERS_UNCONFIRMED];
+
+/// `risk.autoStop.resumed`: the side a `risk.autoStop.paused` named is maintained again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct RiskAutoStopResumedT0 {
+    pub symbol: String,
+    pub side: PositionSide,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1677,6 +1710,14 @@ impl AccountBody {
                     Invalid::Reason,
                 )
             }
+            Self::RiskAutoStopPaused { t0 } => {
+                symbol(&t0.symbol)?;
+                check(
+                    AUTO_STOP_PAUSE_REASONS.contains(&t0.reason.as_str()),
+                    Invalid::Reason,
+                )
+            }
+            Self::RiskAutoStopResumed { t0 } => symbol(&t0.symbol),
             Self::RiskGateRefused { t0, .. } => reason(&t0.reason),
             Self::AccountKeyRefused { t0 } => check(
                 t0.venue_code
@@ -2292,7 +2333,7 @@ mod tests {
         for kind in AccountKind::ALL {
             assert_eq!(serde_json::to_value(kind).unwrap(), kind.wire());
         }
-        assert_eq!(AccountKind::ALL.len(), 18);
+        assert_eq!(AccountKind::ALL.len(), 20);
         let body = serde_json::to_value(&fill().body).unwrap();
         assert_eq!(body["kind"], AccountKind::Fill.wire());
         assert_eq!(AccountKind::OrderRejected.id_spelling(), "orderRejected");
@@ -2652,6 +2693,38 @@ mod tests {
         }
     }
 
+    // TEAL-935: an Auto SL pause names a closed reason; its all-clear names the side alone.
+    #[test]
+    fn an_auto_stop_pause_carries_only_a_closed_reason() {
+        let with = |body: AccountBody| {
+            let mut event = fill();
+            event.meta.client_present = None;
+            event.body = body;
+            event.validate()
+        };
+        let paused = |reason: &str| {
+            with(AccountBody::RiskAutoStopPaused {
+                t0: RiskAutoStopPausedT0 {
+                    symbol: "BTCUSDT".into(),
+                    side: PositionSide::Short,
+                    reason: reason.into(),
+                },
+            })
+        };
+        for reason in AUTO_STOP_PAUSE_REASONS {
+            assert_eq!(paused(reason), Ok(()), "{reason}");
+        }
+        assert_eq!(paused("notSent"), Err(Invalid::Reason));
+        let resumed = AccountBody::RiskAutoStopResumed {
+            t0: RiskAutoStopResumedT0 {
+                symbol: "BTCUSDT".into(),
+                side: PositionSide::Short,
+            },
+        };
+        assert!(resumed.is_stored());
+        assert_eq!(with(resumed), Ok(()));
+    }
+
     #[test]
     fn debug_never_prints_an_amount() {
         let amounts: T1<PositionsT1> = T1::Present(PositionsT1 {
@@ -2700,6 +2773,8 @@ mod tests {
             risk,
             [
                 &AccountKind::RiskAutoStopFailed,
+                &AccountKind::RiskAutoStopPaused,
+                &AccountKind::RiskAutoStopResumed,
                 &AccountKind::RiskGateRefused
             ]
         );

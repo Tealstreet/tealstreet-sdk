@@ -1730,6 +1730,12 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   Every other venue keeps the loaded-list gate it had before (`OrderCoverage::Loaded`), since its
   list can stay stale with nobody told, until per-symbol coverage (TEAL-992). Each wait's start
   (at most one a minute, or once that minute ends) and its end with the duration are journal lines.
+  A wait that lasts `ORDER_WAIT_NOTICE_MS` (a minute) while the resident is the writer sends
+  `risk.autoStop.paused` (`ordersUnconfirmed`) once for each open side it maintains (excluded sides
+  are not), through the same host-notify risk lane as `risk.autoStop.failed`; when the list is
+  current again each of those sides gets `risk.autoStop.resumed`. A shorter wait sends nothing.
+  Both kinds rank with `risk.autoStop.failed` in the outbox. Copy keys:
+  `trade.enforced-risk-auto-stop-paused-ordersUnconfirmed` and `trade.enforced-risk-auto-stop-resumed`.
 - **Writer.** It sends only while all hold: `TEALSTREET_RESIDENT_AUTO_STOP` on (the default; read
   once per process), a client delivered the account's policy (`AlgoInput::RiskPolicy`, highest revision
   kept; a newer one also replaces the trader's exclusions and merges its ownership record), the

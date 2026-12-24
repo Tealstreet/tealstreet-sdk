@@ -4956,14 +4956,14 @@ fn auto_stop_failures(world: &World) -> Vec<(String, EventPositionSide, String, 
         .risk
         .borrow()
         .iter()
-        .map(|body| match body {
-            AccountBody::RiskAutoStopFailed { t0, t1 } => (
+        .filter_map(|body| match body {
+            AccountBody::RiskAutoStopFailed { t0, t1 } => Some((
                 t0.symbol.clone(),
                 t0.side,
                 t0.reason.clone(),
                 t1.present().and_then(|t1| t1.stop_price),
-            ),
-            _ => panic!("only risk.autoStop.failed is sent"),
+            )),
+            _ => None,
         })
         .collect()
 }
@@ -6293,4 +6293,58 @@ async fn a_side_whose_placement_lands_alerts_again_on_a_later_refusal() {
         );
     }
     set_current(previous);
+}
+
+/// TEAL-935 review B: a wait for a current order list lasting a minute tells the trader, once per
+/// maintained side, that Auto SL is paused and why; the list current again sends the all-clear.
+/// A shorter wait (a reconnect's gap) tells nothing.
+#[tokio::test]
+async fn a_minute_long_order_list_wait_tells_the_pause_and_its_end() {
+    use tealstreet_events::v1::{
+        AUTO_STOP_ORDERS_UNCONFIRMED, PositionSide as Side, RiskAutoStopPausedT0,
+        RiskAutoStopResumedT0,
+    };
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    world.resident.deliver(&delivery(1, true));
+    let (symbol, side) = {
+        let store = world.venue.store.borrow();
+        let position = &store.positions[0];
+        let side = match position.side {
+            engine::PositionSide::Long => Side::Long,
+            engine::PositionSide::Short => Side::Short,
+        };
+        (position.symbol.clone(), side)
+    };
+    set_loaded(&world, |loaded| loaded.orders_stale = true);
+    world.resident.round(true).await;
+    assert!(world.resident.waiting_for_orders.is_some());
+    clock.set(1_059_000.0);
+    world.resident.round(false).await;
+    assert!(world.risk.borrow().is_empty(), "a short wait tells nothing");
+
+    for at in [1_060_000.0, 1_065_000.0, 1_120_000.0] {
+        clock.set(at);
+        world.resident.round(false).await;
+    }
+    let paused = AccountBody::RiskAutoStopPaused {
+        t0: RiskAutoStopPausedT0 {
+            symbol: symbol.clone(),
+            side,
+            reason: AUTO_STOP_ORDERS_UNCONFIRMED.into(),
+        },
+    };
+    assert!(
+        *world.risk.borrow() == [paused.clone()],
+        "told once, naming the side and why"
+    );
+
+    set_loaded(&world, |loaded| loaded.orders_stale = false);
+    clock.set(1_125_000.0);
+    world.resident.round(true).await;
+    let resumed = AccountBody::RiskAutoStopResumed {
+        t0: RiskAutoStopResumedT0 { symbol, side },
+    };
+    assert!(*world.risk.borrow() == [paused, resumed], "the all-clear follows");
+    assert!(world.resident.paused.is_empty());
 }

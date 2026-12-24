@@ -45,7 +45,8 @@ use safe_cex_engine::model::{self as engine, CancelOrderRef, PlaceOrderOpts};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tealstreet_events::v1::{
-    AccountBody, PositionSide as EventPositionSide, RiskAutoStopFailedT0, RiskAutoStopFailedT1, T1,
+    AUTO_STOP_ORDERS_UNCONFIRMED, AccountBody, PositionSide as EventPositionSide,
+    RiskAutoStopFailedT0, RiskAutoStopFailedT1, RiskAutoStopPausedT0, RiskAutoStopResumedT0, T1,
 };
 use tokio::sync::mpsc;
 
@@ -364,6 +365,14 @@ fn failure_reason(error: &VenueError) -> &'static str {
 }
 
 /// The position a stop of this side protects.
+fn event_side(long: bool) -> EventPositionSide {
+    if long {
+        EventPositionSide::Long
+    } else {
+        EventPositionSide::Short
+    }
+}
+
 fn position_side(stop: engine::OrderSide) -> EventPositionSide {
     match stop {
         engine::OrderSide::Sell => EventPositionSide::Long,
@@ -652,6 +661,8 @@ pub(crate) struct Resident {
     waiting_for_orders: Option<OrderWait>,
     /// When a wait was last logged (epoch ms).
     order_wait_logged_at: f64,
+    /// Sides told `risk.autoStop.paused` during the current wait: (symbol, long).
+    paused: BTreeSet<(String, bool)>,
     /// Held sides already warned about, so a planner retrying one each round warns once.
     warned: BTreeSet<String>,
     /// The confirmed stops on this box already taken on (`take_on_confirmed`).
@@ -1035,6 +1046,8 @@ impl OrderCoverage {
 
 /// Throttles the journal's wait lines: a flapping list logs one wait a minute.
 const ORDER_WAIT_LOG_EVERY_MS: f64 = 60_000.0;
+/// A wait this long tells the trader Auto SL is paused; a reconnect's short gap tells nothing.
+const ORDER_WAIT_NOTICE_MS: f64 = 60_000.0;
 
 /// A resident waiting for a current order list, since `since` (epoch ms).
 struct OrderWait {
@@ -1202,6 +1215,7 @@ impl Resident {
             check_order_view,
             waiting_for_orders: None,
             order_wait_logged_at: f64::NEG_INFINITY,
+            paused: BTreeSet::new(),
             warned: BTreeSet::new(),
             taken_on: BTreeSet::new(),
             published: None,
@@ -1595,6 +1609,7 @@ impl Resident {
         let held = self.held().keys().cloned().collect::<BTreeSet<_>>();
         self.warned.retain(|key| held.contains(key));
         self.rearm_flat_sides();
+        self.tell_order_pause();
         self.publish_holds();
         if woken {
             self.note_shared_stops();
@@ -2091,7 +2106,8 @@ impl Resident {
         self.waiting_for_orders = Some(OrderWait { since, logged: due });
     }
 
-    /// Ends a wait for a current order list; a logged wait logs how long it lasted.
+    /// Ends a wait for a current order list; a logged wait logs how long it lasted, and each side
+    /// told the pause is told the all-clear (`risk.autoStop.resumed`).
     fn orders_current(&mut self) {
         if let Some(wait) = self.waiting_for_orders.take().filter(|wait| wait.logged) {
             crate::state::Log::info(&format!(
@@ -2099,6 +2115,62 @@ impl Resident {
                 self.account,
                 (executor::now_ms() - wait.since).max(0.0).round()
             ));
+        }
+        for (symbol, long) in std::mem::take(&mut self.paused) {
+            (self.risk)(AccountBody::RiskAutoStopResumed {
+                t0: RiskAutoStopResumedT0 {
+                    symbol,
+                    side: event_side(long),
+                },
+            });
+        }
+    }
+
+    /// A wait for a current order list past `ORDER_WAIT_NOTICE_MS` tells the trader, once per
+    /// maintained side, that Auto SL is not updating its stop because the venue's open orders
+    /// can't be confirmed (`risk.autoStop.paused`, TEAL-935). Only while the resident writes.
+    fn tell_order_pause(&mut self) {
+        let Some(wait) = &self.waiting_for_orders else {
+            return;
+        };
+        if executor::now_ms() - wait.since < ORDER_WAIT_NOTICE_MS
+            || self.writer_now() != Writer::Resident
+        {
+            return;
+        }
+        let Some(policy) = &self.policy else {
+            return;
+        };
+        let sides: Vec<(String, bool)> = self
+            .port
+            .store()
+            .positions
+            .iter()
+            .filter(|position| position.contracts != 0.0)
+            .map(|position| position_of(position, None))
+            .filter(|position| {
+                !policy
+                    .state
+                    .is_auto_stop_excluded(&self.account, &position.symbol, position.side)
+            })
+            .map(|position| (position.symbol, position.side == PositionSide::Long))
+            .collect();
+        for (symbol, long) in sides {
+            if !self.paused.insert((symbol.clone(), long)) {
+                continue;
+            }
+            crate::state::Log::warn(&format!(
+                "{}: resident auto stop paused on {symbol} {}: order list not current",
+                self.account,
+                if long { "long" } else { "short" }
+            ));
+            (self.risk)(AccountBody::RiskAutoStopPaused {
+                t0: RiskAutoStopPausedT0 {
+                    symbol,
+                    side: event_side(long),
+                    reason: AUTO_STOP_ORDERS_UNCONFIRMED.into(),
+                },
+            });
         }
     }
 

@@ -656,14 +656,19 @@ impl Queued for HostNotification {
     }
 }
 
-/// §7 outbox: `risk.autoStop.failed` is rare and must always reach the feed, so it ranks with
-/// today's priority kinds; the live-only `risk.*` kinds rank below them.
+/// §7 outbox: `risk.autoStop.failed` and an Auto SL pause and its all-clear are rare and must
+/// always reach the feed, so they rank with today's priority kinds; the live-only `risk.*` kinds
+/// rank below them.
 impl Queued for AccountEventV1 {
     fn user(&self) -> &str {
         &self.owner
     }
     fn priority(&self) -> bool {
-        self.body.kind() == Some(tealstreet_events::v1::AccountKind::RiskAutoStopFailed)
+        use tealstreet_events::v1::AccountKind::*;
+        matches!(
+            self.body.kind(),
+            Some(RiskAutoStopFailed | RiskAutoStopPaused | RiskAutoStopResumed)
+        )
     }
     fn is_fill(&self) -> bool {
         false
