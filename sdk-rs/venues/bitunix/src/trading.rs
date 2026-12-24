@@ -4066,7 +4066,11 @@ impl PositionProtection {
                         witness.tp,
                         &witness.tp_stop,
                         witness.sl,
-                        &witness.sl_stop,
+                        // The push omits a lone stop's MARK trigger; the list row must state it (TEAL-1144).
+                        match self.sl {
+                            Some((_, stop)) if witness.sl_stop.is_empty() => stop,
+                            _ => &witness.sl_stop,
+                        },
                     )
             });
             let corroborated = witness.is_some()

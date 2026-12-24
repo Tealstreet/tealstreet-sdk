@@ -1662,3 +1662,238 @@ fn kept_sibling_is_replaced_only_after_history_proves_the_cancel() {
         }
     }
 }
+
+/// Live capture 2026-12-24 (TEAL-1144), ids replaced and prices scaled: moving a whole-position
+/// stop or take profit answers null ids, and the stop's push leaves out a MARK `slStopType`.
+fn live_whole_row(tp: Option<&str>, sl: Option<&str>) -> String {
+    let price = |p: Option<&str>| p.map_or("null".to_owned(), |p| format!(r#""{p}""#));
+    let basis = |p: Option<&str>| p.map_or("LAST_PRICE", |_| "MARK_PRICE");
+    format!(
+        r#"{{"code":0,"data":[{{"id":"whole","positionId":"position-1","symbol":"BTCUSDT","base":"BTC","quote":"USDT","tpPrice":{},"tpStopType":"{}","slPrice":{},"slStopType":"{}","tpOrderType":null,"tpOrderPrice":null,"slOrderType":null,"slOrderPrice":null,"tpQty":"0.01","slQty":"0.01"}}],"msg":"Success"}}"#,
+        price(tp),
+        basis(tp),
+        price(sl),
+        basis(sl)
+    )
+}
+fn live_whole_push(legs: &str) -> String {
+    format!(
+        r#"{{"ch":"tpsl","ts":1,"data":{{"event":"UPDATE","symbol":"BTCUSDT","orderId":"whole","positionId":"position-1","leverage":"20","side":"Buy","positionMode":"HEDGE","status":"NEW","ctime":"2026-12-24T00:00:00.000000000Z","type":"POSITION_TPSL",{legs}}}}}"#
+    )
+}
+const LIVE_SL_MOVE: &str =
+    r#""slQty":"0","slPrice":"101000","slOrderType":"Market","slOrderPrice":"0""#;
+const LIVE_TP_MOVE: &str = r#""tpQty":"0","tpStopType":"Mark","tpPrice":"89000","tpOrderType":"Market","tpOrderPrice":"0","slStopType":"Mark""#;
+
+/// Moves the whole order listed as `before` through `edit` or a new placement. The venue answers
+/// null ids, pushes `push`, then lists `after`. Returns the outcome of command 140.
+fn live_move(
+    edit: bool,
+    kind: OrderType,
+    price: f64,
+    before: &str,
+    push: &str,
+    after: &str,
+) -> (TestEngine, Vec<Action>) {
+    let (mut e, socket) = reloaded(before);
+    let write = if edit {
+        let id = e
+            .store()
+            .orders()
+            .iter()
+            .find(|row| row.kind == kind)
+            .unwrap()
+            .id
+            .clone();
+        e.handle(
+            101.0,
+            Event::Command(Command::AmendOrder {
+                command: 140,
+                id,
+                price: Some(price),
+                amount: None,
+            }),
+        );
+        let actions = prepared_now(&mut e);
+        drive(&mut e, actions, before)
+            .into_iter()
+            .find(|r| r.url.ends_with("/tpsl/position/modify_order"))
+            .expect("whole TP/SL edit")
+    } else {
+        let mut o = protection(kind, price);
+        o.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+        o.tp_trigger_type = Some(StopTriggerType::MarkPrice);
+        place(&mut e, 140, o, before)
+    };
+    reply(&mut e, write.id, NULL_ID_ACK);
+    let actions = prepared_now(&mut e);
+    event(&mut e, socket, push);
+    let read = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.contains("/tpsl/get_pending_orders?") => Some(r.id),
+            _ => None,
+        })
+        .expect("pending TP/SL read after null IDs");
+    reply(&mut e, read, after);
+    let actions = prepared_now(&mut e);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.method == Method::Post)),
+        "a move is never sent twice: {actions:?}"
+    );
+    (e, actions)
+}
+
+#[test]
+fn a_live_whole_position_move_is_confirmed() {
+    let (sl, tp) = (OrderType::StopLoss, OrderType::TakeProfit);
+    let both = r#""tpQty":"0","slQty":"0","tpStopType":"Mark","tpPrice":"90000","tpOrderType":"Market","tpOrderPrice":"0","slStopType":"Mark","slPrice":"101000","slOrderType":"Market","slOrderPrice":"0""#;
+    for edit in [true, false] {
+        for (kind, price, before, legs, after) in [
+            (
+                sl,
+                101000.0,
+                live_whole_row(None, Some("100000")),
+                LIVE_SL_MOVE,
+                live_whole_row(None, Some("101000")),
+            ),
+            (
+                tp,
+                89000.0,
+                live_whole_row(Some("90000"), None),
+                LIVE_TP_MOVE,
+                live_whole_row(Some("89000"), None),
+            ),
+        ] {
+            let (e, actions) =
+                live_move(edit, kind, price, &before, &live_whole_push(legs), &after);
+            assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandDone { command: 140, result }) if result == r#"["whole"]"#)), "edit={edit} {kind:?}: {actions:?}");
+            let row = e.store().order("whole").unwrap();
+            assert_eq!((row.price, row.amount), (price, 0.0));
+            assert_eq!(row.trigger_type, Some(StopTriggerType::MarkPrice));
+        }
+    }
+    // Both legs share the order; the push then names both trigger types.
+    let (mut e, socket) = reloaded(&live_whole_row(None, Some("100000")));
+    let write = place(
+        &mut e,
+        141,
+        PlaceOrderOpts {
+            tp_trigger_type: Some(StopTriggerType::MarkPrice),
+            ..protection(tp, 90000.0)
+        },
+        &live_whole_row(None, Some("100000")),
+    );
+    reply(&mut e, write.id, NULL_ID_ACK);
+    let read = requests(&mut e)
+        .into_iter()
+        .find(|r| r.url.contains("/tpsl/get_pending_orders?"))
+        .unwrap();
+    event(
+        &mut e,
+        socket,
+        &live_whole_push(&both.replace("101000", "100000")),
+    );
+    reply(
+        &mut e,
+        read.id,
+        &live_whole_row(Some("90000"), Some("100000")),
+    );
+    let actions = prepared_now(&mut e);
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            Action::Notice(safe_cex_engine::Notice::CommandDone { command: 141, .. })
+        )),
+        "{actions:?}"
+    );
+}
+
+/// The omitted `slStopType` is only not stated: everything else must still prove the move.
+#[test]
+fn a_live_stop_move_stays_unknown_without_full_proof() {
+    let push = live_whole_push(LIVE_SL_MOVE);
+    let moved = live_whole_row(None, Some("101000"));
+    let swap = |text: &str, from: &str, to: &str| {
+        let changed = text.replace(from, to);
+        assert_ne!(changed, text, "{from}");
+        changed
+    };
+    for edit in [true, false] {
+        for (why, push, after) in [
+            (
+                "old price listed",
+                push.clone(),
+                live_whole_row(None, Some("100000")),
+            ),
+            (
+                "old price pushed",
+                swap(&push, "101000", "100000"),
+                moved.clone(),
+            ),
+            (
+                "other trigger listed",
+                push.clone(),
+                swap(&moved, "MARK_PRICE", "LAST_PRICE"),
+            ),
+            (
+                "no trigger listed",
+                push.clone(),
+                swap(&moved, r#""slStopType":"MARK_PRICE","#, ""),
+            ),
+            (
+                "other trigger pushed",
+                swap(&push, r#""slPrice""#, r#""slStopType":"Last","slPrice""#),
+                moved.clone(),
+            ),
+            (
+                "sized order pushed",
+                swap(&push, "POSITION_TPSL", "TPSL"),
+                moved.clone(),
+            ),
+            (
+                "other side pushed",
+                swap(&push, r#""Buy""#, r#""Sell""#),
+                moved.clone(),
+            ),
+            (
+                "other symbol pushed",
+                swap(&push, "BTCUSDT", "ETHUSDT"),
+                moved.clone(),
+            ),
+            (
+                "other symbol listed",
+                push.clone(),
+                swap(&moved, "BTCUSDT", "ETHUSDT"),
+            ),
+            (
+                "other position listed",
+                push.clone(),
+                swap(&moved, "position-1", "position-2"),
+            ),
+            (
+                "stop pushed as a take profit",
+                swap(&push, "slPrice", "tpPrice"),
+                moved.clone(),
+            ),
+            ("nothing listed", push.clone(), NO_TPSL.to_owned()),
+            (
+                "nothing pushed",
+                r#"{"op":"ping"}"#.to_owned(),
+                moved.clone(),
+            ),
+        ] {
+            let (_, actions) = live_move(
+                edit,
+                OrderType::StopLoss,
+                101000.0,
+                &live_whole_row(None, Some("100000")),
+                &push,
+                &after,
+            );
+            assert!(unknown(&actions, 140), "edit={edit} {why}: {actions:?}");
+        }
+    }
+}
