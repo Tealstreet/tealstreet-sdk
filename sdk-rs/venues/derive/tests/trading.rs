@@ -361,6 +361,73 @@ fn refusal_is_rejected_and_an_unconfirmed_reply_is_unknown() {
     assert_eq!(h.failed(11).unwrap().outcome, Some(Outcome::Unknown));
 }
 
+/// A reply that filled, or may have, withdraws the empty list's proof until the next read.
+#[test]
+fn a_write_reply_that_may_have_filled_withdraws_the_position_proof() {
+    let partly = PLACED.replace(r#""filled_amount":"0""#, r#""filled_amount":"0.2""#);
+    assert_ne!(partly, PLACED);
+    let refused = r#"{"error":{"code":11000,"message":"Insufficient funds"}}"#;
+    let (amended, id_only) = (
+        r#"{"result":{"cancelled_order":null,"order":{"order_id":"o-9"},"trades":[],"create_order_error":null}}"#,
+        r#"{"result":{"order":{"order_id":"o-7"},"trades":[]}}"#,
+    );
+    for (status, body, keeps) in [
+        (200, PLACED, true),
+        (200, refused, true),
+        (200, partly.as_str(), false),
+        (200, id_only, false),
+        (200, r#"{"result":{"order":{"order_id":""}}}"#, false),
+        (502, "bad gateway", false),
+        (0, "connection lost", false),
+    ] {
+        let mut h = Harness::new();
+        assert!(h.e.store().positions_complete());
+        h.command(Command::PlaceOrders {
+            command: 70,
+            orders: vec![opts(serde_json::json!({
+                "symbol":"ETHUSDC","type":"limit","side":"buy","amount":0.5,"price":2900
+            }))],
+        });
+        let request = h.take("/private/order");
+        if status == 0 {
+            let request = request.id;
+            h.e.handle(
+                NOW,
+                Event::HttpFailed {
+                    request,
+                    error: body,
+                },
+            );
+            h.collect();
+        } else {
+            h.answer(&request, status, body);
+        }
+        assert_eq!(h.e.store().positions_complete(), keeps, "{body}");
+        h.subaccount();
+        assert!(h.e.store().positions_complete(), "{body}");
+    }
+    for body in [amended, r#"{"result":{}}"#, "{}"] {
+        let mut h = Harness::new();
+        h.command(Command::PlaceOrders {
+            command: 71,
+            orders: vec![opts(serde_json::json!({
+                "symbol":"ETHUSDC","type":"limit","side":"buy","amount":0.5,"price":2900
+            }))],
+        });
+        let request = h.take("/private/order");
+        h.answer(&request, 200, PLACED);
+        h.command(Command::AmendOrder {
+            command: 72,
+            id: "o-7".into(),
+            price: Some(2910.),
+            amount: None,
+        });
+        let request = h.take("/private/replace");
+        h.answer(&request, 200, body);
+        assert!(!h.e.store().positions_complete(), "{body}");
+    }
+}
+
 #[test]
 fn cancel_names_the_order_and_its_instrument() {
     let mut h = Harness::new();
@@ -851,71 +918,4 @@ fn a_replace_reply_is_read_by_its_new_order_id() {
     );
     assert_eq!(h.done(62), Some(r#"["o-9"]"#));
     assert!(h.e.store().order("o-7").is_none());
-}
-
-/// A reply that filled, or may have, withdraws the empty list's proof until the next read.
-#[test]
-fn a_write_reply_that_may_have_filled_withdraws_the_position_proof() {
-    let partly = PLACED.replace(r#""filled_amount":"0""#, r#""filled_amount":"0.2""#);
-    assert_ne!(partly, PLACED);
-    let refused = r#"{"error":{"code":11000,"message":"Insufficient funds"}}"#;
-    let (amended, id_only) = (
-        r#"{"result":{"cancelled_order":null,"order":{"order_id":"o-9"},"trades":[],"create_order_error":null}}"#,
-        r#"{"result":{"order":{"order_id":"o-7"},"trades":[]}}"#,
-    );
-    for (status, body, keeps) in [
-        (200, PLACED, true),
-        (200, refused, true),
-        (200, partly.as_str(), false),
-        (200, id_only, false),
-        (200, r#"{"result":{"order":{"order_id":""}}}"#, false),
-        (502, "bad gateway", false),
-        (0, "connection lost", false),
-    ] {
-        let mut h = Harness::new();
-        assert!(h.e.store().positions_complete());
-        h.command(Command::PlaceOrders {
-            command: 70,
-            orders: vec![opts(serde_json::json!({
-                "symbol":"ETHUSDC","type":"limit","side":"buy","amount":0.5,"price":2900
-            }))],
-        });
-        let request = h.take("/private/order");
-        if status == 0 {
-            let request = request.id;
-            h.e.handle(
-                NOW,
-                Event::HttpFailed {
-                    request,
-                    error: body,
-                },
-            );
-            h.collect();
-        } else {
-            h.answer(&request, status, body);
-        }
-        assert_eq!(h.e.store().positions_complete(), keeps, "{body}");
-        h.subaccount();
-        assert!(h.e.store().positions_complete(), "{body}");
-    }
-    for body in [amended, r#"{"result":{}}"#, "{}"] {
-        let mut h = Harness::new();
-        h.command(Command::PlaceOrders {
-            command: 71,
-            orders: vec![opts(serde_json::json!({
-                "symbol":"ETHUSDC","type":"limit","side":"buy","amount":0.5,"price":2900
-            }))],
-        });
-        let request = h.take("/private/order");
-        h.answer(&request, 200, PLACED);
-        h.command(Command::AmendOrder {
-            command: 72,
-            id: "o-7".into(),
-            price: Some(2910.),
-            amount: None,
-        });
-        let request = h.take("/private/replace");
-        h.answer(&request, 200, body);
-        assert!(!h.e.store().positions_complete(), "{body}");
-    }
 }
