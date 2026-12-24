@@ -337,6 +337,16 @@ describe('BreakevenCommand', () => {
       expect(stopsOf(ex)).toEqual([['new', 50_000]]);
     });
 
+    it.each([
+      ['edits a stop', [order({ id: 'sl' })]],
+      ['replaces smaller stops', [sized({ id: 'a' })]],
+      ['has no stop to replace', []],
+    ])('finishes at once when it %s and the exchange lists the new one', async (_name, old) => {
+      const { success, tookMs } = await run(makeExchange([pos()], old), ['be', '+1%']);
+      expect(success).toContain('Stop moved to 50500');
+      expect(tookMs).toBeLessThan(100);
+    });
+
     it.each(['rejected', 'notSent', 'unknown'])('keeps the old stops when the new one is %s', async (outcome) => {
       const ex = makeExchange([pos()], [sized({ id: 'a' })]);
       vi.mocked(ex.placeOrder!).mockRejectedValue(refusal(outcome));
