@@ -332,6 +332,13 @@ fn hedge_side(text: Option<&str>) -> Option<PositionSide> {
         _ => None,
     }
 }
+/// The hedge leg a row names (TEAL-487): Aster never marks a hedge closer reduce-only.
+fn leg_extra(position_side: Option<PositionSide>) -> Option<OrderExtra> {
+    position_side.map(|side| OrderExtra {
+        position_side: Some(side),
+        ..OrderExtra::default()
+    })
+}
 fn status(text: &str) -> Option<OrderStatus> {
     Some(match text {
         "NEW" | "PARTIALLY_FILLED" => OrderStatus::Open,
@@ -389,7 +396,7 @@ pub(crate) fn order_from_wire(row: &OrderRow<'_>) -> Option<Order> {
         trigger_type: trigger(kind, o.working_type.as_deref()),
         take_profit: None,
         stop_loss: None,
-        extra: None,
+        extra: leg_extra(hedge_side(row.position_side.as_deref())),
     })
 }
 pub(crate) fn venue_error(response: &Response<'_>) -> Option<(i64, String)> {
@@ -1734,7 +1741,7 @@ impl AsterDex {
             trigger_type: trigger(kind, o.wt.as_deref()),
             take_profit: None,
             stop_loss: None,
-            extra: None,
+            extra: leg_extra(position_side),
         };
         #[derive(Deserialize)]
         struct ProtectionEvent {
