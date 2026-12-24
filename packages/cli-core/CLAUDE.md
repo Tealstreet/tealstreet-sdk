@@ -296,6 +296,10 @@ registers one, so the web worker and `exchange-mcp` never gate here (web refuses
   against (`bracketStop`); a different own stop refuses. A sized-down order is reported through the host.
 - `attachedStopOnResting` is false, so resting openings refuse `restingNeedsStop`. `farthestBrackets` is the
   planned stop plus brackets this process sent: web's server record is not read.
+- **Under a percentage max loss, a balance not read yet refuses as not loaded** (TEAL-1136, web's TEAL-1132 rule): no
+  finite number, or the venue lists currencies but not the coin the market is margined in (`lacksMarginRow`). Only an
+  order that purely closes goes. With no currency listed, or a dollar one missing, the account total still stands.
+  `sdk-rs/algos/enforced-risk` (`port.rs`, `cli_gate.rs`) carries the same rule; its parity test compares the two.
 - Every admitted send is reserved (core ledger, `ledger.ts`) and settled by `installCliEnforcedRiskSettlement`,
   which wraps the exchange's `placeOrder`/`placeOrders` the first time a send is reserved. **Callers must read
   `exchange.placeOrder` after preparing** (`exchange.placeOrder(prepareCliOrder(...))` reads the callee first,

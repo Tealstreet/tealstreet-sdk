@@ -205,6 +205,21 @@ pub fn balance_slice(
     Some(balance.clone())
 }
 
+/// TS: lacksMarginRow. Currencies are listed, but not the coin `market` is margined in: its balance
+/// is not read yet, and the account's total is other money. A missing dollar currency still reads
+/// the total, and Binance COIN-M's missing coin is a real 0.
+pub fn lacks_margin_row(extras: &StoreExtras, market: &Market) -> bool {
+    let currency = get_margin_currency(Some(market), "");
+    !currency.is_empty()
+        && !currency.contains("USD")
+        && extras
+            .currency_balances
+            .as_ref()
+            .is_some_and(|rows| !rows.is_empty())
+        && currency_balance(extras, currency).is_none()
+        && !(market.is_inverse == Some(true) && truthy(info_field(extras, "coinMargined")))
+}
+
 /// TS: cliBalanceInQuote. Bybit inverse on a unified account, and venues that report only a USD
 /// aggregate where the margin coin should be. An unloaded balance proves nothing.
 pub fn balance_in_quote(

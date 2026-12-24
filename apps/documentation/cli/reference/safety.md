@@ -217,6 +217,10 @@ the web app would be:
   or for the reasons the web app refuses an order (for example, the trade has
   no stop loss, or it already risks more than the max loss). The refusal says
   why, and nothing is sent.
+- **A percentage max loss waits for your balance.** If the balance of the coin
+  the market is margined in has not arrived yet, an opening order is refused
+  with `Not sent. The account’s data is not loaded yet.` Try again once it has.
+  A fixed max loss does not wait.
 - **An order that would flip your position** is handled in one of two ways. If
   its new position fits nothing, only the closing part is sent, reduce-only,
   and the CLI says so:

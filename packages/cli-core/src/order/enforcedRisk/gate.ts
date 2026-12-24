@@ -132,6 +132,19 @@ interface ReadBook {
   readonly hedged: boolean;
 }
 
+/**
+ * Whether an outcome rests on a balance still to be read (web's `planOpening`): under a percentage max loss, everything
+ * but an order that only closes. A fixed max loss never waits.
+ */
+const waitsForBalance = (
+  book: EnforcedRiskBook,
+  policy: Extract<EnforcedRiskAccountPolicy, { kind: 'enforced' }>,
+  outcome: EnforcedRiskOutcome,
+): boolean =>
+  policy.maxLoss.kind === 'percentOfAdjustedBalance' &&
+  !Number.isFinite(book.adjustedBalance) &&
+  (!outcome.send || outcome.capped || outcome.sends.some((part) => !part.reduceOnly));
+
 /** A TWAP admitted at its gate that its manager does not show yet: its reservation stands in for it. */
 interface PendingAlgoStart {
   readonly account: string;
@@ -333,6 +346,7 @@ const admitGated = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpt
   const leg = legOf(exchange, order);
   const candidate: EnforcedRiskCandidate = { side: order.side, legs: [leg] };
   const outcome = enforceOpeningRisk(decisionBook, candidate, 'cap');
+  if (waitsForBalance(book, policy, outcome)) return refuse(cliRiskMessages.accountNotLoaded());
   if (!outcome.send) return refuse(refusalText(outcome.message));
   // one order in, one order out: a flip the core would split into a close and a new order is refused, as on web
   if (outcome.sends.length !== 1) return refuse(cliRiskMessages.flipRefused());
@@ -608,6 +622,7 @@ export const gateCliAlgoStart = (exchange: ExchangeLike, input: CliAlgoStartInpu
     );
   let decisionBook = algoBook;
   let outcome = enforceOpeningRisk(decisionBook, candidate, 'cap');
+  if (waitsForBalance(book, policy, outcome)) return refuse(cliRiskMessages.accountNotLoaded());
   if (!outcome.send) return refuseAlgo(outcome);
   // an algo that wholly closes a one-way position carries no risk and starts as it is
   const closing = outcome.sends.reduce((total, part) => total + (part.reduceOnly ? part.nativeSize : 0), 0);
