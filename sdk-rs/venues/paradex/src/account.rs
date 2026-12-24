@@ -2267,6 +2267,21 @@ impl Account {
                 row.cancel_reason.as_str(),
             );
             cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
+        } else if row.cancel_reason == "INVALID_TPSL_TRIGGER_PRICE" {
+            // Accepted, then closed at once: the caller already holds a success.
+            let name = if order.kind == OrderType::TakeProfit {
+                "take profit"
+            } else {
+                "stop loss"
+            };
+            cx.notice(
+                Level::Error,
+                code::ORDER_REJECTED,
+                format!(
+                    "Paradex didn’t place your {} {name} at {}: that price is already past the market. Check the trigger price before trying again.",
+                    row.market, row.trigger_price
+                ),
+            );
         } else if !row.cancel_reason.is_empty() && row.cancel_reason != "USER_CANCELED" {
             cx.notice(
                 Level::Error,
