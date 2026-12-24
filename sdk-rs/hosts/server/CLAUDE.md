@@ -811,7 +811,7 @@ have stopped, at most 10 s, the link signs only commands `OwnOrdersPort` marked
 Never give EXEC that port, nor widen `cancels_by_id` to an account- or symbol-wide
 cancel: both reach orders the user placed. `algo_stop.rs` reports every such order
 without an accepted cancel, also on venues that do not fence command writes, which get
-no signatures, and a placement whose answer was lost in the last 60 s. Contract: DESIGN.md.
+no signatures, and a placement whose answer was lost until the account's orders answer it: time alone never does. Contract: DESIGN.md.
 
 ## Host notifications (AGT-37)
 
