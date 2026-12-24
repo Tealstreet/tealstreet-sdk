@@ -46,7 +46,8 @@ every brand; `brand.flags` only decides which spelling help shows.
   before it starts (TEAL-121). The CLI runs the TypeScript `TwapInstance`, which has no
   start gate and no five-refusal pause, so this is its only guard. The limits (amount step,
   minimum amount, minimum order value at the last price) come from the engine's
-  `sliceMinimum`, never from raw `market.limits`, whose unit differs per venue; the sentence
+  `sliceMinimum`, never from raw `market.limits`, whose unit differs per venue (its
+  `contracts` flag says when amounts are contracts, which `contractSize` alone does not); the sentence
   is safe-cex's shared `twapSliceMinimumError`.
 - **Options** — `scale`, `swarm`, `chase` and `twap` refuse an option market
   (`src/order/optionMarket.ts`: `market.option` or `info.instrumentKind`
@@ -748,9 +749,14 @@ so it cannot guarantee the user sees a re-run rejection. The worker router skips
 its own extra `exec-log` because the executor line already reached the stream.
 
 This outer-executor contract covers errors that propagate from awaited order
-calls. Commands which aggregate or log errors internally (global close, swarm,
-and fire-and-forget nuke) keep their existing result semantics; the outer
+calls. Commands which aggregate or log errors internally (global close and
+fire-and-forget nuke) keep their existing result semantics; the outer
 executor cannot recover metadata those command implementations have discarded.
+Swarm returns `errorDetails` for all its orders (`order/swarmOutcome.ts`, TEAL-1082),
+the twin of `swarm::settle` in `sdk-rs/algos/exec/src/swarm.rs`: `notSent` only when
+every order is proven not sent, `unknown` when any may be live. An unknown swarm fails even when
+other orders were accepted; it keeps and names their IDs. Change both together. `commandRouter`
+also emits an `unknown` swarm as an `error` event, because a macro button reads no reply.
 
 ## Side words and market aliases
 

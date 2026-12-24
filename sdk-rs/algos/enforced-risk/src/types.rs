@@ -789,6 +789,8 @@ pub enum AutoStopNoneReason {
     PastMaxLoss,
     NoFit,
     Liquidation,
+    /// An owned stop-limit rests where a market stop would fit: cancelling it is the action (TEAL-614).
+    StopLimit,
 }
 
 /// `Extract<EnforcedRiskAutoStop, { kind: 'none' }>` without the tag.

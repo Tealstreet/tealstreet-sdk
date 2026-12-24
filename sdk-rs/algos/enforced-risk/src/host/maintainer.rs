@@ -407,6 +407,26 @@ struct BlofinStopSlotRetry {
     retry_at: f64,
     /// A stop sent before the backoff ended, because the slot looked free, was refused too.
     refuted: bool,
+    refused_at: f64,
+    /// The side's position when last seen: how a trade reopened between two views is told from this one.
+    position: Option<SeenPosition>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SeenPosition {
+    entry_price: f64,
+    contracts: f64,
+}
+
+fn seen_position(view: StoreView<'_>, symbol: &str, side: PositionSide) -> Option<SeenPosition> {
+    view.positions
+        .iter()
+        .map(|row| &row.position)
+        .find(|p| p.symbol == symbol && p.side == side && p.contracts != 0.0)
+        .map(|p| SeenPosition {
+            entry_price: p.entry_price,
+            contracts: p.contracts.abs(),
+        })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -632,38 +652,6 @@ pub fn waits_for_balance(
         PositionSide::Short => frozen.short,
     };
     open != Some(true) || !frozen.is_some_and(is_positive_finite)
-}
-
-/// TS: isOwnedStopLimit. Any own exit-side trigger order that closes, on the loss side of
-/// `reference`, carrying a limit.
-// ports JS `!(a > b)`, which NaN satisfies; the arguments are the TS closure's captures
-#[allow(clippy::neg_cmp_op_on_partial_ord, clippy::too_many_arguments)]
-fn is_owned_stop_limit(
-    state: &AutoStopState,
-    order: &Order,
-    orders: &[Rc<Order>],
-    account: &str,
-    symbol: &str,
-    side: PositionSide,
-    reference: Option<f64>,
-    now: f64,
-) -> bool {
-    let limit = order
-        .extra
-        .as_ref()
-        .and_then(|extra| extra.conditional_order_price);
-    order.symbol == symbol
-        && state.owns_auto_stop(order, orders, account, now)
-        && order.side == stop_side(side)
-        && order.order_type != OrderType::Limit
-        && order.order_type != OrderType::Market
-        && (order.reduce_only || order.close == Some(true) || order.amount == 0.0)
-        && limit.is_some_and(is_positive_finite)
-        && (!(order.price > 0.0)
-            || reference.is_none_or(|reference| match side {
-                PositionSide::Long => order.price < reference,
-                PositionSide::Short => order.price > reference,
-            }))
 }
 
 fn price_of_opening(opening: AutoStopOpening) -> AutoStopOrRefused {
@@ -1332,6 +1320,45 @@ impl MaintainerState {
     fn forget_blofin_stop_slot(&mut self, m: &str) {
         self.blofin_stop_slot_holds.remove(m);
         self.blofin_stop_slot_retries.remove(m);
+    }
+
+    /// TEAL-1063: a trade closed and reopened between two views is never seen flat, and must not wait out the last
+    /// one's refusal. An entry that moved on a position that did not grow is a new trade. One that grew may be an
+    /// add, so it only stops waiting 10 s after the refusal: fills cannot make it send faster than that.
+    fn note_blofin_position(
+        &mut self,
+        k: &str,
+        m: &str,
+        view: StoreView<'_>,
+        symbol: &str,
+        side: PositionSide,
+        now: f64,
+    ) {
+        let Some(retry) = self.blofin_stop_slot_retries.get_mut(m) else {
+            return;
+        };
+        let Some(seen) = seen_position(view, symbol, side) else {
+            return;
+        };
+        let Some(last) = retry.position.replace(seen) else {
+            return;
+        };
+        if seen.contracts > last.contracts * (1.0 + 1e-9) {
+            let retry_at = retry.refused_at + WHOLE_PENDING_MS;
+            if retry.retry_at <= retry_at {
+                return;
+            }
+            retry.retry_at = retry_at;
+            if let Some(refusal) = self.first_stop_refusals.get_mut(m) {
+                refusal.retry_at = math_min(refusal.retry_at, retry_at);
+            }
+            if retry_at > now {
+                self.recheck_after(k, retry_at - now);
+            }
+        } else if (seen.entry_price - last.entry_price).abs() > 1e-9 * last.entry_price.abs() {
+            self.forget_blofin_stop_slot(m);
+            self.clear_first_stop_refusal(k, m);
+        }
     }
 
     /// TS: stopSlotRetryLeft. Ms before a slot whose freeing was refuted is tried again, however free it looks.
@@ -2547,6 +2574,8 @@ impl SidePass {
         if let Some(hold) = ctx.maintainer.blofin_stop_slot_holds.get_mut(&m) {
             hold.seen_occupied |= has_whole_position_tpsl(view, &symbol, side);
         }
+        ctx.maintainer
+            .note_blofin_position(&k, &m, view, &symbol, side, now);
         // TEAL-1039: a side not judged yet is left alone until it is, or is seen flat
         if side_open(&view, &symbol, side) == Some(false) {
             ctx.state
@@ -2656,7 +2685,7 @@ impl SidePass {
         }
         match &plan.result {
             AutoStopOrRefused::None(none) => {
-                let reason = self.warn_none(ctx, &plan, none.reason);
+                let reason = self.warn_none(ctx, none.reason);
                 ctx.maintainer.record_protection(
                     ctx.state,
                     &k,
@@ -2786,40 +2815,20 @@ impl SidePass {
     fn warn_none(
         &self,
         ctx: &mut PassContext<'_, '_>,
-        plan: &SidePlan,
         reason: AutoStopNoneReason,
     ) -> AutoStopRefusalReason {
-        let (account, symbol, side) = (self.account.as_str(), self.symbol.as_str(), self.side);
+        let (symbol, side) = (self.symbol.as_str(), self.side);
         let orders = ctx.view.orders;
-        let state = &*ctx.state;
         let now = ctx.now;
-        let owned_stop_limit = |o: &Order| {
-            is_owned_stop_limit(state, o, orders, account, symbol, side, plan.reference, now)
-        };
-        // a core from before SDK TEAL-614 answers `unknown`: priced without the stop-limit, a price
-        // means cancelling it helps
-        let effective = if reason == AutoStopNoneReason::Unknown
-            && plan.book.orders.iter().any(|o| owned_stop_limit(o))
-        {
-            let mut book = plan.book.clone();
-            book.orders.retain(|o| !owned_stop_limit(o));
-            ctx.pricing.auto_stop_price(&book, side, &plan.options)
-        } else {
-            plan.result.clone()
-        };
-        let effective_reason = match &effective {
-            AutoStopOrRefused::None(none) => AutoStopRefusalReason::from(none.reason),
-            _ => AutoStopRefusalReason::StopLimit,
-        };
-        let stop_limit = effective_reason == AutoStopRefusalReason::StopLimit;
+        let refusal = AutoStopRefusalReason::from(reason);
         // a trader's stop is kept too: auto stop loss never touches it (TEAL-645)
         let has_stop = orders
             .iter()
             .any(|o| is_working(o) && is_loss_stop_for(o, symbol, side));
-        let message = if stop_limit {
+        let message = if reason == AutoStopNoneReason::StopLimit {
             Some(messages::auto_stop_limit_cancel(symbol, side))
         } else {
-            none_warning(effective_reason, has_stop)
+            none_warning(refusal, has_stop)
                 .map(|message| messages::side_message(symbol, side, message))
         };
         match message {
@@ -2827,7 +2836,7 @@ impl SidePass {
             None if reason == AutoStopNoneReason::Flat => ctx.maintainer.clear_warning(&self.m),
             None => {}
         }
-        effective_reason
+        refusal
     }
 
     /// TS applySide's `fresh`: the plan as it is now, while auto stop loss still runs there.
@@ -3352,6 +3361,8 @@ impl SidePass {
                                     retry_at: now + delay,
                                     refuted: slot_retry
                                         .is_some_and(|retry| retry.refuted || retry.retry_at > now),
+                                    refused_at: now,
+                                    position: seen_position(ctx.view, &self.symbol, self.side),
                                 },
                             );
                             ctx.maintainer.blofin_stop_slot_holds.insert(
