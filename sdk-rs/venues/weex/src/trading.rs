@@ -1025,6 +1025,7 @@ impl WeexFutures {
                             bybit_slippage_tolerance_ticks: None,
                             implied_volatility: None,
                             attached_stop_scope: None,
+                            replaces_order_id: None,
                         };
                         // WEEX has no regular-order modify: a replacement it refuses after the
                         // cancel has landed loses the order, so a band breach never cancels (TEAL-244).
@@ -2076,6 +2077,11 @@ enum LateTargets {
 impl Request {
     pub(crate) fn observe_release(&mut self, request: safe_cex_engine::RequestId) {
         self.released_request = Some(request);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn withdraw_release(&mut self) {
+        self.released_request = None;
     }
 
     pub(crate) fn unproven_evidence(

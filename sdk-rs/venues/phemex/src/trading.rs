@@ -1336,6 +1336,7 @@ impl PhemexPerpetuals {
             bybit_slippage_tolerance_ticks: None,
             implied_volatility: None,
             attached_stop_scope: None,
+            replaces_order_id: None,
         };
         let stop = self.stop_protect(cx, &opts, parent, child, original_tp, original_sl)?;
         let mut replacement = self.place_plan(cx, vec![opts])?;
@@ -2489,6 +2490,29 @@ impl PhemexPerpetuals {
                 live.released_request = request.released_request;
                 live.signed_until = request.signed_until;
             }
+        }
+    }
+
+    /// The write never left the host, so it has no signature that could still land.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn trade_release_withdrawn(
+        &mut self,
+        id: safe_cex_engine::RequestId,
+        request: &mut Request,
+    ) {
+        if request.released_request != Some(id) {
+            return;
+        }
+        request.released_request = None;
+        request.signed_until = None;
+        if let Some(live) = request
+            .command
+            .and_then(|command| self.trading.jobs.get_mut(&command))
+            .and_then(|job| job.live.as_mut())
+            .filter(|live| live.released_request == Some(id))
+        {
+            live.released_request = None;
+            live.signed_until = None;
         }
     }
 

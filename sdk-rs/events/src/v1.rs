@@ -992,8 +992,23 @@ pub struct AlgoStoppedT1 {
 pub struct RiskAutoStopFailedT0 {
     pub symbol: String,
     pub side: PositionSide,
+    /// Closed (`AUTO_STOP_FAILED_REASONS`, `validate` refuses any other): `notSent`, `venueRejected`
+    /// or `unconfirmed`.
     pub reason: ReasonCode,
 }
+
+/// `risk.autoStop.failed`: the engine proved the stop was never sent.
+pub const AUTO_STOP_NOT_SENT: &str = "notSent";
+/// `risk.autoStop.failed`: the venue refused the stop and kept no order.
+pub const AUTO_STOP_VENUE_REJECTED: &str = "venueRejected";
+/// `risk.autoStop.failed`: no answer, an unreadable one, or one that may have rested.
+pub const AUTO_STOP_UNCONFIRMED: &str = "unconfirmed";
+/// The closed set of `risk.autoStop.failed` reasons (TEAL-984); consumers' copy keys on these.
+pub const AUTO_STOP_FAILED_REASONS: [&str; 3] = [
+    AUTO_STOP_NOT_SENT,
+    AUTO_STOP_VENUE_REJECTED,
+    AUTO_STOP_UNCONFIRMED,
+];
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -1121,6 +1136,10 @@ pub struct TriggerRefusedT0 {
     /// `tooLarge`, or the first refused action's reason (§6.3).
     pub reason: ReasonCode,
     pub actions: Vec<TriggerActionT0>,
+    /// How many refusals for this reason the event stands for; absent means 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub count: Option<u32>,
 }
 
 /// A market price is not T1: the fired price and the user's own threshold are T0 (§6.5).
@@ -1661,7 +1680,10 @@ impl AccountBody {
             Self::AlgoStopped { t0, .. } => t0.symbol.as_deref().map_or(Ok(()), symbol),
             Self::RiskAutoStopFailed { t0, .. } => {
                 symbol(&t0.symbol)?;
-                reason(&t0.reason)
+                check(
+                    AUTO_STOP_FAILED_REASONS.contains(&t0.reason.as_str()),
+                    Invalid::Reason,
+                )
             }
             Self::RiskGateRefused { t0, .. } => reason(&t0.reason),
             Self::AccountKeyRefused { t0 } => check(
@@ -1673,6 +1695,7 @@ impl AccountBody {
             Self::TriggerExecuted { t0 } => validate_actions(&t0.automation_id, &t0.actions),
             Self::TriggerRefused { t0 } => {
                 reason(&t0.reason)?;
+                check(t0.count != Some(0), Invalid::Bounds)?;
                 validate_actions(&t0.automation_id, &t0.actions)
             }
             Self::AlertFired { t0 } => {
@@ -2393,6 +2416,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_refusal_without_a_count_reads_and_writes_as_before() {
+        let refused = |t0: Value| {
+            let mut event = serde_json::to_value(fill()).unwrap();
+            event["kind"] = json!("trigger.refused");
+            event["t0"] = t0;
+            event.as_object_mut().unwrap().remove("t1");
+            serde_json::from_value::<AccountEventV1>(event)
+        };
+        let old = json!({"automationId": "hook", "reason": "paused", "actions": []});
+        let event = refused(old.clone()).unwrap();
+        event.body.validate().unwrap();
+        assert_eq!(serde_json::to_value(&event).unwrap()["t0"], old);
+
+        let mut counted = old;
+        counted["count"] = json!(12);
+        let event = refused(counted.clone()).unwrap();
+        event.body.validate().unwrap();
+        let stored = serde_json::to_value(event.stored().unwrap()).unwrap();
+        assert_eq!(stored["t0"], counted);
+
+        counted["count"] = json!(0);
+        assert_eq!(
+            refused(counted).unwrap().body.validate(),
+            Err(Invalid::Bounds)
+        );
+    }
+
     fn positions(t1: T1<PositionsT1>) -> AccountEventV1 {
         let mut stream = meta(EventClass::State);
         stream.stream = Some(Stream {
@@ -2791,6 +2842,31 @@ mod tests {
             "",
         ] {
             assert!(!valid_reason(id), "{id}");
+        }
+    }
+
+    // TEAL-984: `risk.autoStop.failed` reasons are closed, so consumers' copy can key on them.
+    #[test]
+    fn an_auto_stop_failure_carries_only_a_closed_reason() {
+        let with = |reason: &str| {
+            let mut event = fill();
+            event.meta.client_present = None;
+            event.body = AccountBody::RiskAutoStopFailed {
+                t0: RiskAutoStopFailedT0 {
+                    symbol: "BTCUSDT".into(),
+                    side: PositionSide::Long,
+                    reason: reason.into(),
+                },
+                t1: T1::Absent,
+            };
+            event.validate()
+        };
+        for reason in AUTO_STOP_FAILED_REASONS {
+            assert_eq!(with(reason), Ok(()), "{reason}");
+        }
+        for reason in ["venueRefused", "noClient48h"] {
+            assert!(valid_reason(reason));
+            assert_eq!(with(reason), Err(Invalid::Reason), "{reason}");
         }
     }
 

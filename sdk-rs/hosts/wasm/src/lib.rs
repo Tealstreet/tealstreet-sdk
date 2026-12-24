@@ -167,6 +167,11 @@ trait AnyEngine {
         Err(safe_cex_engine::request_context::Error::Revoked)
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities;
+    /// `Engine::stale_tickers`, read by the algo store projection.
+    #[cfg(all(feature = "algos", feature = "ticker-interest"))]
+    fn stale_tickers(&self, _now: f64) -> Vec<String> {
+        Vec::new()
+    }
     /// The venue's `order_minimum` (`Engine::order_minimum`), read by the algo store projection.
     #[cfg(feature = "algos")]
     fn order_minimum(
@@ -354,6 +359,10 @@ impl<V: Venue> AnyEngine for Engine<V> {
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         Engine::capabilities(self)
+    }
+    #[cfg(all(feature = "algos", feature = "ticker-interest"))]
+    fn stale_tickers(&self, now: f64) -> Vec<String> {
+        Engine::stale_tickers(self, now)
     }
     #[cfg(feature = "algos")]
     fn order_minimum(
@@ -1897,7 +1906,7 @@ impl WasmEngine {
             .frame(now, market_only)
             .unwrap_or_else(|| safe_cex_store_frames::empty(now));
         let fills = safe_cex_engine::wire::fills(&frame).unwrap_or_default();
-        self.algos.frame(&*self.inner, fills);
+        self.algos.frame(&*self.inner, now, fills);
         let frame = if market_only {
             frame
         } else {
@@ -2902,6 +2911,7 @@ mod tests {
                     &[
                         "apexomni",
                         "asterdex",
+                        "backpack",
                         "binance",
                         "binancepm",
                         "binanceinverse",
@@ -2911,12 +2921,15 @@ mod tests {
                         "bitget",
                         "bitgetinverse",
                         "bitgetusdc",
+                        "bitrue",
                         "blofin",
                         "bybit",
                         "bybitdemo",
                         "paper",
                         "bybitinverse",
                         "bybitspot",
+                        "cryptocom",
+                        "derive",
                         "hyperliquid",
                         "hyperliquidspot",
                         "lighter",
@@ -3363,6 +3376,8 @@ mod tests {
             r#"{"op":"subscribeCandles","symbol":"BTCUSDT","interval":"1m"}"#,
             r#"{"op":"unsubscribeCandles","symbol":"BTCUSDT","interval":"1m"}"#,
             r#"{"op":"setTickerSymbols","symbols":["BTCUSDT"]}"#,
+            r#"{"op":"setTickerInterest","symbols":["BTCUSDT"]}"#,
+            r#"{"op":"setTickerInterest","symbols":null}"#,
             r#"{"op":"setPollScale","scale":4}"#,
             r#"{"op":"setPollScale","scale":null}"#,
             r#"{"op":"publicFeedUpdate","tickers":[]}"#,

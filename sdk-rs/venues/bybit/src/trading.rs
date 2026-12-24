@@ -76,7 +76,11 @@ enum Call {
         guard: Box<PartialStopGuard>,
     },
     /// Clears an attached TP/SL, a field of its parent, by amending the field to 0.
-    ClearAttachedLeg,
+    ClearAttachedLeg {
+        symbol: String,
+        parent: String,
+        stop_loss: bool,
+    },
     Cancel {
         ids: Vec<String>,
     },
@@ -207,7 +211,8 @@ impl PartialStopGuard {
 
     /// Once the old stop's cancel has landed, a reference gone stale during the proof must
     /// not leave the position with no stop (TEALSTREET-NEXT-EGG). Bybit judges the trigger
-    /// itself, so only the last known price, when it would fire this stop at once, refuses.
+    /// itself, so only the last streamed price, when it would fire this stop at once, refuses.
+    /// The caller asks only while the price streams: one read over REST never vetoes.
     fn validate_after_cancel(&self, store: &safe_cex_engine::Store) -> Result<(), VenueError> {
         let label = match self.reference {
             StopTriggerType::MarkPrice => "mark",
@@ -302,6 +307,8 @@ pub struct TradingState {
     /// Settles cancel-alls whose order read has landed.
     unlisted_timer: Option<safe_cex_engine::TimerId>,
     pub(crate) hyro: crate::hyro::State,
+    /// Prices read for an order whose ticker was not live (`ordinary/price.rs`).
+    price_reads: Vec<ordinary::price::PriceRead>,
     gone_before_cancel: std::collections::HashSet<String>,
 }
 
@@ -683,7 +690,7 @@ impl BybitLinear {
         self.position_idx(cx, symbol, side, true)
     }
 
-    fn full_position_opposite(
+    pub(crate) fn full_position_opposite(
         &self,
         cx: &Cx<'_, Pending>,
         opts: &PlaceOrderOpts,
@@ -997,15 +1004,11 @@ impl BybitLinear {
         .flatten();
         let direction = match trigger_price.filter(|_| !self.variant.is_spot()) {
             Some(trigger) => {
-                let ticker = cx
-                    .store
-                    .ticker(&opts.symbol)
+                let reference =
+                    ordinary::price::reference(opts).unwrap_or(StopTriggerType::LastPrice);
+                let compare = self
+                    .current_price(cx, &opts.symbol, reference)
                     .ok_or_else(|| format!("Ticker {} not found", opts.symbol))?;
-                let compare = match trigger_by(opts) {
-                    Some("MarkPrice") => ticker.mark,
-                    Some("IndexPrice") => ticker.index,
-                    _ => ticker.last,
-                };
                 Some(if trigger > compare { "1" } else { "2" })
             }
             None => None,
@@ -1329,18 +1332,16 @@ impl BybitLinear {
 
     /// Trailing stops trail the whole position by the distance from last price.
     fn trailing_stop(&self, cx: &Cx<'_, Pending>, opts: &PlaceOrderOpts) -> Result<String, String> {
-        let (Some(ticker), Some(market)) =
-            (cx.store.ticker(&opts.symbol), cx.store.market(&opts.symbol))
-        else {
+        let (Some(last), Some(market)) = (
+            self.current_price(cx, &opts.symbol, StopTriggerType::LastPrice),
+            cx.store.market(&opts.symbol),
+        ) else {
             return Err(format!("Ticker {} not found", opts.symbol));
         };
         let target = opts
             .price
             .ok_or_else(|| format!("A trailing stop needs a price ({})", opts.symbol))?;
-        let distance = num::adjust(
-            ticker.last.max(target) - ticker.last.min(target),
-            market.precision.price,
-        );
+        let distance = num::adjust(last.max(target) - last.min(target), market.precision.price);
         Ok(Body::new()
             .str("category", self.category_for(&opts.symbol).as_str())
             .str("symbol", &opts.symbol)
@@ -1431,7 +1432,9 @@ impl BybitLinear {
         amount: Option<f64>,
     ) -> Result<Job, VenueError> {
         if order.status != OrderStatus::Open {
-            return Err("Only an open Partial position stop can be amended".into());
+            return Err(safe_cex_engine::protective_amend::refused(Some(
+                "Only an open Partial position stop can be amended".into(),
+            )));
         }
         let native_price_only = price.is_some() && amount.is_none();
         if price.is_some_and(|value| !value.is_finite() || value <= 0.0)
@@ -1705,6 +1708,7 @@ impl BybitLinear {
                 bybit_bbo: None,
                 bybit_slippage_tolerance_ticks: None,
                 attached_stop_scope: None,
+                replaces_order_id: None,
             };
             return Ok(trading_stop_job(self.trailing_stop(cx, &opts)?));
         }
@@ -1793,11 +1797,8 @@ impl BybitLinear {
             if real.iter().any(|order| order.id == parent) {
                 continue;
             }
-            let field = if leg.id.ends_with(STOP_LOSS_SUFFIX) {
-                "stopLoss"
-            } else {
-                "takeProfit"
-            };
+            let stop_loss = leg.id.ends_with(STOP_LOSS_SUFFIX);
+            let field = if stop_loss { "stopLoss" } else { "takeProfit" };
             job.steps.push_back(Step {
                 delay_ms: 0.0,
                 requests: vec![Planned {
@@ -1809,7 +1810,11 @@ impl BybitLinear {
                         .str("orderId", parent)
                         .str(field, "0")
                         .finish(),
-                    call: Call::ClearAttachedLeg,
+                    call: Call::ClearAttachedLeg {
+                        symbol: leg.symbol.clone(),
+                        parent: parent.to_owned(),
+                        stop_loss,
+                    },
                 }],
             });
         }

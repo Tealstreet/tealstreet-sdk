@@ -17,6 +17,10 @@ thread_local! {
     static VENUE_MINIMUM: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(feature = "ticker-interest")]
+#[path = "algo_ticker_read_tests.rs"]
+mod ticker_reads;
+
 struct TestVenue {
     commands: Rc<RefCell<Vec<Command>>>,
     next_order: u32,
@@ -39,6 +43,10 @@ impl Venue for TestVenue {
                 last: bid,
                 ..Ticker::default()
             }]);
+            return;
+        }
+        #[cfg(feature = "ticker-interest")]
+        if ticker_reads::message(cx, text) {
             return;
         }
         let Some(id) = text.strip_prefix("fill ") else {
@@ -64,6 +72,28 @@ impl Venue for TestVenue {
     fn on_response(&mut self, _: &mut Cx<'_, ()>, _: (), _: Response<'_>) {}
     fn on_request_failed(&mut self, _: &mut Cx<'_, ()>, _: (), _: &str) {}
     fn on_timer(&mut self, _: &mut Cx<'_, ()>, _: TimerId) {}
+    #[cfg(feature = "ticker-interest")]
+    fn stale_tickers(&self, _: &safe_cex_engine::Store, now: f64) -> Vec<String> {
+        ticker_reads::stale(now)
+    }
+    #[cfg(feature = "ticker-interest")]
+    fn on_venue_action(
+        &mut self,
+        cx: &mut Cx<'_, ()>,
+        command: CommandId,
+        action: safe_cex_engine::VenueAction,
+    ) {
+        assert!(
+            matches!(&action, safe_cex_engine::VenueAction::ReadTicker { symbol } if ticker_reads::reads(symbol))
+        );
+        let stalls = matches!(&action, safe_cex_engine::VenueAction::ReadTicker { symbol } if symbol == "ATUSDT");
+        self.commands
+            .borrow_mut()
+            .push(Command::Venue { command, action });
+        if !stalls {
+            ticker_reads::read(cx, command);
+        }
+    }
     fn on_command(&mut self, cx: &mut Cx<'_, ()>, command: Command) {
         match &command {
             Command::PlaceOrders {
@@ -789,4 +819,20 @@ fn a_requote_cancel_retried_through_an_outage_ends_with_the_fill() {
         seen.iter().any(|emit| emit["op"] == "chaser:complete"),
         "{seen:?}"
     );
+}
+
+#[test]
+fn the_slice_minimum_is_the_venues_own_and_unknown_markets_have_none() {
+    let (engine, _) = engine();
+    assert_eq!(
+        engine.slice_minimum("BTCUSDT", true, false, 2),
+        Some(vec![0.001, 0.001, 0.0])
+    );
+    VENUE_MINIMUM.with(|cell| cell.set(Some(0.01)));
+    assert_eq!(
+        engine.slice_minimum("BTCUSDT", true, false, 2),
+        Some(vec![0.01, 0.01, 0.0])
+    );
+    VENUE_MINIMUM.with(|cell| cell.set(None));
+    assert_eq!(engine.slice_minimum("NOPE", true, false, 2), None);
 }

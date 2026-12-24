@@ -736,6 +736,26 @@ pub(crate) fn delegated_not_offered(account_name: &str) -> String {
     )
 }
 
+/// This user's app may not open accounts on the exchange the init names.
+pub(crate) fn exchange_not_offered(account_name: &str, message: &str) -> String {
+    msg(
+        account_name,
+        "error",
+        json!([
+            message,
+            {
+                "forceToast": true,
+                "initRefused": true,
+                "kind": "admission",
+                "reason": "exchange_not_offered",
+                "transient": false,
+                "outcome": "notSent",
+                "attached": false,
+            }
+        ]),
+    )
+}
+
 /// Resident mode describes the account, not authority granted to this candidate.
 pub fn init_mode_transition_refused(
     account_name: &str,
@@ -896,6 +916,9 @@ pub(crate) enum ResidentRefusal {
     /// One Flowstack app's share of that cap.
     #[serde(rename = "flowstack-app-limit")]
     FlowstackApp,
+    /// One Flowstack user's share of their app's.
+    #[serde(rename = "flowstack-user-limit")]
+    FlowstackUser,
 }
 
 impl ResidentRefusal {
@@ -914,10 +937,13 @@ impl ResidentRefusal {
             Self::FlowstackApp => {
                 "This app's hosted account limit has been reached. Please try again shortly"
             }
+            Self::FlowstackUser => {
+                "Your hosted account limit for this app has been reached. Close an account to open another"
+            }
         }
     }
 
-    /// Capacity others may free: retrying later can succeed.
+    /// Capacity that frees up without a new choice by the user, so retrying later can succeed.
     pub(crate) fn transient(self) -> bool {
         matches!(self, Self::Box | Self::FlowstackBox | Self::FlowstackApp)
     }
@@ -929,6 +955,7 @@ impl ResidentRefusal {
             Self::Replacement,
             Self::FlowstackBox,
             Self::FlowstackApp,
+            Self::FlowstackUser,
         ]
         .into_iter()
         .find(|reason| reason.message() == message)
@@ -1028,6 +1055,12 @@ pub fn session_with_delegated(
         data["delegatedResume"] = json!(delegated);
     }
     envelope("session", data)
+}
+
+/// A `{"t":"resume","d":{"resumeProof":..}}` frame: `Some` with its proof, if any.
+pub fn resume_frame(text: &str) -> Option<Option<String>> {
+    let frame = serde_json::from_str::<Value>(text).ok()?;
+    (frame["t"] == "resume").then(|| frame["d"]["resumeProof"].as_str().map(str::to_owned))
 }
 
 /// The `resume` init found nothing to claim; the client falls back to a handover.
@@ -1491,6 +1524,7 @@ mod resident_refusal_tests {
             ResidentRefusal::Replacement,
             ResidentRefusal::FlowstackBox,
             ResidentRefusal::FlowstackApp,
+            ResidentRefusal::FlowstackUser,
         ] {
             let frame: Value =
                 serde_json::from_str(&init_resident_refused("account", reason)).unwrap();

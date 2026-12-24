@@ -561,6 +561,7 @@ export interface EngineHealth {
 export interface EngineHelperCapabilities {
   resolveLeverageContext?: boolean;
   fetchAlgoOrders?: boolean;
+  tickerInterest?: boolean;
 }
 
 /** The subset of the wasm-bindgen engine the host drives. */
@@ -624,6 +625,8 @@ export interface WasmEngineLike {
   exportRestartState?(scope: string): Uint8Array | undefined;
   /** Restore an earlier engine's export for the same scope; false applies nothing. */
   restoreRestartState?(scope: string, record: Uint8Array): boolean;
+  /** `[step, minimum, contracts]` for each slice now, in order units; absent on older builds. */
+  sliceMinimum?(symbol: string, marketOrder: boolean, reduceOnly: boolean, slices: number): Float64Array | undefined;
   takeFrame(now: number, marketOnly: boolean): Uint8Array | undefined;
   snapshotFrame(now: number): Uint8Array;
   /** Full private sections and unflushed catalog; absence is unsupported. */
@@ -708,6 +711,12 @@ export class EngineHost {
   exportRestartState(scope: string): Uint8Array | undefined;
   /** Restore an earlier engine's export for the same scope; false applies nothing. */
   restoreRestartState(scope: string, record: ArrayBuffer | Uint8Array): boolean;
+  /** The step and smallest order the venue takes now, as a TWAP start is gated on them, and
+   * whether they count contracts (`Market.contractSize` coin each) rather than coin. */
+  sliceMinimum(
+    symbol: string,
+    order?: { market?: boolean; reduceOnly?: boolean; slices?: number },
+  ): { step: number; minimum: number; contracts: boolean } | undefined;
   snapshot(): ArrayBuffer;
   accountSnapshot(): ArrayBuffer;
   socketHealth(): Record<EngineSocketChannel, EngineSocketStats>;

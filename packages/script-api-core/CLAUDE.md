@@ -42,6 +42,13 @@ favourable move, stops and trailing stops on an adverse one; a close order of
 unknown direction (`Conditional`, an in-flight market) is added outright.
 Summing them refused closing the unprotected half of a position whose TP and
 SL each covered the other half (AGT-44).
+**Sized TP/SL hold size on Bitget unless `bitgetAccountMode` is a detected
+`'uta'`.** A unified account freezes nothing for stops and take profits, checked
+live (TEAL-1090); resting reduce-only limits freeze size there, and trailing
+stops still count because Bitget refused them on the test key. **An unknown mode
+counts stops**: a Classic hedge close above the free size reports success and
+fills only the free part. The mode comes from the VENUE_STATE frame section
+(`FrameStore.bitgetAccountMode`), never the once-only `bitget.account.mode` event.
 A whole-position TP/SL reaches here with amount 0 (the Bitget venue maps it so)
 and holds nothing; keep `unfilled(o) > 0` in the holding filter (AGT-70).
 
@@ -557,7 +564,13 @@ entries } }` names every entry the trader can cancel (working rows and
   over-risked trade were refused. A smaller edit keeps the max loss alone as
   its bound: its branch walks no stranding views, and made smaller across its
   limit such a stop can flatten the trade before an entry fills, a
-  position-scoped stop going with it (reviews A and B of #4290). This is the gate's walk only: the chart's
+  position-scoped stop going with it (reviews A and B of #4290). Within the max
+  loss such an edit passed until TEAL-575: the walk now drops position-scoped
+  stops past a reachable flat, so it reads unbounded and refuses. That refusal
+  (`namingStranded`, TEAL-1089) is `beyondLastStop` with `stopEntriesStranded`,
+  naming the entries the edit newly strands, only where cancelling them lets it
+  through; otherwise it stays `exceedsMaxLoss` or `overRisked`. It is worded
+  after the decision, so it never changes what is admitted or snapped. This is the gate's walk only: the chart's
   `calculateOrdersRisk` (safe-cex) is unchanged and still prices it at its
   trigger.
 - **One-way: resting and reserved entries never earn closing credit.** This
@@ -978,7 +991,11 @@ entries } }` names every entry the trader can cancel (working rows and
   position-scoped. The admitted venues and resting kinds are
   `attachesStopOnResting` in `enforcedRiskPlannedStopVenues.ts` (TEAL-465),
   which hosts pass as the book's `attachedStopOnResting`; resting limits only:
-  no venue is measured with a stop on a stop entry. Its
+  no venue is measured with a stop on a stop entry. `attachedStopHeldBy` beside
+  it says where auto stop loss cannot move such a stop afterwards, and why
+  (TEAL-1004): a host whose stop follows the order refuses an add that needs one
+  moved there. A venue admitted to the first list goes on the second until its
+  rows are proven to move; the test beside them enforces it. Its
   `placesRealStopWhileFlat` (design Q8) is false everywhere: no venue was
   shown to keep a real full-position stop while flat, so a stop placed while
   flat stays a planned stop. Each entry cites its mainnet evidence; an unknown
@@ -1524,8 +1541,16 @@ outward. Rules worth knowing:
   loss sent; a trader's entry keeps its own bracket. **Omitted, every loss-side
   stop and entry is owned** (the pre-TEAL-645 rule): a closer stop walked at its
   own trigger let the search land past the max loss once the host moved it too.
-  **An owned stop-limit makes the price `unknown`**: the walk prices one
-  market stop, while a host move changes only the trigger and keeps the limit.
+  **An owned stop-limit is its own reason, `stopLimit`** (TEAL-614): the walk
+  prices one market stop, while a host move changes only the trigger and keeps
+  the limit. It is not `unknown`, so hosts name the stop-limit and the one
+  action (cancel it) rather than "can't price until data loads", and
+  `autoStopOpening` does not size down for it. `autoStopPrice` and
+  `autoStopOpening` answer on the book with the stop-limit as that market stop
+  (`ownedStopLimitsAsMarket`), and only a price becomes `stopLimit`: a trade no
+  stop fits keeps its own answer (`pastMaxLoss`/`noFit`, with the add floor or
+  `blockedBy` it names), because telling it to cancel the stop-limit would
+  leave it with no stop at all.
   A trader's stop-limit is walked as one. Ownership is read in
   `autoStopOwns`/`autoStopHeld` and the walk's `modelTrade`: a merge that
   drops it there still typechecks and silently owns every stop again (CHANGES
@@ -1819,6 +1844,12 @@ consistent"; the comment on both explains which way each has to fail. The
 non-throwing one runs on every reduce-only write, so a venue missing from the
 metadata map used to fail the write rather than skip an optimisation.
 
+**A size that rounds to 0 is never sent (TEAL-1165).** Venues read 0 on a stop or take
+profit as the whole position, so `assertSendableOrderSize` judges the size as asked beside the
+rounded one: only an explicit 0 on a stop-like order passes. `prepareOrder`, the adapter's amend
+and the MCP server's `amend_order` all call it; do not add another copy. It cannot see a 0 the
+caller already rounded, so a caller must pass the raw size.
+
 ### Axis 2 — what a PUBLISHED script may call (`RUNTIME_SURFACES`)
 
 This is a **policy** set, not a capability set, and it is the one that surprises
@@ -2076,6 +2107,12 @@ own kinds; entry lists retain raw sides, sizes, prices and fill status. Optional
 market-alternative sizes are the existing precision-normalized display strings.
 Never select a translation by parsing English or by the broad decision reason
 alone: `stopNotFound`, for example, describes several distinct stop-limit messages.
+`EnforcedRiskBook.autoStopLoss` (TEAL-615) says auto stop loss manages the side the book is read for: the
+same decisions, worded so no message asks the trader for a stop and no advice carries `addStopAt`. Hosts set
+it per side, never on a side excluded from auto stop loss. Those messages carry `autoStop: true` in their
+params, which a translating host must read before picking its text. Any new text that asks for a stop needs an
+auto variant; `enforcedRisk.autoStopWording.test.ts` fails on one that asks. The parity oracle reruns every case
+drawn with the flag without it (`parity/autoStopInvariance.ts`) and fails if more than the wording differs.
 `autoStopUnavailableMessageInfo` provides the same contract for known venue
 availability reasons; custom support records retain their existing English.
 An `openingRefused` with `closing: 'none'` and an `overRisked` reason ends with

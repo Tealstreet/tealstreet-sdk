@@ -273,6 +273,7 @@ impl OwnedSetupExecution for ResidentSetup {
 
 #[cfg(test)]
 mod tests {
+    #![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
     use super::*;
     use safe_cex_crypto::signer::{LocalIdentity, LocalSetup, LocalSigner, Secret};
     use safe_cex_engine::signing::ProtectedSigner;
@@ -313,6 +314,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn settings_rebuild_keeps_the_shared_owner_until_the_last_account_drops() {
         let (resident, releases) = resident();
@@ -381,6 +383,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn revoke_erases_shared_buffers_before_any_provider_handle_is_released() {
         let (resident, releases) = resident();
@@ -408,6 +411,7 @@ mod tests {
         (resident, provider, releases, panicked)
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn poisoned_revoke_erases_before_provider_release_and_stays_unavailable() {
         let (resident, provider, releases, panicked) = poison_resident();
@@ -436,6 +440,7 @@ mod tests {
         assert_eq!(releases.load(Ordering::SeqCst), 2);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn poisoned_owner_drop_erases_before_provider_release() {
         let (resident, provider, releases, panicked) = poison_resident();
@@ -454,6 +459,7 @@ mod tests {
         assert_eq!(releases.load(Ordering::SeqCst), 2);
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test(start_paused = true)]
     async fn release_deadline_erases_and_refuses_even_before_a_retention_task_runs() {
         let (resident, releases) = resident();
@@ -468,6 +474,7 @@ mod tests {
         assert_eq!(releases.load(Ordering::SeqCst), 2);
         assert!(!resident.admit());
     }
+    #[cfg(target_os = "linux")]
     #[tokio::test(start_paused = true)]
     async fn retention_expiry_erases_before_live_handles_and_captured_futures_finish() {
         let (resident, releases) = resident();
@@ -498,6 +505,7 @@ mod tests {
         assert!(!resident.admit());
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn explicit_erase_or_last_owner_drop_refuses_previously_created_future() {
         for explicit in [true, false] {
@@ -517,6 +525,7 @@ mod tests {
             );
         }
     }
+    #[cfg(target_os = "linux")]
     #[tokio::test(start_paused = true)]
     async fn captured_wallet_setup_rechecks_retention_at_start_and_result() {
         for started in [false, true] {

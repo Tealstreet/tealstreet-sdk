@@ -15,6 +15,7 @@ pub(super) struct Retention {
 }
 
 #[cfg(test)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl Retention {
     pub(super) fn abort_cleanup_for_test(&self) {
         self.task.abort();

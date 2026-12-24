@@ -5,6 +5,7 @@ import { downSizeReduceOrder } from './downSizeReduceOrder';
 import {
   assertCloseLikeOrderAmount,
   assertMinimumPrice,
+  assertSendableOrderSize,
   isStopLikeOrderType,
   roundMarketOrderSize,
   roundOrderPrice,
@@ -50,6 +51,8 @@ export interface ReduceOnlyClampContext extends OrderPolicyContext {
   readonly positions: readonly Position[];
   readonly restingOrders: readonly Order[];
   readonly ticker?: Ticker;
+  /** The exchange's detected mode, which decides whether sized stops hold position size. */
+  readonly bitgetAccountMode?: 'classic' | 'uta';
 }
 
 /**
@@ -76,11 +79,8 @@ export const prepareOrder = <T extends { symbol: string; type: OrderType; amount
         `'${exchangeName ?? 'this venue'}' does not support Full (Infinity) TP/SL orders`,
       );
     }
-  } else if (!Number.isFinite(amount) || amount <= 0) {
-    throw new ScriptValidationError(
-      `order size ${opts.amount} rounds to ${amount} for '${opts.symbol}' — below the venue lot step`,
-    );
   }
+  assertSendableOrderSize(opts.amount, amount, opts);
 
   const roundPriceField = (value: number | undefined, label: string): number | undefined => {
     if (value === undefined) return undefined;
@@ -122,7 +122,7 @@ export const prepareOrder = <T extends { symbol: string; type: OrderType; amount
  */
 export const clampReduceOnlyOrder = (
   order: PlaceOrderOpts,
-  { market, exchangeName, positions, restingOrders, ticker }: ReduceOnlyClampContext,
+  { market, exchangeName, positions, restingOrders, ticker, bitgetAccountMode }: ReduceOnlyClampContext,
 ): PlaceOrderOpts => {
   if (!order.reduceOnly || !exchangeName) return order;
   if (!venueAutoDownsizesReduceOrders(exchangeName)) return order;
@@ -131,5 +131,6 @@ export const clampReduceOnlyOrder = (
   return downSizeReduceOrder(market, order, positions, restingOrders, price, {
     exchangeName,
     locksPositionSize: venueReduceOrdersLockPositionSize(exchangeName),
+    bitgetAccountMode,
   });
 };

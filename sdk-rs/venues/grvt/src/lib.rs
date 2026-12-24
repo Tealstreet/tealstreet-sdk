@@ -920,6 +920,21 @@ impl Venue for Grvt {
             Job::Trade(_) | Job::Account(account::Request::Builders { .. })
         ))
     }
+    /// The instrument's `min_notional`; GRVT refuses below it (2066/2067, live).
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum {
+            value: self
+                .metadata
+                .get(&market.id)
+                .and_then(|info| info.min_notional)
+                .unwrap_or(0.0),
+            ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        }
+    }
     fn display_name(&self) -> Option<&str> {
         Some("GRVT")
     }
@@ -1622,7 +1637,9 @@ impl Venue for Grvt {
         }
         match command {
             // The engine repairs subscriptions itself; it never forwards this.
-            Command::SetTickerSymbols { .. } | Command::RepairSubscription(_) => {}
+            Command::SetTickerSymbols { .. }
+            | Command::SetTickerInterest { .. }
+            | Command::RepairSubscription(_) => {}
             Command::Venue { command, .. } => {
                 safe_cex_engine::unsupported_venue_action(cx, command)
             }

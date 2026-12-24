@@ -16,6 +16,39 @@ fn sized(id: &str, size: f64, price: f64) -> Order {
     }
 }
 
+/// [`ok_venue`] whose order list shows each move, and each placed stop as `stop`, `stop-2`, …, at once
+fn listing_venue() -> VenueAnswer {
+    let mut placed = 0;
+    Box::new(move |action, orders| {
+        let (price, amount) = match action {
+            Action::PlaceStop { price, amount, .. } => (price, amount),
+            Action::Amend { order, price, .. } => {
+                for row in orders.iter_mut().filter(|row| row.id == order.id) {
+                    let price = price.unwrap_or(row.price);
+                    *row = Rc::new(Order {
+                        price,
+                        ..(**row).clone()
+                    });
+                }
+                return ok_venue(action, orders);
+            }
+            _ => return ok_venue(action, orders),
+        };
+        placed += 1;
+        let id = if placed == 1 {
+            "stop".to_owned()
+        } else {
+            format!("stop-{placed}")
+        };
+        orders.push(Rc::new(if *amount == 0.0 {
+            stop(&id, *price)
+        } else {
+            sized(&id, *amount, *price)
+        }));
+        SendResult::Done { ids: vec![id] }
+    })
+}
+
 fn placed_ids(world: &World) -> Vec<String> {
     world.amends().into_iter().map(|(id, _, _)| id).collect()
 }
@@ -246,6 +279,307 @@ fn only_reprices_the_full_stop_as_fills_land() {
     assert!(world.placed().is_empty() && world.cancelled().is_empty());
     let prices: Vec<_> = world.amends().into_iter().map(|(_, p, _)| p).collect();
     assert_eq!(prices, asked);
+}
+
+/// The retries asked for since the last look.
+fn retries(world: &mut World) -> Vec<f64> {
+    let events = std::mem::take(&mut world.events);
+    events
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::RetryAfter { delay_ms, .. } => Some(delay_ms),
+            _ => None,
+        })
+        .collect()
+}
+
+// TEAL-1049: no order waits for a move, so a failed one is tried again with no frame to bring it
+#[test]
+fn a_failed_move_is_retried_with_a_doubling_wait_until_it_lands() {
+    let mut world = World::new();
+    world.venue = Box::new(|_, _| fail("amend refused"));
+    let mut waits = Vec::new();
+    for _ in 0..7 {
+        world.pass();
+        waits.extend(retries(&mut world));
+    }
+    assert_eq!(
+        waits,
+        vec![
+            2_000.0, 4_000.0, 8_000.0, 16_000.0, 32_000.0, 60_000.0, 60_000.0
+        ]
+    );
+    assert_eq!(world.amends().len(), 7);
+    world.venue = listing_venue();
+    world.pass();
+    assert!(
+        world
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::ClearWarning { .. }))
+    );
+    assert!(retries(&mut world).is_empty());
+    // the next failure starts over
+    world.set_orders(vec![stop("a", 57_000.0)]);
+    world.venue = Box::new(|_, _| fail("amend refused"));
+    world.pass();
+    assert_eq!(retries(&mut world), vec![2_000.0]);
+}
+
+/// A side whose own stops fail to move until it waits a minute between tries.
+fn after_failed_moves(orders: Vec<Order>, size: Option<f64>) -> World {
+    let mut world = World::new();
+    world.positions = size.map(long).into_iter().collect();
+    world.set_orders(orders);
+    world.venue = Box::new(|_, _| fail("amend refused"));
+    for _ in 0..6 {
+        world.pass();
+    }
+    assert_eq!(retries(&mut world).last(), Some(&60_000.0));
+    world
+}
+
+fn cancels_retry(world: &World) -> bool {
+    world
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::CancelRetry { .. }))
+}
+
+// TS (autoStopAsyncAdds): "is retried from 2 s once the old trade closed", its flat row still listed or
+// nothing left on the symbol, where only the account's round can say so
+#[test]
+fn a_new_trade_never_waits_out_the_last_ones_failed_moves() {
+    for listed in [true, false] {
+        let mut world = after_failed_moves(vec![stop("a", 57_000.0)], Some(0.1));
+        world.set_orders(vec![]);
+        world.positions = if listed { vec![long(0.0)] } else { vec![] };
+        if listed {
+            world.pass();
+        } else {
+            world.maintainer.begin_account_round(
+                &mut world.state,
+                ACCOUNT,
+                "bybit",
+                &[],
+                &[],
+                true,
+                true,
+                true,
+                false,
+                &|_, _| false,
+                world.now,
+            );
+            let events = world.maintainer.take_events();
+            world.events.extend(events);
+        }
+        assert!(cancels_retry(&world), "listed: {listed}");
+        world.positions = vec![long(0.1)];
+        world.set_orders(vec![stop("n", 57_000.0)]);
+        world.clear();
+        world.pass();
+        assert_eq!(retries(&mut world), vec![2_000.0], "listed: {listed}");
+    }
+}
+
+// TS (autoStopAsyncAdds): "does so for an entry whose stop moves already failed while it rested"
+#[test]
+fn a_filled_entry_never_waits_out_the_moves_that_failed_while_it_rested() {
+    let rows = || {
+        vec![
+            entry("e1", Some("tsaslentryaaaaaaaaaaaa")),
+            leg("e1__stop_loss", "e1", 57_000.0),
+        ]
+    };
+    let mut world = after_failed_moves(rows(), None);
+    world.positions = vec![long(0.05)];
+    world.clear();
+    world.pass();
+    assert!(cancels_retry(&world));
+    assert_eq!(retries(&mut world), vec![2_000.0]);
+}
+
+// TS (autoStopAsyncAdds): "retries a failed move in seconds while a first stop refused waits minutes"
+#[test]
+fn a_landed_move_leaves_the_refused_first_stops_warning() {
+    let mut world = World::new();
+    world.positions = vec![long(0.1)];
+    world.set_orders(vec![]);
+    world.venue = Box::new(|_, _| fail("stop refused"));
+    world.pass();
+    world.set_orders(vec![
+        entry("e1", Some("tsaslentryaaaaaaaaaaaa")),
+        leg("e1__stop_loss", "e1", 57_000.0),
+    ]);
+    world.venue = Box::new(|_, _| fail("amend refused"));
+    world.pass();
+    world.venue = listing_venue();
+    world.pass();
+    let said: Vec<String> = world.warnings().into_iter().map(|w| w.text).collect();
+    assert_eq!(said.len(), 3);
+    assert!(said[1].contains("amend refused"));
+    assert_eq!(said[2], said[0]);
+}
+
+// TS (autoStopAsyncAdds): "keeps a refused first stop warned about once the failed move lands". The refusal comes
+// while the failed move is unresolved: another session moved that stop, so the pass leaves it
+#[test]
+fn a_refusal_beside_an_unresolved_move_keeps_its_warning_once_that_lands() {
+    let mut world = World::new();
+    world.exchange = "woo".into();
+    world.positions = vec![long(0.1)];
+    world
+        .state
+        .set_stored_owned(&json!({ "ids": { ACCOUNT: { "x": T0 } }, "fresh": true }));
+    let moved = |price: f64| untagged(sized("x", 0.05, price));
+    world.set_orders(vec![moved(57_000.0)]);
+    world.venue = Box::new(|action, _| match action {
+        Action::Amend { .. } => fail("amend refused"),
+        _ => fail("no room"),
+    });
+    world.pass();
+    assert!(world.warnings()[0].text.contains("amend refused"));
+    world.set_orders(vec![moved(57_500.0)]);
+    world.pass();
+    assert_eq!(world.amends().len(), 1);
+    assert_eq!(world.placed().len(), 1);
+    assert!(world.warnings().last().unwrap().text.contains("no room"));
+    // that stop is right now, but WOO's whole one is still missing
+    world.clear();
+    world.set_orders(vec![sized("y", 0.05, 58_000.0)]);
+    world.pass();
+    assert!(world.sent.is_empty());
+    assert!(
+        !world
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::ClearWarning { .. }))
+    );
+}
+
+// TS (autoStopAsyncAdds): "starts over from 2 s when auto stop loss is turned off and on again before any frame"
+#[test]
+fn a_turn_off_no_pass_ran_in_forgets_the_wait() {
+    let mut world = after_failed_moves(vec![stop("a", 57_000.0)], Some(0.1));
+    world
+        .maintainer
+        .follow_move_retry_settings(&world.state, ACCOUNT);
+    world.pass();
+    assert_eq!(retries(&mut world), vec![60_000.0]); // still on: nothing to forget
+    let mut off = mode();
+    off.auto_stop_loss = false;
+    let turned_off = AutoStopState::new(off, &Value::Null, &json!({}), &json!({}));
+    world
+        .maintainer
+        .follow_move_retry_settings(&turned_off, ACCOUNT);
+    world.pass();
+    assert!(cancels_retry(&world));
+    assert_eq!(retries(&mut world), vec![2_000.0]);
+}
+
+// TS (autoStopAsyncAdds): "drops the wait and the retry when auto stop loss is turned off"
+#[test]
+fn a_host_that_stops_maintaining_forgets_the_wait() {
+    let mut world = after_failed_moves(vec![stop("a", 57_000.0)], Some(0.1));
+    world
+        .maintainer
+        .end_unprotected_windows(ACCOUNT, WindowEnd::HandedOver, world.now);
+    world.pass();
+    assert!(cancels_retry(&world));
+    assert_eq!(retries(&mut world), vec![2_000.0]);
+}
+
+// TS (autoStopAsyncAdds): "keeps the wait over a failure while the positions are not fully read"
+#[test]
+fn a_failure_with_positions_unread_keeps_the_wait() {
+    let mut world = World::new();
+    world.positions = vec![];
+    world.set_orders(vec![
+        entry("e1", Some("tsaslentryaaaaaaaaaaaa")),
+        leg("e1__stop_loss", "e1", 57_000.0),
+    ]);
+    world.venue = Box::new(|_, _| fail("amend refused"));
+    for complete in [true, true, false, true] {
+        world.positions_complete = complete;
+        world.pass();
+    }
+    assert_eq!(
+        retries(&mut world),
+        vec![2_000.0, 4_000.0, 8_000.0, 16_000.0]
+    );
+}
+
+// TEAL-1049: BloFin refused the side's whole stop for its slot, then the stop of an own entry cannot be moved
+#[test]
+fn a_move_that_fails_beside_a_held_blofin_slot_is_still_retried() {
+    let mut world = World::new();
+    world.exchange = "blofin".into();
+    world.positions = vec![long(0.1)];
+    world.set_orders(vec![]);
+    world.venue = Box::new(|_, _| SendResult::Failed {
+        message: "refused".into(),
+        may_have_taken_effect: false,
+        fields: FailureFields {
+            venue_code: Some("102114".into()),
+            ..Default::default()
+        },
+    });
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    assert!(world.maintainer.has_blofin_stop_slot_hold());
+    // as on the web, the refusal asks for a retry too: that pass sends nothing, and ends the wait
+    assert_eq!(retries(&mut world), vec![2_000.0]);
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    assert!(cancels_retry(&world));
+    world.clear();
+    world.set_orders(vec![
+        entry("e1", Some("tsaslentryaaaaaaaaaaaa")),
+        leg("e1__stop_loss", "e1", 57_000.0),
+    ]);
+    world.pass();
+    assert_eq!(world.amends().len(), 1);
+    assert_eq!(retries(&mut world), vec![2_000.0]);
+}
+
+// TEAL-1049: a replacement with no answer is warned about at once, and the warning stays until it shows
+#[test]
+fn an_unanswered_replacement_warns_until_it_shows() {
+    let mut world = bitrue();
+    world.venue = Box::new(|action, orders| match action {
+        Action::PlaceStop { .. } => SendResult::Failed {
+            message: "timed out".into(),
+            may_have_taken_effect: true,
+            fields: Default::default(),
+        },
+        other => ok_venue(other, orders),
+    });
+    let unanswered = messages::auto_move_failed(
+        SYMBOL,
+        PositionSide::Long,
+        58_000.0,
+        Param::reason(messages::auto_move_unanswered().into()),
+    );
+    let cleared = |world: &World| {
+        world
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::ClearWarning { .. }))
+    };
+    world.pass();
+    assert_eq!(world.warnings(), vec![unanswered.clone()]);
+    // no frame shows it yet: nothing is sent again and the warning stays
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    assert_eq!(world.warnings(), vec![unanswered]);
+    assert!(!cleared(&world));
+    world.set_orders(vec![sized("a", 1.0, 57_000.0), sized("new", 1.0, 58_000.0)]);
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    assert_eq!(world.cancelled(), vec!["a".to_owned()]);
+    world.set_orders(vec![sized("new", 1.0, 58_000.0)]);
+    world.pass();
+    assert!(cleared(&world));
 }
 
 // TS: "backs off a refused Full stop rather than resend it every pass, and keeps the warning up"
@@ -510,6 +844,7 @@ fn hyperliquid_replaces_before_cancelling() {
     let mut world = World::new();
     world.exchange = "hyperliquid".into();
     world.set_orders(vec![stop("a", 57_000.0)]);
+    world.venue = listing_venue();
     world.pass();
     assert!(matches!(
         &world.sent[..],
@@ -531,6 +866,7 @@ fn bitrue() -> World {
 #[test]
 fn bitrue_places_before_cancelling() {
     let mut world = bitrue();
+    world.venue = listing_venue();
     world.pass();
     assert!(matches!(
         &world.sent[..],
@@ -578,9 +914,10 @@ fn bitrue_says_both_stops_rest_then_retries_only_the_cancel() {
     let mut world = bitrue();
     let failed = std::rc::Rc::new(std::cell::Cell::new(false));
     let once = failed.clone();
+    let mut listing = listing_venue();
     world.venue = Box::new(move |action, orders| match action {
         Action::Cancel { .. } if !once.replace(true) => fail("cancel refused"),
-        other => ok_venue(other, orders),
+        other => listing(other, orders),
     });
     world.pass();
     assert_eq!(world.placed().len(), 1);
@@ -600,14 +937,16 @@ fn bitrue_says_both_stops_rest_then_retries_only_the_cancel() {
 #[test]
 fn bitrue_treats_a_refused_cancel_of_a_gone_stop_as_done() {
     let mut world = bitrue();
-    world.venue = Box::new(|action, orders| match action {
+    let mut listing = listing_venue();
+    world.venue = Box::new(move |action, orders| match action {
         Action::Cancel { .. } => {
-            orders.clear();
+            orders.retain(|o| o.id != "a");
             fail("order not found")
         }
-        other => ok_venue(other, orders),
+        other => listing(other, orders),
     });
     world.pass();
+    assert_eq!(world.cancelled(), ["a"]);
     assert!(world.warnings().is_empty());
 }
 
@@ -659,7 +998,8 @@ fn blofin_duplicate_stop_waits_for_the_order_view_to_show_the_slot_free() {
     world.events.clear();
     world.pass();
     assert_eq!(world.placed().len(), 1, "refused: the slot is still taken");
-    assert_eq!(world.recheck(), None);
+    // TEAL-995: the refusal backs off like any other
+    assert_eq!(world.recheck(), Some(WHOLE_PENDING_MS));
     // the trader's stop shows again: nothing is sent beside it (TEAL-939)
     world.set_orders(vec![full("trader", 57_000.0)]);
     world.advance(FIRST_STOP_MAX_BACKOFF_MS * 3.0);
@@ -711,6 +1051,488 @@ fn blofin_duplicate_stop_resumes_after_a_kept_blocker_goes() {
         world.placed().len(),
         2,
         "the slot was seen taken, then free"
+    );
+}
+
+fn blofin_refusing_duplicate_stops() -> World {
+    let mut world = World::new();
+    world.exchange = "blofin".into();
+    world.positions = vec![long(1.0)];
+    world.set_orders(Vec::new());
+    world.venue = Box::new(|_, _| SendResult::Failed {
+        message: "TP/SL orders for the entire position are already set.".into(),
+        may_have_taken_effect: false,
+        fields: FailureFields {
+            venue_code: Some("102114".into()),
+            ..Default::default()
+        },
+    });
+    world.pass();
+    world.advance(crate::host::state::OWNERSHIP_GIVE_UP_MS + 1.0);
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    world
+}
+
+// TEAL-995 item 2: BloFin keeps refusing while its complete relists never list the blocker.
+// Relisting every 10 s used to resend at each one (31 sends in 300 s).
+#[test]
+fn blofin_duplicate_stop_backs_off_across_relists_that_show_no_blocker() {
+    let mut world = blofin_refusing_duplicate_stops();
+    let mut sent_at = vec![world.now];
+    for _ in 0..30 {
+        world.advance(WHOLE_PENDING_MS);
+        world.orders_read_at = Some(world.now);
+        let before = world.placed().len();
+        world.pass();
+        if world.placed().len() > before {
+            sent_at.push(world.now);
+        }
+    }
+    let gaps: Vec<f64> = sent_at.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(sent_at.len() <= 6, "sent at {gaps:?}");
+    assert!(sent_at.len() >= 3, "it still retries: {gaps:?}");
+    assert!(
+        gaps.windows(2).all(|w| w[1] >= w[0]),
+        "the wait never shortens: {gaps:?}"
+    );
+    assert!(
+        gaps.iter()
+            .all(|gap| *gap <= FIRST_STOP_MAX_BACKOFF_MS + WHOLE_PENDING_MS),
+        "bounded: {gaps:?}"
+    );
+    // the refusal and BloFin's reason stay up across every retry
+    assert!(world.warnings().iter().any(|w| {
+        w.text
+            .contains("TP/SL orders for the entire position are already set.")
+    }));
+    assert!(
+        !world
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::ClearWarning { .. }))
+    );
+    // a recheck wakes the side when its wait ends, relist or not
+    assert!(world.recheck().is_some());
+
+    // once BloFin accepts, the next unexplained refusal starts the wait afresh
+    world.venue = Box::new(ok_venue);
+    world.advance(FIRST_STOP_MAX_BACKOFF_MS);
+    world.orders_read_at = Some(world.now);
+    world.pass();
+    assert_eq!(world.placed().len(), sent_at.len() + 1);
+    assert!(!world.maintainer.has_blofin_stop_slot_hold());
+}
+
+// TEAL-995: a list that keeps dropping and showing the trader's order releases at once only the first time.
+// TS: "believes a list that drops the order once, then waits out the growing backoff"
+#[test]
+fn blofin_duplicate_stop_waits_out_the_backoff_once_a_seen_free_slot_is_refuted() {
+    let mut world = blofin_refusing_duplicate_stops();
+    let start = world.now;
+    let mut sent_at = vec![0.0];
+    for second in 1..=900 {
+        world.advance(1_000.0);
+        // shown for two seconds in every ten
+        let orders = if second % 10 < 2 {
+            vec![full("trader", 57_000.0)]
+        } else {
+            Vec::new()
+        };
+        world.set_orders(orders);
+        world.orders_read_at = Some(world.now);
+        let before = world.placed().len();
+        world.pass();
+        if world.placed().len() > before {
+            sent_at.push((world.now - start) / 1_000.0);
+        }
+    }
+    let gaps: Vec<f64> = sent_at.windows(2).map(|w| w[1] - w[0]).collect();
+    // the helper's refusal has served its 10 s by now, so the first send refutes nothing; the second goes out inside the
+    // 20 s backoff, after the put-back wait alone, is refused, and ends the trust
+    assert!(gaps[1] < 20.0, "believed at once: {gaps:?}");
+    for (gap, backoff) in gaps[2..].iter().zip([40.0, 80.0, 160.0, 180.0, 180.0]) {
+        // the order showing again can add to the backoff, never shorten it
+        assert!(
+            *gap >= backoff && *gap <= backoff + 20.0,
+            "{backoff}: {gaps:?}"
+        );
+    }
+    assert!(gaps.len() >= 7 && gaps.len() <= 9, "{gaps:?}");
+    assert!(
+        !world
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::ClearWarning { .. }))
+    );
+}
+
+// TS retryOfflineRefusals and stopSlotHeld's `backingOff` (TEAL-1060): a refusal made with the connection
+// down is tried again once on the reconnect, though the slot's freeing was refuted, and refused again it backs
+// off from 10 s, still refuted. One made while connected waits its backoff out
+#[test]
+fn blofin_slot_refused_offline_is_tried_again_once_on_the_reconnect() {
+    for offline in [true, false] {
+        let mut world = blofin_refusing_duplicate_stops();
+        world.reconnect(!offline, false);
+        // the slot is shown taken, then free, inside each backoff: the second send refutes the list
+        let refuse_after_a_flicker = |world: &mut World, wait: f64| {
+            world.set_orders(vec![full("trader", 57_000.0)]);
+            world.pass();
+            world.set_orders(Vec::new());
+            world.pass();
+            world.advance(wait);
+            world.orders_read_at = Some(world.now);
+            world.pass();
+        };
+        refuse_after_a_flicker(&mut world, 11_000.0);
+        refuse_after_a_flicker(&mut world, 11_000.0);
+        refuse_after_a_flicker(&mut world, 11_000.0);
+        let refused = world.placed().len();
+        refuse_after_a_flicker(&mut world, 11_000.0);
+        assert_eq!(
+            world.placed().len(),
+            refused,
+            "refuted: it waits its backoff out"
+        );
+
+        assert_eq!(world.reconnect(true, false), offline);
+        world.pass();
+        assert_eq!(world.placed().len(), refused + usize::from(offline));
+        if offline {
+            assert_eq!(world.recheck(), Some(10_000.0), "from 10 s again");
+            refuse_after_a_flicker(&mut world, 9_000.0);
+            assert_eq!(world.placed().len(), refused + 1, "still refuted");
+            assert!(!world.reconnect(true, false), "once");
+            world.advance(1_000.0);
+            world.pass();
+            assert_eq!(world.placed().len(), refused + 2);
+            assert_eq!(world.recheck(), Some(20_000.0));
+        }
+    }
+}
+
+/// BloFin refusing whole stops alone, as it does while the trader's whole take profit fills the slot.
+fn refuse_whole_stops(world: &mut World) {
+    world.venue = Box::new(|action, orders| match action {
+        Action::PlaceStop { amount: 0.0, .. } => SendResult::Failed {
+            message: "TP/SL orders for the entire position are already set.".into(),
+            may_have_taken_effect: false,
+            fields: FailureFields {
+                venue_code: Some("102114".into()),
+                ..Default::default()
+            },
+        },
+        other => ok_venue(other, orders),
+    });
+}
+
+// TEAL-995: a sized stop ends the hold and its refusal but not the slot's backoff, or each flicker of the take profit
+// would start it over. TS: "sends ever fewer whole stops while the trader's whole take profit flickers…"
+#[test]
+fn blofin_slot_backoff_outlives_the_sized_stop_beside_a_flickering_take_profit() {
+    let mut world = world_on("blofin", 0.002, Vec::new());
+    refuse_whole_stops(&mut world);
+    world.pass();
+    let start = world.now;
+    let mut sent_at = vec![0.0];
+    let mut own = Vec::new();
+    for second in 1..=900 {
+        world.advance(1_000.0);
+        let mut orders = own.clone();
+        if second % 20 < 10 {
+            orders.push(whole_take_profit());
+        }
+        world.set_orders(orders);
+        world.orders_read_at = Some(world.now);
+        let before = world.placed().len();
+        world.pass();
+        for (_, amount) in &world.placed()[before..] {
+            if *amount == 0.0 {
+                sent_at.push((world.now - start) / 1_000.0);
+            } else {
+                assert!(own.is_empty(), "one sized stop is enough");
+                own.push(sized("own", *amount, 58_000.0));
+            }
+        }
+    }
+    let gaps: Vec<f64> = sent_at.windows(2).map(|w| w[1] - w[0]).collect();
+    assert_eq!(own.len(), 1);
+    assert!(sent_at.len() > 3 && sent_at.len() < 11, "{gaps:?}");
+    assert!(
+        gaps[gaps.len() - 2..]
+            .iter()
+            .all(|gap| *gap >= FIRST_STOP_MAX_BACKOFF_MS / 1_000.0),
+        "{gaps:?}"
+    );
+    assert!(world.cancelled().is_empty(), "the sized stop is kept");
+    assert!(world.recheck().is_some());
+}
+
+/// Refuses the next whole stop and returns the backoff it starts.
+fn backoff_of_the_next_refusal(world: &mut World) -> Option<f64> {
+    refuse_whole_stops(world);
+    let before = world.placed().len();
+    for _ in 0..30 {
+        world.events.clear();
+        world.pass();
+        if world.placed().len() > before {
+            return world.recheck();
+        }
+        world.advance(1_000.0);
+    }
+    None
+}
+
+// TEAL-995: a whole stop placed ends the slot's backoff, so the next refusal starts at 10 s, not 20 s.
+#[test]
+fn blofin_slot_backoff_ends_with_a_whole_stop_placed() {
+    let mut world = world_on("blofin", 0.002, Vec::new());
+    assert_eq!(
+        backoff_of_the_next_refusal(&mut world),
+        Some(WHOLE_PENDING_MS)
+    );
+    world.venue = Box::new(ok_venue);
+    world.advance(WHOLE_PENDING_MS);
+    world.orders_read_at = Some(world.now);
+    world.pass();
+    assert_eq!(world.placed().len(), 2);
+    // it never shows, so another is sent once its wait ends
+    world.advance(WHOLE_PENDING_MS);
+    assert_eq!(
+        backoff_of_the_next_refusal(&mut world),
+        Some(WHOLE_PENDING_MS)
+    );
+}
+
+// TEAL-995: a sized stop placed leaves the slot's backoff as it was, so the next refusal waits 20 s.
+#[test]
+fn blofin_slot_backoff_outlives_a_sized_stop_placed() {
+    let mut world = world_on("blofin", 0.002, Vec::new());
+    assert_eq!(
+        backoff_of_the_next_refusal(&mut world),
+        Some(WHOLE_PENDING_MS)
+    );
+    world.set_orders(vec![whole_take_profit()]);
+    world.pass();
+    assert_eq!(world.placed().last(), Some(&(58_000.0, 0.002)));
+    // its frame comes, and the take profit goes
+    world.set_orders(vec![sized("stop", 0.002, 58_000.0)]);
+    world.advance(WHOLE_PENDING_MS);
+    assert_eq!(
+        backoff_of_the_next_refusal(&mut world),
+        Some(WHOLE_PENDING_MS * 2.0)
+    );
+}
+
+// TEAL-995: so does an own whole stop kept, wherever it was placed; a sized one kept does not.
+#[test]
+fn blofin_slot_backoff_ends_with_a_whole_stop_kept_and_not_a_sized_one() {
+    for (own, backoff) in [
+        (slot_stop("own", 58_000.0), WHOLE_PENDING_MS),
+        (sized("own", 0.002, 58_000.0), WHOLE_PENDING_MS * 2.0),
+    ] {
+        let mut world = world_on("blofin", 0.002, Vec::new());
+        assert_eq!(
+            backoff_of_the_next_refusal(&mut world),
+            Some(WHOLE_PENDING_MS)
+        );
+        world
+            .state
+            .set_stored_owned(&serde_json::json!({ "ids": { ACCOUNT: ["own"] }, "fresh": true }));
+        let whole = is_full_stop(&own);
+        let mut orders = vec![own];
+        if !whole {
+            orders.push(whole_take_profit());
+        }
+        world.set_orders(orders);
+        world.pass();
+        assert_eq!(world.placed().len(), 1, "it is kept");
+        world.set_orders(Vec::new());
+        assert_eq!(backoff_of_the_next_refusal(&mut world), Some(backoff));
+    }
+}
+
+/// A side whose slot was refuted: the next whole stop waits out a backoff of 40 s or more.
+fn blofin_refuted_world() -> World {
+    let mut world = world_on("blofin", 0.002, Vec::new());
+    refuse_whole_stops(&mut world);
+    for _ in 0..3 {
+        world.pass();
+        world.set_orders(vec![slot_stop("theirs", 57_000.0)]);
+        world.advance(1_000.0);
+        world.pass();
+        world.set_orders(Vec::new());
+        world.pass();
+        world.advance(PUT_BACK_MS);
+        world.pass();
+        world.advance(4_000.0);
+    }
+    let sent = world.placed().len();
+    world.events.clear();
+    world.pass();
+    assert_eq!(world.placed().len(), sent, "held");
+    assert!(world.recheck().is_some_and(|wait| wait > 20_000.0));
+    world.events.clear();
+    world
+}
+
+// TEAL-1063: closed and reopened between two views, so never seen flat. Its entry moved and it did not grow, which no
+// add or partial close does: the new trade does not wait out the old one's refusal.
+#[test]
+fn blofin_a_reopened_position_does_not_wait_out_the_last_trades_refusal() {
+    for contracts in [0.002, 0.001] {
+        let mut world = blofin_refuted_world();
+        let sent = world.placed().len();
+        let mut reopened = long(contracts);
+        reopened.position.entry_price = 59_900.0;
+        world.positions = vec![reopened];
+        world.pass();
+        assert_eq!(world.placed().len(), sent + 1, "{contracts}");
+        assert_eq!(
+            world.recheck(),
+            Some(WHOLE_PENDING_MS),
+            "and a refusal of its own starts at 10 s"
+        );
+    }
+}
+
+// TEAL-1063: a position that grew may be an add or a larger one reopened, so it waits 10 s from the last refusal at
+// most, however many fills grow it.
+#[test]
+fn blofin_a_position_that_grew_waits_ten_seconds_at_most() {
+    let mut world = blofin_refuted_world();
+    let start = world.now;
+    let mut sent_at = Vec::new();
+    for fill in 1..=60 {
+        let mut grown = long(0.002 + 0.001 * f64::from(fill));
+        grown.position.entry_price = 60_000.0 - f64::from(fill);
+        world.positions = vec![grown];
+        world.orders_read_at = Some(world.now);
+        let before = world.placed().len();
+        world.pass();
+        if world.placed().len() > before {
+            sent_at.push(world.now - start);
+        }
+        world.advance(1_000.0);
+    }
+    assert!(sent_at[0] <= WHOLE_PENDING_MS, "{sent_at:?}");
+    assert!(
+        sent_at
+            .windows(2)
+            .all(|sent| sent[1] - sent[0] >= WHOLE_PENDING_MS),
+        "{sent_at:?}"
+    );
+    assert!(sent_at.len() >= 4, "{sent_at:?}");
+}
+
+// TEAL-1063: a partial close leaves the entry where it was, so it is still the trade BloFin refused.
+#[test]
+fn blofin_a_partial_close_keeps_the_backoff() {
+    let mut world = blofin_refuted_world();
+    let sent = world.placed().len();
+    world.positions = vec![long(0.001)];
+    world.pass();
+    assert_eq!(world.placed().len(), sent);
+}
+
+// TEAL-995: the slot's backoff wakes the side by itself, held or with a sized stop kept: no frame need come.
+#[test]
+fn blofin_slot_backoff_wakes_the_side_when_it_ends() {
+    for kept in [false, true] {
+        let mut world = blofin_refuted_world();
+        if kept {
+            world.set_orders(vec![sized("own", 0.002, 58_000.0)]);
+        }
+        let sent = world.placed().len();
+        world.pass();
+        let wait = world.recheck().expect("a recheck is asked for");
+        assert!(wait <= FIRST_STOP_MAX_BACKOFF_MS);
+        world.orders_read_at = Some(world.now);
+        world.advance(wait - 1.0);
+        world.pass();
+        assert_eq!(world.placed().len(), sent, "kept {kept}: not before");
+        world.advance(1.0);
+        world.pass();
+        assert_eq!(world.placed().len(), sent + 1, "kept {kept}: then it is");
+        assert_eq!(world.placed().last(), Some(&(58_000.0, 0.0)));
+        assert!(world.cancelled().is_empty());
+    }
+}
+
+// TEAL-995: a cancellation dated after the refusal still releases at once, refuted or not.
+#[test]
+fn blofin_duplicate_stop_cancellation_skips_a_refuted_backoff() {
+    let mut world = blofin_refusing_duplicate_stops();
+    for _ in 0..3 {
+        world.set_orders(vec![full("trader", 57_000.0)]);
+        world.advance(1_000.0);
+        world.pass();
+        world.set_orders(Vec::new());
+        for _ in 0..6 {
+            world.advance(1_000.0);
+            world.pass();
+        }
+    }
+    assert_eq!(world.placed().len(), 3, "the third drop is not believed");
+    let mut canceled = full("trader", 57_000.0);
+    canceled.status = OrderStatus::Canceled;
+    canceled.last_update = world.now;
+    world.set_orders(vec![canceled]);
+    world.venue = Box::new(ok_venue);
+    for _ in 0..6 {
+        world.pass();
+        world.advance(1_000.0);
+    }
+    assert_eq!(world.placed().len(), 4);
+}
+
+// TEAL-995: a side that keeps its own whole stop is protected, so the refusal's warning goes.
+#[test]
+fn blofin_duplicate_stop_warning_clears_once_an_own_whole_stop_is_kept() {
+    let mut world = blofin_refusing_duplicate_stops();
+    assert!(!world.warnings().is_empty());
+    world
+        .state
+        .set_stored_owned(&serde_json::json!({ "ids": { ACCOUNT: ["own"] }, "fresh": true }));
+    world.set_orders(vec![full("own", 58_000.0)]);
+    world.events.clear();
+    world.pass();
+    assert!(world.sent.len() == 1, "nothing sent beside the kept stop");
+    assert!(
+        world
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::ClearWarning { .. })),
+        "{:?}",
+        world.events
+    );
+    assert!(!world.maintainer.has_blofin_stop_slot_hold());
+}
+
+// TEAL-995 item 3: a cancelled whole stop dated after the refusal, shown while the order view is
+// stale, proves nothing about the slot; the next fresh view does.
+#[test]
+fn blofin_duplicate_stop_ignores_a_cancellation_in_a_stale_view() {
+    let mut world = blofin_refusing_duplicate_stops();
+    world.advance(1_000.0);
+    let mut canceled = full("trader", 57_000.0);
+    canceled.status = OrderStatus::Canceled;
+    canceled.last_update = world.now;
+    world.set_orders(vec![canceled]);
+    world.orders_stale = true;
+    for _ in 0..3 {
+        world.pass();
+        world.advance(1_000.0);
+    }
+    assert_eq!(world.placed().len(), 1, "a stale view keeps the hold");
+    world.orders_stale = false;
+    world.venue = Box::new(ok_venue);
+    world.pass();
+    assert_eq!(
+        world.placed().len(),
+        2,
+        "the fresh view shows the slot freed"
     );
 }
 
@@ -914,7 +1736,7 @@ fn never_moves_a_stop_another_session_disowned() {
 
 // TS: "names the stop-limit when a market stop in its place would fit"
 #[test]
-fn names_an_own_stop_limit_the_core_cannot_price() {
+fn names_an_own_stop_limit_a_market_stop_would_replace() {
     let mut world = World::new();
     world.set_orders(vec![Order {
         extra: Some(OrderExtra {
@@ -923,24 +1745,12 @@ fn names_an_own_stop_limit_the_core_cannot_price() {
         }),
         ..stop("sl", 57_000.0)
     }]);
-    *world.pricing.answer.borrow_mut() = Some(Box::new(|book: &Book| {
-        if book.orders.iter().any(|o| {
-            o.extra
-                .as_ref()
-                .is_some_and(|e| e.conditional_order_price.is_some())
-        }) {
-            AutoStopOrRefused::None(crate::types::AutoStopNone {
-                reason: AutoStopNoneReason::Unknown,
-                blocked_by: None,
-                min_stop_distance_percent: None,
-            })
-        } else {
-            AutoStopOrRefused::Price(AutoStopAt {
-                price: 58_000.0,
-                clamped_by_liquidation: false,
-                clamped_by_venue_band: false,
-            })
-        }
+    *world.pricing.answer.borrow_mut() = Some(Box::new(|_: &Book| {
+        AutoStopOrRefused::None(crate::types::AutoStopNone {
+            reason: AutoStopNoneReason::StopLimit,
+            blocked_by: None,
+            min_stop_distance_percent: None,
+        })
     }));
     world.pass();
     assert!(world.sent.is_empty());
@@ -961,14 +1771,9 @@ fn never_names_the_stop_limit_of_a_trade_past_its_max_loss() {
         }),
         ..stop("sl", 57_000.0)
     }]);
-    *world.pricing.answer.borrow_mut() = Some(Box::new(|book: &Book| {
-        let reason = if book.orders.iter().any(|o| o.extra.is_some()) {
-            AutoStopNoneReason::Unknown
-        } else {
-            AutoStopNoneReason::PastMaxLoss
-        };
+    *world.pricing.answer.borrow_mut() = Some(Box::new(|_: &Book| {
         AutoStopOrRefused::None(crate::types::AutoStopNone {
-            reason,
+            reason: AutoStopNoneReason::PastMaxLoss,
             blocked_by: None,
             min_stop_distance_percent: None,
         })
@@ -1126,7 +1931,11 @@ fn view_of<'a>(
         orders: &[],
         positions: &[],
         positions_loaded: true,
+        balance_loaded: true,
         positions_complete: true,
+        positions_requested_at: None,
+        positions_undated: 0,
+        private_live: true,
         orders_loaded: true,
         orders_stale: false,
         account_orders_read_at: None,
@@ -1226,7 +2035,11 @@ fn a_tighten_moves_only_looser_own_stops() {
         orders: &world.orders,
         positions: &world.positions,
         positions_loaded: true,
+        balance_loaded: true,
         positions_complete: true,
+        positions_requested_at: None,
+        positions_undated: 0,
+        private_live: true,
         orders_loaded: true,
         orders_stale: false,
         account_orders_read_at: None,
@@ -1333,73 +2146,239 @@ fn writes(world: &World) -> Vec<&'static str> {
             Action::PlaceStop { .. } => "place",
             Action::Cancel { .. } => "cancel",
             Action::Amend { .. } => "amend",
+            Action::Pause { .. } | Action::ReadOrders { .. } => "wait",
         })
         .collect()
 }
 
-// TEAL-898 4: a host that may never leave two stops live (the DELEGATED resident) reprices on a
-// place-then-cancel venue by cancelling first, and places only once that cancel is answered and
-// the old stop is gone from the store. A refused or unknown cancel places nothing. The control
-// is TS's order: the new stop first, then the old one cancelled.
-#[test]
-fn cancelling_first_never_places_beside_the_stop_it_reprices() {
-    for exchange in ["hyperliquid", "bitrue"] {
-        let world_with = |maintainer: MaintainerState| {
-            let mut world = World::new();
-            world.exchange = exchange.into();
-            world.maintainer = maintainer;
-            world.set_orders(vec![if exchange == "bitrue" {
-                sized("a", 1.0, 57_000.0)
-            } else {
-                stop("a", 57_000.0)
-            }]);
-            world
-        };
-        let mut control = world_with(MaintainerState::default());
-        control.pass();
-        assert_eq!(
-            writes(&control),
-            ["place", "cancel"],
-            "control on {exchange}"
-        );
+/// Hyperliquid's whole stop or Bitrue's sized one, `old` at 57,000 with the auto price at 58,000.
+fn replacing(exchange: &str, maintainer: MaintainerState) -> World {
+    let mut world = World::new();
+    world.exchange = exchange.into();
+    world.maintainer = maintainer;
+    world.set_orders(vec![on(exchange, "old", 57_000.0)]);
+    world
+}
 
-        let mut world = world_with(MaintainerState::arriving_by_id().cancelling_first());
+fn on(exchange: &str, id: &str, at: f64) -> Order {
+    if exchange == "bitrue" {
+        sized(id, 1.0, at)
+    } else {
+        stop(id, at)
+    }
+}
+
+/// Every host on both venues that place a stop before cancelling the old one.
+fn replacing_worlds() -> Vec<(&'static str, bool, World)> {
+    ["hyperliquid", "bitrue"]
+        .into_iter()
+        .flat_map(|exchange| {
+            [
+                (
+                    exchange,
+                    false,
+                    replacing(exchange, MaintainerState::default()),
+                ),
+                (exchange, true, replacing(exchange, resident())),
+            ]
+        })
+        .collect()
+}
+
+// TEAL-1087: an accepted answer does not prove the new stop rests, so the old one goes only once the
+// order list shows it, on a page and on the resident alike
+#[test]
+fn the_old_stop_goes_only_once_the_new_one_shows() {
+    for (exchange, resident, mut world) in replacing_worlds() {
         world.pass();
-        assert_eq!(writes(&world), ["cancel"], "{exchange}");
-        assert_eq!(world.cancelled(), ["a"]);
-        // still shown after its cancel was answered: nothing more until the store drops it
-        world.advance(WHOLE_PENDING_MS + 1.0);
+        assert_eq!(writes(&world), ["place"], "{exchange} {resident}");
+        world.advance(1_000.0);
         world.pass();
         assert_eq!(
             writes(&world),
-            ["cancel"],
-            "{exchange}: waits for the store"
+            ["place"],
+            "{exchange} {resident}: not shown"
         );
-        world.set_orders(Vec::new());
-        world.advance(WHOLE_PENDING_MS + 1.0);
-        world.pass();
-        assert_eq!(writes(&world), ["cancel", "place"], "{exchange}");
-        assert_eq!(world.placed()[0].0, 58_000.0);
-
-        for answer in [false, true] {
-            let mut refused = world_with(MaintainerState::arriving_by_id().cancelling_first());
-            refused.venue = Box::new(move |action, orders| match action {
-                Action::Cancel { .. } => SendResult::Failed {
-                    message: "cancel failed".into(),
-                    may_have_taken_effect: answer,
-                    fields: Default::default(),
-                },
-                other => ok_venue(other, orders),
-            });
-            refused.pass();
-            assert_eq!(writes(&refused), ["cancel"], "{exchange} unknown={answer}");
-            assert!(
-                refused.warnings()[0].text.contains("current stop is kept"),
-                "{:?}",
-                refused.warnings()
+        // listed under another id, as Hyperliquid lists what it answered with a client id
+        let shown = Order {
+            client_order_id: Some("stop".into()),
+            ..on(exchange, "venue-id", 58_000.0)
+        };
+        world.set_orders(vec![on(exchange, "old", 57_000.0), shown]);
+        if resident {
+            world.orders_stale = true;
+            world.pass();
+            assert_eq!(
+                writes(&world),
+                ["place"],
+                "an out-of-date list proves nothing"
             );
+            world.orders_stale = false;
         }
+        world.pass();
+        assert_eq!(writes(&world), ["place", "cancel"], "{exchange} {resident}");
+        assert_eq!(world.cancelled(), ["old"]);
+        assert!(world.warnings().is_empty());
     }
+}
+
+// not shown in time: the old stop stays, one warning, nothing more for that price; a late one still settles it
+#[test]
+fn a_replacement_that_never_shows_keeps_the_old_stop_and_warns_once() {
+    for (exchange, resident, mut world) in replacing_worlds() {
+        world.pass();
+        world.advance(WHOLE_PENDING_MS + 100.0);
+        world.orders_stale = true;
+        world.pass();
+        assert!(world.warnings().is_empty(), "the list may only be behind");
+        world.orders_stale = false;
+        for _ in 0..5 {
+            world.pass();
+            world.advance(WHOLE_PENDING_MS + 100.0);
+        }
+        assert_eq!(writes(&world), ["place"], "{exchange} {resident}");
+        let said = messages::auto_stop_past(SYMBOL, PositionSide::Long, 58_000.0);
+        assert_eq!(world.warnings(), [said], "{exchange} {resident}");
+
+        world.set_orders(vec![
+            on(exchange, "old", 57_000.0),
+            on(exchange, "stop", 58_000.0),
+        ]);
+        world.pass();
+        assert_eq!(world.cancelled(), ["old"], "{exchange} {resident}");
+        world.set_orders(vec![on(exchange, "stop", 58_000.0)]);
+        world.pass();
+        assert!(
+            world
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::ClearWarning { .. }))
+        );
+    }
+}
+
+#[test]
+fn at_most_three_replacements_of_one_stop_go_unseen() {
+    for (exchange, resident, mut world) in replacing_worlds() {
+        for price in [58_000.0, 58_100.0, 58_200.0, 58_300.0, 58_400.0] {
+            world.pricing.price.set(price);
+            world.pass();
+            world.advance(WHOLE_PENDING_MS + 100.0);
+            world.pass();
+        }
+        assert_eq!(world.placed().len(), 3, "{exchange} {resident}");
+        assert!(world.cancelled().is_empty());
+    }
+}
+
+// the new stop filled or was cancelled before a refused cancel of the old one is sent again
+#[test]
+fn a_cancel_is_not_sent_again_once_the_new_stop_is_gone() {
+    for (exchange, resident, mut world) in replacing_worlds() {
+        let mut listing = listing_venue();
+        world.venue = Box::new(move |action, orders| match action {
+            Action::Cancel { .. } => fail("cancel refused"),
+            other => listing(other, orders),
+        });
+        world.pass();
+        assert_eq!(writes(&world), ["place", "cancel"], "{exchange} {resident}");
+        world.clear();
+        world.set_orders(vec![on(exchange, "old", 57_000.0)]);
+        world.advance(WHOLE_PENDING_MS + 100.0);
+        world.pass();
+        assert!(
+            !writes(&world).starts_with(&["cancel"]),
+            "{exchange} {resident}: {:?}",
+            writes(&world)
+        );
+    }
+}
+
+// a late replacement farther than both the old stop and the auto price never takes the old one's place
+#[test]
+fn a_farther_or_smaller_replacement_never_takes_the_old_stops_place() {
+    for (exchange, resident, mut world) in replacing_worlds() {
+        world.pass();
+        world.clear();
+        world.set_orders(vec![
+            on(exchange, "old", 57_000.0),
+            on(exchange, "stop", 56_000.0),
+        ]);
+        world.pass();
+        assert!(
+            !world.cancelled().contains(&"old".to_owned()),
+            "{exchange} {resident}"
+        );
+    }
+    let mut world = replacing("bitrue", resident());
+    world.pass();
+    world.set_orders(vec![
+        sized("old", 1.0, 57_000.0),
+        sized("stop", 0.4, 58_000.0),
+    ]);
+    world.pass();
+    assert!(world.cancelled().is_empty());
+}
+
+// a trader's own stop at the sent price is never taken for the resident's
+#[test]
+fn a_resident_never_takes_a_traders_stop_for_its_replacement() {
+    for exchange in ["hyperliquid", "bitrue"] {
+        let mut world = replacing(exchange, resident());
+        world.pass();
+        let theirs = untagged(on(exchange, "theirs", 58_000.0));
+        world.set_orders(vec![on(exchange, "old", 57_000.0), theirs]);
+        for _ in 0..3 {
+            world.pass();
+            world.advance(WHOLE_PENDING_MS + 100.0);
+        }
+        assert_eq!(writes(&world), ["place"], "{exchange}");
+    }
+}
+
+// an entry's attached stop resting at the sent price and size is that entry's, never the replacement
+#[test]
+fn an_entrys_attached_stop_is_never_taken_for_the_replacement() {
+    for attached in [true, false] {
+        let mut world = replacing("bitrue", MaintainerState::default());
+        // taken with no id, so its row is known by price and size alone
+        world.venue = Box::new(|_, _| SendResult::Done { ids: Vec::new() });
+        world.pass();
+        let row = Order {
+            parent_id: attached.then(|| "entry".into()),
+            ..untagged(on("bitrue", "leg", 58_000.0))
+        };
+        world.set_orders(vec![on("bitrue", "old", 57_000.0), row]);
+        world.pass();
+        let cancelled = if attached { vec![] } else { vec!["old"] };
+        assert_eq!(world.cancelled(), cancelled, "attached: {attached}");
+    }
+}
+
+// TEAL-1080: the venue took the move and the stop never moved
+#[test]
+fn an_accepted_move_that_never_shows_is_warned_about_and_retried() {
+    let mut world = World::new();
+    world.set_orders(vec![stop("a", 57_000.0)]);
+    world.pass();
+    assert_eq!(world.amends().len(), 1);
+    let check = |e: &Event| matches!(e, Event::CheckPastLossAfter { delay_ms, .. } if *delay_ms == MOVE_DEADLINE_MS);
+    assert!(world.events.iter().any(check));
+    world.advance(MOVE_DEADLINE_MS - 1.0);
+    world.pass();
+    assert!(world.warnings().is_empty(), "a list may lag the answer");
+    world.advance(1.0);
+    world.pass();
+    let said = messages::auto_stop_past(SYMBOL, PositionSide::Long, 58_000.0);
+    assert_eq!(world.warnings(), [said]);
+    let retry = |e: &Event| matches!(e, Event::RetryAfter { .. });
+    assert!(world.events.iter().any(retry));
+
+    world.clear();
+    world.set_orders(vec![stop("a", 58_000.0)]);
+    world.pass();
+    let cleared = |e: &Event| matches!(e, Event::ClearWarning { .. });
+    assert!(world.events.iter().any(cleared));
 }
 
 // TS: "protects the side by itself when none comes" (TEAL-939): only its take profit was cancelled,
@@ -1636,7 +2615,11 @@ fn a_failed_pre_entry_tighten_records_the_gate_refusal_behind_it() {
             orders: &world.orders,
             positions: &world.positions,
             positions_loaded: true,
+            balance_loaded: true,
             positions_complete: true,
+            positions_requested_at: None,
+            positions_undated: 0,
+            private_live: true,
             orders_loaded: true,
             orders_stale: false,
             account_orders_read_at: None,
@@ -1721,6 +2704,8 @@ fn a_symbol_left_with_nothing_ends_its_window_and_is_forgotten() {
             true,
             complete,
             true,
+            false,
+            &|_, _| false,
             world.now + 1_000.0,
         );
         world.events.extend(world.maintainer.take_events());
@@ -2083,4 +3068,594 @@ fn never_consolidates_on_an_out_of_date_order_list() {
     settle(&mut world);
     settle(&mut world);
     assert!(world.sent.is_empty(), "{:?}", world.sent);
+}
+
+// TEAL-1060: the stop the engine placed again with the trader's take profit is still maintained;
+// OKX leaves ours in place under its id
+#[test]
+fn keeps_moving_its_whole_stop_once_a_take_profit_joins_it() {
+    for (venue, id, again) in [
+        ("woo", "slot", "89"),
+        ("blofin", "91__stop_loss", "92__stop_loss"),
+        ("okx", "slot", "slot"),
+    ] {
+        let own = slot_stop(id, 57_000.0);
+        let mut world = world_on(venue, 0.002, vec![own]);
+        world.state.remember_own_auto_stop(id, ACCOUNT, world.now);
+        let beside = world.state.own_stop_beside_new_take_profit(
+            ACCOUNT,
+            venue,
+            &world.orders,
+            SYMBOL,
+            PositionSide::Long,
+            (0.0, false),
+            world.now,
+        );
+        assert_eq!(beside.is_some(), venue != "okx");
+        world.set_orders(vec![whole_take_profit(), slot_stop(again, 57_000.0)]);
+        // before the answer names it, the row reads as the trader's
+        world.pass();
+        assert_eq!(world.sent.is_empty(), venue != "okx", "{venue}");
+        if let Some(own) = beside {
+            let answer = ["88".to_owned(), "89".to_owned(), "92".to_owned()];
+            world
+                .state
+                .note_own_stop_placed_again(ACCOUNT, venue, &own, &answer, world.now);
+            world.pass();
+        }
+        assert_eq!(world.amends(), [(again.to_owned(), Some(58_000.0), None)]);
+        assert!(world.placed().is_empty(), "{venue}");
+    }
+}
+
+// TS: "tries again at once on the reconnect after a long outage…" and "tries a growth part refused
+// offline again at once on the reconnect"
+#[test]
+fn tries_a_stop_refused_offline_again_at_once_on_the_reconnect() {
+    let first = || world_on("woo", 0.002, Vec::new());
+    let part = || woo_parts(0.007, &[("101", 0.002), ("102", 0.002), ("103", 0.002)]);
+    for (what, make) in [
+        ("first stop", &first as &dyn Fn() -> World),
+        ("growth part", &part),
+    ] {
+        for offline in [true, false] {
+            let mut world = make();
+            world.venue = Box::new(|_, _| fail("refused"));
+            assert!(!world.reconnect(!offline, false));
+            for _ in 0..4 {
+                world.pass();
+                world.advance(world.recheck().unwrap() + 100.0);
+            }
+            world.pass();
+            world.clear();
+            world.venue = Box::new(ok_venue);
+            world.advance(1_000.0);
+            world.pass();
+            assert!(world.sent.is_empty(), "{what}: backed off");
+
+            assert!(
+                !world.reconnect(true, true),
+                "{what}: the list is out of date"
+            );
+            assert_eq!(world.reconnect(true, false), offline, "{what}");
+            assert!(!world.reconnect(true, false), "{what}: once");
+            world.pass();
+            assert_eq!(world.placed().len(), usize::from(offline), "{what}");
+        }
+    }
+}
+
+/// A world whose max loss is 1% of a balance not read yet.
+fn unread_balance() -> World {
+    let mut world = World::new();
+    world.state.mode.max_loss = MaxLoss::PercentOfAdjustedBalance { value: 1.0 };
+    world.balance_loaded = false;
+    world
+}
+
+// TEAL-1039: an unread balance prices a percentage max loss as 0
+#[test]
+fn an_unread_balance_prices_places_and_moves_nothing_until_it_loads() {
+    for orders in [Vec::new(), vec![stop("a", 57_000.0)]] {
+        let mut world = unread_balance();
+        let places = orders.is_empty();
+        world.set_orders(orders);
+        world.pricing.committed_loss.set(Some(0.0));
+        let frozen = world.state.frozen().clone();
+        world.pass();
+        world.pass();
+        assert!(world.sent.is_empty(), "{:?}", world.sent);
+        assert_eq!(
+            world.state.frozen(),
+            &frozen,
+            "no max loss is frozen from it"
+        );
+        world.balance_loaded = true;
+        world.pass();
+        if places {
+            assert_eq!(world.placed().len(), 1, "{:?}", world.sent);
+        } else {
+            assert_eq!(world.amends().len(), 1, "{:?}", world.sent);
+        }
+    }
+}
+
+#[test]
+fn a_fixed_or_frozen_max_loss_needs_no_balance() {
+    let mut world = unread_balance();
+    world.state.mode.max_loss = MaxLoss::Amount { value: 100.0 };
+    world.pass();
+    assert!(!world.amends().is_empty(), "a fixed amount");
+
+    let mut world = unread_balance();
+    world.balance_loaded = true;
+    world.pricing.committed_loss.set(Some(0.0));
+    world.set_orders(vec![stop("a", 58_000.0)]);
+    world.pass();
+    assert!(world.sent.is_empty(), "already in place: {:?}", world.sent);
+    world.balance_loaded = false;
+    world.pricing.price.set(58_500.0);
+    world.pass();
+    assert_eq!(world.amends().len(), 1, "the open trade's frozen max loss");
+}
+
+#[test]
+fn a_balance_lost_mid_pass_ends_it() {
+    let mut world = unread_balance();
+    world.balance_loaded = true;
+    let mut pass = SidePass::new(ACCOUNT, SYMBOL, PositionSide::Long, K, M);
+    assert!(
+        world.plan(&mut pass).is_none(),
+        "the side has a stop to keep"
+    );
+    world.balance_loaded = false;
+    let step = world.step(|pass, ctx| pass.next(ctx), &mut pass);
+    assert!(matches!(step, PassStep::Finished), "{step:?}");
+}
+
+// TEAL-1039: a side open at turn-on with its balance unread is nobody's until it is judged
+#[test]
+fn a_pending_side_is_untouched_until_judged_or_flat() {
+    let pending = serde_json::json!({ACCOUNT: {SYMBOL: {"long": "pending"}}});
+    let mut world = World::new();
+    world.state.set_auto_stop_excluded(&pending);
+    world.pass();
+    assert!(world.sent.is_empty(), "loaded, but not judged");
+    // judged within its max loss: the settings drop the mark
+    world.state.set_auto_stop_excluded(&serde_json::json!({}));
+    world.pass();
+    assert!(!world.amends().is_empty());
+
+    let mut world = World::new();
+    world.state.set_auto_stop_excluded(&pending);
+    world.positions = Vec::new();
+    world.positions_complete = false;
+    world.pass();
+    assert!(
+        world
+            .state
+            .is_auto_stop_exclusion_pending(ACCOUNT, SYMBOL, PositionSide::Long),
+        "not proven flat"
+    );
+    world.positions_complete = true;
+    world.pass();
+    world.positions = vec![long(1.0)];
+    world.pass();
+    assert!(
+        !world.amends().is_empty(),
+        "the next trade is auto stop loss's"
+    );
+}
+
+/// Every write, or warning, the one-whole-stop venues' rules lead to (TEAL-959), as a world about
+/// to make it at 1% of a loaded balance.
+fn one_whole_stop_worlds() -> Vec<(&'static str, World)> {
+    let own = Order {
+        id: "own__stop_loss".into(),
+        ..sized("own", 0.002, 58_000.0)
+    };
+    let full = [("101", 0.002), ("102", 0.002), ("103", 0.002)];
+    let mut worlds = vec![
+        ("okx whole", world_on("okx", 0.002, Vec::new())),
+        ("blofin whole", world_on("blofin", 0.002, Vec::new())),
+        ("woo whole", world_on("woo", 0.002, Vec::new())),
+        (
+            "blofin sized",
+            world_on("blofin", 0.002, vec![whole_take_profit()]),
+        ),
+        (
+            "woo sized",
+            world_on("woo", 0.002, vec![whole_take_profit()]),
+        ),
+        (
+            "blofin resize",
+            world_on("blofin", 0.003, vec![own, slot_stop("theirs", 57_000.0)]),
+        ),
+        ("woo grow", woo_parts(0.005, &full[..2])),
+        ("woo new part", woo_parts(0.007, &full)),
+        ("woo shrink", woo_parts(0.005, &full)),
+        ("woo cancel", woo_parts(0.004, &full)),
+        (
+            "okx trader stop",
+            world_on("okx", 0.002, vec![slot_stop("theirs", 55_000.0)]),
+        ),
+    ];
+    for (_, world) in &mut worlds {
+        world.state.mode.max_loss = MaxLoss::PercentOfAdjustedBalance { value: 1.0 };
+    }
+    worlds
+}
+
+/// Long enough for every wait, a trader's stop proven not auto stop loss's own included.
+fn look(world: &mut World) {
+    for _ in 0..4 {
+        world.pass();
+        world.advance(15_000.0);
+    }
+}
+
+fn acted(world: &World) -> bool {
+    !world.sent.is_empty() || !world.warnings().is_empty()
+}
+
+// TEAL-1039 on the paths TEAL-959 added: nothing is sent, resized, cancelled or warned of
+#[test]
+fn one_whole_stop_venues_wait_for_the_balance_and_the_judgement() {
+    for (case, mut world) in one_whole_stop_worlds() {
+        world.balance_loaded = false;
+        look(&mut world);
+        assert!(!acted(&world), "{case}: {:?}", world.sent);
+        world.balance_loaded = true;
+        look(&mut world);
+        assert!(acted(&world), "{case}: once loaded");
+    }
+    for (case, mut world) in one_whole_stop_worlds() {
+        world
+            .state
+            .set_auto_stop_excluded(&json!({ACCOUNT: {SYMBOL: {"long": "pending"}}}));
+        look(&mut world);
+        assert!(!acted(&world), "{case}: {:?}", world.sent);
+        world.state.set_auto_stop_excluded(&json!({}));
+        look(&mut world);
+        assert!(acted(&world), "{case}: once judged");
+    }
+    // lost once the side was planned, before its first write
+    for (case, mut world) in one_whole_stop_worlds() {
+        let mut pass = SidePass::new(ACCOUNT, SYMBOL, PositionSide::Long, K, M);
+        assert!(world.plan(&mut pass).is_none(), "{case}");
+        world.balance_loaded = false;
+        let step = world.step(|pass, ctx| pass.next(ctx), &mut pass);
+        assert!(matches!(step, PassStep::Finished), "{case}: {step:?}");
+    }
+}
+
+const CLOID: &str = "0x74736173000000000000000000000001";
+
+/// An own resting entry of `status` and its stop, as `exchange`'s engine lists them (TEAL-1076).
+fn entry_with_stop(exchange: &str, status: OrderStatus, at: f64) -> [Order; 2] {
+    let tag = match exchange {
+        "hyperliquid" => CLOID,
+        _ => "tsaslentryaaaaaaaaaaaa",
+    };
+    let resting = Order {
+        status,
+        ..entry("e1", Some(tag))
+    };
+    let stop = match exchange {
+        // no parent: KuCoin's names the entry in its id, Hyperliquid's names none
+        "kucoin" | "hyperliquid" => Order {
+            id: if exchange == "kucoin" {
+                "e1__stop_loss".into()
+            } else {
+                "77".into()
+            },
+            client_order_id: Some(tag.into()),
+            ..sized("", 0.001, at)
+        },
+        _ => leg("e1__stop_loss", "e1", at),
+    };
+    [resting, stop]
+}
+
+fn entry_stop_warning() -> RuntimeMessage {
+    messages::auto_move_failed(
+        SYMBOL,
+        PositionSide::Long,
+        58_000.0,
+        Param::reason(messages::auto_attached_move_unsupported().into()),
+    )
+}
+
+const RESTING: [OrderStatus; 4] = [
+    OrderStatus::Open,
+    OrderStatus::Creating,
+    OrderStatus::Updating,
+    OrderStatus::Canceling,
+];
+
+// TEAL-1076: an entry's stop is never the position's, whatever the entry is doing
+#[test]
+fn a_side_gets_its_own_stop_beside_a_resting_entrys() {
+    for exchange in ["hyperliquid", "kucoin", "bitrue", "coinbase"] {
+        for status in RESTING {
+            let mut world = World::new();
+            world.exchange = exchange.into();
+            world.set_orders(entry_with_stop(exchange, status, 57_000.0).into());
+            world.pass();
+            assert_eq!(world.placed().len(), 1, "{exchange} {status:?}");
+            assert_eq!(world.sent.len(), 1, "{exchange} {status:?}");
+            assert_eq!(world.warnings(), vec![entry_stop_warning()], "{exchange}");
+        }
+    }
+}
+
+#[test]
+fn the_sides_own_stop_moves_and_the_entrys_is_left_alone() {
+    for (exchange, status) in ["hyperliquid", "kucoin"]
+        .into_iter()
+        .flat_map(|exchange| RESTING.map(|status| (exchange, status)))
+    {
+        let mut world = World::new();
+        world.exchange = exchange.into();
+        let [resting, attached] = entry_with_stop(exchange, status, 57_000.0);
+        world.set_orders(vec![resting, attached.clone(), stop("own", 57_000.0)]);
+        world.venue = listing_venue();
+        world.pass();
+        assert!(!world.sent.is_empty(), "{exchange} {status:?}");
+        assert!(world.sent.iter().all(|action| match action {
+            Action::Amend { order, .. } => order.id == "own",
+            Action::Cancel { orders } => orders.iter().all(|o| o.id == "own"),
+            Action::PlaceStop { amount, .. } => *amount == 0.0,
+            Action::Pause { .. } | Action::ReadOrders { .. } => false,
+        }));
+        assert_eq!(world.warnings(), vec![entry_stop_warning()]);
+    }
+}
+
+// the entry's stop at the auto price or nearer risks nothing more: nothing is said, and consolidation leaves it
+#[test]
+fn an_entrys_stop_at_the_auto_price_is_quiet_and_never_consolidated() {
+    for exchange in ["hyperliquid", "kucoin"] {
+        let mut world = World::new();
+        world.exchange = exchange.into();
+        let [resting, attached] = entry_with_stop(exchange, OrderStatus::Canceling, 58_000.0);
+        world.set_orders(vec![resting, attached, stop("own", 58_000.0)]);
+        for _ in 0..3 {
+            world.pass();
+            world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
+        }
+        assert!(world.sent.is_empty(), "{exchange}: {:?}", world.sent);
+        assert!(world.warnings().is_empty());
+    }
+}
+
+// once the entry is gone its stop is the side's like any other
+#[test]
+fn a_filled_entrys_stop_is_consolidated_into_the_sides_own() {
+    for exchange in ["hyperliquid", "kucoin"] {
+        let mut world = World::new();
+        world.exchange = exchange.into();
+        let [_, attached] = entry_with_stop(exchange, OrderStatus::Open, 58_000.0);
+        let id = attached.id.clone();
+        world.set_orders(vec![attached, stop("own", 58_000.0)]);
+        world.pass();
+        world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
+        world.pass();
+        assert_eq!(world.cancelled(), vec![id], "{exchange}");
+    }
+}
+
+// Bybit's engine moves an entry's stop: its refusal is said only once the side's own stop is done
+#[test]
+fn a_refused_entry_stop_move_waits_for_the_sides_own_stop() {
+    let refuse_entry = |action: &Action, orders: &mut Vec<Rc<Order>>| match action {
+        Action::Amend { order, .. } if order.id == "e1__stop_loss" => fail("entry stop refused"),
+        other => ok_venue(other, orders),
+    };
+    for own in [false, true] {
+        let mut world = World::new();
+        world.venue = Box::new(refuse_entry);
+        let mut orders: Vec<Order> = entry_with_stop("bybit", OrderStatus::Open, 57_000.0).into();
+        if own {
+            orders.push(stop("own", 57_000.0));
+        }
+        world.set_orders(orders);
+        world.pass();
+        assert_eq!(world.sent.len(), 2);
+        assert_eq!(world.placed().len(), usize::from(!own));
+        assert_eq!(world.amends().iter().any(|(id, _, _)| id == "own"), own);
+        assert_eq!(world.warnings().len(), 1);
+        assert!(world.warnings()[0].text.contains("entry stop refused"));
+        assert_eq!(retries(&mut world), vec![2_000.0]);
+    }
+}
+
+// the side's own failure is the one said; an account that changed says nothing
+#[test]
+fn a_later_error_replaces_the_entry_stops() {
+    let world_with = |then: SendResult| {
+        let mut world = World::new();
+        world.set_orders(entry_with_stop("bybit", OrderStatus::Open, 57_000.0).into());
+        world.venue = Box::new(move |action, _| match action {
+            Action::Amend { .. } => fail("entry stop refused"),
+            _ => then.clone(),
+        });
+        world.pass();
+        world
+    };
+    let refused = world_with(fail("own stop refused"));
+    assert_eq!(refused.warnings().len(), 1);
+    assert!(refused.warnings()[0].text.contains("own stop refused"));
+    assert!(world_with(SendResult::AccountChanged).warnings().is_empty());
+}
+
+/// Coinbase with own stops `(id, size, trigger)` beside a long of `held`.
+fn coinbase(maintainer: MaintainerState, held: f64, stops: &[(&str, f64, f64)]) -> World {
+    let mut world = World::new();
+    world.exchange = "coinbase".into();
+    world.maintainer = maintainer;
+    world.positions = vec![long(held)];
+    let rows = stops.iter().map(|(id, size, at)| sized(id, *size, *at));
+    world.set_orders(rows.collect());
+    world
+}
+
+fn resident() -> MaintainerState {
+    MaintainerState::arriving_by_id()
+}
+
+fn wrote(world: &World) -> Vec<&'static str> {
+    writes(world).into_iter().filter(|w| *w != "wait").collect()
+}
+
+// TEAL-1103: the resident places first here too, and cancels only once its list shows the new stop
+#[test]
+fn a_resident_replaces_a_coinbase_stop_only_once_the_new_one_shows() {
+    let mut world = coinbase(resident(), 1.0, &[("old", 1.0, 57_000.0)]);
+    world.pass();
+    assert_eq!(wrote(&world), ["place"]);
+    assert_eq!(world.placed(), [(58_000.0, 1.0)]);
+    world.advance(PART_LOOK_MS + 100.0);
+    world.pass();
+    assert_eq!(wrote(&world), ["place"], "not shown yet");
+
+    let both = vec![sized("old", 1.0, 57_000.0), sized("stop", 1.0, 58_000.0)];
+    world.set_orders(both.clone());
+    world.orders_stale = true;
+    world.pass();
+    assert_eq!(
+        wrote(&world),
+        ["place"],
+        "an out-of-date list proves nothing"
+    );
+    world.orders_stale = false;
+    world.pass();
+    assert_eq!(wrote(&world), ["place", "cancel"]);
+    assert_eq!(world.cancelled(), ["old"]);
+
+    // control: a page, alone on its side, cancels as soon as the new stop is acknowledged
+    let mut page = coinbase(MaintainerState::default(), 1.0, &[("old", 1.0, 57_000.0)]);
+    page.pass();
+    assert_eq!(wrote(&page), ["place", "cancel"]);
+}
+
+// the new stop filled, was cancelled or shrank before the old one's cancel: the old one still covers
+#[test]
+fn a_resident_keeps_a_coinbase_stop_its_replacement_no_longer_covers() {
+    for shown in [None, Some(sized("stop", 0.4, 58_000.0))] {
+        let mut world = coinbase(resident(), 1.0, &[("old", 1.0, 57_000.0)]);
+        world.pass();
+        let mut orders = vec![sized("old", 1.0, 57_000.0)];
+        orders.extend(shown.clone());
+        world.set_orders(orders);
+        world.pass();
+        assert!(world.cancelled().is_empty(), "{shown:?}");
+    }
+    // one that never shows is not placed again for the same price and size (TEAL-1087)
+    let mut world = coinbase(resident(), 1.0, &[("old", 1.0, 57_000.0)]);
+    world.pass();
+    for _ in 0..3 {
+        world.advance(WHOLE_PENDING_MS + 100.0);
+        world.pass();
+    }
+    assert_eq!(world.placed().len(), 1);
+    assert!(world.cancelled().is_empty());
+    assert_eq!(world.warnings().len(), 1);
+}
+
+#[test]
+fn a_grown_coinbase_position_gets_one_more_stop_and_no_amend() {
+    let mut world = coinbase(resident(), 1.5, &[("a", 1.0, 58_000.0)]);
+    world.pass();
+    assert_eq!(world.placed(), [(58_000.0, 0.5)]);
+    assert_eq!(wrote(&world), ["place"]);
+}
+
+#[test]
+fn a_shrunk_coinbase_position_replaces_its_stop_at_the_new_size() {
+    let mut world = coinbase(resident(), 0.4, &[("a", 1.0, 58_000.0)]);
+    world.pass();
+    assert!(world.sent.is_empty(), "waits for a settled picture");
+    world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
+    world.pass();
+    assert_eq!(world.placed(), [(58_000.0, 0.4)]);
+    world.set_orders(vec![
+        sized("a", 1.0, 58_000.0),
+        sized("stop", 0.4, 58_000.0),
+    ]);
+    world.pass();
+    assert_eq!(world.cancelled(), ["a"]);
+    assert!(world.amends().is_empty());
+}
+
+/// Coinbase refusing every cancel of `old`, with a proven orders read where `proven`.
+fn refusing_old(old_at: f64, proven: bool) -> World {
+    let mut world = coinbase(MaintainerState::default(), 1.0, &[("old", 1.0, old_at)]);
+    world.venue = Box::new(move |action, orders| match action {
+        Action::Cancel { orders } if orders[0].id == "old" => fail("cancel refused"),
+        Action::ReadOrders { .. } if !proven => fail("no read"),
+        Action::PlaceStop { price, amount, .. } => {
+            orders.push(Rc::new(sized("stop", *amount, *price)));
+            SendResult::Done {
+                ids: vec!["stop".into()],
+            }
+        }
+        _ => SendResult::Done { ids: Vec::new() },
+    });
+    world
+}
+
+// TS cancelAgainOrTakeBack: the new stop goes only where a read shows the old one as near
+#[test]
+fn a_new_coinbase_stop_is_taken_back_only_where_the_old_one_covers_as_tightly() {
+    let mut loosened = refusing_old(59_000.0, true);
+    loosened.pass();
+    assert_eq!(loosened.cancelled(), ["old", "old", "stop"]);
+    for (old_at, proven) in [(57_000.0, true), (59_000.0, false)] {
+        let mut kept = refusing_old(old_at, proven);
+        kept.pass();
+        assert_eq!(kept.cancelled(), ["old", "old"], "{old_at} {proven}");
+        let warning = &kept.warnings()[0];
+        assert_eq!(
+            warning.key,
+            "trade.enforced-risk-runtime-auto-stop-too-large"
+        );
+    }
+}
+
+// ruling D4: only a side seen open has its leftover stops cancelled, and never a resting entry's
+#[test]
+fn a_closed_coinbase_side_loses_its_own_stops_and_keeps_a_resting_entrys() {
+    let closed = |seen_open: bool, symbol: &str| {
+        let mut world = coinbase(resident(), 1.0, &[("own", 1.0, 58_000.0)]);
+        world.market.symbol = symbol.into();
+        if seen_open {
+            world.pass();
+        }
+        let [entry, child] = entry_with_stop("coinbase", OrderStatus::Open, 57_000.0);
+        world.set_orders(vec![sized("own", 1.0, 58_000.0), entry, child]);
+        world.positions = Vec::new();
+        world.pass();
+        assert!(world.sent.is_empty(), "waits for a settled picture");
+        world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
+        world.orders_stale = true;
+        world.pass();
+        assert!(world.sent.is_empty(), "an out-of-date list proves nothing");
+        world.orders_stale = false;
+        world.pass();
+        world
+    };
+    let seen = closed(true, SYMBOL);
+    assert_eq!(seen.cancelled(), ["own"]);
+    assert!(seen.placed().is_empty());
+
+    let unseen = closed(false, SYMBOL);
+    assert!(unseen.sent.is_empty());
+    assert_eq!(
+        unseen.warnings()[0].key,
+        "trade.enforced-risk-runtime-auto-leftover-stop-manual"
+    );
+    // a perp's reduce-only is enforced, so a stop left there opens nothing
+    let perp = closed(false, "BTC_USDC-PERPETUAL");
+    assert!(perp.sent.is_empty() && perp.warnings().is_empty());
 }

@@ -259,6 +259,7 @@ fn opts(id: &str) -> PlaceOrderOpts {
         bybit_slippage_tolerance_ticks: None,
         implied_volatility: None,
         attached_stop_scope: None,
+        replaces_order_id: None,
     }
 }
 
@@ -3669,6 +3670,33 @@ fn transport_timeout_cancel_all_goes_out_now_and_cancels_the_late_landing_after_
     assert_eq!(
         e.store().order("landed").map(|o| o.status),
         Some(OrderStatus::Canceled)
+    );
+}
+
+/// TEAL-1015: a released placement the host refused before its send cannot land later.
+#[test]
+fn a_released_placement_that_never_left_the_host_is_not_sent() {
+    let mut e = rejection_engine(vec![live_row("old-live")]);
+    let create = place_at(&mut e, 1000., 173, "unsent-caller");
+    e.http_not_sent(
+        1500.,
+        create.id,
+        safe_cex_engine::request_context::Error::Revoked,
+        safe_cex_engine::VenueError::new("refused before send"),
+    );
+    let a: Vec<_> = e.drain_actions().collect();
+    let error = failure(&a);
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert!(error.message.contains("refused before send"), "{error:?}");
+    // A placement that may have landed is looked for once its signature expires, at 66 s.
+    assert!(
+        latest_timer(&a).is_none_or(|(_, wake)| wake < 60_000.),
+        "{a:?}"
+    );
+    let resent = requests(&a);
+    assert!(
+        resent.iter().all(|request| request.method == Method::Get),
+        "never sent again on its own: {resent:?}"
     );
 }
 

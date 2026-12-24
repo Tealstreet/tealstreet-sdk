@@ -1310,3 +1310,100 @@ fn other_kinds_carry_no_push_tokens() {
             .is_none()
     );
 }
+
+fn auto_stop_failed() -> AccountBody {
+    use tealstreet_events::v1::{PositionSide, RiskAutoStopFailedT0, RiskAutoStopFailedT1};
+    AccountBody::RiskAutoStopFailed {
+        t0: RiskAutoStopFailedT0 {
+            symbol: "BTCUSDT".into(),
+            side: PositionSide::Long,
+            reason: "venueRejected".into(),
+        },
+        t1: T1::Present(RiskAutoStopFailedT1 {
+            stop_price: Some(59_000.0),
+        }),
+    }
+}
+
+// TEAL-984: a risk event goes once over the event link, as a v1 envelope named by the account's
+// digest and venue, with no `clientPresent` (§10.2), its own id, and no collapse key, so one side's
+// failure never replaces another's. It waits in the outbox until the hub acks it.
+#[tokio::test]
+async fn a_risk_event_goes_once_over_the_event_link_and_waits_for_its_ack() {
+    let (tap, outbox) = tap(true, true);
+    tap.notify.push_risk(Source::AutoStop, auto_stop_failed());
+    tap.notify.push_risk(Source::AutoStop, auto_stop_failed());
+    let frames = outbox.unsent();
+    let [tealstreet_events::v1::BoxFrame::Events { events }] = frames.as_slice() else {
+        panic!("one events frame");
+    };
+    assert_eq!(events.len(), 2);
+    assert_ne!(events[0].meta.id, events[1].meta.id);
+    assert_eq!(events[0].validate(), Ok(()));
+    let wire = serde_json::to_value(&events[0]).unwrap();
+    assert_eq!(wire["kind"], "risk.autoStop.failed");
+    assert_eq!(wire["class"], "transition");
+    assert_eq!(wire["source"], "autoStop");
+    assert_eq!(wire["owner"], "auth0|u1");
+    assert_eq!(
+        wire["account"]["digest"],
+        json!(tap.notify.scope.account_digest)
+    );
+    assert_eq!(wire["account"]["venue"], "bybit");
+    assert_eq!(
+        wire["t0"],
+        json!({"symbol": "BTCUSDT", "side": "long", "reason": "venueRejected"})
+    );
+    assert!(wire.get("clientPresent").is_none());
+    assert!(wire.get("collapseKey").is_none());
+    assert!(outbox.unsent().is_empty(), "sent once per link");
+    assert!(
+        !outbox.flush(Duration::from_millis(1)).await,
+        "still owed until acked"
+    );
+    let ids: Vec<String> = events.iter().map(|event| event.meta.id.clone()).collect();
+    outbox.ack(&ids, &[]);
+    assert!(outbox.flush(Duration::from_millis(1)).await);
+}
+
+#[test]
+fn a_risk_event_of_an_account_no_longer_delegated_is_not_queued() {
+    let (tap, outbox) = tap(false, false);
+    tap.notify.push_risk(Source::AutoStop, auto_stop_failed());
+    assert!(outbox.queued().is_empty());
+}
+
+// §7 outbox: `risk.autoStop.failed` ranks with the priority kinds when the user's queue is full.
+#[test]
+fn a_risk_event_outlives_a_full_queue_of_fills() {
+    /// `event_link::outbox::MAX_USER_OUTBOX`.
+    const MAX_USER_OUTBOX: usize = 200;
+    let (tap, outbox) = tap(true, false);
+    tap.notify.push_risk(Source::AutoStop, auto_stop_failed());
+    let fill = |key: usize| {
+        Draft::new(
+            AccountBody::Fill {
+                t0: FillT0 {
+                    symbol: "BTCUSDT".into(),
+                    side: Side::Buy,
+                    verb: FillVerb::Filled,
+                    algo: None,
+                    fill_key: "f".repeat(64),
+                    placed_here: true,
+                },
+                t1: T1::Absent,
+            },
+            key.to_string(),
+            Source::Venue,
+        )
+    };
+    for key in 0..=MAX_USER_OUTBOX {
+        tap.notify.emit(fill(key));
+    }
+    let queued = outbox.queued();
+    assert_eq!(queued.len(), MAX_USER_OUTBOX);
+    assert!(matches!(
+        queued[0].body,
+        AccountBody::RiskAutoStopFailed { .. }
+    ));
+}

@@ -71,6 +71,9 @@ this is a deliberate parity exception.
 An attached leg's native cancel target is its entry, so cancelling only the leg
 would cancel the entry. A listed inline leg named without its entry is refused
 NotSent before any write; named with its entry, it rides the entry's one cancel.
+Named beside other orders it stays and the others are cancelled (TEAL-1169). A cancel
+BloFin definitely refuses does not stop the ones after it either, and the command fails
+naming each order that stayed; an unclear answer or a rate limit still stops the rest.
 The docs say amend-order removes a leg whose trigger price is sent as `0`, but how a
 removed leg reads back has not been captured, and every native edit here must read back.
 
@@ -204,6 +207,9 @@ Cancelling one leg of a TP/SL order puts its other leg back as a new order. When
 definitely refuses that order's cancel row, even under envelope `0`, the order still rests,
 so its put-back is dropped, settled `NotSent`, and the command fails (TEAL-892). Put-backs
 for confirmed rows still go. An unknown row is not a refusal: it halts the job as unknown.
+A reply that misses, repeats or misnames a row proves none of its refusals, so those rows
+settle Unknown too (TEAL-994). In a cancel, a put-back that never left reads "The other TP/SL
+orders for X were not placed again", since "the orders" would read as the cancelled ones.
 Two cases keep master's put-back even after a refusal, since a duplicate beats no stop: an
 accepted `amend-tpsl` whose read-back does not show the kept leg, and a `PlaceOrders` merge,
 whose one row also carries the caller's new leg.

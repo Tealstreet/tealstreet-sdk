@@ -123,6 +123,7 @@ impl BybitLinear {
                 command,
                 stage: Stage::Idle,
                 protection: None,
+                priced: Vec::new(),
                 hyro: Some(HyroCall {
                     key: key.clone(),
                     proven,
@@ -526,6 +527,7 @@ impl BybitLinear {
             unlisted_read: None,
             unlisted_landed: None,
             unlisted_scopes: Vec::new(),
+            clears: Vec::new(),
             ids: Vec::new(),
             error: None,
         }));

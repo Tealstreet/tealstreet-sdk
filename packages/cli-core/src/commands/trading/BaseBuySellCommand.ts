@@ -3,7 +3,7 @@ import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { releaseUnsentCliOrders } from '../../order/enforcedRisk/gate';
 import { prepareCliOrders } from '../../order/prepareCliOrder';
-import { BUY_SELL_MODIFIERS } from '../../order/orderTokens';
+import { BUY_SELL_MODIFIERS, buySellSymbolSlots } from '../../order/orderTokens';
 import { OrderSide, OrderTimeInForce, OrderType, PlaceOrderOpts, PositionSide } from '@tealstreet/safe-cex/src/types';
 
 /** The Rust engine's `REDUCE_ONLY_LEGS_REFUSAL` (sdk-rs/engine/src/model.rs), word for word. */
@@ -75,7 +75,7 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
     const invalid = this.refuseUnknownOrderArgs(ctx, consumed, {
       allowSymbol: !leadingSymbol,
       symbolLists: true,
-      symbolAfter: args.includes('at') && !args.includes('best') ? args.indexOf('at') + 1 : 1,
+      symbolAfter: 1,
     });
     if (invalid) {
       if (/^\d+(?:\.\d+)?$/.test(args.find((_, index) => ![0, ...consumed].includes(index)) ?? '')) {
@@ -174,11 +174,7 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
 
     // Check for symbol at end: "buy $100 SYMBOL" or "buy $100 reduce SYMBOL"
     let trailingSymbols: string[] = [];
-    for (let i = args.length - 1; i >= 2; i--) {
-      if (args[i] === 'reduce' || args[i] === 'po' || args[i] === 'stop' || args[i] === 'tp' || args[i] === 'best')
-        continue;
-      // Skip the price token immediately after `stop`
-      if (i > 0 && (args[i - 1] === 'stop' || args[i - 1] === 'tp')) continue;
+    for (const i of buySellSymbolSlots(args)) {
       trailingSymbols = this.validateSymbols(exchange, args[i].split(','));
       if (trailingSymbols.length > 0) break;
     }
@@ -235,11 +231,7 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
       possibleSymbols.push(...symbolsAtStart);
       sizeArgIndex = 2;
     } else {
-      // Look for trailing symbol; skip best/reduce/stop and the price after stop.
-      for (let i = args.length - 1; i >= 2; i--) {
-        if (args[i] === 'reduce' || args[i] === 'po' || args[i] === 'best' || args[i] === 'stop' || args[i] === 'tp')
-          continue;
-        if (i > 0 && (args[i - 1] === 'stop' || args[i - 1] === 'tp')) continue;
+      for (const i of buySellSymbolSlots(args)) {
         const t = this.validateSymbols(exchange, args[i].split(','));
         if (t.length > 0) {
           possibleSymbols.push(...t);
@@ -291,19 +283,10 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
       possibleSymbols.push(...symbolsAtStart);
       sizeArgIndex = 2;
     } else {
-      // Check for symbol at end: "buy $100 at 50000 SYMBOL"
-      //
-      // `stop` and the price after it are skipped for the same reason the
-      // market and `best` paths skip them, and this path did not: without it
-      // `buy 100$ at 0.051124 stop 0.049570` walks back to the literal token
-      // `stop`, and `resolveMarketSymbol` prefix-matches `STOP` against any
-      // base a venue happens to list — so the whole bracket routes to a market
-      // the user never named.
-      const atIndex = this.findArgIndex(args, 'at');
-      for (let i = args.length - 1; i > atIndex + 1; i--) {
-        if (args[i] === 'reduce' || args[i] === 'po' || args[i] === 'best' || args[i] === 'stop' || args[i] === 'tp')
-          continue;
-        if (i > 0 && (args[i - 1] === 'stop' || args[i - 1] === 'tp')) continue;
+      // "buy $100 SYMBOL at 50000" or "buy $100 at 50000 SYMBOL". Modifiers and their
+      // prices are never a market: `buy 100$ at 0.051124 stop 0.049570` once
+      // prefix-matched the literal `stop` to a listed STOP base.
+      for (const i of buySellSymbolSlots(args)) {
         const trailingSymbols = this.validateSymbols(exchange, args[i].split(','));
         if (trailingSymbols.length > 0) {
           possibleSymbols.push(...trailingSymbols);
@@ -365,7 +348,10 @@ export abstract class BaseBuySellCommand extends TradingBaseCommand {
       amount: this.parseSizeForEntry(ctx.exchange!, symbol, sizeArg, reduceOnly, price),
       reduceOnly,
       ...(price !== undefined ? { price } : {}),
-      timeInForce: postOnly ? OrderTimeInForce.PostOnly : OrderTimeInForce.GoodTillCancel,
+      // a market order never rests, and Derive refuses one that says how long to
+      ...(price !== undefined
+        ? { timeInForce: postOnly ? OrderTimeInForce.PostOnly : OrderTimeInForce.GoodTillCancel }
+        : {}),
       ...(stopLoss !== undefined ? { stopLoss } : {}),
       ...(takeProfit !== undefined ? { takeProfit } : {}),
     };

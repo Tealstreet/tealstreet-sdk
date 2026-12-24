@@ -20,6 +20,7 @@ use crate::model::{
 };
 use crate::public_feed::{PublicFeedPolicy, PublicFeedUpdate};
 use crate::store::Store;
+use crate::ticker_interest::TickerInterest;
 use crate::wire::{FrameWriter, section};
 use std::collections::HashMap;
 
@@ -703,6 +704,10 @@ pub enum VenueAction {
     RegisterCancelChecks {
         orders: Vec<crate::model::CancelOrderRef>,
     },
+    /// Reads one ticker into the store unless its price is already current
+    /// (`Venue::stale_tickers`). Fails when the price could not be read.
+    #[cfg(feature = "command-ticker-interest")]
+    ReadTicker { symbol: String },
     /// Succeeds only once a positions read issued after this command has
     /// committed to the store; `Capabilities::fresh_positions` advertises it.
     ReadPositions,
@@ -849,6 +854,10 @@ pub enum Command {
     SetTickerSymbols {
         symbols: Vec<String>,
     },
+    /// Which non-option tickers stream (TEAL-943); reaches `Venue::on_ticker_interest`.
+    SetTickerInterest {
+        interest: TickerInterest,
+    },
     SubscribeOrderBook {
         symbol: String,
     },
@@ -993,6 +1002,7 @@ impl Command {
             | Self::FetchOptionChains { .. }
             | Self::FetchAccountGreeks { .. }
             | Self::SetTickerSymbols { .. }
+            | Self::SetTickerInterest { .. }
             | Self::SubscribeOrderBook { .. }
             | Self::UnsubscribeOrderBook { .. }
             | Self::SubscribeCandles { .. }
@@ -2443,6 +2453,20 @@ struct IoCore {
 }
 
 impl IoCore {
+    /// The host answers with `refreshAccountOrders`; `None` is the account. Pushed past the
+    /// host's diagnostic log filter, which a control ask must survive.
+    fn ask_source_orders(&mut self, symbols: Option<Vec<String>>, message: &str) {
+        let named = symbols.map(|s| s.join(",")).unwrap_or_default();
+        self.actions.push(Action::Notice(Notice::Event(LogEvent {
+            level: Level::Info,
+            code: crate::log::code::ORDERS_REFRESH,
+            message: message.into(),
+            fields: vec![("symbols", Value::Str(named))],
+        })));
+    }
+}
+
+impl IoCore {
     // Keep common completion bookkeeping out of every Engine<V> instance.
     // Managed delivery and legacy failures still return to the venue caller.
     #[inline(never)]
@@ -3889,6 +3913,14 @@ impl<P> Cx<'_, P> {
         false
     }
 
+    /// Frame-fed: ask the data source, which owns the rows, for a fresh orders read of the
+    /// account. A no-op on an engine that is not frame-fed; it grants no authority.
+    pub fn ask_source_orders(&mut self, message: &str) {
+        if self.frame_fed() {
+            self.io.core.ask_source_orders(None, message);
+        }
+    }
+
     /// Forward bounded cancel targets before the ordinary source refresh ask.
     /// This grants no read-cover, write or reconciliation authority.
     #[cfg(feature = "command-bitget")]
@@ -5193,6 +5225,11 @@ pub trait Venue {
         false
     }
 
+    /// A `RefreshOrders` ask at a source whose reads prove no cover
+    /// (`refreshes_orders` false): read soon if it can, bounding its own rate.
+    /// It opens no epoch, grants no authority, and the ask is answered at once.
+    fn refresh_uncovered_orders(&mut self, _cx: &mut Cx<'_, Self::Pending>) {}
+
     /// Whether an explicit symbol belongs to this source's orders census.
     fn refreshes_orders_symbol(&self, _symbol: &str) -> bool {
         true
@@ -5345,6 +5382,12 @@ pub trait Venue {
         None
     }
 
+    /// Tickers whose stored price may be old because nothing streams them
+    /// (`ticker_interest`). An algo reads one again before it prices an order from it.
+    fn stale_tickers(&self, _store: &Store, _now: f64) -> Vec<String> {
+        Vec::new()
+    }
+
     /// The smallest order on `market`, in this venue's order-amount units. The
     /// engine refuses a placement or amend whose rounded size is below it.
     fn order_minimum(
@@ -5412,6 +5455,10 @@ pub trait Venue {
     ) {
         self.on_signing_receipt(target, release.receipt());
     }
+    /// The host proved this released request never left it (`Engine::http_not_sent`).
+    /// Undo what `on_signing_release` recorded; `on_http_preparation_failed` follows.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn on_release_withdrawn(&mut self, _request: RequestId, _pending: &mut Self::Pending) {}
     /// Shared dispatch signing failure, typed before transport. Composite jobs
     /// retain earlier attempt outcomes when projecting this attempted notSent.
     fn on_sign_error(
@@ -5630,6 +5677,9 @@ pub trait Venue {
         false
     }
     fn on_poll_scale(&mut self, _cx: &mut Cx<'_, Self::Pending>, _scale: f64) {}
+    /// The host named the tickers it reads. A venue that streams by interest must add
+    /// every symbol the account holds, works or has a feed open on; others ignore it.
+    fn on_ticker_interest(&mut self, _cx: &mut Cx<'_, Self::Pending>, _interest: TickerInterest) {}
     /// Revalue account-derived state after host-owned public prices change.
     fn on_public_feed(&mut self, _cx: &mut Cx<'_, Self::Pending>) {}
     fn on_timer(&mut self, cx: &mut Cx<'_, Self::Pending>, timer: TimerId);
@@ -6581,6 +6631,11 @@ impl<V: Venue> Engine<V> {
         self.venue.capabilities()
     }
 
+    /// The venue's [`Venue::stale_tickers`], for hosts whose algos price orders.
+    pub fn stale_tickers(&self, now: f64) -> Vec<String> {
+        self.venue.stale_tickers(&self.store, now)
+    }
+
     /// The venue's [`Venue::order_minimum`], for hosts whose algos size orders
     /// before the engine sees them. It can read venue state (Binance's LOT_SIZE).
     pub fn order_minimum(
@@ -7190,12 +7245,15 @@ impl<V: Venue> Engine<V> {
         }
         if self.public_feed_policy() != PublicFeedPolicy::Direct {
             match &event {
+                // It opens no feed there: it says which prices its source streams.
+                Event::Command(Command::SetTickerInterest { .. }) if self.io.core.frame_fed => {}
                 Event::Command(Command::UnsubscribeOrderBook { symbol }) => {
                     self.shared_books.remove(symbol);
                     return;
                 }
                 Event::Command(
                     Command::SetTickerSymbols { .. }
+                    | Command::SetTickerInterest { .. }
                     | Command::SubscribeOrderBook { .. }
                     | Command::SubscribeCandles { .. }
                     | Command::UnsubscribeCandles { .. },
@@ -7237,6 +7295,9 @@ impl<V: Venue> Engine<V> {
                 .on_background_read_admission(&mut cx, token, expires_at),
             Event::Command(Command::RepairSubscription(topic)) => {
                 self.repair_subscription(now, &topic);
+            }
+            Event::Command(Command::SetTickerInterest { interest }) => {
+                self.venue.on_ticker_interest(&mut cx, interest)
             }
             // Before the frame-fed refusal: an unimplemented read is Unsupported there too.
             Event::Command(Command::Venue {
@@ -7487,6 +7548,9 @@ impl<V: Venue> Engine<V> {
                     if let Some(scope) = refresh.start(now) {
                         cx.io.queue_reconcile(scope, now);
                     }
+                }
+                if !cx.io.core.frame_fed && !self.venue.refreshes_orders() {
+                    self.venue.refresh_uncovered_orders(&mut cx);
                 }
                 cx.done(command, "null".into());
             }
@@ -7967,6 +8031,8 @@ impl<V: Venue> Engine<V> {
         {
             self.io.core.order_response_token = None;
             self.io.core.order_response_read = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            self.store.note_read_landing(None);
         }
         self.io.core.auth_failure_counted = false;
     }
@@ -8106,17 +8172,10 @@ impl<V: Venue> Engine<V> {
                         };
                         cx.source_cancel_checks(&targets);
                     }
-                    let named = symbols.map(|s| s.join(",")).unwrap_or_default();
-                    // A control ask must survive the host's diagnostic log filter.
-                    self.io
-                        .core
-                        .actions
-                        .push(Action::Notice(Notice::Event(LogEvent {
-                            level: Level::Info,
-                            code: crate::log::code::ORDERS_REFRESH,
-                            message: "An unknown cancel requests a fresh source orders read".into(),
-                            fields: vec![("symbols", Value::Str(named))],
-                        })));
+                    self.io.core.ask_source_orders(
+                        symbols,
+                        "An unknown cancel requests a fresh source orders read",
+                    );
                     None
                 } else {
                     due
@@ -8283,6 +8342,9 @@ impl<V: Venue> Engine<V> {
             let read = self.io.core.order_read_tokens.remove(&request);
             self.io.core.order_response_token = read.map(|(epoch, _)| epoch);
             self.io.core.order_response_read = read;
+            #[cfg(not(target_arch = "wasm32"))]
+            self.store
+                .note_read_landing(read.map(|(_, read)| read.sent));
         }
         let (Some(incoming), Some(pending)) = (
             self.io.core.incoming.remove(&request),

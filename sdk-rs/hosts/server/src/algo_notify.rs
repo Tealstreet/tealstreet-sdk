@@ -136,6 +136,16 @@ impl AlgoNotify {
             self.now_ms(),
         )
     }
+
+    /// A resident's `risk.*` event (TEAL-984), in the same outbox and under the same
+    /// DELEGATED check as its other transitions.
+    pub fn push_risk(&self, source: Source, body: AccountBody) {
+        if (self.delegated)() {
+            self.emit(crate::host_notify::risk_event(source, body));
+        } else {
+            crate::state::Log::warn("risk event not sent: the account is no longer DELEGATED");
+        }
+    }
 }
 
 struct PendingFill {

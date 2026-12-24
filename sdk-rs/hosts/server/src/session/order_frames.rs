@@ -372,6 +372,16 @@ pub(super) fn settle_intent(
     settle(receipt, protective_legs, answer, DELEGATED_LEG_ROLES)
 }
 
+/// The automation route's placement receipt, with the socket's own leg-role choice.
+pub(crate) fn delegated_intent_receipt(
+    id: &Value,
+    client_id: Option<&str>,
+    protective_legs: usize,
+    answer: Result<Value, Value>,
+) -> Value {
+    intent_receipt(id, client_id, protective_legs, answer, DELEGATED_LEG_ROLES)
+}
+
 /// Whether the box sends each leg's `role` to the router (AGT-214). On since the router
 /// accepting it (tealstreet-next `legResultsOf`, deployed from `65e67dc9f6`) went live
 /// (AGT-252); an older router drops a whole leg list carrying an unknown key.
@@ -386,18 +396,32 @@ struct Receipt<'a> {
 }
 
 fn settle(
-    Receipt {
-        out,
-        name,
-        id,
-        client_id,
-        seq,
-    }: Receipt<'_>,
+    receipt: Receipt<'_>,
     protective_legs: usize,
     answer: Result<Value, Value>,
     leg_roles: bool,
 ) -> bool {
-    let mut data = json!({"intentId":id,"seq":seq,"outcome":"unknown","venueOrderId":null,"clientOrderId":client_id,"error":null});
+    let mut data = intent_receipt(
+        receipt.id,
+        receipt.client_id,
+        protective_legs,
+        answer,
+        leg_roles,
+    );
+    data["seq"] = receipt.seq.into();
+    receipt.out.order_outcome(receipt.name, data)
+}
+
+/// A placement's receipt without its socket `seq`: the socket send above and the
+/// automation dispatch route (TEAL-656, which has no socket) both build it here.
+pub(crate) fn intent_receipt(
+    id: &Value,
+    client_id: Option<&str>,
+    protective_legs: usize,
+    answer: Result<Value, Value>,
+    leg_roles: bool,
+) -> Value {
+    let mut data = json!({"intentId":id,"outcome":"unknown","venueOrderId":null,"clientOrderId":client_id,"error":null});
     match answer {
         Ok(value) => {
             // One native order, or one entry followed by exactly its separately placed
@@ -450,7 +474,7 @@ fn settle(
             }
         }
     }
-    out.order_outcome(name, data)
+    data
 }
 
 /// The engine's `write_plan::LegRole` wire names.
@@ -530,8 +554,14 @@ pub(crate) fn strip_roles(mut legs: Vec<Value>) -> Vec<Value> {
 }
 
 /// Native evidence that some part of the command took effect at the venue.
+/// The engine's `notSent` may still carry a batch's counts: naming no accepted order,
+/// they only say which row stopped it.
 pub(crate) fn partial_effects(error: &Value) -> bool {
-    error["partial"].is_object()
+    let counts_only = error["outcome"] == "notSent"
+        && error["partial"]["orderIds"]
+            .as_array()
+            .is_some_and(|ids| ids.is_empty());
+    (error["partial"].is_object() && !counts_only)
         || error["partialOrderIds"]
             .as_array()
             .is_some_and(|ids| !ids.is_empty())
@@ -579,6 +609,30 @@ mod tests {
         settle_intent(&out, "a", &id, None, 1, protective_legs, Ok(ids));
         let frame: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
         frame["d"].clone()
+    }
+
+    /// The automation route (TEAL-656) has no socket: the receipt is built without one,
+    /// and the socket send adds only `seq`, `outcomeSeq` and the frame's `accountName`.
+    #[tokio::test]
+    async fn the_intent_receipt_is_built_without_a_socket() {
+        let id = Value::String("018bcfe5-6800-7101-8101-010101010101".into());
+        for answer in [
+            Ok(json!(["venue-1"])),
+            Err(json!({"message":"no","outcome":"notSent"})),
+            Err(json!({"message":"maybe","outcome":"unknown","partialOrderIds":["x"]})),
+        ] {
+            let built = intent_receipt(&id, Some("cid"), 0, answer.clone(), true);
+            assert_eq!(built.get("seq"), None);
+            let (out, mut sent, _) = Out::channel(1);
+            settle_intent(&out, "a", &id, Some("cid"), 7, 0, answer);
+            let mut frame: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
+            assert_eq!(frame["d"]["seq"], 7);
+            let data = frame["d"].as_object_mut().unwrap();
+            for socket_field in ["seq", "outcomeSeq", "accountName"] {
+                data.remove(socket_field);
+            }
+            assert_eq!(frame["d"], built);
+        }
     }
 
     // AGT-111 live, okx-t: a limit with an attached stopLoss completed with
@@ -649,6 +703,12 @@ mod tests {
             json!({"name":"AuthExpired","message":"token expired"}),
             json!({"message":"venue said no"}),
             json!({"message":"unsent leg","outcome":"notSent","partialOrderIds":["a"]}),
+            json!({"message":"unsent leg","outcome":"notSent","partial":{"orderIds":["a"],"total":2}}),
+            json!({"message":"unsent leg","outcome":"notSent","partial":{"total":2}}),
+            json!({"message":"unsent leg","outcome":"notSent","partial":{"orderIds":[],"total":2},
+                "elements":[{"index":0,"status":"applied","effect":"cancel"},{"index":1,"status":"notSent"}]}),
+            json!({"message":"refused","outcome":"rejected","partial":{"orderIds":[],"total":1}}),
+            json!({"message":"lost","outcome":"unknown","partial":{"orderIds":[],"total":1}}),
         ];
         for error in ambiguous {
             let frame = settled(error.clone()).await;
@@ -663,6 +723,13 @@ mod tests {
                 .await;
         assert_eq!(not_sent["outcome"], "refused");
         assert_eq!(not_sent["error"]["outcome"], "notSent");
+        // TEAL-1015: Bybit names the batch row that stopped it on a wholly unsent write.
+        let counted = settled(json!({"message":"refused before send","outcome":"notSent",
+            "partial":{"orderIds":[],"total":1,"failedIndex":0},
+            "elements":[{"index":0,"status":"notSent","error":{"message":"refused before send"}}]}))
+        .await;
+        assert_eq!(counted["outcome"], "refused");
+        assert_eq!(counted["error"]["outcome"], "notSent");
     }
 
     #[tokio::test]

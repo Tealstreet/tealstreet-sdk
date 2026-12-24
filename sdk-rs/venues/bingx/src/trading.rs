@@ -2143,6 +2143,10 @@ impl Trading {
         Ok(job)
     }
 
+    pub fn min_order_value(&self, id: &str) -> f64 {
+        self.min_order_value.get(id).copied().unwrap_or(0.0)
+    }
+
     pub fn set_min_order_value(&mut self, id: &str, value: f64) {
         self.min_order_value.insert(id.to_owned(), value);
     }
@@ -2255,7 +2259,7 @@ impl Trading {
             return Err("Order price rounds to zero".into());
         }
         // Closes stay out: nothing says the venue holds a reduce to this, and a stuck close is worse.
-        let min_value = self.min_order_value.get(&market.id).copied().unwrap_or(0.0);
+        let min_value = self.min_order_value(&market.id);
         let reference = price.or_else(|| cx.store.ticker(&o.symbol).map(|t| t.last));
         if !closing && reference.is_some_and(|p| p > 0.0 && amount * p < min_value) {
             return Err(format!(
@@ -2538,6 +2542,7 @@ impl Trading {
                 bybit_slippage_tolerance_ticks: None,
                 implied_volatility: None,
                 attached_stop_scope: None,
+                replaces_order_id: None,
             };
             let mut replacement = self.format(cx, &opts)?;
             for step in &mut replacement {
@@ -2739,7 +2744,7 @@ impl Trading {
         if o.amount < market.limits.amount.min || o.amount > market.limits.amount.max {
             return Err("Order quantity is outside the market limits; order not changed".into());
         }
-        let min_value = self.min_order_value.get(&market.id).copied().unwrap_or(0.0);
+        let min_value = self.min_order_value(&market.id);
         if o.amount * price < min_value {
             return Err(format!(
                 "Order value is below the BingX minimum of {min_value} USDT; order not changed"

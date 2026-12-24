@@ -1,3 +1,5 @@
+// The protected signer store is Linux-only, so tests that need it are Linux-only too.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 use super::*;
 use crate::accounts::testing;
 use crate::delegated::{DelegatedPair, prepare_delegated};
@@ -12,6 +14,9 @@ use tokio::sync::mpsc;
 
 #[path = "session_delegated_activation_tests.rs"]
 mod activation;
+
+#[path = "automation_dispatch_tests.rs"]
+mod automation_dispatch;
 
 #[cfg(feature = "delegated-order-frames")]
 #[path = "session_order_frames_tests.rs"]
@@ -405,6 +410,7 @@ fn delegated_account_with_algo_inbox(
     (account, inbox)
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_fixture_keeps_identity_when_native_algos_are_enabled_or_disabled() {
     tokio::task::LocalSet::new()
@@ -551,6 +557,7 @@ async fn reply(sent: &mut crate::out::Receiver, request: &str) -> Value {
     .unwrap_or_else(|_| panic!("bounded call reply for {request}"))
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_manual_writes_require_hosted_venue_support() {
     tokio::task::LocalSet::new()
@@ -570,6 +577,7 @@ async fn delegated_manual_writes_require_hosted_venue_support() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_calls_use_the_resident_provider_and_existing_order_audit() {
     tokio::task::LocalSet::new()
@@ -631,6 +639,7 @@ async fn delegated_calls_use_the_resident_provider_and_existing_order_audit() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn delegated_unknown_is_terminal_without_automatic_resend() {
     tokio::task::LocalSet::new()
@@ -683,6 +692,7 @@ async fn delegated_unknown_is_terminal_without_automatic_resend() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_write_completion_keeps_its_user_during_a_login_switch() {
     tokio::task::LocalSet::new()
@@ -758,6 +768,7 @@ async fn cosigned_call_method_reply_keeps_its_existing_bytes() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[cfg(not(feature = "delegated-order-frames"))]
 #[tokio::test]
 async fn disabled_order_frames_refuse_even_an_existing_delegated_resident() {
@@ -795,6 +806,7 @@ async fn disabled_order_frames_refuse_even_an_existing_delegated_resident() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn venue_declaration_controls_existing_order_admission() {
     tokio::task::LocalSet::new()
@@ -828,6 +840,7 @@ async fn venue_declaration_controls_existing_order_admission() {
 /// Claude r2 N17: the resident Auto SL task lives in the algo host's scope, so a write the venue
 /// never answers lets go of the resident key when the host ends, not `WRITE_ANSWER` later: a
 /// return to COSIGNED is never held busy past the account's algo host.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_unanswered_resident_write_lets_go_of_the_key_when_its_host_ends() {
     tokio::task::LocalSet::new()
@@ -899,6 +912,7 @@ async fn an_unanswered_resident_write_lets_go_of_the_key_when_its_host_ends() {
 
 /// TEAL-835: the resident Auto SL task lives in the algo host's scope and ends with it, on a
 /// dispose and on a router fence (which returns before the dispose path).
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn the_resident_auto_stop_ends_with_its_algo_host() {
     for fence in [false, true] {
