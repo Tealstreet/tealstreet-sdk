@@ -1239,6 +1239,15 @@ impl Signer for RemoteProvider {
         Box::pin(self.inner.clone().sign(request))
     }
 
+    fn sign_under(
+        &self,
+        request: SignRequest,
+        lease: &safe_cex_engine::SigningLease,
+    ) -> SignFuture {
+        let stop_cancel = lease.holds::<crate::link::StopCancel>();
+        Box::pin(crate::link::STOP_CANCEL.scope(stop_cancel, self.sign(request)))
+    }
+
     fn can_sign(&self, key: &KeyRef, algorithm: Algorithm) -> Capability {
         self.inner.publish();
         if self.inner.family == Family::Coinbase {
