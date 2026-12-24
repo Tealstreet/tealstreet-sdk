@@ -512,3 +512,10 @@ The writer never sends the bit beside a stop price or a working `__stop_loss` le
 clearing frame may be an older one, and only a census removes the leg. It covers Bybit linear, inverse, spot, Demo and
 the `paper` venue, which share this mapper. Web's `orderWithStopEvidence` read the same
 fact from `info.stopLoss`, which Rust rows do not carry.
+
+## HyroTrader: no causal open-orders read (TEAL-1006)
+
+`refreshes_orders` stays false for HyroTrader. It publishes no API documentation, so nothing says
+its `/v5/order/realtime` lists every conditional and position stop, or how far a read may lag a
+write. Bybit's own documentation does not speak for Hyro's simulator, which already differs from it
+in the rows above. Its snapshots keep publishing rows as before.

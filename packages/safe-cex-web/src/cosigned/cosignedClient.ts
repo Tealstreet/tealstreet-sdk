@@ -34,7 +34,9 @@ import {
   withResumeParams,
 } from './hostedProtocol';
 import { refusesCosignedInit } from './hostedVenues';
+import { hyperliquidSignerAddress } from './hyperliquidSigner';
 import { respondToJoinProof } from './joinProofTransport';
+import { createOwedRemovals } from './owedRemovals';
 import { forgetSigningAccount, isSignRequestFrame, registerSigningExchange } from './signingHost';
 import { createSignRequestResponder, type SignResponderAccount } from './signRequestResponder';
 
@@ -143,35 +145,35 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
     ws.send(JSON.stringify(message));
     return true;
   };
+  const removals = createOwedRemovals(send);
 
   const responder = createSignRequestResponder<Entry>({
     accounts,
+    isPage: true,
     generation: () => generation,
     isOpen,
     send,
+    removalOwed: removals.has,
     report: (report) => onSignIssue?.(report),
     forward(portId, payload) {
       const entry = [...accounts.values()].find((candidate) => candidate.portId === portId);
       if (!entry) return;
       const { instanceId } = entry;
-      if (payload.op === 'join_proof_request') {
-        const token = payload.joinProofToken as number;
-        void respondToJoinProof(
-          payload.data as string,
-          { accountName: entry.accountName, exchangeName: entry.exchangeName, instanceId },
-          entry.exchange,
-          () => accounts.get(entry.accountName) === entry,
-          (response) => responder.acceptJoinProof(portId, token, instanceId, response),
-        );
+      // `isPage` leaves only admission proofs to hand on; anything else is refused, never left waiting.
+      if (payload.op !== 'join_proof_request') {
+        const id = isRecord(payload.data) ? payload.data.id : undefined;
+        const data = { id, error: 'This page cannot sign this kind of request', reason: 'unsupported_type' };
+        responder.acceptReply(portId, { instanceId, data, signRoute: payload.signRoute });
         return;
       }
-      // Every account here signs in place, so only a request of an unknown kind is handed on.
-      const { id, type } = (payload.data ?? {}) as { id?: unknown; type?: unknown };
-      const refusal = { id, error: 'This page cannot sign this kind of request', reason: 'unsupported_type' };
-      responder.acceptReply(portId, { instanceId, data: refusal, signRoute: payload.signRoute });
-      const { accountName, exchangeName } = entry;
-      const kind = typeof type === 'string' ? { kind: type } : {};
-      onSignIssue?.({ reason: 'unsupported_type', accountName, exchangeName, ...kind });
+      const token = payload.joinProofToken as number;
+      void respondToJoinProof(
+        payload.data as string,
+        { accountName: entry.accountName, exchangeName: entry.exchangeName, instanceId },
+        entry.exchange,
+        () => accounts.get(entry.accountName) === entry,
+        (response) => responder.acceptJoinProof(portId, token, instanceId, response),
+      );
     },
   });
 
@@ -210,7 +212,7 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
         ws.reconnect();
         return;
       }
-      send({ t: 'ping', d: { accounts: [...accounts.keys()] } });
+      if (send({ t: 'ping', d: { accounts: [...accounts.keys()] } })) removals.pingSent();
       schedulePing();
     }, PING_INTERVAL_MS);
   }
@@ -228,6 +230,7 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
       }
       if (!snapshot) return;
       acceptFrameAccountSnapshot(entry.accountName, data);
+      removals.readmitted(entry.accountName);
       entry.attached = true;
       entry.resolve();
     } else if (op === 'frame:gap') {
@@ -251,6 +254,7 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
     lastInboundAt = Date.now();
     // Always the first frame of a resumed session.
     if (presentedProof) send({ t: 'resume', d: { resumeProof: presentedProof } });
+    removals.connectionOpened(resumeId !== null);
     for (const entry of accounts.values()) sendInit(entry);
     schedulePing();
     onConnection?.(true);
@@ -291,13 +295,17 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
     if (isSignRequestFrame(raw)) {
       responder.receive(raw, data);
     } else if (raw.startsWith(PONG_FRAME_PREFIX)) {
+      removals.pongReceived();
       if (!Array.isArray(data?.accounts)) return;
       const held = new Set<unknown>(data.accounts);
       for (const entry of accounts.values())
         if (!held.has(entry.accountName) && performance.now() - entry.initSentAt > REINIT_AFTER_MS) sendInit(entry);
     } else if (frame.t === 'msg' && data) {
       const entry = accounts.get(data.accountName as string);
-      if (!entry || (data.instanceId !== undefined && data.instanceId !== entry.instanceId)) return;
+      if (!entry) return;
+      // Until its removal is read, an unstamped frame may belong to the registration this one replaced.
+      if (data.instanceId !== entry.instanceId && (data.instanceId !== undefined || removals.has(entry.accountName)))
+        return;
       for (const payload of processFrame(data, entry.accountName, entry.instanceId)) deliver(entry, payload);
     }
   };
@@ -320,6 +328,9 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
     if (refusesCosignedInit(exchangeName)) throw new Error(`${exchangeName} cannot run COSIGNED`);
     if (options.signingMode === 'delegated') throw new Error('A DELEGATED account does not sign in this page');
     if (!options.key || !options.secret) throw new Error('A COSIGNED account needs its key and secret in this page');
+    // The server would join, and orders would go out, but it could not say whose balance and orders to send back.
+    if (/^hyperliquid(spot)?$/.test(exchangeName) && !options.applicationId && !options.vault)
+      throw new Error('A Hyperliquid account needs the wallet that holds its funds in `applicationId`');
     if (accounts.has(accountName) || adding.has(accountName)) throw new Error(`${accountName} is already added`);
     adding.add(accountName);
     let exchange: BaseExchange;
@@ -339,6 +350,10 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
     }
 
     const instanceId = crypto.randomUUID();
+    const initOptions = {
+      ...options,
+      hyperliquidSignerAddress: hyperliquidSignerAddress(exchangeName, { ...options }),
+    };
     let resolve!: () => void;
     let refuse!: (error: Error) => void;
     const ready = new Promise<void>((onReady, onRefused) => {
@@ -355,7 +370,7 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
       exchangeName,
       instanceId,
       portId: ++nextPortId,
-      initPayload: { ...buildHostedInitPayload(accountName, exchangeName, { ...options }), instanceId },
+      initPayload: { ...buildHostedInitPayload(accountName, exchangeName, initOptions), instanceId },
       admissionRevision: 0,
       joinProofOnPage: true,
       exchange,
@@ -366,7 +381,7 @@ export function createCosignedClient({ url, getToken, onConnection, onSignIssue 
       refuse,
       dispose() {
         if (accounts.get(accountName) !== entry) return;
-        send({ t: 'dispose', d: { accountName } });
+        removals.remove(accountName);
         accounts.delete(accountName);
         entry.stopNoticesRetired = true;
         forgetSigningAccount(accountName);

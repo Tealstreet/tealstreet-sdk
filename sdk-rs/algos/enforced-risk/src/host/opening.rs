@@ -24,7 +24,7 @@ use crate::types::{
 use crate::venues::{AttachedStopHeld, attached_stop_held_by};
 use crate::{auto_stop_book, auto_stop_opening, auto_stop_price, enforce_opening_risk};
 
-/// TS: AutoStopRefusalReason. The core's `none` reasons, and `stopLimit` (SDK TEAL-614).
+/// TS: AutoStopRefusalReason. The core's `none` reasons, and the host's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AutoStopRefusalReason {
     NotEnforced,
@@ -48,6 +48,7 @@ impl From<AutoStopNoneReason> for AutoStopRefusalReason {
             AutoStopNoneReason::PastMaxLoss => AutoStopRefusalReason::PastMaxLoss,
             AutoStopNoneReason::NoFit => AutoStopRefusalReason::NoFit,
             AutoStopNoneReason::Liquidation => AutoStopRefusalReason::Liquidation,
+            AutoStopNoneReason::StopLimit => AutoStopRefusalReason::StopLimit,
         }
     }
 }
@@ -244,7 +245,10 @@ fn stop_still_to_come(
         .orders
         .iter()
         .filter(working)
-        .filter(|o| !o.is_attached() && state.owns_auto_stop(o, &book.orders, account, now))
+        .filter(|o| {
+            !state.is_resting_entry_stop(o, &book.orders, account)
+                && state.owns_auto_stop(o, &book.orders, account, now)
+        })
         .collect();
     if own.iter().any(|o| is_full_stop(o)) {
         return false;
@@ -381,7 +385,12 @@ fn own_attached_stops(
             .any(|o| o.order_type == OrderType::Market && o.id == id)
     };
     for order in book.orders.iter().filter(|o| o.symbol == symbol) {
-        if is_market(&order.id) || order.parent_id.as_deref().is_some_and(is_market) {
+        // KuCoin's row names its entry only in its id
+        let entry_id = order
+            .parent_id
+            .as_deref()
+            .or_else(|| order.id.split("__").next());
+        if is_market(&order.id) || entry_id.is_some_and(is_market) {
             continue;
         }
         if is_working_opening_row(
@@ -396,7 +405,7 @@ fn own_attached_stops(
                 at.extend(known.unwrap_or_default().into_iter().map(Some));
             }
         } else if order.status == OrderStatus::Open
-            && order.is_attached()
+            && state.is_resting_entry_stop(order, &book.orders, account)
             && is_loss_stop_for(order, symbol, side)
             && state.owns_auto_stop(order, &book.orders, account, now)
         {
