@@ -35,6 +35,14 @@ pub trait Host {
         false
     }
     fn snapshot(&self) -> Value;
+    /// Some symbol is stale, so a step's symbols are worth working out.
+    fn any_stale(&self) -> bool {
+        false
+    }
+    /// Nothing streams this symbol, so its price is read again before an order uses it.
+    fn is_stale(&self, _symbol: &str) -> bool {
+        false
+    }
     fn call(&mut self, token: u64, method: &str, args: Value) -> Result<(), Value>;
     fn emit(&mut self, op: &str, data: Value);
     fn algo(&mut self, _request: AlgoRequest) -> Result<AlgoReply, Value> {
@@ -68,8 +76,12 @@ pub struct Exec {
     pending: HashMap<u64, Pending>,
     disposed: bool,
     swarms: HashMap<u64, Swarm>,
+    /// The [`READ_PRICES`] calls in flight and the chain each one holds.
+    reads: Vec<(u64, u64)>,
 }
 struct Chain {
+    /// The next step's prices were read, or could not be.
+    priced: bool,
     wait_barrier: bool,
     symbol: String,
     req_id: Option<Value>,
@@ -180,6 +192,11 @@ enum Action {
 }
 /// `be`'s one host call: the new stop goes in before the old one goes (`protection::move_stop`).
 pub(crate) const MOVE_STOP: &str = "moveStop";
+/// Only a venue with a ticker interest has prices nothing streams; no other wasm links the reads.
+pub(crate) const READS: bool = cfg!(feature = "ticker-interest");
+/// Reads the named symbols' prices into the store. It always succeeds: a price that could not
+/// be read stays stale, and whatever needs it then refuses (`priced`).
+pub(crate) const READ_PRICES: &str = "readPrices";
 impl Action {
     fn prepare(self, store: &Value) -> Result<(&'static str, Value), String> {
         match self {
@@ -286,6 +303,7 @@ impl Exec {
         self.chains.insert(
             id,
             Chain {
+                priced: false,
                 wait_barrier: false,
                 symbol: object
                     .get("symbol")
@@ -304,6 +322,10 @@ impl Exec {
     pub fn complete(&mut self, token: u64, result: Result<Value, Value>, host: &mut impl Host) {
         if self.disposed {
             return;
+        }
+        if READS && let Some(at) = self.reads.iter().position(|(read, _)| *read == token) {
+            let (_, chain) = self.reads.swap_remove(at);
+            return self.drive(chain, host);
         }
         let Some(pending) = self.pending.remove(&token) else {
             return;
@@ -524,6 +546,7 @@ impl Exec {
         self.pending.clear();
         self.chains.clear();
         self.swarms.clear();
+        self.reads.clear();
     }
 
     fn id(&mut self) -> u64 {
@@ -536,6 +559,24 @@ impl Exec {
 
     fn drive(&mut self, id: u64, host: &mut impl Host) {
         while let Some(mut chain) = self.chains.remove(&id) {
+            if READS
+                && !std::mem::take(&mut chain.priced)
+                && host.any_stale()
+                && let Some(text) = chain.steps.front()
+            {
+                let mut symbols = step_symbols(&chain.symbol, text, &host.snapshot());
+                symbols.retain(|symbol| host.is_stale(symbol));
+                if !symbols.is_empty() {
+                    chain.priced = true;
+                    self.chains.insert(id, chain);
+                    let token = self.id();
+                    self.reads.push((token, id));
+                    if host.call(token, READ_PRICES, json!(symbols)).is_err() {
+                        self.complete(token, Ok(Value::Null), host);
+                    }
+                    return;
+                }
+            }
             let Some(text) = chain.steps.pop_front() else {
                 #[cfg(not(target_arch = "wasm32"))]
                 self.activities.dispatched(id, false, host);
@@ -870,6 +911,56 @@ fn rows<'a>(store: &'a Value, key: &str) -> &'a [Value] {
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[])
+}
+/// The ticker an order may be priced from: absent while its price is old, so the command
+/// refuses as it does before any price has arrived.
+fn priced<'a>(store: &'a Value, symbol: &str) -> &'a Value {
+    if READS
+        && rows(store, "staleTickers")
+            .iter()
+            .any(|stale| stale == symbol)
+    {
+        return &Value::Null;
+    }
+    rows(store, "tickers")
+        .iter()
+        .find(|ticker| ticker["symbol"] == symbol)
+        .unwrap_or(&Value::Null)
+}
+/// The symbols whose price a step uses to size or price an order.
+fn step_symbols(focused: &str, text: &str, store: &Value) -> Vec<String> {
+    let args = positional(text.strip_prefix('@').unwrap_or(text));
+    let Some(head) = args.first().map(|head| head.to_ascii_lowercase()) else {
+        return Vec::new();
+    };
+    let args = &args[1..];
+    match display::canonical(&head).unwrap_or(&head) {
+        "buy" | "sell" | "stop" | "be" | "trail" | "scale" | "swarm" | "chase" | "twap" => {}
+        // Closing all of a position, or a part of it, uses no price.
+        "close" | "c"
+            if args
+                .iter()
+                .any(|arg| arg.contains('$') || arg.contains("bal")) =>
+        {
+            if matches!(args[0].as_str(), "longs" | "shorts" | "allpos" | "all") {
+                let held = rows(store, "positions").iter();
+                return held
+                    .filter_map(|position| position["symbol"].as_str().map(str::to_owned))
+                    .collect();
+            }
+        }
+        _ => return Vec::new(),
+    }
+    let named = args
+        .iter()
+        .filter(|arg| !placement::KEYWORDS.contains(&arg.to_ascii_lowercase().as_str()))
+        .flat_map(|arg| arg.split(','));
+    let mut symbols: Vec<String> = named.filter_map(|part| resolve(store, part)).collect();
+    // Always: another word (`to`, `into`) can also name a market.
+    if !symbols.iter().any(|symbol| symbol == focused) {
+        symbols.push(focused.to_owned());
+    }
+    symbols
 }
 fn resolve(store: &Value, symbol: &str) -> Option<String> {
     let upper = symbol.trim().to_uppercase();

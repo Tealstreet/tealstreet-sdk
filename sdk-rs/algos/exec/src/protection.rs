@@ -1,6 +1,6 @@
 //! Close, native protective orders and price-only amendments.
 use crate::placement::{Placement, n, native_position, nearest, number, prepare_order, price};
-use crate::{Action, Evaluation, done, failed, resolve, rows};
+use crate::{Action, Evaluation, done, failed, priced, resolve, rows};
 use safe_cex_algos::{AlgoCx, AlgoStore, amend_command, cancel_command};
 use safe_cex_engine::model::{
     CancelOrderRef, Order, OrderSide, OrderStatus, OrderType, PositionSide,
@@ -21,12 +21,6 @@ fn sequence(actions: Vec<Action>, success: impl Into<String>, attempt_all: bool)
         attempt_all,
         failure_summary: None,
     }
-}
-fn ticker<'a>(store: &'a Value, symbol: &str) -> &'a Value {
-    rows(store, "tickers")
-        .iter()
-        .find(|t| t["symbol"] == symbol)
-        .unwrap_or(&Value::Null)
 }
 fn positions<'a>(store: &'a Value, symbol: &str) -> Vec<&'a Value> {
     rows(store, "positions")
@@ -173,7 +167,7 @@ pub(crate) fn prepare_close(
             .size(
                 store,
                 market,
-                n(ticker(store, symbol), "last"),
+                n(priced(store, symbol), "last"),
                 market["precision"]["amount"]
                     .as_f64()
                     .filter(|n| *n != 0.)
@@ -229,7 +223,7 @@ fn stop(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Evalu
         ));
     }
     let text=index.and_then(|i|args.get(i)).ok_or_else(||format!("stop: could not find a trigger price in \"{raw}\". Expected e.g. `stop 18500`, `stop at 1%`, `stop sell $500 at 1%`."))?;
-    let t = ticker(store, &target);
+    let t = priced(store, &target);
     let last = n(t, "last");
     if last == 0. {
         return Err(format!(
@@ -309,7 +303,7 @@ fn breakeven(symbol: &str, args: &[String], store: &Value) -> Result<Evaluation,
         ));
     }
     let p = selected[0];
-    let t = ticker(store, &target);
+    let t = priced(store, &target);
     let mark = t
         .get("mark")
         .and_then(Value::as_f64)
@@ -365,7 +359,7 @@ fn trail(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Eval
             "More than one position is open on {target}; close one first."
         ));
     }
-    let last = n(ticker(store, &target), "last");
+    let last = n(priced(store, &target), "last");
     if last == 0. {
         return Err(format!(
             "Current price is not available for ticker {target}, try again."
