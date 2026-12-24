@@ -58,13 +58,19 @@ pub struct PositionAdmission {
 /// Every size the position has had, from flat on; empty when the list is not all its fills.
 /// `None` when it cannot be read.
 fn position_sizes(body: &str) -> Option<Vec<f64>> {
-    let (total, fills) = crate::trading::history_rows(body)?;
+    let (total, mut fills) = crate::trading::history_rows(body)?;
     if total != fills.len() as f64 {
         return Some(vec![]);
     }
     let mut sizes = vec![0.0];
     let (mut held, mut opening) = (0.0, None);
-    for fill in fills.iter().rev() {
+    // Newest first, unless the times say otherwise.
+    if let [first, .., last] = fills.as_slice()
+        && first.ctime >= last.ctime
+    {
+        fills.reverse();
+    }
+    for fill in &fills {
         let side = order_side(&fill.side);
         held += if side == *opening.get_or_insert(side) {
             fill.qty.0
@@ -74,6 +80,24 @@ fn position_sizes(body: &str) -> Option<Vec<f64>> {
         sizes.push(held.abs());
     }
     Some(sizes)
+}
+/// A position holds only one position TP/SL. Of several unproven orders on one position,
+/// list the largest whole and the rest at their size, all still unproven.
+fn list_one_whole(native: &mut [(String, NativeOrder)], orders: &mut [Order]) {
+    for index in 0..native.len() {
+        let (id, n) = &native[index];
+        let rivalled = native.iter().any(|(_, other)| {
+            n.shares_position(other)
+                && (other.untyped_size > n.untyped_size
+                    || other.untyped_size == n.untyped_size && other.raw_id > n.raw_id)
+        });
+        if rivalled {
+            for row in orders.iter_mut().filter(|row| row.id == *id) {
+                n.list_sized(row);
+            }
+            native[index].1.full_position = false;
+        }
+    }
 }
 fn same_size(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-9 * a.abs().max(b.abs())
@@ -224,6 +248,14 @@ pub struct NativeOrder {
     pub reduce_reconciled: bool,
 }
 impl NativeOrder {
+    /// Whether `other` is another order, unproven like this one, on the same position.
+    fn shares_position(&self, other: &Self) -> bool {
+        self.untyped_size.is_some()
+            && other.untyped_size.is_some()
+            && !self.position_id.is_empty()
+            && other.position_id == self.position_id
+            && other.raw_id != self.raw_id
+    }
     /// The list's own size, as any sized TP/SL row carries it.
     fn list_sized(&self, row: &mut Order) {
         if let Some(size) = self.untyped_size {
@@ -293,8 +325,11 @@ pub struct AccountState {
     pub full_position_ids: HashSet<String>,
     /// Raw ids known to be a sized TP/SL, by a typed push or by the position's fills (TEAL-972).
     pub sized_ids: HashSet<String>,
-    /// Untyped raw ids whose size the position has held: its fills cannot tell more.
-    held_sizes: HashSet<String>,
+    /// When the fills last lacked an untyped order's size, by raw id. They may have been behind the
+    /// list then, so only a read after a newer list proves it sized. `INFINITY`: they had it.
+    sizes_checked: HashMap<String, f64>,
+    /// When the last complete TP/SL list was applied.
+    tpsl_listed: f64,
     /// When the fills read still out was sent; one lost without an answer stops counting.
     fills_read: Option<f64>,
     pub tifs: HashMap<String, TimeInForce>,
@@ -1575,6 +1610,9 @@ impl BitunixFutures {
             return;
         }
         self.prune_lost_protection_ids(cx.store);
+        if slot == 1 {
+            self.account.tpsl_listed = cx.now;
+        }
         self.read_untyped_fills(cx);
         // A slot counts only when its own clean snapshot pays the debt. The
         // release reports from the earlier slot's dispatch epoch, so a mark
@@ -1705,10 +1743,26 @@ impl BitunixFutures {
                 }
             }
         }
+        if tpsl {
+            list_one_whole(&mut read.native, &mut read.orders);
+        }
         orders.extend(read.orders);
         self.remember_full_positions(&read.native);
         self.account.native.extend(read.native);
+        if tpsl {
+            let native = &self.account.native;
+            let listed = |raw: &String| native.values().any(|n| n.raw_id == *raw);
+            self.account.sized_ids.retain(|raw| listed(raw));
+            self.account.sizes_checked.retain(|raw, _| listed(raw));
+        }
         orders
+    }
+    /// Whether another order could just as well be the position's own TP/SL as this unproven one.
+    pub(crate) fn rivals_unproven(&self, n: &NativeOrder) -> bool {
+        self.account
+            .native
+            .values()
+            .any(|other| n.shares_position(other))
     }
     /// A TP/SL order gained a leg (a position TP/SL holds both under one id): list both legs
     /// under their derived ids instead of updating the single leg already listed (AGT-71).
@@ -1840,8 +1894,15 @@ impl BitunixFutures {
             let size = n.untyped_size?;
             let row = cx.store.order(id)?;
             let held = self.position_size(cx.store, &n.position_id)?;
-            (!self.account.held_sizes.contains(&n.raw_id) && !same_size(held, size))
-                .then(|| (n.position_id.clone(), row.symbol.clone()))
+            (self
+                .account
+                .sizes_checked
+                .get(&n.raw_id)
+                .is_none_or(|at| *at < self.account.tpsl_listed)
+                && !self.account.full_position_ids.contains(&n.raw_id)
+                && !self.account.terminal.contains_key(&n.raw_id)
+                && !same_size(held, size))
+            .then(|| (n.position_id.clone(), row.symbol.clone()))
         }) else {
             return;
         };
@@ -1893,15 +1954,15 @@ impl BitunixFutures {
                 .failed(cx, key, response.map_or(0.0, crate::recovery::pause));
             return crate::recovery::notice(cx, response);
         };
-        self.account.recovery.succeeded(cx, &key);
-        // Fills that do not add up to the position now are behind it: the next order read asks again.
+        // Fills that do not add up to the position now are behind it: ask again, backing off.
         if let Some(last) = sizes.last()
             && !self
                 .position_size(cx.store, position_id)
                 .is_some_and(|held| same_size(held, *last))
         {
-            return;
+            return self.account.recovery.failed(cx, key, 0.0);
         }
+        self.account.recovery.succeeded(cx, &key);
         let untyped: Vec<_> = self
             .account
             .native
@@ -1911,10 +1972,18 @@ impl BitunixFutures {
             .collect();
         for (raw, size) in untyped {
             if sizes.is_empty() || sizes.iter().any(|held| same_size(*held, size)) {
-                self.account.held_sizes.insert(raw);
-            } else {
-                self.prove_sized(cx, &raw);
+                self.account.sizes_checked.insert(raw, f64::INFINITY);
+                continue;
             }
+            match self.account.sizes_checked.get(&raw) {
+                Some(at) if *at < self.account.tpsl_listed => self.prove_sized(cx, &raw),
+                Some(_) => {}
+                None => {
+                    self.account.sizes_checked.insert(raw, cx.now);
+                }
+            }
+            // The next list lets a second read prove it, or lists what is left whole.
+            self.debounce(cx, Axis::Orders);
         }
         self.read_untyped_fills(cx);
     }
@@ -2319,16 +2388,14 @@ impl BitunixFutures {
                         }
                         let full = tpsl
                             && (self.account.full_position_ids.contains(raw)
-                                || self
-                                    .account
-                                    .native
-                                    .values()
-                                    .any(|n| n.raw_id == raw && n.untyped_size.is_some()));
+                                || self.account.native.values().any(|n| {
+                                    n.raw_id == raw && n.full_position && n.untyped_size.is_some()
+                                }));
                         if o.event == "CLOSE" {
                             self.account.terminal.insert(raw.to_owned(), cx.now);
                             self.account.full_position_ids.remove(raw);
                             self.account.sized_ids.remove(raw);
-                            self.account.held_sizes.remove(raw);
+                            self.account.sizes_checked.remove(raw);
                         }
                         if tpsl && o.event == "UPDATE" && !stale_timestamp {
                             self.list_added_tpsl_leg(cx, &o, raw);

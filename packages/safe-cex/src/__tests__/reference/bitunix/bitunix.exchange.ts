@@ -1037,6 +1037,14 @@ export class BitunixExchange extends BaseExchange {
       const hasTp = this.hasFiniteTriggerPrice(o.tpPrice);
       const hasSl = this.hasFiniteTriggerPrice(o.slPrice);
       const useLegOrderIds = hasTp && hasSl;
+      // No type, both legs at one size and market: the position's own TP/SL unless proven
+      // otherwise, which only the Rust venue does (TEAL-972).
+      const isUntypedWhole =
+        useLegOrderIds &&
+        !v(o, 'type') &&
+        this.parseFiniteNumber(v(o, 'tpQty')) > 0 &&
+        this.parseFiniteNumber(v(o, 'tpQty')) === this.parseFiniteNumber(v(o, 'slQty')) &&
+        ![v(o, 'tpOrderType'), v(o, 'slOrderType')].some((type) => String(type || '').toUpperCase() === 'LIMIT');
       const orderInfo = {
         ...o,
         id: rawOrderId,
@@ -1053,11 +1061,11 @@ export class BitunixExchange extends BaseExchange {
           type: OrderType.TakeProfit,
           side: position ? (position?.side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy) : ORDER_SIDE[o.side],
           price: parseFloat(o.tpPrice), // || parseFloat(v(o, 'stopPrice')),
-          amount: this.enableFakeFullTpSl && isFullTp ? 0 : tpQty,
-          reduceOnly: v(o, 'reduceOnly') || false,
+          amount: isUntypedWhole || (this.enableFakeFullTpSl && isFullTp) ? 0 : tpQty,
+          reduceOnly: isUntypedWhole || v(o, 'reduceOnly') || false,
           filled: 0,
           lastUpdate: virtualClock.getCurrentTimeMs(),
-          remaining: tpQty,
+          remaining: isUntypedWhole ? 0 : tpQty,
           info: orderInfo,
           tpTriggerType: ORDER_TRIGGER_TYPE[v(o, 'tpStopType')] || OrderStopTriggerType.MarkPrice,
         });
@@ -1073,11 +1081,11 @@ export class BitunixExchange extends BaseExchange {
           type: OrderType.StopLoss,
           side: position ? (position?.side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy) : ORDER_SIDE[o.side],
           price: parseFloat(o.slPrice), // || parseFloat(v(o, 'stopPrice')),
-          amount: this.enableFakeFullTpSl && isFullSl ? 0 : slQty,
-          reduceOnly: v(o, 'reduceOnly') || false,
+          amount: isUntypedWhole || (this.enableFakeFullTpSl && isFullSl) ? 0 : slQty,
+          reduceOnly: isUntypedWhole || v(o, 'reduceOnly') || false,
           filled: 0,
           lastUpdate: virtualClock.getCurrentTimeMs(),
-          remaining: slQty,
+          remaining: isUntypedWhole ? 0 : slQty,
           info: orderInfo,
           slTriggerType: ORDER_TRIGGER_TYPE[v(o, 'slStopType')] || OrderStopTriggerType.MarkPrice,
         });

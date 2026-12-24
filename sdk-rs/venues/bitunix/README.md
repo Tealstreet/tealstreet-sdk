@@ -29,15 +29,24 @@ something proves it sized:
 - another order on that position proven whole, since a position holds only one position TP/SL;
 - the position's fills. The list keeps the size the position had when the TP/SL was placed; adds,
   partial closes and edits leave it. When the row's size is not the position's size now, one
-  `/trade/get_history_trades?positionId=` read rebuilds every size it has had, and a row at none of
-  them is sized.
+  `/trade/get_history_trades?positionId=` read rebuilds every size it has had. A row at none of
+  them is sized, but only once a second read, made after a newer list, says the same: the position
+  and its fills can both be one add behind the list.
 
-The fills prove nothing when they do not add up to the position now (read again with the next order
-list), when the read fails (backed off and retried), or when the position has over 100 of them.
+The fills prove nothing when they do not add up to the position now or the read fails (both backed
+off and retried), or when the position has over 100 of them. Bitunix ignores some filters without
+saying so; were `positionId` one of them, the fills would not add up either.
 `NativeOrder.untyped_size` marks a row not yet proven either way, and it never enters
-`full_position_ids`. One case stays undecidable: an edited sized TP/SL whose size the position once
-had is listed whole until a typed push. Its price edits go to the position endpoint, which answers
-success and changes nothing, so the read-back leaves them Unknown rather than done.
+`full_position_ids`. An edited sized TP/SL whose size the position once had stays unproven until a
+typed push.
+
+A position can list several unproven rows. At most one is its own TP/SL, so only the largest is
+listed whole. `/tpsl/position/modify_order` names no order: live on 2026-12-23, an edit meant for a
+partial TP/SL moved the trader's whole stop. So every unproven row is edited through
+`/tpsl/modify_order`, with its own ID and listed size. That changes exactly that order, its push
+then gives the type, and a whole one stays whole: triggered after an add, it closed the entire
+position. With two unproven rows on a position, a new whole TP/SL (it would copy a leg of one of
+them) and cancelling one leg are refused NotSent.
 
 ## TP/SL cancel confirmation (TEAL-919)
 
