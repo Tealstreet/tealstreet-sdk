@@ -25,6 +25,7 @@ const run = async (command: StopCommand | BreakevenCommand, raw: string, side = 
   const store = {
     // the exchange's own list, read after each order
     hasOrdersReadCover: () => true,
+    // Derive never proves its position list complete
     loaded: { positions: true },
     markets: [market],
     tickers: [{ symbol: 'ETHUSDC', last: 3000, mark: 3000, index: 3000 }],

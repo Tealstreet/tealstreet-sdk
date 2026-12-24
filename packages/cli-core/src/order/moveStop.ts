@@ -44,11 +44,11 @@ const positionOpen = (exchange: ExchangeLike, { symbol, side }: PlaceOrderOpts):
 
 /**
  * The position is flat in the exchange's current list. A stored row can drop out while the store reloads, so where the
- * exchange can be asked, only a read issued now counts; elsewhere the store must have a loaded position list.
+ * exchange can be asked, only a read issued now counts; elsewhere the engine must have proved its list complete, as for nuke.
  */
 const positionClosed = async (exchange: ExchangeLike, order: PlaceOrderOpts): Promise<boolean> => {
   if (positionOpen(exchange, order)) return false;
-  if (!hasFreshPositionsRead(exchange)) return exchange.store?.loaded?.positions === true;
+  if (!hasFreshPositionsRead(exchange)) return exchange.store?.loaded?.positionsComplete === true;
   try {
     const { skipped } = await exchange.readPositions!();
     exchange.syncAccountState?.();
